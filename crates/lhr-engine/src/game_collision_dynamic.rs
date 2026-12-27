@@ -70,6 +70,8 @@ pub const DYNCOLL_TRACK: u32 = 0x48;
 /// GAME 0x47e3b7 and 0x47e4ad).
 pub const DYNCOLLF_LOWER: u32 = 0x1;
 pub const DYNCOLLF_UPPER: u32 = 0x2;
+/// Detector and inter-city triggers (mafia-re 2a0d9f5 game/collision/g_colls.h:98).
+pub const DYNCOLLF_TRIGGER: u32 = 0x4000;
 /// `tDynamicCollObject::flags` `DYNCOLLF_VEHICLE` (mafia-re c894500
 /// game/collision/g_colls.h:90; vehicle body collisions).
 pub const DYNCOLLF_VEHICLE: u32 = 0x0000_0200;
@@ -101,12 +103,13 @@ pub const DYNCOLLF_BOX: u32 = 0x1000;
 pub const DYNCOLLF_HUMAN: u32 = 0x100;
 
 /// The identity the cells list an object by: the owner whose storage embeds
-/// it and which of its objects it is (natively the object's address, so an
-/// owner reborn at the same address is the same identity, as there).
+/// it and which of its objects it is, scoped to that owner's lifetime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DynamicCollisionKey {
     /// An object embedded in an actor; `slot` 0 is the actor's own `coll`.
     Actor { actor: ActorReferenceId, slot: u32 },
+    /// A script placement's OBB has no owning C_actor.
+    BoxPlacement(crate::game_housekeeping::BoxPlacementRef),
 }
 
 /// One cell of one grid: the grid's serial and the cell's index.
@@ -120,12 +123,22 @@ pub struct DynamicCellId {
 /// keeps live (not a copy), read through the owner when a query needs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DynamicCollisionMatrix {
+    /// The matrix pair belongs to a specific registration. Update moves
+    /// the pair in place. Erase + Create at the same slot invalidates it.
+    DetectorMatrix {
+        actor: ActorReferenceId,
+        index: usize,
+        generation: u64,
+        inverse: bool,
+    },
     /// `C_PhThing::matrix` (+0x10c) of the actor.
     PhThingMatrix(ActorReferenceId),
     /// `C_PhThing::inv_matrix` (+0x14c) of the actor.
     PhThingInvMatrix(ActorReferenceId),
     /// The world matrix of a frame (`&frame->GetMatrix()`).
     FrameWorld(FrameReferenceId),
+    /// The inverse captured at placement time, retired with the OBB.
+    BoxInvMatrix(crate::game_housekeeping::BoxPlacementRef),
     /// `C_door::inv_matrix` (+0xc0) of the actor.
     DoorInvMatrix(ActorReferenceId),
     /// `C_pumper::inv_matrix` (+0x268) of the actor.

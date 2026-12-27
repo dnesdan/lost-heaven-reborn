@@ -166,54 +166,8 @@ pub enum HumanDynCollsStorageError {
     UnestablishedFrame { index: u32 },
 }
 
-/// Exactly the playback members written by C_animations_machine_de_luxe::Init.
-/// Other animation-machine members are not reset or given guessed defaults.
-#[derive(Clone, Debug, PartialEq)]
-pub struct HumanAnimationPlayback {
-    pub anim0_on: bool,
-    pub anim0_stop_blended: bool,
-    pub anim0_once: bool,
-    pub anim1_on: bool,
-    pub anim1_stop_blended: bool,
-    pub anim1_once: bool,
-    pub stage_blending: bool,
-    pub blend: f32,
-    pub blend_speed: f32,
-    pub anim_index: u32,
-    pub next_start: f32,
-    pub track: i32,
-    pub prev_track: i32,
-    pub ext_on: bool,
-    pub disabled: bool,
-    pub unknown_10e: u16,
-    pub anim1_id: u32,
-    pub anim0_id: u32,
-}
-
-impl HumanAnimationPlayback {
-    fn initialized() -> Self {
-        Self {
-            anim0_on: false,
-            anim0_stop_blended: false,
-            anim0_once: false,
-            anim1_on: false,
-            anim1_stop_blended: false,
-            anim1_once: false,
-            stage_blending: false,
-            blend: 0.0,
-            blend_speed: 0.0,
-            anim_index: 0,
-            next_start: -1.0,
-            track: -1,
-            prev_track: -1,
-            ext_on: false,
-            disabled: false,
-            unknown_10e: u16::MAX,
-            anim1_id: u32::MAX,
-            anim0_id: u32::MAX,
-        }
-    }
-}
+/// Init, SetAnim and Tick share the actor's single playback owner.
+pub type HumanAnimationPlayback = crate::animation_blending::AnimationMachine;
 
 /// Additional permanent Human members, not a second Human snapshot. Existing
 /// car/motion/combat/step members remain in HumanState and are written there.
@@ -259,7 +213,6 @@ pub struct HumanGameInitFields {
     pub car_action_time: Option<i32>,
     pub temp_driver: Option<bool>,
     pub last_car: HumanGameInitValue<Option<ActorReferenceId>>,
-    pub ab_created: Option<bool>,
     pub strike_time: Option<i32>,
     pub locked_car: HumanGameInitValue<Option<ActorReferenceId>>,
     pub locked_vehicle: HumanGameInitValue<Option<ActorReferenceId>>,
@@ -508,8 +461,7 @@ pub fn game_init_through_pose_setup<Backend: HumanGameInitBackend>(
     human.animation_machine.untouched_word = 0;
     let model = actor_frame(backend, actor, Stage::AnimationInit)?;
     let human = stage_human(backend, actor, Stage::ResetMotion)?;
-    human.animation_machine.model = model;
-    human.animation_machine.playback = Some(HumanAnimationPlayback::initialized());
+    human.animation_machine.bind_model(model);
     human.next_anim_id = ANIM_BREATH01A;
     human.current_properties = human.properties.clone();
     human.anim_id = 0;
@@ -574,6 +526,9 @@ pub fn game_init_through_pose_setup<Backend: HumanGameInitBackend>(
     human.game_init_fields.no_fuel_car = Established(None);
     human.game_init_fields.next_car_action = Some(0);
     human.game_init_fields.car_action_time = Some(-1);
+    // The live comparison and seat transition owners read the runtime timer.
+    human.runtime.next_car_action = 0;
+    human.runtime.car_action_time = -1;
     human.speed_limiter = false;
     human.strike_anim_time = -1;
     human.score_bonus = false;
@@ -582,7 +537,9 @@ pub fn game_init_through_pose_setup<Backend: HumanGameInitBackend>(
     human.weapon_displaced = false;
     human.reload_effects = false;
     human.shut_up = false;
-    human.game_init_fields.ab_created = Some(true);
+    // The same latch is read by ChangeState and written by HUMAN_*AB.
+    // mafia-re 2a0d9f5 game/actors/C_human.cpp:3115-3118,3268-3272.
+    human.runtime.ab_created = true;
     human.game_init_fields.strike_time = Some(0);
     human.game_init_fields.locked_car = Established(None);
     human.game_init_fields.locked_vehicle = Established(None);
@@ -2012,10 +1969,11 @@ mod tests {
             step_time=>0, last_hit_time=>0, last_hit_render=>0, dead_body_time=>-1,
             lower_coll_off=>false, death_pos_set=>false, freeze_time=>-1, effect_step=>0,
             pump_time=>-1, scream_areas=>1, next_car_action=>0, car_action_time=>-1,
-            temp_driver=>false, ab_created=>true, strike_time=>0, shots=>1.0, hits=>1.0,
+            temp_driver=>false, strike_time=>0, shots=>1.0, hits=>1.0,
             prev_shots=>1.0, prev_hits=>1.0, ratio_time=>5000, car_stance=>0,
             car_stance_time=>0, car_anim_index=>0, car_anim_length=>0.0, car_aim=>0.5,
             pose_moving=>false);
+        assert!(human.runtime.ab_created);
         assert_eq!(
             fields.move_pos.unwrap().map(f32::to_bits),
             backend.position.map(f32::to_bits)
@@ -2067,7 +2025,13 @@ mod tests {
         let machine = backend.human.animation_machine();
         assert_eq!(machine.untouched_constructor_word(), 0);
         let playback = machine.playback().unwrap();
-        assert_eq!(playback, &HumanAnimationPlayback::initialized());
+        assert_eq!(
+            playback,
+            &crate::animation_blending::init_actor_machine(
+                machine.owner().map(ActorReferenceId::identity),
+                machine.model().map(FrameReferenceId::identity),
+            )
+        );
         assert_eq!(playback.blend.to_bits(), 0);
         assert_eq!(playback.blend_speed.to_bits(), 0);
         assert_eq!(playback.next_start.to_bits(), 0xbf80_0000);

@@ -189,13 +189,9 @@ impl DetectorInRangeParameter {
 }
 
 /// Owned execution view of CMD_DETECTOR_WAITFORUSE (32) for
-/// C_detector::Process (mafia-re 113b5b6 game/actors/C_detector.cpp:229-235):
-/// the native two-integer params with missing words defaulting to 0
-/// (game/mission/C_program.cpp:781-801, `num` 0..=2). The arm drops the
-/// previous use object and calls CreateUO(first, second == 0); both parameter
-/// meanings stay unknown per game/actors/C_detector.h:55-57, so the fields
-/// keep neutral names. Extra admitted Remaining words (a non-native shape)
-/// are ignored after the first two; an empty word list fails closed.
+/// C_detector::Process (mafia-re 2a0d9f5 game/actors/C_detector.cpp:355-376,
+/// 453-459). DecodeParams supplies both words, including any omitted
+/// arguments. An unwritten word indicates an interrupted conversion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DetectorWaitForUseParameter {
     pub first: i32,
@@ -204,10 +200,12 @@ pub struct DetectorWaitForUseParameter {
 
 impl DetectorWaitForUseParameter {
     pub fn from_words(values: &[Option<i32>]) -> Option<Self> {
-        let first = *values.first()?;
+        let [Some(first), Some(second)] = values else {
+            return None;
+        };
         Some(Self {
-            first: first.unwrap_or(0),
-            second_negated: values.get(1).copied().flatten().unwrap_or(0) == 0,
+            first: *first,
+            second_negated: *second == 0,
         })
     }
 }
@@ -336,18 +334,17 @@ mod tests {
     }
 
     #[test]
-    fn wait_for_use_defaults_missing_words_to_zero() {
-        // Native admits 0..=2 words with missing defaulting to 0
-        // (C_program.cpp:781-801); decode admission never yields empty, which
-        // fails closed. The second field negates like CreateUO(p[0], !p[1]).
-        assert_eq!(DetectorWaitForUseParameter::from_words(&[]), None);
-        assert_eq!(
-            DetectorWaitForUseParameter::from_words(&[Some(5)]),
-            Some(DetectorWaitForUseParameter {
-                first: 5,
-                second_negated: true,
-            })
-        );
+    fn wait_for_use_requires_the_complete_decoded_pair() {
+        for words in [
+            vec![],
+            vec![Some(5)],
+            vec![None, None],
+            vec![Some(5), None],
+            vec![None, Some(0)],
+            vec![Some(5), Some(1), Some(2)],
+        ] {
+            assert_eq!(DetectorWaitForUseParameter::from_words(&words), None);
+        }
         assert_eq!(
             DetectorWaitForUseParameter::from_words(&[Some(5), Some(0)]),
             Some(DetectorWaitForUseParameter {
@@ -363,7 +360,7 @@ mod tests {
             })
         );
         assert_eq!(
-            DetectorWaitForUseParameter::from_words(&[None, None]),
+            DetectorWaitForUseParameter::from_words(&[Some(0), Some(0)]),
             Some(DetectorWaitForUseParameter {
                 first: 0,
                 second_negated: true,

@@ -24,6 +24,8 @@ use crate::traffic_generator::{
 use lhr_assets::scene_actor_stream::Chunk;
 use std::collections::BTreeMap;
 
+#[path = "mission_content_differences.rs"]
+mod differences;
 #[path = "mission_program_lifecycle.rs"]
 mod global_program_lifecycle;
 #[path = "mission_program_world.rs"]
@@ -43,6 +45,7 @@ pub use program_world::{
 pub struct MissionContentOwner {
     pub actors: MissionActorLoader,
     programs: Vec<CProgram>,
+    diff_programs: Vec<CProgram>,
     pending_program: Option<CProgram>,
     memory: ContentMemory,
     mission_path: Option<Vec<u8>>,
@@ -73,6 +76,7 @@ impl Default for MissionContentOwner {
         Self {
             actors: MissionActorLoader::borrowing_scene_map(world),
             programs: Vec::new(),
+            diff_programs: Vec::new(),
             pending_program: None,
             memory: ContentMemory::default(),
             mission_path: None,
@@ -112,6 +116,31 @@ impl MissionContentOwner {
         !(self.stopped || self.terminal_entered)
     }
 
+    /// Actor programs and temporary actor creation share the same heap and world.
+    pub(crate) fn script_actor_owners(&mut self) -> (&mut ActorWorld, Option<&mut ContentMemory>) {
+        let available = self.admits_game_actors();
+        (
+            &mut self.actors.world,
+            available.then_some(&mut self.memory),
+        )
+    }
+
+    // Destruction must still be possible after the creation gate has closed.
+    pub(crate) fn delete_temporary_box(
+        &mut self,
+        arena: &mut ModelArena,
+        actor: ActorReferenceId,
+    ) -> Result<(), String> {
+        self.actors
+            .world
+            .delete_public_physics(
+                actor,
+                &mut ModelActorFrames::borrow(arena, true),
+                &mut self.memory,
+            )
+            .map_err(|e| format!("temporary physics Release: {e:?}"))
+    }
+
     /// `C_game::Init`'s `new C_don_ocas` over this content's actor world
     /// and heap (see [`ActorWorld::create_don_ocas`]).
     pub(crate) fn create_don_ocas(
@@ -127,6 +156,30 @@ impl MissionContentOwner {
             });
         }
         self.actors.world.create_don_ocas(&mut self.memory)
+    }
+
+    /// Release the mission reference removed by BoxPlacementAdd, after
+    /// the program dispatch lease and GameDone have both finished.
+    pub(crate) fn release_box_actor(
+        &mut self,
+        arena: &mut ModelArena,
+        actor: ActorReferenceId,
+    ) -> Result<(), String> {
+        let world = &mut self.actors.world;
+        let mut frames = ModelActorFrames::borrow(arena, true);
+        match world.state(actor).map_err(|e| format!("{e:?}"))?.vtable {
+            ActorVtable::Detector => world.release_detector(actor, &mut frames, &mut self.memory),
+            ActorVtable::Base => world.release(
+                actor,
+                &mut ContentFrames {
+                    frames,
+                    memory: &mut self.memory,
+                },
+            ),
+            _ => return Err("unsupported box frame actor Release".into()),
+        }
+        .map(|_| ())
+        .map_err(|e| format!("box frame actor Release: {e:?}"))
     }
 
     /// Test creation of a factory actor of `kind` added to the mission's
@@ -272,6 +325,7 @@ impl MissionContentOwner {
     pub fn live_program_count(&self) -> usize {
         self.programs
             .iter()
+            .chain(self.diff_programs.iter())
             .chain(self.pending_program.iter())
             .filter(|program| program.phase() != ProgramPhase::Dead)
             .count()
@@ -388,6 +442,9 @@ impl MissionContentOwner {
         if self.terminal_entered {
             return Err("mission content disposal already entered".into());
         }
+        if !self.diff_programs.is_empty() {
+            return Err("ClearDiffData must retire the game's programs first".into());
+        }
         // Source destruction cannot dispose a retained executable runtime. This
         // host preflight leaves terminal entry available after explicit discard;
         // it neither calls original Done nor replays uncertain runtime effects.
@@ -430,6 +487,9 @@ impl MissionContentOwner {
                 ActorVtable::Pumper => world.delete_pumper(actor, 1, &mut frames, &mut self.memory),
                 ActorVtable::BoxNew => {
                     world.delete_box_new(actor, 1, &mut frames, &mut self.memory)
+                }
+                ActorVtable::PublicPhysics | ActorVtable::DropInWeapon => {
+                    world.delete_public_physics(actor, &mut frames, &mut self.memory)
                 }
                 ActorVtable::TrafficGenerator => {
                     if world.phase(actor).map_err(|e| format!("{e:?}"))? == ActorPhase::Ready {
@@ -548,7 +608,7 @@ struct ActorStorageLease {
     _native_extent: u32,
 }
 #[derive(Default)]
-struct ContentMemory {
+pub(crate) struct ContentMemory {
     next: u32,
     actors: BTreeMap<u32, ActorStorageLease>,
     collections: BTreeMap<u32, (ActorSource, Vec<u8>)>,
@@ -556,6 +616,29 @@ struct ContentMemory {
     traffic_heap: TrafficHeap,
 }
 impl ContentMemory {
+    /// Script allocation uses the same identity stream and storage leases as
+    /// scene loading. No extra primary mission actor is added by this command.
+    pub(crate) fn new_temporary_box(
+        &mut self,
+        world: &mut ActorWorld,
+        kind: TemporaryBoxKind,
+    ) -> Result<ActorReferenceId, String> {
+        // mafia-re 2a0d9f5 game/actors/C_drop_in_weapon.h:7-12, game/actors/C_human.cpp:6232.
+        // The PC allocation size was checked at GAME 0x57faa0 (REA ev_2fba687cad88).
+        let id = match kind {
+            TemporaryBoxKind::Public => self.actor(0x38c, 0x38c)?,
+            TemporaryBoxKind::DroppedWeapon => self.actor(0x3d4, 0x3d4)?,
+        };
+        world
+            .construct_temporary_box(id, base_seed(), kind, self)
+            .map_err(|error| {
+                if error.actor.is_none() {
+                    self.actors.remove(&id);
+                }
+                format!("new temporary physics actor: {error:?}")
+            })
+    }
+
     fn allocation(&mut self, bytes: u32) -> Result<(u32, Vec<u8>), String> {
         let next = self
             .next
@@ -1336,7 +1419,7 @@ mod human_source_tests {
         use crate::actor_world::ActorDeallocationBackend;
         use crate::entity_actor::EntityResourceSlot;
         use crate::human_actor::HumanResourceSlot;
-        // Ticking scripts attach weapons via human_add_weapon; terminal
+        // Ticking scripts attach weapons to the human inventory. Terminal
         // cleanup must drain them like the native member destructors do
         // instead of stopping at the populated gate. Entity slots are
         // EmptyHumanCollection/Vec<Infallible> today (unpopulatable), so the
@@ -1355,18 +1438,16 @@ mod human_source_tests {
                 )
                 .unwrap();
             let a = owner.actors.current_actor.unwrap();
-            owner.actors.world.human_add_weapon(a, 9, 7, 100).unwrap();
-            assert_eq!(
-                owner
-                    .actors
-                    .world
-                    .human(a)
-                    .unwrap()
-                    .inventory()
-                    .items()
-                    .len(),
-                1
-            );
+            let human = owner
+                .actors
+                .world
+                .script_inventory_owner(a)
+                .unwrap()
+                .unwrap();
+            let item = crate::human_actor::HumanInventoryItem::new(9, 7, 100);
+            human.inventory_mut().set_right_hand(item);
+            assert_eq!(human.inventory().right_hand(), &item);
+            assert!(!human.collection_is_empty(HumanResourceSlot::Inventory));
             // The backend gate approves the populated inventory; the world
             // drain that follows is the actual free.
             assert_eq!(

@@ -326,6 +326,18 @@ impl GameCollision {
         query: &mut LineQuery,
         resolver: &mut R,
     ) -> Result<Option<DynamicCollisionKey>, SessionCollisionQueryError<R::Error>> {
+        self.line_in_dynamics_filtered(selector, query, resolver, |_| true)
+    }
+
+    /// Host queries that already handle other actor classes separately can
+    /// restrict candidates without replacing the grid or its exclusion list.
+    pub(crate) fn line_in_dynamics_filtered<R: DynamicCollisionResolver + ?Sized>(
+        &self,
+        selector: u32,
+        query: &mut LineQuery,
+        resolver: &mut R,
+        mut include: impl FnMut(DynamicCollisionKey) -> bool,
+    ) -> Result<Option<DynamicCollisionKey>, SessionCollisionQueryError<R::Error>> {
         if selector == u32::MAX {
             return Ok(None);
         }
@@ -374,6 +386,9 @@ impl GameCollision {
                     return Err(SessionCollisionQueryError::DynamicStorageRange);
                 };
                 for &key in &cell.objects {
+                    if !include(key) {
+                        continue;
+                    }
                     let (flags, kind, sphere_pos, sphere_radius, bbox, matrix_ref, inv_matrix_ref) = {
                         let object = resolver
                             .dynamic_object(key)
@@ -696,7 +711,7 @@ impl GameCollision {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         collision_query::{CollisionLineOutputs, CollisionLineRequest, CollisionTraversalState},
@@ -745,7 +760,7 @@ mod tests {
     /// Build a minimal valid KLZ with 1x1 cell `[-10, 10] x [-10, 10]`, one
     /// horizontal floor triangle at `y = 0` (`[0, 0, 0]`, `[0, 0, 4]`, `[4, 0, 0]`)
     /// and an optional static AABB volume.
-    fn build_minimal_klz(include_aabb: bool, aabb_y: [f32; 2]) -> Vec<u8> {
+    pub(crate) fn build_minimal_klz(include_aabb: bool, aabb_y: [f32; 2]) -> Vec<u8> {
         let mut data = Vec::new();
         // tCollisionLevel header (0x68 bytes):
         push_f32(&mut data, -10.0); // min_x

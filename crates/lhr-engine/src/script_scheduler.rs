@@ -54,6 +54,11 @@ impl DispatchBudget {
     pub fn remaining(&self) -> usize {
         self.remaining
     }
+
+    /// A nested actor callback can spend part of the outer tick's allowance.
+    pub(crate) fn limit_to(&mut self, remaining: usize) {
+        self.remaining = self.remaining.min(remaining);
+    }
 }
 
 /// The native unsigned PC guard, END pre-clear, unchanged delta, and live rereads.

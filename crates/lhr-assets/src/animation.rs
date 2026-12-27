@@ -172,7 +172,7 @@ pub fn sample_position_keys(
     if times.is_empty()
         || times.len() != values.len()
         || times.len() > u16::MAX as usize
-        || times.windows(2).any(|pair| pair[0] >= pair[1])
+        || !times.is_sorted()
     {
         return Err(Error("invalid 5DS position channel keys".into()));
     }
@@ -186,7 +186,7 @@ pub fn sample_scale_keys(times: &[u16], values: &[[f32; 3]], current_ms: u32) ->
     if times.is_empty()
         || times.len() != values.len()
         || times.len() > u16::MAX as usize
-        || times.windows(2).any(|pair| pair[0] >= pair[1])
+        || !times.is_sorted()
     {
         return Err(Error("invalid 5DS scale channel keys".into()));
     }
@@ -225,6 +225,9 @@ fn sample_vector_channel(
     if frame >= times[last] {
         return admit(values[last]);
     }
+    // mafia-re 2a0d9f5 ls3df/I3D/anim/I3d_interpolator.cpp:96-120,188-212
+    // Both vector channels use the first strictly later key. Equal-time
+    // values can differ on the two sides of the same frame.
     let right = times.partition_point(|&key| key <= frame);
     let left = right - 1;
     let left_value = admit(values[left])?;
@@ -288,8 +291,10 @@ fn channel(
         .iter()
         .map(|v| u16::from_le_bytes(*v))
         .collect::<Vec<_>>();
-    if times.windows(2).any(|pair| pair[0] >= pair[1]) {
-        return Err(Error("5DS keys must be strictly increasing".into()));
+    // Preserve all equal-time keys in file order for the interpolator.
+    // mafia-re 2a0d9f5 ls3df/I3D/anim/I3d_interpolator.cpp:529-556
+    if !times.is_sorted() {
+        return Err(Error("5DS key times must be nondecreasing".into()));
     }
     // Alignment is relative to the channel start, even for unaligned records.
     *offset += count * 2;
@@ -917,7 +922,7 @@ mod tests {
             truncated[14..18].copy_from_slice(&((len - 18) as u32).to_le_bytes());
             assert!(parse_5ds(&truncated).is_err(), "length {len}");
         }
-        for times in [&[][..], &[0, 0], &[10, 2]] {
+        for times in [&[][..], &[10, 2]] {
             let malformed = rotation_fixture(times, &bits[..times.len()], false);
             assert!(parse_5ds(&malformed).is_err(), "times {times:?}");
         }
@@ -940,6 +945,49 @@ mod tests {
         let mut zero = rotation_fixture(&[0], &bits[..1], false);
         zero[20..22].copy_from_slice(&0_u16.to_le_bytes());
         assert!(parse_5ds(&zero).is_ok());
+    }
+
+    #[test]
+    fn repeated_rotation_times_retain_each_value_and_following_channels() {
+        let bits = [
+            [0x3f800000, 0, 0, 0],
+            [0, 0x3f800000, 0, 0],
+            [0, 0, 0x3f800000, 0],
+            [0, 0, 0, 0x3f800000],
+        ];
+        let data = rotation_fixture(&[0, 0, 1, 1], &bits, true);
+        let track = parse_5ds(&data).unwrap().tracks.remove(0);
+        let rotation = track.rotation.unwrap();
+        assert_eq!(rotation.key_times(), [0, 0, 1, 1]);
+        assert_eq!(rotation.key_value_bits().collect::<Vec<_>>(), bits);
+        assert_eq!(rotation.padding(), Some(0xa53c));
+        assert_eq!(track.position.unwrap().key_values(), [[1., 2., 3.]]);
+        assert_eq!(track.scale.unwrap().key_values(), [[4., 5., 6.]]);
+    }
+
+    #[test]
+    fn vector_channels_use_both_sides_of_repeated_times() {
+        let times = [1, 1, 2, 2, 3, 3];
+        let values = [1., 2., 4., 8., 16., 32.].map(|v| [v; 3]);
+        let data = fixture(2, &times, &values);
+        let track = parse_5ds(&data).unwrap().tracks.remove(0).position.unwrap();
+        for (ms, value) in [
+            (39, 1.),
+            (40, 2.),
+            (60, 3.),
+            (80, 8.),
+            (100, 12.),
+            (120, 32.),
+        ] {
+            assert_eq!(track.sample_position_channel(ms).unwrap(), [value; 3]);
+            assert_eq!(
+                sample_position_keys(&times, &values, ms).unwrap(),
+                [value; 3]
+            );
+            assert_eq!(sample_scale_keys(&times, &values, ms).unwrap(), [value; 3]);
+        }
+        assert!(sample_position_keys(&[1, 1, 0], &values[..3], 0).is_err());
+        assert!(sample_scale_keys(&[1, 1, 0], &values[..3], 0).is_err());
     }
 
     #[test]
@@ -1093,7 +1141,7 @@ mod tests {
         let mut bad = good.clone();
         bad[22..26].copy_from_slice(&0_u32.to_le_bytes());
         assert!(parse_5ds(&bad).is_err());
-        assert!(parse_5ds(&fixture(2, &[0, 0], &[[0.; 3]; 2])).is_err());
+        assert!(parse_5ds(&fixture(2, &[1, 0], &[[0.; 3]; 2])).is_err());
         assert!(parse_5ds(&fixture(2, &[], &[])).is_err());
         assert!(parse_5ds(&fixture(2, &[0], &[[f32::NAN; 3]])).is_err());
         let track = parse_5ds(&good).unwrap().tracks.remove(0).position.unwrap();
@@ -1337,7 +1385,6 @@ mod tests {
         for sample in [sample_position_keys, sample_scale_keys] {
             assert!(sample(&[], &[], 0).is_err());
             assert!(sample(&[0, 1], &[[1.0; 3]], 0).is_err());
-            assert!(sample(&[5, 5], &[[1.0; 3], [2.0; 3]], 0).is_err());
             assert!(sample(&[5, 2], &[[1.0; 3], [2.0; 3]], 0).is_err());
             let times = [2u16, 12];
             let values = [[1.0, 2.0, 3.0], [5.0, 6.0, 7.0]];

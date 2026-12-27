@@ -20,7 +20,20 @@ use crate::mission_load_session::collision_response::VehicleContact;
 use crate::native_transform::SMatrix;
 use crate::session_vehicle_audio_bridge::CarWheelFrames;
 use glam::{Quat, Vec3};
+
+#[path = "player_sight.rs"]
+mod player_sight;
+pub(super) use player_sight::PlayerView;
 use std::collections::{HashSet, VecDeque};
+
+#[path = "transition_damage.rs"]
+mod transition_damage;
+#[path = "vehicle_contacts.rs"]
+mod vehicle_contacts;
+#[path = "vehicle_hits.rs"]
+mod vehicle_hits;
+pub(super) use transition_damage::CarriedDamage;
+use vehicle_hits::VehicleImpact;
 
 const DEBRIS_LIFETIME_MS: u32 = 12_000;
 
@@ -47,6 +60,10 @@ struct Vehicle {
     condition: VehicleCondition,
     engine_pos: [f32; 3],
     dents: Vec<BinaryVehicleDent>,
+    // Actor generations, never a second copy of the car's energy.
+    hit_actor: Option<ActorReferenceId>,
+    hit_pending: bool,
+    wreck_actor: Option<ActorReferenceId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -80,6 +97,7 @@ struct DetachedPart {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct VehicleDamageState {
     vehicles: Vec<Vehicle>,
+    contacts: Vec<(FrameReferenceId, FrameReferenceId)>,
     driver: Option<FrameReferenceId>,
     last_driven: Option<ActorReferenceId>,
     /// Road orientation before the current driver's spring offsets.
@@ -88,6 +106,8 @@ pub(super) struct VehicleDamageState {
     detached: Vec<DetachedPart>,
     wreck_meshes: HashSet<FrameReferenceId>,
     explosion_audio: VecDeque<[f32; 3]>,
+    /// One host police cue. Actor and world damage is already complete.
+    script_blast_near: bool,
 }
 
 fn live_frame(arena: &ModelArena, id: FrameReferenceId) -> Option<FrameKey> {
@@ -96,6 +116,13 @@ fn live_frame(arena: &ModelArena, id: FrameReferenceId) -> Option<FrameKey> {
 }
 
 impl VehicleDamageState {
+    fn queue_explosion_audio(&mut self, pos: [f32; 3]) {
+        if self.explosion_audio.len() == MAX_ACTIVE_EXPLOSIONS {
+            self.explosion_audio.pop_front();
+        }
+        self.explosion_audio.push_back(pos);
+    }
+
     fn vehicle(&self, key: FrameKey) -> Option<&Vehicle> {
         self.vehicles
             .iter()
@@ -114,6 +141,9 @@ impl VehicleDamageState {
                     condition: VehicleCondition::Running,
                     engine_pos: [0.0; 3],
                     dents: Vec::new(),
+                    hit_actor: None,
+                    hit_pending: false,
+                    wreck_actor: None,
                 });
                 self.vehicles.len() - 1
             });
@@ -226,11 +256,18 @@ impl MissionLoadSession {
             .in_car
             .and_then(|actor| self.resolve_live_actor_frame(actor))
             .map(|frame| self.arena.lookup_reference(frame));
-        if self.gameplay_tick.vehicle_damage.driver == current {
+        Self::sync_vehicle_gauges(&mut self.gameplay_tick, &mut self.arena, current);
+    }
+
+    pub(super) fn sync_vehicle_gauges(
+        gt: &mut GameplaySessionState,
+        arena: &mut ModelArena,
+        current: Option<FrameReferenceId>,
+    ) {
+        if gt.vehicle_damage.driver == current {
             return;
         }
-        self.restore_wheel_travel();
-        let gt = &mut self.gameplay_tick;
+        Self::restore_wheels_in_arena(gt, arena);
         let gauges = gt.gauges();
         if let Some(old) = gt.vehicle_damage.driver {
             gt.vehicle_damage.register(old).parked = Some(gauges);
@@ -255,8 +292,18 @@ impl MissionLoadSession {
     }
 
     pub(super) fn stop_disabled_vehicle(&mut self, actor: ActorReferenceId) {
-        self.restore_wheel_travel();
-        let gt = &mut self.gameplay_tick;
+        Self::stop_disabled_controls(&mut self.gameplay_tick, &mut self.arena);
+        self.game_inline.set_player_speed(0.0);
+        if let Some(loader) = &mut self.loader {
+            if let Ok(car) = loader.content.actors.world.car_mut(actor) {
+                let _ = car.set_gear(0);
+                let _ = car.disable_drive();
+            }
+        }
+    }
+
+    pub(super) fn stop_disabled_controls(gt: &mut GameplaySessionState, arena: &mut ModelArena) {
+        Self::restore_wheels_in_arena(gt, arena);
         gt.car_speed_mps = 0.0;
         gt.prev_car_speed_mps = 0.0;
         gt.car_rpm = 0.0;
@@ -264,12 +311,6 @@ impl MissionLoadSession {
         gt.car_steer_rad = 0.0;
         gt.vehicle_drive = VehicleDriveState::default();
         gt.punctured_wheel_spark_positions.clear();
-        self.game_inline.set_player_speed(0.0);
-        if let Some(loader) = &mut self.loader {
-            if let Ok(car) = loader.content.actors.world.car_mut(actor) {
-                let _ = car.set_gear(0);
-            }
-        }
     }
 
     /// Apply damage to a live, visible car only. Disabled vehicles cannot
@@ -307,7 +348,7 @@ impl MissionLoadSession {
         dt_ms: u32,
         player_pos: [f32; 3],
         events: &mut Vec<ExplosionEvent>,
-    ) {
+    ) -> Result<(), String> {
         self.tick_detached_parts(dt_ms);
         self.gameplay_tick
             .vehicle_damage
@@ -333,15 +374,16 @@ impl MissionLoadSession {
                 .ok()
                 .filter(|p| p.iter().all(|v| v.is_finite()))
                 .unwrap_or(car.engine_pos);
+            self.mark_host_wreck(frame)?;
             let event = self
                 .gameplay_tick
                 .grenade_explosions
                 .trigger_car_explosion(center);
-            self.blast_vehicle(frame, event, player_pos);
+            self.blast_vehicle(frame, event, player_pos)?;
             events.push(event);
         }
         if !events.is_empty() || !self.gameplay_tick.grenade_explosions.fire_zones.is_empty() {
-            self.damage_vehicles_in_fire(events, dt_ms);
+            self.damage_vehicles_in_fire(events, dt_ms)?;
         }
         let gauges = self.gameplay_tick.gauges();
         for index in 0..self.gameplay_tick.vehicle_damage.vehicles.len() {
@@ -374,27 +416,83 @@ impl MissionLoadSession {
                 self.cancel_lockpick();
             }
         }
+        Ok(())
     }
 
-    fn blast_vehicle(&mut self, frame: FrameKey, event: ExplosionEvent, player_pos: [f32; 3]) {
+    fn blast_vehicle(
+        &mut self,
+        frame: FrameKey,
+        event: ExplosionEvent,
+        player_pos: [f32; 3],
+    ) -> Result<(), String> {
         self.detach_explosion_parts(frame);
         self.mark_wreck_meshes(frame);
         let gt = &mut self.gameplay_tick;
-        let audio = &mut gt.vehicle_damage.explosion_audio;
-        if audio.len() == MAX_ACTIVE_EXPLOSIONS {
-            audio.pop_front();
-        }
-        audio.push_back(event.pos);
         let occupant = gt.vehicle_damage.driver == Some(self.arena.lookup_reference(frame));
+        gt.vehicle_damage.queue_explosion_audio(event.pos);
         let damage = if occupant {
             gt.combat.player_health.max(1)
         } else {
             blast_damage(event, player_pos).round() as i32
         };
-        if damage > 0 {
-            gt.combat.apply_player_damage(damage);
-        }
+        Self::apply_unrepresented_vehicle_targets(gt, event);
+        self.damage_host_player(damage)?;
+        Ok(())
+    }
 
+    /// The script bypasses the host fuse. Claim the wreck before Hit can
+    /// re-enter the same car and issue a second explosion. The original
+    /// CarExplosion arguments are verified at Game.exe RVAs 0x21eba-0x21f02
+    /// (mafia-re 2a0d9f5 game/vehicles/C_car.cpp:1890).
+    pub(super) fn begin_script_vehicle_blast(
+        &mut self,
+        root: FrameReferenceId,
+        center: [f32; 3],
+    ) -> Option<ExplosionEvent> {
+        let gt = &mut self.gameplay_tick;
+        let vehicle = gt.vehicle_damage.register(root);
+        if vehicle.condition == VehicleCondition::Wreck {
+            return None;
+        }
+        vehicle.condition = VehicleCondition::Wreck;
+        if let Some(parked) = &mut vehicle.parked {
+            parked.health = 0.0;
+        } else {
+            gt.combat.car_health = 0.0;
+        }
+        let event = gt.grenade_explosions.trigger_explosion(
+            center,
+            crate::vehicle_small_accessors::CAR_EXPLOSION_RANGE,
+            crate::vehicle_small_accessors::CAR_EXPLOSION_POWER,
+        );
+        gt.vehicle_damage.queue_explosion_audio(event.pos);
+        Some(event)
+    }
+
+    pub(super) fn finish_script_vehicle_parts(&mut self, frame: FrameKey, net_direct: bool) {
+        // mafia-re 2a0d9f5 game/vehicles/C_car.cpp:1933-1964. Game.exe
+        // RVA 0x22456 jumps past the wheel, glass and panel calls to 0x2287b.
+        if !net_direct {
+            self.detach_explosion_parts(frame);
+        }
+        self.mark_wreck_meshes(frame);
+    }
+
+    pub(super) fn apply_script_vehicle_host_reactions(
+        &mut self,
+        event: ExplosionEvent,
+        player_pos: [f32; 3],
+    ) {
+        Self::apply_unrepresented_vehicle_targets(&mut self.gameplay_tick, event);
+        let near = self.apply_host_explosion_reactions(event, player_pos);
+        self.gameplay_tick.vehicle_damage.script_blast_near |= near;
+    }
+
+    pub(super) fn take_script_blast_alert(&mut self) -> bool {
+        std::mem::take(&mut self.gameplay_tick.vehicle_damage.script_blast_near)
+    }
+
+    fn apply_unrepresented_vehicle_targets(gt: &mut GameplaySessionState, event: ExplosionEvent) {
         // The shared grenade event pass handles police, campaign enemies,
         // the councilman, mission cars and ambient props. Damage independent
         // shooters and non-mirrored targets exactly once here.
@@ -429,18 +527,22 @@ impl MissionLoadSession {
         }
         for target in &mut gt.combat_targets {
             if target.health <= 0
+                || target.radius_m <= 0.0
                 || (CHAPTER_ENEMY_TARGET_ID_BASE..HOSTILE_AI_TARGET_ID_END).contains(&target.id)
             {
                 continue;
             }
-            let pos = gt
+            // The common visibility-tested traffic pass owns these hits,
+            // including the defeated latch and the pedestrian animation.
+            if gt
                 .city_tick
                 .pedestrians
                 .iter()
-                .find(|ped| PEDESTRIAN_TARGET_ID_BASE.saturating_add(ped.frame.0) == target.id)
-                .map_or([target.pos_xz[0], event.pos[1], target.pos_xz[1]], |ped| {
-                    ped.pos
-                });
+                .any(|ped| PEDESTRIAN_TARGET_ID_BASE.saturating_add(ped.frame.0) == target.id)
+            {
+                continue;
+            }
+            let pos = [target.pos_xz[0], event.pos[1], target.pos_xz[1]];
             let damage = blast_damage(event, pos).round() as i32;
             target.health = target.health.saturating_sub(damage).max(0);
         }
@@ -456,11 +558,29 @@ fn blast_damage(event: ExplosionEvent, pos: [f32; 3]) -> f32 {
     }
 }
 
-/// A wall or vehicle between the muzzle and the intended endpoint.
+/// The first accepted contact between the muzzle and the intended endpoint.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct ShotObstruction {
     pub point: [f32; 3],
-    pub vehicle: Option<FrameKey>,
+    pub vehicle: Option<VehicleMeshHit>,
+    pub dynamic: Option<detector_hit::DynamicImpact>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum StrikeContact {
+    Cover {
+        hit: ShotObstruction,
+        direction: [f32; 3],
+    },
+    Human(human_target::HumanContact),
+}
+
+/// Keep the winning mesh as well as the car. A projectile that hits a
+/// window or a door must never spend the body zone's energy instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct VehicleMeshHit {
+    root: FrameReferenceId,
+    mesh: FrameReferenceId,
 }
 
 /// Read-only selection before combat can change health, kill credit or
@@ -471,8 +591,21 @@ pub(super) struct PlayerGunshot {
     pub end: [f32; 3],
     pub target_index: Option<usize>,
     pub chapter: Option<(usize, [f32; 2], f32)>,
-    pub vehicle: Option<FrameKey>,
+    pub human: Option<human_target::HumanContact>,
+    pub vehicle: Option<VehicleMeshHit>,
+    pub pending: Option<PendingTrace>,
     pub cars: Vec<FrameKey>,
+}
+
+// A live grid can acquire its first contact during the actor pass. Keep
+// the fired ray and penetration draw, never an index into a mutable list.
+pub(super) struct PendingTrace {
+    previous: Option<crate::actor_world::DetectorHit>,
+    reject_mask: u32,
+    intended: [f32; 3],
+    range_end: [f32; 3],
+    target_id: Option<u32>,
+    chapter: Option<(usize, [f32; 2], f32)>,
 }
 
 // Host segment/box test. Transform the finite shot into each visual's local
@@ -549,18 +682,18 @@ impl MissionLoadSession {
         aim_yaw: f32,
         range: f32,
         cone_rad: f32,
-    ) -> PlayerGunshot {
+    ) -> Result<PlayerGunshot, String> {
         let (sin_y, cos_y) = aim_yaw.sin_cos();
-        let aim_pitch = finite_or_zero(self.gameplay_tick.camera_pitch)
-            .clamp(CAMERA_PITCH_MIN, CAMERA_PITCH_MAX);
-        let (sin_p, cos_p) = aim_pitch.sin_cos();
-        let aim_dir = sanitize_direction([sin_y * cos_p, -sin_p, cos_y * cos_p]);
+        let (sight, aim_dir) = self.gameplay_tick.shooting_line(player_pos, aim_yaw);
         let right_xz = [cos_y, -sin_y];
-        let eye_y = if self.gameplay_tick.free_camera_anchor_active {
+        let mut eye_y = if self.gameplay_tick.free_camera_anchor_active {
             flush_pc24(self.gameplay_tick.free_camera_eye_height - 0.15)
         } else {
             1.45
         };
+        if self.gameplay_tick.crouching {
+            eye_y += CROUCH_CAMERA_Y_OFFSET_M;
+        }
         let fallback_muzzle = [
             flush_pc24(player_pos[0] + aim_dir[0] * 0.45 + right_xz[0] * 0.18),
             flush_pc24(player_pos[1] + eye_y + aim_dir[1] * 0.45),
@@ -588,6 +721,17 @@ impl MissionLoadSession {
             })
             .unwrap_or(fallback_muzzle);
 
+        let cars = self.live_vehicle_frames();
+        let limit = (Vec3::from_array(sight) + Vec3::from_array(aim_dir) * range).to_array();
+        let surface = self.sight_contact(&cars, sight, limit)?.unwrap_or(limit);
+        // A rendered barrel may penetrate thin cover. If the shoulder
+        // cannot reach its tip, start on the shooter's side of the wall.
+        let shoulder = [player_pos[0], player_pos[1] + eye_y, player_pos[2]];
+        let muzzle_pos = if self.sight_contact(&cars, shoulder, muzzle_pos)?.is_some() {
+            shoulder
+        } else {
+            muzzle_pos
+        };
         // Keep the existing horizontal aim assist, including chapter enemies
         // inside the weapon cone. Trace to that target's actual torso rather
         // than extending a second ray behind it by the muzzle offset.
@@ -610,12 +754,8 @@ impl MissionLoadSession {
                 targets.iter().position(|target| target.id == id)
             });
         }
-        let along_aim = |distance: f32| {
-            flush_vec3(std::array::from_fn(|i| {
-                muzzle_pos[i] + aim_dir[i] * distance
-            }))
-        };
-        let intended = if let Some(i) = target_index {
+        let muzzle = Vec3::from_array(muzzle_pos);
+        let mut intended = if let Some(i) = target_index {
             let target = targets[i];
             let [x, z] = target.pos_xz;
             let base = target
@@ -631,39 +771,211 @@ impl MissionLoadSession {
                 .map_or([x, player_pos[1], z], |s| s.pos);
             flush_vec3([x, self.query_ground_height(base) + 1.25, z])
         } else {
-            along_aim(range)
+            surface
         };
-        let cars = self.live_vehicle_frames();
-        let (end, vehicle) =
-            if let Some(hit) = self.first_shot_obstruction(&cars, muzzle_pos, intended) {
+        let visible_depth = Vec3::from_array(sight)
+            .distance(Vec3::from_array(surface))
+            .min(range);
+        let mut human =
+            self.aimed_mission_human(sight, aim_dir, visible_depth, human_target::Attack::Bullet);
+        if let Some(contact) = human {
+            let origin = Vec3::from_array(sight);
+            if target_index.is_none()
+                || Vec3::from_array(contact.point).distance_squared(origin)
+                    < Vec3::from_array(intended).distance_squared(origin)
+            {
                 target_index = None;
                 chapter = None;
-                (hit.point, hit.vehicle)
-            } else if target_index.is_some() {
-                (intended, None)
+                intended = contact.point;
             } else {
-                (along_aim(range.min(DEFAULT_PLAYER_TRACER_RANGE_M)), None)
-            };
-        PlayerGunshot {
+                human = None;
+            }
+        }
+        // Converge on the selected screen point, then trace from the
+        // hand. Extend a free shot past the contact to avoid losing a
+        // zero-width pane or detector to rounding at the endpoint.
+        let to_point = Vec3::from_array(intended) - muzzle;
+        let aim_dir = to_point
+            .try_normalize()
+            .map_or(aim_dir, |dir| dir.to_array());
+        let along_aim =
+            |distance: f32| flush_vec3((muzzle + Vec3::from_array(aim_dir) * distance).to_array());
+        if (target_index.is_none() && human.is_none()) || to_point.length_squared() > range * range
+        {
+            human = None;
+            chapter = None;
+            target_index = None;
+            intended = along_aim(range);
+        }
+        let reject_mask = self.shot_reject_mask(muzzle_pos, intended);
+        let obstruction = self.shot_cover(&cars, muzzle_pos, intended, reject_mask, None)?;
+        let mut shot = PlayerGunshot {
             muzzle: muzzle_pos,
             aim_dir,
-            end,
-            target_index,
-            chapter,
-            vehicle,
-            cars,
+            end: along_aim(range.min(DEFAULT_PLAYER_TRACER_RANGE_M)),
+            target_index: None,
+            chapter: None,
+            human: None,
+            vehicle: None,
+            pending: None,
+            cars: Vec::new(),
+        };
+        // TickShoot runs after AI (mafia-re 2a0d9f5 game/mission/game.cpp:1987-2111,
+        // GAME 0x5a5604, 0x5a5a47; REA
+        // ev_4781bf42f258bc711157bba65859fd7e3717d52dbe5617683ae7f7659b410dd1).
+        // An initially clear path, a human or even a wall can acquire closer
+        // cover. The preliminary contact only guards against a reused wait.
+        if self.collision.dynamic_grid().is_some() {
+            shot.pending = Some(PendingTrace {
+                previous: obstruction.and_then(|hit| hit.dynamic?.detector()),
+                reject_mask,
+                intended,
+                range_end: along_aim(range),
+                target_id: target_index.map(|i| self.gameplay_tick.combat_targets[i].id),
+                chapter,
+            });
+        } else {
+            shot.cars = cars;
+            if let Some(hit) = obstruction {
+                shot.end = hit.point;
+                shot.vehicle = hit.vehicle;
+            } else if target_index.is_some() || human.is_some() {
+                shot.end = intended;
+                shot.target_index = target_index;
+                shot.chapter = chapter;
+                shot.human = human;
+            }
         }
+        Ok(shot)
     }
 
+    pub(super) fn refresh_player_gunshot(
+        &mut self,
+        shot: &mut PlayerGunshot,
+    ) -> Result<Option<detector_hit::DynamicImpact>, String> {
+        let trace = shot.pending.take().ok_or("shot already resolved")?;
+        let target_index = trace.target_id.and_then(|id| {
+            self.gameplay_tick
+                .combat_targets
+                .iter()
+                .position(|t| t.id == id && t.health > 0)
+        });
+        let intended = if target_index.is_some() {
+            trace.intended
+        } else {
+            trace.range_end
+        };
+        let origin = Vec3::from_array(shot.muzzle);
+        let ray = Vec3::from_array(intended) - origin;
+        let human = self.aimed_mission_human(
+            shot.muzzle,
+            ray.to_array(),
+            ray.length(),
+            human_target::Attack::Bullet,
+        );
+        // A body fallback can name an off-axis torso centre. It limits the
+        // depth of the shot, but must never bend it around intervening cover.
+        let limit = human.map_or(intended, |contact| {
+            let depth = (Vec3::from_array(contact.point) - origin).dot(ray) / ray.length_squared();
+            (origin + ray * depth.clamp(0.0, 1.0)).to_array()
+        });
+        shot.cars = self.live_vehicle_frames();
+        if let Some(hit) = self.shot_cover(
+            &shot.cars,
+            shot.muzzle,
+            limit,
+            trace.reject_mask,
+            trace.previous,
+        )? {
+            shot.end = hit.point;
+            shot.vehicle = hit.vehicle;
+            return Ok(hit.dynamic);
+        }
+        if let Some(contact) = human {
+            shot.human = Some(contact);
+            shot.end = contact.point;
+        } else if target_index.is_some() {
+            shot.target_index = target_index;
+            shot.chapter = trace.chapter;
+            shot.end = intended;
+        }
+        Ok(None)
+    }
+
+    #[cfg(test)]
     pub(super) fn first_shot_obstruction(
         &mut self,
         cars: &[FrameKey],
         start: [f32; 3],
         end: [f32; 3],
     ) -> Option<ShotObstruction> {
-        let mut nearest = self
-            .raycast_static_fraction(start, end)
-            .map(|t| (None, t.clamp(0.0, 1.0)));
+        self.checked_shot_obstruction(cars, start, end).unwrap()
+    }
+
+    pub(super) fn checked_shot_obstruction(
+        &mut self,
+        cars: &[FrameKey],
+        start: [f32; 3],
+        end: [f32; 3],
+    ) -> Result<Option<ShotObstruction>, String> {
+        let mask = self.shot_reject_mask(start, end);
+        self.shot_cover(cars, start, end, mask, None)
+    }
+
+    fn shot_cover(
+        &mut self,
+        cars: &[FrameKey],
+        start: [f32; 3],
+        end: [f32; 3],
+        reject_mask: u32,
+        previous: Option<crate::actor_world::DetectorHit>,
+    ) -> Result<Option<ShotObstruction>, String> {
+        let obstruction = self.first_attack_obstruction(cars, start, end, reject_mask);
+        let reachable = obstruction.map_or(end, |hit| hit.point);
+        if let Some((impact, point)) =
+            self.dynamic_attack_contact(start, reachable, human_target::Attack::Bullet, previous)?
+        {
+            return Ok(Some(ShotObstruction {
+                point,
+                vehicle: None,
+                dynamic: Some(impact),
+            }));
+        }
+        Ok(obstruction)
+    }
+
+    fn shot_reject_mask(&mut self, start: [f32; 3], end: [f32; 3]) -> u32 {
+        // mafia-re 2a0d9f5 game/mission/game.cpp:2815-2837 and
+        // game/collision/g_c_line.cpp:772-786. Vertical and unloaded
+        // queries draw nothing. A horizontal bullet draws once for the
+        // entire segment, even when it meets several permeable obstacles.
+        // The host still uses TestLineV for static grid traversal.
+        use crate::collision_queries::{COLF2_SHOT_PASS, COLF2_SHOT_PASS_HALF, MRG_ZERO};
+        let horizontal = (end[0] - start[0]).abs() + (end[2] - start[2]).abs();
+        let mut mask = COLF2_SHOT_PASS | COLF2_SHOT_PASS_HALF;
+        if horizontal >= MRG_ZERO && self.collision.loaded_level() {
+            let draw = self
+                .game_inline
+                .random_source()
+                .next_raw()
+                .expect("the session owns the game random stream");
+            if draw & 8 != 0 {
+                mask ^= COLF2_SHOT_PASS_HALF;
+            }
+        }
+        mask
+    }
+
+    fn first_attack_obstruction(
+        &mut self,
+        cars: &[FrameKey],
+        start: [f32; 3],
+        end: [f32; 3],
+        reject_mask: u32,
+    ) -> Option<ShotObstruction> {
+        let mut nearest =
+            raycast_static_fraction_in_collision(&self.collision, start, end, reject_mask)
+                .map(|t| (None, t.clamp(0.0, 1.0)));
         for &root in cars {
             if !self.arena.graph.frame_is_on(root).unwrap_or(false) {
                 continue;
@@ -687,7 +999,11 @@ impl MissionLoadSession {
                     bounds.bbox,
                 ) {
                     if nearest.is_none_or(|(_, best)| t < best) {
-                        nearest = Some((Some(root), t));
+                        let hit = VehicleMeshHit {
+                            root: self.arena.lookup_reference(root),
+                            mesh: self.arena.lookup_reference(mesh),
+                        };
+                        nearest = Some((Some(hit), t));
                     }
                 }
             }
@@ -698,25 +1014,62 @@ impl MissionLoadSession {
                 .lerp(Vec3::from_array(end), fraction)
                 .to_array(),
             vehicle,
+            dynamic: None,
         })
     }
 
     pub(super) fn damage_vehicle_on_shot(
         &mut self,
-        root: FrameKey,
+        hit: VehicleMeshHit,
         start: [f32; 3],
         point: [f32; 3],
         damage: f32,
-    ) {
-        self.damage_vehicle(root, damage);
+    ) -> Result<(), String> {
+        let (root, mesh) = hit.resolve(&self.arena)?;
+        if self.apply_live_vehicle_hit(
+            root,
+            VehicleImpact::Shot {
+                mesh,
+                power: damage,
+            },
+        )? {
+            self.damage_vehicle(root, damage);
+        }
         self.emit_crash_metal_sparks(
             point,
             (Vec3::from_array(start) - Vec3::from_array(point)).to_array(),
             3,
         );
+        Ok(())
     }
 
-    fn damage_vehicles_in_fire(&mut self, events: &[ExplosionEvent], dt_ms: u32) {
+    /// NewExplosion already performed its 3D range and visibility checks.
+    /// Apply exactly one accepted hit to the live vehicle and its host fuse.
+    pub(super) fn damage_vehicle_from_explosion(
+        &mut self,
+        frame: FrameKey,
+        origin: [f32; 3],
+        power: f32,
+    ) -> Result<(), String> {
+        let pos = self
+            .arena
+            .frame_world_position(frame)
+            .map_err(|error| format!("EXPLOSION car position: {error:?}"))?;
+        let delta = std::array::from_fn(|i| pos[i] - origin[i]);
+        if power.is_finite()
+            && power > 0.0
+            && self.apply_live_vehicle_hit(frame, VehicleImpact::Blast { delta, power })?
+        {
+            self.damage_vehicle(frame, power);
+        }
+        Ok(())
+    }
+
+    fn damage_vehicles_in_fire(
+        &mut self,
+        events: &[ExplosionEvent],
+        dt_ms: u32,
+    ) -> Result<(), String> {
         for frame in self.live_vehicle_frames() {
             if self.gameplay_tick.vehicle_disabled(frame) {
                 continue;
@@ -724,24 +1077,72 @@ impl MissionLoadSession {
             let Ok(pos) = self.arena.frame_world_position(frame) else {
                 continue;
             };
-            let blast: f32 = events.iter().map(|&ev| blast_damage(ev, pos)).sum();
-            let fire: f32 = self
-                .gameplay_tick
-                .grenade_explosions
-                .fire_zones
-                .iter()
-                .filter(|zone| {
-                    zone.remaining_ms > 0
-                        && Vec3::from_array(zone.pos).distance(Vec3::from_array(pos))
-                            < zone.radius_m
-                })
-                .map(|zone| zone.damage_dps * dt_ms as f32 * 0.001)
-                .sum();
+            // M45 uses a total for its fuse. The live owner applies every
+            // event in sequence, with its own gates and rounding.
+            let mut blast = 0.0;
+            for &event in events {
+                let power = blast_damage(event, pos);
+                if power > 0.0 && power.is_finite() {
+                    let hit = if event.is_fire {
+                        VehicleImpact::Fire { power }
+                    } else {
+                        let delta = std::array::from_fn(|i| pos[i] - event.pos[i]);
+                        VehicleImpact::Blast { delta, power }
+                    };
+                    if self.apply_live_vehicle_hit(frame, hit)? {
+                        blast += power;
+                    }
+                }
+            }
+            let mut fire = 0.0;
+            for i in 0..self.gameplay_tick.grenade_explosions.fire_zones.len() {
+                let zone = &self.gameplay_tick.grenade_explosions.fire_zones[i];
+                if zone.remaining_ms > 0
+                    && Vec3::from_array(zone.pos).distance(Vec3::from_array(pos)) < zone.radius_m
+                {
+                    let power = zone.damage_dps * dt_ms as f32 * 0.001;
+                    if power > 0.0
+                        && power.is_finite()
+                        && self.apply_live_vehicle_hit(frame, VehicleImpact::Fire { power })?
+                    {
+                        fire += power;
+                    }
+                }
+            }
             self.damage_vehicle(frame, blast + fire);
         }
+        Ok(())
     }
 
-    pub(super) fn damage_vehicle_at_impact(&mut self, contact: VehicleContact, speed_drop: f32) {
+    pub(super) fn damage_vehicles_on_contact(
+        &mut self,
+        speed_loss: f32,
+        contact: Option<VehicleContact>,
+    ) -> Result<(), String> {
+        let Some(driver) = self
+            .gameplay_tick
+            .in_car
+            .and_then(|car| self.resolve_live_actor_frame(car))
+        else {
+            return Ok(());
+        };
+        if let Some(car) = contact.filter(|c| c.frame != driver && c.speed_loss_mps > 0.0) {
+            if !self.claim_vehicle_contact(driver, car.frame) {
+                return Ok(());
+            }
+        }
+        self.apply_live_vehicle_hit(driver, VehicleImpact::Collision { speed_loss })?;
+        if let Some(contact) = contact.filter(|contact| contact.frame != driver) {
+            self.damage_vehicle_at_impact(contact, speed_loss)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn damage_vehicle_at_impact(
+        &mut self,
+        contact: VehicleContact,
+        speed_drop: f32,
+    ) -> Result<(), String> {
         // Never forward a wall's speed loss to a car we only brushed.
         // A disabled car still blocks the player, but cannot take another
         // car's place as the recipient of a second crash or a fresh fuse.
@@ -752,13 +1153,21 @@ impl MissionLoadSession {
             || !self.arena.graph.frame_is_on(frame).unwrap_or(false)
             || self.gameplay_tick.vehicle_disabled(frame)
         {
-            return;
+            return Ok(());
         }
         let loss = speed_drop.min(contact.speed_loss_mps);
+        // The vehicle's own mass and minimum force gate the live loss.
+        // The 3.5 m/s threshold belongs only to M45's fuse and debris.
+        if loss <= 0.0
+            || !self.apply_live_vehicle_hit(frame, VehicleImpact::Collision { speed_loss: loss })?
+        {
+            return Ok(());
+        }
         if loss > 3.5 {
             self.damage_vehicle(frame, (loss * 3.2).clamp(4.0, 28.0));
             self.detach_crash_parts(frame, contact.point, loss);
         }
+        Ok(())
     }
 
     pub(super) fn is_vehicle_glass(&self, key: FrameKey) -> bool {
@@ -1023,6 +1432,36 @@ impl MissionLoadSession {
         );
     }
 
+    /// DestroyCar can retire a parked model during play. Clear per-vehicle
+    /// host references while its generation is still live. Already triggered
+    /// blasts retain their independent effects.
+    pub(in crate::mission_load_session) fn forget_removed_vehicle(
+        &mut self,
+        actor: ActorReferenceId,
+        frame: FrameKey,
+    ) {
+        if self
+            .gameplay_tick
+            .lockpick
+            .is_some_and(|pick| pick.car_actor == actor)
+        {
+            self.cancel_lockpick();
+        }
+        let root = self.arena.lookup_reference(frame);
+        let gt = &mut self.gameplay_tick;
+        if gt.vehicle_damage.driver == Some(root) {
+            Self::sync_vehicle_gauges(gt, &mut self.arena, None);
+        }
+        if gt.vehicle_damage.last_driven == Some(actor) {
+            gt.vehicle_damage.last_driven = None;
+        }
+        gt.unlocked_cars.retain(|&id| id != actor);
+        gt.vehicle_damage
+            .contacts
+            .retain(|&(a, b)| a != root && b != root);
+        self.release_roadblock_damage(ModelKey(frame));
+    }
+
     /// Dedicated roadblocks can be dismissed while the city and the player's
     /// damage state stay live. Close owns all members, including loose parts
     /// linked to the sector. Drop only this model's references before Close.
@@ -1155,15 +1594,18 @@ impl MissionLoadSession {
     }
 
     fn restore_wheel_travel(&mut self) {
-        let gt = &mut self.gameplay_tick;
+        Self::restore_wheels_in_arena(&mut self.gameplay_tick, &mut self.arena);
+    }
+
+    fn restore_wheels_in_arena(gt: &mut GameplaySessionState, arena: &mut ModelArena) {
         if let Some(dir) = gt.vehicle_damage.resting_direction.take() {
             if let Some(root) = gt
                 .vehicle_damage
                 .driver
-                .and_then(|id| live_frame(&self.arena, id))
+                .and_then(|id| live_frame(arena, id))
             {
-                let _ = self.arena.set_frame_direction(root, dir, 0.0);
-                let _ = self.arena.update_frame(root);
+                let _ = arena.set_frame_direction(root, dir, 0.0);
+                let _ = arena.update_frame(root);
             }
         }
         for rest in gt.vehicle_damage.wheels.drain(..) {
@@ -1175,7 +1617,7 @@ impl MissionLoadSession {
             {
                 continue;
             }
-            let Some(key) = live_frame(&self.arena, rest.frame) else {
+            let Some(key) = live_frame(arena, rest.frame) else {
                 continue;
             };
             let mut local = rest.local;
@@ -1186,8 +1628,8 @@ impl MissionLoadSession {
             {
                 local.elements[13] += PUNCTURED_WHEEL_TUCK_Y_M;
             }
-            let _ = self.arena.graph.set_frame_local_matrix(key, local);
-            let _ = self.arena.update_frame(key);
+            let _ = arena.graph.set_frame_local_matrix(key, local);
+            let _ = arena.update_frame(key);
         }
     }
 
@@ -1223,7 +1665,8 @@ impl MissionLoadSession {
         }
     }
 
-    pub(super) fn restore_vehicle_damage(&mut self) {
+    pub(super) fn restore_vehicle_damage(&mut self) -> Result<(), String> {
+        self.restore_hit_owners()?;
         self.restore_wheel_travel();
         let state = std::mem::take(&mut self.gameplay_tick.vehicle_damage);
         for part in state.detached.into_iter().rev() {
@@ -1240,6 +1683,7 @@ impl MissionLoadSession {
         }
         self.gameplay_tick.set_gauges(Vitals::default());
         self.gameplay_tick.engine_smoke_alpha = 0.0;
+        Ok(())
     }
 }
 
@@ -1456,7 +1900,18 @@ impl MissionLoadSession {
                 frame_name: actor_frame_name(&self.arena, frame).to_vec(),
                 model_name: self.vehicle_model_name(frame, actor).to_vec(),
                 tracked: actor.is_some() && tracked == actor,
-                unlocked: actor.is_some_and(|id| gt.unlocked_cars.contains(&id)),
+                // Forced boarding records a driven car too. It must not turn
+                // an outstanding theft requirement into a completed theft.
+                unlocked: actor.is_some_and(|id| {
+                    gt.unlocked_cars.contains(&id)
+                        && (!matches!(slot, BinaryVehicleSlot::Traffic(_))
+                            || self
+                                .loader
+                                .as_ref()
+                                .and_then(|loader| loader.content.actors.world.car(id).ok())
+                                .and_then(|car| car.must_steal())
+                                == Some(false))
+                }),
                 pos,
                 yaw,
                 health: vitals.health,
@@ -1513,7 +1968,7 @@ impl MissionLoadSession {
         &mut self,
         saved_cars: &[BinaryVehicleDamage],
         sector: Option<FrameKey>,
-    ) {
+    ) -> Result<(), String> {
         for saved in saved_cars {
             let BinaryVehicleSlot::Traffic(index) = saved.slot else {
                 continue;
@@ -1524,6 +1979,12 @@ impl MissionLoadSession {
             let Some((actor, frame)) = self.resolve_saved_vehicle(saved) else {
                 continue;
             };
+            // A commandeered slot skips the city's first deployment. Apply
+            // its one-shot entry transition after validating the saved model.
+            let commandeered = actor.filter(|_| saved.tracked || saved.unlocked);
+            if let Some(actor) = commandeered {
+                self.materialize_pooled_car_entry(actor, saved.unlocked)?;
+            }
             let city = &mut self.gameplay_tick.city_tick;
             city_tick::save_frame_state_once(&self.arena, &mut city.saved_frames, frame);
             if let Some(parent) = sector.filter(|_| {
@@ -1535,7 +1996,7 @@ impl MissionLoadSession {
             }
             let _ = self.arena.set_frame_on(frame, 1);
             let _ = self.arena.update_frame(frame);
-            if let Some(actor) = actor.filter(|_| saved.tracked || saved.unlocked) {
+            if let Some(actor) = commandeered {
                 city.traffic_cars.retain(|v| v.frame != frame);
                 let entry = (index as usize, actor, frame);
                 if !city.commandeered_traffic_cars.contains(&entry) {
@@ -1547,9 +2008,13 @@ impl MissionLoadSession {
                 active.speed_mps = 0.0;
             }
         }
+        Ok(())
     }
 
-    pub(super) fn apply_saved_vehicle_damage(&mut self, snapshot: &BinarySaveSnapshot) {
+    pub(super) fn apply_saved_vehicle_damage(
+        &mut self,
+        snapshot: &BinarySaveSnapshot,
+    ) -> Result<(), String> {
         self.sync_driven_vehicle();
         if !snapshot.extensions.vehicles.is_empty() {
             self.gameplay_tick.unlocked_cars.clear();
@@ -1652,6 +2117,7 @@ impl MissionLoadSession {
                 }
             }
             if saved.condition == VehicleCondition::Wreck {
+                self.mark_host_wreck(frame)?;
                 self.mark_wreck_meshes(frame);
             }
             if driven && saved.condition != VehicleCondition::Running {
@@ -1675,6 +2141,7 @@ impl MissionLoadSession {
                     if vitals.health <= 0.0 {
                         if snapshot.player.health <= 0 {
                             car.condition = VehicleCondition::Wreck;
+                            self.mark_host_wreck(frame)?;
                             self.mark_wreck_meshes(frame);
                         } else {
                             car.condition = VehicleCondition::Burning {
@@ -1688,6 +2155,7 @@ impl MissionLoadSession {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -1814,7 +2282,7 @@ mod tests {
             }
         }
         fn round_trip(&self) -> BinarySaveSnapshot {
-            let snapshot = self.session.capture_binary_save_snapshot("mise01", &[]);
+            let snapshot = self.session.capture_binary_save_snapshot("", &[]);
             crate::binary_savegame::save_binary_slot(&self.fixture.0, 0, "Test", 1, &snapshot)
                 .unwrap();
             let saved = crate::binary_savegame::load_binary_slot(&self.fixture.0, 0, 1).unwrap();
@@ -1830,6 +2298,80 @@ mod tests {
                 MissionOwnedCounts::default()
             );
         }
+    }
+
+    #[test]
+    fn bullet_filters_are_distinct_from_sight_and_melee_and_draw_once() {
+        use crate::collision_queries::{
+            COLF2_PLAYER_ONLY, COLF2_SEE_THROUGH, COLF2_SHOT_PASS, COLF2_SHOT_PASS_HALF,
+        };
+        use crate::mission_load_session::collision_response::filtered_wall;
+        let mut road = road("shot-pass");
+        let s = &mut road.session;
+        let start = [0.0, 1.0, 1.0];
+        let end = [0.0, 1.0, 9.0];
+        let mut expected = crate::game_housekeeping::GameRandom::default();
+        expected.seed(1);
+        s.game_inline.seed_random(1);
+        s.collision = filtered_wall(COLF2_PLAYER_ONLY | COLF2_SEE_THROUGH | COLF2_SHOT_PASS);
+        assert!(s.first_attack_obstruction(&[], start, end, 0).is_some());
+        assert!(pursuit::visible(&s.collision, start, end));
+        assert!(s
+            .first_shot_obstruction(&[], start, [0.0, 3.0, 1.0])
+            .is_none());
+        assert_eq!(s.game_inline.random_state(), expected.state());
+        assert!(s.first_shot_obstruction(&[], start, end).is_none());
+        expected.source().next_raw().unwrap();
+        assert_eq!(s.game_inline.random_state(), expected.state());
+        s.collision = filtered_wall(COLF2_SHOT_PASS_HALF);
+        assert!(!pursuit::visible(&s.collision, start, end));
+        let mut blocked = 0;
+        for _ in 0..16 {
+            let hit = s.first_shot_obstruction(&[], start, end).is_some();
+            assert_eq!(hit, expected.source().next_raw().unwrap() & 8 != 0);
+            assert_eq!(s.game_inline.random_state(), expected.state());
+            blocked += usize::from(hit);
+        }
+        assert!((1..16).contains(&blocked));
+        road.finish();
+    }
+
+    #[test]
+    fn script_vehicle_explosion_only_throws_parts_from_the_local_car() {
+        let mut r = road("vehicle-blast-parts");
+        let s = &mut r.session;
+        let direct_hood = find_test_child(&s.arena, r.car_a, b"HOOD");
+        let local_hood = find_test_child(&s.arena, r.car_b, b"HOOD");
+        for (car, net_direct) in [(r.a, true), (r.b, false)] {
+            s.loader
+                .as_mut()
+                .unwrap()
+                .content
+                .actors
+                .world
+                .state_mut_inner(car)
+                .unwrap()
+                .set_net_direct(net_direct);
+            s.with_human_hit_state(|session, state, report| {
+                session.script_car_explosion(state, report, car)
+            })
+            .unwrap();
+            assert_eq!(s.take_script_blast_alert(), !net_direct);
+        }
+        assert_eq!(s.arena.links(direct_hood).unwrap().parent, Some(r.car_a));
+        assert_ne!(s.arena.links(local_hood).unwrap().parent, Some(r.car_b));
+        let mut events = Vec::new();
+        s.tick_vehicle_damage(16, s.game_inline.player_pos(), &mut events)
+            .unwrap();
+        assert!(events.is_empty());
+        assert_eq!(
+            s.gameplay_tick.grenade_explosions.explosions[1].pos,
+            s.arena.frame_world_position(r.car_b).unwrap()
+        );
+        assert_eq!(s.arena.links(direct_hood).unwrap().parent, Some(r.car_a));
+        assert_ne!(s.arena.links(local_hood).unwrap().parent, Some(r.car_b));
+        assert_eq!(s.gameplay_tick.grenade_explosions.explosions.len(), 2);
+        r.finish();
     }
 
     #[test]
@@ -1915,6 +2457,18 @@ mod tests {
         road.session.damage_vehicle(road.car_a, 100.0);
         road.advance(16);
         road.advance(VEHICLE_ESCAPE_MS);
+        let dead = |s: &MissionLoadSession, actor| {
+            s.loader
+                .as_ref()
+                .unwrap()
+                .content
+                .actors
+                .world
+                .actor_dead(actor)
+                .unwrap()
+        };
+        assert!(dead(&road.session, road.a));
+        assert!(!dead(&road.session, road.b));
         let soot = colors(&mut road.session);
         assert_eq!(soot[1], pristine[1]);
         for i in 0..3 {
@@ -1923,6 +2477,7 @@ mod tests {
         assert_eq!(soot[0][3], pristine[0][3]);
         assert_eq!(colors(&mut road.session), soot);
         road.session.apply_binary_save_snapshot(&save).unwrap();
+        assert!(!dead(&road.session, road.a));
         assert_eq!(colors(&mut road.session), pristine);
         road.finish();
     }
@@ -2301,7 +2856,7 @@ mod tests {
             point: [0.0, 0.6, 16.0],
             speed_loss_mps: 5.0,
         };
-        s.damage_vehicle_at_impact(hit, 14.0);
+        s.damage_vehicle_at_impact(hit, 14.0).unwrap();
         assert_eq!(s.gameplay_tick.vehicle_health(road.car_a), 100.0);
         assert_eq!(s.gameplay_tick.vehicle_health(road.car_b), 84.0);
         // A simultaneous wall strike must not turn a scrape into car damage.
@@ -2311,12 +2866,14 @@ mod tests {
                 ..hit
             },
             12.0,
-        );
+        )
+        .unwrap();
         assert_eq!(s.gameplay_tick.vehicle_health(road.car_b), 84.0);
         let frame = s.arena.create_dummy_frame().unwrap();
         s.arena.set_frame_on(frame, 1).unwrap();
         s.arena.release(frame).unwrap();
-        s.damage_vehicle_at_impact(VehicleContact { frame, ..hit }, 20.0);
+        s.damage_vehicle_at_impact(VehicleContact { frame, ..hit }, 20.0)
+            .unwrap();
         assert!(s.gameplay_tick.vehicle_damage.vehicle(frame).is_none());
         assert!(s
             .first_shot_obstruction(&[frame], [0.0; 3], [0.0, 0.0, 20.0])
@@ -2509,8 +3066,10 @@ mod tests {
             let start = [0.0, 0.65, 0.0];
             let hit = session.first_shot_obstruction(&cars, start, [0.0, 0.65, end_z])?;
             let frame = hit.vehicle?;
-            session.damage_vehicle_on_shot(frame, start, hit.point, 12.0);
-            Some(frame)
+            session
+                .damage_vehicle_on_shot(frame, start, hit.point, 12.0)
+                .unwrap();
+            Some(frame.root())
         };
         assert_eq!(shot(&mut road.session, 0.25), None);
         assert_eq!(shot(&mut road.session, 28.0), Some(road.car_a));
@@ -2522,14 +3081,18 @@ mod tests {
             power: 150.0,
             is_fire: false,
         }];
-        road.session.tick_vehicle_damage(83, [0.0; 3], &mut events);
+        road.session
+            .tick_vehicle_damage(83, [0.0; 3], &mut events)
+            .unwrap();
         assert_eq!(
             road.session.gameplay_tick.vehicle_condition(road.car_a),
             VehicleCondition::Burning {
                 remaining_ms: 5_000
             }
         );
-        road.session.tick_vehicle_damage(83, [0.0; 3], &mut events);
+        road.session
+            .tick_vehicle_damage(83, [0.0; 3], &mut events)
+            .unwrap();
         assert_eq!(
             road.session.gameplay_tick.vehicle_condition(road.car_a),
             VehicleCondition::Burning {

@@ -49,6 +49,7 @@ use crate::rmorf::{RmorfVisualBackend, RmorfVisualHandle};
 use crate::scene_ownership::{SceneKey, SectorKey};
 use crate::script_scheduler::{ActorReferenceId, FrameReferenceId};
 use crate::session_hud_overlay::PoliceAlertKind;
+use crate::session_vehicle_audio_bridge::speech::{Speaker, SpeechOwner, SpeechPlayback};
 use crate::session_vehicle_audio_bridge::{
     chassis_direction_and_roll, collect_car_wheel_frames, release_gameplay_audio_bridge,
     step_vehicle_drive, sync_gameplay_audio, wheel_local_rotation_quat, AudioCueInput,
@@ -57,14 +58,57 @@ use crate::session_vehicle_audio_bridge::{
 use crate::visual_resources::MeshLevelKey;
 use crate::weapon_models;
 
+#[path = "session_game_tick/cutscene.rs"]
+mod cutscene;
+#[path = "session_game_tick/dead_body.rs"]
+mod dead_body;
 #[path = "session_game_tick/destruction.rs"]
 mod destruction;
+#[path = "session_game_tick/detector.rs"]
+mod detector;
+#[path = "session_game_tick/detector_hit.rs"]
+mod detector_hit;
+#[path = "session_game_tick/gunshot.rs"]
+mod gunshot;
+#[path = "session_game_tick/human_animation.rs"]
+mod human_animation;
+#[path = "session_game_tick/human_damage.rs"]
+pub(super) mod human_damage;
+#[path = "session_game_tick/human_target.rs"]
+mod human_target;
+#[path = "session_game_tick/navigation.rs"]
+mod navigation;
+#[path = "session_game_tick/player_inventory.rs"]
+mod player_inventory;
 #[path = "session_game_tick/pursuit.rs"]
 mod pursuit;
 #[path = "session_game_tick/race.rs"]
 mod race;
+#[path = "session_game_tick/script_actions.rs"]
+pub(super) mod script_actions;
+#[path = "session_game_tick/script_explosion.rs"]
+mod script_explosion;
+#[path = "session_game_tick/script_race.rs"]
+mod script_race;
+#[path = "session_game_tick/script_stacks.rs"]
+mod script_stacks;
+#[path = "session_game_tick/script_vehicle.rs"]
+pub(super) mod script_vehicle;
+#[path = "session_game_tick/speech.rs"]
+mod speech;
+#[cfg(test)]
+#[path = "session_game_tick/speech_tests.rs"]
+mod speech_tests;
+#[path = "session_game_tick/throwable_collision.rs"]
+mod throwable_collision;
+#[path = "session_game_tick/tram_collisions.rs"]
+mod tram_collisions;
+#[path = "session_game_tick/transition.rs"]
+pub(super) mod transition;
 #[path = "session_game_tick/vehicle_spawn.rs"]
 mod vehicle_spawn;
+#[path = "session_game_tick/weapon_visual.rs"]
+mod weapon_visual;
 
 /// `ENUMF_ALL` (`I3d_common.h:229`).
 const ENUMF_ALL: u32 = 0xffff;
@@ -99,7 +143,6 @@ const DROPPED_WEAPON_USE_DIST_M: f32 = 2.2;
 const DOOR_INTERACT_MAX_DIST_M: f32 = 2.4;
 const TRAM_BOARD_MAX_DIST_M: f32 = 4.5;
 const TRAM_EXIT_RIGHT_OFFSET_M: f32 = 2.2;
-const LOCKPICK_DURATION_MS: u32 = 2_200;
 const MAX_DROPPED_WEAPONS: usize = 16;
 const HOSTILE_FIRE_ANIM_DURATION_MS: u32 = 260;
 const HOSTILE_HIT_ANIM_DURATION_MS: u32 = 450;
@@ -278,11 +321,11 @@ pub struct GlassShardParticle {
     pub lifetime_ms: u32,
 }
 
-/// Deterministic hostile AI IDs for dedicated-mission guards.
-const MORELLO_GUARD_HOSTILE_ID: u32 = 101;
+/// Stable host combat ID for the remaining steamship controller.
 const PARNIK_GUARD_HOSTILE_ID: u32 = 102;
 /// Combat target ID namespace boundaries shared across hitscan, melee, and sync.
 const PEDESTRIAN_TARGET_ID_BASE: u32 = 1_000;
+const PEDESTRIAN_TARGET_RADIUS_M: f32 = 1.0;
 const CHAPTER_ENEMY_TARGET_ID_BASE: u32 = 100_000;
 const HOSTILE_AI_TARGET_ID_BASE: u32 = 200_000;
 const HOSTILE_AI_TARGET_ID_END: u32 = 1_000_000;
@@ -302,8 +345,10 @@ pub struct WeaponSlotState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LiveWeaponInventory {
     pub slots: [WeaponSlotState; 6],
-    /// Currently selected slot index (`0` = Colt 1911, `1` = Thompson 1928,
-    /// `2` = Pump Shotgun, `3` = Baseball Bat, `4` = Molotov, `5` = Frag Grenade).
+    /// Exact carried items backing the six shortcuts when the VM owns them.
+    /// The standalone host inventory has no actor items.
+    pub inventory_items: [Option<u16>; 6],
+    /// Selected family (pistol, long gun, shotgun, melee, Molotov, grenade).
     pub active_slot: usize,
     /// `true` when holstered (`POUZDRO`), `false` when drawn.
     pub holstered: bool,
@@ -312,6 +357,7 @@ pub struct LiveWeaponInventory {
 impl Default for LiveWeaponInventory {
     fn default() -> Self {
         Self {
+            inventory_items: [None; 6],
             slots: [
                 WeaponSlotState {
                     label: "COLT 1911",
@@ -469,6 +515,8 @@ impl LiveWeaponInventory {
 #[derive(Clone, Debug, PartialEq)]
 pub struct HostileVisualBinding {
     pub hostile_id: u32,
+    /// Only a borrowed scene model has a human whose ChangeAnim slots apply.
+    pub actor: Option<ActorReferenceId>,
     pub frame: FrameKey,
     pub owned_model: Option<ModelKey>,
     pub blender: HumanAnimBlender,
@@ -486,6 +534,7 @@ pub struct HostileVisualBinding {
 /// Active vehicle lockpicking progress (`INDF_THIEF` / `KradeniAuta01.i3d`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LockpickState {
+    pub player_actor: ActorReferenceId,
     pub car_actor: ActorReferenceId,
     pub car_frame: FrameKey,
     pub elapsed_ms: u32,
@@ -557,12 +606,14 @@ pub struct GameplaySessionState {
     pub player_yaw: f32,
     pub camera_yaw_offset: f32,
     pub camera_pitch: f32,
+    last_view: Option<destruction::PlayerView>,
     /// `0` = normal behind, `1` = far behind, `2` = hood/first-person.
     pub camera_distance_mode: u8,
     pub in_car: Option<ActorReferenceId>,
     pub in_tram: Option<ActorReferenceId>,
     pub in_tram_frame: Option<FrameKey>,
     pub player_pre_tram_parent: Option<FrameKey>,
+    tram_rider: Option<tram_collisions::TramRider>,
     pub crouching: bool,
     pub vertical_vel_mps: f32,
     pub airborne: bool,
@@ -574,6 +625,10 @@ pub struct GameplaySessionState {
     pub saved_hostile_callback_flags: Vec<(FrameKey, u32)>,
     pub dropped_weapons: Vec<DroppedWeaponPickup>,
     pub interaction_prompt_text: Option<String>,
+    /// Currently offered scripted actor and its special action text.
+    pub(crate) detector_prompt: Option<(ActorReferenceId, i32)>,
+    /// Presentation only. E probes the live registrations again.
+    pickup_prompt: Option<dead_body::PickupPrompt>,
     pub car_speed_mps: f32,
     pub prev_car_speed_mps: f32,
     pub car_steer_rad: f32,
@@ -620,10 +675,13 @@ pub struct GameplaySessionState {
     pub police_progress: f32,
     pub championship: crate::racing_championship::RacingChampionshipState,
     race_grid: Option<race::RaceGrid>,
+    pending_transition: Option<Box<transition::PendingTransition>>,
+    script_stacks: script_stacks::ScriptStacks,
+    pub(super) script_race: script_race::ScriptRace,
     pub mise01: crate::mise01_mission::Mise01MissionState,
+    /// Presentation position sampled from SETCOMPASS after the current script tick.
+    pub script_waypoint: Option<[f32; 2]>,
     pub autodrom_race: crate::campaign_missions::AutodromRaceState,
-    pub mise02a_taxi: crate::campaign_missions::Mise02aTaxiState,
-    pub mise03_morello: crate::campaign_missions::Mise03MorelloState,
     pub mise14_parnik: crate::campaign_missions::Mise14ParnikState,
     pub campaign_chapter: crate::campaign_missions::CampaignChapterState,
     pub active_mission_name: String,
@@ -669,6 +727,7 @@ pub struct GameplaySessionState {
     pub pending_glass_shatter_sfx: bool,
     /// Lip-sync dubbing owner driving facial morph weights (`tables/dat/{speech}.dat`).
     pub dabing_owner: DabingOwner,
+    active_speech: Option<speech::ActiveSpeech>,
     /// Active speaking face frame with morph regions/levels driven by `dabing_owner`.
     pub lip_sync_face_frame: Option<FrameKey>,
     /// Fallback jaw/head bone `(frame, orig_local_pos, orig_local_rot)` when no
@@ -711,11 +770,13 @@ impl PartialEq for GameplaySessionState {
             player_yaw,
             camera_yaw_offset,
             camera_pitch,
+            last_view,
             camera_distance_mode,
             in_car,
             in_tram,
             in_tram_frame,
             player_pre_tram_parent,
+            tram_rider,
             crouching,
             vertical_vel_mps,
             airborne,
@@ -727,6 +788,8 @@ impl PartialEq for GameplaySessionState {
             saved_hostile_callback_flags,
             dropped_weapons,
             interaction_prompt_text,
+            detector_prompt,
+            pickup_prompt,
             car_speed_mps,
             prev_car_speed_mps,
             car_steer_rad,
@@ -765,10 +828,12 @@ impl PartialEq for GameplaySessionState {
             police_progress,
             championship,
             race_grid,
+            pending_transition,
+            script_stacks,
+            script_race,
             mise01,
+            script_waypoint,
             autodrom_race,
-            mise02a_taxi,
-            mise03_morello,
             mise14_parnik,
             campaign_chapter,
             active_mission_name,
@@ -794,6 +859,7 @@ impl PartialEq for GameplaySessionState {
             glass_shards,
             pending_glass_shatter_sfx,
             dabing_owner,
+            active_speech,
             lip_sync_face_frame,
             lip_sync_fallback_jaw,
             lip_sync_fallback_ms,
@@ -805,11 +871,13 @@ impl PartialEq for GameplaySessionState {
             && *player_yaw == other.player_yaw
             && *camera_yaw_offset == other.camera_yaw_offset
             && *camera_pitch == other.camera_pitch
+            && *last_view == other.last_view
             && *camera_distance_mode == other.camera_distance_mode
             && *in_car == other.in_car
             && *in_tram == other.in_tram
             && *in_tram_frame == other.in_tram_frame
             && *player_pre_tram_parent == other.player_pre_tram_parent
+            && *tram_rider == other.tram_rider
             && *crouching == other.crouching
             && *vertical_vel_mps == other.vertical_vel_mps
             && *airborne == other.airborne
@@ -821,6 +889,8 @@ impl PartialEq for GameplaySessionState {
             && *saved_hostile_callback_flags == other.saved_hostile_callback_flags
             && *dropped_weapons == other.dropped_weapons
             && *interaction_prompt_text == other.interaction_prompt_text
+            && *detector_prompt == other.detector_prompt
+            && *pickup_prompt == other.pickup_prompt
             && *car_speed_mps == other.car_speed_mps
             && *prev_car_speed_mps == other.prev_car_speed_mps
             && *car_steer_rad == other.car_steer_rad
@@ -859,10 +929,12 @@ impl PartialEq for GameplaySessionState {
             && *police_progress == other.police_progress
             && *championship == other.championship
             && *race_grid == other.race_grid
+            && *pending_transition == other.pending_transition
+            && *script_stacks == other.script_stacks
+            && *script_race == other.script_race
             && *mise01 == other.mise01
+            && *script_waypoint == other.script_waypoint
             && *autodrom_race == other.autodrom_race
-            && *mise02a_taxi == other.mise02a_taxi
-            && *mise03_morello == other.mise03_morello
             && *mise14_parnik == other.mise14_parnik
             && *campaign_chapter == other.campaign_chapter
             && *active_mission_name == other.active_mission_name
@@ -888,6 +960,7 @@ impl PartialEq for GameplaySessionState {
             && *glass_shards == other.glass_shards
             && *pending_glass_shatter_sfx == other.pending_glass_shatter_sfx
             && dabing_owners_eq(dabing_owner, &other.dabing_owner)
+            && *active_speech == other.active_speech
             && *lip_sync_face_frame == other.lip_sync_face_frame
             && *lip_sync_fallback_jaw == other.lip_sync_fallback_jaw
             && *lip_sync_fallback_ms == other.lip_sync_fallback_ms
@@ -903,11 +976,13 @@ impl Default for GameplaySessionState {
             player_yaw: 0.0,
             camera_yaw_offset: 0.0,
             camera_pitch: 0.0,
+            last_view: None,
             camera_distance_mode: 0,
             in_car: None,
             in_tram: None,
             in_tram_frame: None,
             player_pre_tram_parent: None,
+            tram_rider: None,
             crouching: false,
             vertical_vel_mps: 0.0,
             airborne: false,
@@ -919,6 +994,8 @@ impl Default for GameplaySessionState {
             saved_hostile_callback_flags: Vec::new(),
             dropped_weapons: Vec::new(),
             interaction_prompt_text: None,
+            detector_prompt: None,
+            pickup_prompt: None,
             car_speed_mps: 0.0,
             prev_car_speed_mps: 0.0,
             car_steer_rad: 0.0,
@@ -956,11 +1033,13 @@ impl Default for GameplaySessionState {
             police_alert: PoliceAlertKind::default(),
             police_progress: 0.0,
             race_grid: None,
+            pending_transition: None,
+            script_stacks: Default::default(),
+            script_race: Default::default(),
             championship: Default::default(),
-            mise01: crate::mise01_mission::Mise01MissionState::default(),
+            mise01: Default::default(),
+            script_waypoint: None,
             autodrom_race: crate::campaign_missions::AutodromRaceState::default(),
-            mise02a_taxi: crate::campaign_missions::Mise02aTaxiState::default(),
-            mise03_morello: crate::campaign_missions::Mise03MorelloState::default(),
             mise14_parnik: crate::campaign_missions::Mise14ParnikState::default(),
             campaign_chapter: crate::campaign_missions::CampaignChapterState::default(),
             active_mission_name: String::new(),
@@ -986,6 +1065,7 @@ impl Default for GameplaySessionState {
             glass_shards: Vec::with_capacity(MAX_GLASS_SHARDS),
             pending_glass_shatter_sfx: false,
             dabing_owner: DabingOwner::new(),
+            active_speech: None,
             lip_sync_face_frame: None,
             lip_sync_fallback_jaw: None,
             lip_sync_fallback_ms: 0,
@@ -1009,22 +1089,9 @@ impl GameplaySessionState {
             self.initial_spawn_pos = Some(flush_vec3(start_pos));
         }
         self.initial_spawn_yaw = wrap_angle(start_yaw);
-        self.mise01 = crate::mise01_mission::Mise01MissionState::for_mission(
-            mission_name,
-            start_pos,
-            start_yaw,
-        );
+        self.mise01 = crate::mise01_mission::Mise01MissionState::for_mission(mission_name);
+        self.script_waypoint = None;
         self.autodrom_race = crate::campaign_missions::AutodromRaceState::for_mission(
-            mission_name,
-            start_pos,
-            start_yaw,
-        );
-        self.mise02a_taxi = crate::campaign_missions::Mise02aTaxiState::for_mission(
-            mission_name,
-            start_pos,
-            start_yaw,
-        );
-        self.mise03_morello = crate::campaign_missions::Mise03MorelloState::for_mission(
             mission_name,
             start_pos,
             start_yaw,
@@ -1065,17 +1132,6 @@ impl GameplaySessionState {
                         hp,
                     ));
             }
-        }
-        if self.mise03_morello.active
-            && self.mise03_morello.phase != crate::campaign_missions::MorelloPhase::MissionComplete
-        {
-            let guard = self.mise03_morello.guard_xz;
-            self.hostile_ai
-                .register_shooter(crate::combat_gameplay::HostileCombatant::new(
-                    MORELLO_GUARD_HOSTILE_ID,
-                    [guard[0], y, guard[1]],
-                    100,
-                ));
         }
         if self.mise14_parnik.active
             && matches!(
@@ -1145,19 +1201,28 @@ impl GameplaySessionState {
 
     /// Current car lockpicking progress in `[0.0, 1.0]`, or `None` when idle.
     pub fn lockpick_progress(&self) -> Option<f32> {
-        self.lockpick.map(|lp| {
-            if lp.duration_ms == 0 {
-                1.0
-            } else {
-                (lp.elapsed_ms as f32 / lp.duration_ms as f32).clamp(0.0, 1.0)
-            }
-        })
+        self.lockpick.map(|pick| pick.progress())
     }
 
     /// Current contextual Czech interaction prompt (e.g. `"[E] Otevřít dveře"`),
     /// or `None` when no interactable is in range.
     pub fn interaction_prompt(&self) -> Option<&str> {
-        self.interaction_prompt_text.as_deref()
+        if self.detector_prompt.is_some() {
+            Some("[E] Použít")
+        } else {
+            self.interaction_prompt_text.as_deref()
+        }
+    }
+
+    pub(crate) fn detector_action_id(&self) -> Option<u32> {
+        let (_, action) = self.detector_prompt?;
+        u32::try_from(action).ok().filter(|id| *id != 0)
+    }
+
+    pub(super) fn retire_detector_prompt(&mut self, actor: ActorReferenceId) {
+        if self.detector_prompt.is_some_and(|(id, _)| id == actor) {
+            self.detector_prompt = None;
+        }
     }
 
     /// Number of living hostile combatants currently bound to 3D skinned visuals.
@@ -1260,6 +1325,8 @@ pub struct GameTickReport {
     pub just_shifted: bool,
     pub engine_load: f32,
     pub clutch_engagement: f32,
+    /// The same filtered cues consumed by the simulation's audio bridge.
+    pub audio_input: AudioCueInput,
 }
 
 /// Default profile camera modes for `GameCameraRuntime::set_car`.
@@ -1318,6 +1385,7 @@ struct CoreTickOutput {
     debris_active: usize,
     drive_step: Option<VehicleDriveStepOutput>,
     shot_fired: bool,
+    pending_shot: Option<gunshot::PlayerRound>,
 }
 
 /// Flush non-finite or subnormal floats to `0.0` so every value passed into
@@ -1425,7 +1493,7 @@ fn direction_from_yaw(yaw: f32) -> [f32; 3] {
     sanitize_direction([s, 0.0, c])
 }
 
-fn weapon_open_input_name(candidate: &str) -> String {
+pub(super) fn weapon_open_input_name(candidate: &str) -> String {
     if candidate.len() >= 4
         && candidate.is_char_boundary(candidate.len() - 4)
         && candidate[candidate.len() - 4..].eq_ignore_ascii_case(".4ds")
@@ -1577,6 +1645,17 @@ fn query_ground_hit_y_in_collision(
     None
 }
 
+/// Host wheel support uses the same step envelope as the driving collision
+/// pass. An absent hit must never be treated as ground at the query height.
+pub(super) fn host_wheel_touches_road(
+    collision: &crate::game_collision::GameCollision,
+    bottom: [f32; 3],
+) -> bool {
+    query_ground_hit_y_in_collision(collision, bottom).is_some_and(|ground| {
+        (bottom[1] - ground).abs() <= super::collision_response::MAX_VEHICLE_CURB_STEP_M
+    })
+}
+
 fn query_ground_height_in_collision(
     collision: &crate::game_collision::GameCollision,
     pos: [f32; 3],
@@ -1588,6 +1667,7 @@ fn raycast_static_fraction_in_collision(
     collision: &crate::game_collision::GameCollision,
     from: [f32; 3],
     to: [f32; 3],
+    reject_mask: u32,
 ) -> Option<f32> {
     if !collision.loaded_level() {
         return None;
@@ -1604,7 +1684,7 @@ fn raycast_static_fraction_in_collision(
         origin: flush_vec3(from),
         delta,
         selector: -1,
-        reject_mask: 0,
+        reject_mask,
     };
     let mut outputs = CollisionLineOutputs::default();
     let mut traversal = CollisionTraversalState::default();
@@ -1638,7 +1718,12 @@ fn has_static_line_of_sight_in_collision(
         flush_pc24(target_xz[1]),
     ];
     !matches!(
-        raycast_static_fraction_in_collision(collision, from, to),
+        raycast_static_fraction_in_collision(
+            collision,
+            from,
+            to,
+            crate::collision_queries::COLF2_SEE_THROUGH,
+        ),
         Some(frac) if frac < 0.95
     )
 }
@@ -2032,6 +2117,12 @@ fn decode_dabing_dat_words(bytes: &[u8]) -> Option<Vec<u32>> {
         .iter()
         .map(|c| u32::from_le_bytes(*c))
         .collect();
+    // mafia-re 2a0d9f5 game/ui/g_dabing.h:47-54. Game RVA 0x1f5edb
+    // (REA): the first payload starts at +8. The in-memory channel and
+    // older compact fixtures have a one-word header.
+    if bytes.len().is_multiple_of(8) {
+        words.remove(1);
+    }
     let available_frames = ((words.len().saturating_sub(1)) / 2) as u32;
     if available_frames == 0 {
         return None;
@@ -2084,12 +2175,16 @@ fn synthesize_lip_sync_dat_words(stem: &str) -> Vec<u32> {
 struct ArenaDabingFaceSink<'a> {
     arena: &'a mut ModelArena,
     face_frame: Option<FrameKey>,
+    jaw_frame: Option<FrameKey>,
     jaw_open: f32,
     wrote_weight: bool,
 }
 
 impl DabingFaceSink for ArenaDabingFaceSink<'_> {
-    fn set_face_weight(&mut self, _face: DabingFaceId, region: u32, level: u32, weight: f32) {
+    fn set_face_weight(&mut self, face: DabingFaceId, region: u32, level: u32, weight: f32) {
+        if self.face_frame.or(self.jaw_frame) != Some(FrameKey(face.0)) {
+            return;
+        }
         let w = if weight.is_finite() {
             weight.clamp(0.0, 1.0)
         } else {
@@ -2127,6 +2222,9 @@ impl MissionLoadSession {
         if !pos_valid && !yaw_valid {
             return false;
         }
+        // A restored pose has no matching published view yet. Do not
+        // smooth a chase camera across the level or fire from its old pose.
+        self.gameplay_tick.last_view = None;
         let clean_yaw = if yaw_valid {
             wrap_angle(yaw)
         } else {
@@ -2196,8 +2294,8 @@ impl MissionLoadSession {
         true
     }
 
-    /// Enable the `MISE01` ("Nabídka, která se neodmítá") mission state machine
-    /// when booting `MISE01` (no-op / inactive for other mission names).
+    /// Initialize presentation and the remaining host controllers for this scene.
+    /// First-mission progression is owned by the loaded programs.
     pub fn enable_mise01_mission(
         &mut self,
         mission_name: &str,
@@ -2206,6 +2304,7 @@ impl MissionLoadSession {
     ) {
         self.gameplay_tick
             .enable_mise01_mission(mission_name, start_pos, start_yaw);
+        self.bind_chapter_inventory();
     }
 
     /// Enable the Freeride taxi economy state machine for `mission_name`
@@ -2220,11 +2319,23 @@ impl MissionLoadSession {
             .enable_freeride_economy(mission_name, start_pos, start_yaw);
     }
 
-    /// Returns the next story scene ID in retail Mafia (2002) campaign order
-    /// once the currently active mission or chapter has completed.
-    pub fn next_campaign_transition_target(&self) -> Option<&'static str> {
+    /// A live VM request takes priority over the host chapter completion path.
+    pub fn next_campaign_transition_target(&self) -> Option<&str> {
+        self.pending_mission_change()
+            .map(transition::MissionDestination::target)
+            .or_else(|| self.manual_campaign_transition_target())
+    }
+
+    /// The host offers Enter only when a script is not already changing scenes.
+    pub fn manual_campaign_transition_target(&self) -> Option<&str> {
         let gt = &self.gameplay_tick;
-        if gt.championship.active {
+        if gt.combat.game_over
+            || self.mission_failure().is_some()
+            || self.game_inline.mission_end() != 0
+            || gt.championship.active
+            || gt.story_race()
+            || self.pending_mission_change().is_some()
+        {
             return None;
         }
         if gt.autodrom_race.active {
@@ -2232,16 +2343,11 @@ impl MissionLoadSession {
                 .then(|| crate::campaign_missions::next_campaign_scene(&gt.active_mission_name))
                 .flatten();
         }
-        let completed = gt.mise01.is_complete()
-            || (gt.mise02a_taxi.active
-                && gt.mise02a_taxi.phase
-                    == crate::campaign_missions::TaxiShiftPhase::ShiftComplete)
-            || (gt.mise03_morello.active
-                && gt.mise03_morello.phase
-                    == crate::campaign_missions::MorelloPhase::MissionComplete)
-            || (gt.mise14_parnik.active
-                && gt.mise14_parnik.phase
-                    == crate::campaign_missions::ParnikPhase::MissionComplete)
+        if crate::campaign_missions::script_owns_chapter(&gt.active_mission_name) {
+            return None;
+        }
+        let completed = (gt.mise14_parnik.active
+            && gt.mise14_parnik.phase == crate::campaign_missions::ParnikPhase::MissionComplete)
             || (gt.campaign_chapter.active
                 && gt.campaign_chapter.phase == crate::campaign_missions::ChapterPhase::Complete);
         if !completed {
@@ -2568,7 +2674,7 @@ impl MissionLoadSession {
             car_fuel,
             speed_mps: finite_or_zero(gt.car_speed_mps),
             headlights_on: self.headlights_active(),
-            speed_limiter_on: gt.speed_limiter_enabled,
+            speed_limiter_on: self.player_speed_limiter(),
         });
 
         let chapter_phase = match gt.campaign_chapter.phase {
@@ -2689,11 +2795,15 @@ impl MissionLoadSession {
         player_actor: Option<ActorReferenceId>,
         player_frame: Option<FrameKey>,
         primary_sector: Option<FrameKey>,
-    ) {
+    ) -> Result<(), String> {
+        let passenger = self.player_is_passenger();
         let Some(car_actor) = self.gameplay_tick.in_car.take() else {
-            return;
+            return Ok(());
         };
-        if !self.gameplay_tick.unlocked_cars.contains(&car_actor) {
+        if self.resolve_live_actor_frame(car_actor).is_some()
+            && !passenger
+            && !self.gameplay_tick.unlocked_cars.contains(&car_actor)
+        {
             self.gameplay_tick.unlocked_cars.push(car_actor);
         }
         if let Some(pframe) = player_frame {
@@ -2708,15 +2818,11 @@ impl MissionLoadSession {
             let _ = self.arena.update_frame(pframe);
             let exit_key =
                 self.desired_player_anim_key(&GameplayInputState::default(), false, false);
-            let _ = self.apply_player_blended_animation(pframe, exit_key, 0, 0.0, true);
+            self.apply_player_blended_animation(pframe, exit_key, 0, 0.0, true)?;
         } else {
             self.gameplay_tick.player_pre_car_parent = None;
         }
-        if let (Some(actor), Some(loader)) = (player_actor, self.loader.as_mut()) {
-            if let Ok(human) = loader.content.actors.world.human_mut(actor) {
-                human.set_car(None);
-            }
-        }
+        let _ = self.leave_gameplay_seat(player_actor);
         self.restore_saved_brake_lights();
         self.gameplay_tick.punctured_wheel_spark_positions.clear();
         self.gameplay_tick.car_speed_mps = 0.0;
@@ -2734,6 +2840,7 @@ impl MissionLoadSession {
             indicators.radar_set_player_car(None);
             indicators.remove_flags(INDF_TACHOMETR);
         }
+        Ok(())
     }
 
     fn setup_extreme_challenge_for_restore(
@@ -2816,16 +2923,21 @@ impl MissionLoadSession {
         &mut self,
         snapshot: &crate::binary_savegame::BinarySaveSnapshot,
     ) -> Result<(), String> {
+        let saved_race = self.validate_save_target(snapshot)?;
         // 1. Ensure scene initialization has completed BEFORE restoring saved state
         //    so Tick 1 (`initialized_from_scene == false`) never clobbers restored pose/state.
         self.ensure_initialized_from_scene()?;
+
+        if let Some(settings) = saved_race {
+            self.restore_script_race_owner(settings)?;
+        }
 
         // 2. Tear down transient & M42 visual state cleanly before overwriting actor/hostile tables.
         self.release_police_roadblocks();
         self.release_hostile_visuals();
         self.release_dropped_weapons();
         self.cancel_lockpick();
-        self.restore_vehicle_damage();
+        self.restore_vehicle_damage()?;
         self.restore_vehicle_deform_backups();
         self.restore_punctured_wheels();
         self.restore_shattered_glass_frames();
@@ -2835,8 +2947,7 @@ impl MissionLoadSession {
         self.gameplay_tick.combat_targets.clear();
 
         // 3. Enable Racing Championship mode before restoring pose/speed/standings when saved.
-        let restore_championship = snapshot.championship_active
-            || snapshot.mission_name.eq_ignore_ascii_case("championship");
+        let restore_championship = snapshot.restores_championship();
         if restore_championship && !self.gameplay_tick.championship.active {
             self.enable_racing_championship()?;
         } else if !restore_championship && self.gameplay_tick.race_grid.is_some() {
@@ -2851,11 +2962,7 @@ impl MissionLoadSession {
         // Restore player health & game-over state.
         let max_hp = snapshot.player.max_health.max(1);
         let hp = snapshot.player.health.clamp(0, max_hp);
-        self.gameplay_tick.combat.player_max_health = max_hp;
-        self.gameplay_tick.combat.player_health = hp;
-        self.gameplay_tick.combat.low_hp_danger =
-            hp <= crate::combat_gameplay::LOW_HP_DANGER_THRESHOLD;
-        self.gameplay_tick.combat.game_over = hp <= 0;
+        self.restore_player_lives(hp, max_hp);
 
         // Restore all 6 weapon slots, active slot, and holster state.
         for (dst, &(loaded, reserve)) in self
@@ -2872,12 +2979,10 @@ impl MissionLoadSession {
             .min(self.gameplay_tick.weapons.slots.len() - 1);
         self.gameplay_tick.weapons.holstered = snapshot.player.holstered;
 
-        // Restore car telemetry, headlights, and speed limiter.
+        // Restore car telemetry. Headlights need the final seat owner below.
         if let Some(car) = snapshot.car {
             self.gameplay_tick.combat.car_health = finite_or_zero(car.car_health).clamp(0.0, 100.0);
             self.gameplay_tick.combat.car_fuel = finite_or_zero(car.car_fuel).clamp(0.0, 1.0);
-            self.gameplay_tick.city_tick.headlights_override = Some(car.headlights_on);
-            self.gameplay_tick.speed_limiter_enabled = car.speed_limiter_on;
         }
 
         // 4. Explicitly reconcile `snapshot.player.in_car` BEFORE applying pose & car speed.
@@ -2890,7 +2995,7 @@ impl MissionLoadSession {
         let player_actor = self.resolve_gameplay_player_actor();
         let player_frame = self.resolve_gameplay_player_frame(player_actor);
 
-        self.prepare_saved_traffic(&snapshot.extensions.vehicles, primary_sector);
+        self.prepare_saved_traffic(&snapshot.extensions.vehicles, primary_sector)?;
         let saved_vehicle = snapshot.extensions.vehicles.iter().find(|car| car.tracked);
         let saved_actor = saved_vehicle.and_then(|car| self.saved_vehicle_actor(car));
         if saved_actor.is_some_and(|(actor, _)| !self.gameplay_tick.race_allows_car(actor)) {
@@ -2906,7 +3011,7 @@ impl MissionLoadSession {
                 || (saved_vehicle.is_some()
                     && saved_actor.map(|(actor, _)| actor) != self.gameplay_tick.in_car))
         {
-            self.exit_car_for_restore(player_actor, player_frame, primary_sector);
+            self.exit_car_for_restore(player_actor, player_frame, primary_sector)?;
         }
         if snapshot.player.in_car && self.gameplay_tick.in_car.is_none() {
             if let Some(pframe) = player_frame {
@@ -2934,6 +3039,12 @@ impl MissionLoadSession {
                     self.board_car_immediately(car_actor, car_frame, player_actor, pframe)?;
                 }
             }
+        }
+
+        // Boarding installs the rider's current preference. Restore the saved
+        // preference only once the final driver/passenger state is known.
+        if let Some(car) = snapshot.car {
+            self.set_player_speed_limiter(car.speed_limiter_on);
         }
 
         // 5. Apply saved player pose and vehicle pose/speed cleanly.
@@ -2987,7 +3098,14 @@ impl MissionLoadSession {
             }
         }
 
-        self.apply_saved_vehicle_damage(snapshot);
+        self.apply_saved_vehicle_damage(snapshot)?;
+        self.gameplay_tick.city_tick.headlights_override = snapshot
+            .car
+            .filter(|_| snapshot.player.in_car && !self.gameplay_tick.player_vehicle_disabled())
+            .and_then(|saved| {
+                self.player_driven_car()
+                    .map(|car| (car, saved.headlights_on))
+            });
 
         // Restore Freeride economy cash, completed fares, and fines paid.
         self.gameplay_tick.freeride_economy.cash_usd = snapshot.cash_usd.max(0);
@@ -3367,50 +3485,74 @@ impl MissionLoadSession {
         }
     }
 
-    /// Whether vehicle headlights are currently enabled (respecting interactive
-    /// `L` override, falling back to `session.game_inline.night_mission()`).
+    /// The occupied vehicle follows the mission lighting unless its driver
+    /// has switched the lamps manually. Other vehicles keep their own lights.
     pub fn headlights_active(&self) -> bool {
-        self.gameplay_tick
-            .city_tick
-            .headlights_override
-            .unwrap_or_else(|| self.game_inline.night_mission())
+        self.gameplay_tick.in_car.is_some()
+            && !self.gameplay_tick.player_vehicle_disabled()
+            && self
+                .gameplay_tick
+                .city_tick
+                .driver_headlights(self)
+                .or_else(|| {
+                    self.gameplay_tick
+                        .in_car
+                        .and_then(|car| self.vehicle_main_lights(car))
+                })
+                .unwrap_or_else(|| self.game_inline.night_mission())
     }
 
     /// Borrow disjoint session owners for [`crate::session_cutscene_host`] without
     /// exposing private `MissionLoadSession` fields outside `mission_load_session`.
     pub(crate) fn cutscene_host_parts_mut(
         &mut self,
-    ) -> (
-        Option<SceneKey>,
-        &mut ModelArena,
-        Option<&crate::actor_world::ActorWorld>,
-        &lhr_assets::Installation,
-        &mut bool,
-        &mut crate::host_message_pump::HostMessagePump,
-        &mut crate::session_cutscene_host::SessionCutsceneHost,
-    ) {
+    ) -> crate::session_cutscene_host::CutsceneOwners<'_> {
         let scene_key = self.scene().ok().flatten();
-        let world = self.loader.as_ref().map(|l| &l.content.actors.world);
-        (
+        let world = self.loader.as_mut().map(|loader| super::EntityBlockWorld {
+            actors: &mut loader.content.actors.world,
+            recording: Some(super::recorded_animation::RecordedMotionOwners {
+                game: &mut self.game_inline,
+                index: &self.anim_index,
+                caches: &mut self.caches,
+                cache_memory: &mut self.cache_memory,
+                tracks: &mut self.animation_tracks,
+                options: &self.mission_options,
+                definitions: &self.definition_tables,
+                sound_arena: &mut self.sound_arena,
+                sound_table: &mut self.sound_table,
+                presentation: &mut self.script_presentation,
+            }),
+            lists: &self.actor_lists,
+            game_lists: &mut self.game_lists,
+            scene: self.scene,
+            driver: &mut self.driver,
+            resources: &self.resources,
+            initialized: self.game_initialized,
+            collision: &mut self.collision,
+        });
+        crate::session_cutscene_host::CutsceneOwners {
             scene_key,
-            &mut self.arena,
-            world,
-            &self.installation,
-            &mut self.ls3df_loading_anim,
-            &mut self.host_message_pump,
-            &mut self.gameplay_tick.cutscene_host,
-        )
+            effects: &mut self.effects,
+            arena: &mut self.arena,
+            entities: world,
+            installation: &self.installation,
+            loading_anim: &mut self.ls3df_loading_anim,
+            pump: &mut self.host_message_pump,
+            host: &mut self.gameplay_tick.cutscene_host,
+            mission: &mut self.mission_counters,
+        }
     }
 
     /// Drain queued [`mission_script_tick::CutsceneScriptCommand`] entries from
     /// mission scripts and advance active `.rep` cutscene playback by `dt_ms`.
-    pub fn drain_and_tick_cutscene_host(&mut self, dt_ms: u32) {
+    pub fn drain_and_tick_cutscene_host(&mut self, dt_ms: u32) -> Result<(), String> {
         if self.gameplay_tick.championship.active {
             self.gameplay_tick
                 .mission_scripts
                 .pending_cutscene_commands
                 .clear();
             if self.gameplay_tick.cutscene_host.is_playing()
+                || self.gameplay_tick.cutscene_host.holds_entities()
                 || self.gameplay_tick.cutscene_host.active_rep_name.is_some()
                 || self
                     .gameplay_tick
@@ -3421,10 +3563,33 @@ impl MissionLoadSession {
                 crate::session_cutscene_host::release_session_cutscene_host(self);
             }
             self.gameplay_tick.mission_scripts.cutscene_playing_flag = false;
-            return;
+            return self.gameplay_tick.cutscene_host.check_entity_block();
+        }
+        self.gameplay_tick.cutscene_host.check_recording()?;
+        // ExecuteCredits runs outside the game loop. The audio device keeps
+        // consuming the current song, but C_game::Tick's fade clock is paused.
+        let host = &self.gameplay_tick.cutscene_host;
+        if host.credits.is_none() && host.suspended_tracks_ms.is_none() {
+            self.game_inline.stream_shows.tick_script_fades(dt_ms);
         }
         let commands =
             std::mem::take(&mut self.gameplay_tick.mission_scripts.pending_cutscene_commands);
+        if let Err(error) = self
+            .apply_cutscene_commands(commands)
+            .and_then(|()| self.advance_recording(dt_ms))
+        {
+            let error = format!("{}: {error}", self.recording_location());
+            return Err(self.gameplay_tick.cutscene_host.interrupt_recording(error));
+        }
+        self.gameplay_tick.mission_scripts.cutscene_playing_flag =
+            self.gameplay_tick.cutscene_host.is_playing();
+        Ok(())
+    }
+
+    pub(super) fn apply_cutscene_commands(
+        &mut self,
+        commands: impl IntoIterator<Item = mission_script_tick::CutsceneScriptCommand>,
+    ) -> Result<(), String> {
         for cmd in commands {
             match cmd {
                 mission_script_tick::CutsceneScriptCommand::Clear => {
@@ -3435,153 +3600,97 @@ impl MissionLoadSession {
                         .rec_clear();
                 }
                 mission_script_tick::CutsceneScriptCommand::AddActor { actor, name } => {
-                    self.gameplay_tick
+                    if !self
+                        .gameplay_tick
                         .cutscene_host
                         .recorder
-                        .rec_add_actor(&name, Some(actor.identity()));
-                }
-                mission_script_tick::CutsceneScriptCommand::Load { name } => {
-                    let (scene_key, arena, world, installation, loading_anim, pump, host) =
-                        self.cutscene_host_parts_mut();
-                    let mut recorder = std::mem::take(&mut host.recorder);
-                    let loaded = {
-                        let mut adapter =
-                            crate::session_cutscene_host::LiveCutsceneHostAdapter::new(
-                                scene_key,
-                                arena,
-                                world,
-                                installation,
-                                loading_anim,
-                                pump,
-                                host,
-                            );
-                        recorder.rec_load(&name, &mut adapter)
-                    };
-                    host.recorder = recorder;
-                    if loaded {
-                        host.active_rep_name = Some(name);
+                        .rec_add_actor(&name, Some(actor.identity()))
+                    {
+                        return Err(format!("RECADDACTOR {name:?}: actor binding unavailable"));
                     }
                 }
+                mission_script_tick::CutsceneScriptCommand::Load { name } => {
+                    self.load_recording(&name, cutscene::Recording::Partial)
+                        .map_err(|error| format!("RECLOAD {name:?}: {error}"))?;
+                }
                 mission_script_tick::CutsceneScriptCommand::LoadFull { name } => {
-                    let _ = self.try_start_rep_cutscene(&name);
+                    self.load_recording(&name, cutscene::Recording::Full)
+                        .map_err(|error| format!("RECLOADFULL {name:?}: {error}"))?;
                 }
                 mission_script_tick::CutsceneScriptCommand::Unload => {
                     crate::session_cutscene_host::release_session_cutscene_host(self);
+                    self.gameplay_tick.cutscene_host.check_entity_block()?;
+                    self.script_presentation
+                        .restore_recording_hud(self.indicators.as_mut());
+                    self.sound_arena.init();
+                    mission_script_tick::presentation::destroy_film_streams(
+                        &mut self.game_inline,
+                        &mut self.game_lists,
+                    );
                 }
                 mission_script_tick::CutsceneScriptCommand::DialogBegin {
                     left_actor,
                     right_actor,
                     raw: _,
                 } => {
-                    let (_, arena, world, _, _, _, host) = self.cutscene_host_parts_mut();
-                    host.begin_dialog(left_actor, right_actor, world, arena);
+                    let owners = self.cutscene_host_parts_mut();
+                    owners.host.begin_dialog(
+                        left_actor,
+                        right_actor,
+                        owners.entities.as_ref().map(|w| &*w.actors),
+                        owners.arena,
+                    );
                 }
                 mission_script_tick::CutsceneScriptCommand::DialogEnd => {
                     self.gameplay_tick.cutscene_host.end_dialog();
                 }
                 mission_script_tick::CutsceneScriptCommand::DialogCamSwitch { actor, mode } => {
-                    let (_, arena, world, _, _, _, host) = self.cutscene_host_parts_mut();
-                    host.switch_dialog_camera(actor, mode, world, arena);
+                    let owners = self.cutscene_host_parts_mut();
+                    owners.host.switch_dialog_camera(
+                        actor,
+                        mode,
+                        owners.entities.as_ref().map(|w| &*w.actors),
+                        owners.arena,
+                    );
                 }
             }
         }
 
-        let (scene_key, arena, world, installation, loading_anim, pump, host) =
-            self.cutscene_host_parts_mut();
-        host.tick_subtitle_timer(dt_ms);
-        if host.recorder.state == crate::cutscene_recorder::CUTSCENE_PLAY {
-            let mut recorder = std::mem::take(&mut host.recorder);
-            {
-                let mut adapter = crate::session_cutscene_host::LiveCutsceneHostAdapter::new(
-                    scene_key,
-                    arena,
-                    world,
-                    installation,
-                    loading_anim,
-                    pump,
-                    host,
-                );
-                recorder.advance_time_ms(dt_ms);
-                recorder.tick(dt_ms, &mut adapter);
-            }
-            let ended = recorder.state != crate::cutscene_recorder::CUTSCENE_PLAY;
-            host.recorder = recorder;
-            if ended {
-                host.active_camera_pose = None;
-                host.overlay_fade_alpha = 0.0;
-            }
-        }
-
-        self.gameplay_tick.mission_scripts.cutscene_playing_flag =
-            self.gameplay_tick.cutscene_host.is_playing();
+        Ok(())
     }
 
-    /// Attempt to load and begin playing a `.rep` cutscene recording via
-    /// `CutsceneRecorder::rec_load_full` over this session's live actors and frames.
+    /// Retain the bool API for explicit host starts. Automatic scene discovery
+    /// reports a failed start at the next frame, even if its caller ignores it.
     pub fn try_start_rep_cutscene(&mut self, rep_path: &str) -> bool {
         if self.gameplay_tick.championship.active {
             return false;
         }
-        let trimmed = rep_path.trim();
-        if trimmed.is_empty() {
-            return false;
+        match self.load_recording(rep_path, cutscene::Recording::Full) {
+            Ok(()) => {
+                self.gameplay_tick.mission_scripts.cutscene_playing_flag = true;
+                true
+            }
+            Err(error) => {
+                self.gameplay_tick.cutscene_host.recording_error =
+                    Some(format!("RECLOADFULL {rep_path:?}: {error}"));
+                false
+            }
         }
-        // Release any previously active cutscene resources before loading a new .rep.
-        if self.gameplay_tick.cutscene_host.active_rep_name.is_some()
-            || !self
-                .gameplay_tick
-                .cutscene_host
-                .opened_anim_sets()
-                .is_empty()
-            || !self.gameplay_tick.cutscene_host.saved_frames().is_empty()
-        {
-            crate::session_cutscene_host::release_session_cutscene_host(self);
-        }
-
-        let (scene_key, arena, world, installation, loading_anim, pump, host) =
-            self.cutscene_host_parts_mut();
-        let mut recorder = std::mem::take(&mut host.recorder);
-        let loaded = {
-            let mut adapter = crate::session_cutscene_host::LiveCutsceneHostAdapter::new(
-                scene_key,
-                arena,
-                world,
-                installation,
-                loading_anim,
-                pump,
-                host,
-            );
-            adapter.prepare_case_insensitive_aliases_for_rep(trimmed);
-            recorder.rec_load_full(trimmed, &mut adapter)
-        };
-        host.recorder = recorder;
-        if loaded {
-            host.active_rep_name = Some(trimmed.to_string());
-        }
-        self.gameplay_tick.mission_scripts.cutscene_playing_flag =
-            self.gameplay_tick.cutscene_host.is_playing();
-        loaded
     }
 
     /// Skip the currently playing `.rep` cutscene, stopping playback and
     /// clearing active cutscene camera/fade overrides.
     pub fn skip_active_cutscene(&mut self) {
-        let (scene_key, arena, world, installation, loading_anim, pump, host) =
-            self.cutscene_host_parts_mut();
-        let mut recorder = std::mem::take(&mut host.recorder);
-        if recorder.state == crate::cutscene_recorder::CUTSCENE_PLAY {
-            let mut adapter = crate::session_cutscene_host::LiveCutsceneHostAdapter::new(
-                scene_key,
-                arena,
-                world,
-                installation,
-                loading_anim,
-                pump,
-                host,
-            );
-            recorder.stop(&mut adapter);
+        if self.gameplay_tick.cutscene_host.credits.take().is_some() {
+            // The input ends ExecuteCredits, then playback resumes.
+            return;
         }
-        host.recorder = recorder;
+        self.stop_recording_speech();
+        let host = &self.gameplay_tick.cutscene_host;
+        if host.recorder.state == crate::cutscene_recorder::CUTSCENE_PLAY || host.holds_entities() {
+            self.with_recorder(|recorder, adapter| adapter.finish_playback(recorder));
+        }
+        let host = &mut self.gameplay_tick.cutscene_host;
         host.active_camera_pose = None;
         host.overlay_fade_alpha = 0.0;
         host.active_subtitle_id = None;
@@ -3598,8 +3707,14 @@ impl MissionLoadSession {
     /// mission scripts, drains/ticks the `.rep` cutscene host, and animates
     /// standing scene humans so characters never freeze in T-pose.
     pub fn tick_cutscene_scene_frame(&mut self, dt_ms: u32) -> Result<usize, String> {
-        self.open_terminal_guard()?;
+        self.begin_mission_tick()?;
+        self.gameplay_tick.cutscene_host.check_recording()?;
         let clamped_ms = dt_ms.clamp(GAME_TICK_MIN_MS, GAME_TICK_MAX_MS);
+        let host = &self.gameplay_tick.cutscene_host;
+        if host.credits.is_some() || host.suspended_tracks_ms.is_some() {
+            self.drain_and_tick_cutscene_host(clamped_ms)?;
+            return Ok(0);
+        }
 
         let mut script_state = std::mem::take(&mut self.gameplay_tick.mission_scripts);
         let script_res = mission_script_tick::tick_mission_scripts_in_gameplay(
@@ -3610,7 +3725,9 @@ impl MissionLoadSession {
         self.gameplay_tick.mission_scripts = script_state;
         let _ = script_res?;
 
-        self.drain_and_tick_cutscene_host(clamped_ms);
+        self.check_cutscene_scripts()?;
+        self.drain_and_tick_cutscene_host(clamped_ms)?;
+        self.tick_vehicle_lights(clamped_ms)?;
         self.tick_lip_sync(clamped_ms);
         self.tick_cutscene_animations(clamped_ms)
     }
@@ -3627,7 +3744,23 @@ impl MissionLoadSession {
     /// 2.5-second phoneme envelope and/or jaw/head bone articulation when the
     /// `.dat` file or morph-capable face frame is absent).
     pub fn start_lip_sync_speech(&mut self, speech_stem: &str) {
-        self.reset_lip_sync_state();
+        let speaker = self.resolve_gameplay_player_actor().map(Speaker::Human);
+        self.start_speaker_lip_sync(speech_stem, speaker, None);
+    }
+
+    fn start_speaker_lip_sync(
+        &mut self,
+        speech_stem: &str,
+        speaker: Option<Speaker>,
+        playback: Option<SpeechPlayback>,
+    ) {
+        if self.gameplay_tick.active_speech.is_some()
+            || self.gameplay_tick.lip_sync_face_frame.is_some()
+            || self.gameplay_tick.lip_sync_fallback_jaw.is_some()
+            || self.gameplay_tick.lip_sync_fallback_ms != 0
+        {
+            self.reset_lip_sync_state();
+        }
 
         let trimmed = speech_stem.trim();
         let cleaned = trimmed
@@ -3659,18 +3792,24 @@ impl MissionLoadSession {
             .unwrap_or_else(|| synthesize_lip_sync_dat_words(stem));
 
         let total_frames = data_words.first().copied().unwrap_or(2).saturating_sub(1);
-        let speech_duration_ms = total_frames
-            .saturating_mul(DABING_FRAME_TIME_MS)
-            .clamp(400, 10_000);
-
-        let player_actor = self.resolve_gameplay_player_actor();
-        let player_frame = self.resolve_gameplay_player_frame(player_actor);
-
-        if let Some(face_frame) = self.find_lip_sync_morph_face_frame(player_frame) {
+        let speech_duration_ms = playback.as_ref().map_or_else(
+            || {
+                total_frames
+                    .saturating_mul(DABING_FRAME_TIME_MS)
+                    .clamp(400, 10_000)
+            },
+            SpeechPlayback::duration_ms,
+        );
+        let root = speaker.and_then(|s| self.speaker_root(s));
+        let (face, jaw) = speaker
+            .zip(root)
+            .map(|(speaker, root)| self.speech_targets(speaker, root))
+            .unwrap_or_default();
+        if let Some(face_frame) = face {
             self.gameplay_tick.lip_sync_face_frame = Some(face_frame);
             self.gameplay_tick.lip_sync_fallback_jaw = None;
             self.gameplay_tick.lip_sync_fallback_ms = 0;
-        } else if let Some(jaw_frame) = self.find_lip_sync_fallback_jaw_frame(player_frame) {
+        } else if let Some(jaw_frame) = jaw {
             let orig_pos = self
                 .arena
                 .frame_local_position(jaw_frame)
@@ -3695,16 +3834,34 @@ impl MissionLoadSession {
             }
             h.max(1)
         });
-        let ch = self.gameplay_tick.dabing_owner.dabing_get_free_chanel();
-        let _ = self
-            .gameplay_tick
-            .dabing_owner
-            .speak_marker(ch, speech_id, false, 1);
-        let _ = self.gameplay_tick.dabing_owner.attach_data(ch, data_words);
-        let _ = self
-            .gameplay_tick
-            .dabing_owner
-            .attach_face(ch, DabingFaceId(0));
+        let owner = &mut self.gameplay_tick.dabing_owner;
+        let (preferred, kind) = match playback.as_ref().map(|line| line.owner) {
+            Some(SpeechOwner::Recording { channel, .. }) => {
+                (channel, crate::cutscene_recorder::DABING_KIND_CUTSCENE)
+            }
+            _ => (None, 1),
+        };
+        // The bridge checks availability before popping a line. Only the
+        // explicit soundless API retains the native full-channel fallback.
+        let channel = owner
+            .bridge_channel(preferred)
+            .unwrap_or_else(|| owner.dabing_get_free_chanel());
+        if let Some(Speaker::Human(actor)) = speaker {
+            let _ =
+                owner.set_human_marker(channel, crate::dabing::DabingSpeakerId(actor.identity()));
+        }
+        let _ = owner.speak_marker(channel, speech_id, playback.is_some(), kind);
+        let _ = owner.attach_data(channel, data_words);
+        let target = face.or(jaw);
+        if let Some(frame) = target {
+            let _ = owner.attach_face(channel, DabingFaceId(frame.0));
+        }
+        self.gameplay_tick.active_speech = playback.map(|playback| speech::ActiveSpeech {
+            playback,
+            channel,
+            root: root.map(|frame| self.arena.lookup_reference(frame)),
+            target: target.map(|frame| self.arena.lookup_reference(frame)),
+        });
     }
 
     /// Tick human breathing/idle animations during cutscenes so standing actors
@@ -3726,12 +3883,15 @@ impl MissionLoadSession {
         dt_ms: u32,
         input: &GameplayInputState,
     ) -> Result<GameTickReport, String> {
-        self.open_terminal_guard()?;
+        self.begin_mission_tick()?;
         let clamped_ms = dt_ms.clamp(GAME_TICK_MIN_MS, GAME_TICK_MAX_MS);
         let dt_sec = clamped_ms as f32 * 0.001_f32;
 
         // Handle game-over retry or freeze movement/combat inputs while game over.
         let mut effective_input = input.clone();
+        if input.retry_game_over && self.requires_scene_retry() {
+            return Err("this campaign scene must be reloaded to retry".into());
+        }
         if input.retry_game_over
             && !self.gameplay_tick.combat.game_over
             && self.gameplay_tick.race_retry_available()
@@ -3746,12 +3906,12 @@ impl MissionLoadSession {
                 self.release_dropped_weapons();
                 self.cancel_lockpick();
                 self.restore_active_doors();
-                self.restore_vehicle_damage();
+                self.restore_vehicle_damage()?;
                 self.restore_vehicle_deform_backups();
                 self.restore_punctured_wheels();
                 self.restore_shattered_glass_frames();
                 self.reset_lip_sync_state();
-                self.detach_equipped_weapon_mesh();
+                self.detach_equipped_weapon_mesh()?;
 
                 let primary_sector = self
                     .scene()
@@ -3797,11 +3957,7 @@ impl MissionLoadSession {
                     } else {
                         self.gameplay_tick.player_pre_car_parent = None;
                     }
-                    if let (Some(actor), Some(loader)) = (player_actor, self.loader.as_mut()) {
-                        if let Ok(human) = loader.content.actors.world.human_mut(actor) {
-                            human.set_car(None);
-                        }
-                    }
+                    self.leave_gameplay_seat(player_actor)?;
                     self.gameplay_tick.in_car = None;
                     self.gameplay_tick.car_speed_mps = 0.0;
                     self.gameplay_tick.prev_car_speed_mps = 0.0;
@@ -3820,6 +3976,7 @@ impl MissionLoadSession {
                 }
 
                 self.gameplay_tick.combat.reset_for_retry();
+                self.restore_player_lives(100, 100);
                 self.gameplay_tick.weapons = LiveWeaponInventory::default();
                 self.gameplay_tick.police.reset();
                 self.gameplay_tick.police_alert = PoliceAlertKind::None;
@@ -3859,30 +4016,9 @@ impl MissionLoadSession {
 
                 if !self.gameplay_tick.active_mission_name.is_empty() {
                     let mission_name = self.gameplay_tick.active_mission_name.clone();
-                    if self.gameplay_tick.mise01.active {
-                        self.gameplay_tick.mise01 =
-                            crate::mise01_mission::Mise01MissionState::for_mission(
-                                &mission_name,
-                                start_pos,
-                                start_yaw,
-                            );
-                    }
-                    if self.gameplay_tick.mise02a_taxi.active {
-                        self.gameplay_tick.mise02a_taxi =
-                            crate::campaign_missions::Mise02aTaxiState::for_mission(
-                                &mission_name,
-                                start_pos,
-                                start_yaw,
-                            );
-                    }
-                    if self.gameplay_tick.mise03_morello.active {
-                        self.gameplay_tick.mise03_morello =
-                            crate::campaign_missions::Mise03MorelloState::for_mission(
-                                &mission_name,
-                                start_pos,
-                                start_yaw,
-                            );
-                    }
+                    self.gameplay_tick.mise01 =
+                        crate::mise01_mission::Mise01MissionState::for_mission(&mission_name);
+                    self.gameplay_tick.script_waypoint = None;
                     if self.gameplay_tick.mise14_parnik.active {
                         self.gameplay_tick.mise14_parnik =
                             crate::campaign_missions::Mise14ParnikState::for_mission(
@@ -3908,6 +4044,7 @@ impl MissionLoadSession {
                 self.gameplay_tick.player_yaw = start_yaw;
                 self.gameplay_tick.camera_yaw_offset = 0.0;
                 self.gameplay_tick.camera_pitch = 0.0;
+                self.gameplay_tick.last_view = None;
                 self.game_inline.set_player_pos(start_pos);
                 self.game_inline.set_player_speed(0.0);
                 let spawn_dir = direction_from_yaw(start_yaw);
@@ -3927,6 +4064,7 @@ impl MissionLoadSession {
                     }
                 }
 
+                self.restore_tram_collisions()?;
                 self.gameplay_tick.register_mission_hostiles(start_pos[1]);
                 if let Some(indicators) = self.indicators.as_mut() {
                     indicators
@@ -3940,6 +4078,7 @@ impl MissionLoadSession {
                 effective_input.sprint_or_handbrake = false;
                 effective_input.handbrake = false;
                 effective_input.horn_pressed = false;
+                effective_input.toggle_headlights = false;
                 effective_input.crouch = false;
                 effective_input.jump_pressed = false;
                 effective_input.enter_exit_car_pressed = false;
@@ -3949,12 +4088,21 @@ impl MissionLoadSession {
             }
         }
 
+        if self.script_menu.blocks_player_input() || self.player_controls_locked()? {
+            effective_input = GameplayInputState::default();
+        }
+        let input = &effective_input;
         self.reset_race_grid_if_requested()?;
-        let core = Pc24PrecisionState::run_owner(
+        self.bind_chapter_inventory();
+        let mut core = Pc24PrecisionState::run_owner(
             self,
             |session| &mut session.precision,
             |session| session.tick_gameplay_core(clamped_ms, dt_sec, &effective_input),
         )?;
+
+        let control_car = self.player_controlled_car();
+        let horn = effective_input.horn_pressed && control_car.is_some();
+        self.player_action_events(self.resolve_gameplay_player_actor(), core.shot_fired, horn)?;
 
         // Light-cache evaluation and bounded base-block streaming each manage
         // their own `Pc24PrecisionState::run_owner` scope, so invoke them
@@ -3973,9 +4121,9 @@ impl MissionLoadSession {
             .unwrap_or_default();
 
         // Handle interactive headlights toggle (`L`) before city tick runs.
-        if input.toggle_headlights {
+        if let Some(car) = control_car.filter(|_| input.toggle_headlights) {
             let want_lights = !self.headlights_active();
-            self.gameplay_tick.city_tick.headlights_override = Some(want_lights);
+            self.gameplay_tick.city_tick.headlights_override = Some((car, want_lights));
         }
 
         // Living city AI tick (traffic cars, pedestrians, railways, drawbridges)
@@ -3983,29 +4131,103 @@ impl MissionLoadSession {
         let mut city_state = std::mem::take(&mut self.gameplay_tick.city_tick);
         let city_res = city_tick::tick_city_actors(self, &mut city_state, clamped_ms);
         self.gameplay_tick.city_tick = city_state;
-        let city_tick_report = city_res?;
+        let mut city_tick_report = city_res?;
 
         // Live mission script tick (entity & detector scripts with graceful
         // per-actor frontier isolation). Suppressed during Racing Championship
         // so Fairplay story `mise06-autodrom` garage cutscenes never hijack the race.
-        let mission_scripts_report =
-            if self.gameplay_tick.championship.active || self.gameplay_tick.race_grid.is_some() {
-                self.gameplay_tick
-                    .mission_scripts
-                    .pending_cutscene_commands
-                    .clear();
-                self.gameplay_tick.mission_scripts.cutscene_playing_flag = false;
-                MissionScriptTickReport::default()
-            } else {
-                let mut script_state = std::mem::take(&mut self.gameplay_tick.mission_scripts);
-                let script_res = mission_script_tick::tick_mission_scripts_in_gameplay(
-                    self,
-                    &mut script_state,
-                    clamped_ms,
-                );
-                self.gameplay_tick.mission_scripts = script_state;
-                script_res?
-            };
+        let seat_before_scripts = self.current_player_seat();
+        let player_pos_before_scripts = self.game_inline.player_pos();
+        let mission_scripts_report = if !self.run_story_scripts_this_tick() {
+            // In story mode tick_script_indicators already owns this
+            // step. A nested race suspends script timers, not the fade.
+            if let Some(hud) = &mut self.indicators {
+                hud.tick_fade(clamped_ms);
+            }
+            self.gameplay_tick
+                .mission_scripts
+                .pending_cutscene_commands
+                .clear();
+            self.gameplay_tick.mission_scripts.cutscene_playing_flag = false;
+            MissionScriptTickReport::default()
+        } else {
+            let mut script_state = std::mem::take(&mut self.gameplay_tick.mission_scripts);
+            let script_res = mission_script_tick::tick_mission_scripts_in_gameplay(
+                self,
+                &mut script_state,
+                clamped_ms,
+            );
+            self.gameplay_tick.mission_scripts = script_state;
+            script_res?
+        };
+        if let Some(round) = core.pending_shot.take() {
+            self.commit_pending_shot(round)?;
+        }
+        self.begin_requested_race()?;
+
+        // A script can move the player's car without changing the seat.
+        let seat_changed = self.current_player_seat() != seat_before_scripts;
+        if seat_changed
+            || (self.gameplay_tick.in_car.is_some()
+                && self.game_inline.player_pos() != player_pos_before_scripts)
+        {
+            Pc24PrecisionState::run_owner(
+                self,
+                |session| &mut session.precision,
+                |session| {
+                    if seat_changed {
+                        // Match the visible lamps to the new seat before this
+                        // frame is drawn, without advancing city traffic twice.
+                        let mut city = std::mem::take(&mut session.gameplay_tick.city_tick);
+                        city_tick_report.headlights_lit =
+                            city_tick::tick_night_headlights(session, &mut city);
+                        session.gameplay_tick.city_tick = city;
+                    }
+                    session.refresh_script_seat(&mut core)
+                },
+            )?;
+        }
+
+        city_tick_report.headlights_lit += self.tick_vehicle_lights(clamped_ms)?;
+
+        // A script track can move the player after the locomotion pass.
+        if self.gameplay_tick.in_car.is_none()
+            && self.game_inline.player_pos() != player_pos_before_scripts
+        {
+            core.player_pos = self.game_inline.player_pos();
+        }
+
+        Pc24PrecisionState::run_owner(
+            self,
+            |session| &mut session.precision,
+            |session| session.refresh_foot_sector(),
+        )?;
+        self.refresh_player_inventory()?;
+        // Publish the prompt after scripts have armed or consumed actions
+        // and updated the player's frame, including a scripted seat change.
+        if !self.gameplay_tick.championship_results_open() {
+            Pc24PrecisionState::run_owner(
+                self,
+                |session| &mut session.precision,
+                |session| session.update_interaction_prompt(core.player_pos),
+            );
+        }
+
+        // The script pass may have just moved the active camera. Read its
+        // new pose before publishing this frame or updating the listener.
+        if self.camera_runtime.mode() == crate::game_camera_begin::CAMERA_C_LOCK {
+            if let Some((pos, target)) = Pc24PrecisionState::run_owner(
+                self,
+                |session| &mut session.precision,
+                |session| session.active_locked_camera_pose(),
+            )? {
+                core.camera_pos = pos;
+                core.camera_target = target;
+            }
+        }
+
+        self.gameplay_tick.last_view =
+            destruction::PlayerView::new(core.camera_pos, core.camera_target);
 
         // Synchronize RuntimeAudio listener pose and driving/footstep cues.
         let in_car = self.gameplay_tick.in_car.is_some();
@@ -4016,11 +4238,15 @@ impl MissionLoadSession {
         } else {
             player_speed
         };
-        let drive_out = core.drive_step.as_ref();
+        // A mission program can change seats or disable a car after input
+        // dispatch. Do not replay a held key on the new driver or car.
+        let driven_car = self.player_controlled_car();
+        let controls_current = driven_car.is_some() && driven_car == control_car;
+        let drive_out = core.drive_step.as_ref().filter(|_| controls_current);
         let cue_input = AudioCueInput {
             dt_s: dt_sec,
             in_car,
-            engine_running: in_car && !self.gameplay_tick.player_vehicle_disabled(),
+            engine_running: driven_car.is_some(),
             car_speed_mps: self.gameplay_tick.car_speed_mps,
             car_gear: self.gameplay_tick.car_gear,
             car_rpm_norm: self.gameplay_tick.car_rpm,
@@ -4028,10 +4254,14 @@ impl MissionLoadSession {
             clutch_engagement: drive_out.map_or(1.0, |d| d.clutch_engagement),
             just_shifted: drive_out.is_some_and(|d| d.just_shifted),
             skid_intensity: drive_out.map_or(0.0, |d| d.skid_intensity),
-            brake_input: clamp01(effective_input.backward),
-            handbrake: effective_input.sprint_or_handbrake || effective_input.handbrake,
-            horn_pressed: effective_input.horn_pressed
-                && !self.gameplay_tick.player_vehicle_disabled(),
+            brake_input: if controls_current {
+                clamp01(effective_input.backward)
+            } else {
+                0.0
+            },
+            handbrake: controls_current
+                && (effective_input.sprint_or_handbrake || effective_input.handbrake),
+            horn_pressed: controls_current && horn,
             on_foot_speed_mps: if in_car { 0.0 } else { player_speed },
             player_pos: core.player_pos,
             player_velocity: [fwd_x * signed_speed, 0.0, fwd_z * signed_speed],
@@ -4039,6 +4269,7 @@ impl MissionLoadSession {
             camera_target: core.camera_target,
             master_volume: 1.0,
         };
+        self.sample_script_guidance();
         let (nearest_traffic, nearest_tram, pursuer_dist) =
             self.compute_spatial_audio_distances(core.player_pos);
         let siren = self.gameplay_tick.police_siren_active();
@@ -4052,16 +4283,6 @@ impl MissionLoadSession {
         self.gameplay_tick.audio_bridge = audio_bridge;
 
         let car_speed_kmh = self.gameplay_tick.car_speed_mps.abs() * 3.6;
-        if self.gameplay_tick.mise01.active {
-            let player_yaw = self.gameplay_tick.player_yaw;
-            self.gameplay_tick.mise01.tick(
-                clamped_ms,
-                core.player_pos,
-                player_yaw,
-                in_car,
-                car_speed_kmh,
-            );
-        }
 
         let player_yaw = self.gameplay_tick.player_yaw;
         let _freeride_out = self.gameplay_tick.freeride_economy.tick_taxi_only(
@@ -4071,7 +4292,7 @@ impl MissionLoadSession {
             in_car,
         );
 
-        // Keep combat targets synced with newly ticked pedestrians and pursuer.
+        // Keep combat targets synced with newly ticked pedestrians.
         self.sync_combat_targets();
 
         Ok(GameTickReport {
@@ -4105,7 +4326,94 @@ impl MissionLoadSession {
             just_shifted: cue_input.just_shifted,
             engine_load: cue_input.engine_load,
             clutch_engagement: cue_input.clutch_engagement,
+            audio_input: cue_input,
         })
+    }
+
+    // These are host-only reactions shared by projectiles and vehicle
+    // blasts. The live actor pass, including traffic, has already run.
+    fn apply_host_explosion_reactions(
+        &mut self,
+        ev: crate::grenade_explosions::ExplosionEvent,
+        player_pos: [f32; 3],
+    ) -> bool {
+        // Apply explosive blast damage to nearby armed police shooters.
+        let police_hits: Vec<(u32, [f32; 3], i32)> = self
+            .gameplay_tick
+            .hostile_ai
+            .shooters()
+            .iter()
+            .filter(|s| s.health > 0 && pursuit::is_police_officer(s.id))
+            .filter_map(|s| {
+                let d = dist_xz_finite([ev.pos[0], ev.pos[2]], [s.pos[0], s.pos[2]])?;
+                (d <= ev.radius).then(|| {
+                    let dmg = (ev.power * (1.0 - (d / ev.radius.max(0.1)) * 0.5))
+                        .round()
+                        .max(1.0) as i32;
+                    (s.id, s.pos, s.health.saturating_sub(dmg))
+                })
+            })
+            .collect();
+        for (pid, ppos, new_hp) in police_hits {
+            if new_hp <= 0 {
+                self.gameplay_tick.hostile_ai.remove_shooter(pid);
+                self.gameplay_tick.combat.enemies_defeated =
+                    self.gameplay_tick.combat.enemies_defeated.saturating_add(1);
+            } else {
+                self.gameplay_tick
+                    .hostile_ai
+                    .update_shooter_pos(pid, ppos, new_hp);
+            }
+        }
+        if !ev.is_fire && self.gameplay_tick.campaign_chapter.active {
+            let kills = self
+                .gameplay_tick
+                .campaign_chapter
+                .apply_explosion_damage(ev.pos, ev.radius, ev.power);
+            if kills > 0 {
+                self.gameplay_tick.combat.enemies_defeated = self
+                    .gameplay_tick
+                    .combat
+                    .enemies_defeated
+                    .saturating_add(kills as u32);
+            }
+        }
+        if self.gameplay_tick.mise14_parnik.active
+            && matches!(
+                self.gameplay_tick.mise14_parnik.phase,
+                crate::campaign_missions::ParnikPhase::FindCouncilman
+                    | crate::campaign_missions::ParnikPhase::EliminateCouncilman
+            )
+        {
+            if let Some(d) = dist_xz_finite(
+                [ev.pos[0], ev.pos[2]],
+                self.gameplay_tick.mise14_parnik.councilman_xz,
+            ) {
+                if d <= ev.radius {
+                    self.gameplay_tick.mise14_parnik.phase =
+                        crate::campaign_missions::ParnikPhase::EscapeToBoat;
+                    self.gameplay_tick.mise14_parnik.distance_to_target_m = dist_xz_finite(
+                        [player_pos[0], player_pos[2]],
+                        self.gameplay_tick.mise14_parnik.boat_xz,
+                    )
+                    .unwrap_or(0.0);
+                    self.gameplay_tick.mise14_parnik.toast = Some((
+                        "Radní zneškodněn! Rychle na záď k Paulieho člunu!".to_string(),
+                        3200,
+                    ));
+                    self.gameplay_tick.combat.enemies_defeated =
+                        self.gameplay_tick.combat.enemies_defeated.saturating_add(1);
+                }
+            }
+        }
+        self.gameplay_tick.crash_shake_ms = self.gameplay_tick.crash_shake_ms.max(280);
+        self.gameplay_tick.crash_shake_intensity =
+            self.gameplay_tick.crash_shake_intensity.max(0.65);
+        let mut city_state = std::mem::take(&mut self.gameplay_tick.city_tick);
+        city_tick::apply_ambient_impact(self, &mut city_state, ev.pos, ev.radius.max(2.5), 12.0);
+        self.gameplay_tick.city_tick = city_state;
+        dist_xz_finite([player_pos[0], player_pos[2]], [ev.pos[0], ev.pos[2]])
+            .is_some_and(|d| d <= 60.0)
     }
 
     fn tick_gameplay_core(
@@ -4157,21 +4465,14 @@ impl MissionLoadSession {
             .saturating_sub(dt_ms);
 
         if self.gameplay_tick.championship_results_open() {
+            self.gameplay_tick.combat.tick_status_toast(dt_ms);
             return self.hold_race_results(active_camera, primary_sector, dt_sec);
         }
 
         // Ensure `in_car` still names a live car frame if one is stored.
         if let Some(car_actor) = self.gameplay_tick.in_car {
             if self.resolve_live_actor_frame(car_actor).is_none() {
-                self.restore_saved_brake_lights();
-                self.gameplay_tick.in_car = None;
-                self.gameplay_tick.car_speed_mps = 0.0;
-                self.gameplay_tick.prev_car_speed_mps = 0.0;
-                self.gameplay_tick.car_steer_rad = 0.0;
-                self.gameplay_tick.car_gear = 0;
-                self.gameplay_tick.car_rpm = 0.0;
-                self.gameplay_tick.engine_smoke_alpha = 0.0;
-                self.gameplay_tick.vehicle_drive = VehicleDriveState::default();
+                self.exit_car_for_restore(player_actor, player_frame, primary_sector)?;
             }
         }
         // Ensure `in_tram` still names a live tram/wagon frame if one is stored.
@@ -4189,9 +4490,12 @@ impl MissionLoadSession {
                     .filter(|&p| self.arena.frame(p).is_ok())
                     .or(primary_sector);
                 let _ = self.arena.link_frame(pframe, restore_parent, 0);
+                let local = self.world_pos_to_frame_local(pframe, self.game_inline.player_pos());
+                let _ = self.arena.set_frame_position(pframe, local);
                 let _ = self.arena.set_frame_on(pframe, 1);
                 let _ = self.arena.update_frame(pframe);
             }
+            self.restore_tram_collisions()?;
             self.gameplay_tick.in_tram = None;
             self.gameplay_tick.in_tram_frame = None;
         }
@@ -4200,23 +4504,27 @@ impl MissionLoadSession {
         let health_before_tick = self.gameplay_tick.combat.player_health;
 
         // Unified `E` interaction priority:
-        // 1) Exit car/tram, 2) Pick up dropped weapon, 3) Toggle usable door,
+        // 1) Exit car/tram, 2) Pick up dropped weapon or use detector, 3) Toggle usable door,
         // 4) Board railway tram/wagon, 5) Board or lockpick nearest parked car.
         let mut car_transitioned = false;
         if input.enter_exit_car_pressed
             && (!self.gameplay_tick.race_driving()
                 || self.gameplay_tick.vehicle_fire_warning_ms().is_some())
         {
+            self.refresh_foot_sector()?;
             car_transitioned =
                 self.handle_interact_pressed(player_actor, player_frame, primary_sector)?;
         }
 
         // Advance any active smooth door swings (`Opening` / `Closing`).
         self.tick_interactive_doors(dt_ms);
+        self.clear_vehicle_contacts();
+        self.finish_vehicle_hit_step()?;
+        self.tick_watched_car(player_actor, dt_ms)?;
 
         // Handle authentic Mafia 1 speed limiter toggle (`F5`).
-        if input.toggle_speed_limiter {
-            self.gameplay_tick.speed_limiter_enabled = !self.gameplay_tick.speed_limiter_enabled;
+        if input.toggle_speed_limiter && self.player_controlled_car().is_some() {
+            self.set_player_speed_limiter(!self.player_speed_limiter());
         }
 
         // Handle camera mode cycling and free-look orbit deltas before movement
@@ -4238,32 +4546,10 @@ impl MissionLoadSession {
 
         // Handle weapon selection (`1`/`2`/`3`/`4`/`5`/`6`) and holster toggle (`Q`) before
         // locomotion so stance-specific orientation & animation select immediately.
-        if let Some(slot) = input.select_weapon_slot {
-            let prev_slot = self.gameplay_tick.weapons.active_slot;
-            let was_holstered = self.gameplay_tick.weapons.holstered;
-            self.gameplay_tick.weapons.select_and_draw(slot);
-            let unholstered_now = was_holstered && !self.gameplay_tick.weapons.holstered;
-            if self.gameplay_tick.weapons.active_slot != prev_slot || unholstered_now {
-                self.gameplay_tick.combat.reload_remaining_ms = 0;
-                if unholstered_now {
-                    self.gameplay_tick.combat.fire_cooldown_ms = 0;
-                    self.gameplay_tick.combat.melee_swing_ms = 0;
-                }
-            }
-        }
-        if input.toggle_holster {
-            self.gameplay_tick.weapons.toggle_holster();
-            if self.gameplay_tick.weapons.holstered {
-                self.gameplay_tick.combat.reload_remaining_ms = 0;
-            }
-        }
+        self.select_player_weapon(input)?;
 
         // Advance active vehicle lockpicking before locomotion (cancels on movement/jump/shoot).
-        if self.gameplay_tick.lockpick.is_some()
-            && self.tick_lockpick(dt_ms, input, player_actor, player_frame, health_before_tick)?
-        {
-            car_transitioned = true;
-        }
+        self.tick_lockpick(dt_ms, input, player_actor, player_frame, health_before_tick)?;
 
         // Locomotion & animation.
         let mut player_anim_ticked = false;
@@ -4344,6 +4630,15 @@ impl MissionLoadSession {
                     }
                 }
             }
+            // Only a reported contact reaches Was_Collision. A host crash
+            // effect can also result from a sudden speed change alone.
+            if collision_impact && speed_drop > 0.0 && !self.gameplay_tick.player_vehicle_disabled()
+            {
+                self.damage_vehicles_on_contact(
+                    speed_drop,
+                    car_collision_res.and_then(|impact| impact.vehicle_contact),
+                )?;
+            }
             self.gameplay_tick.prev_car_speed_mps = cur_speed;
         } else {
             self.gameplay_tick.prev_car_speed_mps = 0.0;
@@ -4355,15 +4650,28 @@ impl MissionLoadSession {
             0.0
         };
 
-        let police_enabled = self.police_enabled();
-        if !police_enabled {
-            self.disable_police_response();
-        }
+        let police_response = self.prepare_police_response(rammed_police);
         self.sync_combat_targets();
-        let engine_running = in_car_now && !self.gameplay_tick.player_vehicle_disabled();
+        let engine_running = in_car_now
+            && !self.player_is_passenger()
+            && !self.gameplay_tick.player_vehicle_disabled();
         self.gameplay_tick
             .combat
             .step_fuel(dt_ms, engine_running, speed_kmh);
+        if let (Some(actor), Some(loader)) = (self.gameplay_tick.in_car, self.loader.as_mut()) {
+            let (car, services) = loader
+                .content
+                .actors
+                .world
+                .car_and_services_mut(actor)
+                .map_err(|e| format!("driven car condition: {e:?}"))?;
+            if car.game_init_entered() {
+                car.publish_host_fuel(self.gameplay_tick.combat.car_fuel)?;
+                car.sample_host_wheels(services, &mut self.arena, |bottom| {
+                    host_wheel_touches_road(&self.collision, bottom)
+                })?;
+            }
+        }
         self.gameplay_tick.weather_particles.tick(
             dt_ms,
             in_car_now,
@@ -4393,45 +4701,59 @@ impl MissionLoadSession {
         // The finish tick itself can also be the last millisecond on a
         // vehicle's fuse. Results own the controls from this point onwards.
         if self.gameplay_tick.championship_results_open() {
+            self.gameplay_tick.combat.tick_status_toast(dt_ms);
             return self.hold_race_results(active_camera, primary_sector, dt_sec);
         }
-        if self.gameplay_tick.mise02a_taxi.active {
-            let earned = self.gameplay_tick.mise02a_taxi.tick(
-                dt_ms,
-                player_pos,
-                self.gameplay_tick.player_yaw,
-                in_car_now,
-            );
-            if earned > 0 {
-                self.gameplay_tick.freeride_economy.cash_usd = self
-                    .gameplay_tick
-                    .freeride_economy
-                    .cash_usd
-                    .saturating_add(earned);
-            }
-        }
-
         let in_vehicle = in_car_now || self.gameplay_tick.in_tram.is_some();
+        let player_inventory::WeaponInput {
+            fire_requested,
+            reload_requested,
+            can_fire_weapon,
+            can_reload_weapon,
+        } = self.player_weapon_input(input, in_vehicle, dt_ms)?;
         let active_slot = self.gameplay_tick.weapons.active_slot;
-        let can_fire_weapon = !in_vehicle && self.gameplay_tick.weapons.can_fire_now();
-        let can_reload_weapon = !in_vehicle && self.gameplay_tick.weapons.can_reload_now();
-        let auto_reload_on_empty_fire = input.fire_weapon
-            && !in_vehicle
-            && !self.gameplay_tick.weapons.holstered
+        let firearm_ready = fire_requested
+            && can_fire_weapon
+            && !self.gameplay_tick.combat.game_over
+            && self.gameplay_tick.combat.reload_remaining_ms <= dt_ms
+            && !(reload_requested && can_reload_weapon)
+            && self.gameplay_tick.combat.fire_cooldown_ms <= dt_ms
             && !crate::combat_gameplay::is_melee_slot(active_slot)
-            && !crate::combat_gameplay::is_throwable_slot(active_slot)
-            && self.gameplay_tick.weapons.active().loaded == 0
-            && self.gameplay_tick.weapons.active().reserve > 0;
-        let reload_requested = input.reload_weapon || auto_reload_on_empty_fire;
-        let fire_requested = input.fire_weapon && !in_vehicle;
-        let morello_pursuer_xz = (self.gameplay_tick.mise01.active
-            && self.gameplay_tick.mise01.pursuer_active)
-            .then_some(self.gameplay_tick.mise01.pursuer_xz);
-
-        let aim_yaw = if !self.gameplay_tick.weapons.holstered {
-            wrap_angle(self.gameplay_tick.player_yaw + self.gameplay_tick.camera_yaw_offset)
+            && !crate::combat_gameplay::is_throwable_slot(active_slot);
+        // A combined turn and trigger press is one command. Present its
+        // new orbit immediately and keep that exact view through the shot.
+        // A stationary trigger uses the last visible, possibly still
+        // smoothing view. Kickback must never affect its own shot.
+        let trigger_view = if firearm_ready && (orbit_moved || camera_cycled) {
+            let pose = self.tick_chase_camera(
+                active_camera,
+                primary_sector,
+                player_pos,
+                dt_sec,
+                true,
+                orbit_moved,
+            )?;
+            self.gameplay_tick.last_view = destruction::PlayerView::new(pose.0, pose.1);
+            Some(pose)
         } else {
+            None
+        };
+
+        let aim_yaw = if self.gameplay_tick.weapons.holstered {
             self.gameplay_tick.player_yaw
+        } else {
+            let orbit =
+                wrap_angle(self.gameplay_tick.player_yaw + self.gameplay_tick.camera_yaw_offset);
+            if crate::combat_gameplay::is_melee_slot(active_slot)
+                || crate::combat_gameplay::is_throwable_slot(active_slot)
+            {
+                orbit
+            } else {
+                self.gameplay_tick
+                    .camera_ray()
+                    .filter(|(_, dir)| dir[0].hypot(dir[2]) > 1e-4)
+                    .map_or(orbit, |(_, dir)| dir[0].atan2(dir[2]))
+            }
         };
 
         let police_officers_alive_before = self.gameplay_tick.police_officer_count();
@@ -4465,21 +4787,46 @@ impl MissionLoadSession {
             ),
         };
 
+        // The script hand can hold a different model in the same shortcut
+        // family. Read its definition before committing a round or an event.
+        let (range, base_damage, close_range) = if fire_requested && can_fire_weapon {
+            self.player_hand_weapon()
+                .filter(|weapon| weapon.is_firearm())
+                .map_or(
+                    (
+                        range,
+                        base_damage,
+                        active_slot == crate::combat_gameplay::SLOT_PUMP_SHOTGUN,
+                    ),
+                    |weapon| (weapon.range, weapon.power, weapon.is_close_range()),
+                )
+        } else {
+            (range, base_damage, false)
+        };
         // step_combat immediately commits HP, kill credit and hit toasts.
-        // Expose only the first reachable target. A blocked round still
-        // advances the weapon, consumes ammo and alerts the police.
-        let shot = (fire_requested
-            && can_fire_weapon
+        // With a live grid, leave its target slice empty until TickShoot.
+        // The trigger still advances the weapon, spends ammo and alerts police.
+        let shot = firearm_ready
+            .then(|| self.plan_player_gunshot(player_pos, aim_yaw, range, cone_rad))
+            .transpose()?;
+        // A stroke, like a shot, must select cover before combat can
+        // commit a hit, a kill or an assisted hit on a chapter enemy.
+        let strike = if fire_requested
             && self.gameplay_tick.combat.fire_cooldown_ms <= dt_ms
-            && !crate::combat_gameplay::is_melee_slot(active_slot)
-            && !crate::combat_gameplay::is_throwable_slot(active_slot))
-        .then(|| self.plan_player_gunshot(player_pos, aim_yaw, range, cone_rad));
+            && (self.gameplay_tick.weapons.holstered
+                || crate::combat_gameplay::is_melee_slot(active_slot))
+        {
+            self.plan_player_strike(player_pos, aim_yaw, CONE_MELEE_SHOTGUN_RAD)?
+        } else {
+            None
+        };
         let targets = &mut self.gameplay_tick.combat_targets;
         let candidates: &mut [_] = match &shot {
             Some(shot) => match shot.target_index {
                 Some(index) => std::slice::from_mut(&mut targets[index]),
                 None => &mut [],
             },
+            None if strike.is_some() => &mut [],
             None => targets.as_mut_slice(),
         };
         let mut combat_out = self.gameplay_tick.combat.step_combat(
@@ -4497,13 +4844,12 @@ impl MissionLoadSession {
             can_fire_weapon,
             can_reload_weapon,
             candidates,
-            morello_pursuer_xz,
+            // Live shooters resolve aim, cover, ammunition and damage in their own actions.
+            None,
         );
-        if combat_out.reload_completed {
-            self.gameplay_tick.weapons.finish_reload();
-        }
+        self.apply_player_reload(&combat_out, input.fire_weapon)?;
 
-        if combat_out.melee_swung {
+        if combat_out.melee_swung && strike.is_none() {
             let _ = self.reconcile_standalone_hostile_hit(player_pos, &mut combat_out);
             let _ = self.reconcile_chapter_enemy_hit(
                 player_pos,
@@ -4515,36 +4861,25 @@ impl MissionLoadSession {
                 &mut combat_out,
             );
         }
-        if let Some(shot) = shot.filter(|_| combat_out.shot_fired) {
-            self.gameplay_tick.weapons.consume_one_round();
-            if shot.chapter.is_some() {
-                let _ = self.apply_aimed_chapter_hit(
-                    player_pos,
-                    weapon_slot,
-                    base_damage,
-                    shot.chapter,
-                    &mut combat_out,
-                );
-            } else if shot.target_index.is_some() {
-                let _ = self.reconcile_standalone_hostile_hit(player_pos, &mut combat_out);
-            }
-            let fx = &mut self.gameplay_tick.ballistics_fx;
-            fx.spawn_gunshot_world(
+        let shot = shot.filter(|_| combat_out.shot_fired);
+        let mut pending_shot = None;
+        if let Some(shot) = shot {
+            self.spend_player_round()?;
+            let round = gunshot::PlayerRound {
+                shot,
+                player_actor,
+                player_pos,
+                aim_yaw,
                 active_slot,
-                combat_out.hit_target_id.is_some(),
-                Some(shot.muzzle),
-                Some(shot.aim_dir),
-                Some(shot.end),
-            );
-            // World tracers normally receive cosmetic spread. Pin the
-            // primary bullet to its measured hit, leaving pellet spread.
-            if let Some(primary) = fx.tracers.last_mut() {
-                primary.world_end = Some(shot.end);
+                weapon_slot,
+                base_damage,
+                close_range,
+            };
+            if round.shot.pending.is_some() {
+                pending_shot = Some(round);
+            } else {
+                self.finish_player_shot(round, None, &mut combat_out)?;
             }
-            self.handle_gunfire_vehicle_and_glass_hits(&shot);
-            let mut city_state = std::mem::take(&mut self.gameplay_tick.city_tick);
-            city_tick::apply_ambient_impact(self, &mut city_state, shot.end, 1.8, 7.0);
-            self.gameplay_tick.city_tick = city_state;
         }
         let mut throw_triggered = false;
         if !in_vehicle {
@@ -4563,7 +4898,7 @@ impl MissionLoadSession {
                     throw_fwd,
                     throw_pitch,
                 ) {
-                    self.gameplay_tick.weapons.consume_one_round();
+                    self.spend_player_throwable(throw_kind)?;
                     self.gameplay_tick.combat.melee_swing_ms = self
                         .gameplay_tick
                         .combat
@@ -4573,35 +4908,27 @@ impl MissionLoadSession {
                 }
             }
         }
-        if let Some(target_id) = combat_out.hit_target_id {
-            self.gameplay_tick.crosshair_hit_flash_ms = 220;
-            if (PEDESTRIAN_TARGET_ID_BASE..CHAPTER_ENEMY_TARGET_ID_BASE).contains(&target_id) {
-                let mut city_state = std::mem::take(&mut self.gameplay_tick.city_tick);
-                city_tick::trigger_pedestrian_combat_reaction(
-                    self,
-                    &mut city_state,
-                    target_id - PEDESTRIAN_TARGET_ID_BASE,
-                    combat_out.enemy_defeated,
-                );
-                self.gameplay_tick.city_tick = city_state;
-            }
-        }
+        self.present_combat_hit(&combat_out);
         let mut punch_swung = false;
         let mut melee_swung = combat_out.melee_swung || throw_triggered;
-        if !in_vehicle
+        if fire_requested
+            && !throw_triggered
             && self.gameplay_tick.weapons.holstered
-            && input.fire_weapon
             && !self.gameplay_tick.combat.game_over
         {
             let mut punch_out = self.gameplay_tick.combat.step_unarmed_punch(
                 [player_pos[0], player_pos[2]],
                 aim_yaw,
-                &mut self.gameplay_tick.combat_targets,
+                if strike.is_some() {
+                    &mut []
+                } else {
+                    &mut self.gameplay_tick.combat_targets
+                },
             );
             punch_swung = punch_out.melee_swung;
             melee_swung |= punch_swung;
 
-            if punch_swung {
+            if punch_swung && strike.is_none() {
                 let _ = self.reconcile_standalone_hostile_hit(player_pos, &mut punch_out);
                 let _ = self.reconcile_chapter_enemy_hit(
                     player_pos,
@@ -4630,119 +4957,58 @@ impl MissionLoadSession {
         }
         let attack_triggered = combat_out.shot_fired || combat_out.melee_swung || punch_swung;
         if combat_out.melee_swung || punch_swung {
-            let (sin_y, cos_y) = aim_yaw.sin_cos();
-            let strike_pos = [
-                flush_pc24(player_pos[0] + sin_y * 1.4),
-                flush_pc24(player_pos[1] + 0.9),
-                flush_pc24(player_pos[2] + cos_y * 1.4),
-            ];
-            let mut city_state = std::mem::take(&mut self.gameplay_tick.city_tick);
-            city_tick::apply_ambient_impact(self, &mut city_state, strike_pos, 2.2, 5.5);
-            self.gameplay_tick.city_tick = city_state;
+            let mut dynamic_hit = false;
+            match strike {
+                Some(destruction::StrikeContact::Cover { hit, direction }) => {
+                    if let Some(impact) = hit.dynamic {
+                        let player = player_actor.ok_or("lost player during strike")?;
+                        let power = self.player_strike_power(player)?;
+                        self.deliver_dynamic_impact(
+                            impact,
+                            human_target::Attack::Strike,
+                            direction,
+                            hit.point,
+                            power,
+                        )?;
+                        dynamic_hit = true;
+                    } else if let Some(vehicle) = hit.vehicle {
+                        self.strike_vehicle(player_actor, vehicle, hit.point, aim_yaw)?;
+                    }
+                }
+                Some(destruction::StrikeContact::Human(contact)) => {
+                    let player = player_actor.ok_or("lost player during strike")?;
+                    let power = self.player_strike_power(player)?;
+                    self.commit_player_hit(
+                        player,
+                        contact,
+                        human_damage::MissionHumanHit::Stroke { power },
+                    )?;
+                }
+                None => {}
+            }
+            if !dynamic_hit {
+                let (sin_y, cos_y) = aim_yaw.sin_cos();
+                let strike_pos = [
+                    flush_pc24(player_pos[0] + sin_y * 1.4),
+                    flush_pc24(player_pos[1] + 0.9),
+                    flush_pc24(player_pos[2] + cos_y * 1.4),
+                ];
+                let mut city_state = std::mem::take(&mut self.gameplay_tick.city_tick);
+                city_tick::apply_ambient_impact(self, &mut city_state, strike_pos, 2.2, 5.5);
+                self.gameplay_tick.city_tick = city_state;
+            }
         }
 
         // Tick thrown Molotovs, Frag Grenades, explosions, fire pools, and smoke trails.
-        let mut explosion_events = {
-            let collision = &self.collision;
-            let base_y = player_pos[1];
-            self.gameplay_tick.grenade_explosions.tick(dt_ms, |x, z| {
-                query_ground_height_in_collision(collision, [x, base_y, z])
-            })
-        };
-        self.tick_vehicle_damage(dt_ms, player_pos, &mut explosion_events);
-        let mut explosion_near = false;
+        let mut explosion_events = self.tick_throwables(dt_ms, player_pos[1])?;
+        // Vehicle damage appends wrecks whose player hit was already settled.
+        let projectile_count = explosion_events.len();
+        self.tick_vehicle_damage(dt_ms, player_pos, &mut explosion_events)?;
+        let (projectiles, wrecks) = explosion_events.split_at(projectile_count);
+        self.apply_gameplay_explosions(projectiles, wrecks, dt_ms)?;
+        let mut explosion_near = self.take_script_blast_alert();
         for ev in explosion_events {
-            if dist_xz_finite([player_pos[0], player_pos[2]], [ev.pos[0], ev.pos[2]])
-                .is_some_and(|d| d <= 60.0)
-            {
-                explosion_near = true;
-            }
-            // Apply explosive blast damage to nearby armed police shooters.
-            let police_hits: Vec<(u32, [f32; 3], i32)> = self
-                .gameplay_tick
-                .hostile_ai
-                .shooters()
-                .iter()
-                .filter(|s| s.health > 0 && pursuit::is_police_officer(s.id))
-                .filter_map(|s| {
-                    let d = dist_xz_finite([ev.pos[0], ev.pos[2]], [s.pos[0], s.pos[2]])?;
-                    (d <= ev.radius).then(|| {
-                        let dmg = (ev.power * (1.0 - (d / ev.radius.max(0.1)) * 0.5))
-                            .round()
-                            .max(1.0) as i32;
-                        (s.id, s.pos, s.health.saturating_sub(dmg))
-                    })
-                })
-                .collect();
-            for (pid, ppos, new_hp) in police_hits {
-                if new_hp <= 0 {
-                    self.gameplay_tick.hostile_ai.remove_shooter(pid);
-                    self.gameplay_tick.combat.enemies_defeated =
-                        self.gameplay_tick.combat.enemies_defeated.saturating_add(1);
-                } else {
-                    self.gameplay_tick
-                        .hostile_ai
-                        .update_shooter_pos(pid, ppos, new_hp);
-                }
-            }
-            if self.gameplay_tick.mise03_morello.active {
-                self.gameplay_tick
-                    .mise03_morello
-                    .apply_explosion_or_fire(ev.pos, ev.radius, ev.power);
-            }
-            if !ev.is_fire && self.gameplay_tick.campaign_chapter.active {
-                let kills = self
-                    .gameplay_tick
-                    .campaign_chapter
-                    .apply_explosion_damage(ev.pos, ev.radius, ev.power);
-                if kills > 0 {
-                    self.gameplay_tick.combat.enemies_defeated = self
-                        .gameplay_tick
-                        .combat
-                        .enemies_defeated
-                        .saturating_add(kills as u32);
-                }
-            }
-            if self.gameplay_tick.mise14_parnik.active
-                && matches!(
-                    self.gameplay_tick.mise14_parnik.phase,
-                    crate::campaign_missions::ParnikPhase::FindCouncilman
-                        | crate::campaign_missions::ParnikPhase::EliminateCouncilman
-                )
-            {
-                if let Some(d) = dist_xz_finite(
-                    [ev.pos[0], ev.pos[2]],
-                    self.gameplay_tick.mise14_parnik.councilman_xz,
-                ) {
-                    if d <= ev.radius {
-                        self.gameplay_tick.mise14_parnik.phase =
-                            crate::campaign_missions::ParnikPhase::EscapeToBoat;
-                        self.gameplay_tick.mise14_parnik.distance_to_target_m = dist_xz_finite(
-                            [player_pos[0], player_pos[2]],
-                            self.gameplay_tick.mise14_parnik.boat_xz,
-                        )
-                        .unwrap_or(0.0);
-                        self.gameplay_tick.mise14_parnik.toast = Some((
-                            "Radní zneškodněn! Rychle na záď k Paulieho člunu!".to_string(),
-                            3200,
-                        ));
-                        self.gameplay_tick.combat.enemies_defeated =
-                            self.gameplay_tick.combat.enemies_defeated.saturating_add(1);
-                    }
-                }
-            }
-            self.gameplay_tick.crash_shake_ms = self.gameplay_tick.crash_shake_ms.max(280);
-            self.gameplay_tick.crash_shake_intensity =
-                self.gameplay_tick.crash_shake_intensity.max(0.65);
-            let mut city_state = std::mem::take(&mut self.gameplay_tick.city_tick);
-            city_tick::apply_ambient_impact(
-                self,
-                &mut city_state,
-                ev.pos,
-                ev.radius.max(2.5),
-                12.0,
-            );
-            self.gameplay_tick.city_tick = city_state;
+            explosion_near |= self.apply_host_explosion_reactions(ev, player_pos);
         }
 
         // Apply ongoing Molotov fire-zone DPS each tick to mission targets & chapter hostiles.
@@ -4751,13 +5017,6 @@ impl MissionLoadSession {
                 continue;
             }
             let fire_dmg = fz.damage_dps * dt_sec;
-            if self.gameplay_tick.mise03_morello.active {
-                self.gameplay_tick.mise03_morello.apply_explosion_or_fire(
-                    fz.pos,
-                    fz.radius_m,
-                    fire_dmg,
-                );
-            }
             if self.gameplay_tick.campaign_chapter.active {
                 let kills = self.gameplay_tick.campaign_chapter.apply_explosion_damage(
                     fz.pos,
@@ -4774,26 +5033,6 @@ impl MissionLoadSession {
             }
         }
 
-        if self.gameplay_tick.mise03_morello.active {
-            self.gameplay_tick
-                .mise03_morello
-                .tick(dt_ms, player_pos, attack_triggered, in_car_now);
-            let y = finite_or_zero(player_pos[1]);
-            if self.gameplay_tick.mise03_morello.phase
-                == crate::campaign_missions::MorelloPhase::MissionComplete
-            {
-                self.gameplay_tick
-                    .hostile_ai
-                    .remove_shooter(MORELLO_GUARD_HOSTILE_ID);
-            } else {
-                let g = self.gameplay_tick.mise03_morello.guard_xz;
-                let pos = [g[0], y, g[1]];
-                let _ = self
-                    .gameplay_tick
-                    .hostile_ai
-                    .update_shooter_pos_only(MORELLO_GUARD_HOSTILE_ID, pos);
-            }
-        }
         if self.gameplay_tick.mise14_parnik.active {
             self.gameplay_tick
                 .mise14_parnik
@@ -4848,7 +5087,7 @@ impl MissionLoadSession {
         }
 
         // Tick hostile return-fire AI: spawn incoming enemy tracers and apply player hit damage.
-        let police_may_fire = police_enabled
+        let police_may_fire = police_response == pursuit::PoliceResponse::Automatic
             && self.gameplay_tick.police.tier() == crate::police_pursuit::PoliceTier::Shootout;
         let visuals = &self.gameplay_tick.hostile_visuals;
         // The AI rolls accuracy and starts its HUD splash before the host
@@ -4884,21 +5123,31 @@ impl MissionLoadSession {
                 flush_pc24(ev.target_pos[2]),
             ];
             let cars = cover_cars.get_or_insert_with(|| self.live_vehicle_frames());
-            let cover = self.first_shot_obstruction(cars, shooter_muzzle, target_torso);
+            let cover = self.checked_shot_obstruction(cars, shooter_muzzle, target_torso)?;
             let end = cover.map_or(target_torso, |hit| hit.point);
             self.gameplay_tick
                 .ballistics_fx
                 .spawn_enemy_tracer(shooter_muzzle, end);
             if ev.hit_player && ev.damage.is_finite() && ev.damage > 0.0 {
                 if let Some(hit) = cover {
-                    if let Some(frame) = hit.vehicle {
-                        self.damage_vehicle_on_shot(frame, shooter_muzzle, end, ev.damage);
+                    if let Some(impact) = hit.dynamic {
+                        self.deliver_dynamic_impact(
+                            impact,
+                            human_target::Attack::Bullet,
+                            crate::native_transform::vector_sub(target_torso, shooter_muzzle),
+                            end,
+                            ev.damage,
+                        )?;
+                    } else if let Some(frame) = hit.vehicle {
+                        self.damage_vehicle_on_shot(frame, shooter_muzzle, end, ev.damage)?;
                     }
                     continue;
                 }
-                player_hit = true;
                 let dmg = ev.damage.round().max(1.0) as i32;
-                self.gameplay_tick.combat.apply_player_damage(dmg);
+                if !self.damage_host_player(dmg)? {
+                    continue;
+                }
+                player_hit = true;
                 self.gameplay_tick.combat.blood_splash_ms =
                     self.gameplay_tick.combat.blood_splash_ms.max(360);
                 self.gameplay_tick.combat.damage_flash_ms =
@@ -4927,10 +5176,11 @@ impl MissionLoadSession {
             self.gameplay_tick.police_officer_count() < police_officers_alive_before;
         let nearest_officer_dist_m = self.nearest_police_officer(player_pos);
         let patrol_distance_m = self.nearest_patrol_car(player_pos);
-        let police_ev = self.gameplay_tick.police.tick_with_patrol_distance(
+        let police_ev = police_response.tick(
+            &mut self.gameplay_tick.police,
             crate::police_pursuit::PolicePursuitInput {
                 dt_ms,
-                enabled: police_enabled && !self.gameplay_tick.combat.game_over,
+                enabled: !self.gameplay_tick.combat.game_over,
                 in_car: in_car_now,
                 speed_kmh: if in_car_now {
                     speed_kmh
@@ -4979,13 +5229,10 @@ impl MissionLoadSession {
             player_frame,
             player_pos,
             dt_ms,
-        );
+        )?;
 
         // Rotate and auto-collect dropped 3D weapon pickups on walk-over.
         self.tick_dropped_weapons(player_pos, dt_sec);
-
-        // Refresh contextual Czech interaction prompt based on nearest interactable.
-        self.update_interaction_prompt(player_pos);
 
         // Handle wall Medkit heal (`G`). Only consume a one-use Medkit when Tommy
         // actually needs healing (`player_health < player_max_health`).
@@ -4997,7 +5244,7 @@ impl MissionLoadSession {
                 .campaign_chapter
                 .try_use_medkit(player_pos)
         {
-            let healed = self.gameplay_tick.combat.heal_player(50);
+            let healed = self.heal_host_player(50)?;
             if healed > 0 {
                 self.gameplay_tick.hostile_ai.blood_splash_ms = 0;
                 self.gameplay_tick
@@ -5009,14 +5256,14 @@ impl MissionLoadSession {
             if let Some(pframe) = player_frame {
                 let swing_key =
                     HumanAnimKey::new(HumanWeaponStance::Unarmed, HumanLocomotionKind::MeleeSwing);
-                if self.apply_player_blended_animation(pframe, swing_key, 0, 0.0, false) {
+                if self.apply_player_blended_animation(pframe, swing_key, 0, 0.0, false)? {
                     player_anim_ticked = true;
                 }
             }
         }
         let colt_shot_fired =
             combat_out.shot_fired && active_slot == crate::combat_gameplay::SLOT_COLT_1911;
-        self.sync_equipped_weapon_mesh(player_frame, dt_ms, colt_shot_fired);
+        self.sync_equipped_weapon_mesh(player_frame, dt_ms, colt_shot_fired)?;
 
         // Smoothly update engine damage smoke telemetry when vehicle hull drops below 45%.
         let target_smoke = if in_car_now
@@ -5039,20 +5286,24 @@ impl MissionLoadSession {
 
         // Live chase / orbit camera placement.
         let snap_camera = is_first_tick
+            || self.gameplay_tick.last_view.is_none()
             || self.gameplay_tick.tick_count == 1
             || car_transitioned
             || camera_cycled;
-        let (camera_pos, camera_target) = self.tick_chase_camera(
-            active_camera,
-            primary_sector,
-            player_pos,
-            dt_sec,
-            snap_camera,
-            orbit_moved,
-        )?;
+        let (camera_pos, camera_target) = match trigger_view {
+            Some(pose) => pose,
+            None => self.tick_chase_camera(
+                active_camera,
+                primary_sector,
+                player_pos,
+                dt_sec,
+                snap_camera,
+                orbit_moved,
+            )?,
+        };
 
         // Drain script-queued cutscene/dialog commands and advance active .rep playback.
-        self.drain_and_tick_cutscene_host(dt_ms);
+        self.drain_and_tick_cutscene_host(dt_ms)?;
 
         // Advance 3D tumbling glass shards (zero-alloc) and facial/jaw lip-sync morphs.
         self.tick_glass_shards(dt_ms, dt_sec, player_pos[1]);
@@ -5073,7 +5324,7 @@ impl MissionLoadSession {
         let debris_active = self.debris.debris().len() + self.debris.flashes().len();
 
         // Update live HUD telemetry.
-        self.update_gameplay_hud(dt_ms);
+        self.update_gameplay_hud();
 
         Ok(CoreTickOutput {
             player_pos,
@@ -5084,11 +5335,12 @@ impl MissionLoadSession {
             debris_active,
             drive_step,
             shot_fired: combat_out.shot_fired,
+            pending_shot,
         })
     }
 
     /// Compute nearest XZ distances (meters) from `player_pos` to active living-city
-    /// traffic cars, active railway trams/wagons, and Morello's pursuer for 3D
+    /// traffic cars, active railway trams/wagons and scripted chase cars for 3D
     /// spatial ambient audio attenuation.
     fn compute_spatial_audio_distances(
         &mut self,
@@ -5097,13 +5349,15 @@ impl MissionLoadSession {
         let player_xz = [player_pos[0], player_pos[2]];
 
         let mut nearest_traffic: Option<f32> = None;
-        for car in &self.gameplay_tick.city_tick.traffic_cars {
-            let pos = self
-                .arena
-                .frame_world_position(car.frame)
-                .unwrap_or(car.pos);
-            if let Some(d) = dist_xz_finite(player_xz, [pos[0], pos[2]]) {
-                nearest_traffic = Some(nearest_traffic.map_or(d, |cur| cur.min(d)));
+        if self.city_traffic_visible() {
+            for car in &self.gameplay_tick.city_tick.traffic_cars {
+                let pos = self
+                    .arena
+                    .frame_world_position(car.frame)
+                    .unwrap_or(car.pos);
+                if let Some(d) = dist_xz_finite(player_xz, [pos[0], pos[2]]) {
+                    nearest_traffic = Some(nearest_traffic.map_or(d, |cur| cur.min(d)));
+                }
             }
         }
 
@@ -5163,13 +5417,7 @@ impl MissionLoadSession {
             }
         }
 
-        let pursuer_dist =
-            if self.gameplay_tick.mise01.active && self.gameplay_tick.mise01.pursuer_active {
-                dist_xz_finite(player_xz, self.gameplay_tick.mise01.pursuer_xz)
-            } else {
-                None
-            };
-
+        let pursuer_dist = self.nearest_script_pursuer(player_xz);
         (nearest_traffic, nearest_tram, pursuer_dist)
     }
 
@@ -5464,36 +5712,41 @@ impl MissionLoadSession {
         }
     }
 
+    // A direct pedestrian hit must not refresh unrelated campaign or AI health.
+    pub(super) fn sync_pedestrian_combat_target(
+        &mut self,
+        index: usize,
+    ) -> Option<&mut crate::combat_gameplay::CombatTarget> {
+        let ped = self.gameplay_tick.city_tick.pedestrians.get(index)?;
+        let pos_xz = [ped.pos[0], ped.pos[2]];
+        if !pos_xz[0].is_finite() || !pos_xz[1].is_finite() {
+            return None;
+        }
+        let id = PEDESTRIAN_TARGET_ID_BASE.saturating_add(ped.frame.0);
+        let targets = &mut self.gameplay_tick.combat_targets;
+        if let Some(slot) = targets.iter().position(|t| t.id == id) {
+            targets[slot].pos_xz = pos_xz;
+            return Some(&mut targets[slot]);
+        }
+        targets.push(crate::combat_gameplay::CombatTarget {
+            id,
+            pos_xz,
+            radius_m: if self.traffic_generator.tick().all_visible() {
+                PEDESTRIAN_TARGET_RADIUS_M
+            } else {
+                0.0
+            },
+            health: 100,
+        });
+        targets.last_mut()
+    }
+
     /// Synchronize `combat_targets` with active city pedestrians, alive
-    /// `campaign_chapter` / `hostile_ai` enemies, and Morello's pursuer while
+    /// `campaign_chapter` and `hostile_ai` enemies while
     /// preserving per-target remaining `health` by `id`.
     fn sync_combat_targets(&mut self) {
-        const MORELLO_PURSUER_TARGET_ID: u32 = 1;
-
-        // Sync active city pedestrians.
-        for ped in &self.gameplay_tick.city_tick.pedestrians {
-            let pos_xz = [ped.pos[0], ped.pos[2]];
-            if !pos_xz[0].is_finite() || !pos_xz[1].is_finite() {
-                continue;
-            }
-            let id = PEDESTRIAN_TARGET_ID_BASE.saturating_add(ped.frame.0);
-            if let Some(existing) = self
-                .gameplay_tick
-                .combat_targets
-                .iter_mut()
-                .find(|t| t.id == id)
-            {
-                existing.pos_xz = pos_xz;
-            } else {
-                self.gameplay_tick
-                    .combat_targets
-                    .push(crate::combat_gameplay::CombatTarget {
-                        id,
-                        pos_xz,
-                        radius_m: 1.0,
-                        health: 100,
-                    });
-            }
+        for index in 0..self.gameplay_tick.city_tick.pedestrians.len() {
+            let _ = self.sync_pedestrian_combat_target(index);
         }
 
         // Sync alive `campaign_chapter` enemies (`100..200`).
@@ -5581,35 +5834,6 @@ impl MissionLoadSession {
             !(HOSTILE_AI_TARGET_ID_BASE..HOSTILE_AI_TARGET_ID_END).contains(&t.id)
                 || alive_hostile_ids.contains(&t.id)
         });
-
-        // Sync Morello's pursuer in MISE01.
-        if self.gameplay_tick.mise01.active && self.gameplay_tick.mise01.pursuer_active {
-            let pursuer_xz = self.gameplay_tick.mise01.pursuer_xz;
-            if pursuer_xz[0].is_finite() && pursuer_xz[1].is_finite() {
-                if let Some(existing) = self
-                    .gameplay_tick
-                    .combat_targets
-                    .iter_mut()
-                    .find(|t| t.id == MORELLO_PURSUER_TARGET_ID)
-                {
-                    existing.pos_xz = pursuer_xz;
-                    existing.radius_m = 2.6;
-                } else {
-                    self.gameplay_tick
-                        .combat_targets
-                        .push(crate::combat_gameplay::CombatTarget {
-                            id: MORELLO_PURSUER_TARGET_ID,
-                            pos_xz: pursuer_xz,
-                            radius_m: 2.6,
-                            health: 100,
-                        });
-                }
-            }
-        } else {
-            self.gameplay_tick
-                .combat_targets
-                .retain(|t| t.id != MORELLO_PURSUER_TARGET_ID);
-        }
     }
 
     fn resolve_gameplay_player_actor(&self) -> Option<ActorReferenceId> {
@@ -6381,6 +6605,8 @@ impl MissionLoadSession {
 
         self.gameplay_tick.player_yaw = initial_yaw;
         self.gameplay_tick.in_car = initial_car;
+        let passenger = self.player_is_passenger();
+        self.sync_driver_limiter();
         if self.gameplay_tick.initial_spawn_pos.is_none() {
             let spawn_pos = focus_frame
                 .and_then(|frame| self.arena.frame_world_position(frame).ok())
@@ -6392,20 +6618,11 @@ impl MissionLoadSession {
         }
         self.gameplay_tick.initialized_from_scene = true;
 
-        // Seed `unlocked_cars` with the player's initial vehicle (or immediate
-        // starting vehicle next to Tommy such as the MISE01 taxi or starter car)
-        // while leaving all other parked street vehicles locked for lockpicking.
+        // Keep the driven car for host save restoration. Nearby cars have
+        // their own entry state, even when parked beside the spawn point.
         if let Some(car_actor) = initial_car {
-            if !self.gameplay_tick.unlocked_cars.contains(&car_actor) {
+            if !passenger && !self.gameplay_tick.unlocked_cars.contains(&car_actor) {
                 self.gameplay_tick.unlocked_cars.push(car_actor);
-            }
-        } else if let Some(pframe) = player_frame {
-            if let Ok(spawn_pos) = self.arena.frame_world_position(pframe) {
-                if let Some((starter_car, _)) = self.find_nearest_boardable_car(spawn_pos) {
-                    if !self.gameplay_tick.unlocked_cars.contains(&starter_car) {
-                        self.gameplay_tick.unlocked_cars.push(starter_car);
-                    }
-                }
             }
         }
 
@@ -6429,10 +6646,10 @@ impl MissionLoadSession {
             let _ = self
                 .camera_runtime
                 .set_car(&mut self.arena, car_frame, &mut settings);
-            self.gameplay_tick.car_gear = 1;
-            self.gameplay_tick.car_rpm = 0.15;
+            self.gameplay_tick.car_gear = i32::from(!passenger);
+            self.gameplay_tick.car_rpm = if passenger { 0.0 } else { 0.15 };
             if let Some(indicators) = self.indicators.as_mut() {
-                indicators.radar_set_player_car(Some(car_actor));
+                indicators.radar_set_player_car((!passenger).then_some(car_actor));
             }
         }
 
@@ -6470,29 +6687,28 @@ impl MissionLoadSession {
                         }
                     }
                 }
+                let seat_pos = self.player_seat_offset(car_actor);
                 let _ = self.arena.link_frame(pframe, Some(cframe), 0);
-                let _ = self
-                    .arena
-                    .set_frame_position(pframe, DRIVER_SEAT_LOCAL_OFFSET);
+                let _ = self.arena.set_frame_position(pframe, seat_pos);
                 let _ = self.arena.set_frame_direction(pframe, [0.0, 0.0, 1.0], 0.0);
                 let _ = self.arena.set_frame_on(pframe, 1);
                 let _ = self.arena.update_frame(pframe);
-                let _ = self.apply_player_blended_animation(
+                self.apply_player_blended_animation(
                     pframe,
-                    HumanAnimKey::new(HumanWeaponStance::Unarmed, HumanLocomotionKind::CarDriver),
+                    self.desired_player_anim_key(&GameplayInputState::default(), true, false),
                     0,
                     0.0,
                     true,
-                );
+                )?;
             }
         } else if let Some(pframe) = player_frame {
-            let _ = self.apply_player_blended_animation(
+            self.apply_player_blended_animation(
                 pframe,
                 HumanAnimKey::new(HumanWeaponStance::Unarmed, HumanLocomotionKind::Idle),
                 0,
                 0.0,
                 true,
-            );
+            )?;
         }
         Ok(())
     }
@@ -6564,7 +6780,9 @@ impl MissionLoadSession {
             return HumanAnimKey::new(HumanWeaponStance::Unarmed, HumanLocomotionKind::Death);
         }
         if in_car {
-            let kind = if self.gameplay_tick.autodrom_race.active {
+            let kind = if self.player_is_passenger() {
+                HumanLocomotionKind::CarPassenger
+            } else if self.gameplay_tick.autodrom_race.active {
                 HumanLocomotionKind::FormulaDriver
             } else {
                 HumanLocomotionKind::CarDriver
@@ -6577,7 +6795,10 @@ impl MissionLoadSession {
         if self.gameplay_tick.combat.is_melee_swinging() {
             return HumanAnimKey::new(HumanWeaponStance::Unarmed, HumanLocomotionKind::MeleeSwing);
         }
-        let stance = if self.gameplay_tick.weapons.holstered {
+        // mafia-re 2a0d9f5 game/actors/C_human.cpp:5419-5427,5441-5462,
+        // 8579-8614. The carry overrides are on the ordinary walking clips.
+        let carrying = self.player_carry_action().is_some();
+        let stance = if carrying || self.gameplay_tick.weapons.holstered {
             HumanWeaponStance::Unarmed
         } else {
             match self.gameplay_tick.weapons.active_slot {
@@ -6591,7 +6812,7 @@ impl MissionLoadSession {
         }
         let loco = if !moving {
             HumanLocomotionKind::Idle
-        } else if input.sprint_or_handbrake && input.forward > 0.1 {
+        } else if !carrying && input.sprint_or_handbrake && input.forward > 0.1 {
             HumanLocomotionKind::Run
         } else if input.backward > 0.1 && input.forward <= 0.1 {
             HumanLocomotionKind::Back
@@ -6612,20 +6833,36 @@ impl MissionLoadSession {
         dt_ms: u32,
         actual_speed_mps: f32,
         instant: bool,
-    ) -> bool {
+    ) -> Result<bool, String> {
+        if self.script_controls_animation(player_frame)
+            || self
+                .gameplay_tick
+                .cutscene_host
+                .advances_model_clock(&self.arena, player_frame)
+        {
+            // The script or recorder advances its own model slots.
+            // Resume locomotion with a fresh binding after it releases them.
+            self.gameplay_tick.player_anim_blender = HumanAnimBlender::new();
+            return Ok(false);
+        }
         if !self
             .arena
             .state(player_frame)
             .is_ok_and(|st| st.kind == FrameKind::Model)
         {
-            return false;
+            return Ok(false);
         }
         let model = ModelKey(player_frame);
         let Ok(model_frames) = self.arena.model(model).map(|m| m.frames.clone()) else {
-            return false;
+            return Ok(false);
         };
-        let Some(set_key) = self.resolve_player_anim_set(key) else {
-            return false;
+        let player = self.resolve_gameplay_player_actor();
+        let Some((key, set_key)) = self
+            .gameplay_human_clip(player, player_frame, key)?
+            .map(|set| (key, set))
+            .or_else(|| self.running_human_clip(model, &self.gameplay_tick.player_anim_blender))
+        else {
+            return Ok(false);
         };
 
         if self.gameplay_tick.saved_player_callback_flags.is_empty() {
@@ -6685,7 +6922,7 @@ impl MissionLoadSession {
         let scaled_dt = stride_synced_delta_ms(dt_ms, actual_speed_mps, key.loco);
         self.arena
             .tick_blended_model_animation(model, scaled_dt)
-            .unwrap_or(false)
+            .map_err(|error| format!("player animation tick: {error:?}"))
     }
 
     fn handle_interact_pressed(
@@ -6749,10 +6986,12 @@ impl MissionLoadSession {
                 .update_frame(pframe)
                 .map_err(|error| format!("exit car Update: {error:?}"))?;
 
+            self.leave_gameplay_seat(player_actor)?;
             if let (Some(actor), Some(loader)) = (player_actor, self.loader.as_mut()) {
                 let world = &mut loader.content.actors.world;
                 if let Ok(human) = world.human_mut(actor) {
-                    human.set_car(None);
+                    human.runtime.pos = exit_pos;
+                    human.set_dir(horiz_dir);
                 }
                 if let Ok(base) = world.state_mut_inner(actor) {
                     base.set_pos(exit_pos);
@@ -6787,7 +7026,7 @@ impl MissionLoadSession {
 
             let exit_key =
                 self.desired_player_anim_key(&GameplayInputState::default(), false, false);
-            let _ = self.apply_player_blended_animation(pframe, exit_key, 0, 0.0, true);
+            self.apply_player_blended_animation(pframe, exit_key, 0, 0.0, true)?;
 
             return Ok(true);
         }
@@ -6807,15 +7046,33 @@ impl MissionLoadSession {
             return Ok(false);
         }
 
+        if let Some(target) = self.registered_use_target() {
+            match target {
+                detector::RegisteredUse::Detector(actor, _) => {
+                    self.gameplay_tick
+                        .mission_scripts
+                        .trigger_detector_use(actor);
+                }
+                detector::RegisteredUse::Entity(actor, _) => self.use_entity_button(actor)?,
+                detector::RegisteredUse::Item(player, id) => self.pick_up_world_item(player, id)?,
+                detector::RegisteredUse::Body(choice) => self.take_body_weapon(choice)?,
+                detector::RegisteredUse::Box(player, id) => self.use_box_action(player, id)?,
+            }
+            return Ok(false);
+        }
+
         // Priority 3: Toggle nearest usable `C_door` within 2.4m.
         if let Some((door_actor, door_frame)) = self.find_nearest_usable_door(player_pos) {
-            self.toggle_door_actor(door_actor, door_frame, player_pos);
+            if !self.use_initialized_door(door_actor, player_actor)? {
+                // Legacy host interaction for scenes without ActorsGameInit.
+                self.toggle_door_actor(door_actor, door_frame, player_pos);
+            }
             return Ok(false);
         }
 
         // Priority 4: Board nearest `C_railway` tram/wagon within 4.5m.
         if let Some((tram_actor, tram_frame)) = self.find_nearest_boardable_tram(player_pos) {
-            return self.board_tram(tram_actor, tram_frame, pframe);
+            return self.board_tram(player_actor, tram_actor, tram_frame, pframe);
         }
 
         // Priority 5: Board or lockpick nearest parked/traffic car within 6.0m.
@@ -6823,31 +7080,7 @@ impl MissionLoadSession {
             return Ok(false);
         };
 
-        if self.gameplay_tick.unlocked_cars.contains(&car_actor) {
-            self.cancel_lockpick();
-            self.board_car_immediately(car_actor, car_frame, player_actor, pframe)?;
-            return Ok(true);
-        }
-
-        // Locked vehicle: start (or continue) 2200ms lockpicking (`INDF_THIEF`).
-        if self
-            .gameplay_tick
-            .lockpick
-            .is_none_or(|lp| lp.car_actor != car_actor)
-        {
-            self.gameplay_tick.lockpick = Some(LockpickState {
-                car_actor,
-                car_frame,
-                elapsed_ms: 0,
-                duration_ms: LOCKPICK_DURATION_MS,
-            });
-            self.gameplay_tick.crouching = false;
-            if let Some(indicators) = self.indicators.as_mut() {
-                indicators.add_flags(INDF_THIEF);
-                indicators.thief_indicator_set_value(0.0);
-            }
-        }
-        Ok(false)
+        self.interact_with_car(car_actor, car_frame, player_actor, pframe)
     }
 
     fn board_car_immediately(
@@ -6857,39 +7090,33 @@ impl MissionLoadSession {
         player_actor: Option<ActorReferenceId>,
         pframe: FrameKey,
     ) -> Result<(), String> {
+        self.board_driver_with_fallback(
+            car_actor,
+            car_frame,
+            player_actor,
+            pframe,
+            self.gameplay_tick.driver_seat(car_actor),
+        )
+    }
+
+    /// Freeride and interactive entry share the live seat transfer. Only a
+    /// legacy host model without a seat table needs a caller-provided offset.
+    pub(super) fn board_driver_with_fallback(
+        &mut self,
+        car_actor: ActorReferenceId,
+        car_frame: FrameKey,
+        player_actor: Option<ActorReferenceId>,
+        pframe: FrameKey,
+        fallback_pos: [f32; 3],
+    ) -> Result<(), String> {
         if !self.gameplay_tick.race_allows_car(car_actor) {
             return Err("a rival occupies this racer".into());
         }
-        if !self.gameplay_tick.unlocked_cars.contains(&car_actor) {
-            self.gameplay_tick.unlocked_cars.push(car_actor);
+        if self.board_live_driver(player_actor, car_actor)? {
+            return Ok(());
         }
-
-        // If boarding an active city traffic car, detach it from autonomous
-        // road-graph AI and record its pool index as commandeered so exiting
-        // keeps it parked in place instead of respawning it back on the road
-        // (`city_tick.saved_frames` still restores its original state on teardown).
-        let mut commandeered_pool_indices = Vec::new();
-        self.gameplay_tick.city_tick.traffic_cars.retain(|traffic| {
-            let matched = traffic.frame == car_frame || traffic.car_actor == Some(car_actor);
-            if matched {
-                commandeered_pool_indices.push((traffic.pool_index, car_actor, traffic.frame));
-            }
-            !matched
-        });
-        for entry in commandeered_pool_indices {
-            if !self
-                .gameplay_tick
-                .city_tick
-                .commandeered_traffic_cars
-                .iter()
-                .any(|&(idx, _, _)| idx == entry.0)
-            {
-                self.gameplay_tick
-                    .city_tick
-                    .commandeered_traffic_cars
-                    .push(entry);
-            }
-        }
+        self.gameplay_tick
+            .commandeer_traffic_car(car_actor, car_frame);
 
         self.gameplay_tick.player_pre_car_parent =
             self.arena.links(pframe).ok().and_then(|links| links.parent);
@@ -6898,7 +7125,7 @@ impl MissionLoadSession {
             .link_frame(pframe, Some(car_frame), 0)
             .map_err(|error| format!("board car LinkTo: {error:?}"))?;
         self.arena
-            .set_frame_position(pframe, self.gameplay_tick.driver_seat(car_actor))
+            .set_frame_position(pframe, fallback_pos)
             .map_err(|error| format!("board car SetPos: {error:?}"))?;
         self.arena
             .set_frame_direction(pframe, [0.0, 0.0, 1.0], 0.0)
@@ -6909,17 +7136,43 @@ impl MissionLoadSession {
         self.arena
             .update_frame(pframe)
             .map_err(|error| format!("board car Update: {error:?}"))?;
-        let _ = self.apply_player_blended_animation(
+        self.apply_player_blended_animation(
             pframe,
             self.desired_player_anim_key(&GameplayInputState::default(), true, false),
             0,
             0.0,
             true,
-        );
+        )?;
 
         if let (Some(actor), Some(loader)) = (player_actor, self.loader.as_mut()) {
-            if let Ok(human) = loader.content.actors.world.human_mut(actor) {
-                human.set_car(Some(car_actor));
+            let world = &mut loader.content.actors.world;
+            if let Ok(human) = world.human_mut(actor) {
+                // Legacy host entry for models without a parsed seat table.
+                human.apply_do_aimed(false);
+                script_vehicle::rider_collisions(
+                    human,
+                    &mut self.collision,
+                    &mut self.arena,
+                    false,
+                )?;
+                human.apply_intern_use_car(car_actor, 0, 1);
+                human
+                    .inventory_mut()
+                    .system_mut()
+                    .set_in_car(true, None, &[]);
+                human.runtime.last_car = Some(car_actor);
+                human.runtime.pos = fallback_pos;
+                human.set_dir([0.0, 0.0, 1.0]);
+                if let Ok(base) = world.state_mut_inner(actor) {
+                    base.set_pos(fallback_pos);
+                    base.set_dir([0.0, 0.0, 1.0]);
+                }
+                if let Ok(player) = world.player_mut(actor) {
+                    player.apply_fade_reset();
+                }
+                if let Ok(car) = world.car_mut(car_actor) {
+                    car.set_dynamic_colls_on(true, car.dynamic_colls_unknown());
+                }
             }
         }
 
@@ -6928,6 +7181,10 @@ impl MissionLoadSession {
             .frame_world_direction(car_frame)
             .unwrap_or_else(|_| direction_from_yaw(self.gameplay_tick.player_yaw));
         self.gameplay_tick.in_car = Some(car_actor);
+        self.sync_driver_limiter();
+        if !self.gameplay_tick.unlocked_cars.contains(&car_actor) {
+            self.gameplay_tick.unlocked_cars.push(car_actor);
+        }
         self.sync_driven_vehicle();
         self.gameplay_tick.crouching = false;
         self.gameplay_tick.airborne = false;
@@ -6951,101 +7208,6 @@ impl MissionLoadSession {
         }
 
         Ok(())
-    }
-
-    fn cancel_lockpick(&mut self) {
-        if self.gameplay_tick.lockpick.take().is_some() {
-            if let Some(indicators) = self.indicators.as_mut() {
-                indicators.remove_flags(INDF_THIEF);
-                indicators.thief_indicator_set_value(0.0);
-            }
-        }
-    }
-
-    fn tick_lockpick(
-        &mut self,
-        dt_ms: u32,
-        input: &GameplayInputState,
-        player_actor: Option<ActorReferenceId>,
-        player_frame: Option<FrameKey>,
-        health_before_tick: i32,
-    ) -> Result<bool, String> {
-        let Some(mut lp) = self.gameplay_tick.lockpick else {
-            return Ok(false);
-        };
-        let Some(pframe) = player_frame else {
-            self.cancel_lockpick();
-            return Ok(false);
-        };
-        let moved_input =
-            input.forward > 0.1 || input.backward > 0.1 || input.left > 0.1 || input.right > 0.1;
-        let took_damage = self.gameplay_tick.combat.player_health < health_before_tick;
-        let car_live = self.arena.frame(lp.car_frame).is_ok()
-            && !self.gameplay_tick.vehicle_disabled(lp.car_frame)
-            && self.arena.graph.frame_is_on(lp.car_frame).unwrap_or(false);
-        let in_range = car_live && {
-            let ppos = self
-                .arena
-                .frame_world_position(pframe)
-                .unwrap_or_else(|_| self.game_inline.player_pos());
-            let cpos = self
-                .arena
-                .frame_world_position(lp.car_frame)
-                .unwrap_or(ppos);
-            let dx = cpos[0] - ppos[0];
-            let dy = cpos[1] - ppos[1];
-            let dz = cpos[2] - ppos[2];
-            dx * dx + dy * dy + dz * dz <= CAR_BOARD_MAX_DIST_SQ
-        };
-
-        if moved_input
-            || input.jump_pressed
-            || input.fire_weapon
-            || took_damage
-            || self.gameplay_tick.combat.game_over
-            || self.gameplay_tick.in_car.is_some()
-            || self.gameplay_tick.in_tram.is_some()
-            || !in_range
-        {
-            self.cancel_lockpick();
-            return Ok(false);
-        }
-
-        // Face toward the car while picking its lock.
-        if let (Ok(ppos), Ok(cpos)) = (
-            self.arena.frame_world_position(pframe),
-            self.arena.frame_world_position(lp.car_frame),
-        ) {
-            let dir = sanitize_direction([cpos[0] - ppos[0], 0.0, cpos[2] - ppos[2]]);
-            self.gameplay_tick.player_yaw = yaw_from_direction(dir);
-            let _ = self.arena.set_frame_direction(pframe, dir, 0.0);
-            let _ = self.arena.update_frame(pframe);
-        }
-
-        lp.elapsed_ms = lp.elapsed_ms.saturating_add(dt_ms);
-        let progress = if lp.duration_ms == 0 {
-            1.0
-        } else {
-            (lp.elapsed_ms as f32 / lp.duration_ms as f32).clamp(0.0, 1.0)
-        };
-
-        if lp.elapsed_ms >= lp.duration_ms {
-            self.gameplay_tick.lockpick = None;
-            if let Some(indicators) = self.indicators.as_mut() {
-                indicators.remove_flags(INDF_THIEF);
-                indicators.thief_indicator_set_value(0.0);
-            }
-            self.board_car_immediately(lp.car_actor, lp.car_frame, player_actor, pframe)?;
-            self.gameplay_tick.combat.set_toast("Zámek vypáčen!", 1600);
-            return Ok(true);
-        }
-
-        self.gameplay_tick.lockpick = Some(lp);
-        if let Some(indicators) = self.indicators.as_mut() {
-            indicators.add_flags(INDF_THIEF);
-            indicators.thief_indicator_set_value(progress);
-        }
-        Ok(false)
     }
 
     fn find_nearest_usable_door(
@@ -7077,7 +7239,9 @@ impl MissionLoadSession {
                     let Ok(door) = world.door(actor) else {
                         continue;
                     };
-                    if (door.flags & DOORF_NO_USE) != 0 {
+                    if (door.flags & DOORF_NO_USE) != 0
+                        || (door.flags & DOORF_IN_GAMEINIT != 0 && !door.using_listed)
+                    {
                         continue;
                     }
                     let Some(frame) = self.resolve_live_actor_frame(actor) else {
@@ -7351,6 +7515,16 @@ impl MissionLoadSession {
         &mut self,
         player_pos: [f32; 3],
     ) -> Option<(ActorReferenceId, FrameKey)> {
+        // The prompt and E must observe the same BoardTrain restriction.
+        // mafia-re 2a0d9f5 game/actors/C_human.cpp:8628-8638.
+        if self
+            .using_object
+            .invalid_items()
+            .contains(&crate::human_actor::USING_ACTION_BOARD_TRAIN)
+            || self.player_carry_action().is_some()
+        {
+            return None;
+        }
         let max_d2 = TRAM_BOARD_MAX_DIST_M * TRAM_BOARD_MAX_DIST_M;
         let mut candidates: Vec<(ActorReferenceId, FrameKey)> = Vec::new();
         if let Some(loader) = self.loader.as_ref() {
@@ -7408,6 +7582,7 @@ impl MissionLoadSession {
 
     fn board_tram(
         &mut self,
+        player_actor: Option<ActorReferenceId>,
         tram_actor: ActorReferenceId,
         tram_frame: FrameKey,
         pframe: FrameKey,
@@ -7430,6 +7605,7 @@ impl MissionLoadSession {
         self.arena
             .update_frame(pframe)
             .map_err(|error| format!("board tram Update: {error:?}"))?;
+        self.board_tram_collisions(player_actor, tram_actor, tram_frame)?;
 
         let tram_dir = self
             .arena
@@ -7486,8 +7662,9 @@ impl MissionLoadSession {
         self.arena
             .link_frame(pframe, restore_parent, 0)
             .map_err(|error| format!("exit tram LinkTo: {error:?}"))?;
+        let local = self.world_pos_to_frame_local(pframe, exit_pos);
         self.arena
-            .set_frame_position(pframe, exit_pos)
+            .set_frame_position(pframe, local)
             .map_err(|error| format!("exit tram SetPos: {error:?}"))?;
         self.arena
             .set_frame_direction(pframe, horiz_dir, 0.0)
@@ -7506,13 +7683,14 @@ impl MissionLoadSession {
             }
         }
 
-        self.gameplay_tick.in_tram = None;
-        self.gameplay_tick.in_tram_frame = None;
         self.gameplay_tick.player_yaw = yaw_from_direction(horiz_dir);
         self.game_inline.set_player_pos(exit_pos);
         self.game_inline.set_player_speed(0.0);
         let exit_key = self.desired_player_anim_key(&GameplayInputState::default(), false, false);
-        let _ = self.apply_player_blended_animation(pframe, exit_key, 0, 0.0, true);
+        self.apply_player_blended_animation(pframe, exit_key, 0, 0.0, true)?;
+        self.restore_tram_collisions()?;
+        self.gameplay_tick.in_tram = None;
+        self.gameplay_tick.in_tram_frame = None;
         Ok(true)
     }
 
@@ -7536,7 +7714,7 @@ impl MissionLoadSession {
             let _ = self.arena.update_frame(pframe);
             let idle_key = HumanAnimKey::new(HumanWeaponStance::Unarmed, HumanLocomotionKind::Idle);
             *player_anim_ticked =
-                self.apply_player_blended_animation(pframe, idle_key, dt_ms, 0.0, false);
+                self.apply_player_blended_animation(pframe, idle_key, dt_ms, 0.0, false)?;
             self.arena
                 .frame_world_position(pframe)
                 .or_else(|_| self.arena.frame_world_position(tram_frame))
@@ -7553,6 +7731,7 @@ impl MissionLoadSession {
                 base.set_dir(tram_dir);
             }
         }
+        self.update_tram_collisions(tram_frame)?;
         self.game_inline.set_player_pos(clean_pos);
         self.game_inline.set_player_speed(0.0);
         Ok(clean_pos)
@@ -7685,6 +7864,11 @@ impl MissionLoadSession {
     }
 
     fn find_nearest_dropped_weapon(&self, player_pos: [f32; 3], max_dist_m: f32) -> Option<usize> {
+        // Host drops carry a shortcut and an amount, not an inventory item.
+        // Keep them in the world when only real player items can be collected.
+        if !self.uses_host_weapons() {
+            return None;
+        }
         let mut best: Option<(usize, f32)> = None;
         for (idx, pickup) in self.gameplay_tick.dropped_weapons.iter().enumerate() {
             if let Some(d) = dist_xz_finite(
@@ -7709,7 +7893,9 @@ impl MissionLoadSession {
     }
 
     fn tick_dropped_weapons(&mut self, player_pos: [f32; 3], dt_sec: f32) {
-        let on_foot = self.gameplay_tick.in_car.is_none() && self.gameplay_tick.in_tram.is_none();
+        let on_foot = self.gameplay_tick.in_car.is_none()
+            && self.gameplay_tick.in_tram.is_none()
+            && self.uses_host_weapons();
         let mut auto_collect_idx: Option<usize> = None;
 
         for (idx, pickup) in self.gameplay_tick.dropped_weapons.iter_mut().enumerate() {
@@ -7767,10 +7953,8 @@ impl MissionLoadSession {
         player_actor: Option<ActorReferenceId>,
         player_frame: Option<FrameKey>,
         primary_sector: Option<FrameKey>,
-    ) -> Option<(FrameKey, SavedFrameState, ([f32; 3], [f32; 3]))> {
-        let mut best: Option<(u8, FrameKey)> = None;
-        let mise01_active = self.gameplay_tick.mise01.active;
-        let mise01_taxi_xz = self.gameplay_tick.mise01.taxi_xz;
+    ) -> Option<(ActorReferenceId, SavedFrameState, ([f32; 3], [f32; 3]))> {
+        let mut best: Option<(u8, ActorReferenceId, FrameKey)> = None;
 
         if let Some(loader) = self.loader.as_ref() {
             let world = &loader.content.actors.world;
@@ -7791,6 +7975,8 @@ impl MissionLoadSession {
                     };
                     if !matches!(st.vtable, ActorVtable::Human | ActorVtable::Entity)
                         || st.actor_type() == ACTOR_PLAYER
+                        || st.get_dead()
+                        || self.reserved_for_mission_actor(actor)
                     {
                         continue;
                     }
@@ -7809,7 +7995,7 @@ impl MissionLoadSession {
                             .city_tick
                             .mission_humans
                             .iter()
-                            .any(|h| h.frame == frame && (h.boarded_taxi || h.is_player))
+                            .any(|h| h.frame == frame && h.is_player)
                         || self
                             .gameplay_tick
                             .hostile_visuals
@@ -7817,15 +8003,6 @@ impl MissionLoadSession {
                             .any(|h| h.frame == frame)
                     {
                         continue;
-                    }
-                    if mise01_active {
-                        if let Ok(pos) = self.arena.frame_world_position(frame) {
-                            if dist_xz_finite([pos[0], pos[2]], mise01_taxi_xz)
-                                .is_some_and(|d| d <= 20.0)
-                            {
-                                continue;
-                            }
-                        }
                     }
                     let is_model = self
                         .arena
@@ -7842,8 +8019,8 @@ impl MissionLoadSession {
                         (true, false) => 2,
                         (false, false) => 3,
                     };
-                    if best.is_none_or(|(bp, _)| prio < bp) {
-                        best = Some((prio, frame));
+                    if best.is_none_or(|(bp, ..)| prio < bp) {
+                        best = Some((prio, actor, frame));
                         if prio == 0 {
                             break;
                         }
@@ -7852,7 +8029,7 @@ impl MissionLoadSession {
             }
         }
 
-        let (_, frame) = best?;
+        let (_, actor, frame) = best?;
         let orig_on = u32::from(self.arena.graph.frame_is_on(frame).unwrap_or(false));
         let orig_parent = self.arena.links(frame).ok().and_then(|l| l.parent);
         let orig_pos = self
@@ -7877,7 +8054,7 @@ impl MissionLoadSession {
         let _ = self.arena.set_frame_on(frame, 1);
 
         Some((
-            frame,
+            actor,
             SavedFrameState {
                 frame,
                 orig_on,
@@ -7944,28 +8121,46 @@ impl MissionLoadSession {
         key: HumanAnimKey,
         dt_ms: u32,
         instant: bool,
-    ) {
-        let Some(frame) = self
+    ) -> Result<(), String> {
+        let Some((actor, frame)) = self
             .gameplay_tick
             .hostile_visuals
             .get(binding_idx)
-            .map(|b| b.frame)
+            .map(|b| (b.actor, b.frame))
         else {
-            return;
+            return Ok(());
         };
+        if self.script_controls_animation(frame)
+            || self
+                .gameplay_tick
+                .cutscene_host
+                .advances_model_clock(&self.arena, frame)
+        {
+            self.gameplay_tick.hostile_visuals[binding_idx].blender = HumanAnimBlender::new();
+            return Ok(());
+        }
         if !self
             .arena
             .state(frame)
             .is_ok_and(|st| st.kind == FrameKind::Model)
         {
-            return;
+            return Ok(());
         }
         let model = ModelKey(frame);
         let Ok(model_frames) = self.arena.model(model).map(|m| m.frames.clone()) else {
-            return;
+            return Ok(());
         };
-        let Some(set_key) = self.resolve_player_anim_set(key) else {
-            return;
+        let Some((key, set_key)) = self
+            .gameplay_human_clip(actor, frame, key)?
+            .map(|set| (key, set))
+            .or_else(|| {
+                self.running_human_clip(
+                    model,
+                    &self.gameplay_tick.hostile_visuals[binding_idx].blender,
+                )
+            })
+        else {
+            return Ok(());
         };
 
         for child in model_frames {
@@ -7987,7 +8182,7 @@ impl MissionLoadSession {
         }
 
         let Some(binding) = self.gameplay_tick.hostile_visuals.get_mut(binding_idx) else {
-            return;
+            return Ok(());
         };
         let trans_cmd = binding.blender.request_transition(key, set_key, instant);
         if let Some(stop_slot) = trans_cmd.stop_inactive_slot {
@@ -8020,6 +8215,7 @@ impl MissionLoadSession {
         let _ = self
             .arena
             .tick_blended_model_animation(model, dt_ms.max(1) as i32);
+        Ok(())
     }
 
     fn sync_and_tick_hostile_visuals(
@@ -8029,7 +8225,7 @@ impl MissionLoadSession {
         player_frame: Option<FrameKey>,
         player_pos: [f32; 3],
         dt_ms: u32,
-    ) {
+    ) -> Result<(), String> {
         // Snapshot current hostile combatants so we can bind/update without borrow conflicts.
         let shooters: Vec<(u32, [f32; 3], i32, bool, u32)> = self
             .gameplay_tick
@@ -8057,10 +8253,11 @@ impl MissionLoadSession {
             let world_pos = [flush_pc24(pos[0]), ground_y, flush_pc24(pos[2])];
 
             let is_police_officer = pursuit::is_police_officer(id);
-            if let Some((frame, saved_frame, saved_orig_pos_dir)) = (!is_police_officer)
+            if let Some((actor, saved_frame, saved_orig_pos_dir)) = (!is_police_officer)
                 .then(|| self.claim_scene_hostile_actor(player_actor, player_frame, primary_sector))
                 .flatten()
             {
+                let frame = saved_frame.frame;
                 let local_pos = self.world_pos_to_frame_local(frame, world_pos);
                 let _ = self.arena.set_frame_position(frame, local_pos);
                 let _ = self.arena.update_frame(frame);
@@ -8068,6 +8265,7 @@ impl MissionLoadSession {
                     .hostile_visuals
                     .push(HostileVisualBinding {
                         hostile_id: id,
+                        actor: Some(actor),
                         frame,
                         owned_model: None,
                         blender: HumanAnimBlender::new(),
@@ -8088,6 +8286,7 @@ impl MissionLoadSession {
                     .hostile_visuals
                     .push(HostileVisualBinding {
                         hostile_id: id,
+                        actor: None,
                         frame: model.root(),
                         owned_model: Some(model),
                         blender: HumanAnimBlender::new(),
@@ -8187,7 +8386,7 @@ impl MissionLoadSession {
                     let _ = self.arena.set_frame_direction(frame, dir, 0.0);
                 }
                 let _ = self.arena.update_frame(frame);
-                self.apply_hostile_blended_animation(idx, anim_key, dt_ms, instant);
+                self.apply_hostile_blended_animation(idx, anim_key, dt_ms, instant)?;
             } else {
                 // Hostile has been defeated: play one-shot Death collapse and spawn dropped weapon once.
                 let just_defeated = {
@@ -8209,13 +8408,14 @@ impl MissionLoadSession {
                 };
                 let death_key =
                     HumanAnimKey::new(HumanWeaponStance::Unarmed, HumanLocomotionKind::Death);
-                self.apply_hostile_blended_animation(idx, death_key, dt_ms, just_defeated);
+                self.apply_hostile_blended_animation(idx, death_key, dt_ms, just_defeated)?;
             }
         }
 
         for (drop_pos, slot, ammo) in drops_to_spawn {
             self.spawn_dropped_weapon(primary_sector, drop_pos, slot, ammo);
         }
+        Ok(())
     }
 
     fn release_hostile_visuals(&mut self) {
@@ -8286,6 +8486,8 @@ impl MissionLoadSession {
     }
 
     fn update_interaction_prompt(&mut self, player_pos: [f32; 3]) {
+        self.gameplay_tick.detector_prompt = None;
+        self.gameplay_tick.pickup_prompt = None;
         if self.gameplay_tick.in_car.is_some() {
             self.gameplay_tick.interaction_prompt_text = None;
             return;
@@ -8306,6 +8508,36 @@ impl MissionLoadSession {
             self.gameplay_tick.interaction_prompt_text = Some("[E] Sebrat zbraň".to_string());
             return;
         }
+        if let Some(target) = self.registered_use_target() {
+            match target {
+                detector::RegisteredUse::Detector(actor, action)
+                | detector::RegisteredUse::Entity(actor, action) => {
+                    self.gameplay_tick.detector_prompt = Some((actor, action));
+                    self.gameplay_tick.interaction_prompt_text = None;
+                }
+                detector::RegisteredUse::Item(player, id) => {
+                    self.gameplay_tick.pickup_prompt =
+                        Some(dead_body::PickupPrompt::World(player, id));
+                    self.gameplay_tick.interaction_prompt_text = self
+                        .weapon_pickup_prompt(None)
+                        .or_else(|| Some("[E] Sebrat předmět".to_string()));
+                }
+                detector::RegisteredUse::Body(choice) => {
+                    self.gameplay_tick.pickup_prompt = Some(dead_body::PickupPrompt::Body(choice));
+                    self.gameplay_tick.interaction_prompt_text = self.weapon_pickup_prompt(None);
+                }
+                detector::RegisteredUse::Box(_, id) => {
+                    let text = if matches!(id, crate::using_object::UsingObjectId::BoxPlacement(_))
+                    {
+                        "[E] Zvednout bednu"
+                    } else {
+                        "[E] Položit bednu"
+                    };
+                    self.gameplay_tick.interaction_prompt_text = Some(text.to_string());
+                }
+            }
+            return;
+        }
         if let Some((door_actor, _)) = self.find_nearest_usable_door(player_pos) {
             let prompt = match self.door_current_motion(door_actor) {
                 DoorMotionState::Open | DoorMotionState::Opening => "[E] Zavřít dveře",
@@ -8320,12 +8552,8 @@ impl MissionLoadSession {
             return;
         }
         if let Some((car_actor, _)) = self.find_nearest_boardable_car(player_pos) {
-            let prompt = if self.gameplay_tick.unlocked_cars.contains(&car_actor) {
-                "[E] Nastoupit do vozu"
-            } else {
-                "[E] Vypáčit zámek auta"
-            };
-            self.gameplay_tick.interaction_prompt_text = Some(prompt.to_string());
+            self.gameplay_tick.interaction_prompt_text =
+                self.car_entry_prompt(car_actor).map(str::to_owned);
             return;
         }
         self.gameplay_tick.interaction_prompt_text = None;
@@ -8404,7 +8632,10 @@ impl MissionLoadSession {
             if !self.gameplay_tick.race_allows_car(actor) {
                 continue;
             }
-            if self.gameplay_tick.vehicle_disabled(frame) {
+            if self.resolve_live_actor_frame(actor) != Some(frame)
+                || self.gameplay_tick.vehicle_disabled(frame)
+                || !self.script_allows_boarding(actor)
+            {
                 continue;
             }
             let Ok(pos) = self.arena.frame_world_position(frame) else {
@@ -8461,12 +8692,16 @@ impl MissionLoadSession {
     }
 
     fn restore_saved_brake_lights(&mut self) {
-        for (frame, orig_on) in self.gameplay_tick.saved_brake_light_states.drain(..) {
-            if self.arena.frame(frame).is_ok() {
-                let _ = self.arena.set_frame_on(frame, orig_on);
+        Self::restore_brake_lights_in_arena(&mut self.gameplay_tick, &mut self.arena);
+    }
+
+    fn restore_brake_lights_in_arena(gt: &mut GameplaySessionState, arena: &mut ModelArena) {
+        for (frame, orig_on) in gt.saved_brake_light_states.drain(..) {
+            if arena.frame(frame).is_ok() {
+                let _ = arena.set_frame_on(frame, orig_on);
             }
         }
-        self.gameplay_tick.active_car_brake_lights = None;
+        gt.active_car_brake_lights = None;
     }
 
     fn tick_free_camera_on_foot_movement(
@@ -8601,7 +8836,9 @@ impl MissionLoadSession {
             .frame_world_position(pframe)
             .map_err(|error| format!("on-foot GetWorldPos: {error:?}"))?;
 
-        if self.gameplay_tick.lockpick.is_some() {
+        // mafia-re 2a0d9f5 game/actors/C_human.cpp:6133-6139,7691-7695.
+        let carrying = self.player_carry_action().is_some();
+        if carrying || self.gameplay_tick.lockpick.is_some() {
             self.gameplay_tick.crouching = false;
         } else if input.jump_pressed
             && !self.gameplay_tick.airborne
@@ -8629,7 +8866,7 @@ impl MissionLoadSession {
         let moving = wish_len > 1e-4;
         self.gameplay_tick.player_moving = moving;
         let anim_key = self.desired_player_anim_key(input, false, moving);
-        let weapon_drawn = !self.gameplay_tick.weapons.holstered;
+        let weapon_drawn = !carrying && !self.gameplay_tick.weapons.holstered;
 
         let (new_pos, actual_speed_mps) = if moving {
             let dir_x = wish_x / wish_len;
@@ -8674,7 +8911,8 @@ impl MissionLoadSession {
                 flush_pc24(cur_pos[2] + dir_z * speed * dt_sec),
             ];
             let mut next_pos = self.resolve_session_on_foot_move(cur_pos, desired_pos).pos;
-            if self.gameplay_tick.airborne {
+            let jumping = self.gameplay_tick.airborne;
+            if jumping {
                 let ground_y = self
                     .query_ground_hit_y([next_pos[0], cur_pos[1], next_pos[2]])
                     .unwrap_or(self.gameplay_tick.jump_ground_y);
@@ -8689,6 +8927,7 @@ impl MissionLoadSession {
                 }
                 next_pos[1] = next_y;
             }
+            next_pos = self.player_dynamic_step(player_actor, cur_pos, next_pos, jumping)?;
             let facing = direction_from_yaw(self.gameplay_tick.player_yaw);
 
             self.arena
@@ -8735,8 +8974,9 @@ impl MissionLoadSession {
                 self.query_ground_height(cur_pos)
             };
             let next_pos = [flush_pc24(cur_pos[0]), next_y, flush_pc24(cur_pos[2])];
+            let next_pos = self.player_dynamic_step(player_actor, cur_pos, next_pos, false)?;
             let mut needs_update = false;
-            if (next_y - cur_pos[1]).abs() > 1e-4 {
+            if (next_pos[1] - cur_pos[1]).abs() > 1e-4 {
                 self.arena
                     .set_frame_position(pframe, next_pos)
                     .map_err(|error| format!("on-foot idle ground SetPos: {error:?}"))?;
@@ -8780,7 +9020,18 @@ impl MissionLoadSession {
         };
 
         *player_anim_ticked =
-            self.apply_player_blended_animation(pframe, anim_key, dt_ms, actual_speed_mps, false);
+            self.apply_player_blended_animation(pframe, anim_key, dt_ms, actual_speed_mps, false)?;
+        // mafia-re 2a0d9f5 game/actors/C_human.cpp:2667-2699. REA
+        // ev_63ab4eb84220a7711aa33850b94bd3a756dc4cf7f1ea493f70e0ad9705dce678
+        // and LLVM confirm the UpdateDynColl call at GAME 0x573c0a after
+        // frame placement and idle animation. Use the host's final pose here.
+        if let (Some(actor), Some(loader)) = (player_actor, self.loader.as_mut()) {
+            loader.content.actors.world.sync_on_foot_collisions(
+                &mut self.arena,
+                &mut self.collision,
+                actor,
+            )?;
+        }
 
         Ok(new_pos)
     }
@@ -8819,6 +9070,16 @@ impl MissionLoadSession {
             self.game_inline.set_player_pos(cur_pos);
             return Ok((cur_pos, None, None));
         }
+        if self.follow_script_car(
+            car_actor,
+            car_frame,
+            cur_pos,
+            player_frame,
+            dt_ms,
+            player_anim_ticked,
+        )? {
+            return Ok((cur_pos, None, None));
+        }
 
         let pw = self.gameplay_tick.punctured_wheels_for_car(car_frame);
         let any_punctured = pw.iter().any(|&p| p);
@@ -8831,15 +9092,10 @@ impl MissionLoadSession {
         let championship_hold_grid = self.gameplay_tick.championship.active
             && self.gameplay_tick.championship.phase
                 != crate::racing_championship::ChampionshipPhase::Racing;
-        let throttle = if championship_hold_grid {
-            0.0
+        let (throttle, brake_or_rev) = if championship_hold_grid {
+            (0.0, 0.0)
         } else {
-            clamp01(input.forward)
-        };
-        let brake_or_rev = if championship_hold_grid {
-            0.0
-        } else {
-            clamp01(input.backward)
+            self.script_drive_pedals(car_actor, clamp01(input.forward), clamp01(input.backward))?
         };
         let raw_steer_input = if championship_hold_grid {
             0.0
@@ -8915,7 +9171,9 @@ impl MissionLoadSession {
                 self.gameplay_tick.vehicle_drive.speed_mps = speed;
             }
         }
+        let mut applied_throttle = drive.applied_throttle;
         if self.gameplay_tick.speed_limiter_enabled && speed > SPEED_LIMITER_MAX_MPS {
+            applied_throttle = 0.0;
             let prev_speed = self.gameplay_tick.car_speed_mps;
             speed = if prev_speed <= SPEED_LIMITER_MAX_MPS + 1e-3 {
                 SPEED_LIMITER_MAX_MPS
@@ -9081,7 +9339,19 @@ impl MissionLoadSession {
         // Toggle player car brake lights (`STOP` / `LIGHTBR*`) while braking or
         // holding handbrake, saving original frame state for clean exit/teardown.
         let braking = brake_or_rev > 0.05 || handbrake;
-        self.sync_player_car_brake_lights(car_frame, braking);
+        if self.vehicle_main_lights(car_actor).is_some() {
+            self.loader
+                .as_mut()
+                .ok_or("missing driver vehicle owner")?
+                .content
+                .actors
+                .world
+                .car_mut(car_actor)
+                .map_err(|e| format!("driver lights: {e:?}"))?
+                .set_driver_light_inputs(braking, steer)?;
+        } else {
+            self.sync_player_car_brake_lights(car_frame, braking);
+        }
 
         // Keep Tommy's seated frame world transform synchronized with the car
         // and play his live seated driver animation inside the cab.
@@ -9089,7 +9359,7 @@ impl MissionLoadSession {
             let _ = self.arena.update_frame(pframe);
             let driver_key = self.desired_player_anim_key(input, true, false);
             *player_anim_ticked =
-                self.apply_player_blended_animation(pframe, driver_key, dt_ms, 0.0, false);
+                self.apply_player_blended_animation(pframe, driver_key, dt_ms, 0.0, false)?;
         }
 
         let gear = drive.gear;
@@ -9102,6 +9372,8 @@ impl MissionLoadSession {
             let world = &mut loader.content.actors.world;
             if let Ok(car) = world.car_mut(car_actor) {
                 let _ = car.set_gear(gear);
+                car.set_script_speed_mps(speed);
+                car.publish_drive_power(applied_throttle)?;
             }
             if let Ok(base) = world.state_mut_inner(car_actor) {
                 base.set_pos(next_pos);
@@ -9129,6 +9401,9 @@ impl MissionLoadSession {
         snap: bool,
         orbit_moved: bool,
     ) -> Result<([f32; 3], [f32; 3]), String> {
+        if let Some(pose) = self.locked_camera_pose(active_camera)? {
+            return Ok(pose);
+        }
         let orbit_yaw =
             wrap_angle(self.gameplay_tick.player_yaw + self.gameplay_tick.camera_yaw_offset);
         let recoil_pitch = if self.gameplay_tick.combat.recoil_pitch_rad.is_finite() {
@@ -9320,7 +9595,7 @@ impl MissionLoadSession {
     }
 
     fn raycast_static_fraction(&self, from: [f32; 3], to: [f32; 3]) -> Option<f32> {
-        raycast_static_fraction_in_collision(&self.collision, from, to)
+        raycast_static_fraction_in_collision(&self.collision, from, to, 0)
     }
 
     fn has_static_line_of_sight(&self, from_ground_pos: [f32; 3], target_xz: [f32; 2]) -> bool {
@@ -9364,7 +9639,11 @@ impl MissionLoadSession {
         flush_vec3([lx as f32, ly as f32, lz as f32])
     }
 
-    fn update_gameplay_hud(&mut self, dt_ms: u32) {
+    fn update_gameplay_hud(&mut self) {
+        let driver_car = self
+            .gameplay_tick
+            .in_car
+            .filter(|_| !self.player_is_passenger());
         let Some(indicators) = self.indicators.as_mut() else {
             return;
         };
@@ -9375,7 +9654,7 @@ impl MissionLoadSession {
                 .player_health
                 .clamp(0, self.gameplay_tick.combat.player_max_health) as u32;
         indicators.player_set_lives(clamped_health);
-        if let Some(car_actor) = self.gameplay_tick.in_car {
+        if let Some(car_actor) = driver_car {
             indicators.add_flags(INDF_TACHOMETR);
             indicators.radar_set_player_car(Some(car_actor));
             indicators.tachometr_set_gear(self.gameplay_tick.car_gear, true);
@@ -9391,191 +9670,20 @@ impl MissionLoadSession {
             indicators.tachometr_set_gear(0, true);
             indicators.tachometr_set_values(0.0, 0.0, 1.0, 0.0);
         }
-        indicators.tick_fade(dt_ms);
-    }
-
-    /// Cleanly unlink, close, and release any currently attached 3D weapon
-    /// model from Tommy's hand bone with zero frame/resource leaks.
-    fn detach_equipped_weapon_mesh(&mut self) {
-        let wframe = self.gameplay_tick.weapon_visual.weapon_model_frame.take();
-        self.gameplay_tick.weapon_visual.slide_frame = None;
-        self.gameplay_tick.weapon_visual.attached_slot = None;
-        self.gameplay_tick.weapon_visual.slide_kick_ms = 0;
-
-        if let Some(wframe) = wframe {
-            if self.arena.frame(wframe).is_ok() {
-                let _ = self.arena.link_frame(wframe, None, 0);
-                if self
-                    .arena
-                    .state(wframe)
-                    .is_ok_and(|st| st.kind == FrameKind::Model)
-                {
-                    let _ = self.arena.close(ModelKey(wframe));
-                }
-                let _ = self.arena.release(wframe);
-            }
-        }
-    }
-
-    /// Synchronize the live 3D `.4ds` weapon model attached to Tommy's `"r_hand"`
-    /// bone and advance Colt 1911 `"zaver1"` slide kickback.
-    fn sync_equipped_weapon_mesh(
-        &mut self,
-        player_frame: Option<FrameKey>,
-        dt_ms: u32,
-        colt_shot_fired: bool,
-    ) {
-        if !self.gameplay_tick.weapon_visual.items_loaded {
-            self.gameplay_tick.weapon_visual.items_loaded = true;
-            if let Ok(Some(bytes)) = self.installation.read_optional("tables/predmety.def") {
-                self.gameplay_tick.weapon_visual.items = weapon_models::parse_predmety_def(&bytes);
-            }
-        }
-
-        let desired_slot = if self.gameplay_tick.weapons.holstered
-            || self.gameplay_tick.in_car.is_some()
-            || self.gameplay_tick.in_tram.is_some()
-        {
-            None
-        } else {
-            let slot = self.gameplay_tick.weapons.active_slot;
-            if crate::combat_gameplay::is_throwable_slot(slot)
-                && self.gameplay_tick.weapons.active().loaded == 0
-            {
-                None
-            } else {
-                Some(slot)
-            }
-        };
-
-        if desired_slot != self.gameplay_tick.weapon_visual.attached_slot {
-            self.detach_equipped_weapon_mesh();
-
-            if let (Some(slot), Some(pframe)) = (desired_slot, player_frame) {
-                if self.arena.frame(pframe).is_ok() {
-                    let hand_frame = find_child_frame(
-                        &self.arena,
-                        pframe,
-                        Some(b"r_hand"),
-                        ENUMF_ALL,
-                        MAX_LOOKUP_VISITS,
-                    )
-                    .ok()
-                    .flatten()
-                    .or_else(|| {
-                        find_child_frame(
-                            &self.arena,
-                            pframe,
-                            Some(b"Rhand"),
-                            ENUMF_ALL,
-                            MAX_LOOKUP_VISITS,
-                        )
-                        .ok()
-                        .flatten()
-                    })
-                    .unwrap_or(pframe);
-
-                    let candidates = weapon_models::resolve_weapon_model_candidates(
-                        &self.gameplay_tick.weapon_visual.items,
-                        slot,
-                    );
-
-                    let mut opened_model: Option<ModelKey> = None;
-                    for candidate in &candidates {
-                        if self
-                            .installation
-                            .read_optional(candidate)
-                            .ok()
-                            .flatten()
-                            .is_none()
-                        {
-                            continue;
-                        }
-                        let Ok(model) = self.arena.create_model() else {
-                            break;
-                        };
-                        let input_name = weapon_open_input_name(candidate);
-                        match self.arena.open_original_static_model(
-                            model,
-                            &self.installation,
-                            &input_name,
-                        ) {
-                            Ok(_content) => {
-                                opened_model = Some(model);
-                                break;
-                            }
-                            Err(mut failure) => {
-                                let _ = self
-                                    .arena
-                                    .transfer_shared_model_content(&mut failure.partial);
-                                let _ = self.arena.close(model);
-                                let _ = self.arena.release(model.root());
-                            }
-                        }
-                    }
-
-                    if let Some(model) = opened_model {
-                        let wframe = model.root();
-                        let _ = self.arena.link_frame(wframe, Some(hand_frame), 0);
-                        let _ = self.arena.set_frame_position(wframe, [0.0, 0.0, 0.0]);
-                        let _ = self.arena.set_frame_direction(wframe, [0.0, 0.0, 1.0], 0.0);
-                        let _ = self.arena.set_frame_on(wframe, 1);
-                        let _ = self.arena.update_frame(wframe);
-
-                        let slide_frame = if slot == crate::combat_gameplay::SLOT_COLT_1911 {
-                            find_child_frame(
-                                &self.arena,
-                                wframe,
-                                Some(weapon_models::COLT_1911_SLIDE_FRAME_NAME.as_bytes()),
-                                ENUMF_ALL,
-                                MAX_LOOKUP_VISITS,
-                            )
-                            .ok()
-                            .flatten()
-                        } else {
-                            None
-                        };
-
-                        self.gameplay_tick.weapon_visual.attached_slot = Some(slot);
-                        self.gameplay_tick.weapon_visual.weapon_model_frame = Some(wframe);
-                        self.gameplay_tick.weapon_visual.slide_frame = slide_frame;
-                        self.gameplay_tick.weapon_visual.slide_kick_ms = 0;
-                    }
-                }
-            }
-        } else if let Some(wframe) = self.gameplay_tick.weapon_visual.weapon_model_frame {
-            if self.arena.frame(wframe).is_ok() {
-                let _ = self.arena.update_frame(wframe);
-            }
-        }
-
-        if colt_shot_fired {
-            self.gameplay_tick.weapon_visual.slide_kick_ms = 120;
-        } else {
-            self.gameplay_tick.weapon_visual.slide_kick_ms = self
-                .gameplay_tick
-                .weapon_visual
-                .slide_kick_ms
-                .saturating_sub(dt_ms);
-        }
-
-        if let Some(slide) = self.gameplay_tick.weapon_visual.slide_frame {
-            if self.arena.frame(slide).is_ok() {
-                let offset_z = self.gameplay_tick.weapon_visual.slide_offset_z();
-                let _ = self.arena.set_frame_position(slide, [0.0, 0.0, offset_z]);
-                let _ = self.arena.update_frame(slide);
-            }
-        }
     }
 
     /// Drain and return the next non-zero native `HUMAN_TALK` speech ID staged
     /// by mission scripts (`staged_speech_ids`), skipping any `0` entries.
     pub fn pop_staged_speech_id(&mut self) -> Option<u32> {
+        self.pop_staged_speech().map(|(_, speech_id)| speech_id)
+    }
+
+    fn pop_staged_speech(&mut self) -> Option<(Option<ActorReferenceId>, u32)> {
         let queue = &mut self.gameplay_tick.mission_scripts.staged_speech_ids;
         while !queue.is_empty() {
-            let (_actor, speech_id) = queue.remove(0);
+            let (actor, speech_id) = queue.remove(0);
             if speech_id != 0 {
-                return Some(speech_id);
+                return Some((actor, speech_id));
             }
         }
         None
@@ -9918,9 +10026,6 @@ impl MissionLoadSession {
             self.shatter_car_windshield_or_nearest_glass(car_frame, world_impact, world_outward);
         }
         self.detach_crash_parts(car_frame, world_impact, speed_drop);
-        if let Some(contact) = coll_res.and_then(|impact| impact.vehicle_contact) {
-            self.damage_vehicle_at_impact(contact, speed_drop);
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10385,6 +10490,14 @@ impl MissionLoadSession {
     }
 
     fn shatter_glass_frame(&mut self, frame: FrameKey, burst_dir: [f32; 3]) -> bool {
+        let shattered = self.shatter_glass_visual(frame, burst_dir);
+        if shattered {
+            self.gameplay_tick.pending_glass_shatter_sfx = true;
+        }
+        shattered
+    }
+
+    fn shatter_glass_visual(&mut self, frame: FrameKey, burst_dir: [f32; 3]) -> bool {
         if self.arena.frame(frame).is_err() {
             return false;
         }
@@ -10459,7 +10572,6 @@ impl MissionLoadSession {
                 lifetime_ms,
             });
         }
-        self.gameplay_tick.pending_glass_shatter_sfx = true;
         true
     }
 
@@ -10516,7 +10628,7 @@ impl MissionLoadSession {
         self.gameplay_tick.pending_glass_shatter_sfx = false;
     }
 
-    fn live_vehicle_frames(&self) -> Vec<FrameKey> {
+    pub(super) fn live_vehicle_frames(&self) -> Vec<FrameKey> {
         // Some live vehicles (in particular dedicated roadblocks) have no
         // scene car actor. The blast and projectile passes use this same set.
         let mut car_frames: Vec<FrameKey> = Vec::new();
@@ -10547,6 +10659,19 @@ impl MissionLoadSession {
                     }
                     if let Some(frame_ref) = st.frame {
                         let key = FrameKey(frame_ref.identity());
+                        // A pooled car can also be present in an actor source.
+                        // A hidden slot must not stop projectiles or a blast.
+                        if !self.city_traffic_visible()
+                            && self
+                                .gameplay_tick
+                                .city_tick
+                                .traffic_cars
+                                .iter()
+                                .any(|c| c.car_actor == Some(actor) && c.frame == key)
+                            && !self.arena.graph.frame_is_on(key).unwrap_or(false)
+                        {
+                            continue;
+                        }
                         if self.arena.lookup_reference(key) == frame_ref
                             && self.arena.frame(key).is_ok()
                             && !car_frames.contains(&key)
@@ -10558,9 +10683,7 @@ impl MissionLoadSession {
             }
         }
         for frame in self
-            .gameplay_tick
-            .city_tick
-            .traffic_cars
+            .visible_traffic_cars()
             .iter()
             .map(|car| car.frame)
             .chain(self.gameplay_tick.race_opponents().map(|car| car.frame))
@@ -10581,25 +10704,29 @@ impl MissionLoadSession {
         car_frames
     }
 
-    fn handle_gunfire_vehicle_and_glass_hits(&mut self, shot: &destruction::PlayerGunshot) {
+    fn handle_gunfire_vehicle_and_glass_hits(
+        &mut self,
+        shot: &destruction::PlayerGunshot,
+        active_slot: usize,
+    ) -> Result<(), String> {
         let muzzle_pos = shot.muzzle;
         let impact_pos = shot.end;
         let aim_dir = shot.aim_dir;
         let wheel_dist_sq_max = GUNFIRE_WHEEL_PUNCTURE_DIST_M * GUNFIRE_WHEEL_PUNCTURE_DIST_M;
         let glass_dist_sq_max = GUNFIRE_GLASS_SHATTER_DIST_M * GUNFIRE_GLASS_SHATTER_DIST_M;
         if let Some(frame) = shot.vehicle {
-            let damage = match self.gameplay_tick.weapons.active_slot {
+            let damage = match active_slot {
                 crate::combat_gameplay::SLOT_PUMP_SHOTGUN => 22.0,
                 crate::combat_gameplay::SLOT_THOMPSON_1928 => 8.0,
                 _ => 12.0,
             };
-            self.damage_vehicle_on_shot(frame, muzzle_pos, impact_pos, damage);
+            self.damage_vehicle_on_shot(frame, muzzle_pos, impact_pos, damage)?;
         }
         let mut hit_wheels: Vec<(FrameKey, FrameKey, usize, [f32; 3])> = Vec::new();
         let mut best_glass: Option<(FrameKey, f32)> = None;
 
         for &car_frame in &shot.cars {
-            if shot.vehicle.is_some_and(|hit| hit != car_frame) {
+            if shot.vehicle.is_some_and(|hit| hit.root() != car_frame) {
                 continue;
             }
             // Quick coarse check against car root before walking child hierarchy.
@@ -10713,133 +10840,53 @@ impl MissionLoadSession {
         if let Some((glass_frame, _)) = best_glass {
             let _ = self.shatter_glass_frame(glass_frame, aim_dir);
         }
-    }
-
-    fn collect_lip_sync_candidate_roots(&self, player_frame: Option<FrameKey>) -> Vec<FrameKey> {
-        let mut roots: Vec<FrameKey> = Vec::new();
-        if let Some(pf) = player_frame {
-            if self.arena.frame(pf).is_ok() {
-                roots.push(pf);
-            }
-        }
-        if let Some(loader) = self.loader.as_ref() {
-            let world = &loader.content.actors.world;
-            for source in [ActorSource::Primary, ActorSource::Static] {
-                for slot in world.source(source) {
-                    let Some(actor) = *slot else {
-                        continue;
-                    };
-                    let Ok(st) = world.state(actor) else {
-                        continue;
-                    };
-                    if !matches!(
-                        st.vtable,
-                        ActorVtable::Player | ActorVtable::Human | ActorVtable::Entity
-                    ) {
-                        continue;
-                    }
-                    if let Some(frame_ref) = st.frame {
-                        let key = FrameKey(frame_ref.identity());
-                        if self.arena.lookup_reference(key) == frame_ref
-                            && self.arena.frame(key).is_ok()
-                            && !roots.contains(&key)
-                        {
-                            roots.push(key);
-                        }
-                    }
-                }
-            }
-        }
-        if let Ok(Some(scene_key)) = self.scene() {
-            if !roots.contains(&scene_key.root()) {
-                roots.push(scene_key.root());
-            }
-            if let Ok(scene) = self.arena.scene(scene_key) {
-                for &sector in &scene.sectors {
-                    let sf = sector.frame();
-                    if !roots.contains(&sf) {
-                        roots.push(sf);
-                    }
-                }
-            }
-        }
-        roots
-    }
-
-    fn find_lip_sync_morph_face_frame(&self, player_frame: Option<FrameKey>) -> Option<FrameKey> {
-        let roots = self.collect_lip_sync_candidate_roots(player_frame);
-        let mut visited = 0usize;
-        for root in roots {
-            let mut stack = vec![root];
-            while let Some(key) = stack.pop() {
-                if visited >= MAX_LOOKUP_VISITS {
-                    return None;
-                }
-                visited += 1;
-                if self.arena.morph_level_count(key).unwrap_or(0) > 0
-                    && self.arena.morph_region_count(key).unwrap_or(0) > 0
-                {
-                    return Some(key);
-                }
-                if let Ok(links) = self.arena.links(key) {
-                    let mut child = links.child;
-                    while let Some(c) = child {
-                        stack.push(c);
-                        child = self.arena.links(c).ok().and_then(|l| l.next);
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    fn find_lip_sync_fallback_jaw_frame(&self, player_frame: Option<FrameKey>) -> Option<FrameKey> {
-        let roots = self.collect_lip_sync_candidate_roots(player_frame);
-        let mut visited = 0usize;
-        for root in roots {
-            let mut stack = vec![root];
-            while let Some(key) = stack.pop() {
-                if visited >= MAX_LOOKUP_VISITS {
-                    return None;
-                }
-                visited += 1;
-                if is_lip_sync_jaw_frame_name(actor_frame_name(&self.arena, key)) {
-                    return Some(key);
-                }
-                if let Ok(links) = self.arena.links(key) {
-                    let mut child = links.child;
-                    while let Some(c) = child {
-                        stack.push(c);
-                        child = self.arena.links(c).ok().and_then(|l| l.next);
-                    }
-                }
-            }
-        }
-        None
+        Ok(())
     }
 
     fn tick_lip_sync(&mut self, dt_ms: u32) {
+        self.reconcile_speech();
+        let clock = self
+            .gameplay_tick
+            .active_speech
+            .as_ref()
+            .map(speech::ActiveSpeech::clock);
         let face_frame = self.gameplay_tick.lip_sync_face_frame;
         let mut sink = ArenaDabingFaceSink {
             arena: &mut self.arena,
             face_frame,
+            jaw_frame: self.gameplay_tick.lip_sync_fallback_jaw.map(|jaw| jaw.0),
             jaw_open: 0.0,
             wrote_weight: false,
         };
         self.gameplay_tick
             .dabing_owner
-            .dabing_tick(&self.audio, &mut sink, dt_ms);
+            .tick_with_speech(&self.audio, &mut sink, dt_ms, clock);
         let jaw_open = sink.jaw_open;
         let wrote_weight = sink.wrote_weight;
+        if clock.is_some_and(|clock| {
+            self.gameplay_tick
+                .dabing_owner
+                .channel(clock.channel)
+                .is_ok_and(|channel| channel.state == crate::dabing::DABING_STATE_FREE)
+        }) {
+            self.reset_lip_sync_state();
+            return;
+        }
 
         if face_frame.is_none() {
             if let Some((jaw_frame, orig_pos, orig_rot)) = self.gameplay_tick.lip_sync_fallback_jaw
             {
                 if self.gameplay_tick.lip_sync_fallback_ms > 0 {
-                    self.gameplay_tick.lip_sync_fallback_ms = self
-                        .gameplay_tick
-                        .lip_sync_fallback_ms
-                        .saturating_sub(dt_ms);
+                    self.gameplay_tick.lip_sync_fallback_ms =
+                        if let Some(active) = self.gameplay_tick.active_speech.as_ref() {
+                            active.playback.position_ms().map_or(0, |position| {
+                                active.playback.duration_ms().saturating_sub(position)
+                            })
+                        } else {
+                            self.gameplay_tick
+                                .lip_sync_fallback_ms
+                                .saturating_sub(dt_ms)
+                        };
                     if self.gameplay_tick.lip_sync_fallback_ms == 0 {
                         if self.arena.frame(jaw_frame).is_ok() {
                             let _ = self.arena.set_frame_position(jaw_frame, orig_pos);
@@ -10877,20 +10924,41 @@ impl MissionLoadSession {
     }
 
     fn reset_lip_sync_state(&mut self) {
-        let face_frame = self.gameplay_tick.lip_sync_face_frame.take();
-        {
-            let mut sink = ArenaDabingFaceSink {
-                arena: &mut self.arena,
-                face_frame,
-                jaw_open: 0.0,
-                wrote_weight: false,
-            };
+        let active = self.gameplay_tick.active_speech.take();
+        let target_live = active
+            .as_ref()
+            .is_none_or(|line| self.speech_target_live(line));
+        let face_frame = self
+            .gameplay_tick
+            .lip_sync_face_frame
+            .take()
+            .filter(|_| target_live);
+        let jaw = self
+            .gameplay_tick
+            .lip_sync_fallback_jaw
+            .take()
+            .filter(|_| target_live);
+        let mut sink = ArenaDabingFaceSink {
+            arena: &mut self.arena,
+            face_frame,
+            jaw_frame: jaw.map(|jaw| jaw.0),
+            jaw_open: 0.0,
+            wrote_weight: false,
+        };
+        if let Some(line) = active {
+            // Retry and teardown can interrupt live PCM. Natural completion
+            // must leave the last submitted block audible.
+            if line.playback.position_ms().is_some() {
+                line.playback.stop.stop();
+            }
+            self.gameplay_tick
+                .dabing_owner
+                .release_bridge_channel(line.channel, &mut sink);
+        } else {
             self.gameplay_tick
                 .dabing_owner
                 .recorder_close_reset(&mut sink, &self.audio);
-        }
-        if let Some(frame) = face_frame {
-            if self.arena.frame(frame).is_ok() {
+            if let Some(frame) = face_frame {
                 let regions = self.arena.morph_region_count(frame).unwrap_or(0);
                 let levels = self.arena.morph_level_count(frame).unwrap_or(0);
                 for r in 0..regions {
@@ -10900,9 +10968,7 @@ impl MissionLoadSession {
                 }
             }
         }
-        if let Some((jaw_frame, orig_pos, orig_rot)) =
-            self.gameplay_tick.lip_sync_fallback_jaw.take()
-        {
+        if let Some((jaw_frame, orig_pos, orig_rot)) = jaw {
             if self.arena.frame(jaw_frame).is_ok() {
                 let _ = self.arena.set_frame_position(jaw_frame, orig_pos);
                 let _ = self.arena.graph.assign_rotation(jaw_frame, orig_rot);
@@ -10919,19 +10985,22 @@ impl MissionLoadSession {
     /// on loaded idle/walk animation sets, and resets `self.gameplay_tick` to
     /// its default state.
     pub(crate) fn release_gameplay_tick_host(&mut self) -> Result<(), String> {
+        self.finish_failed_mission_garage()?;
+        self.release_script_drives()?;
+        self.release_script_presentation()?;
         // Release cutscene recorder animation sets and restore saved transforms
         // BEFORE releasing gameplay animation caches so zero_leaks=true holds.
         crate::session_cutscene_host::release_session_cutscene_host(self);
 
         self.detach_carcyclopedia_car_model();
-        self.detach_equipped_weapon_mesh();
+        self.detach_equipped_weapon_mesh()?;
         self.release_police_roadblocks();
         self.gameplay_tick.police.reset();
         self.release_hostile_visuals();
         self.release_dropped_weapons();
         self.restore_active_doors();
         self.cancel_lockpick();
-        self.restore_vehicle_damage();
+        self.restore_vehicle_damage()?;
         self.restore_vehicle_deform_backups();
         self.restore_punctured_wheels();
         self.restore_shattered_glass_frames();
@@ -10982,11 +11051,7 @@ impl MissionLoadSession {
                 let _ = self.arena.set_frame_on(pframe, 1);
                 let _ = self.arena.update_frame(pframe);
 
-                if let (Some(actor), Some(loader)) = (player_actor, self.loader.as_mut()) {
-                    if let Ok(human) = loader.content.actors.world.human_mut(actor) {
-                        human.set_car(None);
-                    }
-                }
+                let _ = self.leave_gameplay_seat(player_actor);
             }
 
             if self.gameplay_tick.in_tram.is_some()
@@ -11012,6 +11077,10 @@ impl MissionLoadSession {
             }
         }
 
+        if let Some(loader) = &mut self.loader {
+            self.gameplay_tick
+                .discard_tram_rider(&mut loader.content.actors.world);
+        }
         self.gameplay_tick.player_anim_blender.reset();
         self.restore_saved_brake_lights();
 
@@ -11064,6 +11133,16 @@ impl MissionLoadSession {
 
         let mut script_state = std::mem::take(&mut self.gameplay_tick.mission_scripts);
         mission_script_tick::release_mission_script_tick_state(self, &mut script_state);
+        // The legacy script release has no error channel. Retry only the
+        // remaining registrations here, before the actors or grid go away.
+        if let Some(loader) = &mut self.loader {
+            loader
+                .content
+                .actors
+                .world
+                .release_detector_collisions(&mut self.collision)?;
+        }
+        self.release_script_vehicle_seats()?;
 
         let mut audio_bridge = std::mem::take(&mut self.gameplay_tick.audio_bridge);
         if let Err(error) = release_gameplay_audio_bridge(self, &mut audio_bridge) {
@@ -11079,7 +11158,7 @@ impl MissionLoadSession {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::animation_set_keys::ANIMF_ROT;
     use crate::game_camera_projection::GameCameraProjection;
@@ -11189,7 +11268,7 @@ mod tests {
         chunk(0x4c53, &chunk(1, &[5, 0, 1, 0]))
     }
 
-    fn synthetic_5ds(bone_name: &[u8]) -> Vec<u8> {
+    pub(in crate::mission_load_session) fn synthetic_5ds(bone_name: &[u8]) -> Vec<u8> {
         let mut key_words: Vec<u16> = vec![ANIMF_ROT as u16, 0, 1, 0];
         for bits in [1.0f32.to_bits(), 0u32, 0u32, 0u32] {
             key_words.push((bits & 0xffff) as u16);
@@ -11275,7 +11354,7 @@ mod tests {
         (session, scene, cam)
     }
 
-    pub(super) fn spawn_dummy_actor(
+    pub(in crate::mission_load_session) fn spawn_dummy_actor(
         session: &mut MissionLoadSession,
         scene: SceneKey,
         actor_kind: u32,
@@ -13014,10 +13093,7 @@ mod tests {
     }
 
     #[test]
-    fn milestone31_autodrom_and_mise02a_taxi_tick_and_release_zero_leaks() {
-        use crate::campaign_missions::{TaxiShiftPhase, TAXI_SHIFT_PAYOUT_USD};
-
-        // --- Part 1: mise06-autodrom Fairplay circuit race ---
+    fn standalone_race_and_script_taxi_have_separate_progress_and_release_cleanly() {
         {
             let fixture = TestFixture::new("m31-autodrom");
             let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
@@ -13029,7 +13105,6 @@ mod tests {
 
             session.enable_mise01_mission("mise06-autodrom", [0.0, 0.0, 0.0], 0.0);
             assert!(session.gameplay_tick_state().autodrom_race.active);
-            assert!(!session.gameplay_tick_state().mise02a_taxi.active);
             assert!(!session.gameplay_tick_state().mise01.active);
             let initial_rival0 = session.gameplay_tick_state().autodrom_race.rival_progress[0];
 
@@ -13093,7 +13168,8 @@ mod tests {
             );
         }
 
-        // --- Part 2: mise02a-taxi Chapter 2 taxi shift ---
+        // Driving to the old host distances without a script must not award
+        // cash, post a destination or advance the campaign.
         {
             let fixture = TestFixture::new("m31-mise02a-taxi");
             let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
@@ -13104,16 +13180,11 @@ mod tests {
             session.game_inline.set_player(Some(player));
 
             session.enable_mise01_mission("mise02a-taxi", [0.0, 0.0, 0.0], 0.0);
-            assert!(session.gameplay_tick_state().mise02a_taxi.active);
+            assert!(!session.gameplay_tick_state().campaign_chapter.active);
             assert!(!session.gameplay_tick_state().autodrom_race.active);
             assert!(!session.gameplay_tick_state().mise01.active);
-            assert_eq!(
-                session.gameplay_tick_state().mise02a_taxi.phase,
-                TaxiShiftPhase::Pickup
-            );
             let cash_before = session.gameplay_tick_state().freeride_economy.cash_usd;
 
-            // Board the cab and tick once -> shift timer advances.
             let r_board = session
                 .tick_gameplay(
                     50,
@@ -13124,68 +13195,20 @@ mod tests {
                 )
                 .unwrap();
             assert!(r_board.in_car);
-            assert_eq!(session.gameplay_tick_state().mise02a_taxi.elapsed_ms, 50);
-
-            // Drive to customer 1 pickup waypoint -> transitions to Dropoff.
-            let pickup_wp = session
-                .gameplay_tick_state()
-                .mise02a_taxi
-                .waypoint_xz()
-                .expect("pickup waypoint");
-            session
-                .arena
-                .set_frame_position(car_frame, [pickup_wp[0], 0.0, pickup_wp[1]])
-                .unwrap();
-            session.arena.update_frame(car_frame).unwrap();
-            session
-                .tick_gameplay(50, &GameplayInputState::default())
-                .unwrap();
-            assert_eq!(
-                session.gameplay_tick_state().mise02a_taxi.phase,
-                TaxiShiftPhase::Dropoff
-            );
-            assert!(session
-                .gameplay_tick_state()
-                .mise02a_taxi
-                .active_toast()
-                .is_some());
-
-            // Drive to dropoff waypoint -> awards +$100 to both taxi state and freeride_economy.cash_usd.
-            let dropoff_wp = session
-                .gameplay_tick_state()
-                .mise02a_taxi
-                .waypoint_xz()
-                .expect("dropoff waypoint");
-            session
-                .arena
-                .set_frame_position(car_frame, [dropoff_wp[0], 0.0, dropoff_wp[1]])
-                .unwrap();
-            session.arena.update_frame(car_frame).unwrap();
-            let r_drop = session
-                .tick_gameplay(50, &GameplayInputState::default())
-                .unwrap();
-            assert_eq!(
+            for distance in [75.0, 180.0, 265.0, 370.0] {
                 session
-                    .gameplay_tick_state()
-                    .mise02a_taxi
-                    .customers_completed,
-                1
-            );
-            assert_eq!(
-                session.gameplay_tick_state().mise02a_taxi.earnings_usd,
-                TAXI_SHIFT_PAYOUT_USD
-            );
-            assert_eq!(
-                session.gameplay_tick_state().freeride_economy.cash_usd,
-                cash_before + TAXI_SHIFT_PAYOUT_USD
-            );
-            assert_eq!(r_drop.cash_usd, cash_before + TAXI_SHIFT_PAYOUT_USD);
-            assert_eq!(
-                session.gameplay_tick_state().mise02a_taxi.phase,
-                TaxiShiftPhase::Pickup
-            );
-            assert_eq!(session.gameplay_tick_state().mise02a_taxi.customer_index, 1);
-
+                    .arena
+                    .set_frame_position(car_frame, [0.0, 0.0, distance])
+                    .unwrap();
+                session.arena.update_frame(car_frame).unwrap();
+                session
+                    .tick_gameplay(50, &GameplayInputState::default())
+                    .unwrap();
+                let state = session.gameplay_tick_state();
+                assert_eq!(state.freeride_economy.cash_usd, cash_before);
+                assert!(state.script_waypoint.is_none());
+                assert_eq!(session.next_campaign_transition_target(), None);
+            }
             // Release and discard with zero leaks.
             session.release_gameplay_tick_host().unwrap();
             assert_eq!(
@@ -13740,8 +13763,8 @@ mod tests {
     }
 
     #[test]
-    fn milestone33_ballistics_fx_mise03_and_mise14_tick_zero_leaks() {
-        use crate::campaign_missions::{MorelloPhase, ParnikPhase};
+    fn ballistics_and_steamship_tick_release_cleanly() {
+        use crate::campaign_missions::ParnikPhase;
         use crate::combat_gameplay::CombatTarget;
 
         // --- Part 1: Gunshot ballistics FX (casings, tracers, impact sparks, muzzle star, retry clear) ---
@@ -13850,148 +13873,7 @@ mod tests {
             );
         }
 
-        // --- Part 2: mise03-morello ("Molotov Party") progression ---
-        {
-            let fixture = TestFixture::new("m33-mise03-morello");
-            let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
-            let (player, player_frame) =
-                spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
-            session.game_inline.set_player(Some(player));
-
-            session.enable_mise01_mission("mise03-morello", [0.0, 0.0, 0.0], 0.0);
-            assert!(session.gameplay_tick_state().mise03_morello.active);
-            assert!(!session.gameplay_tick_state().mise14_parnik.active);
-            assert!(!session.gameplay_tick_state().mise01.active);
-            assert_eq!(
-                session.gameplay_tick_state().mise03_morello.phase,
-                MorelloPhase::SmashCars
-            );
-
-            // Car 0: move within attack reach (6m away, outside 4.5m contact radius) and trigger unarmed punch.
-            let car0 = session.gameplay_tick_state().mise03_morello.car_xz[0];
-            session
-                .arena
-                .set_frame_position(player_frame, [car0[0], 0.0, car0[1] - 6.0])
-                .unwrap();
-            session.arena.update_frame(player_frame).unwrap();
-            session
-                .tick_gameplay(
-                    16,
-                    &GameplayInputState {
-                        fire_weapon: true,
-                        ..GameplayInputState::default()
-                    },
-                )
-                .unwrap();
-            assert_eq!(
-                session
-                    .gameplay_tick_state()
-                    .mise03_morello
-                    .cars_destroyed_count,
-                1
-            );
-
-            // Wait out melee cooldown, then smash car 1 with Baseball Bat (slot 4).
-            for _ in 0..8 {
-                session
-                    .tick_gameplay(70, &GameplayInputState::default())
-                    .unwrap();
-            }
-            let car1 = session.gameplay_tick_state().mise03_morello.car_xz[1];
-            session
-                .arena
-                .set_frame_position(player_frame, [car1[0], 0.0, car1[1] - 6.0])
-                .unwrap();
-            session.arena.update_frame(player_frame).unwrap();
-            session
-                .tick_gameplay(
-                    16,
-                    &GameplayInputState {
-                        select_weapon_slot: Some(4),
-                        fire_weapon: true,
-                        ..GameplayInputState::default()
-                    },
-                )
-                .unwrap();
-            assert_eq!(
-                session
-                    .gameplay_tick_state()
-                    .mise03_morello
-                    .cars_destroyed_count,
-                2
-            );
-
-            // Wait out cooldown, then destroy car 2 with Colt 1911 shot (slot 1) -> EscapeToSalieri.
-            for _ in 0..8 {
-                session
-                    .tick_gameplay(70, &GameplayInputState::default())
-                    .unwrap();
-            }
-            let car2 = session.gameplay_tick_state().mise03_morello.car_xz[2];
-            session
-                .arena
-                .set_frame_position(player_frame, [car2[0], 0.0, car2[1] - 6.0])
-                .unwrap();
-            session.arena.update_frame(player_frame).unwrap();
-            session
-                .tick_gameplay(
-                    16,
-                    &GameplayInputState {
-                        select_weapon_slot: Some(1),
-                        fire_weapon: true,
-                        ..GameplayInputState::default()
-                    },
-                )
-                .unwrap();
-            assert_eq!(
-                session
-                    .gameplay_tick_state()
-                    .mise03_morello
-                    .cars_destroyed_count,
-                3
-            );
-            assert_eq!(
-                session.gameplay_tick_state().mise03_morello.phase,
-                MorelloPhase::EscapeToSalieri
-            );
-
-            // Escape back to Salieri's bar -> MissionComplete.
-            let escape = session
-                .gameplay_tick_state()
-                .mise03_morello
-                .escape_target_xz()
-                .expect("escape waypoint active");
-            session
-                .arena
-                .set_frame_position(player_frame, [escape[0], 0.0, escape[1]])
-                .unwrap();
-            session.arena.update_frame(player_frame).unwrap();
-            session
-                .tick_gameplay(16, &GameplayInputState::default())
-                .unwrap();
-            assert_eq!(
-                session.gameplay_tick_state().mise03_morello.phase,
-                MorelloPhase::MissionComplete
-            );
-            assert!(session
-                .gameplay_tick_state()
-                .mise03_morello
-                .mission_banner()
-                .is_some());
-
-            session.release_gameplay_tick_host().unwrap();
-            assert_eq!(
-                *session.gameplay_tick_state(),
-                GameplaySessionState::default()
-            );
-            session.discard_terminal().unwrap();
-            assert_eq!(
-                session.owned_counts().unwrap(),
-                MissionOwnedCounts::default()
-            );
-        }
-
-        // --- Part 3: mise14-parnik ("Všechno nejlepší — Parník") progression ---
+        // The steamship still has a host-owned combat objective.
         {
             let fixture = TestFixture::new("m33-mise14-parnik");
             let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
@@ -14001,7 +13883,6 @@ mod tests {
 
             session.enable_mise01_mission("mise14-parnik", [0.0, 0.0, 0.0], 0.0);
             assert!(session.gameplay_tick_state().mise14_parnik.active);
-            assert!(!session.gameplay_tick_state().mise03_morello.active);
             assert!(!session.gameplay_tick_state().mise01.active);
             assert_eq!(
                 session.gameplay_tick_state().mise14_parnik.phase,
@@ -14521,18 +14402,17 @@ mod tests {
     }
 
     #[test]
-    fn milestone35_throwables_morello_molotov_hostile_return_fire_medkit_and_campaign_transition_zero_leaks(
-    ) {
-        use crate::campaign_missions::{ChapterPhase, MorelloPhase};
+    fn throwables_hostile_return_fire_medkit_and_campaign_transition_release_cleanly() {
+        use crate::campaign_missions::ChapterPhase;
         use crate::combat_gameplay::{
             GRENADE_COOLDOWN_MS, GRENADE_INITIAL_AMMO, GRENADE_LABEL, MOLOTOV_COOLDOWN_MS,
             MOLOTOV_INITIAL_AMMO, MOLOTOV_LABEL, SLOT_GRENADE, SLOT_MOLOTOV,
         };
         use crate::grenade_explosions::{ThrowableKind, MOLOTOV_SMALL_FIRE_COUNT};
 
-        // --- Part 1: 6-slot Molotov/Grenade 3D attach + mise03-morello Molotov/Grenade car destruction ---
+        // Exercise the standalone host loadout, both models, flight and impact.
         {
-            let fixture = TestFixture::new("m35-throwables-morello");
+            let fixture = TestFixture::new("m35-throwables-freeride");
             fixture.write(
                 "Models/Tommy.4ds",
                 &four_ds(&[dummy_frame_bytes(b"base"), dummy_frame_bytes(b"r_hand")]),
@@ -14626,17 +14506,18 @@ mod tests {
             assert_eq!(inv.slots[SLOT_GRENADE].cooldown_ms, GRENADE_COOLDOWN_MS);
             assert!(inv.slots[SLOT_GRENADE].is_throwable);
 
-            session.enable_mise01_mission("mise03-morello", [0.0, 0.0, 0.0], 0.0);
+            session.enable_mise01_mission("free_day", [0.0, 0.0, 0.0], 0.0);
             assert_eq!(
                 session.gameplay_tick_state().active_mission_name,
-                "mise03-morello"
+                "free_day"
             );
-            assert!(session.gameplay_tick_state().mise03_morello.active);
-            assert_eq!(session.gameplay_tick_state().hostile_ai.active_count(), 1);
+            assert!(session.gameplay_tick_state().freeride_economy.active);
+            assert!(session.uses_host_weapons());
+            assert!(!session.gameplay_tick_state().campaign_chapter.active);
+            assert_eq!(session.gameplay_tick_state().hostile_ai.active_count(), 0);
             assert_eq!(session.next_campaign_transition_target(), None);
 
-            // Position Tommy 13.0 m back from Car 0 (outside 10 m melee/attack reach) facing +Z.
-            let car0 = session.gameplay_tick_state().mise03_morello.car_xz[0];
+            let car0 = [-5.0, 16.0];
             session
                 .arena
                 .set_frame_position(player_frame, [car0[0], 0.0, car0[1] - 13.0])
@@ -14665,7 +14546,6 @@ mod tests {
             assert_eq!(session.arena.links(mol_frame).unwrap().parent, Some(r_hand));
             assert!(!session.gameplay_tick_state().weapons.can_reload_now());
 
-            // Throw Molotov toward Car 0 -> ammo 4 -> 3, projectile in flight, throw anim active.
             session
                 .tick_gameplay(
                     16,
@@ -14693,7 +14573,6 @@ mod tests {
             );
             assert!(session.gameplay_tick_state().combat.is_melee_swinging());
 
-            // Advance physics until Molotov hits ground & ignites Car 0!
             let mut shook = false;
             for _ in 0..35 {
                 session
@@ -14722,14 +14601,7 @@ mod tests {
                     .len(),
                 1 + MOLOTOV_SMALL_FIRE_COUNT
             );
-            assert_eq!(
-                session
-                    .gameplay_tick_state()
-                    .mise03_morello
-                    .cars_destroyed_count,
-                1,
-                "Molotov impact & fire zone should destroy Morello Car 0"
-            );
+            assert!(session.manual_campaign_transition_target().is_none());
 
             // Switch to slot 6 (Frag Grenade) -> old Molotov model released, 2grenade.4ds attached.
             for _ in 0..12 {
@@ -14737,7 +14609,7 @@ mod tests {
                     .tick_gameplay(70, &GameplayInputState::default())
                     .unwrap();
             }
-            let car1 = session.gameplay_tick_state().mise03_morello.car_xz[1];
+            let car1 = [5.0, 26.0];
             session
                 .arena
                 .set_frame_position(player_frame, [car1[0], 0.0, car1[1] - 13.0])
@@ -14781,28 +14653,25 @@ mod tests {
                 ThrowableKind::FragGrenade
             );
 
-            // Advance past 5000 ms Frag Grenade fuse (15 m blast destroys Car 1 & Car 2!).
+            // Wait for the fuse and verify the blast, without inventing target cars.
             for _ in 0..80 {
                 session
                     .tick_gameplay(70, &GameplayInputState::default())
                     .unwrap();
-                if session.gameplay_tick_state().mise03_morello.phase
-                    == MorelloPhase::EscapeToSalieri
+                if session
+                    .gameplay_tick_state()
+                    .grenade_explosions
+                    .projectiles
+                    .is_empty()
                 {
                     break;
                 }
             }
-            assert_eq!(
-                session
-                    .gameplay_tick_state()
-                    .mise03_morello
-                    .cars_destroyed_count,
-                3
-            );
-            assert_eq!(
-                session.gameplay_tick_state().mise03_morello.phase,
-                MorelloPhase::EscapeToSalieri
-            );
+            assert!(session
+                .gameplay_tick_state()
+                .grenade_explosions
+                .projectiles
+                .is_empty());
             assert!(
                 !session
                     .gameplay_tick_state()
@@ -14812,29 +14681,8 @@ mod tests {
                 "Frag Grenade blast must spawn rising smoke trails"
             );
 
-            // Escape to Salieri's bar -> MissionComplete & next transition targets MISE04-MOTOREST.
-            let escape = session
-                .gameplay_tick_state()
-                .mise03_morello
-                .escape_target_xz()
-                .expect("escape waypoint");
-            session
-                .arena
-                .set_frame_position(player_frame, [escape[0], 0.0, escape[1]])
-                .unwrap();
-            session.arena.update_frame(player_frame).unwrap();
-            session
-                .tick_gameplay(16, &GameplayInputState::default())
-                .unwrap();
-            assert_eq!(
-                session.gameplay_tick_state().mise03_morello.phase,
-                MorelloPhase::MissionComplete
-            );
-            assert_eq!(
-                session.next_campaign_transition_target(),
-                Some("MISE04-MOTOREST")
-            );
-
+            assert!(session.next_campaign_transition_target().is_none());
+            assert_eq!(session.gameplay_tick_state().hostile_ai.active_count(), 0);
             session.release_gameplay_tick_host().unwrap();
             assert!(session.arena.frame(grn_frame).is_err());
             assert_eq!(
@@ -14915,7 +14763,7 @@ mod tests {
                 .campaign_chapter
                 .medkit_blip()
                 .expect("MISE04-MOTOREST has wall Medkit");
-            session.gameplay_tick.combat.player_health = 35;
+            session.restore_player_lives(35, 100);
             session
                 .arena
                 .set_frame_position(player_frame, [medkit[0], 0.0, medkit[1]])
@@ -15683,9 +15531,8 @@ mod tests {
         let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
         let (player, player_frame) =
             spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
-        // Spawn a parked non-owned car 15m away so it is NOT seeded into `unlocked_cars`.
-        let (locked_car, _locked_car_frame) =
-            spawn_dummy_actor(&mut session, scene, 4, [15.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let (locked_car, _) = script_vehicle::tests::install_car(&mut session, scene);
+        script_vehicle::tests::install_theft_profile(&mut session, locked_car, 2200);
         session.game_inline.set_player(Some(player));
 
         // Initial tick establishes spawn state with empty `unlocked_cars`.
@@ -15697,7 +15544,7 @@ mod tests {
         // Walk/move next to the locked car and verify prompt shows lockpick.
         session
             .arena
-            .set_frame_position(player_frame, [13.0, 0.0, 0.0])
+            .set_frame_position(player_frame, [10.0, 0.0, 20.0])
             .unwrap();
         session.arena.update_frame(player_frame).unwrap();
         session
@@ -15748,7 +15595,7 @@ mod tests {
         assert_eq!(session.gameplay_tick_state().lockpick_progress(), None);
         assert!(!session.indicators().unwrap().is_shown(INDF_THIEF));
 
-        // Start lockpicking again and let full 2200ms elapse -> unlocks and boards!
+        // The authorized model's 2200 ms includes the first input frame.
         session
             .tick_gameplay(
                 50,
@@ -15758,24 +15605,34 @@ mod tests {
                 },
             )
             .unwrap();
-        let mut boarded = false;
-        for _ in 0..45 {
+        for _ in 0..42 {
             let r = session
                 .tick_gameplay(50, &GameplayInputState::default())
                 .unwrap();
-            if r.in_car {
-                boarded = true;
-                break;
-            }
+            assert!(!r.in_car);
         }
-        assert!(boarded, "lockpick must complete at 2200ms and board car");
-        assert_eq!(session.gameplay_tick_state().in_car, Some(locked_car));
+        assert_eq!(session.gameplay_tick.lockpick.unwrap().elapsed_ms, 2150);
+        assert!(
+            !session
+                .tick_gameplay(50, &GameplayInputState::default())
+                .unwrap()
+                .in_car
+        );
+        assert_eq!(session.load_save_progress.last_stolen, None);
         assert_eq!(session.gameplay_tick_state().lockpick_progress(), None);
         assert!(!session.indicators().unwrap().is_shown(INDF_THIEF));
         assert!(session
             .gameplay_tick_state()
             .unlocked_cars
             .contains(&locked_car));
+
+        let enter = GameplayInputState {
+            enter_exit_car_pressed: true,
+            ..Default::default()
+        };
+        assert!(session.tick_gameplay(16, &enter).unwrap().in_car);
+        assert_eq!(session.gameplay_tick_state().in_car, Some(locked_car));
+        assert_eq!(session.load_save_progress.last_stolen, Some(0));
 
         // Exit and re-board -> already unlocked, so boarding is instant!
         let r_exit = session
@@ -15803,12 +15660,7 @@ mod tests {
             .unwrap();
         assert!(r_reboard.in_car);
 
-        session.release_gameplay_tick_host().unwrap();
-        session.discard_terminal().unwrap();
-        assert_eq!(
-            session.owned_counts().unwrap(),
-            MissionOwnedCounts::default()
-        );
+        script_vehicle::tests::finish(session, locked_car);
     }
 
     #[test]
@@ -16415,124 +16267,14 @@ mod tests {
     }
 
     #[test]
-    fn review2_pass_b_dedicated_guards_preserve_damage_and_reconcile_hits() {
+    fn steamship_guard_preserves_damage_and_reconciles_hits() {
         use crate::campaign_missions::ParnikPhase;
         use crate::combat_gameplay::{
             CombatTarget, CombatTickOutput, HostileCombatant, COLT_DAMAGE, MELEE_FIST_DAMAGE,
             SLOT_COLT_1911,
         };
 
-        // --- Part 1: mise03-morello guard preserves reduced HP and never resurrects ---
-        {
-            let fixture = TestFixture::new("r2b-morello-guard-hp");
-            let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
-            let (player, player_frame) =
-                spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
-            session.game_inline.set_player(Some(player));
-
-            session.enable_mise01_mission("mise03-morello", [0.0, 0.0, 0.0], 0.0);
-            let guard_xz = session.gameplay_tick_state().mise03_morello.guard_xz;
-            // Place player 6m south of the guard facing +Z (yaw = 0) with Colt 1911 drawn.
-            session
-                .arena
-                .set_frame_position(player_frame, [guard_xz[0], 0.0, guard_xz[1] - 6.0])
-                .unwrap();
-            session.arena.update_frame(player_frame).unwrap();
-            session.gameplay_tick.player_yaw = 0.0;
-            session.gameplay_tick.weapons.holstered = false;
-            session.gameplay_tick.weapons.active_slot = SLOT_COLT_1911;
-
-            // Shot 1: reduces guard HP from 100 to 100 - COLT_DAMAGE (60).
-            session
-                .tick_gameplay(
-                    16,
-                    &GameplayInputState {
-                        fire_weapon: true,
-                        ..GameplayInputState::default()
-                    },
-                )
-                .unwrap();
-            let expected_after_shot1 = 100 - COLT_DAMAGE;
-            let hp_after_shot1 = session
-                .gameplay_tick
-                .hostile_ai
-                .shooters()
-                .iter()
-                .find(|s| s.id == MORELLO_GUARD_HOSTILE_ID)
-                .map(|s| s.health);
-            assert_eq!(
-                hp_after_shot1,
-                Some(expected_after_shot1),
-                "first shot must reduce Morello guard HP"
-            );
-
-            // Subsequent idle ticks must preserve reduced HP (no heal back to 100).
-            for _ in 0..3 {
-                session
-                    .tick_gameplay(100, &GameplayInputState::default())
-                    .unwrap();
-            }
-            let hp_after_idle = session
-                .gameplay_tick
-                .hostile_ai
-                .shooters()
-                .iter()
-                .find(|s| s.id == MORELLO_GUARD_HOSTILE_ID)
-                .map(|s| s.health);
-            assert_eq!(
-                hp_after_idle,
-                Some(expected_after_shot1),
-                "subsequent ticks must preserve reduced Morello guard HP"
-            );
-
-            // Shots 2 & 3 (with cooldown cleared between shots) defeat the guard permanently.
-            for _ in 0..2 {
-                session.gameplay_tick.combat.fire_cooldown_ms = 0;
-                session
-                    .tick_gameplay(
-                        16,
-                        &GameplayInputState {
-                            fire_weapon: true,
-                            ..GameplayInputState::default()
-                        },
-                    )
-                    .unwrap();
-            }
-            assert!(
-                session
-                    .gameplay_tick
-                    .hostile_ai
-                    .shooters()
-                    .iter()
-                    .all(|s| s.id != MORELLO_GUARD_HOSTILE_ID),
-                "defeated Morello guard must be removed from hostile_ai"
-            );
-
-            // Subsequent ticks must never resurrect the defeated guard.
-            for _ in 0..3 {
-                session
-                    .tick_gameplay(100, &GameplayInputState::default())
-                    .unwrap();
-            }
-            assert!(
-                session
-                    .gameplay_tick
-                    .hostile_ai
-                    .shooters()
-                    .iter()
-                    .all(|s| s.id != MORELLO_GUARD_HOSTILE_ID),
-                "defeated Morello guard must never resurrect on subsequent ticks"
-            );
-
-            session.release_gameplay_tick_host().unwrap();
-            session.discard_terminal().unwrap();
-            assert_eq!(
-                session.owned_counts().unwrap(),
-                MissionOwnedCounts::default()
-            );
-        }
-
-        // --- Part 2: mise14-parnik councilman preserves HP, never resurrects, and advances phase on gunfire kill ---
+        // The councilman preserves damage and dies only once.
         {
             let fixture = TestFixture::new("r2b-parnik-guard-hp");
             let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
@@ -16649,7 +16391,7 @@ mod tests {
             );
         }
 
-        // --- Part 3: Unarmed punch syncs standalone hostile_ai, chapter gating, prev_idx restore, and retry clear ---
+        // Standalone hits, chapter gating, rollback and retry.
         {
             let fixture = TestFixture::new("r2b-reconcile-and-retry");
             let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
@@ -16828,7 +16570,7 @@ mod tests {
         b
     }
 
-    pub(super) fn mesh_frame_bytes(
+    pub(in crate::mission_load_session) fn mesh_frame_bytes(
         parent: u16,
         pos: [f32; 3],
         name: &[u8],
@@ -16891,7 +16633,7 @@ mod tests {
         b
     }
 
-    pub(super) fn four_ds_with_material(frames: &[Vec<u8>]) -> Vec<u8> {
+    pub(in crate::mission_load_session) fn four_ds_with_material(frames: &[Vec<u8>]) -> Vec<u8> {
         let mut bytes = b"4DS\0".to_vec();
         bytes.extend(29u16.to_le_bytes());
         bytes.extend([0u8; 8]);
@@ -17186,6 +16928,39 @@ mod tests {
         );
     }
 
+    fn fire_at_front_left_wheel(session: &mut MissionLoadSession) {
+        // Start level. The stock chase camera looks down even when the
+        // orbit command has zero pitch. WHL0 spans y = 0.35..0.65 at z = 5.3.
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    look_pitch_delta: -(0.4f32 / 3.6).asin(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let report = session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    select_weapon_slot: Some(1),
+                    look_pitch_delta: 0.20,
+                    fire_weapon: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let eye = glam::Vec3::from_array(report.camera_pos);
+        let direction = glam::Vec3::from_array(report.camera_target) - eye;
+        let hit = eye + direction * ((5.3 - eye.z) / direction.z);
+        assert!(
+            hit.x.abs() < 0.2 && (0.35..0.65).contains(&hit.y),
+            "{hit:?}"
+        );
+        assert_eq!(report.shots_fired, 1);
+    }
+
     #[test]
     fn milestone42_punctured_tires_speed_cap_droop_sparks_gunfire_and_restore() {
         let fixture = TestFixture::new("m42-puncture");
@@ -17242,21 +17017,7 @@ mod tests {
             whl0_orig
         );
 
-        // Aim downward slightly toward tire height (y ~= 0.35 at ~5.3m distance -> pitch ~= +0.20 rad).
-        session
-            .tick_gameplay(16, &GameplayInputState::default())
-            .unwrap();
-        session
-            .tick_gameplay(
-                16,
-                &GameplayInputState {
-                    select_weapon_slot: Some(1),
-                    look_pitch_delta: 0.20,
-                    fire_weapon: true,
-                    ..GameplayInputState::default()
-                },
-            )
-            .unwrap();
+        fire_at_front_left_wheel(&mut session);
         assert!(
             session
                 .gameplay_tick_state()
@@ -18101,21 +17862,7 @@ mod tests {
         session.game_inline.set_player(Some(player));
         session.gameplay_tick.unlocked_cars.push(car_b);
 
-        // Shoot Car A's FL tire (`WHL0`).
-        session
-            .tick_gameplay(16, &GameplayInputState::default())
-            .unwrap();
-        session
-            .tick_gameplay(
-                16,
-                &GameplayInputState {
-                    select_weapon_slot: Some(1),
-                    look_pitch_delta: 0.20,
-                    fire_weapon: true,
-                    ..GameplayInputState::default()
-                },
-            )
-            .unwrap();
+        fire_at_front_left_wheel(&mut session);
         assert!(
             session
                 .gameplay_tick_state()

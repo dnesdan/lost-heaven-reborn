@@ -11,7 +11,9 @@ use crate::{
     model_loading::{ModelArena, ModelError},
     script_scheduler::{ActorReferenceId, FrameReferenceId},
     vehicle_bodycol::{VehicleBodycolScratch, VehicleBodycolStorage},
-    vehicle_frame_backend::{VehicleFrameBackend, VehicleFrameMemory, VehicleMemoryError},
+    vehicle_frame_backend::{
+        VehicleFrameBackend, VehicleFrameMemory, VehicleInitLeases, VehicleMemoryError,
+    },
     vehicle_init::*,
 };
 
@@ -19,8 +21,18 @@ use crate::{
 pub mod calm;
 #[path = "car_level_table_host.rs"]
 pub mod level_table_host;
+#[path = "car_actor/lights.rs"]
+mod lights;
+#[path = "car_actor/script_control.rs"]
+mod script_control;
+#[path = "car_actor/script_drive.rs"]
+mod script_drive;
 #[path = "car_actor_source.rs"]
 mod source;
+#[path = "car_actor/usability.rs"]
+mod usability;
+
+pub(crate) use script_control::CarriedEnergy;
 
 const INIT_STACK: u32 = 0x0080_0000;
 const CONSTRUCTOR_STACK: u32 = 0x0082_0000;
@@ -65,6 +77,9 @@ pub struct CarGameInitSessionHandles {
     pub calm_report: Option<crate::car_actor::calm::CalmVehicleReport>,
     pub driver: crate::traffic_car_actor::driver::AiDriver,
     pub deactivated: bool,
+    /// Only the initial traffic-pool protection may be released by the host
+    /// on deployment. An explicit script request supersedes it.
+    pub(crate) pool_entry_protection: bool,
 }
 
 #[derive(Debug)]
@@ -76,6 +91,7 @@ pub struct CarActorState {
     fill: u8,
     vehicle_allocator_tag: u8,
     vehicle_returned_initialized: bool,
+    init_collections: VehicleInitLeases,
     /// Script-visible dynamics latch for CAR_GETSPEED (mafia-re 113b5b6
     /// game/vehicles/C_Vehicle.h:266 GetSpeed GAME 0x47b0f0 reads `speed`
     /// at 0x59c, m/s; C_program.cpp:4994 stores `* 3.6f` to km/h). The live
@@ -125,6 +141,9 @@ pub struct CarActorState {
     /// `+0xc`; `car + 0x21cc`, stride `0xa0`) captured when `finish_init`
     /// succeeds.
     v_seats: Vec<([f32; 3], bool)>,
+    /// Full actor references for occupied seats. A v_seat's "occupied"
+    /// geometry bit describes a usable seat, not the identity of its rider.
+    seat_owners: Vec<Option<ActorReferenceId>>,
     /// Live session handles created during `C_car::GameInit`.
     session_handles: CarGameInitSessionHandles,
 }
@@ -137,6 +156,9 @@ pub enum CarInitTemporaryKind {
     Ballast,
     Doors,
     Exhaust,
+    SetupFrames,
+    LightFrames,
+    ProjectorChildren,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CarInitTemporaryDiagnostic {
@@ -476,16 +498,30 @@ impl CarActorState {
         let Some(vehicle) = self.vehicle.as_ref() else {
             return Ok(Vec::new());
         };
+        // Setup and light collectors use shared caller storage below the
+        // actor's saved scratch. Only their observed heap leases survive.
+        let mut result = Vec::new();
+        for lease in self.init_collections.allocations.iter().rev() {
+            if !services.memory.allocations().any(|(identity, bytes)| {
+                identity == lease.allocation_identity && bytes == lease.allocation_bytes as usize
+            }) {
+                return Err("Init collector lost its original allocation or extent".into());
+            }
+            result.push(*lease);
+        }
         // The actual successful Vehicle::Init return proves every automatic
         // vector was freed. Subsequent Car calls reuse this dead stack scope,
         // including overwriting its SEH state with -1. Do not reinterpret it.
         if self.vehicle_returned_initialized {
+            if !result.is_empty() {
+                return Err("Vehicle Init returned with live automatic frame vectors".into());
+            }
             return Ok(Vec::new());
         }
         // scratch()/component_scratch() are genuine reached-construction
         // capabilities. Caller fill alone never establishes a vector owner.
         if vehicle.scratch().is_none() {
-            return Ok(Vec::new());
+            return Ok(result);
         }
         let scratch = vehicle
             .component_tail_scratch()
@@ -494,7 +530,6 @@ impl CarActorState {
         if stage > 3 {
             return Err("Init temporary construction state outside supported domain".into());
         }
-        let mut result = Vec::new();
         for (kind, offset, reached) in [
             (CarInitTemporaryKind::Seats, 0x48, stage >= 3),
             (CarInitTemporaryKind::Ballast, 0x38, stage >= 2),
@@ -558,6 +593,7 @@ impl CarActorState {
                 .discard_host_allocation(lease.allocation_identity, lease.allocation_bytes)
                 .map_err(|error| format!("Init temporary host disposal: {error:?}"))?;
         }
+        self.init_collections.allocations.clear();
         Ok(())
     }
     /// Diagnostic borrow of the existing contained Vehicle compatibility owner.
@@ -863,6 +899,17 @@ impl CarActorState {
     pub fn set_enter_protect_flag(&mut self, protect: bool) -> Result<(), String> {
         self.write_vehicle_byte(0x2084, u8::from(protect))
     }
+    /// Persistent detail override on the car, separate from the current
+    /// vehicle detail mask. mafia-re 2a0d9f5 game/vehicles/C_car.h:719-723,783
+    /// and game/vehicles/C_car.cpp:1376. GameInit clears this word.
+    pub fn axis(&self) -> Option<i32> {
+        self.known_vehicle_word(0x2088).map(|value| value as i32)
+    }
+
+    pub fn set_axis(&mut self, value: i32) -> Result<(), String> {
+        self.write_vehicle_word(0x2088, value as u32)
+    }
+
     /// `C_Vehicle::detail_flags` (`vehicle + 0xc68`, `car + 0xcd8`).
     pub fn detail_flags(&self) -> Option<u32> {
         self.known_vehicle_word(0xc68)
@@ -921,6 +968,7 @@ impl CarActorState {
             fill: seed.allocator_fill,
             vehicle_allocator_tag: seed.vehicle_allocator_tag,
             vehicle_returned_initialized: false,
+            init_collections: VehicleInitLeases::default(),
             script_speed_mps: 0.0,
             break_motor: false,
             force_stopped: false,
@@ -932,6 +980,7 @@ impl CarActorState {
             game_init_entered: false,
             seat_positions: Vec::new(),
             v_seats: Vec::new(),
+            seat_owners: Vec::new(),
             session_handles: CarGameInitSessionHandles::default(),
         })
     }
@@ -1028,15 +1077,19 @@ impl CarActorState {
         vehicle
             .finish_car_init_after_base(&mut services.memory, self.identity, model)
             .map_err(|e| format!("car Init caller: {e:?}"))?;
-        let initialized = {
-            let mut backend = services.init_backend(arena, installation);
-            vehicle
-                .init_car_after_actor(&mut backend, model, storage, || {
-                    self.vehicle_returned_initialized = true
-                })
-                .map(|outcome| outcome == CarInitOutcome::Initialized)
-                .map_err(|e| format!("car Init: {e:?}"))?
+        let outcome = {
+            let mut backend = services
+                .init_backend(arena, installation)
+                .with_init_collections(&mut self.init_collections);
+            vehicle.init_car_after_actor(&mut backend, model, storage, || {
+                self.vehicle_returned_initialized = true
+            })
         };
+        if self.vehicle_returned_initialized {
+            self.init_collections.vehicle_initialized();
+        }
+        let initialized =
+            outcome.map_err(|e| format!("car Init: {e:?}"))? == CarInitOutcome::Initialized;
         if initialized {
             self.snapshot_seats(&mut services.memory);
         }
@@ -1109,17 +1162,24 @@ impl CarActorState {
             .prepare_actor_car_destruction(storage)
             .map_err(|e| format!("car destruction context: {e:?}"))?;
         vehicle
-            .destruct_car_derived(&mut VehicleFrameBackend::new(arena, &mut services.memory))
-            .map_err(|e| format!("car destructor: {e:?}"))
+            .destruct_car_derived(
+                &mut VehicleFrameBackend::new(arena, &mut services.memory)
+                    .with_init_collections(&mut self.init_collections),
+            )
+            .map_err(|e| format!("car destructor: {e:?}"))?;
+        self.init_collections.discard_unpublished_lights(arena)
     }
 }
 
+#[cfg(test)]
+#[path = "car_actor/init_lease_tests.rs"]
+mod init_lease_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::script_lookup::ActorLifetime;
 
-    fn car(identity: u32, fill: u8) -> CarActorState {
+    pub(super) fn car(identity: u32, fill: u8) -> CarActorState {
         CarActorState::allocation(
             ActorLifetime::for_existing(identity).reference(),
             CarSeed {

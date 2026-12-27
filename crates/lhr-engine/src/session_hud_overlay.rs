@@ -13,6 +13,7 @@
 
 #![forbid(unsafe_code)]
 
+mod objectives;
 mod race;
 
 use crate::actor_world::{ActorSource, ActorVtable};
@@ -159,19 +160,22 @@ pub fn resolve_staged_subtitle(
     None
 }
 
-/// Resolve the most recent active mission objective ID in `objectives` using
-/// `text_db`, falling back cleanly to `None` when empty or unresolved.
+/// Preserve the VM's display order. A blank line separates objectives from
+/// each other, while single line breaks belong to one localized entry.
 pub fn resolve_staged_objective(
     objectives: &[u32],
     text_db: Option<&dyn HudTextLookup>,
 ) -> Option<String> {
     let db = text_db?;
-    for &id in objectives.iter().rev() {
-        if let Some(text) = db.lookup_hud_text(id) {
-            return Some(text);
-        }
-    }
-    None
+    objectives
+        .iter()
+        .filter_map(|&id| db.lookup_hud_text(id))
+        .filter(|text| !text.trim().is_empty())
+        .reduce(|mut list, text| {
+            list.push_str("\n\n");
+            list.push_str(&text);
+            list
+        })
 }
 
 /// 1930s Mafia pause menu modal overlay rendered centered over the HUD.
@@ -345,6 +349,8 @@ pub struct LiveHudTelemetry {
     pub max_health: i32,
     /// Whether the player is currently driving / seated in a vehicle.
     pub in_car: bool,
+    /// Seated without ownership of the vehicle controls.
+    pub passenger: bool,
     /// Current vehicle forward speed in km/h.
     pub speed_kmh: f32,
     /// `true` to display MPH, `false` to display KM/H.
@@ -365,7 +371,7 @@ pub struct LiveHudTelemetry {
     pub traffic_blips: Vec<RadarBlip>,
     /// Active localized subtitle text (bottom-center gold-bordered bar), if any.
     pub subtitle_text: Option<String>,
-    /// Active localized mission objective text (top-right card), if any.
+    /// Localized objectives in display order, separated by a blank line.
     pub objective_text: Option<String>,
     /// Active mission / mode label (e.g. `"MISE01"`, `"FREERIDE"`).
     pub mission_label: String,
@@ -404,6 +410,9 @@ pub struct LiveHudTelemetry {
     pub full_map_open: bool,
     /// Current vehicle structural health (`0.0..=100.0`, default `100.0`).
     pub car_health: f32,
+    /// INDF_CAR_DAMAGE shows the selected component's lost energy. A struck
+    /// car can be watched while the player is on foot.
+    pub car_damage_bar: Option<f32>,
     /// Current vehicle fuel level (`0.0..=1.0`, default `0.85`).
     pub car_fuel: f32,
     /// Player cash in 1930s USD (rendered as antique-gold `$500` badge when `Some`).
@@ -414,8 +423,12 @@ pub struct LiveHudTelemetry {
     pub damage_flash_alpha: f32,
     /// `true` while the drawn weapon is actively reloading (`"PŘEBÍJENÍ..."`).
     pub reloading: bool,
-    /// `true` when Tommy has died and the dramatic `"KONEC HRY"` banner should show.
+    /// Death, arrest or script-driven mission failure.
     pub game_over: bool,
+    /// The campaign window can leave or reload the complete scene.
+    pub campaign_failed: bool,
+    /// Localized ENDOFMISSION reason, when present in the installed text table.
+    pub mission_failure_text: Option<String>,
     /// Optional centered top status toast notification pill.
     pub status_toast: Option<String>,
     /// `true` during in-engine cutscenes to render 1930s widescreen cinema black
@@ -489,12 +502,21 @@ pub struct LiveHudTelemetry {
     pub vehicle_fire_warning_ms: Option<u32>,
 }
 
+impl LiveHudTelemetry {
+    /// Only the driver sees the dial and related instruments. Camera, combat
+    /// and environmental effects still use occupancy for both seat types.
+    pub fn show_vehicle_instruments(&self) -> bool {
+        self.in_car && !self.passenger
+    }
+}
+
 impl Default for LiveHudTelemetry {
     fn default() -> Self {
         Self {
             health: 100,
             max_health: 100,
             in_car: false,
+            passenger: false,
             speed_kmh: 0.0,
             speedometer_mph: true,
             car_gear: 0,
@@ -523,12 +545,15 @@ impl Default for LiveHudTelemetry {
             scene_selector: None,
             full_map_open: false,
             car_health: 100.0,
+            car_damage_bar: None,
             car_fuel: 0.85,
             cash_usd: None,
             muzzle_flash_alpha: 0.0,
             damage_flash_alpha: 0.0,
             reloading: false,
             game_over: false,
+            campaign_failed: false,
+            mission_failure_text: None,
             status_toast: None,
             cutscene_letterbox: false,
             cutscene_fade_alpha: 0.0,
@@ -937,12 +962,23 @@ pub fn telemetry_from_session_with_text(
     };
 
     let mut radar_cars = Vec::new();
+    let mut traffic_blips = Vec::new();
     if let Some(ind) = indicators {
         if let Some(loader) = session.loader() {
             let world = &loader.content.actors.world;
             let arena = session.arena();
             let lookup = ModelFrameLookup::borrow(arena, true);
             for entry in ind.radar_cars() {
+                if !session.city_traffic_visible()
+                    && session
+                        .gameplay_tick_state()
+                        .city_tick
+                        .traffic_cars
+                        .iter()
+                        .any(|active| active.car_actor == Some(entry.car))
+                {
+                    continue;
+                }
                 if let Ok(base) = world.state(entry.car) {
                     let mut xz = None;
                     if let Some(frame_ref) = base.frame_id() {
@@ -974,15 +1010,21 @@ pub fn telemetry_from_session_with_text(
                         None => [fallback[0], fallback[2]],
                     };
                     if chosen[0].is_finite() && chosen[1].is_finite() {
-                        radar_cars.push(chosen);
+                        if session.is_player_pursuer(entry.car) {
+                            traffic_blips.push(RadarBlip {
+                                world_xz: chosen,
+                                kind: RadarBlipKind::Pursuer,
+                            });
+                        } else {
+                            radar_cars.push(chosen);
+                        }
                     }
                 }
             }
         }
     }
 
-    let mut traffic_blips = Vec::new();
-    for car in &session.gameplay_tick_state().city_tick.traffic_cars {
+    for car in session.visible_traffic_cars() {
         let xz = [car.pos[0], car.pos[2]];
         if xz[0].is_finite() && xz[1].is_finite() {
             traffic_blips.push(RadarBlip {
@@ -1070,8 +1112,16 @@ pub fn telemetry_from_session_with_text(
     let mut mission_banner = None;
 
     let cutscene_letterbox = cutscene_host.is_playing() || cutscene_host.dialog_active;
-    let cutscene_fade_alpha = sanitize_unit(cutscene_host.overlay_fade_alpha);
-    let cutscene_fade_color = cutscene_host.overlay_fade_color;
+    let (cutscene_fade_alpha, cutscene_fade_color) =
+        if let Some(hud) = indicators.filter(|hud| hud.fade_in_out_is_dark()) {
+            let color = hud.fade_color();
+            ((color >> 24) as f32 / 255.0, color)
+        } else {
+            (
+                sanitize_unit(cutscene_host.overlay_fade_alpha),
+                cutscene_host.overlay_fade_color,
+            )
+        };
 
     let active_weapon = tick_state.weapons.active();
     let headlights_on = session.headlights_active();
@@ -1082,7 +1132,7 @@ pub fn telemetry_from_session_with_text(
     let economy = &tick_state.freeride_economy;
     let max_health = combat.player_max_health.max(1);
     let health = combat.player_health.clamp(0, max_health);
-    let mut cash_usd = if economy.active || economy.fines_paid > 0 {
+    let cash_usd = if economy.active || economy.fines_paid > 0 {
         Some(economy.cash_usd)
     } else {
         None
@@ -1111,11 +1161,13 @@ pub fn telemetry_from_session_with_text(
 
     if tick_state.autodrom_race.active && !tick_state.championship.active {
         let race = &tick_state.autodrom_race;
-        if let Some(obj) = race.objective_text() {
+        if let Some(obj) = race::race_objective(tick_state) {
             objective_text = Some(obj);
         }
         objective_distance_m = (!race.finished).then_some(race.distance_to_checkpoint_m);
-        if subtitle_text.is_none() {
+        if subtitle_text.is_none()
+            && (race.current_lap < 3 || race.current_lap == tick_state.race_total_laps())
+        {
             subtitle_text = race.subtitle_text().map(str::to_string);
         }
         if mission_banner.is_none() {
@@ -1129,7 +1181,7 @@ pub fn telemetry_from_session_with_text(
                 });
             }
         }
-        for &rival in race.rival_positions_xz() {
+        for rival in tick_state.race_rival_positions() {
             if rival[0].is_finite() && rival[1].is_finite() {
                 traffic_blips.push(RadarBlip {
                     world_xz: rival,
@@ -1137,76 +1189,9 @@ pub fn telemetry_from_session_with_text(
                 });
             }
         }
-    } else if tick_state.mise02a_taxi.active {
-        let taxi = &tick_state.mise02a_taxi;
-        if let Some(obj) = taxi.objective_text() {
-            objective_text = Some(obj);
-        }
-        objective_distance_m = (taxi.phase
-            != crate::campaign_missions::TaxiShiftPhase::ShiftComplete)
-            .then_some(taxi.distance_to_waypoint_m);
-        if subtitle_text.is_none() {
-            subtitle_text = taxi.subtitle_text().map(str::to_string);
-        }
-        if mission_banner.is_none() {
-            mission_banner = taxi.mission_banner().map(str::to_string);
-        }
-        if status_toast.is_none() {
-            status_toast = taxi.active_toast().map(str::to_string);
-        }
-        cash_usd = Some(tick_state.freeride_economy.cash_usd);
-        if let Some(wp) = taxi.waypoint_xz() {
-            if wp[0].is_finite() && wp[1].is_finite() {
-                traffic_blips.push(RadarBlip {
-                    world_xz: wp,
-                    kind: RadarBlipKind::Objective,
-                });
-            }
-        }
-    } else if tick_state.mise03_morello.active {
-        let morello = &tick_state.mise03_morello;
-        if let Some(obj) = morello.objective_text() {
-            objective_text = Some(obj);
-        }
-        objective_distance_m = (morello.phase
-            != crate::campaign_missions::MorelloPhase::MissionComplete)
-            .then_some(morello.distance_to_target_m);
-        if subtitle_text.is_none() {
-            subtitle_text = morello.subtitle_text().map(str::to_string);
-        }
-        if mission_banner.is_none() {
-            mission_banner = morello.mission_banner().map(str::to_string);
-        }
-        if status_toast.is_none() {
-            status_toast = morello.active_toast().map(str::to_string);
-        }
-        for target in morello.remaining_car_targets() {
-            if target[0].is_finite() && target[1].is_finite() {
-                traffic_blips.push(RadarBlip {
-                    world_xz: target,
-                    kind: RadarBlipKind::Objective,
-                });
-            }
-        }
-        if let Some(escape) = morello.escape_target_xz() {
-            if escape[0].is_finite() && escape[1].is_finite() {
-                traffic_blips.push(RadarBlip {
-                    world_xz: escape,
-                    kind: RadarBlipKind::Objective,
-                });
-            }
-        }
-        if morello.guard_xz[0].is_finite() && morello.guard_xz[1].is_finite() {
-            traffic_blips.push(RadarBlip {
-                world_xz: morello.guard_xz,
-                kind: RadarBlipKind::Pursuer,
-            });
-        }
     } else if tick_state.mise14_parnik.active {
         let parnik = &tick_state.mise14_parnik;
-        if let Some(obj) = parnik.objective_text() {
-            objective_text = Some(obj);
-        }
+        objective_text = objective_text.or_else(|| parnik.objective_text());
         objective_distance_m = (parnik.phase
             != crate::campaign_missions::ParnikPhase::MissionComplete)
             .then_some(parnik.distance_to_target_m);
@@ -1229,9 +1214,7 @@ pub fn telemetry_from_session_with_text(
         }
     } else if !tick_state.mise01.active && tick_state.campaign_chapter.active {
         let chapter = &tick_state.campaign_chapter;
-        if let Some(obj) = chapter.objective_text() {
-            objective_text = Some(obj);
-        }
+        objective_text = objective_text.or_else(|| chapter.objective_text());
         objective_distance_m = (chapter.phase != crate::campaign_missions::ChapterPhase::Complete)
             .then_some(chapter.distance_to_target_m);
         if subtitle_text.is_none() {
@@ -1288,9 +1271,26 @@ pub fn telemetry_from_session_with_text(
         .medkit_blip()
         .filter(|xz| xz[0].is_finite() && xz[1].is_finite());
 
-    let next_transition_target = session.next_campaign_transition_target();
+    // SETCOMPASS can move with a frame. Show only the current destination,
+    // never a second host waypoint projected from the scene's starting pose.
+    if !tick_state.autodrom_race.active && !tick_state.championship.active {
+        if let Some(world_xz) = tick_state.script_waypoint {
+            traffic_blips.retain(|b| b.kind != RadarBlipKind::Objective);
+            traffic_blips.push(RadarBlip {
+                world_xz,
+                kind: RadarBlipKind::Objective,
+            });
+            let distance = (world_xz[0] - player_pos[0]).hypot(world_xz[1] - player_pos[2]);
+            objective_distance_m = distance.is_finite().then_some(distance);
+        }
+    }
+    let next_transition_target = session.manual_campaign_transition_target();
 
-    let chapter_banner = if tick_state.championship.active {
+    let script_scene =
+        crate::campaign_missions::script_owns_chapter(&tick_state.active_mission_name);
+    let chapter_banner = if tick_state.championship.active
+        || (script_scene && (!tick_state.autodrom_race.active || tick_state.story_race()))
+    {
         None
     } else if next_transition_target.is_some() {
         Some("MISE SPLNĚNA — STISKNI ENTER PRO DALŠÍ KAPITOLU".to_string())
@@ -1318,11 +1318,20 @@ pub fn telemetry_from_session_with_text(
     let crouching = tick_state.is_crouching();
     let in_tram = tick_state.is_in_tram();
 
+    // PICKUP_TEXT stores the localized action id in ammo_loaded
+    // (mafia-re 2a0d9f5 game/ui/g_m_func.h:215-218).
     let session_prompt = tick_state
-        .interaction_prompt()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .detector_action_id()
+        .and_then(|id| text_db?.lookup_hud_text(id))
+        .map(|action| format!("[E] {action}"))
+        .or_else(|| session.weapon_pickup_prompt(text_db))
+        .or_else(|| {
+            tick_state
+                .interaction_prompt()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
 
     let interaction_prompt = if let Some(next_scene) = next_transition_target {
         Some(format!("[Enter] Další kapitola -> {next_scene}"))
@@ -1340,12 +1349,21 @@ pub fn telemetry_from_session_with_text(
         session_prompt
     };
 
-    let weapon_label = Some(
-        weapon_slot_label(tick_state.weapons.active_slot + 1)
-            .unwrap_or(active_weapon.label)
-            .to_string(),
-    );
-    let weapon_ammo = (active_weapon.mag_size > 0 || active_weapon.is_throwable)
+    let weapon_label = if !session.uses_host_weapons() {
+        session.player_quick_weapon().map(|weapon| {
+            text_db
+                .and_then(|db| db.lookup_hud_text(weapon.weapon_text_id()))
+                .unwrap_or_else(|| weapon.name.trim().to_owned())
+        })
+    } else {
+        Some(
+            weapon_slot_label(tick_state.weapons.active_slot + 1)
+                .unwrap_or(active_weapon.label)
+                .to_string(),
+        )
+    };
+    let weapon_ammo = (weapon_label.is_some()
+        && (active_weapon.mag_size > 0 || active_weapon.is_throwable))
         .then_some((active_weapon.loaded, active_weapon.reserve));
 
     let police_tier = tick_state.police_tier();
@@ -1481,10 +1499,23 @@ pub fn telemetry_from_session_with_text(
             .into(),
         );
     }
+    if !cutscene_letterbox && championship_hud.is_none() {
+        if let Some(clock) = indicators.filter(|hud| hud.is_shown(crate::indicators::INDF_TIMER)) {
+            // The host objective card displays the authoritative countdown.
+            // Keep the last partial second visible until the event fires.
+            let seconds = clock.timer_interval_ms().div_ceil(1000);
+            let remaining = format!("{:02}:{:02}", seconds / 60, seconds % 60);
+            objective_text = Some(match objective_text {
+                Some(text) => format!("{remaining}  {text}"),
+                None => remaining,
+            });
+        }
+    }
     let mut telemetry = LiveHudTelemetry {
         health,
         max_health,
         in_car,
+        passenger: in_car && session.player_driven_car().is_none(),
         speed_kmh: sanitize_non_negative(speed_kmh),
         speedometer_mph,
         car_gear: gear.clamp(-1, 5),
@@ -1517,12 +1548,20 @@ pub fn telemetry_from_session_with_text(
         scene_selector: None,
         full_map_open: false,
         car_health: combat.car_health,
+        car_damage_bar: indicators
+            .filter(|hud| hud.is_shown(crate::indicators::INDF_CAR_DAMAGE))
+            .map(|hud| hud.car_damage()),
         car_fuel: combat.car_fuel,
         cash_usd,
         muzzle_flash_alpha: combat.muzzle_flash_alpha(),
         damage_flash_alpha: combat.damage_flash_alpha(),
         reloading: combat.is_reloading(),
-        game_over: combat.game_over || busted,
+        game_over: combat.game_over || busted || session.mission_failure().is_some(),
+        campaign_failed: session.campaign_failed(),
+        mission_failure_text: session
+            .mission_failure()
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(|id| text_db?.lookup_hud_text(id)),
         status_toast,
         cutscene_letterbox,
         cutscene_fade_alpha,
@@ -1740,7 +1779,7 @@ pub fn build_hud_overlay_vertices(
     // North marker rotated by player yaw.
     let yaw = sanitize_finite(telemetry.player_yaw_rad);
     let (sy, cy) = yaw.sin_cos();
-    let north_r = (layout.radar_inner_r - 5.0 * layout.scale).max(1.0);
+    let north_r = layout.radar_outer_r;
     let nx = layout.radar_cx + (-sy) * north_r;
     let ny = layout.radar_cy + (-cy) * north_r;
     let n_half = (3.5 * layout.scale).max(1.0);
@@ -1963,6 +2002,17 @@ pub fn build_hud_overlay_vertices(
             );
         }
     }
+    objectives::draw_compass(&layout, telemetry, |tip, end, radius, color| {
+        push_segment_quad(
+            &mut quads,
+            w,
+            h,
+            tip,
+            end,
+            2.0 * radius,
+            rgba_u8_to_f32(color),
+        );
+    });
     // Player chevron at center (two angled segments forming upward '^').
     let chev_len = (7.0 * layout.scale).max(2.0);
     let chev_w = (2.0 * layout.scale).max(0.9);
@@ -2039,8 +2089,8 @@ pub fn build_hud_overlay_vertices(
         );
     }
 
-    // 3. Bottom-right analog speedometer dial (only when in_car).
-    if telemetry.in_car {
+    // 3. Bottom-right analog speedometer dial for the driver.
+    if telemetry.show_vehicle_instruments() {
         push_polygon_disc_quads(
             &mut quads,
             w,
@@ -2176,7 +2226,9 @@ pub fn build_hud_overlay_vertices(
     }
 
     // 5. Top-right compact Mission Objective card (only when objective_text is non-empty).
-    if let Some(obj_rect) = objective_card_geometry(viewport[0], viewport[1], &layout, telemetry) {
+    if let Some(obj_rect) =
+        objectives::card_geometry(viewport[0], viewport[1], &layout, telemetry, None)
+    {
         let obj_bw = (1.5 * layout.scale).max(1.0);
         push_rect_quad(
             &mut quads,
@@ -2328,7 +2380,7 @@ pub fn build_hud_overlay_vertices(
         );
     }
 
-    // 8. Warm-ivory headlights indicator pill beside speedometer (when in_car && headlights_on).
+    // 8. Warm-ivory headlights indicator pill beside the driver's speedometer.
     if let Some(hl_rect) = headlights_pill_geometry(viewport[0], viewport[1], &layout, telemetry) {
         let hl_bw = (1.2 * layout.scale).max(1.0);
         push_rect_quad(
@@ -2500,15 +2552,49 @@ pub fn build_hud_overlay_texture_with_assets(
     telemetry: &LiveHudTelemetry,
     assets: Option<&crate::mafia_hud_assets::MafiaHudAssets>,
 ) -> lhr_render::Texture {
-    let w = width.max(1);
-    let h = height.max(1);
-    let mut rgba = vec![0u8; (w as usize).saturating_mul(h as usize).saturating_mul(4)];
-    composite_hud_rgba8_with_assets(&mut rgba, w, h, telemetry, assets);
+    let mut texture = transparent_hud_texture([width, height]);
+    composite_hud_rgba8_with_assets(
+        &mut texture.rgba,
+        texture.width,
+        texture.height,
+        telemetry,
+        assets,
+    );
+    texture
+}
+
+fn transparent_hud_texture([width, height]: [u32; 2]) -> lhr_render::Texture {
+    let width = width.max(1);
+    let height = height.max(1);
     lhr_render::Texture {
-        width: w,
-        height: h,
-        rgba,
+        width,
+        height,
+        rgba: vec![
+            0;
+            (width as usize)
+                .saturating_mul(height as usize)
+                .saturating_mul(4)
+        ],
         repeat: [false, false],
+    }
+}
+
+impl PauseMenuOverlay {
+    /// A script dialog owns the entire foreground. Leave the game scene
+    /// visible under the scrim without adding the player HUD or radar.
+    pub fn build_texture(
+        &self,
+        viewport: [u32; 2],
+        assets: Option<&MafiaHudAssets>,
+    ) -> lhr_render::Texture {
+        let mut texture = transparent_hud_texture(viewport);
+        let mut canvas = Canvas {
+            rgba: &mut texture.rgba,
+            width: texture.width as i32,
+            height: texture.height as i32,
+        };
+        draw_pause_menu_overlay(&mut canvas, self, assets);
+        texture
     }
 }
 
@@ -2612,10 +2698,16 @@ pub fn composite_hud_rgba8_with_assets(
         return;
     }
 
-    if telemetry.cutscene_letterbox {
-        draw_cutscene_letterbox(&mut canvas, &layout, telemetry, assets);
+    // Campaign failure stops simulation, so neither the dialog nor an opaque
+    // fade can be relied on to finish before the retry prompt is shown.
+    if telemetry.cutscene_letterbox || telemetry.campaign_failed {
+        if telemetry.cutscene_letterbox {
+            draw_cutscene_letterbox(&mut canvas, &layout, telemetry, assets);
+        }
         draw_cutscene_fade_overlay(&mut canvas, telemetry);
-        if let Some(ref selector) = telemetry.scene_selector {
+        if telemetry.campaign_failed || telemetry.game_over || telemetry.busted {
+            draw_game_over_banner(&mut canvas, &layout, telemetry, assets);
+        } else if let Some(ref selector) = telemetry.scene_selector {
             draw_scene_selector_overlay(&mut canvas, selector, assets);
         } else if let Some(ref options) = telemetry.options_menu {
             draw_pause_menu_overlay(&mut canvas, options, assets);
@@ -2646,8 +2738,14 @@ pub fn composite_hud_rgba8_with_assets(
         draw_weapon_card(&mut canvas, &layout, telemetry, assets);
         draw_crouch_stance_badge(&mut canvas, &layout, telemetry, assets);
         draw_aim_crosshair(&mut canvas, &layout, telemetry);
+        if let Some(damage) = telemetry
+            .car_damage_bar
+            .filter(|_| !telemetry.full_map_open)
+        {
+            draw_car_damage_bar(&mut canvas, damage, assets);
+        }
     }
-    if telemetry.in_car && !in_setup {
+    if telemetry.show_vehicle_instruments() && !in_setup {
         draw_speedometer_dial(&mut canvas, &layout, telemetry, assets);
         draw_headlights_pill(&mut canvas, &layout, telemetry, assets);
         draw_speed_limiter_pill(&mut canvas, &layout, telemetry, assets);
@@ -2679,7 +2777,7 @@ pub fn composite_hud_rgba8_with_assets(
             draw_full_city_map_overlay(&mut canvas, telemetry, assets);
         }
     } else if telemetry.game_over || telemetry.busted {
-        draw_game_over_banner(&mut canvas, &layout, telemetry.busted, assets);
+        draw_game_over_banner(&mut canvas, &layout, telemetry, assets);
     }
 }
 
@@ -2997,6 +3095,11 @@ fn rgba_u8_to_f32(c: [u8; 4]) -> [f32; 4] {
     ]
 }
 
+fn radar_vector(dx: f32, dz: f32, yaw: f32) -> glam::Vec2 {
+    let (sy, cy) = yaw.sin_cos();
+    glam::Vec2::new(dx * cy - dz * sy, -(dx * sy + dz * cy))
+}
+
 /// Project a world `[x, z]` point into the radar's local pixel offset
 /// `[ox, oy]` (`+X` right, `-Y` forward/up), returning `None` if outside the
 /// radar range.
@@ -3023,16 +3126,9 @@ fn world_to_radar_offset(
     if !dist_sq.is_finite() || dist_sq > max_range_m * max_range_m {
         return None;
     }
-    let (sy, cy) = player_yaw_rad.sin_cos();
-    let rel_right = dx * cy - dz * sy;
-    let rel_forward = dx * sy + dz * cy;
     let usable_r = (inner_radius - 3.5 * scale).max(1.0);
-    let ox = (rel_right / max_range_m) * usable_r;
-    let oy = -(rel_forward / max_range_m) * usable_r;
-    if ox * ox + oy * oy > usable_r * usable_r {
-        return None;
-    }
-    Some([ox, oy])
+    let offset = radar_vector(dx, dz, player_yaw_rad) / max_range_m * usable_r;
+    Some(offset.to_array())
 }
 
 /// Speedometer sweep angle (radians from 12-o'clock, clockwise positive):
@@ -4056,9 +4152,9 @@ fn draw_radar_widget(
         }
     }
 
-    // North 'N' badge on rim rotated by player yaw.
+    // Keep north on the outer bezel, clear of the objective at the inner edge.
     let (sy, cy_yaw) = yaw.sin_cos();
-    let north_r = (r_in - 5.5 * sc).max(1.0);
+    let north_r = r_out;
     let nx = cx + (-sy) * north_r;
     let ny = cy + (-cy_yaw) * north_r;
     let badge_r = (6.5 * sc).max(1.8);
@@ -4075,6 +4171,11 @@ fn draw_radar_widget(
         let ty = (ny - 3.5).round() as i32;
         canvas.draw_text(tx, ty, "N", 1, COL_IVORY_BRIGHT, true);
     }
+
+    // Keep an off-radar destination visible even if it is due north.
+    objectives::draw_compass(layout, telemetry, |tip, end, radius, color| {
+        canvas.draw_tapered_segment_aa(tip, end, radius, radius, color, Some((cx, cy, r_in)));
+    });
 
     // Bright ivory player chevron pointing UP at radar center.
     let tip = [cx, cy - 6.5 * sc];
@@ -4775,10 +4876,12 @@ struct ObjectiveCardGeometry {
     w: f32,
     h: f32,
     pad_x: f32,
-    pad_y: f32,
     header_h: f32,
-    line_step: i32,
+    line_step: f32,
     lines: Vec<String>,
+    label: String,
+    map_keys: &'static str,
+    sc: f32,
 }
 
 fn clean_hud_localized_text(raw: &str) -> String {
@@ -4994,71 +5097,6 @@ fn subtitle_bar_geometry(
         h: bar_h,
         pad_y,
         text_scale,
-        line_step,
-        lines,
-    })
-}
-
-fn objective_card_geometry(
-    width: u32,
-    height: u32,
-    layout: &HudLayout,
-    telemetry: &LiveHudTelemetry,
-) -> Option<ObjectiveCardGeometry> {
-    if telemetry.championship_hud.is_some() {
-        return None;
-    }
-    let raw = telemetry.objective_text.as_deref()?;
-    let mut cleaned = clean_hud_localized_text(raw);
-    if cleaned.is_empty() {
-        return None;
-    }
-    if let Some(dist_m) = telemetry.objective_distance_m {
-        if dist_m.is_finite() && dist_m >= 0.0 {
-            let rounded = dist_m.round() as u32;
-            cleaned.push_str(&format!(" ({rounded} m)"));
-        }
-    }
-
-    let w = width as f32;
-    let h = height as f32;
-    let sc = layout.scale;
-    let margin = (16.0 * sc).max(2.0);
-    let card_w = (240.0 * sc)
-        .min((w * 0.38).max(16.0))
-        .min((w - 2.0 * margin).max(12.0));
-    let pad_x = (10.0 * sc).max(2.0);
-    let pad_y = (8.0 * sc).max(2.0);
-    let inner_w = (card_w - 2.0 * pad_x).max(6.0);
-    let max_chars = ((inner_w / 6.0).floor() as usize).max(6);
-    let lines = wrap_hud_lines(&cleaned, max_chars, 3);
-    if lines.is_empty() {
-        return None;
-    }
-
-    let header_h = if sc >= 0.55 {
-        pad_y + 7.0 + (6.0 * sc).max(3.0)
-    } else {
-        (6.0 * sc).max(3.0)
-    };
-    let line_step = 10;
-    let body_h = if sc >= 0.55 {
-        7.0 + ((lines.len().saturating_sub(1)) as f32) * (line_step as f32)
-    } else {
-        (6.0 * sc).max(3.0)
-    };
-    let card_h = (header_h + (5.0 * sc).max(2.0) + body_h + pad_y).min((h * 0.34).max(10.0));
-    let x = (w - margin - card_w).max(0.0);
-    let y = margin;
-
-    Some(ObjectiveCardGeometry {
-        x,
-        y,
-        w: card_w,
-        h: card_h,
-        pad_x,
-        pad_y,
-        header_h,
         line_step,
         lines,
     })
@@ -5283,12 +5321,16 @@ fn draw_objective_card(
     telemetry: &LiveHudTelemetry,
     assets: Option<&MafiaHudAssets>,
 ) {
-    let Some(geom) =
-        objective_card_geometry(canvas.width as u32, canvas.height as u32, layout, telemetry)
-    else {
+    let Some(geom) = objectives::card_geometry(
+        canvas.width as u32,
+        canvas.height as u32,
+        layout,
+        telemetry,
+        hud_font(assets),
+    ) else {
         return;
     };
-    let sc = layout.scale;
+    let sc = geom.sc;
 
     // Soft drop shadow + dark translucent card backing.
     canvas.fill_rect(
@@ -5327,39 +5369,7 @@ fn draw_objective_card(
         );
     }
 
-    if sc >= 0.55 {
-        let font = hud_font(assets);
-        let header_h_px = (12.0 * sc).clamp(9.0, 14.0);
-        let body_h_px = (12.0 * sc).clamp(9.0, 14.0);
-        let tx = geom.x + geom.pad_x;
-        let header_y = if font.is_some() {
-            geom.y + (geom.pad_y - 2.0 * sc).max(1.0)
-        } else {
-            geom.y + geom.pad_y
-        };
-        let header_label = if font.is_some() { "ÚKOL" } else { "OBJECTIVE" };
-        canvas.draw_hud_text(
-            tx,
-            header_y,
-            header_label,
-            font,
-            header_h_px,
-            1,
-            COL_BRASS_HIGHLIGHT,
-            true,
-        );
-
-        let body_y = rule_y + (4.0 * sc).max(2.0);
-        let step = if font.is_some() {
-            body_h_px.max(geom.line_step as f32)
-        } else {
-            geom.line_step as f32
-        };
-        for (idx, line) in geom.lines.iter().enumerate() {
-            let ty = body_y + (idx as f32) * step;
-            canvas.draw_hud_text(tx, ty, line, font, body_h_px, 1, COL_IVORY, true);
-        }
-    }
+    objectives::draw_card_text(canvas, &geom, hud_font(assets));
 }
 
 #[derive(Clone, Debug)]
@@ -6515,7 +6525,11 @@ fn headlights_pill_geometry(
     layout: &HudLayout,
     telemetry: &LiveHudTelemetry,
 ) -> Option<HeadlightsPillGeometry> {
-    if !telemetry.in_car || !telemetry.headlights_on || width == 0 || height == 0 {
+    if !telemetry.show_vehicle_instruments()
+        || !telemetry.headlights_on
+        || width == 0
+        || height == 0
+    {
         return None;
     }
 
@@ -6620,7 +6634,11 @@ fn draw_speed_limiter_pill(
     telemetry: &LiveHudTelemetry,
     assets: Option<&MafiaHudAssets>,
 ) {
-    if !telemetry.in_car || !telemetry.speed_limiter_on || canvas.width <= 0 || canvas.height <= 0 {
+    if !telemetry.show_vehicle_instruments()
+        || !telemetry.speed_limiter_on
+        || canvas.width <= 0
+        || canvas.height <= 0
+    {
         return;
     }
     let w = canvas.width as f32;
@@ -6685,6 +6703,62 @@ fn car_condition_color(norm: f32) -> [u8; 4] {
     }
 }
 
+/// Host rasterization of the two INDF_CAR_DAMAGE strips in
+/// IndicatorsState::draw_all. Clip only the destination and the atlas crop.
+fn draw_car_damage_bar(canvas: &mut Canvas<'_>, damage: f32, assets: Option<&MafiaHudAssets>) {
+    let w = canvas.width as f32;
+    let h = canvas.height as f32;
+    let screens = if w > h * 3.0 {
+        3.0
+    } else if w > h * 2.0 {
+        2.0
+    } else {
+        1.0
+    };
+    let sx = w / (800.0 * screens);
+    let sy = h / 600.0;
+    let x = (w * 0.5 - sx * 32.0).round();
+    let y = (h - sy * 32.0).round();
+    let width = (sx * 63.0).round().max(1.0);
+    let height = (sy * 23.0).round().max(1.0);
+    let fill = crate::indicators::car_damage_bar_fraction(damage).clamp(0.0, 1.0);
+    if let Some(atlas) = assets
+        .and_then(|assets| assets.int_hud.as_ref())
+        .filter(|atlas| atlas.width >= 64 && atlas.height >= 256)
+    {
+        // The installed 1int.tga is 64 x 256. DrawAll uses normalized
+        // UVs, so the 63/64 crop also works on a wider replacement.
+        let strip = atlas.width as f32 * (63.0 / 64.0);
+        let rows = atlas.height as f32 * (24.0 / 256.0);
+        for (row, fraction) in [(2.0, 1.0), (1.0, fill)] {
+            blit_texture_region(
+                canvas.rgba,
+                canvas.width as u32,
+                canvas.height as u32,
+                atlas,
+                [
+                    0,
+                    (row * rows).round() as u32,
+                    (strip * fraction).round() as u32,
+                    rows.round() as u32,
+                ],
+                [
+                    x as i32,
+                    y as i32,
+                    (width * fraction).round() as i32,
+                    height as i32,
+                ],
+                true,
+                1.0,
+            );
+        }
+    } else {
+        canvas.fill_rect(x, y, width, height, COL_PANEL_RECESS);
+        canvas.fill_rect(x, y, width * fill, height, COL_CRIMSON_BRIGHT);
+        canvas.stroke_rect(x, y, width, height, sy.max(1.0), COL_BRASS_OUTER);
+    }
+}
+
 /// Compact 1930s dark-brass bordered Vehicle Condition (`AUTO`) & Fuel (`PALIVO`)
 /// bars neatly stacked to the left of the speedometer dial (below the KM/H badge).
 fn draw_vehicle_gauges(
@@ -6693,7 +6767,11 @@ fn draw_vehicle_gauges(
     telemetry: &LiveHudTelemetry,
     assets: Option<&MafiaHudAssets>,
 ) {
-    if !telemetry.in_car || telemetry.full_map_open || canvas.width <= 0 || canvas.height <= 0 {
+    if !telemetry.show_vehicle_instruments()
+        || telemetry.full_map_open
+        || canvas.width <= 0
+        || canvas.height <= 0
+    {
         return;
     }
     let w = canvas.width as f32;
@@ -8173,9 +8251,10 @@ fn draw_damage_flash(canvas: &mut Canvas<'_>, telemetry: &LiveHudTelemetry) {
 fn draw_game_over_banner(
     canvas: &mut Canvas<'_>,
     layout: &HudLayout,
-    busted: bool,
+    telemetry: &LiveHudTelemetry,
     assets: Option<&MafiaHudAssets>,
 ) {
+    let busted = telemetry.busted;
     if canvas.width <= 0 || canvas.height <= 0 {
         return;
     }
@@ -8191,8 +8270,34 @@ fn draw_game_over_banner(
     };
     canvas.fill_rect(0.0, 0.0, w, h, scrim_col);
 
-    let banner_w = (380.0 * sc).min((w * 0.86).max(16.0)).max(10.0);
-    let banner_h = (98.0 * sc).min((h * 0.44).max(12.0)).max(8.0);
+    // GM_GameFailed expands and re-centers its panel around the text
+    // resolved from the mission. mafia-re 2a0d9f5 game/ui/g_m_func.cpp:1589-1614.
+    let panel_width = if telemetry.campaign_failed {
+        486.0
+    } else {
+        380.0
+    };
+    let banner_w = (panel_width * sc).min((w * 0.86).max(16.0)).max(10.0);
+    let detail_font = hud_font(assets);
+    let detail_h = (15.0 * sc).clamp(8.5, 28.0);
+    let detail_scale = if sc >= 1.15 { 2 } else { 1 };
+    let inner_w = (banner_w - 32.0 * sc).max(4.0);
+    let mut lines = Vec::new();
+    if let Some(reason) = telemetry.mission_failure_text.as_deref() {
+        let max_chars = (inner_w / (6 * detail_scale) as f32).floor() as usize;
+        for columns in (1..=max_chars).rev() {
+            lines = wrap_hud_lines(reason, columns, 4);
+            if lines
+                .iter()
+                .all(|line| measure_hud_text(line, detail_font, detail_h, detail_scale) <= inner_w)
+            {
+                break;
+            }
+        }
+    }
+    let row_height = detail_h + 4.0 * sc;
+    let details_h = lines.len() as f32 * row_height;
+    let banner_h = (98.0 * sc + details_h).min((h * 0.68).max(12.0)).max(8.0);
     let x = ((w - banner_w) * 0.5).clamp(0.0, (w - banner_w).max(0.0));
     let y = ((h - banner_h) * 0.5).clamp(0.0, (h - banner_h).max(0.0));
 
@@ -8235,7 +8340,8 @@ fn draw_game_over_banner(
     }
 
     // Center gold hairline rule separating title and restart hint.
-    let rule_y = y + banner_h * 0.60;
+    let rule_y = y + banner_h - (39.0 * sc).min(banner_h * 0.40);
+    let title_bottom = (rule_y - details_h).max(y);
     let rule_pad = (22.0 * sc).min(banner_w * 0.20);
     if banner_w > 2.0 * rule_pad + 4.0 {
         canvas.fill_rect(
@@ -8251,7 +8357,11 @@ fn draw_game_over_banner(
         let t_font = title_font(assets);
         let h_font = hud_font(assets);
         let title = if busted { "ZATČEN" } else { "KONEC HRY" };
-        let subtitle = "STISKNI R PRO RESTART";
+        let subtitle = if telemetry.campaign_failed {
+            "[R] OPAKOVAT MISI     [ESC] HLAVNÍ MENU"
+        } else {
+            "STISKNI R PRO RESTART"
+        };
 
         let title_scale = if canvas.width >= 960 {
             3
@@ -8264,9 +8374,9 @@ fn draw_game_over_banner(
         let title_w = measure_hud_text(title, t_font, title_h, title_scale);
         let title_x = x + (banner_w - title_w) * 0.5;
         let title_y = if t_font.is_some() {
-            y + (rule_y - y - title_h) * 0.5
+            y + (title_bottom - y - title_h) * 0.5
         } else {
-            y + (rule_y - y - (7 * title_scale) as f32) * 0.5
+            y + (title_bottom - y - (7 * title_scale) as f32) * 0.5
         };
         canvas.draw_hud_text(
             title_x,
@@ -8279,7 +8389,20 @@ fn draw_game_over_banner(
             true,
         );
 
-        let sub_h = (12.5 * sc).clamp(8.5, 15.0);
+        for (i, text) in lines.iter().enumerate() {
+            let width = measure_hud_text(text, detail_font, detail_h, detail_scale);
+            canvas.draw_hud_text(
+                x + (banner_w - width) * 0.5,
+                title_bottom + i as f32 * row_height,
+                text,
+                detail_font,
+                detail_h,
+                detail_scale,
+                COL_IVORY_BRIGHT,
+                true,
+            );
+        }
+        let sub_h = (12.5 * sc).clamp(8.5, 20.0);
         let sub_w = measure_hud_text(subtitle, h_font, sub_h, 1);
         let sub_x = x + (banner_w - sub_w) * 0.5;
         let sub_y = if h_font.is_some() {
@@ -10609,6 +10732,12 @@ fn draw_full_city_map_overlay(
     let avail_y = header_rule_y + map_pad;
     let avail_w = (panel_w - 2.0 * map_pad).max(1.0);
     let avail_h = (footer_y - header_rule_y - 2.0 * map_pad).max(1.0);
+    let avail_w = objectives::draw_map_list(
+        canvas,
+        telemetry,
+        hud_font(assets),
+        [avail_x, avail_y, avail_w, avail_h],
+    );
 
     let (draw_x, draw_y, draw_w, draw_h) =
         if let Some(city_map) = assets.and_then(|a| a.city_map.as_ref()) {
@@ -11650,6 +11779,7 @@ mod tests {
             health: 78,
             max_health: 100,
             in_car,
+            passenger: false,
             speed_kmh: 77.25,
             speedometer_mph: true,
             car_gear: 3,
@@ -11678,12 +11808,15 @@ mod tests {
             scene_selector: None,
             full_map_open: false,
             car_health: 100.0,
+            car_damage_bar: None,
             car_fuel: 0.85,
             cash_usd: None,
             muzzle_flash_alpha: 0.0,
             damage_flash_alpha: 0.0,
             reloading: false,
             game_over: false,
+            campaign_failed: false,
+            mission_failure_text: None,
             status_toast: None,
             cutscene_letterbox: false,
             cutscene_fade_alpha: 0.0,
@@ -11790,6 +11923,33 @@ mod tests {
             in_car_br > 5_000,
             "in-car HUD must render analog speedometer dial (got {in_car_br} px)"
         );
+    }
+
+    #[test]
+    fn passenger_keeps_seated_hud_without_driver_instruments() {
+        let (w, h) = (800, 600);
+        let mut hud = sample_telemetry(true);
+        hud.weapon_holstered = false;
+        hud.headlights_on = true;
+        hud.speed_limiter_on = true;
+        assert!(hud.show_vehicle_instruments());
+        let driver = build_hud_overlay_vertices(&hud, [w, h]);
+        hud.passenger = true;
+        assert!(hud.in_car && !hud.show_vehicle_instruments());
+        let passenger = build_hud_overlay_vertices(&hud, [w, h]);
+        let frame = build_hud_overlay_texture(w, h, &hud);
+        assert_eq!(count_nonzero_alpha(&frame.rgba, w, 400, 300, w, h), 0);
+        assert_eq!(count_nonzero_alpha(&frame.rgba, w, 370, 270, 430, 330), 0);
+        assert!(headlights_pill_geometry(w, h, &HudLayout::for_viewport(w, h), &hud).is_none());
+        assert!(passenger.len() < driver.len());
+        hud.in_car = false;
+        hud.passenger = false;
+        assert_eq!(
+            passenger.len(),
+            build_hud_overlay_vertices(&hud, [w, h]).len()
+        );
+        let on_foot = build_hud_overlay_texture(w, h, &hud);
+        assert!(count_nonzero_alpha(&on_foot.rgba, w, 370, 270, 430, 330) > 0);
     }
 
     #[test]
@@ -11989,6 +12149,42 @@ mod tests {
                 .repeat(3);
         let out_dyn = png_codec::inflate_zlib(dynamic, expected_dyn.len()).unwrap();
         assert_eq!(out_dyn, expected_dyn);
+    }
+
+    #[test]
+    fn struck_car_bar_draws_atlas_rows_on_foot_and_hides_with_the_indicator() {
+        let frame = [34, 84, 125, 255];
+        let damage = [211, 59, 39, 255];
+        let tip = [232, 161, 41, 255];
+        for width in [64, 256] {
+            let mut atlas = make_solid_texture(width, 256, frame);
+            let stride = width as usize;
+            let pixels = atlas.rgba.as_chunks_mut::<4>().0;
+            for row in pixels[24 * stride..48 * stride].chunks_mut(stride) {
+                row[..stride / 2].fill(damage);
+                row[stride / 2..].fill(tip);
+            }
+            let assets = MafiaHudAssets {
+                int_hud: Some(atlas),
+                ..Default::default()
+            };
+            let mut hud = sample_telemetry(false);
+            let render = |hud: &LiveHudTelemetry, x: usize| {
+                let image = build_hud_overlay_texture_with_assets(800, 600, hud, Some(&assets));
+                let i = (580 * 800 + x) * 4;
+                <[u8; 4]>::try_from(&image.rgba[i..i + 4]).unwrap()
+            };
+            assert_eq!(render(&hud, 385)[3], 0);
+            hud.car_damage_bar = Some(0.5);
+            assert_eq!(render(&hud, 397), damage);
+            assert_eq!(render(&hud, 415), frame);
+            hud.car_damage_bar = Some(1.0);
+            assert_eq!(render(&hud, 415), tip);
+            hud.car_damage_bar = Some(f32::NAN);
+            assert_eq!(render(&hud, 385), frame);
+            hud.car_damage_bar = None;
+            assert_eq!(render(&hud, 415)[3], 0);
+        }
     }
 
     #[test]
@@ -12688,8 +12884,8 @@ mod tests {
         upgraded.mission_banner = Some("PRONASLEDOVANI MORELLOVYCH GANGSTERU".to_string());
 
         // Objective card geometry must append "(142 m)" cleanly.
-        let obj_geom =
-            objective_card_geometry(w, h, &layout, &upgraded).expect("objective card expected");
+        let obj_geom = objectives::card_geometry(w, h, &layout, &upgraded, None)
+            .expect("objective card expected");
         let joined = obj_geom.lines.join(" ");
         assert!(
             joined.contains("(142 m)"),
@@ -13440,6 +13636,46 @@ mod tests {
             let mut buf = vec![0u8; (vw as usize) * (vh as usize) * 4];
             composite_hud_rgba8(&mut buf, vw, vh, &over);
         }
+    }
+
+    #[test]
+    fn campaign_failure_reason_and_retry_survive_dialog_and_opaque_fade() {
+        let render = |hud: &LiveHudTelemetry| build_hud_overlay_texture(1024, 768, hud).rgba;
+        let mut hud = LiveHudTelemetry {
+            game_over: true,
+            campaign_failed: true,
+            mission_failure_text: Some("Úkol se nezdařil.".into()),
+            subtitle_text: Some("Nedokončený rozhovor".into()),
+            cutscene_fade_alpha: 1.0,
+            ..Default::default()
+        };
+        let expected = render(&hud);
+        hud.cutscene_letterbox = true;
+        hud.full_map_open = true;
+        let dialog = render(&hud);
+        assert!(expected == dialog);
+        let ivory = |rgba: &[u8], start: usize, end: usize| {
+            rgba.as_chunks::<4>().0[start * 1024..end * 1024]
+                .iter()
+                .filter(|&&pixel| pixel == COL_IVORY_BRIGHT)
+                .count()
+        };
+        // Distinct bands inside the modal, above and below its separator.
+        assert!(ivory(&dialog, 383, 401) > 30, "failure reason");
+        assert!(ivory(&dialog, 414, 434) > 100, "retry and main menu keys");
+        hud.mission_failure_text = Some("Ztratil jsi stopu.".into());
+        assert!(dialog != render(&hud));
+        hud.mission_failure_text = None;
+        let death = render(&hud);
+        assert!(ivory(&death, 402, 425) > 100, "death still offers retry");
+        hud.campaign_failed = false;
+        assert!(death != render(&hud), "campaign-specific retry hint");
+        hud.game_over = false;
+        assert!(render(&hud)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| px[..3] == [0; 3]));
     }
 
     #[test]
@@ -14639,7 +14875,7 @@ mod tests {
 
         {
             let gs = session.gameplay_tick_state_mut();
-            gs.enable_mise01_mission("MISE20-GALERY", [0.0, 0.0, 0.0], 0.0);
+            gs.enable_mise01_mission("MISE15-PRISTAV", [0.0, 0.0, 0.0], 0.0);
             gs.elapsed_ms = 1_500;
             gs.weapons.select_and_draw((SLOT_MOLOTOV + 1) as u8);
             gs.combat.blood_splash_ms = 180;
@@ -14668,7 +14904,7 @@ mod tests {
             .gameplay_tick_state()
             .campaign_chapter
             .medkit_blip()
-            .expect("MISE20-GALERY must have a medkit blip");
+            .expect("MISE15-PRISTAV must have a medkit blip");
 
         let tel_open = telemetry_from_session_with_text(
             &session,
@@ -14679,7 +14915,7 @@ mod tests {
             0.0,
             [0.0, 0.0, 0.0],
             0.0,
-            "MISE20-GALERY",
+            "MISE15-PRISTAV",
             "FOLLOW",
             10,
         );
@@ -14710,7 +14946,7 @@ mod tests {
             tel_open
                 .chapter_banner
                 .as_deref()
-                .is_some_and(|b| b.contains("KAPITOLA 20")),
+                .is_some_and(|b| b.contains("KAPITOLA 15")),
             "opening <4s must display chapter banner, got {:?}",
             tel_open.chapter_banner
         );
@@ -14730,7 +14966,7 @@ mod tests {
             0.0,
             [medkit_xz[0] + 1.5, 0.0, medkit_xz[1]],
             0.0,
-            "MISE20-GALERY",
+            "MISE15-PRISTAV",
             "FOLLOW",
             320,
         );
@@ -14749,7 +14985,7 @@ mod tests {
         }
         let next_scene = session
             .next_campaign_transition_target()
-            .expect("MISE20-GALERY transitions to fmv konec");
+            .expect("completed host chapter has a next scene");
         let tel_done = telemetry_from_session_with_text(
             &session,
             None,
@@ -14759,7 +14995,7 @@ mod tests {
             0.0,
             [0.0, 0.0, 0.0],
             0.0,
-            "MISE20-GALERY",
+            "MISE15-PRISTAV",
             "FOLLOW",
             400,
         );

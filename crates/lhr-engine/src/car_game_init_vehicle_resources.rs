@@ -91,6 +91,7 @@ pub enum VehicleGameInitResourceDependency {
     DoLights {
         seconds: u32,
     },
+    RemoveProjectors,
 }
 pub fn vehicle_game_init_resource_dependency<B: CarGameInitResourceBackend>(
     backend: &mut B,
@@ -136,6 +137,7 @@ pub fn vehicle_game_init_resource_dependency<B: CarGameInitResourceBackend>(
         }
         VehicleGameInitResourceDependency::DoDoors { seconds } => call.resource_do_doors(seconds),
         VehicleGameInitResourceDependency::DoLights { seconds } => call.resource_do_lights(seconds),
+        VehicleGameInitResourceDependency::RemoveProjectors => call.resource_remove_projectors(),
     }
 }
 /// Original traversal order, including the paired arrays traversed backwards.

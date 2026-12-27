@@ -544,6 +544,17 @@ pub struct CutsceneAnim {
     pub tck: CutsceneTck,
 }
 
+/// One key borrowed from the actor's current record block. The animation
+/// index in a human key addresses this recorder, not the driver's handles.
+/// mafia-re 2a0d9f5 game/mission/C_recorder.cpp:905-930.
+#[derive(Clone, Copy)]
+pub struct CutsceneRecordKey<'a> {
+    pub time: i32,
+    pub kind: i32,
+    pub offset: usize,
+    pub bytes: &'a [u8],
+}
+
 /// Camera track key (`S_cutscene_camera_key`, `0x40` bytes, `C_recorder.h:326-338`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CutsceneCameraKey {
@@ -933,6 +944,22 @@ struct CutsceneFileActor {
 }
 
 impl CutsceneFileActor {
+    // RewindActor starts immediately after the block header. An empty
+    // binding must not put RECWAITFOREND into an unfinishable play state.
+    // Later keys are read as the playback cursor reaches them.
+    fn has_first_key(&self, block: &[u8]) -> bool {
+        let Some(key) = block.get(RECORDS_BLOCK_HEADER..) else {
+            return false;
+        };
+        let Some(kind) = read_u32_le(key, 4) else {
+            return false;
+        };
+        self.record_sizes
+            .get(kind as usize)
+            .and_then(|&size| usize::try_from(size).ok())
+            .is_some_and(|size| (CUTSCENE_RECORD_HEADER_SIZE..=key.len()).contains(&size))
+    }
+
     fn from_bytes(data: &[u8]) -> Option<Self> {
         if data.len() < FILE_ACTOR_SIZE {
             return None;
@@ -1019,6 +1046,34 @@ pub trait CutsceneHost {
     ) {
         self.actor_play_record(actor, scaled_time, rec_time, rec_type, rec_offset);
     }
+    /// The live player needs the recorder's animation table while its
+    /// owner is temporarily outside the host for the duration of a tick.
+    fn play_record_key(
+        &mut self,
+        actor: ActorId,
+        recording: &CutsceneRecorder,
+        key: CutsceneRecordKey<'_>,
+    ) {
+        self.actor_play_record_bytes(
+            actor,
+            recording.scaled_time,
+            key.time,
+            key.kind,
+            key.offset,
+            key.bytes,
+        );
+    }
+    fn play_record_step(
+        &mut self,
+        actor: ActorId,
+        time: u32,
+        _recording: &CutsceneRecorder,
+        _records: &CutsceneRecords,
+    ) {
+        self.actor_play_step(actor, time);
+    }
+    /// End the live host's visual ownership on both natural and explicit stops.
+    fn release_playback_visuals(&mut self) {}
     /// Calls `C_actor::PlayStep(time)`.
     fn actor_play_step(&mut self, actor: ActorId, time: u32);
     /// Calls `C_actor::RecordKey(scaled_time)`. Returns `-1` if no key was recorded.
@@ -1036,6 +1091,11 @@ pub trait CutsceneHost {
     fn set_overlay_fade(&mut self, fade: f32, color: u32);
     /// Executes a global mission script program (`act_mission->GlobalProgramRun`).
     fn global_program_run(&mut self, name: &str);
+    /// A session adapter must return its borrowed world before the program
+    /// can run. Synchronous hosts finish the call inside global_program_run.
+    fn global_program_pending(&self) -> bool {
+        false
+    }
     /// Toggles a scene sound frame (`FindFrame(name, ENUMF_SOUND)->SetOn(on)`).
     fn set_sound_frame_on(&mut self, frame_name: &str, on: bool);
 
@@ -1067,14 +1127,21 @@ pub trait CutsceneHost {
     fn get_skip_frames(&self) -> i32;
     fn set_skip_frames(&mut self, frames: i32);
     /// Mission/HUD lifecycle hooks called by `RecLoadFull`.
-    fn entity_block(&mut self, block: bool, reset: bool);
+    fn entity_block(&mut self, block: bool, hide: bool) -> Result<(), String>;
     fn subtitles_clear(&mut self);
     fn indicators_add_flags(&mut self, flags: u32);
     fn set_w_buffer(&mut self, enabled: bool);
     fn parhelia_set_center(&mut self, centered: bool);
 
-    /// Movie (`IShow *movie`) hooks driven by `TickShow`.
-    fn has_movie(&self) -> bool;
+    /// Only OpenShow attaches an optional movie. A .rep and PlayLogo are
+    /// separate sources (mafia-re 2a0d9f5 game/mission/C_recorder.cpp:2465-2509).
+    fn movie(&mut self) -> Option<&mut dyn CutsceneMovie> {
+        None
+    }
+}
+
+/// Transport of an IShow that has actually been opened for this recorder.
+pub trait CutsceneMovie {
     fn movie_stop(&mut self);
     fn movie_pause(&mut self);
     fn movie_play(&mut self);
@@ -1115,6 +1182,10 @@ pub struct CutsceneRecorder {
     pub cutscene_play_ticks: i32,
     pub cutscene_show_start: i32,
     pub saved_placements: Option<Vec<CutscenePlacement>>,
+    // The host can terminate playback without a subsequent RECUNLOAD.
+    // Only RecLoadFull acquires a block. Partial playback must never wake it.
+    entity_block_held: bool,
+    pub entity_block_error: Option<String>,
     pub record_name_counters: RecordNameCounters,
     records_pool: Vec<Option<CutsceneRecords>>,
 }
@@ -1178,6 +1249,8 @@ impl CutsceneRecorder {
             cutscene_play_ticks: 0,
             cutscene_show_start: 0,
             saved_placements: None,
+            entity_block_held: false,
+            entity_block_error: None,
             record_name_counters: RecordNameCounters::default(),
             records_pool: Vec::new(),
         }
@@ -1320,14 +1393,23 @@ impl CutsceneRecorder {
         self.alloc_records(rec)
     }
 
+    // mafia-re 2a0d9f5 game/mission/C_recorder.cpp:1974. The native
+    // release belongs to Close. In this host we also close the block at
+    // end-of-playback, including skip, when no later unload is guaranteed.
+    pub(crate) fn release_entity_block(&mut self, host: &mut impl CutsceneHost) {
+        if std::mem::take(&mut self.entity_block_held) {
+            if let Err(error) = host.entity_block(false, true) {
+                self.entity_block_error.get_or_insert(error);
+            }
+        }
+    }
+
     /// `C_recorder::SetState` helper (`GAME 0x5989a0`, `C_recorder.cpp:205-255`).
     pub fn set_state(&mut self, new_state: u32, host: &mut impl CutsceneHost) {
         self.prev_state = self.state as i32;
         self.state = new_state;
-        if self.prev_state == self.state as i32 {
-            return;
-        }
         match self.state {
+            _ if self.prev_state == self.state as i32 => {}
             CUTSCENE_IDLE => {
                 for &actor in &self.recorded_actors {
                     let flags = host.actor_flags(actor) & !ACTF_CUTSCENE;
@@ -1369,6 +1451,12 @@ impl CutsceneRecorder {
                 }
             }
             _ => {}
+        }
+        if matches!(new_state, CUTSCENE_IDLE | CUTSCENE_STOPPED) {
+            if self.prev_state == CUTSCENE_PLAY as i32 {
+                host.release_playback_visuals();
+            }
+            self.release_entity_block(host);
         }
     }
 
@@ -1755,24 +1843,24 @@ impl CutsceneRecorder {
 
     /// Internal `C_recorder::TickShow` helper (`C_recorder.cpp:2490-2509`).
     fn tick_show_internal(&self, time: i32, host: &mut impl CutsceneHost) {
-        if !host.has_movie() {
+        let Some(movie) = host.movie() else {
             return;
-        }
+        };
         let diff = i64::from(time) - i64::from(self.cutscene_show_start);
         if diff <= 0 {
-            host.movie_stop();
+            movie.movie_stop();
         } else if self.state > CUTSCENE_IDLE && self.state <= CUTSCENE_STATE_3 {
-            let pos_us = host.movie_get_current_pos();
+            let pos_us = movie.movie_get_current_pos();
             let pos_ms = i64::from(pos_us / 1000);
             if (pos_ms - diff).abs() > 300 {
                 let target_us = diff.saturating_mul(1000).clamp(0, i64::from(u32::MAX)) as u32;
-                host.movie_set_current_pos(target_us);
+                movie.movie_set_current_pos(target_us);
             }
-            if host.movie_get_event() {
-                host.movie_play();
+            if movie.movie_get_event() {
+                movie.movie_play();
             }
         } else {
-            host.movie_pause();
+            movie.movie_pause();
         }
     }
 
@@ -2079,6 +2167,16 @@ impl CutsceneRecorder {
             host.set_overlay_fade(0.0, 0);
         }
 
+        self.tick_remaining_tracks(time, host);
+    }
+
+    /// Resume after returning the actor and scene leases for GlobalProgramRun.
+    /// Keep the camera, clock and fade updates in the one-shot prefix.
+    pub(crate) fn tick_remaining_tracks(&mut self, time: u32, host: &mut impl CutsceneHost) {
+        let cur_t = i64::from(self.cur_time);
+        // mafia-re 2a0d9f5 game/mission/C_recorder.cpp:750-762.
+        // Game.exe RVA 0x199dc8-0x199dfd (REA ev_53e5c09384): advance
+        // the cursor before each call, then reread it before the sound list.
         // 3. Global programs track.
         if !self.programs.items.is_empty() {
             let max_last = (self.programs.items.len() - 1) as i64;
@@ -2091,6 +2189,9 @@ impl CutsceneRecorder {
                     self.programs.last = next_idx as i32;
                     let prog_name = self.programs.items[next_idx].name_str();
                     host.global_program_run(&prog_name);
+                    if host.global_program_pending() {
+                        return;
+                    }
                 } else {
                     break;
                 }
@@ -2382,13 +2483,15 @@ impl CutsceneRecorder {
                             }
                         })
                         .unwrap_or(&[]);
-                    host.actor_play_record_bytes(
+                    host.play_record_key(
                         actor,
-                        self.scaled_time,
-                        rt,
-                        rtype,
-                        cur_off,
-                        bytes,
+                        self,
+                        CutsceneRecordKey {
+                            time: rt,
+                            kind: rtype,
+                            offset: cur_off,
+                            bytes,
+                        },
                     );
                     if reached_last || !progressed {
                         break;
@@ -2398,7 +2501,9 @@ impl CutsceneRecorder {
             }
         }
 
-        host.actor_play_step(actor, time);
+        if let Some(records) = self.records(handle) {
+            host.play_record_step(actor, time, self, records);
+        }
 
         if let Some(rec) = self.records_mut(handle) {
             if scaled_t >= i64::from(rec.last_key_time) {
@@ -2483,7 +2588,19 @@ impl CutsceneRecorder {
             Some(b) => b,
             None => return false,
         };
-        let header = match CutsceneFileHeader::from_bytes(&bytes) {
+        self.rec_load_full_bytes(&bytes, host)
+    }
+
+    // The session has already opened the recording to bind frame aliases.
+    // Use those same bytes. An absent asset and a bad header both fail
+    // (mafia-re 2a0d9f5 game/mission/C_recorder.cpp:960, Game.exe RVAs
+    // 0x19a3f0, 0x19a409-0x19a41a, REA ev_3e6a713d49).
+    pub(crate) fn rec_load_full_bytes(
+        &mut self,
+        bytes: &[u8],
+        host: &mut impl CutsceneHost,
+    ) -> bool {
+        let header = match CutsceneFileHeader::from_bytes(bytes) {
             Some(h) if h.magic == CUTSCENE_FILE_MAGIC => h,
             _ => return false,
         };
@@ -2522,6 +2639,15 @@ impl CutsceneRecorder {
             None => return false,
         };
 
+        // A replacement may fail while parsing a later section. Retire the
+        // old block before removing its bindings, including for direct users
+        // of the recorder which do not go through the session wrapper.
+        if self.entity_block_held {
+            self.stop(host);
+        }
+        if self.entity_block_error.is_some() {
+            return false;
+        }
         self.release_anims(host);
         self.clear_recording(host);
         self.remove_actors_internal(host);
@@ -2534,6 +2660,9 @@ impl CutsceneRecorder {
             Some(n) => n,
             None => return false,
         };
+        if usize::try_from(header.names_size).ok() != Some(names_consumed) {
+            return false;
+        }
         cursor = match cursor.checked_add(names_consumed) {
             Some(c) => c,
             None => return false,
@@ -2592,6 +2721,9 @@ impl CutsceneRecorder {
                 _ => return false,
             };
             let block_slice = &records_data[data_offset..next_offset];
+            if !entry.has_first_key(block_slice) {
+                return false;
+            }
             let frame_str = decode_c_str(&entry.frame_name);
             let rec_name_str = decode_c_str(&entry.name);
 
@@ -2696,73 +2828,8 @@ impl CutsceneRecorder {
         self.overlay.keys.clear();
         self.programs.items.clear();
         self.sounds.items.clear();
-        if lists_size >= 16 {
-            let speed_bytes = read_u32_le(lists_slice, 0).unwrap_or(0) as usize;
-            let overlay_bytes = read_u32_le(lists_slice, 4).unwrap_or(0) as usize;
-            let program_bytes = read_u32_le(lists_slice, 8).unwrap_or(0) as usize;
-            let sound_bytes = read_u32_le(lists_slice, 12).unwrap_or(0) as usize;
-
-            let total_lists = 16usize
-                .checked_add(speed_bytes)
-                .and_then(|v| v.checked_add(overlay_bytes))
-                .and_then(|v| v.checked_add(program_bytes))
-                .and_then(|v| v.checked_add(sound_bytes));
-            if let Some(total) = total_lists {
-                if total <= lists_slice.len() {
-                    let mut pos = 16usize;
-                    let speed_count = (speed_bytes / SPEED_KEY_SIZE).min(MAX_SPEED_KEYS);
-                    if self.speed_keys.keys.try_reserve_exact(speed_count).is_ok() {
-                        for i in 0..speed_count {
-                            let off = pos + i * SPEED_KEY_SIZE;
-                            if let Some(k) = CutsceneSpeedKey::from_bytes(
-                                &lists_slice[off..off + SPEED_KEY_SIZE],
-                            ) {
-                                self.speed_keys.keys.push(k);
-                            }
-                        }
-                    }
-                    pos += speed_bytes;
-
-                    let overlay_count = (overlay_bytes / OVERLAY_KEY_SIZE).min(MAX_OVERLAY_KEYS);
-                    if self.overlay.keys.try_reserve_exact(overlay_count).is_ok() {
-                        for i in 0..overlay_count {
-                            let off = pos + i * OVERLAY_KEY_SIZE;
-                            if let Some(k) = CutsceneOverlayKey::from_bytes(
-                                &lists_slice[off..off + OVERLAY_KEY_SIZE],
-                            ) {
-                                self.overlay.keys.push(k);
-                            }
-                        }
-                    }
-                    pos += overlay_bytes;
-
-                    let program_count =
-                        (program_bytes / PROGRAM_EVENT_SIZE).min(MAX_PROGRAM_EVENTS);
-                    if self.programs.items.try_reserve_exact(program_count).is_ok() {
-                        for i in 0..program_count {
-                            let off = pos + i * PROGRAM_EVENT_SIZE;
-                            if let Some(p) = CutsceneProgramItem::from_bytes(
-                                &lists_slice[off..off + PROGRAM_EVENT_SIZE],
-                            ) {
-                                self.programs.items.push(p);
-                            }
-                        }
-                    }
-                    pos += program_bytes;
-
-                    let sound_count = (sound_bytes / SOUND_EVENT_SIZE).min(MAX_SOUND_EVENTS);
-                    if self.sounds.items.try_reserve_exact(sound_count).is_ok() {
-                        for i in 0..sound_count {
-                            let off = pos + i * SOUND_EVENT_SIZE;
-                            if let Some(s) = CutsceneSoundItem::from_bytes(
-                                &lists_slice[off..off + SOUND_EVENT_SIZE],
-                            ) {
-                                self.sounds.items.push(s);
-                            }
-                        }
-                    }
-                }
-            }
+        if !lists_slice.is_empty() && self.load_event_lists(lists_slice).is_none() {
+            return false;
         }
         self.programs.last = -1;
         self.sounds.last = -1;
@@ -2775,8 +2842,15 @@ impl CutsceneRecorder {
         self.subtitles.next = 0;
         self.morphs.items.clear();
         self.morphs.next = 0;
-        if tracks_size > 0 {
-            let _ = self.load_tracks(tracks_slice);
+        if tracks_size > 0 && self.load_tracks(tracks_slice).is_err() {
+            return false;
+        }
+        if self.camera.keys.is_empty() {
+            if self.actors.is_empty() {
+                return false;
+            }
+        } else if self.camera.targets.is_empty() {
+            return false;
         }
 
         self.create_anims_internal(host);
@@ -2816,13 +2890,81 @@ impl CutsceneRecorder {
         }
         self.saved_placements = Some(placements);
 
-        host.entity_block(true, true);
+        // mafia-re 2a0d9f5 game/mission/C_recorder.cpp:1121. The two
+        // true arguments precede the camera change (Game.exe RVA 0x19abc5,
+        // REA ev_7ef1c392b9 / ev_778c4118d0). Keep the reached prefix
+        // releasable if a frame, shadow or sound owner fails during a hide.
+        self.entity_block_held = true;
+        if let Err(error) = host.entity_block(true, true) {
+            self.entity_block_error = Some(error);
+            self.stop(host);
+            return false;
+        }
         host.set_active_camera_range(0.1, 300.0);
         host.subtitles_clear();
         host.indicators_add_flags(INDF_CUTSCENE);
         host.set_w_buffer(false);
         host.parhelia_set_center(true);
         true
+    }
+
+    /// A truncated list must fail the load. Dropping its events would let
+    /// RECWAITFOREND succeed after skipping authored global programs.
+    fn load_event_lists(&mut self, data: &[u8]) -> Option<()> {
+        fn load<T>(
+            input: &mut &[u8],
+            bytes: usize,
+            stride: usize,
+            limit: usize,
+            output: &mut Vec<T>,
+            decode: fn(&[u8]) -> Option<T>,
+        ) -> Option<()> {
+            let (section, rest) = input.split_at_checked(bytes)?;
+            if !bytes.is_multiple_of(stride) || bytes / stride > limit {
+                return None;
+            }
+            output.try_reserve_exact(bytes / stride).ok()?;
+            for row in section.chunks_exact(stride) {
+                output.push(decode(row)?);
+            }
+            *input = rest;
+            Some(())
+        }
+
+        let mut input = data.get(16..)?;
+        load(
+            &mut input,
+            read_u32_le(data, 0)? as usize,
+            SPEED_KEY_SIZE,
+            MAX_SPEED_KEYS,
+            &mut self.speed_keys.keys,
+            CutsceneSpeedKey::from_bytes,
+        )?;
+        load(
+            &mut input,
+            read_u32_le(data, 4)? as usize,
+            OVERLAY_KEY_SIZE,
+            MAX_OVERLAY_KEYS,
+            &mut self.overlay.keys,
+            CutsceneOverlayKey::from_bytes,
+        )?;
+        load(
+            &mut input,
+            read_u32_le(data, 8)? as usize,
+            PROGRAM_EVENT_SIZE,
+            MAX_PROGRAM_EVENTS,
+            &mut self.programs.items,
+            CutsceneProgramItem::from_bytes,
+        )?;
+        load(
+            &mut input,
+            read_u32_le(data, 12)? as usize,
+            SOUND_EVENT_SIZE,
+            MAX_SOUND_EVENTS,
+            &mut self.sounds.items,
+            CutsceneSoundItem::from_bytes,
+        )?;
+        input.is_empty().then_some(())
     }
 
     /// `C_recorder::GetAnimByIndex` (`0x19bd80` / VA `0x59bd80`, `C_recorder.cpp:1670-1675`).
@@ -3035,7 +3177,11 @@ impl CutsceneRecorder {
             Some(b) => b,
             None => return false,
         };
-        let header = match CutsceneFileHeader::from_bytes(&bytes) {
+        self.rec_load_bytes(&bytes, host)
+    }
+
+    pub(crate) fn rec_load_bytes(&mut self, bytes: &[u8], host: &mut impl CutsceneHost) -> bool {
+        let header = match CutsceneFileHeader::from_bytes(bytes) {
             Some(h) if h.magic == CUTSCENE_FILE_MAGIC => h,
             _ => return false,
         };
@@ -3078,7 +3224,15 @@ impl CutsceneRecorder {
         }
         let file_data = &bytes[data_start..data_end];
 
+        // mafia-re 2a0d9f5 game/mission/C_recorder.cpp:2331-2377.
+        // RECLOAD may add actor records to a running RECLOADFULL. It never
+        // closes that camera, releases the hidden entities or seeks it.
+        let extending = self.state == CUTSCENE_PLAY;
+        if self.entity_block_error.is_some() {
+            return false;
+        }
         let queued = self.recording.rec_actors.clone();
+        let mut bound = false;
         for ra in &queued {
             let ra_name = decode_c_str(&ra.name);
             let ra_actor = match ra.actor {
@@ -3095,11 +3249,14 @@ impl CutsceneRecorder {
                     let fa_size = fa.size as usize;
                     let fa_end = match fa_off.checked_add(fa_size) {
                         Some(end) if end <= file_data.len() => end,
-                        _ => continue,
+                        _ => return false,
                     };
+                    if !fa.has_first_key(&file_data[fa_off..fa_end]) {
+                        return false;
+                    }
                     let mut block = Vec::new();
                     if block.try_reserve_exact(fa_size).is_err() {
-                        continue;
+                        return false;
                     }
                     block.extend_from_slice(&file_data[fa_off..fa_end]);
                     let rec = CutsceneRecords {
@@ -3115,27 +3272,42 @@ impl CutsceneRecorder {
                         ended: fa.ended,
                         actor: Some(ra_actor),
                     };
-                    if let Some(handle) = self.alloc_records(rec) {
-                        self.add_recording_entry(
-                            true,
-                            false,
-                            &ra_name,
-                            Some(ra_actor),
-                            handle,
-                            fa.actor_type,
-                            host,
-                        );
-                    }
+                    let Some(handle) = self.alloc_records(rec) else {
+                        return false;
+                    };
+                    self.add_recording_entry(
+                        true,
+                        false,
+                        &ra_name,
+                        Some(ra_actor),
+                        handle,
+                        fa.actor_type,
+                        host,
+                    );
+                    // AddEntry keeps an existing named entry's actor, even
+                    // when the requested actor differs (same file:2271-2308).
+                    let owner = self
+                        .recording
+                        .find_actor_index(&ra_name)
+                        .and_then(|index| self.recording.actors[index].actor);
+                    bound |= owner.is_some_and(|actor| {
+                        self.has_actor(actor) && host.actor_records_handle(actor) == Some(handle)
+                    });
                 }
             }
         }
 
         self.recording.rec_clear();
-        self.cur_time = 0;
-        self.scaled_time = 0;
-        self.time_speed = 1.0;
-        self.closed = false;
-        self.set_state(CUTSCENE_IDLE, host);
+        if !bound {
+            return false;
+        }
+        if !extending {
+            self.cur_time = 0;
+            self.scaled_time = 0;
+            self.time_speed = 1.0;
+            self.closed = false;
+            self.set_state(CUTSCENE_IDLE, host);
+        }
         self.set_state(CUTSCENE_PLAY, host);
         true
     }
@@ -3552,8 +3724,9 @@ mod tests {
         fn set_skip_frames(&mut self, frames: i32) {
             self.skip_frames = frames;
         }
-        fn entity_block(&mut self, block: bool, reset: bool) {
-            self.entity_blocked = Some((block, reset));
+        fn entity_block(&mut self, block: bool, hide: bool) -> Result<(), String> {
+            self.entity_blocked = Some((block, hide));
+            Ok(())
         }
         fn subtitles_clear(&mut self) {
             self.subtitles_cleared += 1;
@@ -3567,9 +3740,12 @@ mod tests {
         fn parhelia_set_center(&mut self, centered: bool) {
             self.parhelia_center = Some(centered);
         }
-        fn has_movie(&self) -> bool {
-            self.movie_active
+        fn movie(&mut self) -> Option<&mut dyn CutsceneMovie> {
+            self.movie_active.then_some(self)
         }
+    }
+
+    impl CutsceneMovie for MockHost {
         fn movie_stop(&mut self) {
             self.movie_ops.push("stop".to_string());
         }
@@ -4779,8 +4955,8 @@ mod tests {
             fn set_skip_frames(&mut self, frames: i32) {
                 self.inner.set_skip_frames(frames);
             }
-            fn entity_block(&mut self, block: bool, reset: bool) {
-                self.inner.entity_block(block, reset);
+            fn entity_block(&mut self, block: bool, hide: bool) -> Result<(), String> {
+                self.inner.entity_block(block, hide)
             }
             fn subtitles_clear(&mut self) {
                 self.inner.subtitles_clear();
@@ -4794,26 +4970,8 @@ mod tests {
             fn parhelia_set_center(&mut self, centered: bool) {
                 self.inner.parhelia_set_center(centered);
             }
-            fn has_movie(&self) -> bool {
-                self.inner.has_movie()
-            }
-            fn movie_stop(&mut self) {
-                self.inner.movie_stop();
-            }
-            fn movie_pause(&mut self) {
-                self.inner.movie_pause();
-            }
-            fn movie_play(&mut self) {
-                self.inner.movie_play();
-            }
-            fn movie_get_current_pos(&self) -> u32 {
-                self.inner.movie_get_current_pos()
-            }
-            fn movie_set_current_pos(&mut self, pos_us: u32) {
-                self.inner.movie_set_current_pos(pos_us);
-            }
-            fn movie_get_event(&mut self) -> bool {
-                self.inner.movie_get_event()
+            fn movie(&mut self) -> Option<&mut dyn CutsceneMovie> {
+                self.inner.movie()
             }
         }
 

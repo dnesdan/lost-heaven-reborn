@@ -97,19 +97,7 @@ impl InterpolatorSet {
         backend: &mut B,
         delta: i32,
     ) -> Result<(), TickError> {
-        if delta != 0 {
-            self.dirty = true;
-            for slot in &mut self.slots {
-                if slot.enabled {
-                    slot.current = slot.current.wrapping_add(delta);
-                    slot.last_delta = delta;
-                }
-            }
-        }
-        if !self.dirty {
-            return Ok(());
-        }
-        self.run_evaluation(backend)
+        self.tick_with_times(backend, [delta; 8])
     }
     /// IPolSet::Tick(times) per-slot clock application (LS3DF 0x34040
     /// callee projection). Upstream working name, not an evidenced
@@ -124,6 +112,20 @@ impl InterpolatorSet {
         backend: &mut B,
         times: [i32; 8],
     ) -> Result<(), TickError> {
+        let Some(cached) = self.begin_evaluation(times) else {
+            return Ok(());
+        };
+        for index in 0..cached.count {
+            let evaluator = backend.evaluator_at(cached.allocation, index)?;
+            backend.evaluate(self, evaluator)?;
+        }
+        self.run_boundaries(backend)
+    }
+
+    // mafia-re 2a0d9f5 ls3df/I3D/anim/I3d_interpolator.cpp:379-400,437-454.
+    // The model owner can release its controller borrow between evaluators
+    // to call a frame callback against the arena. Only the view is cached.
+    pub(crate) fn begin_evaluation(&mut self, times: [i32; 8]) -> Option<EvaluatorView> {
         let mut advanced = false;
         for (slot, delta) in self.slots.iter_mut().zip(times) {
             if delta != 0 {
@@ -137,23 +139,14 @@ impl InterpolatorSet {
         if advanced {
             self.dirty = true;
         }
-        if !self.dirty {
-            return Ok(());
-        }
-        self.run_evaluation(backend)
+        std::mem::take(&mut self.dirty).then_some(self.evaluators)
     }
-    /// Shared evaluation/boundary tail of tick() and tick_with_times()
-    /// (moved verbatim from the former tick() body after its dirty check).
-    fn run_evaluation<B: InterpolatorBackend + ?Sized>(
+
+    /// Boundary checks start only after all synchronous note callbacks.
+    pub(crate) fn run_boundaries<B: InterpolatorBackend + ?Sized>(
         &mut self,
         backend: &mut B,
     ) -> Result<(), TickError> {
-        let cached = self.evaluators;
-        self.dirty = false;
-        for index in 0..cached.count {
-            let evaluator = backend.evaluator_at(cached.allocation, index)?;
-            backend.evaluate(self, evaluator)?;
-        }
         for index in 0..8 {
             if !self.slots[index].enabled {
                 continue;

@@ -1734,51 +1734,59 @@ pub fn traffic_explosion<B: TrafficExplosionBackend + ?Sized>(
     if !all_visible {
         return Vec::new();
     }
-    let range_sq = range * range;
     let mut hits = Vec::new();
     for index in (0..elements.len()).rev() {
         let e = &elements[index];
         if !e.active {
             continue;
         }
-        let dir = vec3_sub(e.pos, pos);
-        if vec3_square(dir) > range_sq {
-            continue;
+        if let Some(hit) = traffic_explosion_hit(index, e.pos, pos, range, power, backend, |b| {
+            e.child_world_positions
+                .iter()
+                .any(|&wp| !b.test_line_h_static(pos, vec3_sub(wp, pos)))
+        }) {
+            hits.push(hit);
         }
-        if backend.test_line_h_static(pos, dir) {
-            let mut visible = false;
-            for &wp in &e.child_world_positions {
-                let to_part = vec3_sub(wp, pos);
-                if !backend.test_line_h_static(pos, to_part) {
-                    visible = true;
-                    break;
-                }
-            }
-            if !visible {
-                continue;
-            }
-        }
-        let mut k = 1.0 - vec3_magnitude(dir) / range;
-        if k < 0.0 {
-            k = 0.0;
-        }
-        let norm_dir = vec3_normalize(dir);
-        let damage = k * power;
-        backend.hit_element(
-            index,
-            TRAFFIC_HIT_EXPLOSION,
-            norm_dir,
-            TRAFFIC_HIT_PART_BODY,
-            None,
-            damage,
-        );
-        hits.push(TrafficExplosionHit {
-            element_index: index,
-            direction: norm_dir,
-            damage,
-        });
     }
     hits
+}
+
+// Shared by the slice traversal and the live city. Only consult a model's
+// children when the root is in range and the first line is obstructed.
+pub(crate) fn traffic_explosion_hit<B: TrafficExplosionBackend + ?Sized>(
+    index: usize,
+    target: [f32; 3],
+    pos: [f32; 3],
+    range: f32,
+    power: f32,
+    backend: &mut B,
+    visible_child: impl FnOnce(&mut B) -> bool,
+) -> Option<TrafficExplosionHit> {
+    let dir = vec3_sub(target, pos);
+    if vec3_square(dir) > range * range
+        || (backend.test_line_h_static(pos, dir) && !visible_child(backend))
+    {
+        return None;
+    }
+    let mut k = 1.0 - vec3_magnitude(dir) / range;
+    if k < 0.0 {
+        k = 0.0;
+    }
+    let direction = vec3_normalize(dir);
+    let damage = k * power;
+    backend.hit_element(
+        index,
+        TRAFFIC_HIT_EXPLOSION,
+        direction,
+        TRAFFIC_HIT_PART_BODY,
+        None,
+        damage,
+    );
+    Some(TrafficExplosionHit {
+        element_index: index,
+        direction,
+        damage,
+    })
 }
 
 /// Backend boundary for `C_traffic_generator::NewPanic`

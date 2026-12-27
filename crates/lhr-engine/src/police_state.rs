@@ -30,26 +30,19 @@
 //! human's car latched when it is `ACTOR_CAR`), `C_shvestky::DelPerson`
 //! 0x49ca50 (same guards, back-to-front search, swap-with-back + pop) and the
 //! `C_shvestky::SetActive` 0x49b860 registry prefix (same-state early return,
-//! then the active/arrest-text/unknown stores). The rest of `SetActive`
-//! (bridge-node collection, police-model preload, player auto-add) needs
-//! mission/level owners and stays deferred, as do `DriveCar` 0x49cbb0,
+//! then the active/arrest-text/unknown stores). The script world registers
+//! the player on activation. Bridge-node collection and police-model preload
+//! stay deferred, as do `DriveCar` 0x49cbb0,
 //! `DalsiChalpiDoPartie` (`POLICE_SUPPORT`), `TestOverRed`,
 //! `CreateShvestkyTest` and the rest of the full Tick/pursuit/arrest AI.
 //! `DelPerson`'s per-angry-actor `DelDoRiciActor` 0x49e820 fan-out still needs
 //! the records' angry-list owner and stays deferred with that handoff; the
 //! removed record is returned so future wiring can enumerate it. `ForceArrest`
-//! 0x49d130 is covered as a record effect only; its script parameters and any
-//! mission fan-out stay deferred.
-//!
-//! VM dispatch: `POLICEMANAGER_ON` (135) already parses into
-//! `StartupCommand::PoliceManagerOn`, but no live `ScriptEffects` backend owns
-//! `PoliceGameInitState`, and the ON arm additionally needs the deferred
-//! bridge/model/player-add owners; `POLICEMANAGER_ADD` (136) has no startup
-//! command yet and needs a live actor-by-frame-name lookup plus a car-type
-//! read, both ownerless. Both arms ride the unledgered `C_program::Process`
-//! 0x46d3b0, so no overlay sub-opcode entries arise either way. Arms deferred
-//! for those reasons; the registry behaviors they call are ready here.
+//! changes the watched human's flags immediately. The records timer owns the
+//! subsequent arrest evaluation.
 #![forbid(unsafe_code)]
+
+pub(crate) mod forced_arrest;
 
 use crate::road_network::{
     edge_lane, fixup_distance, RoadNetwork, ROAD_INVALID_NODE, ROAD_SUBLANES, ROAD_ZONE_BIT,
@@ -418,6 +411,28 @@ impl PoliceGameInitState {
         self.records.len()
     }
 
+    /// Mission actor identities on the matching S_shvestky record. The
+    /// standalone police routines take their own caller-supplied lists.
+    pub(crate) fn pursuing_actors(&self, human: PoliceHumanId) -> &[ActorReferenceId] {
+        self.records
+            .iter()
+            .rev()
+            .find(|record| record.human == human)
+            .map_or(&[], |record| record.pursuers.as_slice())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pursuit_record_mut_for_test(
+        &mut self,
+        human: PoliceHumanId,
+    ) -> &mut PolicePursuitRecord {
+        self.records
+            .iter_mut()
+            .rev()
+            .find(|r| r.human == human)
+            .unwrap()
+    }
+
     pub fn road_block_car_count(&self) -> usize {
         self.road_block_cars.len()
     }
@@ -777,9 +792,8 @@ impl PoliceGameInitState {
     /// requested state already holds, the native body returns before any
     /// store; otherwise it records the flag, the failure-menu text, clears
     /// +0x38 and stores `unknown2` at +0x39, in that order. Returns whether
-    /// any store happened. The remainder of the native body (bridge-node
-    /// collection, police-model preload, player auto-add) needs mission/level
-    /// owners and stays deferred.
+    /// any store happened. The script world uses that transition to register
+    /// the player. Bridge-node collection and police-model preload remain separate.
     pub fn apply_set_active(&mut self, on: bool, arrest_text: u32, unknown2: bool) -> bool {
         if on == self.active {
             return false;
@@ -1364,21 +1378,22 @@ impl PoliceGameInitState {
         false
     }
 
-    /// Working name (no separate outline entry is claimed): manager lookup
-    /// half of `C_shvestky::ForceArrest` (GAME VA 0x49d130, RVA 0x9d130,
-    /// already ported by `PolicePursuitRecord::record_force_arrest`): scans
-    /// the records back to front for the human, sets `SHVF_FORCE_ARREST` and
-    /// raises `new_state` to `SHVSTATE_ARREST`. Returns whether a record was
-    /// found. The script `a`/`b` parameters need mission owners and stay
-    /// deferred. No second RVA is claimed.
-    pub fn apply_force_arrest_for_human(&mut self, human: PoliceHumanId) -> bool {
-        for record in self.records.iter_mut().rev() {
-            if record.human == human {
-                record.record_force_arrest();
-                return true;
-            }
+    /// Manager half of `C_shvestky::ForceArrest` (GAME 0x49d130).
+    /// mafia-re 2a0d9f5 game/ai/C_shvestky.cpp:1303-1324.
+    pub fn apply_force_arrest_for_human(
+        &mut self,
+        human: PoliceHumanId,
+        on: bool,
+        alert: bool,
+    ) -> bool {
+        if human == 0 || !self.active {
+            return false;
         }
-        false
+        let Some(record) = self.records.iter_mut().rev().find(|r| r.human == human) else {
+            return false;
+        };
+        record.record_force_arrest(on, alert);
+        true
     }
 
     /// Working name (no separate outline entry is claimed): manager lookup
@@ -1420,13 +1435,19 @@ impl PoliceGameInitState {
         false
     }
 
-    /// Working name (no separate outline entry is claimed): manager lookup
-    /// half of `C_shvestky::CarSteal` (GAME VA 0x49d0b0, RVA 0x9d0b0,
-    /// already ported by `PolicePursuitRecord::record_car_steal`): scans the
-    /// records back to front for the human, sets `SHVF_CAR_STEAL` and latches
-    /// `car_steal_time` to 5000 (mafia-re game/ai/C_shvestky.h:24-25, 65).
-    /// Returns whether a record was found. The native `bool, bool` pair has
-    /// no evidenced meaning and stays deferred. No second RVA is claimed.
+    /// GAME RVA 0x9d0b0, C_shvestky::CarSteal. A lockpick is untimed
+    /// and is explicitly cleared on completion or interruption.
+    /// mafia-re 2a0d9f5 game/ai/C_shvestky.cpp:1278-1301.
+    pub(crate) fn set_car_steal(&mut self, human: PoliceHumanId, steal: bool, timed: bool) {
+        if human == 0 || !self.active() {
+            return;
+        }
+        if let Some(record) = self.records.iter_mut().rev().find(|r| r.human == human) {
+            record.set_car_steal(steal, timed);
+        }
+    }
+
+    /// Existing timed record operation for callers doing their own active check.
     pub fn apply_car_steal_for_human(&mut self, human: PoliceHumanId) -> bool {
         for record in self.records.iter_mut().rev() {
             if record.human == human {
@@ -3669,6 +3690,9 @@ pub fn drop_record_angry_list(list: &mut Vec<PoliceActorId>) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PolicePursuitRecord {
     pub human: PoliceHumanId,
+    /// Live mission actor handles for nasrany, read back to front by
+    /// POLICEITCHFORPLAYER (mafia-re 2a0d9f5 game/ai/C_shvestky.cpp:1454-1469).
+    pub pursuers: Vec<ActorReferenceId>,
     /// The human's car at `AddPerson` time when it reads as `ACTOR_CAR`
     /// (`None` for the native null otherwise); `DriveCar` owns later updates.
     pub car: Option<PoliceActorId>,
@@ -3727,6 +3751,7 @@ impl PolicePursuitRecord {
     pub fn new(human: PoliceHumanId) -> Self {
         Self {
             human,
+            pursuers: Vec::new(),
             car: None,
             flags: 0,
             flags2: 0,
@@ -3779,16 +3804,15 @@ impl PolicePursuitRecord {
         self.boxing_time = self.boxing_time.wrapping_add(5000);
     }
 
-    /// Record effect of `C_shvestky::ForceArrest` 0x49d130 (mafia-re
-    /// game/ai/C_shvestky.cpp:770-774 is a log-only stub; effect per
-    /// game/ai/C_shvestky.h:28 and the `SHVF_FORCE_ARREST` arm of
-    /// `CreateShvestkyTest` at game/ai/C_shvestky.cpp:561-565): flag set,
-    /// `new_state` raised to `SHVSTATE_ARREST`. The script `a`/`b` parameters
-    /// need mission owners and stay deferred.
-    pub fn record_force_arrest(&mut self) {
-        self.flags |= SHVF_FORCE_ARREST;
-        if self.new_state < SHVSTATE_ARREST {
-            self.new_state = SHVSTATE_ARREST;
+    /// GAME 0x49d130, mafia-re 2a0d9f5 game/ai/C_shvestky.cpp:1303-1324.
+    /// Alerting is sticky. Turning the switch off clears only the forced
+    /// offense. Tick evaluates the resulting flags at the next records period.
+    pub fn record_force_arrest(&mut self, on: bool, alert: bool) {
+        if on {
+            self.flags |= SHVF_FORCE_ARREST;
+            self.alerted |= alert;
+        } else {
+            self.flags &= !SHVF_FORCE_ARREST;
         }
     }
 
@@ -3859,16 +3883,18 @@ impl PolicePursuitRecord {
         self.car = car;
     }
 
-    /// Record effect of `C_shvestky::CarSteal` 0x49d0b0 (GAME VA 0x49d0b0,
-    /// RVA 0x9d0b0; mafia-re game/ai/C_shvestky.cpp:981-985 at pin 113b5b6
-    /// is a log-only stub; effect per game/ai/C_shvestky.h:24-25, 65:
-    /// `SHVF_CAR_STEAL` set, `car_steal_time` 5000, cleared once the time
-    /// runs out). The native `bool a, bool b` pair has no evidenced meaning
-    /// (header notes the meanings unknown) and stays deferred, as does the
-    /// human-to-record lookup with the game owner.
+    /// Timed record effect of C_shvestky::CarSteal, GAME RVA 0x9d0b0.
     pub fn record_car_steal(&mut self) {
-        self.flags |= SHVF_CAR_STEAL;
-        self.car_steal_time = 5000;
+        self.set_car_steal(true, true);
+    }
+
+    fn set_car_steal(&mut self, steal: bool, timed: bool) {
+        if steal {
+            self.flags |= SHVF_CAR_STEAL;
+        } else {
+            self.flags &= !SHVF_CAR_STEAL;
+        }
+        self.car_steal_time = if steal && timed { 5000 } else { 0 };
     }
 
     /// Original `C_shvestky::GetHumanStatus` 0x49d340 (GAME VA 0x49d340,
@@ -6144,15 +6170,27 @@ mod tests {
     }
 
     #[test]
-    fn record_force_arrest_sets_flag_and_raises_new_state() {
+    fn record_force_arrest_leaves_state_to_tick_and_preserves_a_prior_alert() {
         let mut record = PolicePursuitRecord::new(7);
-        record.record_force_arrest();
-        assert_eq!(record.flags & SHVF_FORCE_ARREST, SHVF_FORCE_ARREST);
+        record.flags = SHVF_FIRE;
+        record.record_force_arrest(false, true);
+        assert!(!record.alerted);
+        record.record_force_arrest(true, false);
+        assert_eq!(record.flags, SHVF_FIRE | SHVF_FORCE_ARREST);
+        assert!(!record.alerted);
+        assert_eq!(record.new_state, SHVSTATE_NONE);
+        record.raise_pending_for_force_arrest();
         assert_eq!(record.new_state, SHVSTATE_ARREST);
         assert_eq!(record.state, SHVSTATE_NONE);
-        record.new_state = 3;
-        record.record_force_arrest();
-        assert_eq!(record.new_state, 3);
+        record.new_state = SHVSTATE_KILL;
+        record.record_force_arrest(true, true);
+        record.record_force_arrest(true, false);
+        assert!(record.alerted);
+        record.raise_pending_for_force_arrest();
+        record.record_force_arrest(false, false);
+        assert_eq!(record.flags, SHVF_FIRE);
+        assert_eq!(record.new_state, SHVSTATE_KILL);
+        assert!(record.alerted);
     }
 
     #[test]
@@ -7142,8 +7180,10 @@ mod tests {
         // record_force_arrest.
         let mut record = PolicePursuitRecord::new(7);
         assert!(!record.has_force_arrest());
-        record.record_force_arrest();
+        record.record_force_arrest(true, false);
         assert!(record.has_force_arrest());
+        assert_eq!(record.pending_state(), SHVSTATE_NONE);
+        record.raise_pending_for_force_arrest();
         assert_eq!(record.pending_state(), SHVSTATE_ARREST);
     }
 
@@ -7310,14 +7350,24 @@ mod tests {
     }
 
     #[test]
-    fn apply_force_arrest_for_human_raises_latest_record() {
-        // Working name: lookup half of ForceArrest.
+    fn apply_force_arrest_for_human_only_changes_the_latest_watched_human() {
         let mut state = PoliceGameInitState::default();
-        assert!(!state.apply_force_arrest_for_human(7));
         state.records.push(PolicePursuitRecord::new(7));
-        assert!(state.apply_force_arrest_for_human(7));
-        assert_ne!(state.records[0].human_status() & SHVF_FORCE_ARREST, 0);
-        assert_eq!(state.records[0].pending_state(), SHVSTATE_ARREST);
+        assert!(!state.apply_force_arrest_for_human(7, true, true));
+        assert!(state.apply_set_active(true, 0, false));
+        state.records.push(PolicePursuitRecord::new(0));
+        state.records.push(PolicePursuitRecord::new(7));
+        assert!(!state.apply_force_arrest_for_human(0, true, true));
+        assert!(!state.apply_force_arrest_for_human(8, true, true));
+        assert_eq!(state.record_count(), 3);
+        assert!(state.apply_force_arrest_for_human(7, true, true));
+        assert_eq!(state.records[0], PolicePursuitRecord::new(7));
+        assert_eq!(state.records[1], PolicePursuitRecord::new(0));
+        assert!(state.records[2].is_alerted());
+        assert_ne!(state.records[2].human_status() & SHVF_FORCE_ARREST, 0);
+        assert_eq!(state.records[2].pending_state(), SHVSTATE_NONE);
+        state.records[2].raise_pending_for_force_arrest();
+        assert_eq!(state.records[2].pending_state(), SHVSTATE_ARREST);
     }
 
     #[test]
@@ -7347,6 +7397,31 @@ mod tests {
         assert!(state.apply_drive_car_for_human(7, None));
         assert_eq!(state.records[0].car(), None);
         assert!(!state.apply_drive_car_for_human(9, Some(11)));
+    }
+
+    #[test]
+    fn car_steal_guards_null_and_inactive_and_updates_only_the_latest_record() {
+        let mut state = PoliceGameInitState::default();
+        state.records.push(PolicePursuitRecord::new(0));
+        state.records.push(PolicePursuitRecord::new(7));
+        state.records.push(PolicePursuitRecord::new(7));
+        state.set_car_steal(7, true, true);
+        assert!(!state.has_car_steal_flag_for_human(7));
+        state.active = true;
+        state.set_car_steal(0, true, true);
+        state.set_car_steal(8, true, true);
+        assert_eq!(state.records.len(), 3);
+        assert!(!state.records[0].has_car_steal());
+        state.set_car_steal(7, true, true);
+        assert!(!state.records[1].has_car_steal());
+        assert!(state.records[2].has_car_steal());
+        assert_eq!(state.car_steal_time_for_human(7), 5000);
+        state.set_car_steal(7, true, false);
+        assert!(state.has_car_steal_flag_for_human(7));
+        assert_eq!(state.car_steal_time_for_human(7), 0);
+        state.set_car_steal(7, false, true);
+        assert!(!state.has_car_steal_flag_for_human(7));
+        assert_eq!(state.car_steal_time_for_human(7), 0);
     }
 
     #[test]
@@ -7469,7 +7544,8 @@ mod tests {
         let mut state = PoliceGameInitState::default();
         assert!(!state.has_force_arrest_flag_for_human(7));
         let mut flagged = PolicePursuitRecord::new(7);
-        flagged.record_force_arrest();
+        flagged.record_force_arrest(true, false);
+        flagged.raise_pending_for_force_arrest();
         state.records.push(flagged);
         assert!(state.has_force_arrest_flag_for_human(7));
         assert!(state.is_pending_arrest_for_human(7));

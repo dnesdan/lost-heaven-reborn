@@ -10,8 +10,12 @@
 //! HUMAN_SETFIRETARGET defaults its second word to -1. EMITPARTICLE owns
 //! three words and publishes the third-word default (-1) after conversion
 //! of the second word, before any explicit third-word conversion.
-//! WINGMAN_SETINDICATOR admits exactly three words. Other selectors retain
-//! the legacy 1-3-integer fallback. That fallback
+//! WINGMAN_SETINDICATOR admits exactly three words. DETECTOR_WAITFORUSE
+//! always owns a pair, with zeroes for omitted arguments. GARAGE_ADDCARIDX
+//! stores the index followed by the optional color and level. CREATEWEAPONFROMFRAME
+//! stores a frame, item id and two optional ammunition words. HUMAN_LINKTOHAND
+//! uses two keyword flags, HUMAN_UNLINKFROMHAND three optional integers. Other selectors
+//! retain the legacy 1-3-integer fallback. That fallback
 //! is not evidence of their original parameter layouts or execution.
 
 #![forbid(unsafe_code)]
@@ -103,7 +107,26 @@ impl RemainingParameterSlot {
         }
         let second_default = optional_second_default(opcode);
         let third_default = optional_third_default(opcode);
-        let words = if second_default.is_some() {
+        let words = if opcode == 32 {
+            // mafia-re 2a0d9f5 game/mission/C_program.cpp:815-834.
+            if params.count > 2 {
+                return Ok(false);
+            }
+            2
+        } else if matches!(opcode, 86..=88) {
+            // mafia-re 2a0d9f5 game/mission/C_program.cpp:1528-1580.
+            let size = if opcode == 87 { 5 } else { 4 };
+            if !(2..=size).contains(&params.count) {
+                return Ok(false);
+            }
+            size
+        } else if opcode == 90 {
+            // mafia-re 2a0d9f5 game/mission/C_program.cpp:1178-1190.
+            if !(1..=3).contains(&params.count) {
+                return Ok(false);
+            }
+            3
+        } else if second_default.is_some() {
             if params.count != 1 && params.count != 2 {
                 return Ok(false);
             }
@@ -135,21 +158,38 @@ impl RemainingParameterSlot {
         for i in 0..params.count {
             let s = params.offsets[i].unwrap();
             let l = c_length(&source[s..]).map_err(RemainingDecodeError::Parser)?;
-            let v = backend
-                .convert_remaining(i, &source[s..s + l], p)
-                .map_err(|e| RemainingDecodeError::Conversion { index: i, error: e })?;
+            let token = &source[s..s + l];
+            let v = match (opcode, i) {
+                (86, 2) => i32::from(token.eq_ignore_ascii_case(b"LEFT")),
+                (86, 3) => i32::from(token.eq_ignore_ascii_case(b"DONT_MOVE")),
+                _ => backend
+                    .convert_remaining(i, token, p)
+                    .map_err(|e| RemainingDecodeError::Conversion { index: i, error: e })?,
+            };
             p.values[i] = Some(v);
+            if opcode == 90 && i == 0 {
+                // Both defaults are visible before either optional atoi.
+                p.values[1..3].fill(Some(0));
+            }
             if i == 1 {
-                if let Some(default) = third_default {
-                    // EMITPARTICLE publishes -1 before converting its
-                    // optional third token, including when conversion fails.
+                if matches!(opcode, 86..=88) {
+                    // All defaults precede the first optional conversion.
+                    p.values[2..words].fill(Some(0));
+                }
+                // EMITPARTICLE publishes -1 before an explicit conversion.
+                // POLICEMANAGER_FORCEARREST writes zero only for an omitted
+                // alert (mafia-re 2a0d9f5 game/mission/C_program.cpp:1293-1306).
+                if let Some(default) = third_default.filter(|_| opcode != 139 || params.count == 2)
+                {
                     p.values[2] = Some(default);
                 }
             }
         }
         // Do not publish the default before conversion of the first word, or
         // before an explicit second-word conversion that can fail or unwind.
-        if params.count == 1 {
+        if opcode == 32 {
+            p.values[params.count..].fill(Some(0));
+        } else if params.count == 1 {
             if let Some(default) = second_default {
                 p.values[1] = Some(default);
             }
@@ -167,10 +207,12 @@ fn optional_second_default(opcode: u32) -> Option<i32> {
 }
 
 /// Selectors whose DecodeParams arm admits exactly this many words:
-/// WINGMAN_SETINDICATOR (mafia-re c894500 game/mission/C_program.cpp:1307).
+/// HUMAN_CANADDWEAPON, HUMAN_ISWEAPON, HUMAN_FORCE_SETTOCAR,
+/// WINGMAN_SETINDICATOR, GETANGLEACTORTOACTOR, GET_REMOTE_FLOAT, CAR_DISABLE_UO
+/// (mafia-re 2a0d9f5 game/mission/C_program.cpp:1307-1325).
 fn exact_word_count(opcode: u32) -> Option<usize> {
     match opcode {
-        122 => Some(3),
+        60 | 62 | 106 | 122 | 212 | 227 | 387 => Some(3),
         _ => None,
     }
 }
@@ -178,15 +220,15 @@ fn exact_word_count(opcode: u32) -> Option<usize> {
 fn optional_third_default(opcode: u32) -> Option<i32> {
     match opcode {
         113 => Some(-1),
+        139 => Some(0),
         _ => None,
     }
 }
 
-pub const REMAINING_OPCODE_IDS: [u32; 84] = [
-    5, 21, 22, 29, 32, 49, 53, 54, 60, 62, 72, 76, 77, 82, 83, 86, 87, 88, 90, 96, 106, 111, 113,
-    116, 122, 126, 128, 129, 130, 139, 141, 142, 144, 148, 153, 155, 171, 199, 205, 208, 212, 218,
-    219, 222, 227, 228, 229, 230, 231, 232, 234, 237, 261, 263, 273, 274, 275, 282, 283, 284, 289,
-    291, 295, 297, 298, 305, 320, 322, 323, 326, 338, 342, 345, 349, 356, 358, 363, 373, 377, 380,
+pub const REMAINING_OPCODE_IDS: [u32; 64] = [
+    5, 29, 32, 53, 54, 60, 62, 82, 83, 86, 87, 88, 90, 106, 113, 116, 122, 126, 128, 129, 130, 139,
+    141, 142, 148, 171, 199, 208, 212, 219, 222, 227, 228, 229, 230, 231, 232, 234, 237, 263, 273,
+    274, 275, 282, 283, 284, 289, 291, 297, 298, 305, 320, 322, 323, 338, 342, 345, 349, 356, 373,
     385, 387, 390, 395,
 ];
 
@@ -200,7 +242,8 @@ mod tests {
     #[test]
     fn legacy_remaining_accepts_one_to_three_ints() {
         for opcode in REMAINING_OPCODE_IDS {
-            if optional_second_default(opcode).is_some()
+            if matches!(opcode, 32 | 86..=88)
+                || optional_second_default(opcode).is_some()
                 || optional_third_default(opcode).is_some()
                 || exact_word_count(opcode).is_some()
             {

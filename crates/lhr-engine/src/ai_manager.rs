@@ -17,10 +17,8 @@
 //! 0x531060, `ai_follow_group` 0x44b220) frees vector storage through
 //! `operator delete` (0x60fcf6) and nothing else, so dropping the typed
 //! record is the whole release. Referenced actors and frames are borrowed
-//! identities and are never released by these clears. The scalar words of
-//! the records stay unrepresented until a writer is ported; their writers
-//! (`JaChcuCislo`, `NewGroup`, `AddFollower`, the fights' `Tick`, ...) are
-//! not ported, so a live session holds every vector empty.
+//! identities and are never released by these clears. The host script action
+//! path also populates follow membership and an optional group destination.
 #![forbid(unsafe_code)]
 
 use crate::ai_driver_tick::AiFreeActorStore;
@@ -45,10 +43,11 @@ pub struct AiAnimItem {
     pub frame: FrameKey,
 }
 
-/// One `ai_police_action` (0x6c bytes): only the `members` vector at +0x18
-/// that its destructor (GAME 0x538c30) frees, holding borrowed actors.
+/// The borrowed suspect and members of one `ai_police_action` for VLVP
+/// (mafia-re 2a0d9f5 game/ai/jp_ai_prislusnici.cpp:1522-1535).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AiPoliceAction {
+    pub suspect: Option<ActorReferenceId>,
     pub members: Vec<ActorReferenceId>,
 }
 
@@ -59,7 +58,9 @@ pub struct AiPoliceNastenka {
     /// +0x0 (base `ai_animitem_manager::items`).
     items: Vec<AiAnimItem>,
     /// +0x10.
-    actions: Vec<AiPoliceAction>,
+    actions: Vec<crate::police_bulletin::PoliceAction>,
+    /// Assigned host patrols use vehicle and officer models as witnesses.
+    pub(crate) patrol_action: Option<crate::police_state::forced_arrest::PatrolAction>,
     /// +0x20, the next action number (`JaChcuCislo`'s; sign unproven).
     next_id: u32,
     /// +0x24 (`Tick` counts it down unsigned to 0).
@@ -84,6 +85,7 @@ impl AiPoliceNastenka {
     /// `JMP 0x53d9c0` ([`AiPoliceNastenka::init_items`]).
     pub fn zacatek_smeny(&mut self) {
         self.actions.clear();
+        self.patrol_action = None;
         self.next_id = 0;
         self.unknown_24 = POLICE_SHIFT_START_UNKNOWN_24;
         self.on_duty = 0;
@@ -105,20 +107,71 @@ impl AiPoliceNastenka {
         &self.items
     }
 
-    pub fn actions(&self) -> &[AiPoliceAction] {
+    pub fn actions(&self) -> &[crate::police_bulletin::PoliceAction] {
         &self.actions
+    }
+
+    pub(crate) fn actions_mut(&mut self) -> &mut Vec<crate::police_bulletin::PoliceAction> {
+        &mut self.actions
+    }
+
+    /// An identified vehicle is shared by all actions for this suspect.
+    /// Personal sighting times belong to the witnesses alone.
+    /// mafia-re 2a0d9f5 game/ai/jp_ai_prislusnici.cpp:1495-1535.
+    pub(crate) fn note_suspect_vehicle(
+        &mut self,
+        suspect: ActorReferenceId,
+        car: Option<ActorReferenceId>,
+    ) {
+        for action in self
+            .actions
+            .iter_mut()
+            .filter(|a| a.suspect == Some(suspect))
+        {
+            action.suspect_car = crate::police_bulletin::SuspectVehicle::Known(car);
+            action.on_foot |= car.is_none();
+        }
+        if let Some(patrol) = self.patrol_action.as_mut().filter(|p| p.suspect == suspect) {
+            patrol.note_suspect_vehicle(car);
+        }
+    }
+
+    /// mafia-re 2a0d9f5 game/ai/jp_ai_prislusnici.cpp:1042-1045.
+    pub(crate) fn allocate_action_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id = id.wrapping_add(1);
+        id
     }
 
     pub fn next_id(&self) -> u32 {
         self.next_id
     }
 
-    pub fn unknown_24(&self) -> u32 {
+    /// Unsigned countdown checked by CHANGE_MISSION. See mafia-re 2a0d9f5
+    /// game/ai/jp_ai_prislusnici.cpp:1313 and game/mission/C_program.cpp:3795.
+    pub fn player_caught_time(&self) -> u32 {
         self.unknown_24
+    }
+
+    /// Countdown at the end of ai_police_nastenka::Tick, after actions.
+    /// Only the separate caught notification caps the timer at 12 seconds.
+    /// mafia-re 2a0d9f5 game/ai/jp_ai_prislusnici.cpp:1300-1315,1375-1380.
+    pub(crate) fn tick_player_caught_time(&mut self, elapsed_ms: u32) {
+        self.unknown_24 = self.unknown_24.saturating_sub(elapsed_ms);
+    }
+
+    pub fn unknown_24(&self) -> u32 {
+        self.player_caught_time()
     }
 
     pub fn speed_factor(&self) -> f32 {
         self.speed_factor
+    }
+
+    /// POLICE_SPEED_FACTOR writes the current shift's board (mafia-re
+    /// 2a0d9f5 game/mission/C_program.cpp:8350-8364).
+    pub(crate) fn set_speed_factor(&mut self, factor: f32) {
+        self.speed_factor = factor.clamp(0.0, 1.0);
     }
 
     pub fn on_duty(&self) -> u8 {
@@ -129,7 +182,7 @@ impl AiPoliceNastenka {
         self.customer
     }
 
-    /// Test staging while the board's writers stay unported.
+    /// Test staging for shift initialization.
     #[cfg(test)]
     pub(crate) fn stage(
         &mut self,
@@ -138,7 +191,14 @@ impl AiPoliceNastenka {
         customer: Option<ActorReferenceId>,
     ) {
         self.items = items;
-        self.actions = actions;
+        self.actions = actions
+            .into_iter()
+            .map(|action| crate::police_bulletin::PoliceAction {
+                suspect: action.suspect,
+                members: action.members,
+                ..Default::default()
+            })
+            .collect();
         self.next_id = 7;
         self.unknown_24 = 3;
         self.speed_factor = 0.5;
@@ -167,6 +227,7 @@ pub struct AiGroupEvent {
 /// storage frees has no other observable effect.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AiGroup {
+    pub id: u32,
     pub members: Vec<AiGroupMember>,
     pub attackers: Vec<ActorReferenceId>,
     pub events: Vec<AiGroupEvent>,
@@ -214,6 +275,35 @@ impl AiGroups {
         &self.groups
     }
 
+    /// Find a pursuing leader's group or open a new group. A duplicate
+    /// membership leaves pending events intact (mafia-re 2a0d9f5
+    /// game/ai/jp_ai_groups.cpp:27-40,238-261).
+    pub(crate) fn add_officer(
+        &mut self,
+        group: Option<u32>,
+        officer: ActorReferenceId,
+        officer_group: &mut u32,
+    ) {
+        let index = group.and_then(|id| self.groups.iter().position(|g| g.id == id));
+        let group = match index {
+            Some(index) => &mut self.groups[index],
+            None => {
+                self.last_id = self.last_id.wrapping_add(1);
+                self.groups.push(AiGroup {
+                    id: self.last_id,
+                    ..Default::default()
+                });
+                self.groups.last_mut().expect("new officer group")
+            }
+        };
+        let member = AiGroupMember { entity: officer };
+        if !group.members.contains(&member) {
+            group.members.push(member);
+            group.events.clear();
+            *officer_group = group.id;
+        }
+    }
+
     pub fn free_actors(&self) -> &AiFreeActorStore {
         &self.free_actors
     }
@@ -232,12 +322,32 @@ impl AiGroups {
     }
 }
 
-/// One `ai_follow_group` (0x38 bytes): only the `followers` vector at +0x0
-/// that its destructor (GAME 0x44b220, REA ev_f81679bd23, a folded vector
-/// destructor freeing `[this+4]`) releases.
+/// Live follow-group states relevant to Event(3). New script memberships
+/// start WithLeader. Native group Update and its drive selection remain open.
+/// mafia-re 2a0d9f5 game/ai/jp_ai_groups.h:134-141 and
+/// game/ai/jp_ai_groups.cpp:580-601,1004-1036.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AiFollowState {
+    #[default]
+    WithLeader,
+    Drive,
+    Stop,
+    Ride,
+}
+
+/// Live script follow membership and the optional vehicle destination.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AiFollowGroup {
     pub followers: Vec<ActorReferenceId>,
+    pub leader: Option<ActorReferenceId>,
+    pub state: AiFollowState,
+    pub(crate) destination_bits: Option<[u32; 3]>,
+}
+
+impl AiFollowGroup {
+    pub fn destination(&self) -> Option<[f32; 3]> {
+        self.destination_bits.map(|pos| pos.map(f32::from_bits))
+    }
 }
 
 /// `ai_follow_manager` (AIManager +0xec, 0x14 bytes).
@@ -250,6 +360,51 @@ pub struct AiFollowManager {
 }
 
 impl AiFollowManager {
+    /// Host subset of the membership effects described in
+    /// mafia-re 2a0d9f5 game/ai/jp_ai_groups.cpp:580,607. TARGET is a
+    /// destination sampled at registration, independent of the moving leader.
+    pub(crate) fn register_script_follower(
+        &mut self,
+        follower: ActorReferenceId,
+        leader: ActorReferenceId,
+        destination: Option<[f32; 3]>,
+    ) {
+        self.remove_script_follower(follower);
+        let group = match self.groups.iter().position(|g| g.leader == Some(leader)) {
+            Some(index) => &mut self.groups[index],
+            None => {
+                self.groups.push(AiFollowGroup {
+                    leader: Some(leader),
+                    ..AiFollowGroup::default()
+                });
+                self.groups.last_mut().unwrap()
+            }
+        };
+        group.followers.push(follower);
+        if let Some(pos) = destination {
+            group.destination_bits = Some(pos.map(f32::to_bits));
+        }
+    }
+
+    pub(crate) fn remove_script_follower(&mut self, follower: ActorReferenceId) {
+        self.retain_script_followers(|member, _| member != follower);
+    }
+
+    /// Actor destruction can run before the next host action tick. Check
+    /// generation-bearing membership against its actual job on that tick.
+    pub(crate) fn retain_script_followers(
+        &mut self,
+        mut keep: impl FnMut(ActorReferenceId, ActorReferenceId) -> bool,
+    ) {
+        self.groups.retain_mut(|group| {
+            let Some(leader) = group.leader else {
+                return true;
+            };
+            group.followers.retain(|&member| keep(member, leader));
+            !group.followers.is_empty()
+        });
+    }
+
     /// FUNCTION: GAME VA 0x532da0, RVA 0x132da0 (`ai_follow_manager::Init`,
     /// mafia-re game/ai/jp_ai_groups.cpp:337-342). REA ev_727dc08d05,
     /// Ghidra body 0x532da0..0x532e29 (138 bytes): `check_time = 0` (stored
@@ -262,6 +417,26 @@ impl AiFollowManager {
 
     pub fn groups(&self) -> &[AiFollowGroup] {
         &self.groups
+    }
+
+    /// ai_follow_manager::Event(3), Game.exe RVA 0x1332e0. Consult the
+    /// leader's current vehicle. The first matching car ends the search
+    /// even if it had already left the chase manager.
+    pub(crate) fn release_follower_drive(
+        &mut self,
+        follower: ActorReferenceId,
+        mut release: impl FnMut(ActorReferenceId) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        for group in &mut self.groups {
+            if matches!(group.state, AiFollowState::Drive | AiFollowState::Stop)
+                && group.followers.contains(&follower)
+                && release(group.leader.ok_or("driving follow group has no leader")?)?
+            {
+                group.state = AiFollowState::Ride;
+                break;
+            }
+        }
+        Ok(())
     }
 
     pub fn check_time(&self) -> u32 {
@@ -376,6 +551,7 @@ mod tests {
         board.stage(
             vec![AiAnimItem { frame }],
             vec![AiPoliceAction {
+                suspect: None,
                 members: vec![actor(1), actor(2)],
             }],
             Some(actor(3)),
@@ -411,6 +587,7 @@ mod tests {
         let mut groups = AiGroups::default();
         groups.stage(
             vec![AiGroup {
+                id: 3,
                 members: vec![AiGroupMember { entity: actor(4) }],
                 attackers: vec![actor(5)],
                 events: vec![AiGroupEvent {
@@ -437,6 +614,7 @@ mod tests {
         follow.stage(
             vec![AiFollowGroup {
                 followers: vec![actor(1)],
+                ..AiFollowGroup::default()
             }],
             500,
         );

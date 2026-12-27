@@ -628,6 +628,7 @@ fn check_freeride_traffic_setup(freeride_enabled: Option<u32>) {
     let profile = freeride_enabled.map(|freeride_enabled| FreerideProfile {
         freeride_enabled,
         race_cars: 0x35,
+        freeride_cars: 0x400,
     });
     let mut steal_cars = 0x5a;
     let seeded_ratios = TrafficGeneratorRatios {
@@ -1615,6 +1616,7 @@ fn lookup_world_maps_type_mismatch_silently_and_propagates_stale() {
     let mut scene = crate::script_scheduler::FrameReferenceId::from_existing(1);
     let mut diagnostic = NoopDiagnostic;
     let mut lookup = MissionLookupWorld {
+        inventory_definitions: None,
         world: &mut world,
         arena: &mut arena,
         scene: &mut scene,
@@ -1628,7 +1630,8 @@ fn lookup_world_maps_type_mismatch_silently_and_propagates_stale() {
     };
     // A detector is not human: the native type-break maps to a silent
     // no-op success, while act-state writes land.
-    assert_eq!(lookup.human_add_weapon(detector, 9, 7, 100), Ok(()));
+    assert!(lookup.human_inventory(detector).unwrap().is_none());
+    assert_eq!(lookup.car_energy(detector), Ok(None));
     let mut changed = false;
     lookup
         .set_actor_act_state(detector, 1, Some(&mut changed))
@@ -1637,6 +1640,10 @@ fn lookup_world_maps_type_mismatch_silently_and_propagates_stale() {
     assert!(changed);
     // Entity state round-trips through the same live owner.
     let stale = crate::script_scheduler::ActorReferenceId::from_existing(999);
+    assert_eq!(
+        lookup.car_energy(stale),
+        Err(crate::script_lookup::LookupError::StaleActor(stale))
+    );
     assert!(lookup.load_entity_process_state(Some(detector)).is_err());
     assert!(lookup
         .store_entity_process_state(
@@ -1653,8 +1660,8 @@ fn lookup_world_maps_type_mismatch_silently_and_propagates_stale() {
         Err(crate::script_lookup::LookupError::Backend(_))
     ));
     assert!(matches!(
-        lookup.human_add_weapon(stale, 0, 0, 0),
-        Err(crate::script_lookup::LookupError::Backend(_))
+        lookup.human_inventory(stale),
+        Err(crate::script_lookup::LookupError::StaleActor(id)) if id == stale
     ));
 }
 
@@ -2298,7 +2305,7 @@ fn tick_detector_programs_steps_owned_live_state_through_context() {
 }
 
 #[test]
-fn detector_erase_colls_succeeds_vacuously_while_create_stays_unavailable() {
+fn detector_collision_calls_without_session_can_only_erase_empty_storage() {
     use super::MissionLookupWorld;
     use crate::actor_world::{
         ActorAllocationBackend, ActorCollectionBackend, ActorSource, ActorStorageId, ActorWorld,
@@ -2395,6 +2402,7 @@ fn detector_erase_colls_succeeds_vacuously_while_create_stays_unavailable() {
     let mut scene = crate::script_scheduler::FrameReferenceId::from_existing(1);
     let mut diagnostic = NoopDiagnostic;
     let mut lookup = MissionLookupWorld {
+        inventory_definitions: None,
         world: &mut world,
         arena: &mut arena,
         scene: &mut scene,
@@ -2408,14 +2416,14 @@ fn detector_erase_colls_succeeds_vacuously_while_create_stays_unavailable() {
     };
     // Empty registry: native EraseColls over num_colls == 0 / NULL arrays is
     // a no-op success, so the live erase succeeds vacuously here.
-    assert_eq!(lookup.detector_erase_colls(detector), Ok(()));
-    // Create paths are native STUBs (GAME 0x4330b0 / 0x433b80): still loud.
+    assert_eq!(lookup.detector_erase_colls(detector, None), Ok(()));
+    // This standalone lookup has no game collision or interaction owner.
     assert_eq!(
-        lookup.detector_create_colls(detector, false),
+        lookup.detector_create_colls(detector, false, None),
         Err(LookupError::UnsupportedWorldBackend)
     );
     assert_eq!(
-        lookup.detector_create_colls(detector, true),
+        lookup.detector_create_colls(detector, true, None),
         Err(LookupError::UnsupportedWorldBackend)
     );
     assert_eq!(
@@ -2424,11 +2432,11 @@ fn detector_erase_colls_succeeds_vacuously_while_create_stays_unavailable() {
     );
     // Stale owners never clear: the live-detector validation reports.
     let stale = crate::script_scheduler::ActorReferenceId::from_existing(999);
-    assert!(lookup.detector_erase_colls(stale).is_err());
+    assert!(lookup.detector_erase_colls(stale, None).is_err());
 }
 
 #[test]
-fn frame_switch_applies_arena_store_and_defers_sound_frames() {
+fn frame_switch_applies_arena_store_and_rejects_unbound_sound_frames() {
     use super::MissionLookupWorld;
     use crate::actor_world::{ActorStorageId, ActorWorld, SourceBacking};
     use crate::model_loading::ModelArena;
@@ -2462,6 +2470,7 @@ fn frame_switch_applies_arena_store_and_defers_sound_frames() {
     let mut scene = crate::script_scheduler::FrameReferenceId::from_existing(1);
     let mut diagnostic = NoopDiagnostic;
     let mut lookup = MissionLookupWorld {
+        inventory_definitions: None,
         world: &mut world,
         arena: &mut arena,
         scene: &mut scene,
@@ -2491,15 +2500,12 @@ fn frame_switch_applies_arena_store_and_defers_sound_frames() {
         })
     );
     assert_eq!(lookup.arena.state(model.root()).unwrap().flags & 1, 1);
-    // Sound frames take the deferred device switch: no arena store runs.
+    // A bare frame has no mixer voice. Reject it before the arena store.
     let before = lookup.arena.state(sound).unwrap().flags;
-    assert_eq!(
+    assert!(matches!(
         lookup.set_frame_on(sound_ref, true),
-        Ok(FrameSetOnOutcome {
-            core_applied: false,
-            device_effects_deferred: true,
-        })
-    );
+        Err(crate::script_lookup::LookupError::Backend(why)) if why.contains("FRM_SETON")
+    ));
     assert_eq!(lookup.arena.state(sound).unwrap().flags, before);
     // Stale references never reach the arena.
     let stale = crate::script_scheduler::FrameReferenceId::from_existing(999);

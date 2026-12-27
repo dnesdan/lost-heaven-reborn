@@ -1,0 +1,132 @@
+//! A fired round keeps its original weapon parameters through the actor pass.
+#![forbid(unsafe_code)]
+
+use super::{
+    city_tick, destruction::PlayerGunshot, detector_hit::DynamicImpact, human_damage,
+    human_target::Attack, ActorReferenceId, MissionLoadSession, CHAPTER_ENEMY_TARGET_ID_BASE,
+    PEDESTRIAN_TARGET_ID_BASE,
+};
+use crate::combat_gameplay::CombatTickOutput;
+use crate::native_precision::Pc24PrecisionState;
+
+pub(super) struct PlayerRound {
+    pub shot: PlayerGunshot,
+    pub player_actor: Option<ActorReferenceId>,
+    pub player_pos: [f32; 3],
+    pub aim_yaw: f32,
+    pub active_slot: usize,
+    pub weapon_slot: usize,
+    pub base_damage: f32,
+    pub close_range: bool,
+}
+
+impl MissionLoadSession {
+    // TickShoot delivers Hit after AI. GAME 0x5a5604, 0x5a5735, 0x5a5a47
+    // and 0x5a6370 (mafia-re 2a0d9f5 game/mission/game.cpp:1987-2111, 82.37%,
+    // REA ev_672ad5a2d74228021870afd4ef5057958d06edf96b7bced006648e57770d987e).
+    // Ammo, recoil, cooldown and the penetration draw belong to the initial
+    // firing step. Resolve the entire outstanding segment once, at live poses.
+    pub(super) fn commit_pending_shot(&mut self, mut round: PlayerRound) -> Result<(), String> {
+        Pc24PrecisionState::run_owner(
+            self,
+            |session| &mut session.precision,
+            |session| {
+                let impact = session.refresh_player_gunshot(&mut round.shot)?;
+                let mut out = CombatTickOutput {
+                    shot_fired: true,
+                    ..Default::default()
+                };
+                if let Some(index) = round.shot.target_index {
+                    let state = &mut session.gameplay_tick;
+                    state.combat.resolve_weapon_hit(
+                        [round.player_pos[0], round.player_pos[2]],
+                        round.aim_yaw,
+                        round.active_slot,
+                        std::slice::from_mut(&mut state.combat_targets[index]),
+                        &mut out,
+                    );
+                }
+                session.finish_player_shot(round, impact, &mut out)?;
+                session.present_combat_hit(&out);
+                Ok(())
+            },
+        )
+    }
+
+    pub(super) fn finish_player_shot(
+        &mut self,
+        round: PlayerRound,
+        impact: Option<DynamicImpact>,
+        out: &mut CombatTickOutput,
+    ) -> Result<(), String> {
+        let shot = round.shot;
+        let mut human_hit = false;
+        if let Some(hit) = impact {
+            self.deliver_dynamic_impact(
+                hit,
+                Attack::Bullet,
+                shot.aim_dir,
+                shot.end,
+                round.base_damage,
+            )?;
+        } else if let Some(contact) = shot.human {
+            human_hit = self.commit_player_hit(
+                round.player_actor.ok_or("lost player during shot")?,
+                contact,
+                human_damage::MissionHumanHit::Shot {
+                    power: round.base_damage,
+                    part: contact.part,
+                    close_range: round.close_range,
+                },
+            )?;
+        } else if shot.chapter.is_some() {
+            let _ = self.apply_aimed_chapter_hit(
+                round.player_pos,
+                round.weapon_slot,
+                round.base_damage,
+                shot.chapter,
+                out,
+            );
+        } else if shot.target_index.is_some() {
+            let _ = self.reconcile_standalone_hostile_hit(round.player_pos, out);
+        }
+        let fx = &mut self.gameplay_tick.ballistics_fx;
+        fx.spawn_gunshot_world(
+            round.active_slot,
+            human_hit || out.hit_target_id.is_some(),
+            Some(shot.muzzle),
+            Some(shot.aim_dir),
+            Some(shot.end),
+        );
+        // Pin only the primary bullet to its measured hit, leaving pellet spread.
+        if let Some(primary) = fx.tracers.last_mut() {
+            primary.world_end = Some(shot.end);
+        }
+        // A confirmed dynamic hit owns its response. Do not shatter a
+        // different window, launch a nearby prop or puncture a tyre on
+        // the other side of the measured surface by proximity.
+        if impact.is_none() {
+            self.handle_gunfire_vehicle_and_glass_hits(&shot, round.active_slot)?;
+            let mut city_state = std::mem::take(&mut self.gameplay_tick.city_tick);
+            city_tick::apply_ambient_impact(self, &mut city_state, shot.end, 1.8, 7.0);
+            self.gameplay_tick.city_tick = city_state;
+        }
+        Ok(())
+    }
+
+    pub(super) fn present_combat_hit(&mut self, out: &CombatTickOutput) {
+        if let Some(target_id) = out.hit_target_id {
+            self.gameplay_tick.crosshair_hit_flash_ms = 220;
+            if (PEDESTRIAN_TARGET_ID_BASE..CHAPTER_ENEMY_TARGET_ID_BASE).contains(&target_id) {
+                let mut city_state = std::mem::take(&mut self.gameplay_tick.city_tick);
+                city_tick::trigger_pedestrian_combat_reaction(
+                    self,
+                    &mut city_state,
+                    target_id - PEDESTRIAN_TARGET_ID_BASE,
+                    out.enemy_defeated,
+                );
+                self.gameplay_tick.city_tick = city_state;
+            }
+        }
+    }
+}

@@ -105,296 +105,53 @@ impl HumanAnimationMachine {
     pub fn playback(&self) -> Option<&HumanAnimationPlayback> {
         self.playback.as_ref()
     }
+    pub(crate) fn playback_mut(&mut self) -> Option<&mut HumanAnimationPlayback> {
+        self.playback.as_mut()
+    }
+
+    /// The animation library uses opaque selectors for its three target
+    /// kinds. Resolve actors and frames through the typed bindings above,
+    /// never reconstruct a reference from one of those selectors.
+    pub(crate) fn bind_model(&mut self, model: Option<FrameReferenceId>) {
+        self.model = model;
+        self.playback = Some(crate::animation_blending::init_actor_machine(
+            self.owner.map(ActorReferenceId::identity),
+            model.map(FrameReferenceId::identity),
+        ));
+    }
     /// Actual PC4aabe0 is RET. It does not implicitly execute StopAnims,
     /// GameDone, Reset, reference release or model destruction.
     pub(crate) fn destruct(&mut self) {}
 }
 
-/// Actual PS2 S_GameItem correspondence; the PC constructor clears four DWORDs.
-/// These are uninterpreted representation bits, not guessed item properties.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct HumanInventoryItem {
-    bits: [u32; 4],
-}
-impl HumanInventoryItem {
-    pub(crate) fn construct() -> Self {
-        Self { bits: [0; 4] }
-    }
+#[path = "human_actor/car_entry.rs"]
+mod car_entry;
+#[path = "human_actor/inventory.rs"]
+mod inventory;
+pub use inventory::HumanInventorySeed;
+#[path = "human_actor/motion_notes.rs"]
+pub(crate) mod motion_notes;
 
-    /// Provisional weapon record from an ADDWEAPON command, following the
-    /// evidenced upstream field order (id, loaded, spare) with a zeroed tail:
-    /// S_GameItem carries ushort id plus pad at +0x0, ints at +0x4/+0x8 and a
-    /// pointer at +0xc from a memset-0 constructor. The u16 id mirrors the
-    /// native `(ushort)` conversion at the command site (padding stays zero).
-    /// Slot-placement and capacity rules, ChangeWeaponModel and WeaponChoose
-    /// stay open; no shipped MISE01 line reads these records back.
-    pub(crate) fn from_weapon_parts(id: u16, loaded: i32, spare: i32) -> Self {
-        Self {
-            bits: [u32::from(id), loaded as u32, spare as u32, 0],
-        }
-    }
-    pub fn representation_bits(&self) -> &[u32; 4] {
-        &self.bits
-    }
-    /// Item-table index (mafia-re 113b5b6 game/actors/g_inventory.h:16:
-    /// ushort id at +0x0; stored widened, the low 16 bits carry the value).
-    pub fn item_id(&self) -> u16 {
-        self.bits[0] as u16
-    }
-    /// Magazine-out latch (mafia-re c894500 game/actors/g_inventory.h:17:
-    /// ushort clip_out at +0x2, stored in the high 16 bits of word 0).
-    pub fn clip_out(&self) -> u16 {
-        (self.bits[0] >> 16) as u16
-    }
-    /// Set the magazine-out latch at +0x2 without modifying the item id.
-    pub fn set_clip_out(&mut self, clip_out: u16) {
-        self.bits[0] = (self.bits[0] & 0xffff) | (u32::from(clip_out) << 16);
-    }
-    /// Loaded ammunition (mafia-re 113b5b6 game/actors/g_inventory.h:22:
-    /// int ammo_loaded at +0x4).
-    pub fn ammo_loaded(&self) -> i32 {
-        self.bits[1] as i32
-    }
-    /// Reserve ammunition (mafia-re 113b5b6 game/actors/g_inventory.h:23:
-    /// int ammo_spare at +0x8).
-    pub fn ammo_spare(&self) -> i32 {
-        self.bits[2] as i32
-    }
-    /// Test/host setter for the ammunition words (the table-clamp writer is
-    /// the truncate core; the using-object word stays untouched).
-    pub fn set_ammo(&mut self, loaded: i32, spare: i32) {
-        self.bits[1] = loaded as u32;
-        self.bits[2] = spare as u32;
+/// One S_GameItem representation for the human and G_Inventory.
+pub type HumanInventoryItem = crate::inventory_system::GameItem;
+impl HumanInventoryItem {
+    /// Game.exe RVA 0x7aed0, mafia-re 2a0d9f5 game/actors/g_inventory.h:29.
+    pub(crate) fn construct() -> Self {
+        Self::default()
     }
 }
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HumanInventorySeed {
-    /// An untouched native temporary is copied into the allocator tag.
-    pub allocator_tag: u8,
-}
-/// One genuine empty inventory/vector owner. No API populates these collections
-/// before the inventory's gameplay operations have their own closed contracts.
+
 #[derive(Debug)]
 pub struct HumanInventory {
     allocator_tag: u8,
-    items: Vec<HumanInventoryItem>,
-    cycle_state: u32,
-    cycle_words: [u32; 2],
-    cycle_mask: u32,
-    first_parameters: [u32; 4],
-    first_slots: [HumanInventoryItem; 5],
-    second_parameters: [u32; 4],
-    second_slots: [HumanInventoryItem; 4],
-    last_parameters: [u32; 4],
-    cycle_flag: u8,
-    /// Marker-only staging of the carried weapons the truncate core clamps
-    /// (mafia-re 113b5b6 game/actors/g_inventory.h:142-144: right_hand 0x20,
-    /// pockets[INVENTORY_POCKETS] 0x30, big_weapon 0x80). G_Inventory
-    /// Select/Holster/Insert/SetInCar placement plus the gameItemTable owner
-    /// stay DEFERRED; the truncate caller supplies the table maxima per id.
-    right_hand: HumanInventoryItem,
-    big_weapon: HumanInventoryItem,
-    pockets: [HumanInventoryItem; INVENTORY_POCKETS],
+    system: crate::inventory_system::InventorySystem,
+    pending_script_drops: Vec<HumanInventoryItem>,
 }
 impl HumanInventory {
-    pub(crate) fn construct(seed: HumanInventorySeed) -> Self {
-        let mut inventory = Self {
-            allocator_tag: seed.allocator_tag,
-            items: Vec::new(),
-            cycle_state: 0,
-            cycle_words: [0; 2],
-            cycle_mask: 0,
-            first_parameters: [0; 4],
-            first_slots: [HumanInventoryItem::construct(); 5],
-            second_parameters: [0; 4],
-            second_slots: [HumanInventoryItem::construct(); 4],
-            last_parameters: [0; 4],
-            cycle_flag: 0,
-            right_hand: HumanInventoryItem::construct(),
-            big_weapon: HumanInventoryItem::construct(),
-            pockets: [HumanInventoryItem::construct(); INVENTORY_POCKETS],
-        };
-        inventory.reset();
-        inventory
-    }
-    /// PC47b020: reset the aggregate and vector end, preserving allocation and
-    /// allocator tag. Construction reaches this with a genuinely empty vector.
+    /// Game.exe RVA 0x7b020. Clearing the live slots leaves the allocator tag intact.
     fn reset(&mut self) {
-        self.cycle_state = 1;
-        self.cycle_words = [0; 2];
-        self.cycle_mask = 0x00ff_ffff;
-        self.first_parameters = [0; 4];
-        self.first_slots = [HumanInventoryItem::construct(); 5];
-        self.second_parameters = [0; 4];
-        self.second_slots = [HumanInventoryItem::construct(); 4];
-        self.last_parameters = [0; 4];
-        self.items.clear();
-        self.cycle_flag = 0;
-        self.right_hand = HumanInventoryItem::construct();
-        self.big_weapon = HumanInventoryItem::construct();
-        self.pockets = [HumanInventoryItem::construct(); INVENTORY_POCKETS];
-    }
-    /// GAME 0x47b020 (RVA 0x7b020) `G_Inventory::Clear` (mafia-re c894500
-    /// `game/actors/g_inventory.h:172-185`): reset all inventory slots,
-    /// `can_have_big_weapon = 1`, `in_car = 0`, `num_items = 0`,
-    /// `cycle_id = 0xffffff`, `messages = false`, and clear the cycle vector.
-    pub fn reset_for_game_init(&mut self) {
-        self.reset();
-    }
-    /// GAME 0x609920 (RVA 0x209920) `G_Inventory::SetCanHaveBigWeapon(true, NULL)`
-    /// (mafia-re c894500 `game/ui/g_loadsave.cpp:1842-1851`): allow carrying a
-    /// big weapon (`can_have_big_weapon = 1`; the `true` path never drops).
-    pub fn set_can_have_big_weapon_true(&mut self) {
-        self.cycle_state = 1;
-    }
-    /// Set `can_have_big_weapon` (+0x0) to `enabled` (`1` or `0`), used by
-    /// `CMD_HUMAN_SET8SLOT` (`99`).
-    pub fn set_can_have_big_weapon(&mut self, enabled: bool) {
-        self.cycle_state = u32::from(enabled);
-    }
-    /// Whether `can_have_big_weapon` (+0x0) is enabled.
-    pub fn can_have_big_weapon(&self) -> bool {
-        self.cycle_state != 0
-    }
-    /// GAME 0x607b80 (RVA 0x207b80) `G_Inventory::GetWeaponInRightHand`
-    /// (mafia-re c894500 `game/ui/g_loadsave.cpp:1271-1276`): returns the
-    /// `gameItemTable` index for `right_hand.id` when `< num_game_items`,
-    /// otherwise `0` (`&gameItemTable[0]`).
-    pub fn get_weapon_in_right_hand(&self, num_game_items: usize) -> usize {
-        let id = usize::from(self.right_hand.item_id());
-        if id < num_game_items {
-            id
-        } else {
-            0
-        }
-    }
-    /// GAME 0x607bb0 (RVA 0x207bb0) `G_Inventory::GetWeaponInLeftHand`
-    /// (mafia-re c894500 `game/ui/g_loadsave.cpp:1279-1282`): always returns
-    /// `0` (`&gameItemTable[0]`).
-    pub fn get_weapon_in_left_hand(&self) -> usize {
-        0
-    }
-    /// GAME 0x609d20 (RVA 0x209d20) `G_Inventory::GetAmmo` (mafia-re c894500
-    /// `game/ui/g_loadsave.cpp:1898-1911`): returns `(loaded, spare)` for the
-    /// right-hand weapon, or `(0, 0)` when `right_hand.id == 0`.
-    pub fn get_ammo(&self) -> (u32, i32) {
-        if self.right_hand.item_id() == 0 {
-            (0, 0)
-        } else {
-            (
-                self.right_hand.ammo_loaded() as u32,
-                self.right_hand.ammo_spare(),
-            )
-        }
-    }
-    /// `G_Inventory::SetMessages(bool)` (mafia-re c894500
-    /// `game/actors/g_inventory.h:225-228`, byte +0xe0): enable/disable
-    /// HUD inventory console messages (enabled by `C_player::GameInit`).
-    pub fn set_messages(&mut self, enabled: bool) {
-        self.cycle_flag = u8::from(enabled);
-    }
-    /// Whether inventory console messages (+0xe0) are enabled.
-    pub fn messages(&self) -> bool {
-        self.cycle_flag != 0
-    }
-    pub fn allocator_tag(&self) -> u8 {
-        self.allocator_tag
-    }
-    pub fn items(&self) -> &[HumanInventoryItem] {
-        &self.items
-    }
-    /// Push a weapon record without slot-placement rules: capacity checks,
-    /// slot assignment, ChangeWeaponModel and WeaponChoose stay open.
-    pub(crate) fn push_weapon(&mut self, item: HumanInventoryItem) {
-        self.items.push(item);
-    }
-    pub fn cycle_state(&self) -> u32 {
-        self.cycle_state
-    }
-    pub fn cycle_words(&self) -> &[u32; 2] {
-        &self.cycle_words
-    }
-    pub fn cycle_mask(&self) -> u32 {
-        self.cycle_mask
-    }
-    pub fn cycle_flag(&self) -> u8 {
-        self.cycle_flag
-    }
-    pub fn slots(&self) -> (&[HumanInventoryItem; 5], &[HumanInventoryItem; 4]) {
-        (&self.first_slots, &self.second_slots)
-    }
-    pub fn parameter_records(&self) -> [&[u32; 4]; 3] {
-        [
-            &self.first_parameters,
-            &self.second_parameters,
-            &self.last_parameters,
-        ]
-    }
-    /// Carried right-hand weapon staging for the truncate core (mafia-re
-    /// 113b5b6 game/actors/g_inventory.h:142: right_hand 0x20).
-    pub fn right_hand(&self) -> &HumanInventoryItem {
-        &self.right_hand
-    }
-    /// Carried big-weapon staging for the truncate core (mafia-re 113b5b6
-    /// game/actors/g_inventory.h:144: big_weapon 0x80).
-    pub fn big_weapon(&self) -> &HumanInventoryItem {
-        &self.big_weapon
-    }
-    /// Carried pocket-weapon staging for the truncate core (mafia-re 113b5b6
-    /// game/actors/g_inventory.h:143: pockets[INVENTORY_POCKETS] 0x30).
-    pub fn pockets(&self) -> &[HumanInventoryItem; INVENTORY_POCKETS] {
-        &self.pockets
-    }
-    /// Test/host setter for the right-hand staging (placement writers stay
-    /// DEFERRED).
-    pub fn set_right_hand(&mut self, item: HumanInventoryItem) {
-        self.right_hand = item;
-    }
-    /// Mutable right-hand item staging (used by `StartWeaponEffect` to latch
-    /// `clip_out = 1`).
-    pub fn right_hand_mut(&mut self) -> &mut HumanInventoryItem {
-        &mut self.right_hand
-    }
-    /// Test/host setter for the big-weapon staging (placement writers stay
-    /// DEFERRED).
-    pub fn set_big_weapon(&mut self, item: HumanInventoryItem) {
-        self.big_weapon = item;
-    }
-    /// Mutable pocket staging for the truncate core and test/host setup.
-    pub fn pocket_mut(&mut self, index: usize) -> &mut HumanInventoryItem {
-        &mut self.pockets[index]
-    }
-    /// GAME 0x57f9a0 (RVA 0x17f9a0) C_human::InventoryTruncate (mafia-re
-    /// 113b5b6 game/actors/C_human.cpp:6133-6140): clamp right_hand,
-    /// big_weapon and every pocket through the TruncateAmmo leaf
-    /// (C_human.cpp:6121-6131). `num_game_items` is `numOfGameItems` and
-    /// `ammo_limits` the `gameItemTable` (ammo_max, spare_max) lookup by id;
-    /// out-of-range ids and missing table entries are left untouched.
-    /// SCOPE: ammunition clamp only. DEFERRED with explicit markers, no new
-    /// owner here: the material-table owner, collision, tick, and every
-    /// Select/Holster/Insert/SetInCar placement writer.
-    pub fn apply_inventory_truncate(
-        &mut self,
-        num_game_items: u32,
-        ammo_limits: &dyn Fn(u16) -> Option<(u32, u32)>,
-    ) {
-        Self::truncate_slot(&mut self.right_hand, num_game_items, ammo_limits);
-        Self::truncate_slot(&mut self.big_weapon, num_game_items, ammo_limits);
-        for pocket in self.pockets.iter_mut() {
-            Self::truncate_slot(pocket, num_game_items, ammo_limits);
-        }
-    }
-    fn truncate_slot(
-        item: &mut HumanInventoryItem,
-        num_game_items: u32,
-        ammo_limits: &dyn Fn(u16) -> Option<(u32, u32)>,
-    ) {
-        let id = item.item_id();
-        if id > 1 && u32::from(id) < num_game_items {
-            if let Some((ammo_max, spare_max)) = ammo_limits(id) {
-                truncate_item_ammo(item, ammo_max, spare_max);
-            }
-        }
+        self.system.clear();
+        self.pending_script_drops.clear();
     }
 }
 
@@ -408,12 +165,8 @@ impl HumanInventory {
 /// table lookup live with the material-table owner (DEFERRED); the caller
 /// supplies the looked-up maxima. The using-object word stays untouched.
 pub(crate) fn truncate_item_ammo(item: &mut HumanInventoryItem, ammo_max: u32, spare_max: u32) {
-    if item.bits[1] > ammo_max {
-        item.bits[1] = ammo_max;
-    }
-    if item.bits[2] > spare_max {
-        item.bits[2] = spare_max;
-    }
+    item.ammo_loaded = (item.ammo_loaded as u32).min(ammo_max) as i32;
+    item.ammo_spare = (item.ammo_spare as u32).min(spare_max) as i32;
 }
 
 /// GAME 0x58d270 (RVA 0x18d270) C_human::BezZasobnikuWeaponEffect (mafia-re
@@ -569,17 +322,21 @@ pub fn replace_move_anim(
         .find(|(_, name)| name.eq_ignore_ascii_case(old_name))
     {
         let id = *id;
-        if let Some(position) = slots.iter().position(|slot| slot.id == id) {
-            slots.swap_remove(position);
-        }
-        if let Some(new_name) = new_name {
-            slots.push(MoveAnimSlot {
-                id,
-                name: new_name.to_string(),
-            });
-        }
+        replace_move_anim_by_id(slots, id, new_name);
     }
     *anim_id = 0;
+}
+
+fn replace_move_anim_by_id(slots: &mut Vec<MoveAnimSlot>, id: i32, new_name: Option<&str>) {
+    if let Some(position) = slots.iter().rposition(|slot| slot.id == id) {
+        slots.swap_remove(position);
+    }
+    if let Some(new_name) = new_name {
+        slots.push(MoveAnimSlot {
+            id,
+            name: new_name.to_owned(),
+        });
+    }
 }
 
 /// Guard verdict of the C_human::RepairWeaponPosition prefix (mafia-re 113b5b6
@@ -1070,6 +827,7 @@ pub struct HumanGameInitRuntime {
     pub shadow_frame: Option<FrameKey>,
     pub weapon_model: Option<ModelKey>,
     pub weapon_model2: Option<ModelKey>,
+    pub(crate) weapon_binding: Option<crate::weapon_models::WeaponBinding>,
     pub right_hand: Option<FrameKey>,
     pub left_hand: Option<FrameKey>,
     pub left_hand_target: Option<FrameKey>,
@@ -1186,6 +944,21 @@ pub struct HumanDeadBodyUsingObject {
     pub flags: u32,
     pub item_id: u16,
     pub ammo_loaded: u32,
+}
+
+impl HumanDeadBodyUsingObject {
+    // mafia-re 2a0d9f5 game/actors/C_human.cpp:3146-3160.
+    // The radius is already squared. Only the vertical offset is added.
+    pub(crate) fn search_at(mut back: [f32; 3]) -> Self {
+        back[1] += 0.5;
+        Self {
+            pos: back,
+            radius_sq: 0.7,
+            flags: 0,
+            item_id: GAMEITEM_SPECIAL_ACTION,
+            ammo_loaded: USING_ACTION_SEARCH_DEAD_BODY,
+        }
+    }
 }
 
 /// Collision exclusion mask skipping dynamic objects (`g_colls.h:39`).
@@ -2042,8 +1815,8 @@ pub struct DynCollUpdateSlot {
 
 /// Spawn specification emitted for each dropped item by `C_human::DropOutItems` (GAME `0x57faa0`).
 #[derive(Clone, Debug, PartialEq)]
-pub struct DroppedWeaponSpawn {
-    pub model_name: String,
+pub struct DroppedWeaponSpawn<Name = String> {
+    pub model_name: Name,
     pub pos: [f32; 3],
     pub dir: [f32; 3],
     pub scale: [f32; 3],
@@ -2728,6 +2501,30 @@ pub struct HumanCutsceneTck {
 }
 
 impl HumanCutsceneTck {
+    fn sample(&self, tck_time: u32, zero_origin_shortcut: bool) -> ([f32; 3], Option<[f32; 3]>) {
+        HumanPlaybackTrack {
+            length: self.length,
+            key_time: self.key_time,
+            positions: &self.positions,
+            directions: &self.directions,
+            has_directions: self.has_directions,
+        }
+        .sample(tck_time, zero_origin_shortcut)
+    }
+}
+
+/// One recorder-owned trajectory, borrowed for a single PlayStep. Advancing
+/// a model must not copy all of the .tck keys on every frame.
+#[derive(Clone, Copy)]
+pub struct HumanPlaybackTrack<'a> {
+    pub length: u32,
+    pub key_time: u32,
+    pub positions: &'a [[f32; 3]],
+    pub directions: &'a [[f32; 3]],
+    pub has_directions: bool,
+}
+
+impl HumanPlaybackTrack<'_> {
     /// Sample `(offset, optional_dir)` safely at `tck_time`, guarding `key_time == 0`
     /// and out-of-bounds indices.
     fn sample(&self, tck_time: u32, zero_origin_shortcut: bool) -> ([f32; 3], Option<[f32; 3]>) {
@@ -2822,8 +2619,9 @@ pub trait HumanRecordKeyBackend {
 /// Backend for `C_human::PlayRecord` (GAME `0x56b670`).
 pub trait HumanPlayRecordBackend {
     fn anim_machine_reset(&mut self);
-    fn call_person_anim(&mut self, start: f32, stance: bool, once: bool);
-    fn cutscene_get_anim_by_index(&self, index: usize) -> Option<HumanCutsceneAnim>;
+    fn call_person_anim(&mut self, human: &mut HumanState, start: f32, stance: bool, once: bool);
+    /// Return the animation set id and whether its trajectory is non-empty.
+    fn cutscene_binding(&self, index: usize) -> Option<(u32, bool)>;
     fn model_set_animation(&mut self, anim_set_id: u32, channel: u32, blend: f32, looping: bool);
     fn model_set_anim_time(&mut self, channel: u32, time_ms: u32);
     fn model_clear_base_interpolators(&mut self, other_channel: u32);
@@ -2832,15 +2630,15 @@ pub trait HumanPlayRecordBackend {
 /// Backend for `C_human::PlayStep` (GAME `0x56b8d0`).
 pub trait HumanPlayStepBackend {
     fn cutscene_scaled_time(&self) -> i32;
-    fn call_person_anim(&mut self, start: f32, stance: bool, once: bool);
-    fn cutscene_get_anim_by_index(&self, index: usize) -> Option<HumanCutsceneAnim>;
+    fn call_person_anim(&mut self, human: &mut HumanState, start: f32, stance: bool, once: bool);
+    fn cutscene_track(&self, index: usize) -> Option<HumanPlaybackTrack<'_>>;
     fn model_stop_animation(&mut self, channel: u32);
     fn model_set_anim_blend(&mut self, channel: u32, blend: f32);
-    fn model_tick(&mut self, dt_ms: i32);
+    fn model_tick(&mut self, human: &mut HumanState, dt_ms: i32);
     fn model_update(&mut self);
     fn frame_set_pos_rot_update(&mut self, pos: [f32; 3], rot: [f32; 4]);
-    fn frame_world_pos(&self) -> [f32; 3];
-    fn base_frame_world_pos(&self) -> Option<[f32; 3]>;
+    fn frame_world_pos(&mut self) -> [f32; 3];
+    fn base_frame_world_pos(&mut self) -> Option<[f32; 3]>;
     fn scene_set_frame_sector_pos(&mut self, pos: [f32; 3]);
 }
 
@@ -3772,7 +3570,7 @@ pub const ANIM_ENM_ROH_DREP_FIRE02_T: i32 = 0x5c;
 /// Pocket count the truncate core iterates (mafia-re 113b5b6
 /// game/actors/g_inventory.h:41 INVENTORY_POCKETS 5, iterated at
 /// game/actors/C_human.cpp:6138).
-pub const INVENTORY_POCKETS: usize = 5;
+pub const INVENTORY_POCKETS: usize = crate::inventory_system::INVENTORY_POCKETS;
 /// Bloody-footprint track texture index (mafia-re 113b5b6
 /// game/mission/game.h:92-94: TRACK_TEXTURE_BFOOTPRINT 6, the
 /// C_game::track_textures index of "2bfootprint.bmp", given to the steps of
@@ -4012,7 +3810,8 @@ pub struct HumanState {
     pub(crate) base_frame: Option<FrameReferenceId>,
     pub(crate) animation_machine: HumanAnimationMachine,
     pub(crate) inventory: HumanInventory,
-    pub(crate) custom_animations: EmptyHumanCollection,
+    /// The actual slots live in runtime.move_anims alongside PersonAnim.
+    custom_animation_allocator_tag: u8,
     pub(crate) first_auxiliary: EmptyHumanCollection,
     pub(crate) second_auxiliary: EmptyHumanCollection,
     pub(crate) last_auxiliary: EmptyHumanCollection,
@@ -4412,7 +4211,7 @@ impl HumanState {
             inventory: HumanInventory::construct(HumanInventorySeed {
                 allocator_tag: seed.allocator_tag,
             }),
-            custom_animations: EmptyHumanCollection::construct(seed.allocator_tag),
+            custom_animation_allocator_tag: seed.allocator_tag,
             first_auxiliary: EmptyHumanCollection::construct(seed.allocator_tag),
             second_auxiliary: EmptyHumanCollection::construct(seed.allocator_tag),
             last_auxiliary: EmptyHumanCollection::construct(seed.allocator_tag),
@@ -4514,6 +4313,114 @@ impl HumanState {
     pub fn animation_machine(&self) -> &HumanAnimationMachine {
         &self.animation_machine
     }
+
+    pub fn custom_animation_allocator_tag(&self) -> u8 {
+        self.custom_animation_allocator_tag
+    }
+
+    /// C_human::ChangeAnim, mafia-re 2a0d9f5 game/actors/C_human.cpp:5537-5568.
+    /// PersonAnim and RecompileDeathPos both read this same override list.
+    pub(crate) fn change_anim(&mut self, primary: &[u8], secondary: &[u8]) -> Result<(), String> {
+        let entry = crate::animation_catalog::ORIGINAL_ANIMATION_CATALOG
+            .iter()
+            .find(|entry| {
+                entry
+                    .filename
+                    .is_some_and(|name| name.eq_ignore_ascii_case(primary))
+            });
+        if let Some(entry) = entry {
+            let replacement = if secondary.is_empty() {
+                None
+            } else {
+                Some(
+                    std::str::from_utf8(secondary)
+                        .map_err(|_| "ChangeAnim: replacement outside animation filename domain")?,
+                )
+            };
+            replace_move_anim_by_id(&mut self.runtime.move_anims, entry.code as i32, replacement);
+        }
+        self.anim_id = 0;
+        Ok(())
+    }
+
+    /// mafia-re 2a0d9f5 game/actors/C_human.cpp:2969-2988,9373-9391.
+    /// Consult the last matching slot before the catalog. Only the first
+    /// side marker is expanded, leaving the actor's stored name unchanged.
+    pub(crate) fn person_anim_name(
+        &self,
+        id: i32,
+        catalog: impl FnOnce(i32) -> Option<String>,
+    ) -> Option<std::borrow::Cow<'_, str>> {
+        use std::borrow::Cow;
+        let mut name = self
+            .runtime
+            .move_anims
+            .iter()
+            .rev()
+            .find(|slot| slot.id == id)
+            .map(|slot| Cow::Borrowed(slot.name.as_str()))
+            .or_else(|| catalog(id).map(Cow::Owned))?;
+        if let Some(side) = name.find('?') {
+            let letter = if self.runtime.anim_left { "L" } else { "R" };
+            name.to_mut().replace_range(side..side + 1, letter);
+        }
+        Some(name)
+    }
+
+    /// C_human::Do_PlayAnim prefix, before indicators or animation loading.
+    /// mafia-re 2a0d9f5 game/actors/C_human.cpp:7655-7664.
+    pub(crate) fn prepare_script_animation(&mut self) {
+        let reset = PlayAnimReset::initial();
+        self.runtime.idle_time = reset.idle_time;
+        self.runtime.breath_time = reset.breath_time;
+        self.velocity = reset.velocity;
+        self.runtime.velocity_ramp = reset.velocity_ramp;
+        self.test_ground = reset.test_ground;
+        self.runtime.fall = reset.fall;
+        self.runtime.throw_swung = reset.throw_swung;
+    }
+
+    pub(crate) fn select_animation_track(&mut self) {
+        if self
+            .animation_machine
+            .playback()
+            .is_some_and(|machine| machine.track != -1)
+        {
+            self.action_state = HUMAN_ACTION_TRACK;
+        }
+    }
+
+    /// Host handoff at the existing human tick's ANIMTICK_END boundary.
+    /// Vehicle and police callbacks need their own tick owners. Never
+    /// replace one of those callbacks with the ordinary standing transition.
+    pub(crate) fn finish_script_track(&mut self) -> Result<(), &'static str> {
+        let step = self.anim_step.clamp(0, 4) as usize;
+        if self.anim_steps[step].step_type != HUMAN_STEP_END {
+            self.action_state = HUMAN_ACTION_STEPS;
+        } else if self.runtime.dead {
+            self.action_state = HUMAN_ACTION_DEAD;
+            self.next_anim_id = 0;
+            self.anim_id = 0;
+        } else {
+            self.resume_ground_test_after_animation();
+            if self.vehicle_action != 0 {
+                return Err("script animation completion requires the vehicle action owner");
+            }
+            if (ANIM_VYHOZ_MAN_FRONT_L..=ANIM_VYHOZ_MRT_BACK_R).contains(&self.anim_id) {
+                return Err("script animation completion requires the car theft police owner");
+            }
+            if self.alive {
+                self.apply_do_stop_anim();
+            }
+        }
+        Ok(())
+    }
+
+    fn resume_ground_test_after_animation(&mut self) {
+        if self.anim_id != ANIM_NA_BEDNU_06M && self.next_anim_id != ANIM_NA_BEDNU_1M {
+            self.test_ground = true;
+        }
+    }
     pub fn game_init_fields(&self) -> &HumanGameInitFields {
         &self.game_init_fields
     }
@@ -4575,6 +4482,7 @@ impl HumanState {
             || r.right_hand_target.is_some()
             || r.cartridge_frame.is_some()
             || r.shot_frame.is_some()
+            || r.using_objects.iter().any(Option::is_some)
             || r.strike_frames.iter().any(Option::is_some)
             || r.shot_skeleton.joints.iter().any(Option::is_some)
     }
@@ -4624,6 +4532,30 @@ impl HumanState {
     pub fn anim_id(&self) -> i32 {
         self.anim_id
     }
+
+    // The host releases only a motion it actually supplied. A subsequent
+    // script may already have selected another animation on this human.
+    pub(crate) fn finish_recorded_motion(&mut self, motion: Option<i32>, reset_machine: bool) {
+        if motion == Some(self.anim_id) {
+            self.anim_id = 0;
+            self.runtime.cutscene_blending = false;
+            self.runtime.cutscene_step = -1;
+            self.runtime.tck_on = false;
+            if reset_machine {
+                if let Some(machine) = self.animation_machine.playback_mut() {
+                    crate::animation_blending::reset_machine(machine);
+                }
+            }
+        }
+    }
+    /// ENTITY_STOPANIM resets the current ID even if Do_Breath declines
+    /// the change of stance. It never requests PersonAnim directly.
+    /// mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:9923-9930 and
+    /// game/actors/C_human.cpp:5404-5416, Game.exe RVAs 0x11ffe7, 0x17d310.
+    pub(crate) fn stop_entity_animation(&mut self) {
+        self.anim_id = 0;
+        self.apply_do_breath();
+    }
     /// Next animation id; the Do_StopAnim core selects the breath on the alive path.
     pub fn next_anim_id(&self) -> i32 {
         self.next_anim_id
@@ -4644,6 +4576,19 @@ impl HumanState {
     /// Walk velocity per second staged by the Do_Breath/Go_* cores.
     pub fn velocity(&self) -> [f32; 3] {
         self.velocity
+    }
+    /// Retire the velocity written by a host script order even after death
+    /// or a seat change, when Do_Breath deliberately skips its stand pose.
+    pub(crate) fn stop_script_motion(&mut self) {
+        self.apply_do_breath();
+        self.velocity = [0.0; 3];
+    }
+    /// Stepping turn selected by HumanLookTo (mafia-re 2a0d9f5
+    /// game/actors/C_movement.cpp:45-53). Small angles retain the animation.
+    pub(crate) fn apply_script_turn_step(&mut self, anim_id: i32) {
+        self.next_anim_id = anim_id;
+        self.runtime.velocity_ramp = 0.0;
+        self.runtime.last_velocity = [0.0; 3];
     }
     /// Facing direction staged for the Go_* cores (frame owner DEFERRED).
     pub fn dir(&self) -> [f32; 3] {
@@ -5067,8 +5012,8 @@ impl HumanState {
             HumanResourceSlot::LastAuxiliary => self.last_auxiliary.is_empty(),
             HumanResourceSlot::SecondAuxiliary => self.second_auxiliary.is_empty(),
             HumanResourceSlot::FirstAuxiliary => self.first_auxiliary.is_empty(),
-            HumanResourceSlot::Inventory => self.inventory.items.is_empty(),
-            HumanResourceSlot::CustomAnimations => self.custom_animations.is_empty(),
+            HumanResourceSlot::Inventory => self.inventory.is_empty(),
+            HumanResourceSlot::CustomAnimations => self.runtime.move_anims.is_empty(),
             HumanResourceSlot::Player => false,
         }
     }
@@ -5220,7 +5165,6 @@ impl HumanState {
     /// markers, no new owner here: the TestMoveColl move_coll word (0x414),
     /// crouching/weapon/aimed reads inside PersonAnim, and every Movement,
     /// Update and car-function writer of these words.
-    #[allow(dead_code)] // RVA-mapped Do_StopAnim core; production caller not wired yet.
     pub(crate) fn apply_do_stop_anim(&mut self) {
         self.action_state = HUMAN_ACTION_STAND;
         if self.alive {
@@ -5791,17 +5735,11 @@ impl HumanState {
         CAN_HIT[shooter_bit as usize][target_bit as usize]
     }
     /// GAME 0x58b870 (RVA 0x18b870) C_human::ResetActions owned latch slice
-    /// (mafia-re 113b5b6 game/actors/C_human.cpp:9282-9300): stand the human
-    /// down through Do_Crouched(false) (the headroom probe verdict arrives as
-    /// `headroom_clear`, its frame/collision owners stay DEFERRED), clear the
-    /// aimed and held-shot latches, and on the alive path clear anim_id,
-    /// select ANIM_BREATH01A and invoke PersonAnim(0.0, true, false),
-    /// recorded here as the handoff for the future animation owner. SCOPE:
-    /// latch and anim-select words only. DEFERRED with explicit markers, no
-    /// new owner here: PoseNullRotate (no pose owner, ledger-claimed at
-    /// 0x17a560 outside this module), the player fade_alpha/SetAlpha branch
-    /// (no actor-type/player owner), the INDF_THIEF indicator effect, and
-    /// every Movement/Update writer of these words.
+    /// (mafia-re 2a0d9f5 game/actors/C_human.cpp:9337-9354). Release aim
+    /// and held fire, attempt to stand and request breath only while alive.
+    /// The HUMAN_RESET caller supplies the headroom verdict and applies
+    /// PoseNullRotate and player alpha. PersonAnim remains a request here.
+    /// This slice does not drive INDF_THIEF or Movement/Update.
     pub fn apply_reset_actions(&mut self, headroom_clear: bool) {
         self.apply_do_crouched(false, headroom_clear);
         self.aimed = false;
@@ -6449,8 +6387,8 @@ impl HumanState {
             HumanResourceSlot::LastAuxiliary => self.last_auxiliary.clear(),
             HumanResourceSlot::SecondAuxiliary => self.second_auxiliary.clear(),
             HumanResourceSlot::FirstAuxiliary => self.first_auxiliary.clear(),
-            HumanResourceSlot::Inventory => self.inventory.items.clear(),
-            HumanResourceSlot::CustomAnimations => self.custom_animations.clear(),
+            HumanResourceSlot::Inventory => self.inventory.reset(),
+            HumanResourceSlot::CustomAnimations => self.runtime.move_anims.clear(),
             HumanResourceSlot::Player => unreachable!("derived player owner"),
         }
     }
@@ -7433,6 +7371,7 @@ impl HumanState {
         }
         backend.clear_notify_callback();
         self.runtime.notify_frame = None;
+        self.runtime.weapon_binding = None;
         if let Some(wm) = self.runtime.weapon_model.take() {
             backend.unlink_and_release_model(wm);
         }
@@ -7742,20 +7681,9 @@ impl HumanState {
     /// `death_pos`/`death_move`/`death_length`, and aligns the human frame.
     pub fn recompile_death_pos(&mut self, backend: &mut dyn HumanRecompileDeathPosBackend) {
         self.runtime.death_pos_set = true;
-        let anim_name = self
-            .runtime
-            .move_anims
-            .iter()
-            .rev()
-            .find(|slot| slot.id == self.anim_id)
-            .map(|slot| slot.name.clone())
-            .or_else(|| backend.lookup_anim_name(self.anim_id));
+        let anim_name = self.person_anim_name(self.anim_id, |id| backend.lookup_anim_name(id));
         let mut anim_loaded = false;
-        if let Some(mut name) = anim_name {
-            if let Some(q_idx) = name.find('?') {
-                let side = if self.runtime.anim_left { "L" } else { "R" };
-                name.replace_range(q_idx..q_idx + 1, side);
-            }
+        if let Some(name) = anim_name {
             if let Some(end_time) = backend.load_and_pose_last_frame(&name) {
                 let end = end_time.saturating_sub(1);
                 self.runtime.death_length = (end / 3) as i32;
@@ -7868,6 +7796,19 @@ impl HumanState {
             .next_or_current()
             .copied()
             .unwrap_or(rec);
+        self.play_step_keys(time_ms, rec, next, backend);
+    }
+
+    // mafia-re 2a0d9f5 game/actors/C_human.cpp:253-364. The live
+    // recorder supplies its current and next keys at the point of use.
+    // Game.exe 0x56b8d0..0x56beb2, REA ev_0e1d754d5fc05e834425d94561fe1a796d995c574c78dc006966ca7743388e35.
+    pub(crate) fn play_step_keys(
+        &mut self,
+        time_ms: i32,
+        rec: HumanRecord,
+        next: HumanRecord,
+        backend: &mut dyn HumanPlayStepBackend,
+    ) {
         let dt = if self.runtime.cutscene_step > 0 {
             let step = self.runtime.cutscene_step;
             self.runtime.cutscene_step = -1;
@@ -7893,11 +7834,10 @@ impl HumanState {
             };
         self.next_anim_id = (rec.anim & HUMAN_REC_ANIM) as i32;
         let cutscene_anim = if self.next_anim_id < HUMAN_REC_ANIM_CUTSCENE {
-            backend.call_person_anim(0.0, true, false);
+            backend.call_person_anim(self, 0.0, true, false);
             None
         } else {
-            backend
-                .cutscene_get_anim_by_index((self.next_anim_id - HUMAN_REC_ANIM_CUTSCENE) as usize)
+            Some((self.next_anim_id - HUMAN_REC_ANIM_CUTSCENE) as usize)
         };
         if self.runtime.cutscene_blending {
             if self.runtime.cutscene_channel_0 {
@@ -7919,8 +7859,8 @@ impl HumanState {
             backend.model_set_anim_blend(1, 1.0 - self.runtime.cutscene_blend);
         }
         if self.runtime.tck_on {
-            if let Some(anim) = cutscene_anim {
-                if let Some(tck) = anim.tck {
+            if let Some(index) = cutscene_anim {
+                if let Some(tck) = backend.cutscene_track(index) {
                     self.runtime.tck_time = self.runtime.tck_time.wrapping_add(dt as u32);
                     let (offset, maybe_dir) = tck.sample(self.runtime.tck_time, false);
                     let m = mat4_set_rot(rot);
@@ -7931,7 +7871,7 @@ impl HumanState {
                 }
             }
         }
-        backend.model_tick(dt);
+        backend.model_tick(self, dt);
         backend.model_update();
         if self.car.is_none() {
             backend.frame_set_pos_rot_update(pos, rot);
@@ -8115,24 +8055,14 @@ impl HumanState {
                         }
                     }
                     if let Some(back_pos) = backend.find_back1_world_pos() {
-                        let pos = [back_pos[0], back_pos[1] + 0.5, back_pos[2]];
-                        let search = HumanDeadBodyUsingObject {
-                            pos,
-                            radius_sq: 0.7,
-                            flags: 0,
-                            item_id: GAMEITEM_SPECIAL_ACTION,
-                            ammo_loaded: USING_ACTION_SEARCH_DEAD_BODY,
-                        };
+                        let search = HumanDeadBodyUsingObject::search_at(back_pos);
                         self.runtime.using_objects[0] = Some(search);
                         if self.car.is_none() {
                             backend.add_dead_body_using_object(search);
                         }
                         let move_body = HumanDeadBodyUsingObject {
-                            pos,
-                            radius_sq: 0.7,
-                            flags: 0,
-                            item_id: GAMEITEM_SPECIAL_ACTION,
                             ammo_loaded: USING_ACTION_MOVE_DEAD_BODY,
+                            ..search
                         };
                         self.runtime.using_objects[1] = Some(move_body);
                     }
@@ -8330,11 +8260,7 @@ impl HumanState {
         if items.is_empty() {
             return false;
         }
-        self.runtime.idle_time = (backend.rnd(5000) as i32).saturating_add(5000);
-        self.runtime.breath_time = -1;
-        self.aimed = false;
-        self.fire_held = false;
-        self.runtime.throw_swung = false;
+        self.begin_item_drop(backend.rnd(5000));
         if backend.is_player() {
             backend.clear_indicator_flags(INDF_THIEF);
         }
@@ -8354,25 +8280,12 @@ impl HumanState {
                 let fp = backend.frame_world_pos();
                 [fp[0], fp[1] + 0.6, fp[2]]
             };
-            let mut item = *item_src;
-            if item_id > 1 && u32::from(item_id) < num_game_items {
-                if let Some((ammo_max, spare_max)) = backend.item_ammo_limits(item_id) {
-                    truncate_item_ammo(&mut item, ammo_max, spare_max);
-                }
-            }
-            let spawn = DroppedWeaponSpawn {
-                model_name,
-                pos,
-                dir: self.dir,
-                scale: [1.0, 1.0, 1.0],
-                hit_sound: dropped_item_hit_sound(item_id),
-                weight: 10.0,
-                velocity: [self.dir[2], 0.2, -self.dir[0]],
-                friction: 0.45,
-                item,
-                fake_weapon_effect: item_src.ammo_loaded() == 0,
-                bez_zasobniku_effect: item_src.clip_out() != 0,
+            let limits = if item_id > 1 && u32::from(item_id) < num_game_items {
+                backend.item_ammo_limits(item_id)
+            } else {
+                None
             };
+            let spawn = self.dropped_weapon(*item_src, model_name, pos, limits);
             if backend.spawn_dropped_weapon(spawn) {
                 dropped = true;
             }
@@ -8612,6 +8525,25 @@ impl HumanState {
         backend.set_stage_blending_dir();
         Self::hide_legs_empty(false);
     }
+    // mafia-re 2a0d9f5 game/actors/C_human.cpp:8107-8137. Keep the two
+    // local stores on either side of animation playback. A live session
+    // must release the human borrow before the virtual Death callback.
+    pub(crate) fn select_forced_death_animation(&mut self, draw: u32) -> i32 {
+        let chosen = (draw as i32).wrapping_add(ANIM_SMRT_STOJ_ZADA_A);
+        self.anim_id = chosen;
+        self.next_anim_id = chosen;
+        chosen
+    }
+
+    pub(crate) fn begin_forced_death(&mut self) {
+        self.current_properties
+            .set_component_bits(HUMAN_PROPERTY_ENERGY, 0.0f32.to_bits());
+        self.alive = false;
+        if let Some(machine) = self.animation_machine.playback_mut() {
+            machine.disabled = true;
+        }
+    }
+
     /// GAME 0x5878d0 (RVA 0x1878d0) `C_human::_intern_ForceDeath`
     /// (`C_human.cpp:8108-8151`): selects one of 9 standing death animations
     /// (`ANIM_SMRT_STOJ_ZADA_A + rnd(9)`), snaps it to its last frame, zeroes
@@ -8619,18 +8551,14 @@ impl HumanState {
     /// `ACTSTATE_NONE`, `PoseValidate(false)`, `InventoryTruncate`,
     /// `Do_WeaponDrop`, and spawns 1..=3 blood splatters when effects >= MEDIUM.
     pub fn intern_force_death(&mut self, backend: &mut dyn HumanForceDeathBackend) {
-        let chosen = (backend.rnd(9) as i32).wrapping_add(ANIM_SMRT_STOJ_ZADA_A);
-        self.anim_id = chosen;
-        self.next_anim_id = chosen;
+        let chosen = self.select_forced_death_animation(backend.rnd(9));
         if let Some(name) = backend.lookup_anim_name(chosen) {
             backend.play_anim_to_last_frame(&name);
         }
-        self.current_properties
-            .set_component_bits(HUMAN_PROPERTY_ENERGY, 0.0f32.to_bits());
-        self.alive = false;
-        self.runtime.dead = true;
+        self.begin_forced_death();
         backend.set_anim_machine_disabled(true);
         backend.call_death();
+        self.runtime.dead = true;
         self.runtime.act_state = ACTSTATE_NONE;
         backend.set_act_state(ACTSTATE_NONE);
         backend.pose_validate(false);
@@ -9894,6 +9822,17 @@ impl HumanState {
         let Some(&rec) = self.runtime.cutscene_records.current() else {
             return;
         };
+        self.play_record_key(time, rec, backend);
+    }
+
+    // mafia-re 2a0d9f5 game/actors/C_human.cpp:167-246. The same
+    // selection and timing apply to stored and live recorder keys.
+    pub(crate) fn play_record_key(
+        &mut self,
+        time: i32,
+        rec: HumanRecord,
+        backend: &mut dyn HumanPlayRecordBackend,
+    ) {
         let timed = rec.rec_type == HUMAN_REC_TYPE_TIMED || rec.rec_type == HUMAN_REC_TYPE_POSED;
         self.next_anim_id = (rec.anim & HUMAN_REC_ANIM) as i32;
         let flags = rec.anim & HUMAN_REC_ANIM_FLAGS;
@@ -9901,11 +9840,11 @@ impl HumanState {
             if (flags & HUMAN_REC_ANIM_RESET) != 0 {
                 backend.anim_machine_reset();
             }
-            backend.call_person_anim(0.0, true, false);
+            backend.call_person_anim(self, 0.0, true, false);
             return;
         }
         let cutscene_idx = (self.next_anim_id - HUMAN_REC_ANIM_CUTSCENE) as usize;
-        let Some(anim) = backend.cutscene_get_anim_by_index(cutscene_idx) else {
+        let Some((set_id, has_track)) = backend.cutscene_binding(cutscene_idx) else {
             return;
         };
         if self.anim_id == self.next_anim_id && !timed {
@@ -9921,8 +9860,8 @@ impl HumanState {
             self.runtime.cutscene_blend = if reset { 0.0 } else { 1.0 };
             (1u32, 0u32)
         };
-        backend.model_set_animation(anim.anim_set_id, channel, 1.0, looping);
-        if (flags & HUMAN_REC_ANIM_TCK) != 0 && anim.tck.as_ref().is_some_and(|t| t.length > 0) {
+        backend.model_set_animation(set_id, channel, 1.0, looping);
+        if (flags & HUMAN_REC_ANIM_TCK) != 0 && has_track {
             self.runtime.tck_on = true;
             self.runtime.tck_time = 0;
         } else {
@@ -11268,11 +11207,7 @@ impl HumanState {
                         self.next_anim_id = 0;
                         self.anim_id = 0;
                     } else {
-                        if self.anim_id != ANIM_NA_BEDNU_06M
-                            && self.next_anim_id != ANIM_NA_BEDNU_1M
-                        {
-                            self.test_ground = true;
-                        }
+                        self.resume_ground_test_after_animation();
                         if self.vehicle_action == 0 {
                             if backend.shvestky_active()
                                 && self.anim_id >= ANIM_VYHOZ_MAN_FRONT_L
@@ -11530,18 +11465,13 @@ impl HumanState {
         }
     }
 
-    /// GAME 0x573e50 (RVA 0x173e50) `C_human::PersonAnim` (`C_human.cpp:2770-3055`):
-    /// resolves `next_anim_id` through weapon/crouch stance bits, `anim_set`
-    /// remaps (`CALM`/`2`/`PANIC`), replaced custom animations, and side `'?'`
-    /// substitution, starts the animation on the machine, and arms track
-    /// collision testing and jump/fall landing height.
-    pub fn person_anim(
+    // Both live PersonAnim and recorded catalog keys use the same stance,
+    // panic and idle remaps. mafia-re 2a0d9f5 game/actors/C_human.cpp:2770-2940.
+    fn select_person_motion(
         &mut self,
-        mut start: f32,
         stance: bool,
-        once: bool,
-        backend: &mut dyn HumanPersonAnimBackend,
-    ) {
+        rnd: impl FnOnce(u32) -> u32,
+    ) -> (bool, bool, bool) {
         let mut add: i32 = 0;
         self.next_anim_id &= ANIM_BASE;
         let walk = (ANIM_RUN1..=ANIM_BACKR1).contains(&self.next_anim_id);
@@ -11660,7 +11590,7 @@ impl HumanState {
                             self.next_anim_id = match cur {
                                 ANIM_PANIKA_RUN01A => cur,
                                 ANIM_PANIKA_RUN03A => cur,
-                                _ => (backend.rnd(2) as i32) * 2 + ANIM_PANIKA_RUN01A,
+                                _ => (rnd(2) as i32) * 2 + ANIM_PANIKA_RUN01A,
                             };
                         }
                         _ => {}
@@ -11669,21 +11599,17 @@ impl HumanState {
                 _ => {}
             }
         }
-        if self.next_anim_id == self.anim_id {
-            return;
-        }
-        if self.weapon_displaced {
-            backend.repair_weapon_position();
-        }
-        if backend.is_player() && self.anim_id == ANIM_AUTO_LEZENI_Z_VRAKU {
-            backend.camera_pop_mode_and_clear_car();
-        }
-        if self.runtime.lower_coll_off {
-            self.runtime.lower_coll_off = false;
-            backend.activate_colls(HUMAN_COLLS_LOWER);
-        }
+        (idle, breath, walk)
+    }
+
+    fn begin_person_motion(
+        &mut self,
+        (idle, breath, walk): (bool, bool, bool),
+        mut start: f32,
+        rnd: impl FnOnce(u32) -> u32,
+    ) -> f32 {
         if idle {
-            self.runtime.idle_time = backend.rnd(5000).wrapping_add(5000) as i32;
+            self.runtime.idle_time = rnd(5000).wrapping_add(5000) as i32;
         } else {
             self.runtime.idle_time = -1;
         }
@@ -11699,38 +11625,76 @@ impl HumanState {
             }
         }
         self.anim_id = self.next_anim_id;
+        start
+    }
+
+    pub(crate) fn person_motion_scale(&self) -> (Option<[f32; 3]>, u32) {
+        match self.next_anim_id {
+            ANIM_NA_BEDNU_06M | ANIM_NA_BEDNU_1M => (
+                Some([self.runtime.climb_reach, self.runtime.climb_scale, 1.0]),
+                u32::MAX,
+            ),
+            ANIM_AUTO_PRELEZ_L_TO_R | ANIM_AUTO_PRELEZ_R_TO_L => {
+                (Some([self.runtime.climb_scale, 1.0, 1.0]), u32::MAX)
+            }
+            _ => (None, self.anim_id as u32),
+        }
+    }
+
+    // The recorder supplies the actor transform itself during PlayStep.
+    // Share PersonAnim's clip selection and timing without running movement
+    // collision queries. mafia-re 2a0d9f5 game/actors/C_human.cpp:177-182,2940-2998.
+    pub(crate) fn begin_recorded_person_motion(
+        &mut self,
+        start: f32,
+        stance: bool,
+        mut rnd: impl FnMut(u32) -> u32,
+    ) -> Option<(f32, bool)> {
+        let selection = self.select_person_motion(stance, &mut rnd);
+        if self.next_anim_id == self.anim_id {
+            return None;
+        }
+        Some((self.begin_person_motion(selection, start, rnd), selection.1))
+    }
+
+    /// GAME 0x573e50 (RVA 0x173e50) `C_human::PersonAnim` (`C_human.cpp:2770-3055`):
+    /// resolves `next_anim_id` through weapon/crouch stance bits, `anim_set`
+    /// remaps (`CALM`/`2`/`PANIC`), replaced custom animations, and side `'?'`
+    /// substitution, starts the animation on the machine, and arms track
+    /// collision testing and jump/fall landing height.
+    pub fn person_anim(
+        &mut self,
+        start: f32,
+        stance: bool,
+        once: bool,
+        backend: &mut dyn HumanPersonAnimBackend,
+    ) {
+        let selection = self.select_person_motion(stance, |n| backend.rnd(n));
+        if self.next_anim_id == self.anim_id {
+            return;
+        }
+        if self.weapon_displaced {
+            backend.repair_weapon_position();
+        }
+        if backend.is_player() && self.anim_id == ANIM_AUTO_LEZENI_Z_VRAKU {
+            backend.camera_pop_mode_and_clear_car();
+        }
+        if self.runtime.lower_coll_off {
+            self.runtime.lower_coll_off = false;
+            backend.activate_colls(HUMAN_COLLS_LOWER);
+        }
+        let breath = selection.1;
+        let start = self.begin_person_motion(selection, start, |n| backend.rnd(n));
         if self.runtime.dead_body_human != 0 {
             backend.change_dead_anim();
         }
 
-        let Some(mut name) = self
-            .runtime
-            .move_anims
-            .iter()
-            .rev()
-            .find(|slot| slot.id == self.anim_id)
-            .map(|slot| slot.name.clone())
-            .or_else(|| backend.lookup_anim_name(self.anim_id))
+        let Some(name) = self.person_anim_name(self.anim_id, |id| backend.lookup_anim_name(id))
         else {
             return;
         };
-        if let Some(q_idx) = name.find('?') {
-            let side = if self.runtime.anim_left { "L" } else { "R" };
-            name.replace_range(q_idx..q_idx + 1, side);
-        }
-        let (scale, anim_id_param) =
-            if self.next_anim_id == ANIM_NA_BEDNU_06M || self.next_anim_id == ANIM_NA_BEDNU_1M {
-                (
-                    Some([self.runtime.climb_reach, self.runtime.climb_scale, 1.0]),
-                    u32::MAX,
-                )
-            } else if self.next_anim_id == ANIM_AUTO_PRELEZ_L_TO_R
-                || self.next_anim_id == ANIM_AUTO_PRELEZ_R_TO_L
-            {
-                (Some([self.runtime.climb_scale, 1.0, 1.0]), u32::MAX)
-            } else {
-                (None, self.anim_id as u32)
-            };
+        let name = name.into_owned();
+        let (scale, anim_id_param) = self.person_motion_scale();
         let track = backend.anim_machine_set_anim(&name, once, start, scale, anim_id_param);
         if track != -1 {
             self.runtime.velocity_ramp = 0.0;
@@ -13104,8 +13068,9 @@ mod tests {
         );
         assert_eq!(human.animation_machine().owner(), None);
         assert_eq!(human.animation_machine().model(), None);
+        assert_eq!(human.custom_animation_allocator_tag(), 0xd7);
+        assert!(human.collection_is_empty(HumanResourceSlot::CustomAnimations));
         for collection in [
-            &human.custom_animations,
             &human.first_auxiliary,
             &human.second_auxiliary,
             &human.last_auxiliary,
@@ -13218,20 +13183,14 @@ mod tests {
         });
         assert_eq!(inventory.allocator_tag(), 0xa7);
         assert!(inventory.items().is_empty());
-        assert_eq!(inventory.cycle_state, 1);
-        assert_eq!(inventory.cycle_words, [0; 2]);
-        assert_eq!(inventory.cycle_mask, 0x00ff_ffff);
-        for item in inventory.first_slots.iter().chain(&inventory.second_slots) {
-            assert_eq!(item.representation_bits(), &[0; 4]);
+        assert_eq!(inventory.cycle_state(), 1);
+        assert_eq!(inventory.cycle_words(), [0; 2]);
+        assert_eq!(inventory.cycle_mask(), 0x00ff_ffff);
+        let (pockets, items) = inventory.slots();
+        for item in pockets.iter().chain(items) {
+            assert_eq!(item.representation_bits(), [0; 4]);
         }
-        assert_eq!(
-            (
-                inventory.first_parameters,
-                inventory.second_parameters,
-                inventory.last_parameters
-            ),
-            ([0; 4], [0; 4], [0; 4])
-        );
+        assert_eq!(inventory.parameter_records(), [[0; 4]; 3]);
     }
     #[test]
     fn duplicate_from_copies_max_bank_and_type_and_preserves_live_state() {
@@ -13445,6 +13404,27 @@ mod tests {
         assert!(!human.can_enter_to_car_guard());
         human.set_car(None);
         assert!(human.can_enter_to_car_guard());
+    }
+    #[test]
+    fn entity_stop_animation_clears_the_id_even_when_breath_is_ineligible() {
+        let mut human = HumanState::construct(seed());
+        human.anim_id = 7;
+        human.next_anim_id = 9;
+        human.action_state = HUMAN_ACTION_WALK;
+        human.velocity = [2.0, 0.0, 1.0];
+        human.stop_entity_animation();
+        assert_eq!(human.anim_id(), 0);
+        assert_eq!(human.action_state(), HUMAN_ACTION_WALK);
+        assert_eq!(human.velocity(), [2.0, 0.0, 1.0]);
+        assert_eq!(human.next_anim_id(), 9);
+        assert_eq!(human.person_anim_request(), None);
+        human.set_alive(true);
+        human.action_state = HUMAN_ACTION_CAR;
+        human.anim_id = 12;
+        human.stop_entity_animation();
+        assert_eq!(human.anim_id(), 0);
+        assert_eq!(human.action_state(), HUMAN_ACTION_CAR);
+        assert_eq!(human.next_anim_id(), 9);
     }
     #[test]
     fn stop_anim_core_starts_cleared_and_dead_with_no_request() {
@@ -16075,8 +16055,8 @@ mod human_state_flags_tests {
             fn cutscene_scaled_time(&self) -> i32 {
                 self.scaled_time
             }
-            fn call_person_anim(&mut self, _: f32, _: bool, _: bool) {}
-            fn cutscene_get_anim_by_index(&self, _: usize) -> Option<HumanCutsceneAnim> {
+            fn call_person_anim(&mut self, _: &mut HumanState, _: f32, _: bool, _: bool) {}
+            fn cutscene_track(&self, _: usize) -> Option<HumanPlaybackTrack<'_>> {
                 None
             }
             fn model_stop_animation(&mut self, channel: u32) {
@@ -16085,17 +16065,17 @@ mod human_state_flags_tests {
             fn model_set_anim_blend(&mut self, channel: u32, blend: f32) {
                 self.blends.push((channel, blend));
             }
-            fn model_tick(&mut self, dt_ms: i32) {
+            fn model_tick(&mut self, _: &mut HumanState, dt_ms: i32) {
                 self.ticks.push(dt_ms);
             }
             fn model_update(&mut self) {}
             fn frame_set_pos_rot_update(&mut self, pos: [f32; 3], _: [f32; 4]) {
                 self.placed_pos = Some(pos);
             }
-            fn frame_world_pos(&self) -> [f32; 3] {
+            fn frame_world_pos(&mut self) -> [f32; 3] {
                 self.placed_pos.unwrap_or([0.0; 3])
             }
-            fn base_frame_world_pos(&self) -> Option<[f32; 3]> {
+            fn base_frame_world_pos(&mut self) -> Option<[f32; 3]> {
                 None
             }
             fn scene_set_frame_sector_pos(&mut self, pos: [f32; 3]) {
@@ -16734,21 +16714,11 @@ mod human_state_flags_tests {
             fn anim_machine_reset(&mut self) {
                 self.resets += 1;
             }
-            fn call_person_anim(&mut self, _: f32, _: bool, _: bool) {
+            fn call_person_anim(&mut self, _: &mut HumanState, _: f32, _: bool, _: bool) {
                 self.person_anims += 1;
             }
-            fn cutscene_get_anim_by_index(&self, _: usize) -> Option<HumanCutsceneAnim> {
-                Some(HumanCutsceneAnim {
-                    anim_set_id: 42,
-                    end_time: 1000,
-                    tck: Some(HumanCutsceneTck {
-                        length: 500,
-                        key_time: 100,
-                        positions: vec![[0.0; 3], [1.0, 0.0, 0.0]],
-                        directions: Vec::new(),
-                        has_directions: false,
-                    }),
-                })
+            fn cutscene_binding(&self, _: usize) -> Option<(u32, bool)> {
+                Some((42, true))
             }
             fn model_set_animation(&mut self, id: u32, ch: u32, _: f32, looping: bool) {
                 self.set_anims.push((id, ch, looping));
@@ -20065,6 +20035,20 @@ pub struct PlayAnimReset {
     pub throw_swung: bool,
 }
 
+impl PlayAnimReset {
+    fn initial() -> Self {
+        Self {
+            idle_time: -1,
+            breath_time: -1,
+            velocity: [0.0; 3],
+            velocity_ramp: 0.0,
+            test_ground: false,
+            fall: 0.0,
+            throw_swung: false,
+        }
+    }
+}
+
 /// Outcome of the C_human::Do_PlayAnim leaf: the cleared words, the track
 /// action (Some(HUMAN_ACTION_TRACK) while the staged SetAnim track is live,
 /// None when the action word is left untouched) and the staged active-anim
@@ -20085,15 +20069,7 @@ pub struct PlayAnimOutcome {
 /// are the values those owners produce.
 pub fn do_play_anim_leaf(track: i32, length: u32) -> PlayAnimOutcome {
     PlayAnimOutcome {
-        reset: PlayAnimReset {
-            idle_time: -1,
-            breath_time: -1,
-            velocity: [0.0, 0.0, 0.0],
-            velocity_ramp: 0.0,
-            test_ground: false,
-            fall: 0.0,
-            throw_swung: false,
-        },
+        reset: PlayAnimReset::initial(),
         action: if track != -1 {
             Some(HUMAN_ACTION_TRACK)
         } else {
@@ -22584,21 +22560,9 @@ pub fn human_notify_callback(
     }
     match param1 {
         NOTE_STEP_R | NOTE_STEP_L => {
-            let game_time = backend.game_time();
-            if game_time.wrapping_sub(human.runtime.step_time) <= 300 {
+            let (_, mut notes) = human.animation_note_parts();
+            let Some(volume) = notes.begin_step(|| backend.game_time()) else {
                 return 0;
-            }
-            human.runtime.step_time = game_time;
-            let speed_prop = human.current_properties.speed_factor();
-            let raw_vol = if speed_prop > 0.0 && speed_prop.is_finite() {
-                vec3_magnitude(human.velocity) / speed_prop / 2.4
-            } else {
-                0.5
-            };
-            let volume = if raw_vol.is_finite() {
-                raw_vol.clamp(0.5, 1.0)
-            } else {
-                0.5
             };
             let sound_min = if actor_type == ACTOR_PLAYER {
                 OPTION_MEDIUM
@@ -23299,13 +23263,14 @@ mod ai_loc_blob_rva_tests {
         assert_eq!(inv.get_weapon_in_right_hand(5), 0);
         assert_eq!(inv.get_weapon_in_left_hand(), 0);
 
-        inv.cycle_state = 0;
+        inv.system_mut().set_can_have_big_weapon(false, None, &[]);
         assert!(!inv.can_have_big_weapon());
         inv.set_can_have_big_weapon_true();
         assert!(inv.can_have_big_weapon());
         assert_eq!(inv.cycle_state(), 1);
 
-        inv.push_weapon(colt);
+        inv.replace_carried_items(vec![HumanInventoryItem::new(5, 0, 0)]);
+        assert_eq!(inv.items().len(), 1);
         inv.reset_for_game_init();
         assert!(inv.items().is_empty());
         assert_eq!(inv.right_hand().item_id(), 0);

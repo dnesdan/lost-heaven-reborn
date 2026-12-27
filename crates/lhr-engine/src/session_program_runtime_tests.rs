@@ -108,6 +108,82 @@ fn named_owned_run_keeps_required_game_first_and_mission_fallback_order() {
 }
 
 #[test]
+fn game_done_start_releases_a_closed_failure_menu_and_never_replays_frame_effects() {
+    let input = scene2(&chunk(
+        0xae50,
+        &program_record(
+            b"GameDoneStart",
+            b"dim_frm 1\nfindframe 0,\"alpha\"\nfrm_seton 0,0",
+        ),
+    ));
+    let fixture = Fixture::new(Some(&world(&[dummy(0, b"alpha")])), Some(&input), None);
+    let mut session = fixture.session();
+    load(&mut session, &[]).unwrap();
+    session.global_program_start_for_init().unwrap();
+    let frame = session
+        .arena
+        .scene_find_frame(
+            session.scene().unwrap().unwrap(),
+            Some(b"alpha"),
+            0xffff,
+            crate::frame_lookup::MAX_LOOKUP_VISITS,
+        )
+        .unwrap()
+        .unwrap();
+    session.arena.set_frame_on(frame, 1).unwrap();
+    session.run_mission_done_start().unwrap();
+    assert!(!session.game_state().mission_end_flags().game_done);
+    assert_eq!(session.arena.state(frame).unwrap().flags & 1, 1);
+    session.mark_game_initialized_for_init().unwrap();
+    session.script_menu.game_failed(12).unwrap();
+    assert!(session
+        .run_mission_done_start()
+        .unwrap_err()
+        .contains("menu"));
+    assert!(!session.game_state().mission_end_flags().game_done);
+    assert!(session.choose_failure_action(true));
+    session.run_mission_done_start().unwrap();
+    assert_eq!(session.game_state().mission_end(), 2);
+    assert!(session.game_state().mission_end_flags().game_done);
+    assert_eq!(session.arena.state(frame).unwrap().flags & 1, 0);
+    assert_eq!(session.game_lists.frame_placements.len(), 1);
+    let saved = &session.game_lists.frame_placements[0];
+    assert_eq!(saved.frame(), session.arena.lookup_reference(frame));
+    assert!(saved.on());
+    session.arena.set_frame_on(frame, 1).unwrap();
+    session.run_mission_done_start().unwrap();
+    assert_eq!(session.arena.state(frame).unwrap().flags & 1, 1);
+    finish(&mut session);
+    assert!(session.run_mission_done_start().is_err());
+}
+
+#[test]
+fn game_done_start_keeps_the_failed_prefix_and_returns_the_original_diagnostic() {
+    let input = scene2(&chunk(
+        0xae50,
+        &program_record(
+            b"GameDoneStart",
+            b"dim_frm 1\nfindframe 0,\"alpha\"\nsetmissionnumber 7\nfrm_linkto 0,0\nsetmissionnumber 9",
+        ),
+    ));
+    let fixture = Fixture::new(Some(&world(&[dummy(0, b"alpha")])), Some(&input), None);
+    let mut session = fixture.session();
+    load(&mut session, &[]).unwrap();
+    session.global_program_start_for_init().unwrap();
+    session.mark_game_initialized_for_init().unwrap();
+    let reason = session.run_mission_done_start().unwrap_err();
+    assert!(
+        reason.contains("GameDoneStart") && reason.contains("FRM_LINKTO"),
+        "{reason}"
+    );
+    assert_eq!(session.mission_counters.next_mission_number(), 7);
+    session.mission_counters.set_mission_number(4);
+    assert_eq!(session.run_mission_done_start(), Err(reason));
+    assert_eq!(session.mission_counters.next_mission_number(), 4);
+    finish(&mut session);
+}
+
+#[test]
 fn owned_program_updates_live_game_flags_and_resolves_the_retained_actor() {
     let fixture = fixture(b"commandblock 1\ndim_act 1\nfindactor 0,\"alpha\"\ngame_nightmission 1\nnoanimpreload\ncommandblock 0");
     let mut session = fixture.session();
@@ -162,6 +238,53 @@ fn zatmyse_reaches_the_installed_indicators() {
     let hud = session.indicators.as_ref().unwrap();
     assert!(hud.fade_in_out_is_dark());
     assert_eq!(hud.fade_color(), 0xff00_0000);
+    finish(&mut session);
+}
+
+#[test]
+fn global_police_speed_factor_writes_the_current_ai_shift() {
+    // Synthetic prefix puts the first fractional argument at byte 72,
+    // matching the Freeride startup failure. The following assignments
+    // exercise the other fractional literals seen at global initialization.
+    let source = b"commandblock 1\ndim_flt 1\n// police speed at startup\n\
+                   police_speed_factor 0.57\ncommandblock 0\n\
+                   police_speed_factor 0.6\npolice_speed_factor 0.5\npolice_speed_factor 0.53\n\
+                   police_speed_factor 1.25\npolice_speed_factor -0.5";
+    assert!(source[72..].starts_with(b"0.57"));
+    let fixture = fixture(source);
+    let mut session = fixture.session();
+    load(&mut session, &[]).unwrap();
+    session.initialize_owned_global_programs().unwrap();
+    for expected in [0.57_f32, 0.6, 0.5, 0.53, 1.0, 0.0] {
+        run(&mut session).unwrap();
+        assert_eq!(
+            session.ai_manager().police.speed_factor().to_bits(),
+            expected.to_bits()
+        );
+    }
+    finish(&mut session);
+}
+
+#[test]
+fn police_factor_reads_the_live_float_bank_and_guards_out_of_range_indices() {
+    let fixture = fixture(
+        b"commandblock 1\ndim_flt 1\nlet flt[0] = .25\n\
+        police_speed_factor flt[0]\ncommandblock 0\n\
+        commandblock 1\nlet flt[0] = .875\npolice_speed_factor flt[0]\ncommandblock 0\n\
+        police_speed_factor flt[1]\npolice_speed_factor .5\npolice_speed_factor flt[-2]",
+    );
+    let mut session = fixture.session();
+    load(&mut session, &[]).unwrap();
+    session.initialize_owned_global_programs().unwrap();
+    for expected in [0.25, 0.875, 0.0, 0.5] {
+        run(&mut session).unwrap();
+        assert_eq!(session.ai_manager().police.speed_factor(), expected);
+    }
+    // The original lacks a lower-bound guard. Never turn a would-be
+    // out-of-bounds read into a write to the board.
+    let error = run(&mut session).unwrap_err();
+    assert!(format!("{error:?}").contains("float register outside admitted bank"));
+    assert_eq!(session.ai_manager().police.speed_factor(), 0.5);
     finish(&mut session);
 }
 
@@ -249,18 +372,17 @@ fn policemanager_add_follows_the_live_manager_activity() {
 
 #[test]
 fn missing_game_owners_stop_at_the_reached_effect_and_keep_the_prefix() {
-    let (unsupported, detail) = (
-        "setcitytrafficvisible 1",
-        "session city-traffic visibility owner unavailable",
-    );
+    let (unsupported, detail) = ("freeride_scoreon 1", "session mafiaIndicators unavailable");
     let source = format!(
         "commandblock 1\ngame_nightmission 1\n{unsupported}\ngame_nightmission 0\ncommandblock 0"
     );
     let fixture = fixture(source.as_bytes());
     let mut session = fixture.session();
     load(&mut session, &[]).unwrap();
+    let hud = session.indicators.take().unwrap();
     session.initialize_owned_global_programs().unwrap();
     let error = run(&mut session).unwrap_err();
+    session.install_indicators(hud).unwrap();
     assert_eq!(
         error,
         MissionGlobalProgramError::Runtime(RuntimeError::Scheduler(format!(
@@ -317,8 +439,10 @@ fn timeron_stages_request_and_clears_no_waving_pedestrians() {
     assert_eq!(session.game_state().timer_request(), None);
     session.initialize_owned_global_programs().unwrap();
     run(&mut session).unwrap();
-    // All four words stage for the deferred HUD countdown; no pedestrian
-    // elements exist to wave, so the cancel is a vacuous pass.
+    let hud = session.indicators().unwrap();
+    assert!(hud.is_shown(crate::indicators::INDF_TIMER));
+    assert_eq!(hud.timer_hms(), (7, 8, 9));
+    assert_eq!(hud.timer_interval_ms(), 10_000);
     assert_eq!(
         session.game_state().timer_request(),
         Some(StagedTimer {
@@ -605,12 +729,11 @@ fn freeride_score_hud_timer_interval_and_save_meta_opcodes_update_session() {
     let mut session = fixture.session();
     load(&mut session, &[]).unwrap();
     session.game_inline.autosave_state.savegame.number = 7;
-    session
-        .indicators
-        .as_mut()
+    // TIMERON, not the test, supplies the interval read in the same block.
+    assert!(!session
+        .indicators()
         .unwrap()
-        .add_flags(crate::indicators::INDF_TIMER);
-    session.indicators.as_mut().unwrap().timer_set_interval(15);
+        .is_shown(crate::indicators::INDF_TIMER));
     session.initialize_owned_global_programs().unwrap();
     run(&mut session).unwrap();
 
@@ -634,6 +757,72 @@ fn freeride_score_hud_timer_interval_and_save_meta_opcodes_update_session() {
         .as_deref()
         .unwrap();
     assert_eq!(&floats[..3], &[1250.0, 7.0, 15.0]);
+    finish(&mut session);
+}
+
+#[test]
+fn global_load_differences_stops_at_the_request_without_a_detector_dispatcher() {
+    let fixture = fixture(
+        b"commandblock 1\nloaddifferences \"global.chg\"\ngame_nightmission 1\ncommandblock 0",
+    );
+    let mut session = fixture.session();
+    load(&mut session, &[]).unwrap();
+    session.initialize_owned_global_programs().unwrap();
+    let error = run(&mut session).unwrap_err();
+    let reason = format!("{error:?}");
+    for expected in ["LOADDIFFERENCES", "global.chg", "live detector session"] {
+        assert!(reason.contains(expected), "{reason}");
+    }
+    let runtime = session.loader().unwrap().content.programs()[0]
+        .runtime()
+        .unwrap();
+    assert_eq!(runtime.fields.program_counter(), 1);
+    assert!(!session.game_state().night_mission());
+    finish(&mut session);
+}
+
+#[test]
+fn global_frame_position_and_compass_reach_the_live_arena_hud_and_navigation() {
+    use crate::frame_transform::FrameKey;
+    use crate::indicators::INDF_COMPASS;
+    let fixture = fixture(
+        b"commandblock 1\ndim_frm 2\ndim_flt 3\nfindframe 0,\"alpha\"\n\
+          let flt[0] = 12\nlet flt[1] = 3.5\nlet flt[2] = -9\nfrm_setpos 0,0\n\
+          setcompass 0\ncommandblock 0\nsetcompass -1\nsetcompass 1",
+    );
+    let mut session = fixture.session();
+    load(&mut session, &[]).unwrap();
+    session.initialize_owned_global_programs().unwrap();
+    run(&mut session).unwrap();
+    let target = session.player_statics().navi_frame().unwrap();
+    assert_eq!(
+        session.gameplay_tick.mission_scripts.compass_target,
+        Some(target)
+    );
+    assert_eq!(
+        session
+            .arena
+            .frame_local_position(FrameKey(target.identity()))
+            .unwrap(),
+        [12., 3.5, -9.]
+    );
+    let hud = session.indicators().unwrap();
+    assert!(hud.is_shown(INDF_COMPASS));
+    assert!(hud.compass_destination_present());
+
+    run(&mut session).unwrap();
+    assert_eq!(session.player_statics().navi_frame(), None);
+    assert_eq!(session.gameplay_tick.mission_scripts.compass_target, None);
+    let hud = session.indicators().unwrap();
+    assert!(!hud.is_shown(INDF_COMPASS));
+    assert!(hud.compass_destination_present());
+
+    // A valid but empty register sets a null destination and enables the flag.
+    run(&mut session).unwrap();
+    assert_eq!(session.player_statics().navi_frame(), None);
+    let hud = session.indicators().unwrap();
+    assert!(hud.is_shown(INDF_COMPASS));
+    assert!(!hud.compass_destination_present());
     finish(&mut session);
 }
 

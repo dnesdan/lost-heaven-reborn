@@ -5,6 +5,17 @@
 //! remain host errors, and the returned zero is not a recovered copy HRESULT.
 use super::*;
 impl ModelArena {
+    // mafia-re 2a0d9f5 ls3df/I3D/frames/I3d_model.cpp:380-411,
+    // I3d_target.cpp:127-143 and I3d_frame.cpp:826-828. Final Update can
+    // turn any linked frame, including a mesh, after the first cache copy.
+    // The next Duplicate takes that live rotation and remaps its own target.
+    fn cache_lookat_member(&self, key: FrameKey, members: &[FrameKey]) -> Result<bool, ModelError> {
+        let Some(target) = self.graph.first_target_owner(key)? else {
+            return Ok(false);
+        };
+        Ok(members.contains(&target) && self.graph.target_state(target)?.target_lookat_enabled())
+    }
+
     /// Preserve the destination root while copying each supported source visual
     /// through its own derived owner. Runtime-mutated frames remain unavailable.
     pub(crate) fn duplicate_pristine_cache_model(
@@ -121,16 +132,17 @@ impl ModelArena {
                     .iter()
                     .zip(original.scale)
                     .any(|(a, b)| a.to_bits() != b.to_bits())
-                // Initial target evaluation can rotate joints while the
-                // singlemesh pose is prepared. DuplicateHierarchy copies the
-                // live joint rotation, not the raw LoadImage quaternion.
+                // Skin preparation can rotate joints. A non-joint change
+                // requires the same live LookAt owner that will be remapped.
                 || (state.kind != FrameKind::Joint
                     && state
                         .rotation
                         .wxyz
                         .iter()
                         .zip(original.rotation_wxyz)
-                        .any(|(a, b)| a.to_bits() != b.to_bits()))
+                        .any(|(a, b)| a.to_bits() != b.to_bits())
+                    && !(state.flags & 0x4000 != 0
+                        && self.cache_lookat_member(key, &source_frames)?))
                 || self.links(key)?.parent
                     != original
                         .parent
@@ -1119,6 +1131,47 @@ mod tests {
         a.release(dst.root()).unwrap();
         assert_eq!(a.live_frame_count(), 0);
     }
+    #[test]
+    fn a_foreign_lookat_target_does_not_authorize_a_changed_cache_member() {
+        let mut arena = ModelArena::default();
+        let source_model = arena.create_model().unwrap();
+        let destination = arena.create_model().unwrap();
+        let member = arena
+            .load_parsed_into_model(source_model, source())
+            .unwrap()
+            .frames()[0];
+        let old = arena
+            .load_parsed_into_model(destination, source())
+            .unwrap()
+            .frames()[0];
+        let external = arena.create_target_frame().unwrap();
+        arena.target_add_frame(external, member).unwrap();
+        arena
+            .graph
+            .assign_rotation(
+                member,
+                crate::native_transform::SQuat {
+                    wxyz: [0., 1., 0., 0.],
+                },
+            )
+            .unwrap();
+        assert!(arena
+            .target_state(external)
+            .unwrap()
+            .target_lookat_enabled());
+        assert!(arena
+            .duplicate_pristine_cache_model(destination, source_model)
+            .is_err());
+        assert_eq!(arena.model(destination).unwrap().frames, [old]);
+        arena.target_delete_frame(external, member).unwrap();
+        arena.release(external).unwrap();
+        for model in [source_model, destination] {
+            arena.close(model).unwrap();
+            arena.release(model.root()).unwrap();
+        }
+        assert_eq!(arena.live_frame_count(), 0);
+    }
+
     #[test]
     fn changed_source_is_rejected_before_destination_close() {
         let mut a = ModelArena::default();

@@ -330,6 +330,7 @@ pub mod vehicle_wheel_pose;
 pub mod video_player;
 
 pub mod wagon_actor;
+pub mod weapon_catalog;
 pub mod weapon_models;
 pub mod weather_particles;
 pub mod web_path_graph;

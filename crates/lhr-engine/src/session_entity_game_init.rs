@@ -29,7 +29,7 @@ use crate::using_object::{
 
 const ENUMF_ALL: u32 = 0xffff;
 /// `EVENT_USE_AB` (`C_program.h:417`, `program_event_parameters.rs:16`).
-const EVENT_USE_AB: i32 = 60000;
+pub(super) const EVENT_USE_AB: i32 = 60000;
 /// `EVENT_HIT_FROM_PLAYER` (`C_program.h:421`, `program_event_parameters.rs:20`).
 const EVENT_HIT_FROM_PLAYER: i32 = 60004;
 
@@ -79,6 +79,33 @@ pub(crate) fn entity_use_ab_record(
             using_object: Some(id),
         },
     }
+}
+
+/// GameInit and AddUsingObject publish the same embedded record. Register
+/// its identity separately so DelUsingObject can unlink it without freeing it.
+/// mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:14184-14200.
+pub(super) fn register_entity_action_button(
+    entity: &mut crate::entity_actor::EntityState,
+    objects: &mut crate::using_object::UsingObjects,
+    actor: ActorReferenceId,
+    frame: Option<FrameReferenceId>,
+    action: i32,
+) {
+    let slot = &mut entity.game_init_state_mut().using_object;
+    let mut record = entity_use_ab_record(actor, frame, action as u32);
+    if let Some(previous) = slot {
+        // AddUsingObject does not initialize these members on reuse.
+        record.sector = previous.sector;
+        record.scripted = previous.scripted;
+        record.item.clip_out = previous.item.clip_out;
+        record.item.ammo_spare = previous.item.ammo_spare;
+    }
+    *slot = Some(record);
+    objects.add_object(UsingObjectEntry {
+        object: UsingObjectId::Entity(actor),
+        flags: record.flags,
+        frame: record.frame,
+    });
 }
 
 /// Minimal `RuntimeBackend` for `C_entity`'s `C_program::Init` and
@@ -348,6 +375,15 @@ impl MissionLoadSession {
                 .human_and_entity_mut(actor)
                 .map_err(|error| format!("C_entity::GameInit human+entity: {error:?}"))?;
             let report = entity.apply_game_init_tail(tail_input, &mut rnd);
+            if let Some(action) = report.use_ab_param {
+                register_entity_action_button(
+                    entity,
+                    &mut self.using_object,
+                    actor,
+                    actor_frame_ref,
+                    action as i32,
+                );
+            }
             if report.has_hit_from_player {
                 human.set_human_flag(HUMANF_EVENT_HIT_FROM_PLAYER);
             }
@@ -357,24 +393,11 @@ impl MissionLoadSession {
             report
         };
 
-        // 4. Register `UsingObjectId::Entity(actor)` when `EVENT_USE_AB` is present.
-        let using_object_added = if let Some(param) = tail_report.use_ab_param {
-            let record = entity_use_ab_record(actor, actor_frame_ref, param);
-            self.using_object.add_object(UsingObjectEntry {
-                object: UsingObjectId::Entity(actor),
-                flags: record.flags,
-                frame: record.frame,
-            });
-            true
-        } else {
-            false
-        };
-
         Ok(EntityGameInitSessionReport {
             actor,
             human: human_report,
             faction: tail_report.faction,
-            using_object_added,
+            using_object_added: tail_report.use_ab_param.is_some(),
         })
     }
 
@@ -404,6 +427,8 @@ impl MissionLoadSession {
 
         // 2. Inherited `C_human::GameDone()` (`jp_ai_entity.cpp:1022`).
         self.human_game_done_in_session(actor)?;
+        self.game_inline.retire_script_recipient(actor);
+        self.gameplay_tick.retire_detector_prompt(actor);
 
         // 3. `C_program::Done()` (`jp_ai_entity.cpp:1023`).
         {
@@ -724,6 +749,10 @@ mod tests {
             let world = &session.loader.as_ref().unwrap().content.actors.world;
             let human = world.human(entity).unwrap();
             let ent = world.entity(entity).unwrap();
+            let button = ent.game_init_state().using_object.unwrap();
+            assert_eq!(button.item.ammo_loaded, 2014);
+            assert_eq!(button.frame, world.state(entity).unwrap().frame_id());
+            assert!(human.runtime.ab_created);
             assert_ne!(
                 human.game_init_fields().human_flags.unwrap_or(0) & HUMANF_EVENT_HIT_FROM_PLAYER,
                 0
@@ -784,8 +813,11 @@ mod tests {
     #[test]
     fn entity_game_init_tolerates_script_compile_error_and_tears_down_with_zero_leaks() {
         for (tag, source) in [
-            ("empty-instr", b"event use_AB, 2014\n   \nend".as_slice()),
-            ("bad-word-count", b"enemy_lookto 1, 2, 3, 4\nend".as_slice()),
+            ("empty-instr", b"\nevent use_AB, 2014\nend".as_slice()),
+            (
+                "bad-word-count",
+                b"event use_AB, 2014\nenemy_lookto 1, 2, 3, 4\nend".as_slice(),
+            ),
         ] {
             let fixture = TestFixture::new(tag);
             let (mut session, scene) = open_test_session(&fixture);

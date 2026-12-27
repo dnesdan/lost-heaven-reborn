@@ -63,6 +63,7 @@ fn stage_dirty_ai_manager(session: &mut MissionLoadSession) {
             frame: crate::frame_transform::FrameKey(5),
         }],
         vec![AiPoliceAction {
+            suspect: None,
             members: vec![actor(21)],
         }],
         Some(actor(22)),
@@ -79,6 +80,7 @@ fn stage_dirty_ai_manager(session: &mut MissionLoadSession) {
     manager.follow.stage(
         vec![AiFollowGroup {
             followers: vec![actor(25)],
+            ..AiFollowGroup::default()
         }],
         300,
     );
@@ -112,9 +114,8 @@ fn assert_ai_manager_shift_begun(session: &MissionLoadSession) {
 /// feedback manager has no adopted process input.
 const EFFECTS_STOP: &str = "EffectsStart: ff_manager.GameInit (GAME 0x4446b0, called at 0x5a0d63): process input has not been adopted from profile startup";
 
-/// Stage the three box-placement vectors `EffectsStart` empties, with
-/// borrowed identities whose owners (`BoxPlacementAdd`,
-/// `BoxPlacementDestAdd`, `BoxPlacement_SaveInfo`) are unported.
+/// Stage the three box-placement vectors `EffectsStart` empties, deliberately
+/// omitting the allocation behind the staged box handle.
 fn stage_box_placements(session: &mut MissionLoadSession) {
     use crate::game_housekeeping::*;
     let frame = crate::script_scheduler::FrameReferenceId::from_existing;
@@ -216,7 +217,10 @@ fn stage_dirty_init_clears(session: &mut MissionLoadSession) {
         .vehicle_sectors
         .add_sector_for_projector_lights(STALE_SECTOR);
     session.vehicle_sectors.add_sector_for_sounds(STALE_SECTOR);
-    session.public_physics_unknown_63d78c.extend([1, 2]);
+    session
+        .script_physics
+        .spawned
+        .extend([1, 2].map(crate::script_scheduler::ActorReferenceId::from_existing));
     session
         .posscoll_frames
         .push(crate::actor_registry::PossCollEntry {
@@ -749,8 +753,8 @@ fn presented_init_without_hud_stops_at_score_set_on_keeping_earlier_clears() {
     );
     assert_shadow_buffer_kept(&session, buffer);
     session.arena.release(sound.frame()).unwrap();
-    // The staged box survives the stop; Done's BoxPlacementDel is unported,
-    // so disposal stops there (see disposal_clears_lightness_and_box_lists_in_done_order).
+    // The staged box survives the stop. Done cannot unregister a missing
+    // allocation (see disposal_clears_lightness_and_box_lists_in_done_order).
     assert_eq!(
         session.discard_terminal(),
         Err(MissionDiscardCallError::Stopped)
@@ -1218,8 +1222,8 @@ fn a_creatable_static_effect_stops_at_create_s_particle_before_mission_start() {
 
 /// `C_game::Done` order on disposal: `LightnessClear` and the box
 /// placement clears run before the scene is released; `invisible_actors`
-/// is left as `Done` leaves it. A listed box needs the unported
-/// `BoxPlacementDel` and stops the disposal after `LightnessClear`.
+/// is left as `Done` leaves it. A listed box without an owner stops
+/// `BoxPlacementDel` after `LightnessClear`.
 #[test]
 fn disposal_clears_lightness_and_box_lists_in_done_order() {
     use crate::game_housekeeping::*;
@@ -1440,7 +1444,8 @@ fn profile_intake_does_not_replace_or_partially_install_process_state() {
         session.freeride_profile,
         Some(FreerideProfile {
             freeride_enabled: 0,
-            race_cars: 1
+            race_cars: 1,
+            freeride_cars: 0,
         })
     );
 
@@ -1478,14 +1483,13 @@ fn profile_settings_are_adopted_once_and_survive_disposal() {
 }
 
 /// A world whose `GameInitStart` sets the night flag and then reaches a
-/// command whose owner the session lacks (the city-traffic visibility
-/// latch), so the run fails part-way through.
+/// difference request before the live detector dispatcher exists.
 fn failing_programs_fixture() -> Fixture {
     let input = scene2(&chunk(
         0xae50,
         &program_record(
             b"GameInitStart",
-            b"commandblock 1\ngame_nightmission 1\nsetcitytrafficvisible 1\ncommandblock 0",
+            b"commandblock 1\ngame_nightmission 1\nloaddifferences \"global.chg\"\ncommandblock 0",
         ),
     ));
     Fixture::new(Some(&world(&[dummy(0, b"part")])), Some(&input), None)
@@ -1510,10 +1514,7 @@ fn a_failed_game_init_start_run_stops_init_at_global_program_start() {
         failure.error
     );
     assert!(
-        failure
-            .error
-            .0
-            .contains("session city-traffic visibility owner unavailable"),
+        failure.error.0.contains("requires a live detector session"),
         "{}",
         failure.error
     );

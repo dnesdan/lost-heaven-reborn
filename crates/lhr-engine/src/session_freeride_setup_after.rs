@@ -36,7 +36,6 @@ use crate::frame_transform::FrameKey;
 use crate::game_camera_begin::{CameraSettings, CAMERA_C_BEHIND_HELLBOY, CAMERA_P_BEHIND};
 use crate::game_camera_runtime::{CameraCarKinematics, CameraTickInput, CameraTickOutcome};
 use crate::game_housekeeping::{del_frame_for_shadow_live, ShadowFrameOwners};
-use crate::human_actor::erase_dyn_colls;
 use crate::indicators::{
     INDF_CAR_DAMAGE, INDF_CROSSHAIR, INDF_PLAYER, INDF_RADAR, INDF_SPEED_LIMITER, INDF_TACHOMETR,
 };
@@ -46,8 +45,6 @@ use crate::scene_ownership::SceneKey;
 use crate::scene_resources::SceneResources;
 use crate::script_scheduler::{ActorReferenceId, FrameReferenceId};
 
-/// Driver seat index passed by `FreerideSetupAfter` (`player->Intern_UseCar(car, 0)`).
-const DRIVER_SEAT_INDEX: i32 = 0;
 /// Human shadow list type (`SHADOW_TYPE_HUMAN = 0`, `C_human.cpp:5638`).
 const SHADOW_TYPE_HUMAN: i32 = 0;
 /// Nominal single-frame delta (ms) used to snap `G_Camera` behind the car.
@@ -255,13 +252,11 @@ impl MissionLoadSession {
 
         // 2. Seat player in driver seat 0 (`C_human::Intern_UseCar(car, 0)`,
         //    `GAME 0x57e020`, `C_human.cpp:5607-5688`).
-        let mut player_speed_limiter = false;
         let mut car_vehicle_size = None;
         if let (Some(player), Some(car)) = (player_actor, car_actor) {
             let seat_outcome =
                 self.seat_freeride_player_in_car(scene, player, car, player_frame, car_frame)?;
             report.player_seated = seat_outcome.seated;
-            player_speed_limiter = seat_outcome.speed_limiter;
             car_vehicle_size = seat_outcome.vehicle_size;
             if report.player_seated {
                 if let Some(world_pos) = report.car_position {
@@ -305,8 +300,10 @@ impl MissionLoadSession {
             if report.player_seated {
                 if let Some(car) = car_actor {
                     indicators.add_flags(INDF_PLAYER | INDF_RADAR | INDF_TACHOMETR);
-                    if player_speed_limiter {
+                    if self.gameplay_tick.speed_limiter_enabled {
                         indicators.add_flags(INDF_SPEED_LIMITER);
+                    } else {
+                        indicators.remove_flags(INDF_SPEED_LIMITER);
                     }
                     if self.player_statics.can_car_damage() {
                         indicators.add_flags(INDF_CAR_DAMAGE);
@@ -370,10 +367,10 @@ impl MissionLoadSession {
                         })?;
                     }
                 }
-                if let Some(loader) = self.loader.as_mut() {
-                    if let Ok(human) = loader.content.actors.world.human_mut(player) {
-                        let _ = human.apply_intern_from_car(true, true);
-                    }
+                self.leave_gameplay_seat(Some(player))?;
+                if self.gameplay_tick.in_car == Some(car) {
+                    self.gameplay_tick.in_car = None;
+                    self.gameplay_tick.player_pre_car_parent = None;
                 }
             }
         }
@@ -478,7 +475,9 @@ impl MissionLoadSession {
         player_frame: Option<FrameKey>,
         car_frame: Option<FrameKey>,
     ) -> Result<SeatOutcome, String> {
-        let (seat_pos, effective_num_seats, vehicle_size) = {
+        // mafia-re 2a0d9f5 game/ui/g_loadsave.cpp:4005-4014 calls the same
+        // Intern_UseCar as other placements (game/actors/C_human.cpp:5607-5688).
+        let vehicle_size = {
             let world = &self
                 .loader
                 .as_ref()
@@ -489,118 +488,70 @@ impl MissionLoadSession {
             let car_state = world
                 .car(car)
                 .map_err(|error| format!("FreerideSetupAfter car actor: {error:?}"))?;
-            let raw_seats = car_state.num_seats();
-            let effective_seats = if raw_seats > 0 { raw_seats as i32 } else { 1 };
-            let seat_pos = car_state
-                .v_seat_pos(DRIVER_SEAT_INDEX as usize)
-                .or_else(|| car_state.seat_pos(DRIVER_SEAT_INDEX as usize))
-                .unwrap_or(DEFAULT_DRIVER_SEAT_LOCAL_POS);
             let vehicle_size = car_state.vehicle_size(false);
-            (seat_pos, effective_seats, vehicle_size)
+            let human = world
+                .human(player)
+                .map_err(|error| format!("FreerideSetupAfter player human: {error:?}"))?;
+            if human.carrying_box() || human.carrying_dead_body() {
+                return Ok(SeatOutcome {
+                    seated: false,
+                    vehicle_size,
+                });
+            }
+            vehicle_size
         };
+        if self.game_inline.get_player() != Some(player) {
+            return Err("FreerideSetupAfter: driver is not the selected player".into());
+        }
+        let player_frame = player_frame.ok_or("FreerideSetupAfter: missing player frame")?;
+        self.board_driver_with_fallback(
+            car,
+            car_frame.ok_or("FreerideSetupAfter: missing car frame")?,
+            Some(player),
+            player_frame,
+            DEFAULT_DRIVER_SEAT_LOCAL_POS,
+        )?;
+        if self.player_driven_car() != Some(car) {
+            return Err("FreerideSetupAfter: player did not acquire the driver seat".into());
+        }
 
-        // Native guard (`C_human.cpp:5609`): `if (c->GetNumSeats() <= s || box || dead_body) return;`
-        let (speed_limiter, weapon_models, had_shadow) = {
-            let world = &mut self
+        let legacy_seat = self.script_human_seat(player).is_none();
+        let had_shadow = {
+            let human = self
                 .loader
                 .as_mut()
                 .ok_or("FreerideSetupAfter: mission actors unavailable")?
                 .content
                 .actors
-                .world;
-            let human = world
+                .world
                 .human_mut(player)
                 .map_err(|error| format!("FreerideSetupAfter player human: {error:?}"))?;
-            if human.carrying_box() || human.carrying_dead_body() {
-                return Ok(SeatOutcome {
-                    seated: false,
-                    speed_limiter: human.speed_limiter(),
-                    vehicle_size,
-                });
-            }
-            if !human.apply_intern_use_car(car, DRIVER_SEAT_INDEX, effective_num_seats) {
-                return Ok(SeatOutcome {
-                    seated: false,
-                    speed_limiter: human.speed_limiter(),
-                    vehicle_size,
-                });
-            }
-            human.apply_do_aimed(false);
-            if human.runtime.colls_active || human.colls_active() {
-                erase_dyn_colls(human, &mut self.collision)
-                    .map_err(|error| format!("FreerideSetupAfter DeactivateColls: {error:?}"))?;
-            }
-            let had_shadow = human.runtime.shadow_frame.take().is_some();
-            let weapons = [
-                human.runtime.weapon_model.map(|model| model.root()),
-                human.runtime.weapon_model2.map(|model| model.root()),
-            ];
-            let speed_limiter = human.speed_limiter();
-
-            if let Ok(player_state) = world.player_mut(player) {
-                player_state.apply_fade_reset();
-            }
-            if let Ok(car_state) = world.car_mut(car) {
-                let upper = car_state.dynamic_colls_unknown();
-                car_state.set_dynamic_colls_on(true, upper);
-            }
-            if let Ok(base) = world.state_mut_inner(player) {
-                base.set_pos(seat_pos);
-                base.set_dir([0.0, 0.0, 1.0]);
-            }
-            (speed_limiter, weapons, had_shadow)
-        };
-
-        // Hide held weapon models while driving (`C_human.cpp:5681-5684`).
-        for weapon_root in weapon_models.into_iter().flatten() {
-            if self.arena.frame(weapon_root).is_ok() {
+            // The live seat transfer already hid both held models.
+            if legacy_seat {
                 self.arena
-                    .set_frame_on(weapon_root, 0)
-                    .map_err(|error| format!("FreerideSetupAfter weapon SetOn(0): {error:?}"))?;
+                    .set_rider_weapons_on(player, Some(player_frame), human, false)?;
             }
-        }
+            human.runtime.shadow_frame.take().is_some()
+        };
 
         // Remove on-foot human shadow (`C_human.cpp:5638-5639`).
         if had_shadow {
-            if let Some(p_key) = player_frame {
-                let mut shadow_owners = FreerideShadowOwners {
-                    arena: &mut self.arena,
-                    driver: &mut self.driver,
-                    resources: &self.resources,
-                    scene,
-                };
-                let _ = del_frame_for_shadow_live(
-                    &mut self.game_lists,
-                    p_key,
-                    SHADOW_TYPE_HUMAN,
-                    &mut shadow_owners,
-                )?;
-            }
-        }
-
-        // Position player model at driver seat & parent it to car frame
-        // (`C_human.cpp:5643-5647`).
-        if let (Some(p_key), Some(c_key)) = (player_frame, car_frame) {
-            self.arena
-                .set_frame_position(p_key, seat_pos)
-                .map_err(|error| format!("FreerideSetupAfter player SetPos: {error:?}"))?;
-            self.arena
-                .set_frame_direction(p_key, [0.0, 0.0, 1.0], 0.0)
-                .map_err(|error| format!("FreerideSetupAfter player SetDir: {error:?}"))?;
-            self.arena
-                .update_frame(p_key)
-                .map_err(|error| format!("FreerideSetupAfter player Update: {error:?}"))?;
-            self.arena
-                .link_frame(p_key, Some(c_key), 0)
-                .map_err(|error| format!("FreerideSetupAfter player LinkTo(car): {error:?}"))?;
-            self.arena
-                .update_frame(p_key)
-                .map_err(|error| format!("FreerideSetupAfter player Update2: {error:?}"))?;
+            let mut shadow_owners = FreerideShadowOwners {
+                arena: &mut self.arena,
+                driver: &mut self.driver,
+                resources: &self.resources,
+                scene,
+            };
+            let _ = del_frame_for_shadow_live(
+                &mut self.game_lists,
+                player_frame,
+                SHADOW_TYPE_HUMAN,
+                &mut shadow_owners,
+            )?;
         }
 
         Ok(SeatOutcome {
             seated: true,
-            speed_limiter,
             vehicle_size,
         })
     }
@@ -632,10 +583,12 @@ impl MissionLoadSession {
                 .map_err(|error| format!("FreerideSetupAfter G_Camera::SetPlayer: {error:?}"))?;
         }
 
-        let mut settings = FreerideCameraSettings;
-        self.camera_runtime
-            .set_car(&mut self.arena, Some(car_frame), &mut settings)
-            .map_err(|error| format!("FreerideSetupAfter G_Camera::SetCar: {error:?}"))?;
+        if self.camera_runtime.car_frame() != Some(car_frame) {
+            let mut settings = FreerideCameraSettings;
+            self.camera_runtime
+                .set_car(&mut self.arena, Some(car_frame), &mut settings)
+                .map_err(|error| format!("FreerideSetupAfter G_Camera::SetCar: {error:?}"))?;
+        }
 
         let bound = self.camera_runtime.car_frame() == Some(car_frame);
 
@@ -731,7 +684,6 @@ impl MissionLoadSession {
 
 struct SeatOutcome {
     seated: bool,
-    speed_limiter: bool,
     vehicle_size: Option<[f32; 3]>,
 }
 
@@ -1054,6 +1006,95 @@ mod tests {
     }
 
     #[test]
+    fn freeride_driver_claims_the_live_seat_and_first_exit_restores_both_collision_objects() {
+        use crate::mission_load_session::GameplayInputState;
+
+        let fixture = TestFixture::new("freeride-live-seat");
+        let (mut session, scene) = open_freeride_session(&fixture, 0.0, 0.0, 0.0);
+        install_start_marker_and_camera(&mut session, scene, [25.0, 0.0, 40.0], [0.0, 0.0, 1.0]);
+        session.setup_freeride().unwrap();
+        let setup = session.freeride_setup_progress();
+        let player = setup.player().unwrap();
+        let car = setup.car().unwrap();
+        let model = setup.player_model().unwrap();
+        let root = model.root();
+        // Let player GameInit allocate the real lower and upper spheres.
+        let base = session.arena.create_dummy_frame().unwrap();
+        session.arena.set_frame_name(base, Some(b"base")).unwrap();
+        session.arena.link_frame(base, Some(root), 0).unwrap();
+        session.arena.add_frame(model, base).unwrap();
+        session.arena.release(base).unwrap();
+        let driver = [-0.46, 0.72, 0.14];
+        let world = &mut session.loader.as_mut().unwrap().content.actors.world;
+        let (state, services) = world.car_and_services_mut(car).unwrap();
+        state.set_test_seats(services, &[driver, [0.46, 0.72, 0.14]]);
+        session.player_select_for_init().unwrap();
+        session.car_game_init_in_session(scene, car).unwrap();
+        let init = session.player_game_init_in_session(scene, player).unwrap();
+        assert_eq!(init.human.dyn_colls_inserted, 2);
+        session.camera_and_chase_for_init().unwrap();
+        session.mark_game_initialized_for_init().unwrap();
+
+        let world = &session.loader.as_ref().unwrap().content.actors.world;
+        let human = world.human(player).unwrap();
+        let keys = human.runtime.coll_objects.each_ref().map(|slot| {
+            let object = slot.as_ref().unwrap();
+            assert!(object.in_cell());
+            object.key()
+        });
+        assert!(session.setup_freeride_after().unwrap().player_seated);
+        assert_eq!(session.gameplay_tick.in_car, Some(car));
+        assert_eq!(session.script_human_seat(player), Some(0));
+        let world = &session.loader.as_ref().unwrap().content.actors.world;
+        let human = world.human(player).unwrap();
+        assert_eq!(world.car(car).unwrap().seat_owner(0), Some(player));
+        assert_eq!(human.car(), Some(car));
+        assert_eq!(human.runtime.last_car, Some(car));
+        assert_eq!(human.runtime.pos, driver);
+        assert!(human.inventory().system().in_car());
+        assert!(!human.colls_active());
+        assert_eq!(human.runtime.coll_frames, [Some(root), Some(base)]);
+        for (slot, key) in human.runtime.coll_objects.iter().zip(keys) {
+            let object = slot.as_ref().unwrap();
+            assert_eq!(object.key(), key);
+            assert!(!object.in_cell());
+        }
+
+        let exit = GameplayInputState {
+            enter_exit_car_pressed: true,
+            ..Default::default()
+        };
+        assert!(!session.tick_gameplay(16, &exit).unwrap().in_car);
+        assert_eq!(session.script_human_seat(player), None);
+        let world = &session.loader.as_ref().unwrap().content.actors.world;
+        let human = world.human(player).unwrap();
+        assert_eq!(world.car(car).unwrap().seat_owner(0), None);
+        assert_eq!(human.car(), None);
+        assert_eq!(human.runtime.last_car, Some(car));
+        assert_eq!(human.action_state(), HUMAN_ACTION_STAND);
+        assert!(!human.inventory().system().in_car());
+        assert!(human.colls_active() && human.runtime.colls_active);
+        assert_eq!(human.runtime.coll_frames, [Some(root), Some(base)]);
+        for (slot, key) in human.runtime.coll_objects.iter().zip(keys) {
+            let object = slot.as_ref().unwrap();
+            assert_eq!(object.key(), key);
+            let cell = session.collision.dynamic_cell(object).unwrap();
+            assert!(cell.objects.contains(&key));
+        }
+
+        session.release_gameplay_tick_host().unwrap();
+        session.car_game_done_in_session(car).unwrap();
+        let world = &mut session.loader.as_mut().unwrap().content.actors.world;
+        let (state, services) = world.car_and_services_mut(car).unwrap();
+        state.set_test_seats(services, &[]);
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            super::super::MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
     fn setup_freeride_after_applies_night_hud_options_and_host_release_restores_state() {
         let fixture = TestFixture::new("night-release");
         let (mut session, scene) = open_freeride_session(&fixture, 1.0, 1.0, 1.0);
@@ -1081,6 +1122,7 @@ mod tests {
         assert!(report.player_seated);
         assert!(report.camera_bound_to_car);
         assert!(report.night_mission);
+        assert!(session.gameplay_tick.speed_limiter_enabled);
         let ind = session.indicators().unwrap();
         assert!(ind.is_shown(INDF_SPEED_LIMITER));
         assert!(ind.is_shown(INDF_CAR_DAMAGE));
@@ -1090,6 +1132,8 @@ mod tests {
         // Explicit host release cleanly unseats player, relinks to primary sector,
         // clears car HUD/radar, and unbinds chase camera.
         session.release_freeride_setup_after_host().unwrap();
+        assert_eq!(session.gameplay_tick.in_car, None);
+        assert!(!session.gameplay_tick.speed_limiter_enabled);
         let primary = session.arena.primary_sector_frame(scene);
         let player_frame = session.live_actor_frame(player).unwrap();
         assert_eq!(session.arena.links(player_frame).unwrap().parent, primary);
@@ -1098,6 +1142,8 @@ mod tests {
             let human = world.human(player).unwrap();
             assert_eq!(human.car(), None);
             assert_eq!(human.action_state(), HUMAN_ACTION_STAND);
+            assert!(!human.inventory().system().in_car());
+            assert!(human.speed_limiter());
         }
         assert_eq!(session.camera_runtime().car_frame(), None);
         assert_eq!(session.camera_runtime().mode(), CAMERA_P_BEHIND);
@@ -1135,6 +1181,8 @@ mod tests {
         let report = session.setup_freeride_after().unwrap();
         assert!(!report.player_seated);
         assert!(!report.camera_bound_to_car);
+        assert_eq!(session.gameplay_tick.in_car, None);
+        assert_eq!(session.script_human_seat(player), None);
         assert!(report.mission_numbers_cleared);
         assert!(report.location_cleared);
         assert_eq!(session.freeride.location, 0);

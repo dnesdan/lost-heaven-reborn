@@ -67,6 +67,19 @@ pub struct HumanPropertyRead {
     pub wingman: i32,
 }
 
+/// Read the definition table only at a reached flags or ammunition query.
+pub trait ScriptItemDefinitions {
+    fn items(&self) -> Option<&[crate::inventory_system::ItemDef]>;
+}
+
+/// Borrowed only for one instruction. A missing item definition table is
+/// observable when an operation needs flags or ammunition limits.
+pub struct ScriptHumanInventory<'a> {
+    pub inventory: &'a mut crate::human_actor::HumanInventory,
+    pub holster_requires_carry_drop: bool,
+    pub definitions: Option<&'a dyn ScriptItemDefinitions>,
+}
+
 pub trait LookupWorldBackend {
     /// Explicit admission for Game.exe's CRT comparator. This locale state is
     /// independent of the LS3DF CRT state used by FrameLookupBackend.
@@ -114,6 +127,14 @@ pub trait LookupWorldBackend {
         let _ = game_act_state_changed;
         Err(LookupError::UnsupportedWorldBackend)
     }
+    /// SETTIMEOUTEVENT accepts a detector or entity, even before its first
+    /// tick. A different actor type leaves the previous callback untouched.
+    fn has_event_program_type(&self, _actor: ActorReferenceId) -> Result<bool, LookupError> {
+        Err(LookupError::UnsupportedWorldBackend)
+    }
+    fn force_human_fall(&mut self, _actor: ActorReferenceId) -> Result<(), LookupError> {
+        Err(LookupError::UnsupportedWorldBackend)
+    }
     /// Original C_program::SetEvent for a target actor's program (EVENT
     /// 73/SETEVENT 74). Returns true if the caller should advance (no event or
     /// event started), false if the caller should jump to its label (already
@@ -130,23 +151,19 @@ pub trait LookupWorldBackend {
         let _ = game_act_state_changed;
         Err(LookupError::UnsupportedWorldBackend)
     }
-    /// Original CMD_HUMAN_ADDWEAPON inventory push for a resolved human. The
-    /// default refuses; the mission world serves the live actor.
-    fn human_add_weapon(
-        &mut self,
-        actor: ActorReferenceId,
-        id: u16,
-        loaded: i32,
-        spare: i32,
-    ) -> Result<(), LookupError> {
-        let _ = actor;
-        let _ = id;
-        let _ = loaded;
-        let _ = spare;
+    /// Hand commands check GetType before reading even the frame register.
+    fn is_human(&self, _actor: ActorReferenceId) -> Result<bool, LookupError> {
         Err(LookupError::UnsupportedWorldBackend)
     }
-    /// Original CMD_FRM_SETON frame switch (mafia-re 113b5b6
-    /// game/mission/C_program.cpp:3134) for a resolved frame. The world
+    /// None means an actual non-human actor. Stale handles remain errors.
+    fn human_inventory(
+        &mut self,
+        _actor: ActorReferenceId,
+    ) -> Result<Option<ScriptHumanInventory<'_>>, LookupError> {
+        Err(LookupError::UnsupportedWorldBackend)
+    }
+    /// Original CMD_FRM_SETON frame switch (mafia-re 2a0d9f5
+    /// game/mission/C_program.cpp:3334-3387) for a resolved frame. The world
     /// applies the core arena on/off store and reports the device side
     /// effects it deferred. The default refuses; a world with arena ownership
     /// serves the live frame.
@@ -175,7 +192,7 @@ pub trait LookupWorldBackend {
     /// detector, serving the C_program DETECTOR_SETSIGNAL case (mafia-re
     /// game/mission/C_program.cpp:3341-3350). A resolved non-detector is
     /// the native silent type gate and reports success without storing,
-    /// like the human_add_weapon NotHuman gate in the mission world. The
+    /// like the human inventory type gate in the mission world. The
     /// default refuses; the mission world serves the live actor.
     fn set_detector_signal(
         &mut self,
@@ -201,6 +218,11 @@ pub trait LookupWorldBackend {
         let _ = frame;
         Err(LookupError::UnsupportedWorldBackend)
     }
+    /// GetWorldDir reads the current matrix, including the parent's transform.
+    fn frame_world_direction(&mut self, frame: FrameReferenceId) -> Result<[f32; 3], LookupError> {
+        let _ = frame;
+        Err(LookupError::UnsupportedWorldBackend)
+    }
     /// Original C_human::GetCar read (mafia-re 113b5b6
     /// game/actors/C_human.h:1120, GAME 0x47b7b0) for HUMAN_GETOWNER
     /// (C_program.cpp:4325). None-outer is the native PLAYER/ENTITY type
@@ -212,6 +234,22 @@ pub trait LookupWorldBackend {
         actor: ActorReferenceId,
     ) -> Result<Option<Option<ActorReferenceId>>, LookupError> {
         let _ = actor;
+        Err(LookupError::UnsupportedWorldBackend)
+    }
+    /// Vehicle currently being picked by this player. The last successful
+    /// theft and the vehicle occupied by the driver are separate states.
+    fn stealing_car(
+        &self,
+        _player: ActorReferenceId,
+    ) -> Result<Option<ActorReferenceId>, LookupError> {
+        Err(LookupError::UnsupportedWorldBackend)
+    }
+    /// COMPAREOWNERWITH also consults the entity's car action timer, unlike
+    /// a plain read of the human's current car.
+    fn entity_comparison_owner(
+        &self,
+        _actor: ActorReferenceId,
+    ) -> Result<Option<ActorReferenceId>, LookupError> {
         Err(LookupError::UnsupportedWorldBackend)
     }
     /// One property of a PLAYER/ENTITY human for HUMAN_GETPROPERTY and
@@ -257,11 +295,18 @@ pub trait LookupWorldBackend {
         let _ = actor;
         Err(LookupError::UnsupportedWorldBackend)
     }
-    /// Original C_car::IsCarUsable read (mafia-re 113b5b6
-    /// game/vehicles/C_car.h:160, GAME 0x429850 STUB false;
-    /// C_program.cpp:4954) for ISCARUSABLE. None is the native CAR type gate;
-    /// Some carries the predicate (always false until the stub is replaced).
-    /// Partial: the full predicate stays DEFERRED. The default refuses.
+    /// GETCARDAMAGE reads the selected energy on a live car. A resolved
+    /// non-car yields None, while stale actors or unreadable storage fail.
+    fn car_energy(&mut self, _actor: ActorReferenceId) -> Result<Option<f32>, LookupError> {
+        Err(LookupError::UnsupportedWorldBackend)
+    }
+    /// POLICEMANAGER_ADD only checks the car's type. Even a disabled
+    /// car qualifies, while a stale owner must fail the lookup.
+    fn is_car(&self, _actor: ActorReferenceId) -> Result<bool, LookupError> {
+        Err(LookupError::UnsupportedWorldBackend)
+    }
+    /// ISCARUSABLE checks the live car with all flags. None denotes a
+    /// resolved non-car. A stale actor or unavailable vehicle is an error.
     fn is_car_usable(&self, actor: ActorReferenceId) -> Result<Option<bool>, LookupError> {
         let _ = actor;
         Err(LookupError::UnsupportedWorldBackend)
@@ -307,11 +352,12 @@ pub trait LookupWorldBackend {
         let _ = actor;
         Err(LookupError::UnsupportedWorldBackend)
     }
-    /// Original C_game::active_actors enumeration (C_detector.cpp:212,
-    /// `act_mission->game->active_actors`) for DETECTOR_INRANGE. Entries are
-    /// the live membership vector, including empty slots; the scan skips
-    /// those. The default refuses.
-    fn active_actors(&self) -> Result<&[Option<ActorReferenceId>], LookupError> {
+    /// DETECTOR_INRANGE scans C_game's active list backwards. Read one
+    /// identity at a time so live frame updates can borrow the same world.
+    fn active_actor_count(&self) -> Result<usize, LookupError> {
+        Err(LookupError::UnsupportedWorldBackend)
+    }
+    fn active_actor_at(&self, _index: usize) -> Result<Option<ActorReferenceId>, LookupError> {
         Err(LookupError::UnsupportedWorldBackend)
     }
     /// Original DETECTOR_INRANGE candidate gate (C_detector.cpp:216-217) for
@@ -351,39 +397,29 @@ pub trait LookupWorldBackend {
         let _ = flags;
         Err(LookupError::UnsupportedWorldBackend)
     }
-    /// Original C_detector::EraseColls (mafia-re 113b5b6
-    /// game/actors/C_detector.cpp:146-166, GAME 0x433ae0) for the WAITFORHIT,
-    /// CREATEDYNCOLL and ERASEDYNCOLL arms: take each collision back from the
-    /// game collision system and free it. No dynamic-collision owner exists
-    /// yet (CreateColls itself is a STUB, GAME 0x4330b0), so the default
-    /// refuses with UnsupportedWorldBackend; a future collision owner serves
-    /// the live registry. Loud refusal, never a silent no-op.
-    fn detector_erase_colls(&mut self, actor: ActorReferenceId) -> Result<(), LookupError> {
-        let _ = actor;
+    /// mafia-re 2a0d9f5 game/actors/C_detector.cpp:331-351. A session lends
+    /// the same collision owner its other actors use, including at teardown.
+    fn detector_erase_colls(
+        &mut self,
+        _actor: ActorReferenceId,
+        _game: Option<&mut crate::game_collision::GameCollision>,
+    ) -> Result<(), LookupError> {
         Err(LookupError::UnsupportedWorldBackend)
     }
-    /// Original C_detector::CreateColls (mafia-re 113b5b6
-    /// game/actors/C_detector.cpp:273-277, STUB GAME 0x4330b0) for the
-    /// WAITFORHIT (static, `dynamic` false) and CREATEDYNCOLL (dynamic, true)
-    /// arms. No collision owner exists yet, so the default refuses with
-    /// UnsupportedWorldBackend; a future collision owner serves the live
-    /// registry. Loud refusal, never a silent no-op.
+    /// mafia-re 2a0d9f5 game/actors/C_detector.cpp:228-275. Both modes
+    /// register moving-grid objects. Only CREATEDYNCOLL follows its frame.
     fn detector_create_colls(
         &mut self,
-        actor: ActorReferenceId,
-        dynamic: bool,
+        _actor: ActorReferenceId,
+        _dynamic: bool,
+        _game: Option<&mut crate::game_collision::GameCollision>,
     ) -> Result<(), LookupError> {
-        let _ = actor;
-        let _ = dynamic;
         Err(LookupError::UnsupportedWorldBackend)
     }
-    /// Original DETECTOR_WAITFORUSE tail (mafia-re 113b5b6
-    /// game/actors/C_detector.cpp:229-235): drop the previous use object from
-    /// the game registry, then CreateUO(id, second == 0) (STUB GAME 0x433b80;
-    /// parameter meanings unknown per C_detector.h:55-57). No using-object
-    /// owner exists yet (the C_game registry plus the detector 0xe0 item), so
-    /// the default refuses with UnsupportedWorldBackend. Loud refusal, never
-    /// a silent no-op.
+    /// DETECTOR_WAITFORUSE (mafia-re 2a0d9f5 game/actors/C_detector.cpp:453-459).
+    /// A world with its own registry can implement the full operation here.
+    /// The mission world borrows the registry through the session effects
+    /// owner, so the VM routes the default refusal to that owner.
     fn detector_create_use_object(
         &mut self,
         actor: ActorReferenceId,
@@ -403,36 +439,6 @@ pub trait LookupWorldBackend {
         locked: bool,
     ) -> Result<(), LookupError> {
         let _ = (actor, locked);
-        Err(LookupError::UnsupportedWorldBackend)
-    }
-    /// Script `DOOR_ENABLEUS` (`41`, `C_program.cpp:3648`): toggles `DOORF_NO_USE`
-    /// on an `ACTOR_DOOR` (silent no-op on non-doors). Default refuses.
-    fn set_door_enable_using(
-        &mut self,
-        actor: ActorReferenceId,
-        enabled: bool,
-    ) -> Result<(), LookupError> {
-        let _ = (actor, enabled);
-        Err(LookupError::UnsupportedWorldBackend)
-    }
-    /// Script `HUMAN_ISWEAPON` (`62`, `C_program.cpp:4029`): returns `Some(has)`
-    /// for a human actor, `None` for non-humans. Default refuses.
-    fn human_is_weapon(
-        &self,
-        actor: ActorReferenceId,
-        weapon_id: u16,
-    ) -> Result<Option<bool>, LookupError> {
-        let _ = (actor, weapon_id);
-        Err(LookupError::UnsupportedWorldBackend)
-    }
-    /// Script `HUMAN_CANADDWEAPON` (`60`, `C_program.cpp:3936`): returns
-    /// `Some(can_add)` for a human actor, `None` for non-humans. Default refuses.
-    fn human_can_add_weapon(
-        &self,
-        actor: ActorReferenceId,
-        weapon_id: u16,
-    ) -> Result<Option<bool>, LookupError> {
-        let _ = (actor, weapon_id);
         Err(LookupError::UnsupportedWorldBackend)
     }
     /// Script `ACTOR_SETPLACEMENT` (`110`, `C_program.cpp:4787`): positions and
@@ -478,26 +484,19 @@ pub struct LiveActor<'a> {
 /// DETECTOR_WAITFORHIT, gates CREATEDYNCOLL/ERASEDYNCOLL) and dyn_colls (0xdf,
 /// DETECTOR_CREATEDYNCOLL collisions following the frame via Update until
 /// ERASEDYNCOLL). Both nulled by GameInit (GAME 0x432a00). Plain bools; the
-/// collision arrays they gate stay with the future collision owner.
+/// collision arrays they gate live with this detector incarnation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DetectorCollisionFlags {
     pub wait_for_hit: bool,
     pub dyn_colls: bool,
 }
-/// Core CMD_FRM_SETON switch report. The device side effects below stay
-/// deferred to game/device owners, like other deferred device effects: sound
-/// frames take the device switch instead of the arena store, the chase-camera
-/// guard needs the player car and camera mode, placement/projector updates
-/// need the game scene, and shadow add/delete plus the car tick need the actor
-/// owners. Each flag is an explicit unavailable marker for its effect.
+/// Core CMD_FRM_SETON switch report. A sound uses the immediate mixer
+/// switch. Other frames can require camera, placement or shadow owners.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameSetOnOutcome {
-    /// The arena on/off store ran (false for sound frames, whose device
-    /// switch stays deferred and runs no arena store, matching the native
-    /// break).
+    /// The arena on/off store ran.
     pub core_applied: bool,
-    /// Sound, chase-camera, placement, projector and shadow side effects stay
-    /// deferred; true while any applies to the switched frame.
+    /// True if the world deferred device-specific effects.
     pub device_effects_deferred: bool,
 }
 /// Live read lease, valid only while all object owners and collection storage are

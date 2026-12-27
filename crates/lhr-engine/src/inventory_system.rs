@@ -403,6 +403,20 @@ impl InventorySystem {
         }
     }
 
+    /// A target scene builds its own using objects. Preserve all physical
+    /// slots, including the temporary seat, but never export those handles.
+    pub(crate) fn clone_for_scene(&self) -> Self {
+        let mut saved = self.clone_items();
+        for item in saved.items.iter_mut().chain(&mut saved.pockets).chain([
+            &mut saved.right_hand,
+            &mut saved.big_weapon,
+            &mut saved.car_item,
+        ]) {
+            item.using_object = 0;
+        }
+        saved
+    }
+
     fn clamped_num_items(&self) -> usize {
         usize::try_from(self.num_items)
             .unwrap_or(INVENTORY_ITEMS)
@@ -465,6 +479,21 @@ impl InventorySystem {
 
     pub fn items(&self) -> &[GameItem; INVENTORY_ITEMS] {
         &self.items
+    }
+
+    /// Restore the packed nonweapon slots from a mission-owned capture.
+    /// Never reuse a previous scene's using object or stale tail entries.
+    #[cfg(test)]
+    pub(crate) fn replace_carried_items(&mut self, items: &[GameItem]) {
+        assert!(items.len() <= INVENTORY_ITEMS, "invalid carried item count");
+        self.items.fill(GameItem::default());
+        self.num_items = items.len() as u32;
+        for (slot, &item) in self.items.iter_mut().zip(items) {
+            *slot = GameItem {
+                using_object: 0,
+                ..item
+            };
+        }
     }
 
     pub fn item(&self, index: usize) -> Option<&GameItem> {
@@ -577,7 +606,11 @@ impl InventorySystem {
     // -----------------------------------------------------------------------
 
     /// `G_Inventory::Select` (`Game.exe` RVA `0x207bc0`, VA `0x607bc0`,
-    /// `game/ui/g_loadsave.cpp:1287-1352`).
+    /// mafia-re 2a0d9f5 game/ui/g_loadsave.cpp:1287-1352).
+    /// Static cross-check in the supplied PC binary (llvm-objdump):
+    /// RVAs 0x207bdd/0x207d3a/0x207e15/0x207ed7 select pocket, big,
+    /// car or item. Failed stows swap like places, with the car and
+    /// dropped list as overflow destinations for unlike places.
     ///
     /// Brings the item from `(kind, index)` into the right hand, stowing or
     /// swapping the previous right-hand item and placing overflow into
@@ -972,7 +1005,10 @@ impl InventorySystem {
     // -----------------------------------------------------------------------
 
     /// `G_Inventory::HaveSpaceFor` (`Game.exe` RVA `0x208aa0`, VA `0x608aa0`,
-    /// `game/ui/g_loadsave.cpp:1531-1571`).
+    /// mafia-re 2a0d9f5 game/ui/g_loadsave.cpp:1527-1567).
+    /// Static PC cross-check (llvm-objdump): unsigned id range at
+    /// RVAs 0x208aa7-0x208ab9, big/short and merge flags at
+    /// 0x208b18-0x208b79, fifth pocket then hand at 0x208c11-0x208c2a.
     ///
     /// Reports whether an item of `id` can fit into the inventory (or merge
     /// ammunition into an existing matching weapon), counting the right hand
@@ -1053,18 +1089,17 @@ impl InventorySystem {
         from: &mut GameItem,
         item_table: &[ItemDef],
     ) -> bool {
-        let from_loaded = u64::try_from(from.ammo_loaded).unwrap_or(0);
-        let from_spare = u64::try_from(from.ammo_spare).unwrap_or(0);
-        let item_spare = u64::try_from(item.ammo_spare).unwrap_or(0);
-        let total = from_loaded
-            .checked_add(from_spare)
-            .and_then(|sum| sum.checked_add(item_spare))
-            .unwrap_or(u64::MAX);
-        let max = u64::from(
-            item_table
-                .get(usize::from(item.id))
-                .map_or(0, |def| def.spare_max),
-        );
+        // mafia-re 2a0d9f5 game/ui/g_loadsave.cpp:1570-1590. Game.exe
+        // RVAs 0x208c55/5d add two 32-bit words. 0x208ca6 compares
+        // that wrapped total to spare_max as unsigned, including for
+        // negative script operands.
+        let item_spare = item.ammo_spare as u32;
+        let total = item_spare
+            .wrapping_add(from.ammo_loaded as u32)
+            .wrapping_add(from.ammo_spare as u32);
+        let max = item_table
+            .get(usize::from(item.id))
+            .map_or(0, |def| def.spare_max);
         if self.messages {
             let text_id = if item_spare >= max {
                 TEXT_WEAPON_HAVE
@@ -1073,16 +1108,9 @@ impl InventorySystem {
             };
             self.push_console_message(text_id, CONSOLE_MESSAGE_COLOR);
         }
-        if total > max {
-            item.ammo_spare = i32::try_from(max).unwrap_or(i32::MAX);
-            from.ammo_loaded = 0;
-            let remainder = total.saturating_sub(max);
-            from.ammo_spare = i32::try_from(remainder).unwrap_or(i32::MAX);
-        } else {
-            item.ammo_spare = i32::try_from(total).unwrap_or(i32::MAX);
-            from.ammo_loaded = 0;
-            from.ammo_spare = 0;
-        }
+        item.ammo_spare = total.min(max) as i32;
+        from.ammo_loaded = 0;
+        from.ammo_spare = total.saturating_sub(max) as i32;
         from.ammo_spare == 0
     }
 
@@ -1091,7 +1119,10 @@ impl InventorySystem {
     // -----------------------------------------------------------------------
 
     /// `G_Inventory::InsertFree` (`Game.exe` RVA `0x208ce0`, VA `0x608ce0`,
-    /// `game/ui/g_loadsave.cpp:1597-1623`).
+    /// mafia-re 2a0d9f5 game/ui/g_loadsave.cpp:1593-1620).
+    /// Static PC cross-check (llvm-objdump): RVAs 0x208d0f-0x208d46
+    /// classify the big slot, 0x208d67-0x208d89 check and scan five
+    /// pockets, 0x208ddd-0x208e14 append one of four packed items.
     ///
     /// Places `item` into the first free non-hand slot compatible with its
     /// flags (`big_weapon`, `pockets`, or `items`). Returns `false` if no
@@ -1425,19 +1456,42 @@ impl InventorySystem {
     pub fn set_can_have_big_weapon(
         &mut self,
         can: bool,
-        mut dropped: Option<&mut Vec<GameItem>>,
+        dropped: Option<&mut Vec<GameItem>>,
         item_table: &[ItemDef],
     ) {
+        let result: Result<(), std::convert::Infallible> =
+            self.try_set_can_have_big_weapon(can, dropped, || Ok(item_table));
+        result.unwrap();
+    }
+
+    /// mafia-re 2a0d9f5 game/ui/g_loadsave.cpp:1836-1846. The permission
+    /// write precedes HaveSpaceFor, even when the item table is unavailable.
+    pub(crate) fn try_set_can_have_big_weapon<'a, E>(
+        &mut self,
+        can: bool,
+        mut dropped: Option<&mut Vec<GameItem>>,
+        definitions: impl FnOnce() -> Result<&'a [ItemDef], E>,
+    ) -> Result<(), E> {
         self.can_have_big_weapon = can;
         if !can && self.big_weapon.id != 0 {
+            let item_table = if self.big_weapon.id > GAMEITEM_SPECIAL_ACTION {
+                definitions()?
+            } else {
+                &[]
+            };
             let mut big_copy = self.big_weapon;
             let kept = self.have_space_for(u32::from(big_copy.id), true, item_table)
                 && self.insert(&mut big_copy, false, item_table);
+            // The input to Insert aliases the big slot (Game.exe RVA
+            // 0x20996a). On a merge the source's remaining ammo is the
+            // final write, including when both operands are the same item.
+            self.big_weapon = big_copy;
             if !kept {
                 push_dropped(&mut dropped, self.big_weapon);
                 self.big_weapon.id = 0;
             }
         }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -1478,26 +1532,32 @@ impl InventorySystem {
     /// `items[0..num_items]`). Queues `TEXT_NOTHING_FOUND` when nothing is found.
     pub fn enemy_to_list(&mut self, list: &mut Vec<InventorySlotRef>) {
         list.clear();
-        if self.right_hand.id != 0 && list.try_reserve(1).is_ok() {
-            list.push(InventorySlotRef::RightHand);
-        }
-        for i in 0..INVENTORY_POCKETS {
-            if self.pockets[i].id != 0 && list.try_reserve(1).is_ok() {
-                list.push(InventorySlotRef::Pocket(i));
-            }
-        }
-        if self.big_weapon.id != 0 && list.try_reserve(1).is_ok() {
-            list.push(InventorySlotRef::BigWeapon);
-        }
-        let item_count = self.clamped_num_items();
-        for j in 0..item_count {
+        for slot in self.enemy_slots() {
             if list.try_reserve(1).is_ok() {
-                list.push(InventorySlotRef::Item(j));
+                list.push(slot);
             }
         }
         if list.is_empty() {
             self.push_console_message(TEXT_NOTHING_FOUND, CONSOLE_MESSAGE_COLOR);
         }
+    }
+
+    /// Read the same places for the host's on-foot prompt without opening
+    /// a menu or sending an empty-body message every frame. The car item
+    /// is absent (mafia-re 2a0d9f5 game/ui/g_loadsave.cpp:1859-1873).
+    pub(crate) fn enemy_slots(&self) -> impl Iterator<Item = InventorySlotRef> + '_ {
+        use InventorySlotRef::*;
+        (self.right_hand.id != 0)
+            .then_some(RightHand)
+            .into_iter()
+            .chain(
+                self.pockets
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, item)| (item.id != 0).then_some(Pocket(i))),
+            )
+            .chain((self.big_weapon.id != 0).then_some(BigWeapon))
+            .chain((0..self.clamped_num_items()).map(Item))
     }
 
     // -----------------------------------------------------------------------
@@ -2486,6 +2546,25 @@ mod tests {
     }
 
     #[test]
+    fn disabling_big_slot_keeps_the_aliased_source_ammo_writes() {
+        let table = sample_item_table();
+        let mut inventory = InventorySystem::new();
+        let mut dropped = Vec::new();
+        *inventory.right_hand_mut() = GameItem::new(ID_KNIFE, 0, 0);
+        *inventory.big_weapon_mut() = GameItem::new(ID_THOMPSON, 20, 40);
+        inventory.set_can_have_big_weapon(false, Some(&mut dropped), &table);
+        assert_eq!(*inventory.big_weapon(), GameItem::new(ID_THOMPSON, 0, 0));
+        assert!(dropped.is_empty());
+
+        // The source is also the destination. 50 + 80 + 80 - 150 = 60
+        // stays on the displaced item after the reserve cap.
+        *inventory.big_weapon_mut() = GameItem::new(ID_THOMPSON, 50, 80);
+        inventory.set_can_have_big_weapon(false, Some(&mut dropped), &table);
+        assert_eq!(inventory.big_weapon().id, 0);
+        assert_eq!(dropped, [GameItem::new(ID_THOMPSON, 0, 60)]);
+    }
+
+    #[test]
     fn set_can_have_big_weapon_and_set_in_car() {
         let table = sample_item_table();
         let mut inv = InventorySystem::new();
@@ -2625,16 +2704,20 @@ mod tests {
     }
 
     #[test]
-    fn dobij_naboje_checked_arithmetic_no_overflow() {
+    fn dobij_naboje_uses_the_wrapped_word_before_the_unsigned_cap() {
         let table = sample_item_table();
         let mut inv = InventorySystem::new();
         let mut target = GameItem::new(ID_COLT_1911, 7, i32::MAX - 2);
         let mut source = GameItem::new(ID_COLT_1911, i32::MAX, i32::MAX);
-        // Must not overflow or panic; clamps spare to spare_max (28).
+        // The 32-bit total is 0x7ffffffb before the cap of 28.
         assert!(!inv.dobij_naboje(&mut target, &mut source, &table));
         assert_eq!(target.ammo_spare, 28);
         assert_eq!(source.ammo_loaded, 0);
-        assert_eq!(source.ammo_spare, i32::MAX);
+        assert_eq!(source.ammo_spare, i32::MAX - 4 - 28);
+        let mut source = GameItem::new(ID_COLT_1911, -30, 3);
+        assert!(inv.dobij_naboje(&mut target, &mut source, &table));
+        assert_eq!((target.ammo_loaded, target.ammo_spare), (7, 1));
+        assert_eq!((source.ammo_loaded, source.ammo_spare), (0, 0));
     }
 
     #[test]

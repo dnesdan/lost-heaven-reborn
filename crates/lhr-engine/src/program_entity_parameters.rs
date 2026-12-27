@@ -8,18 +8,13 @@
 //! comma-split tokenizer (16-word cap included), matching the original
 //! `local_4c[16]` token array.
 //!
-//! Only admission is reconstructed, not values or execution: the original
-//! converts words with total atoi/atof helpers (no failure mode) and maps
-//! keyword words to flag values consumed solely by the unimplemented entity
-//! Process. Rejection is purely word-count driven in every arm — keyword
-//! mismatches only select default flag values — so the ported predicate admits
-//! exactly the original's admitted shapes and retains the raw words for a
-//! future execution owner. Two arms (0x1021 STEPAWAY, 0x1024 USE_DETECTOR)
+//! This decoder checks admission by word count and keeps the raw words for
+//! the execution owner. Supported commands interpret them in the live runtime.
+//! Two arms (0x1021 STEPAWAY, 0x1024 USE_DETECTOR)
 //! read word zero unconditionally; an absent word is fail-closed here because
 //! the original out-of-bounds read is not reproducible.
 //!
-//! This is source-backed parameter handling, not original-runtime equivalence
-//! or execution of any entity command: dispatch refuses 0x1000+ opcodes.
+//! Unsupported commands still stop when the VM reaches them.
 #![forbid(unsafe_code)]
 
 use crate::program_parser::{extrude_params, ProgramParserError};
@@ -63,7 +58,7 @@ pub(crate) fn admitted_word_count(opcode: u32, count: usize) -> bool {
 
 /// One validated entity command payload: the NUL-separated parameter line plus
 /// per-word spans. Values are intentionally uninterpreted; conversions and
-/// keyword flags belong to the unimplemented Process owner.
+/// keyword flags belong to the dispatch owner.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct EntityParameter {
     text: Vec<u8>,

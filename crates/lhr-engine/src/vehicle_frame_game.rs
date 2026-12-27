@@ -36,7 +36,7 @@ impl<B: VehicleComponentTailBackend> VehicleFrameBackend<'_, B> {
         if let Some(result) = self.game_host_virtual(object, slot, arguments)? {
             return Ok(result);
         }
-        if (RESOURCE_BASE..0xc100_0000).contains(&object) {
+        if (RESOURCE_BASE..TEXTURE_END).contains(&object) {
             if slot != 0 || !arguments.is_empty() {
                 return Err(VehicleFrameError::UnavailableFrameMethod(
                     "GameInit texture virtual",
@@ -634,7 +634,7 @@ impl<B: VehicleComponentTailBackend> CarGameInitResourceBackend for VehicleFrame
                     .visual_resource_owner_mut()?
                     .game_load_glass_texture(installation, &names[0], &names[1], flags)
                     .map_err(ModelError::LoadedVisual)?;
-                let address = self.texture_address(key)?;
+                let address = self.acquired_texture_address(key)?;
                 memory.write_word_with_backend(self, output, address)?;
                 Ok(0)
             }

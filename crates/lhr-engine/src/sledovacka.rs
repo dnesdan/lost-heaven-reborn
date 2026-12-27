@@ -32,8 +32,9 @@ use crate::native_transform::{
     vector_add, vector_dot, vector_scale, vector_square, vector_sub, SMatrix,
 };
 use crate::road_network::{
-    find_path, RoadNetwork, ROAD_INVALID_NODE, ROAD_LANE_STRIDE, ROAD_LINK_SNAP_OFFSET,
-    ROAD_NODE_SNAP_OFFSET, ROAD_SUBLANES, ROAD_SUBLANE_STRIDE, ROAD_ZONE_BIT,
+    find_path, FindPathError, RoadNetwork, ROAD_INVALID_NODE, ROAD_LANE_STRIDE,
+    ROAD_LINK_SNAP_OFFSET, ROAD_NODE_SNAP_OFFSET, ROAD_SUBLANES, ROAD_SUBLANE_STRIDE,
+    ROAD_ZONE_BIT,
 };
 use crate::script_scheduler::ActorReferenceId;
 
@@ -396,6 +397,12 @@ impl Default for SledovackaDriverRefs {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SledovackaElement {
     pub car: ActorReferenceId,
+    /// Session-only association for a suspended command. No native save
+    /// field, and autonomous or loaded manager entries have no script owner.
+    pub script_owner: Option<ActorReferenceId>,
+    /// Session-only identity of the arrest that started this chase. A later
+    /// script order can name the very same driver, car and target.
+    pub(crate) police_action_id: Option<u32>,
     pub driver: SledovackaDriverRefs,
     pub chased: Option<ActorReferenceId>,
     pub target: Option<ActorReferenceId>,
@@ -416,6 +423,8 @@ impl SledovackaElement {
     pub fn new(car: ActorReferenceId, vole_mode: i32, flags: u32) -> Self {
         Self {
             car,
+            script_owner: None,
+            police_action_id: None,
             driver: SledovackaDriverRefs::default(),
             chased: None,
             target: None,
@@ -811,7 +820,7 @@ impl SledovackaState {
         factor: f32,
         host: &mut H,
     ) -> bool {
-        if car.identity() == 0 || self.has_car(car) {
+        if self.has_car(car) {
             return false;
         }
         if let Some(t) = target {
@@ -821,43 +830,19 @@ impl SledovackaState {
         }
         host.set_axis(car, VEHDETAIL_BODY_COLLS_EACH_STEP | VEHDETAIL_WHEEL_RAYS);
         host.set_engine_on(car, true, true);
-
-        let mut driver = SledovackaDriverRefs {
-            end_speed: 1000.0,
-            next_node: 0,
-            power_factor: factor,
-            mode: DRIVER_MODE_CHASE,
-            ..SledovackaDriverRefs::default()
-        };
-        let (target_actor, chased, target_pos, vole_mode) = if let Some(t) = target {
-            driver.ignored_target = Some(t.actor);
-            driver.ignored_chased = t.car;
-            (Some(t.actor), t.car, [0.0; 3], VOLE_TARGET)
-        } else {
-            (None, None, pos, VOLE_PLACE)
-        };
-        let element = SledovackaElement {
+        self.push_hunt(
             car,
-            driver,
-            chased,
-            target: target_actor,
-            target_pos,
-            flags: SLEDF_ROADS | (flags & HUNT_CARRIED_FLAGS),
-            status: 0,
-            vole_mode,
-            timer: 0,
-            timer2: 0,
-            blocking_car: None,
-            limit: (time_secs as f32) * 1000.0,
-            limit2: 0.0,
-            horn_time: 0,
-        };
-        self.elements.push(element);
+            target.map(|t| (t.actor, t.car)),
+            flags,
+            time_secs,
+            pos,
+            factor,
+        );
 
         host.set_handbrake_lock(car, true);
         host.radar_remove_car(car);
         host.radar_add_car(car, SLEDOVACKA_RADAR_COLOR);
-        self.road_net_bound = true;
+        self.bind_hunt_roads();
         if self.change_tables {
             let levels = host.levels_count(car);
             if levels > 1 {
@@ -889,6 +874,49 @@ impl SledovackaState {
         true
     }
 
+    /// State shared with the fallible session bindings. The caller has
+    /// checked for duplication and has started the engine. A scoped car
+    /// with identity zero is valid, only an absent handle is null.
+    /// mafia-re 2a0d9f5 game/ai/C_sledovacka.cpp:117-141.
+    pub(crate) fn push_hunt(
+        &mut self,
+        car: ActorReferenceId,
+        target: Option<(ActorReferenceId, Option<ActorReferenceId>)>,
+        flags: u32,
+        time_secs: u32,
+        pos: [f32; 3],
+        factor: f32,
+    ) {
+        let mode = if target.is_some() {
+            VOLE_TARGET
+        } else {
+            VOLE_PLACE
+        };
+        let mut element =
+            SledovackaElement::new(car, mode, SLEDF_ROADS | (flags & HUNT_CARRIED_FLAGS));
+        if let Some((actor, vehicle)) = target {
+            element.target = Some(actor);
+            element.chased = vehicle;
+        } else {
+            element.target_pos = pos;
+        }
+        element.driver = SledovackaDriverRefs {
+            ignored_target: element.target,
+            ignored_chased: element.chased,
+            end_speed: 1000.0,
+            next_node: 0,
+            power_factor: factor,
+            mode: DRIVER_MODE_CHASE,
+            ..SledovackaDriverRefs::default()
+        };
+        element.limit = time_secs as f32 * 1000.0;
+        self.elements.push(element);
+    }
+
+    pub(crate) fn bind_hunt_roads(&mut self) {
+        self.road_net_bound = true;
+    }
+
     /// `C_sledovacka::AddCarMoveTo` (VA `0x4a1220`, `C_sledovacka.cpp:303-447`).
     ///
     /// Enrolls `car` driving to `pos`: backwards straight in 2 nodes
@@ -907,12 +935,42 @@ impl SledovackaState {
         roads: &RoadNetwork,
         host: &mut H,
     ) -> bool {
-        if car.identity() == 0 || self.has_car(car) {
+        if self.has_car(car) {
             return false;
         }
         host.set_axis(car, VEHDETAIL_BODY_COLLS_EACH_STEP | VEHDETAIL_WHEEL_RAYS);
         host.set_engine_on(car, true, true);
+        self.push_move_to(
+            car,
+            pos,
+            backwards,
+            stop,
+            flags,
+            Some(roads),
+            host.car_world_pos(car),
+            || host.car_pos(car),
+        )
+        .unwrap_or(false)
+    }
 
+    /// The two-node reverse path does not access roads. The session can
+    /// therefore execute it even in a scene with no road network.
+    /// mafia-re 2a0d9f5 game/ai/C_sledovacka.cpp:303-447, Game.exe
+    /// RVAs 0xa1220-0xa1c30. A valid but unreachable route returns false
+    /// with the published element at next_node=0. Preserve malformed-data
+    /// errors separately so the session can report them to the issuer.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_move_to(
+        &mut self,
+        car: ActorReferenceId,
+        pos: [f32; 3],
+        backwards: bool,
+        stop: bool,
+        flags: u32,
+        roads: Option<&RoadNetwork>,
+        world_pos: [f32; 3],
+        local_pos: impl FnOnce() -> [f32; 3],
+    ) -> Result<bool, FindPathError> {
         let driver = SledovackaDriverRefs {
             next_node: 0,
             power_factor: 1.0,
@@ -922,6 +980,8 @@ impl SledovackaState {
         };
         let mut element = SledovackaElement {
             car,
+            script_owner: None,
+            police_action_id: None,
             driver,
             chased: None,
             target: None,
@@ -937,7 +997,6 @@ impl SledovackaState {
             horn_time: 0,
         };
 
-        let world_pos = host.car_world_pos(car);
         if backwards {
             element.flags = SLEDF_MOVE_BACKWARDS;
             let mut node = SledovackaCarNode {
@@ -956,15 +1015,18 @@ impl SledovackaState {
             element.driver.next_node = 1;
             element.driver.state = DRIVER_STATE_REVERSE_TO_NODE;
             self.elements.push(element);
-            return true;
+            return Ok(true);
         }
 
         element.flags = SLEDF_MOVE_ROADS | (flags & SLEDF_NATVRDO);
         self.elements.push(element);
         let elem_idx = self.elements.len() - 1;
+        let Some(roads) = roads else {
+            return Ok(false);
+        };
         self.road_net_bound = true;
 
-        let near_from = road_get_near_node(roads, host.car_pos(car));
+        let near_from = road_get_near_node(roads, local_pos());
         let near_to = road_get_near_node(roads, pos);
         let from = if near_from == ROAD_INVALID_NODE {
             ROAD_INVALID_NODE
@@ -991,9 +1053,8 @@ impl SledovackaState {
 
             if from != to {
                 let mut raw_path = Vec::new();
-                match find_path(roads, from, to, &mut raw_path) {
-                    Ok(true) => {}
-                    _ => return false,
+                if !find_path(roads, from, to, &mut raw_path)? {
+                    return Ok(false);
                 }
                 if raw_path.len() >= 2 {
                     if let (Some(p0), Some(p1)) = (
@@ -1062,7 +1123,7 @@ impl SledovackaState {
         }
 
         self.elements[elem_idx].driver.next_node = 1;
-        true
+        Ok(true)
     }
 
     /// `C_sledovacka::RemoveCar` (VA `0x4a1c30`, `C_sledovacka.cpp:452-480`).
@@ -1075,30 +1136,42 @@ impl SledovackaState {
         car: ActorReferenceId,
         backend: &mut B,
     ) -> bool {
-        for i in (0..self.elements.len()).rev() {
-            if self.elements[i].car == car {
-                let status = self.elements[i].status;
-                let vole_mode = self.elements[i].vole_mode;
-                backend.set_handbrake_lock(car, false);
-                backend.set_horn(car, false);
-                backend.set_invisible(car, false);
-                backend.set_dynamic_colls_off(car, false);
-                if status != SledovackaStatus::DriverDead as i32 {
-                    backend.set_power(car, 0.0, true);
-                    backend.set_brake(car, 1.0);
-                }
-                if (self.change_tables || vole_mode == VOLE_ESCAPE || vole_mode == VOLE_MOVE_TO)
-                    && backend.actual_level(car) > 0
-                {
-                    backend.set_actual_level(car, 0);
-                }
-                backend.set_axis(car, 0);
-                backend.set_max_cut_time(car, 1.0);
-                self.elements.remove(i);
-                return true;
+        self.remove_live_car(car, |brake, reset_level| {
+            backend.set_handbrake_lock(car, false);
+            backend.set_horn(car, false);
+            backend.set_invisible(car, false);
+            backend.set_dynamic_colls_off(car, false);
+            if brake {
+                backend.set_power(car, 0.0, true);
+                backend.set_brake(car, 1.0);
             }
+            if reset_level && backend.actual_level(car) > 0 {
+                backend.set_actual_level(car, 0);
+            }
+            backend.set_axis(car, 0);
+            backend.set_max_cut_time(car, 1.0);
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap_or_else(|never| match never {})
+    }
+
+    /// Remove only after all fallible live car/level/collision operations.
+    /// Failed operations leave the element and the completed write prefix.
+    pub(crate) fn remove_live_car<E>(
+        &mut self,
+        car: ActorReferenceId,
+        restore: impl FnOnce(bool, bool) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        if let Some(i) = self.elements.iter().rposition(|element| element.car == car) {
+            let element = &self.elements[i];
+            let brake = element.status != SledovackaStatus::DriverDead as i32;
+            let reset_level =
+                self.change_tables || matches!(element.vole_mode, VOLE_ESCAPE | VOLE_MOVE_TO);
+            restore(brake, reset_level)?;
+            self.elements.remove(i);
+            return Ok(true);
         }
-        false
+        Ok(false)
     }
 
     /// `C_sledovacka::PreparePath` (VA `0x4a28c0`, `C_sledovacka.cpp:687-732`).
@@ -1605,18 +1678,14 @@ impl SledovackaState {
         actor: ActorReferenceId,
         backend: &mut B,
     ) {
-        let mut i = self.elements.len();
-        while i > 0 {
-            i = i.min(self.elements.len());
-            if i == 0 {
-                break;
-            }
-            i -= 1;
-            if self.elements[i].car == actor {
-                self.remove_car(actor, backend);
-                continue;
-            }
-            let elem = &mut self.elements[i];
+        while self.remove_car(actor, backend) {}
+        self.invalidate_chase_links(actor);
+    }
+
+    // mafia-re 2a0d9f5 game/ai/C_sledovacka.cpp:2056-2088. The live
+    // caller releases its own controller through the fallible session path.
+    pub(crate) fn invalidate_chase_links(&mut self, actor: ActorReferenceId) {
+        for elem in self.elements.iter_mut().rev() {
             if elem.chased == Some(actor) {
                 elem.status = SledovackaStatus::Done as i32;
             }
@@ -1945,6 +2014,8 @@ impl SledovackaState {
 
             let element = SledovackaElement {
                 car,
+                script_owner: None,
+                police_action_id: None,
                 driver,
                 chased,
                 target,
@@ -2557,6 +2628,52 @@ mod tests {
             fwd_elem.driver.path.last().unwrap().pos[0],
             [95.0, 0.0, 0.0]
         );
+    }
+
+    #[test]
+    fn add_car_move_to_keeps_the_road_around_two_corners() {
+        // The destination is due east, but the one-way route starts north.
+        // Omitting the middle street's links makes PreparePath reject the
+        // entire route and leaves only the car and destination positions.
+        let z = ROAD_ZONE_BIT;
+        let mut roads = RoadNetwork {
+            nodes: vec![
+                make_crossing([0.0, 0.0, 0.0]),
+                make_crossing([0.0, 0.0, 10.0]),
+                make_crossing([20.0, 0.0, 10.0]),
+                make_crossing([20.0, 0.0, 0.0]),
+            ],
+            links: vec![
+                make_link([0.0, 0.0, 2.0], 0, 1),
+                make_link([6.0, 0.0, 10.0], 1, z | 2),
+                make_link([14.0, 0.0, 10.0], 2, z | 1),
+                make_link([20.0, 0.0, 2.0], 2, 3),
+            ],
+        };
+        let lanes = &[(ROAD_LANE_TYPE_TRAFFIC, 2.0)];
+        set_crossing_conn(&mut roads.nodes[0], 0, z, 1, 10.0, true, lanes);
+        set_crossing_conn(&mut roads.nodes[1], 1, z | 1, 2, 20.0, true, lanes);
+        set_crossing_conn(&mut roads.nodes[2], 2, z | 3, 3, 10.0, true, lanes);
+        let mut host = MockMoveHost {
+            pos: [1.0, 0.0, 1.0],
+            axis: 0,
+        };
+        let goal = [19.0, 0.0, 1.0];
+        let mut state = SledovackaState::new();
+        assert!(state.add_car_move_to(actor(12), goal, false, false, 0, &roads, &mut host));
+        let driver = &state.elements()[0].driver;
+        let path = &driver.path;
+        assert_eq!(driver.next_node, 1);
+        assert_eq!(path.len(), 8);
+        assert_eq!(path[0].pos[0], host.pos);
+        assert_eq!(path[1].pos[0], [1.0, 0.0, 2.0]);
+        assert_eq!(path[7].pos[0], goal);
+        let ids: Vec<_> = path[1..7].iter().map(|n| n.road_node).collect();
+        assert_eq!(ids, [z, 1, z | 1, z | 2, 2, z | 3]);
+        assert_eq!(path[1].lanes_ref, Some((0, 0)));
+        assert_eq!(path[3].lanes_ref, Some((1, 1)));
+        assert_eq!(path[4].lanes_ref, Some((1, 1)));
+        assert_eq!(path[6].lanes_ref, Some((2, 2)));
     }
 
     #[test]

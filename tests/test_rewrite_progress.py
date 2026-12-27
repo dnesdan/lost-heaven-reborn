@@ -627,12 +627,16 @@ class RewriteProgressTests(unittest.TestCase):
         # 36 GM_Menu/G_Stream/C_circuit, 51 cache/chunk/I3D helpers) in M18,
         # plus +559 new contract ports closing ALL remaining non-STL/non-CRT
         # Game.exe mafia-re functions across 13 modules in M19,
-        # plus +15 final <50% non-STL Game.exe ports in M20 (100% non-STL Game.exe!).
+        # plus +15 low-match non-STL Game.exe ports in M20.
+        # M46 adds three contracts for C_detector::Update (0x32db0),
+        # C_detector::S_hlp::cbDummyCreate (0x33670) and C_entity::CallBack (0x124070).
         self.assertEqual(game["stubs"], 0)
-        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 + 3 + 4 + 4 + 16 + 9 + 1 + 5 - 3 - 2 + 189 + 287 + 390 + 412 + 559 + 15,
-                         "0 stubs remaining across all binaries")
-        self.assertEqual(game["verified"], 149 + 531 - 2 - 2 - 2 - 1 - 3,
-                         "differential-tier stubs no longer count as verified")
+        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 + 3 + 4 + 4 + 16 + 9 + 1 + 5 - 3 - 2 + 189 + 287 + 390 + 412 + 559 + 15 + 3,
+                         "Game.exe port count must match the reviewed overlay entries")
+        # C_car::IsCarUsable (0x29850) now checks live wheel contacts.
+        # The old constant-result comparison does not verify that contract.
+        self.assertEqual(game["verified"], 149 + 531 - 2 - 2 - 2 - 1 - 3 - 1,
+                         "count only functions with current differential evidence")
         self.assertLessEqual(game["verified"], game["ported"])
         self.assertLessEqual(game["ported"], game["total"])
         ls3df = next(card for card in cards if card["name"] == "LS3DF.dll")

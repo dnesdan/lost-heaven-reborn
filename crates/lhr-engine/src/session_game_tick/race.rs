@@ -1,16 +1,27 @@
-//! Bind the installed course and its four racers to mission actors.
+//! Bind the installed course and its racers to mission actors.
 //!
-//! Both the menu championship and standalone Fairplay use this owner. The
-//! host chooses the field and the pace. The track is the scene's gate chain
-//! and paired road edges, never an oval around a fallback camera.
+//! Mission races use the script settings and installed car and driver tables.
+//! Standalone Fairplay and the championship share the original four-car field.
 #![forbid(unsafe_code)]
+
+#[path = "race/field.rs"]
+mod field;
+#[cfg(test)]
+#[path = "race/tests.rs"]
+mod tests;
 
 use super::vehicle_spawn::BoundActor;
 use super::*;
 use crate::mission_content_loading::SetupActorKind;
-use crate::race_course::{GridPose, RaceCourse, RaceRun};
+use crate::mission_load_session::collision_response::{
+    racing_car_contact, MovingCar, VehicleContact,
+};
+use crate::race_course::{
+    GridPose, RaceCourse, RaceRun, RaceTraffic, ScriptRaceSettings, MAX_RIVALS,
+};
 use crate::racing_championship::{ChampionshipCarClass as Class, ChampionshipPhase};
 use crate::session_vehicle_audio_bridge::CarWheelFrames;
+use field::{Field, Opponent};
 use glam::{Vec2, Vec3, Vec3Swizzles};
 
 const CLASSES: [Class; 4] = [
@@ -31,49 +42,91 @@ struct Racer {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct RaceGrid {
     course: RaceCourse,
-    starts: [GridPose; 4],
-    cars: [Racer; 4],
+    starts: Vec<GridPose>,
+    cars: Vec<Racer>,
     driver: BoundActor,
-    opponents: Vec<FrameKey>,
+    opponents: Vec<Opponent>,
+    player_slot: usize,
+    first_car: usize,
+    script: Option<ScriptRaceSettings>,
     pub(super) run: RaceRun,
-    selected: Class,
     pub(super) reset: bool,
 }
 
 impl RaceGrid {
-    fn car_order(&self) -> [usize; 4] {
-        let player = CLASSES
-            .iter()
-            .position(|&v| v == self.selected)
-            .unwrap_or(0);
-        [(player + 1) % 4, (player + 2) % 4, (player + 3) % 4, player]
+    fn car_at(&self, slot: usize) -> &Racer {
+        &self.cars[(self.first_car + slot) % self.cars.len()]
     }
 
     fn player(&self) -> &Racer {
-        &self.cars[self.car_order()[3]]
+        self.car_at(self.player_slot)
     }
 
-    fn rival_pose(&self, slot: usize) -> GridPose {
+    fn rival_slot(&self, i: usize) -> usize {
+        i + usize::from(i >= self.player_slot)
+    }
+
+    fn rival_car(&self, i: usize) -> &Racer {
+        self.car_at(self.rival_slot(i))
+    }
+
+    fn rival_pose(&self, i: usize) -> GridPose {
         if self.run.elapsed_ms == 0 {
-            self.poses(self.run.sign < 0.0)[slot]
+            self.start_pose(self.rival_slot(i), self.run.sign < 0.0)
         } else {
-            self.run.rival_pose(&self.course, slot)
+            self.run.rival_pose(&self.course, i)
         }
     }
 
-    fn poses(&self, reverse: bool) -> [GridPose; 4] {
-        let mut poses = self.starts;
+    fn start_pose(&self, slot: usize, reverse: bool) -> GridPose {
         if reverse {
-            poses.reverse();
-            for pose in &mut poses {
-                pose.dir = -pose.dir;
+            let pose = self.starts[self.starts.len() - 1 - slot];
+            GridPose {
+                dir: -pose.dir,
+                ..pose
             }
+        } else {
+            self.starts[slot]
         }
-        poses
     }
 }
 
 impl GameplaySessionState {
+    // The ticking code temporarily owns the grid while advancing the field.
+    fn race_lap_limit(&self, script: Option<ScriptRaceSettings>) -> u32 {
+        if let Some(script) = script {
+            script.laps
+        } else if self.championship.active {
+            self.championship.current_round_spec().laps
+        } else {
+            crate::campaign_missions::AUTODROM_TOTAL_LAPS
+        }
+    }
+
+    pub fn race_total_laps(&self) -> u32 {
+        self.race_lap_limit(self.race_grid.as_ref().and_then(|grid| grid.script))
+    }
+
+    pub fn race_competitor_count(&self) -> u32 {
+        self.race_grid
+            .as_ref()
+            .map_or(CLASSES.len(), |grid| grid.cars.len()) as u32
+    }
+
+    pub(crate) fn script_race_clock(&self) -> Option<(u32, Option<u32>)> {
+        let grid = self.race_grid.as_ref()?;
+        grid.script.map(|_| (grid.run.lap_ms, grid.run.best_ms))
+    }
+
+    pub(crate) fn race_rival_positions(&self) -> impl Iterator<Item = [f32; 2]> + '_ {
+        let legacy = self.autodrom_race.rival_positions_xz();
+        (0..self.race_competitor_count() as usize - 1).map(move |i| {
+            self.race_grid
+                .as_ref()
+                .map_or_else(|| legacy[i], |grid| grid.rival_pose(i).pos.xz().to_array())
+        })
+    }
+
     pub fn race_route(&self) -> Option<Vec<[f32; 2]>> {
         self.race_grid.as_ref().map(|grid| grid.course.route())
     }
@@ -85,7 +138,7 @@ impl GameplaySessionState {
             (
                 grid.course.gate_count(),
                 grid.course.length_m(),
-                grid.opponents.len(),
+                grid.opponents.iter().filter(|o| o.frame.is_some()).count(),
                 grid.run.meters,
             )
         })
@@ -95,10 +148,9 @@ impl GameplaySessionState {
         &self,
     ) -> impl Iterator<Item = super::super::collision_response::MovingCar> + Clone + '_ {
         self.race_grid.iter().flat_map(|grid| {
-            let order = grid.car_order();
-            (0..3).map(move |i| {
+            (0..grid.opponents.len()).map(move |i| {
                 let pose = grid.rival_pose(i);
-                let actor = grid.cars[order[i]].actor;
+                let actor = grid.rival_car(i).actor;
                 super::super::collision_response::MovingCar {
                     frame: actor.frame,
                     car_actor: Some(actor.id),
@@ -112,19 +164,16 @@ impl GameplaySessionState {
 
     pub(super) fn saved_race(&self) -> Option<crate::binary_savegame::SavedRace> {
         let grid = self.race_grid.as_ref()?;
-        let champ = &self.championship;
+        let champ = self.championship.active.then_some(&self.championship);
         Some(crate::binary_savegame::SavedRace {
+            script: grid.script,
             gates: grid.course.gate_count(),
-            class: champ.car_class,
-            difficulty: champ.difficulty,
-            phase: if champ.active {
-                champ.phase
-            } else {
-                ChampionshipPhase::Racing
-            },
+            class: champ.map(|c| c.car_class).unwrap_or_default(),
+            difficulty: champ.map(|c| c.difficulty).unwrap_or_default(),
+            phase: champ.map_or(ChampionshipPhase::Racing, |c| c.phase),
             run: grid.run.clone(),
-            best: std::array::from_fn(|i| champ.competitors[i].best_lap_ms),
-            places: std::array::from_fn(|i| champ.competitors[i].last_round_place),
+            best: std::array::from_fn(|i| champ.and_then(|c| c.competitors[i].best_lap_ms)),
+            places: std::array::from_fn(|i| champ.map_or(0, |c| c.competitors[i].last_round_place)),
         })
     }
 
@@ -180,16 +229,95 @@ impl MissionLoadSession {
         if !self.gameplay_tick.autodrom_race.active || self.gameplay_tick.race_grid.is_some() {
             return Ok(());
         }
+        self.prepare_race_grid(Field::standalone(), None)
+    }
+
+    /// Bind the race requested by RACING_MISSION6_INIT, or reconstruct its
+    /// field before restoring a RAC2 save. Re-entering the same race must not
+    /// respawn actors or reset a running clock.
+    pub fn prepare_script_race(
+        &mut self,
+        laps: u32,
+        opponents: u32,
+        circuit: u32,
+        car_id: u32,
+    ) -> Result<(), String> {
+        let settings = ScriptRaceSettings {
+            laps,
+            opponents,
+            circuit,
+            car_id,
+        };
+        settings.validate()?;
+        if self.gameplay_tick.championship.active {
+            return Err("cannot start a mission race during a championship".into());
+        }
+        if let Some(grid) = &self.gameplay_tick.race_grid {
+            return if grid.script == Some(settings)
+                && grid.opponents.iter().all(|o| o.frame.is_some())
+            {
+                Ok(())
+            } else {
+                Err("a different or incomplete racing grid is already bound".into())
+            };
+        }
+        let installation = &self.installation;
+        let circuits = installation
+            .read_original_path(crate::racing_manager::CIRCUITS_DEF_PATH)
+            .map_err(|e| format!("race circuit table: {e}"))?;
+        let acquired = !self.car_database.details_loaded();
+        if acquired {
+            self.car_database
+                .load_details(|path| {
+                    installation
+                        .read_optional_original_path(path)
+                        .map_err(|e| e.to_string())
+                })
+                .map_err(|e| format!("race car details: {e:?}"))?;
+        }
+        // An alternate may exist in an older 4DS format. Use the same
+        // reader as the actor loader before creating any frames and only
+        // check each shared model once during this binding.
+        let mut models = std::collections::HashMap::new();
+        let permissive = self.arena.permissive_original_data();
+        let field = Field::mission(
+            settings,
+            self.open_mission_name()
+                .unwrap_or(self.gameplay_tick.active_mission_name.as_bytes()),
+            circuits,
+            &self.car_database,
+            |name| {
+                if let Some(&usable) = models.get(name) {
+                    return Ok(usable);
+                }
+                let stem = &name[..name.len() - 4];
+                let usable = installation
+                    .read_optional(&format!("models/{stem}.4ds"))
+                    .map_err(|e| format!("race model {name}: {e}"))?
+                    .is_some_and(|bytes| field::usable_model(&bytes, permissive));
+                models.insert(name.to_owned(), usable);
+                Ok(usable)
+            },
+        );
+        if acquired {
+            self.car_database.unload_details();
+        }
+        self.prepare_race_grid(field?, Some(settings))
+    }
+
+    fn prepare_race_grid(
+        &mut self,
+        field: Field,
+        script: Option<ScriptRaceSettings>,
+    ) -> Result<(), String> {
         let course = RaceCourse::from_web(
             self.navigation()
                 .web_path()
                 .ok_or("circuit needs check.bin")?,
         )?;
-        let mut starts = [GridPose {
-            pos: Vec3::ZERO,
-            dir: Vec3::X,
-        }; 4];
-        for (i, start) in starts.iter_mut().enumerate() {
+        let mut starts = Vec::with_capacity(field.cars.len());
+        let forward = course.pose(0.0, 0.0, 1.0).dir;
+        for i in 0..field.cars.len() {
             let key = self
                 .find_scene_frame_ci(&format!("start{i}"))
                 .ok_or_else(|| format!("no grid frame start{i}"))?;
@@ -207,27 +335,31 @@ impl MissionLoadSession {
                 return Err(format!("invalid grid frame start{i}"));
             }
             // Use the authored orientation, with the sign given by the ordered road.
-            let forward = course.pose(0.0, 0.0, 1.0).dir;
-            *start = GridPose {
+            starts.push(GridPose {
                 pos,
                 dir: if dir.dot(forward) >= 0.0 { dir } else { -dir },
-            };
+            });
         }
-        let mut cars = Vec::with_capacity(CLASSES.len());
-        for (i, class) in CLASSES.iter().copied().enumerate() {
-            let pose = starts[(i + 3) % 4];
+        let mut cars = Vec::with_capacity(field.cars.len());
+        for (i, model) in field.cars.iter().enumerate() {
+            let (slot, label) = if script.is_some() {
+                (i, format!("racing_car{i}"))
+            } else {
+                (
+                    (i + field.player_slot) % starts.len(),
+                    format!("race_car_{i}"),
+                )
+            };
+            let pose = starts[slot];
             let actor = self.spawn_gameplay_actor(
                 SetupActorKind::Car,
-                &format!("{}.i3d", class.model_id()),
-                &format!("race_car_{i}"),
+                model,
+                &label,
                 pose.pos.to_array(),
                 pose.dir.to_array(),
             )?;
             if self.car_driving_level(actor.id) != Some(0) {
-                return Err(format!(
-                    "missing base driving level for {}",
-                    class.model_id()
-                ));
+                return Err(format!("missing base driving level for {model}"));
             }
             let wheels = collect_car_wheel_frames(&self.arena, actor.frame);
             let radius = VehicleDriveParams::from_session_car(self, actor.id).wheel_radius_m;
@@ -239,7 +371,7 @@ impl MissionLoadSession {
                 .and_then(|loader| loader.content.actors.world.car(actor.id).ok())
                 .and_then(|car| car.v_seat_pos(0))
                 .filter(|s| s.iter().all(|v| v.is_finite() && v.abs() < 3.0))
-                .ok_or_else(|| format!("invalid driver origin for {}", class.model_id()))?;
+                .ok_or_else(|| format!("invalid driver origin for {model}"))?;
             cars.push(Racer {
                 actor,
                 wheels,
@@ -253,11 +385,15 @@ impl MissionLoadSession {
         {
             BoundActor { id, frame }
         } else {
-            let start = starts[3];
+            let start = starts[field.player_slot];
             self.spawn_gameplay_actor(
                 SetupActorKind::Player,
-                "tommyracer.i3d",
-                "race_driver",
+                &field.player_model,
+                if script.is_some() {
+                    "racing_player"
+                } else {
+                    "race_driver"
+                },
                 start.pos.to_array(),
                 start.dir.to_array(),
             )?
@@ -269,15 +405,17 @@ impl MissionLoadSession {
         self.gameplay_tick.camera_pitch = 0.0;
         self.gameplay_tick.campaign_chapter.active = false;
         self.gameplay_tick.hostile_ai.clear();
-        let run = RaceRun::new(&course, &starts, false);
+        let run = RaceRun::new(&course, &starts, field.player_slot, false);
         let mut grid = RaceGrid {
             course,
             starts,
-            cars: cars.try_into().map_err(|_| "incomplete racing field")?,
+            cars,
             driver,
-            opponents: Vec::with_capacity(3),
+            player_slot: field.player_slot,
+            opponents: field.opponents,
+            first_car: 0,
+            script,
             run,
-            selected: Class::default(),
             reset: false,
         };
         let result = self.place_grid(&mut grid);
@@ -287,15 +425,28 @@ impl MissionLoadSession {
 
     fn place_grid(&mut self, grid: &mut RaceGrid) -> Result<(), String> {
         let champ = &self.gameplay_tick.championship;
-        grid.selected = if champ.active {
-            champ.car_class
+        if grid.script.is_some() && champ.active {
+            return Err("cannot turn a mission grid into a championship".into());
+        }
+        grid.first_car = if grid.script.is_some() {
+            0
         } else {
-            Class::default()
+            let selected = if champ.active {
+                champ.car_class
+            } else {
+                Class::default()
+            };
+            CLASSES
+                .iter()
+                .position(|&v| v == selected)
+                .ok_or("unknown championship car")?
+                + 1
         };
         let reverse = champ.active && champ.current_round_spec().reversed;
-        let poses = grid.poses(reverse);
-        let order = grid.car_order();
-        grid.run = RaceRun::new(&grid.course, &poses, reverse);
+        let poses: Vec<_> = (0..grid.starts.len())
+            .map(|slot| grid.start_pose(slot, reverse))
+            .collect();
+        grid.run = RaceRun::new(&grid.course, &poses, grid.player_slot, reverse);
         let scene = self
             .scene()
             .map_err(|e| format!("race scene: {e:?}"))?
@@ -308,16 +459,19 @@ impl MissionLoadSession {
         self.restore_saved_brake_lights();
         let driver = grid.driver;
         if self.gameplay_tick.in_car.is_some() {
-            self.exit_car_for_restore(Some(driver.id), Some(driver.frame), Some(primary));
+            self.exit_car_for_restore(Some(driver.id), Some(driver.frame), Some(primary))?;
         }
-        let set = self
-            .resolve_player_anim_code(0x00f7)
-            .or_else(|| self.resolve_player_anim_code(0x00fa))
-            .or_else(|| self.resolve_player_anim_code(0x00f6));
-        for (slot, &index) in order.iter().enumerate() {
-            let racer = &grid.cars[index];
-            self.position_race_car(racer, poses[slot], 0.0)?;
-            if slot == 3 {
+        let set = if grid.script.is_some() {
+            self.resolve_player_anim_code(crate::racing_manager::ANIM_AUTO_RIDIC_STATIV)
+        } else {
+            self.resolve_player_anim_code(0x00f7)
+                .or_else(|| self.resolve_player_anim_code(0x00fa))
+                .or_else(|| self.resolve_player_anim_code(0x00f6))
+        };
+        for (slot, &pose) in poses.iter().enumerate() {
+            let racer = grid.car_at(slot);
+            self.position_race_car(racer, pose, 0.0)?;
+            if slot == grid.player_slot {
                 self.board_car_immediately(
                     racer.actor.id,
                     racer.actor.frame,
@@ -330,7 +484,10 @@ impl MissionLoadSession {
                 self.arena
                     .update_frame(driver.frame)
                     .map_err(|e| format!("seat update: {e:?}"))?;
-            } else if let Some(&npc) = grid.opponents.get(slot) {
+                continue;
+            }
+            let i = slot - usize::from(slot > grid.player_slot);
+            if let Some(npc) = grid.opponents[i].frame {
                 self.arena
                     .link_frame(npc, Some(racer.actor.frame), 0)
                     .map_err(|e| format!("link driver: {e:?}"))?;
@@ -341,21 +498,25 @@ impl MissionLoadSession {
                     .update_frame(npc)
                     .map_err(|e| format!("update driver: {e:?}"))?;
             } else {
-                let name = format!("race_opponent_{slot}");
+                let name = if grid.script.is_some() {
+                    format!("racing_driver{slot}")
+                } else {
+                    format!("race_opponent_{slot}")
+                };
                 let npc = self
                     .traffic_car_spawn_driver_model(
                         scene,
                         racer.actor.frame,
-                        b"tommyracer2.i3d",
+                        grid.opponents[i].model.as_bytes(),
                         name.as_bytes(),
                         racer.seat,
                         set,
                     )?
                     .ok_or_else(|| format!("cannot bind driver in grid slot {slot}"))?;
-                grid.opponents.push(npc);
+                grid.opponents[i].frame = Some(npc);
             }
         }
-        let start = poses[3];
+        let start = poses[grid.player_slot];
         let yaw = yaw_from_direction(start.dir.to_array());
         self.gameplay_tick.initial_spawn_pos = Some(start.pos.to_array());
         self.gameplay_tick.initial_spawn_yaw = yaw;
@@ -421,7 +582,7 @@ impl MissionLoadSession {
         let player_pos = self.game_inline.player_pos();
         let (camera_pos, camera_target) =
             self.tick_chase_camera(camera, sector, player_pos, dt_sec, false, false)?;
-        self.update_gameplay_hud(0);
+        self.update_gameplay_hud();
         Ok(CoreTickOutput {
             player_pos,
             camera_pos,
@@ -431,6 +592,7 @@ impl MissionLoadSession {
             debris_active: self.debris.debris().len() + self.debris.flashes().len(),
             drive_step: None,
             shot_fired: false,
+            pending_shot: None,
         })
     }
 
@@ -461,7 +623,7 @@ impl MissionLoadSession {
         {
             // Starting over is a repair. Loading a saved race must bypass this
             // branch so that fuel, dents, flat tyres and fires survive a load.
-            self.restore_vehicle_damage();
+            self.restore_vehicle_damage()?;
             self.restore_vehicle_deform_backups();
             self.restore_punctured_wheels();
             self.restore_shattered_glass_frames();
@@ -495,18 +657,24 @@ impl MissionLoadSession {
         snapshot: &crate::binary_savegame::BinarySaveSnapshot,
     ) -> Result<(), String> {
         let champ = &mut self.gameplay_tick.championship;
+        let saved = snapshot.extensions.race.as_ref();
+        if saved.and_then(|race| race.script) != grid.script {
+            return Err("saved mission race settings do not match the bound grid".into());
+        }
+        if let Some(race) = saved {
+            race.validate_round(champ.active, snapshot.championship_round)?;
+            if race.gates != grid.course.gate_count()
+                || race.run.rivals.len() != grid.opponents.len()
+            {
+                return Err("saved race does not match the installed course and grid".into());
+            }
+            race.validate_mission_progress(grid.course.length_m(), grid.player_slot)?;
+        }
         if champ.active {
             champ.restore_progress(
                 snapshot.championship_round as usize,
                 snapshot.championship_points,
             );
-        }
-        let saved = snapshot.extensions.race.as_ref();
-        if let Some(race) = saved {
-            race.validate_round(champ.active, snapshot.championship_round)?;
-            if race.gates != grid.course.gate_count() {
-                return Err("saved race does not match the installed course".into());
-            }
         }
         if let Some(saved) = saved.filter(|_| champ.active) {
             champ.car_class = saved.class;
@@ -526,14 +694,20 @@ impl MissionLoadSession {
         if let Some(saved) = saved {
             grid.run = saved.run.clone();
             self.sync_rival_poses(grid)?;
+            // The prelude recreated the start notice. It has no bearing
+            // on a mid-race restore (the finish notice is derived below).
+            if grid.script.is_some() && grid.run.elapsed_ms != 0 {
+                self.gameplay_tick.autodrom_race.banner_timer_ms = 0;
+                self.gameplay_tick.autodrom_race.last_banner = None;
+            }
             self.publish_race_progress(grid, 0, false);
         }
         Ok(())
     }
 
     pub(super) fn release_race_drivers(&mut self) -> Result<(), String> {
-        if let Some(mut grid) = self.gameplay_tick.race_grid.take() {
-            while let Some(driver) = grid.opponents.pop() {
+        if let Some(grid) = self.gameplay_tick.race_grid.take() {
+            for driver in grid.opponents.into_iter().rev().filter_map(|o| o.frame) {
                 self.traffic_car_release_model_frame(driver)?;
             }
         }
@@ -546,56 +720,113 @@ impl MissionLoadSession {
         };
         let result = self.drive_rivals(&mut grid, dt, pos);
         self.gameplay_tick.race_grid = Some(grid);
-        result
+        // Restore the grid before damage looks up either vehicle, including
+        // when an error interrupts a contact or the next driver update.
+        for (mover, contact) in result? {
+            self.damage_driven_vehicle_contact(mover, contact)?;
+        }
+        Ok(())
     }
 
-    fn drive_rivals(&mut self, grid: &mut RaceGrid, dt: u32, pos: [f32; 3]) -> Result<(), String> {
+    fn drive_rivals(
+        &mut self,
+        grid: &mut RaceGrid,
+        dt: u32,
+        pos: [f32; 3],
+    ) -> Result<Vec<(FrameKey, VehicleContact)>, String> {
+        let mut contacts = Vec::new();
         if self.gameplay_tick.autodrom_race.finished {
             let race = &mut self.gameplay_tick.autodrom_race;
             race.banner_timer_ms = race.banner_timer_ms.saturating_sub(dt);
-            return Ok(());
+            return Ok(contacts);
         }
         let state = &self.gameplay_tick;
         let champ = &state.championship;
         if state.combat.game_over || state.championship_modal_open() {
-            return Ok(());
+            return Ok(contacts);
         }
-        let spec = champ.current_round_spec();
-        let laps = if champ.active {
-            spec.laps
-        } else {
-            crate::campaign_missions::AUTODROM_TOTAL_LAPS
-        };
-        let order = grid.car_order();
-        let paces = std::array::from_fn(|i| {
-            if state.vehicle_disabled(grid.cars[order[i]].actor.frame) {
+        let laps = state.race_lap_limit(grid.script);
+        let mut paces = [0.0; MAX_RIVALS];
+        let mut racers = [grid.player().actor; MAX_RIVALS];
+        for (i, opponent) in grid.opponents.iter().enumerate() {
+            let actor = grid.rival_car(i).actor;
+            if self.resolve_live_actor_frame(actor.id) != Some(actor.frame) {
+                return Err(format!("race car {i} lost its assigned frame"));
+            }
+            racers[i] = actor;
+            paces[i] = if state.vehicle_disabled(actor.frame)
+                || !self.arena.graph.frame_is_on(actor.frame).unwrap_or(false)
+            {
                 0.0
             } else if champ.active {
                 champ.difficulty.pace_multiplier()
                     * champ.competitors[i + 1].preset_speed
-                    * spec.rival_pace_multiplier
+                    * champ.current_round_spec().rival_pace_multiplier
             } else {
-                [1.0, 0.96, 0.92][i]
-            }
-        });
+                opponent.pace
+            };
+        }
         let previous_lap = grid.run.laps_done;
-        let driving = state.in_car == Some(grid.cars[order[3]].actor.id);
+        let driving = state.in_car == Some(grid.player().actor.id);
         let xz = Vec3::from_array(pos).xz();
         let player = if driving { xz } else { grid.run.previous };
-        grid.run.step(&grid.course, dt, player, laps, paces);
+        let racers = &racers[..grid.opponents.len()];
+        let mut controlled = self.controlled_collision_cars();
+        // A racer also referenced by a mission order already occupies its
+        // grid slot. Never add a second, stationary copy to its own route.
+        controlled.retain(|car| {
+            !racers
+                .iter()
+                .any(|r| car.frame == r.frame || car.car_actor == Some(r.id))
+        });
+        let cars: Vec<_> = controlled
+            .iter()
+            .filter_map(|car| {
+                grid.course.traffic_car(
+                    Vec3::from_array(car.pos),
+                    Vec3::from_array(car.dir) * car.speed_mps,
+                    grid.run.sign,
+                )
+            })
+            .collect();
+        grid.run.step_with_traffic(
+            &grid.course,
+            dt,
+            player,
+            laps,
+            &paces[..grid.opponents.len()],
+            RaceTraffic {
+                cars: &cars,
+                contact: &mut |i, pose, speed_mps| {
+                    let racer = racers[i];
+                    let mover = MovingCar {
+                        frame: racer.frame,
+                        car_actor: Some(racer.id),
+                        pos: pose.pos.to_array(),
+                        dir: pose.dir.to_array(),
+                        speed_mps,
+                    };
+                    let hit = racing_car_contact(mover, &controlled)?;
+                    if hit.speed_loss_mps > 0.0 {
+                        contacts.push((racer.frame, hit));
+                    }
+                    Some(hit.speed_loss_mps)
+                },
+            },
+        );
         self.sync_rival_poses(grid)?;
         self.publish_race_progress(grid, dt, previous_lap != grid.run.laps_done);
-        Ok(())
+        Ok(contacts)
     }
 
     fn sync_rival_poses(&mut self, grid: &RaceGrid) -> Result<(), String> {
-        for (i, &index) in grid.car_order()[..3].iter().enumerate() {
+        for (i, rival) in grid.run.rivals.iter().enumerate() {
             let distance = if grid.run.elapsed_ms == 0 {
                 0.0
             } else {
-                grid.run.rivals[i].meters
+                rival.meters
             };
-            self.position_race_car(&grid.cars[index], grid.rival_pose(i), distance)?;
+            self.position_race_car(grid.rival_car(i), grid.rival_pose(i), distance)?;
         }
         Ok(())
     }
@@ -604,14 +835,16 @@ impl MissionLoadSession {
         let run = &grid.run;
         let target = run.target(&grid.course);
         let distance = run.previous.distance(Vec2::from_array(target));
-        let positions = std::array::from_fn(|i| grid.rival_pose(i).pos.xz().to_array());
-        let progress = run.rivals.map(|r| r.meters);
+        // Legacy session views have three slots. The HUD, contacts and save
+        // read the complete field directly from the grid.
+        let mut positions = [[0.0; 2]; 3];
+        let mut progress = [0.0; 3];
+        for (i, rival) in run.rivals.iter().take(positions.len()).enumerate() {
+            positions[i] = grid.rival_pose(i).pos.xz().to_array();
+            progress[i] = rival.meters;
+        }
+        let laps = self.gameplay_tick.race_lap_limit(grid.script);
         let champ = &mut self.gameplay_tick.championship;
-        let laps = if champ.active {
-            champ.current_round_spec().laps
-        } else {
-            crate::campaign_missions::AUTODROM_TOTAL_LAPS
-        };
         let finished = run.laps_done >= laps;
         let current_lap = (run.laps_done + 1).min(laps);
         let banner = if crossed_lap && !finished {
@@ -647,11 +880,16 @@ impl MissionLoadSession {
                             Some(entry.best_lap_ms.map_or(time, |old| old.min(time)));
                     }
                 }
-                champ.assign_round_points(run.running_order(true));
+                let order = run
+                    .running_order(true)
+                    .try_into()
+                    .expect("four-car championship grid");
+                champ.assign_round_points(order);
             }
             self.sync_autodrom_from_championship();
         } else {
             let race = &mut self.gameplay_tick.autodrom_race;
+            race.active = true;
             race.current_lap = current_lap;
             race.race_elapsed_ms = run.elapsed_ms;
             race.checkpoint_index = run.next;

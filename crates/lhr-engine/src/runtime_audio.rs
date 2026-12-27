@@ -18,6 +18,7 @@ pub use api::{PlaybackQuery, SoundId, SoundKind};
 #[path = "runtime_audio_device.rs"]
 mod device;
 pub use device::{DeviceAudioOutput, DeviceAudioStatus};
+pub(crate) use device::{VoiceMix, VoiceStop};
 #[path = "runtime_vehicle_audio.rs"]
 pub mod vehicle;
 
@@ -220,6 +221,24 @@ pub struct SoundState {
 }
 
 impl SoundState {
+    fn set_world_pose(&mut self, position: [f32; 3], direction: [f32; 3]) {
+        if self.position != position {
+            self.position = position;
+            self.native_tail[0] |= 0x1;
+        }
+        if self.direction != direction {
+            self.direction = direction;
+            self.native_tail[0] |= 0x2;
+        }
+    }
+
+    fn set_world_scale(&mut self, scale: f32) {
+        if self.world_scale != scale {
+            self.world_scale = scale;
+            self.native_tail[0] |= 0x80;
+        }
+    }
+
     fn new(handle: u32, frame_owner: Option<SoundFrameOwner>, generation: u64) -> Self {
         let mut tail = [0; 43];
         for (offset, value) in [
@@ -748,6 +767,19 @@ impl RuntimeAudio {
         Ok(if opened { 0 } else { 0x8000_0001u32 as i32 })
     }
 
+    /// A cache directory with no filename cannot supply a WAV. Still enter
+    /// Open with the actual name, so reuse releases the old source and voice
+    /// and checks the same retained identity as a regular source miss.
+    pub(crate) fn open_blank_sound_source(
+        &self,
+        id: &SoundId,
+        name: &str,
+        flags: u32,
+    ) -> Result<i32> {
+        let opened = self.load_sound_source_with(id, name, flags, || Ok(None))?;
+        Ok(if opened { 0 } else { ISOUND_NOFILE })
+    }
+
     /// C_I3D_sound_cache::Duplicate (Game 0x5c23f0) only reopens the
     /// source file. The cache ignores Open's HRESULT, not host identity errors.
     /// Read source fields once, then revalidate the retained destination on
@@ -943,26 +975,14 @@ impl RuntimeAudio {
         finite(&position)?;
         finite(&direction)?;
         let mut mixer = self.lock()?;
-        let sound = sound_mut(&mut mixer, handle)?;
-        if sound.position != position {
-            sound.position = position;
-            sound.native_tail[0] |= 0x1;
-        }
-        if sound.direction != direction {
-            sound.direction = direction;
-            sound.native_tail[0] |= 0x2;
-        }
+        sound_mut(&mut mixer, handle)?.set_world_pose(position, direction);
         Ok(())
     }
 
     pub fn set_world_scale(&self, handle: u32, scale: f32) -> Result<()> {
         finite(&[scale])?;
         let mut mixer = self.lock()?;
-        let sound = sound_mut(&mut mixer, handle)?;
-        if sound.world_scale != scale {
-            sound.world_scale = scale;
-            sound.native_tail[0] |= 0x80;
-        }
+        sound_mut(&mut mixer, handle)?.set_world_scale(scale);
         Ok(())
     }
 

@@ -3,6 +3,9 @@
 //! native scheduling order or count a new reconstructed original function.
 #![forbid(unsafe_code)]
 
+use super::game_tick::script_actions::{borrow_actions, ActionOwners};
+use super::game_tick::script_vehicle::ScriptVehicleOwners;
+use super::mission_script_tick::{presentation, DetectorWaitForUseEntry};
 use super::*;
 use crate::actor_world::{ActorPhase, ActorProgramKind, ActorWorld};
 use crate::game_housekeeping::GameInlineState;
@@ -17,12 +20,16 @@ use crate::script_scheduler::ActorReferenceId;
 /// storage notification. Gameplay requests must reach an actual game owner;
 /// an unavailable owner is never acknowledged as a counting-only effect.
 pub struct SessionProgramEffects<'a> {
+    objects: super::script_objects::ObjectOwners<'a>,
+    presentation: presentation::PresentationOwners<'a>,
     game: &'a mut GameInlineState,
-    lights: crate::mission_effects::SessionLightGraph,
     police: &'a mut crate::police_state::PoliceGameInitState,
+    police_arrival: Option<&'a super::game_tick::transition::Arrival>,
+    ai_police: &'a mut crate::ai_manager::AiPoliceNastenka,
     indicators: Option<&'a mut crate::indicators::IndicatorsState>,
     mission_counters: &'a mut crate::mission_actor_lists::MissionCounterState,
-    next_ai_group_id: &'a mut u32,
+    vehicles: ScriptVehicleOwners<'a>,
+    actions: ActionOwners<'a>,
 }
 
 impl SessionProgramEffects<'_> {
@@ -31,22 +38,6 @@ impl SessionProgramEffects<'_> {
             .as_deref_mut()
             .ok_or_else(|| "session mafiaIndicators unavailable".to_string())
     }
-}
-
-/// Snapshot one scene's light-relevant words for a program-effects owner.
-/// Selection failures surface here; a missing scene yields an empty graph
-/// whose active scene is unavailable at opcode time.
-fn session_light_snapshot<E>(
-    session: &MissionLoadSession,
-    unavailable: impl FnOnce(String) -> E,
-) -> Result<crate::mission_effects::SessionLightGraph, E> {
-    let key = session
-        .scene()
-        .map_err(|error| unavailable(format!("{error:?}")))?;
-    Ok(crate::mission_effects::snapshot_session_lights(
-        &session.arena,
-        key,
-    ))
 }
 
 /// Admission or execution failure of an explicit host actor-program pass.
@@ -61,14 +52,6 @@ pub enum SessionActorProgramError {
     OwnedByActorsGameInit,
 }
 
-/// Empty pedestrian set for the timer wave-cancel: no pedestrian traffic
-/// elements exist in the mission world yet (traffic Tick/spawn stay
-/// deferred), so the native reverse loop would find nothing waving. The
-/// default backend refuses loudly, pinning that assumption for the day
-/// pedestrian elements land.
-struct NoPedestrians;
-impl crate::traffic_generator::TrafficElementBackend for NoPedestrians {}
-
 /// Adapter forwarding `C_game::ScoreSet`/`ScoreSetOn` updates to the live HUD.
 struct IndicatorsBonusSink<'a>(&'a mut crate::indicators::IndicatorsState);
 impl crate::game_housekeeping::HudBonusBackend for IndicatorsBonusSink<'_> {
@@ -78,8 +61,309 @@ impl crate::game_housekeeping::HudBonusBackend for IndicatorsBonusSink<'_> {
 }
 
 impl RuntimeBackend for SessionProgramEffects<'_> {
+    fn script_player(&self) -> Result<Option<ActorReferenceId>, RuntimeError> {
+        Ok(self.game.get_player())
+    }
+
+    fn execute_frame_set_on(
+        &mut self,
+        world: &mut dyn crate::original_program::RuntimeLookupWorld,
+        frame: crate::script_scheduler::FrameReferenceId,
+        on: bool,
+    ) -> Result<(), RuntimeError> {
+        self.objects
+            .switch_frame(
+                world,
+                frame,
+                on,
+                self.game,
+                self.vehicles.camera,
+                &mut self.presentation,
+            )
+            .map_err(|why| RuntimeError::Effect(format!("FRM_SETON: {why}")))
+    }
+
+    fn script_indicators_mut(&mut self) -> Option<&mut crate::indicators::IndicatorsState> {
+        self.indicators.as_deref_mut()
+    }
+
+    fn interrupt_player_theft(
+        &mut self,
+        player: ActorReferenceId,
+        human: &mut crate::human_actor::HumanState,
+        arena: &mut ModelArena,
+    ) -> Result<(), String> {
+        self.vehicles
+            .interrupt_player_theft(player, human, arena, self.police)
+    }
+
+    fn poll_mission_race(
+        &mut self,
+        owner: Option<ActorReferenceId>,
+        pc: u32,
+        result: Option<u32>,
+    ) -> Result<crate::original_program::MissionRacePoll, RuntimeError> {
+        self.vehicles
+            .gameplay
+            .script_race
+            .poll(self.game, owner, pc, result)
+    }
+
+    fn mission_change_blocked(&self) -> bool {
+        self.game.get_player().is_some()
+            && (self.ai_police.player_caught_time() == 0
+                || self.vehicles.gameplay.police.is_busted())
+    }
+
+    fn execute_mission_stack(
+        &mut self,
+        world: &mut ActorWorld,
+        fields: RuntimeView<'_>,
+        command: crate::original_program::ScriptStackCommand,
+    ) -> Result<(), String> {
+        self.vehicles.gameplay.execute_mission_stack(
+            world,
+            self.game,
+            self.indicators.as_deref_mut(),
+            self.objects.definitions,
+            fields,
+            command,
+        )
+    }
+
+    fn execute_mission_change(
+        &mut self,
+        world: &mut ActorWorld,
+        arena: &mut ModelArena,
+        owner: Option<ActorReferenceId>,
+        mission: &[u8],
+        entry: &[u8],
+        speed: f32,
+    ) -> Result<(), String> {
+        let request = super::game_tick::transition::Request::new(mission, entry, speed)?;
+        self.vehicles.gameplay.request_mission_change(
+            world,
+            arena,
+            self.game,
+            self.mission_counters,
+            owner,
+            request,
+        )
+    }
+
+    fn execute_box_command(
+        &mut self,
+        world: crate::original_program::ScriptObjectWorld<'_>,
+        command: crate::original_program::ScriptBoxCommand<'_>,
+    ) -> Result<(), String> {
+        self.objects
+            .execute_box_command(world, self.game, &mut self.vehicles, command)
+    }
+
+    fn execute_scene_object(
+        &mut self,
+        world: crate::original_program::ScriptObjectWorld<'_>,
+        command: crate::original_program::ScriptObjectCommand,
+        registers: Option<crate::original_program::ProgramActorRegisters<'_>>,
+    ) -> Result<(), String> {
+        self.objects.execute(
+            world,
+            self.game,
+            &mut self.vehicles,
+            &mut self.actions,
+            &mut self.presentation,
+            self.indicators.as_deref_mut(),
+            self.police,
+            command,
+            registers,
+        )
+    }
+
+    fn supports_recording_session(&self) -> bool {
+        true
+    }
+
+    fn supports_cutscene_and_dialog_effects(&self) -> bool {
+        true
+    }
+
+    fn cutscene_is_playing(&self) -> bool {
+        self.vehicles.gameplay.cutscene_host.is_playing()
+    }
+
+    fn particles_option(&self) -> Option<i32> {
+        Some(self.objects.options.get_particles())
+    }
+
+    fn execute_recording(
+        &mut self,
+        world: crate::original_program::ScriptObjectWorld<'_>,
+        fields: RuntimeView<'_>,
+        command: RuntimeEffect,
+    ) -> Result<(), String> {
+        self.presentation.execute_recording(
+            world,
+            fields,
+            command,
+            self.game,
+            &mut self.vehicles,
+            &mut self.objects,
+            self.indicators.as_deref_mut(),
+            self.mission_counters,
+        )?;
+        self.vehicles.gameplay.mission_scripts.cutscene_playing_flag =
+            self.vehicles.gameplay.cutscene_host.is_playing();
+        Ok(())
+    }
+
+    fn execute_traffic_visibility(
+        &mut self,
+        world: &mut dyn crate::original_program::RuntimeLookupWorld,
+        visible: bool,
+        _fields: RuntimeView<'_>,
+        _published: Option<&ScalarParameter>,
+    ) -> Result<(), String> {
+        let (actors, arena) = world.mission_actor_owners()?;
+        self.vehicles
+            .set_traffic_visible(actors, arena, self.game, visible)
+    }
+
+    fn execute_light_cache(
+        &mut self,
+        world: &mut dyn crate::original_program::RuntimeLookupWorld,
+        _fields: RuntimeView<'_>,
+        _published: Option<&ScalarParameter>,
+    ) -> Result<(), String> {
+        presentation::use_light_cache(world.presentation_owners()?, self.game)
+    }
+
+    fn execute_presentation(
+        &mut self,
+        world: crate::original_program::ScriptPresentationWorld<'_>,
+        fields: RuntimeView<'_>,
+        command: crate::original_program::ScriptPresentationCommand,
+    ) -> Result<(), String> {
+        self.presentation.execute(
+            world,
+            self.game,
+            self.vehicles.camera,
+            self.indicators.as_deref_mut(),
+            fields,
+            command,
+            || self.vehicles.gameplay.cutscene_host.is_playing(),
+        )
+    }
+
+    fn supports_car_explosion_session(&self) -> bool {
+        true
+    }
+
+    fn execute_vehicle(
+        &mut self,
+        world: &mut ActorWorld,
+        arena: &mut ModelArena,
+        command: crate::original_program::ScriptVehicleCommand,
+    ) -> Result<(), String> {
+        self.vehicles.execute_with_police(
+            world,
+            arena,
+            self.game,
+            self.indicators.as_deref_mut(),
+            self.police,
+            &mut self.actions,
+            command,
+        )
+    }
+
+    fn ai_police_mut(&mut self) -> Option<&mut crate::ai_manager::AiPoliceNastenka> {
+        Some(self.ai_police)
+    }
+    fn police_manager(&self) -> Option<&crate::police_state::PoliceGameInitState> {
+        Some(self.police)
+    }
+    fn police_manager_mut(&mut self) -> Option<&mut crate::police_state::PoliceGameInitState> {
+        Some(self.police)
+    }
+    fn incoming_police_player(&self) -> Option<ActorReferenceId> {
+        self.police_arrival
+            .and_then(|arrival| arrival.police_player())
+    }
+    fn execute_officer_arrest(
+        &mut self,
+        world: &mut ActorWorld,
+        arena: &mut ModelArena,
+        officer: ActorReferenceId,
+        active: crate::original_program::ScriptEventProgram<'_>,
+    ) -> Result<(), String> {
+        self.actions.arrest_player(
+            world,
+            arena,
+            &mut self.vehicles,
+            self.game,
+            self.ai_police,
+            self.indicators.as_deref_mut(),
+            officer,
+            active,
+        )
+    }
+
+    fn execute_script_control(
+        &mut self,
+        world: &mut ActorWorld,
+        arena: &mut ModelArena,
+        command: crate::original_program::ScriptControl<'_>,
+    ) -> Result<(), String> {
+        self.actions.control(
+            world,
+            arena,
+            &mut self.vehicles,
+            self.game.act_state_changed_mut(),
+            command,
+        )
+    }
+
+    fn execute_human_action(
+        &mut self,
+        world: &mut ActorWorld,
+        arena: &mut ModelArena,
+        actor: ActorReferenceId,
+        action: crate::original_program::ScriptHumanAction<'_>,
+    ) -> Result<(), String> {
+        super::game_tick::script_actions::apply_human_action(
+            world,
+            arena,
+            &mut self.vehicles,
+            self.game.get_game_time() as u32,
+            actor,
+            action,
+        )
+    }
+
+    fn arm_detector_use(
+        &mut self,
+        world: &mut ActorWorld,
+        arena: &mut ModelArena,
+        actor: ActorReferenceId,
+        action: i32,
+        in_sector: bool,
+    ) -> Result<(), String> {
+        DetectorWaitForUseEntry {
+            actor,
+            action,
+            in_sector,
+        }
+        .arm(
+            world,
+            arena,
+            self.vehicles.using_objects,
+            &mut self.vehicles.gameplay.mission_scripts.waiting_for_use,
+        )
+    }
     fn game_act_state_changed(&mut self) -> Option<&mut bool> {
         Some(self.game.act_state_changed_mut())
+    }
+    fn game_collision(&mut self) -> Option<&mut crate::game_collision::GameCollision> {
+        Some(self.vehicles.collision)
     }
     fn random_source(&self) -> Option<crate::game_housekeeping::GameRandomSource> {
         Some(self.game.random_source())
@@ -95,29 +379,32 @@ impl RuntimeBackend for SessionProgramEffects<'_> {
     ) -> Result<(), String> {
         use RuntimeEffect::*;
         match effect {
+            EntityAction { .. } => return Err("entity action requires the gameplay tick".into()),
+            MissionStack(_) => return Err("script stack requires the mission world".into()),
+            SceneObject(_) => return Err("script object requires the mission world".into()),
+            Presentation(_) => return Err("script presentation requires the mission world".into()),
             SetNightMission(value) => self.game.set_night_mission(value),
             DisableAnimPreload => self.game.set_anim_preload(false),
-            UseLightCache => {
-                let collected = crate::mission_effects::collect_session_lights(&self.lights)?;
-                self.game.light_cache = Some(collected);
-                self.game.set_light_cache_time(-1);
-            }
+            UseLightCache => return Err("light cache requires the mission world".into()),
             SetCityTrafficVisible(_) => {
-                return Err("session city-traffic visibility owner unavailable".into());
+                return Err("traffic visibility requires the mission world".into())
             }
             TimerOn(hour, minute, second, interval) => {
-                self.game.timer_on(hour, minute, second, interval);
-                // C_traffic_generator::ZrusVsechnyMavajici over the live
-                // pedestrians; the set is empty (see NoPedestrians), so
-                // this only runs the native early-out shape.
-                if let Err(error) =
-                    crate::traffic_generator::zrus_vsechny_mavajici(&[], &mut NoPedestrians)
-                {
-                    return Err(format!("timer traffic wave-cancel: {error}"));
-                }
+                super::script_timer::start(
+                    self.game,
+                    self.indicators.as_deref_mut(),
+                    hour,
+                    minute,
+                    second,
+                    interval,
+                )?;
+            }
+            RegisterEvent(kind, actor, event) => {
+                self.game.register_script_event(kind, actor, event)
             }
             PlayStream(handle) => {
-                self.game.stream_play(handle, 1.0).map_err(str::to_string)?;
+                self.game
+                    .play_script_stream(handle, fields.command_location(None))?;
             }
             CreateStream {
                 register,
@@ -159,6 +446,13 @@ impl RuntimeBackend for SessionProgramEffects<'_> {
             LoopStream { handle, looping } => {
                 self.game.ishow_loop(handle, looping);
             }
+            Film(command) => self.vehicles.gameplay.cutscene_host.execute_film(
+                command,
+                fields,
+                self.game,
+                self.objects.game_lists,
+                self.vehicles.installation,
+            )?,
             AutoSaveGame {
                 slot,
                 full,
@@ -376,45 +670,77 @@ impl RuntimeBackend for SessionProgramEffects<'_> {
                     }
                 }
             }
-            DetectorWaitForUse { .. }
-            | HumanSet8Slot { .. }
-            | HumanHolster(_)
-            | FrameSetPos { .. }
-            | ModelPlayAnim { .. }
-            | ModelStopAnim(_)
-            | RacingMission6Init { .. }
-            | SoundFade { .. }
-            | EndOfMission { .. }
+            EndOfMission {
+                status, text_id, ..
+            } => {
+                let scripts = &mut self.vehicles.gameplay.mission_scripts;
+                scripts.mission_ended = true;
+                scripts.mission_end_status = Some((status, text_id));
+                self.vehicles
+                    .gameplay
+                    .finish_script_mission(self.game, status != 0);
+            }
+            RacingMission6Init {
+                laps,
+                opponents,
+                circuit,
+                car_id,
+            } => {
+                self.vehicles
+                    .gameplay
+                    .script_race
+                    .configure(laps, opponents, circuit, car_id)?;
+            }
+            DetectorWaitForUse { .. } => {
+                return Err("detector use requires the mission world".into())
+            }
+            InventoryWritten(actor) => {
+                if self.game.get_player() == Some(actor) {
+                    self.vehicles.gameplay.bind_player_inventory(actor);
+                }
+            }
+            FrameSetPos { .. } => return Err("FRM_SETPOS requires the mission world".into()),
+            LoadDifferences { path, path_len } => {
+                return Err(format!(
+                    "LOADDIFFERENCES {:?} requires a live detector session",
+                    String::from_utf8_lossy(&path[..usize::from(path_len).min(path.len())])
+                ))
+            }
+            SetCompass { enabled, target } => {
+                self.presentation
+                    .set_compass(self.indicators.as_deref_mut(), enabled, target)?;
+                self.vehicles.gameplay.mission_scripts.compass_target = target;
+            }
+            ModelStopAnim(frame) => self.presentation.remove_animation_model(frame)?,
+            HumanSet8Slot { .. }
             | ChangeMission { .. }
-            | LoadDifferences { .. }
             | HumanTalk { .. }
-            | SetCompass(_)
             | DebugText { .. }
             | ConsoleAddText(_)
             | EntityMove { .. }
-            | EntityPlayAnim { .. }
             | EntityLockState { .. }
             | EntityLookTo { .. }
             | EntityGroupAdd { .. }
             | EntityMoveToCar { .. }
             | HumanCanDie { .. }
-            | HumanLookToActor { .. }
-            | EmitParticle { .. }
-            | HumanForceSetToCar { .. }
-            | RecClear
+            | HumanLookToActor { .. } => {}
+            RecClear
             | RecAddActor { .. }
             | RecLoad { .. }
             | RecLoadFull { .. }
             | RecUnload
+            | PlayAviIntro
             | DialogBegin { .. }
             | DialogEnd
-            | DialogCamSwitch { .. } => {}
+            | DialogCamSwitch { .. } => return Err("recording requires the mission world".into()),
+            Vehicle(_) => return Err("script vehicle requires the mission world".into()),
             SetMissionNumber(n) => {
                 self.mission_counters.set_mission_number(n);
             }
             EntityGroupNew { float_register, .. } => {
-                *self.next_ai_group_id = self.next_ai_group_id.saturating_add(1).max(1);
-                let group_id = *self.next_ai_group_id;
+                let next = &mut self.vehicles.gameplay.mission_scripts.next_ai_group_id;
+                *next = next.saturating_add(1).max(1);
+                let group_id = *next;
                 if let Some(bank) = fields.floats.as_mut() {
                     if let Some(slot) = bank.get_mut(float_register) {
                         *slot = group_id as f32;
@@ -535,6 +861,25 @@ impl MissionLoadSession {
     /// an inspector copy used as a replacement gameplay owner.
     pub fn game_state(&self) -> &GameInlineState {
         &self.game_inline
+    }
+
+    /// Read the same selected C_player that PLAYER_LOCKCONTROLS updates.
+    pub fn player_controls_locked(&self) -> Result<bool, String> {
+        self.open_terminal_guard()?;
+        let Some(player) = self.game_inline.get_player() else {
+            return Ok(false);
+        };
+        let loader = self
+            .loader
+            .as_ref()
+            .ok_or("player controls world unavailable")?;
+        let player = loader
+            .content
+            .actors
+            .world
+            .player(player)
+            .map_err(|error| format!("player controls owner: {error:?}"))?;
+        Ok(player.controls_locked())
     }
 
     /// Post-mortem scheduling frontier: every detector actor whose embedded
@@ -698,16 +1043,20 @@ impl MissionLoadSession {
             let actors: Vec<ActorReferenceId> = world.owned_actor_references().collect();
             let mut stepped = 0usize;
             for actor in actors {
+                if context.script_menu_blocks_actor(actor) {
+                    continue;
+                }
                 if world.phase(actor) != Ok(ActorPhase::Ready) {
                     continue;
                 }
                 let Ok(detector) = world.detector(actor) else {
                     continue;
                 };
-                if detector
-                    .program()
-                    .and_then(|program| program.runtime())
-                    .is_some_and(|runtime| runtime.stage == RuntimeStage::CompileInterrupted)
+                if world.detector_hit_parked(actor)
+                    || detector
+                        .program()
+                        .and_then(|program| program.runtime())
+                        .is_some_and(|runtime| runtime.stage == RuntimeStage::CompileInterrupted)
                 {
                     continue;
                 }
@@ -715,7 +1064,9 @@ impl MissionLoadSession {
                     .with_program_dispatch_lease(
                         actor,
                         ActorProgramKind::Detector,
-                        |world, program| context.call_process(program, world, delta, budget),
+                        |world, program| {
+                            context.tick_detector_actor(actor, program, world, delta, budget)
+                        },
                     )
                     .map_err(|_| {
                         SessionActorProgramError::Detector(DetectorTickError::Actor(actor))
@@ -741,6 +1092,30 @@ impl MissionLoadSession {
         &mut self,
         dt_ms: u32,
     ) -> Result<crate::mission_effects::LightTickOutcome, String> {
+        Pc24PrecisionState::run_owner(
+            self,
+            |session| &mut session.precision,
+            |session| {
+                let scene = session
+                    .scene()
+                    .map_err(|error| format!("{error:?}"))?
+                    .ok_or("light tick: scene unavailable")?;
+                Self::evaluate_light_cache(
+                    &mut session.arena,
+                    &mut session.game_inline,
+                    scene,
+                    dt_ms,
+                )
+            },
+        )
+    }
+
+    pub(super) fn evaluate_light_cache(
+        arena: &mut ModelArena,
+        game: &mut GameInlineState,
+        scene: SceneKey,
+        dt_ms: u32,
+    ) -> Result<crate::mission_effects::LightTickOutcome, String> {
         use crate::frame_transform::FrameKey;
         use crate::mission_effects::{LightFrameId, LightTickBackend};
         struct ArenaLights<'a> {
@@ -749,12 +1124,8 @@ impl MissionLoadSession {
         impl LightTickBackend for ArenaLights<'_> {
             type Error = String;
             fn light_world_position(&mut self, id: LightFrameId) -> Result<[f32; 3], String> {
-                let matrix = self
-                    .arena
-                    .world_matrix(FrameKey(id.0))
-                    .map_err(|error| format!("{error:?}"))?;
-                matrix
-                    .try_transform_point([0.0; 3])
+                self.arena
+                    .presentation_world_position(FrameKey(id.0))
                     .map_err(|error| format!("{error:?}"))
             }
             fn light_far_range(&mut self, id: LightFrameId) -> Result<f32, String> {
@@ -769,51 +1140,78 @@ impl MissionLoadSession {
                     .map_err(|error| format!("{error:?}"))
             }
         }
-        Pc24PrecisionState::run_owner(
-            self,
-            |session| &mut session.precision,
-            |session| {
-                let scene = session
-                    .scene()
-                    .map_err(|error| format!("{error:?}"))?
-                    .ok_or("light tick: scene unavailable")?;
-                let camera = session
-                    .arena
-                    .scene_active_camera(scene)
-                    .map_err(|error| format!("{error:?}"))?
-                    .ok_or("light tick: no active camera")?;
-                let fcp = session
-                    .arena
-                    .camera_clip_range(camera)
-                    .map_err(|error| format!("{error:?}"))?
-                    .ok_or("light tick: camera clip range unavailable")?[1];
-                let matrix = session
-                    .arena
-                    .world_matrix(camera.frame())
-                    .map_err(|error| format!("{error:?}"))?;
-                let cam_pos = matrix
-                    .try_transform_point([0.0; 3])
-                    .map_err(|error| format!("{error:?}"))?;
-                let lights = session
-                    .game_inline
-                    .light_cache
-                    .as_ref()
-                    .map(|cache| cache.lights.clone())
-                    .unwrap_or_default();
-                let mut backend = ArenaLights {
-                    arena: &mut session.arena,
-                };
-                crate::mission_effects::tick_light_cache(
-                    &mut session.game_inline.light_cache_time,
-                    &lights,
-                    dt_ms,
-                    cam_pos,
-                    fcp,
-                    &mut backend,
-                )
-                .map_err(|error| format!("{error:?}"))
-            },
+        let Some(cache) = game
+            .light_cache
+            .as_ref()
+            .filter(|cache| !cache.lights.is_empty())
+        else {
+            return Ok(Default::default());
+        };
+        let camera = arena
+            .scene_active_camera(scene)
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("light tick: no active camera")?;
+        let fcp = arena
+            .camera_clip_range(camera)
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("light tick: camera clip range unavailable")?[1];
+        let cam_pos = arena
+            .presentation_world_position(camera.frame())
+            .map_err(|error| format!("{error:?}"))?;
+        crate::mission_effects::tick_light_cache(
+            &mut game.light_cache_time,
+            &cache.lights,
+            dt_ms,
+            cam_pos,
+            fcp,
+            &mut ArenaLights { arena },
         )
+        .map_err(|error| format!("{error:?}"))
+    }
+
+    pub(super) fn difference_programs(
+        &mut self,
+        chunk: Option<&mut crate::game_housekeeping::DiffChunkReader<'_>>,
+    ) -> Result<(), String> {
+        let content = &mut self
+            .loader
+            .as_mut()
+            .ok_or("missing difference program owner")?
+            .content;
+        let mut effects = SessionProgramEffects {
+            objects: super::script_objects::borrow_objects!(self),
+            presentation: presentation::borrow_presentation!(self),
+            game: &mut self.game_inline,
+            police: &mut self.police_init,
+            police_arrival: self.incoming_change.as_deref(),
+            ai_police: &mut self.ai_manager.police,
+            indicators: self.indicators.as_mut(),
+            mission_counters: &mut self.mission_counters,
+            vehicles: super::game_tick::script_vehicle::borrow_vehicles!(self),
+            actions: borrow_actions!(self),
+        };
+        if let Some(chunk) = chunk {
+            while chunk.size() != 0 {
+                let names = effects.game.diff_programs_mut();
+                names
+                    .try_reserve(1)
+                    .map_err(|_| "difference name allocation")?;
+                let index = names.len();
+                let entry = content.load_diff_program(
+                    chunk,
+                    &self.arena,
+                    self.startup_patches.table(),
+                    &mut effects,
+                    index,
+                )?;
+                effects.game.diff_programs_mut().push(entry);
+            }
+        } else {
+            while let Some(remaining) = content.retire_diff_program(&mut effects)? {
+                effects.game.diff_programs_mut().truncate(remaining);
+            }
+        }
+        Ok(())
     }
 
     /// `C_detector::GameInit` (GAME 0x432a00) over this session's actors,
@@ -825,14 +1223,17 @@ impl MissionLoadSession {
         scene: crate::scene_ownership::SceneKey,
         actor: crate::script_scheduler::ActorReferenceId,
     ) -> Result<(), String> {
-        let lights = session_light_snapshot(self, |detail| detail)?;
         let mut effects = SessionProgramEffects {
+            objects: super::script_objects::borrow_objects!(self),
+            presentation: presentation::borrow_presentation!(self),
             game: &mut self.game_inline,
-            lights,
             police: &mut self.police_init,
+            police_arrival: self.incoming_change.as_deref(),
+            ai_police: &mut self.ai_manager.police,
             indicators: self.indicators.as_mut(),
             mission_counters: &mut self.mission_counters,
-            next_ai_group_id: &mut self.gameplay_tick.mission_scripts.next_ai_group_id,
+            vehicles: super::game_tick::script_vehicle::borrow_vehicles!(self),
+            actions: borrow_actions!(self),
         };
         self.loader
             .as_mut()
@@ -852,14 +1253,26 @@ impl MissionLoadSession {
         &mut self,
         actor: crate::script_scheduler::ActorReferenceId,
     ) -> Result<(), String> {
-        let lights = session_light_snapshot(self, |detail| detail)?;
+        // mafia-re 2a0d9f5 game/actors/C_detector.cpp:76-82. Retire the
+        // action before either the base actor or its embedded program.
+        self.using_object
+            .del_object(crate::using_object::UsingObjectId::Detector(actor))?;
+        let scripts = &mut self.gameplay_tick.mission_scripts;
+        scripts.waiting_for_use.retain(|entry| entry.actor != actor);
+        scripts.pending_detector_uses.retain(|&id| id != actor);
+        self.gameplay_tick.retire_detector_prompt(actor);
+        self.game_inline.retire_script_recipient(actor);
         let mut effects = SessionProgramEffects {
+            objects: super::script_objects::borrow_objects!(self),
+            presentation: presentation::borrow_presentation!(self),
             game: &mut self.game_inline,
-            lights,
             police: &mut self.police_init,
+            police_arrival: self.incoming_change.as_deref(),
+            ai_police: &mut self.ai_manager.police,
             indicators: self.indicators.as_mut(),
             mission_counters: &mut self.mission_counters,
-            next_ai_group_id: &mut self.gameplay_tick.mission_scripts.next_ai_group_id,
+            vehicles: super::game_tick::script_vehicle::borrow_vehicles!(self),
+            actions: borrow_actions!(self),
         };
         self.loader
             .as_mut()
@@ -885,22 +1298,26 @@ impl MissionLoadSession {
             self,
             |session| &mut session.precision,
             |session| {
-                let lights = session_light_snapshot(session, |detail| {
-                    SessionActorProgramError::SourceUnavailable(detail)
-                })?;
                 let scene = session.scene.as_mut().ok_or_else(|| {
                     SessionActorProgramError::SourceUnavailable("session Scene unavailable".into())
                 })?;
+                let loader = session.loader.as_mut().unwrap();
                 let mut effects = SessionProgramEffects {
+                    objects: super::script_objects::borrow_objects!(session),
+                    presentation: presentation::borrow_presentation!(session)
+                        .with_animation_models(&mut loader.anim_models),
                     game: &mut session.game_inline,
-                    lights,
                     police: &mut session.police_init,
+                    police_arrival: session.incoming_change.as_deref(),
+                    ai_police: &mut session.ai_manager.police,
                     indicators: session.indicators.as_mut(),
                     mission_counters: &mut session.mission_counters,
-                    next_ai_group_id: &mut session.gameplay_tick.mission_scripts.next_ai_group_id,
+                    vehicles: super::game_tick::script_vehicle::borrow_vehicles!(session),
+                    actions: borrow_actions!(session),
                 };
+                let (world, factory) = loader.content.script_actor_owners();
                 operation(
-                    &mut session.loader.as_mut().unwrap().content.actors.world,
+                    world,
                     &mut MissionProgramWorldContext::new(
                         &mut session.arena,
                         scene,
@@ -909,10 +1326,11 @@ impl MissionLoadSession {
                         locales,
                     )
                     .with_vehicle_sectors(&mut session.vehicle_sectors)
-                    .with_freeride_traffic(
-                        session.freeride_profile.as_ref(),
+                    .with_actor_factory(factory)
+                    .with_inventory_definitions(&session.definition_tables)
+                    .with_session_progress(
+                        super::garage::borrow_garage!(session),
                         &session.freeride,
-                        &mut session.load_save_progress.steal_cars,
                         &mut session.traffic_ratios,
                     ),
                 )
@@ -932,26 +1350,22 @@ impl MissionLoadSession {
             self,
             |session| &mut session.precision,
             |session| {
-                let lights = session_light_snapshot(session, |detail| {
-                    GlobalProgramError::EntryCountUnavailable(
-                        MissionGlobalProgramError::SourceUnavailable(detail),
-                    )
-                })?;
                 session
                     .loader
                     .as_mut()
                     .unwrap()
                     .content
                     .global_program_game_init(&mut SessionProgramEffects {
+                        objects: super::script_objects::borrow_objects!(session),
+                        presentation: presentation::borrow_presentation!(session),
                         game: &mut session.game_inline,
-                        lights,
                         police: &mut session.police_init,
+                        police_arrival: session.incoming_change.as_deref(),
+                        ai_police: &mut session.ai_manager.police,
                         indicators: session.indicators.as_mut(),
                         mission_counters: &mut session.mission_counters,
-                        next_ai_group_id: &mut session
-                            .gameplay_tick
-                            .mission_scripts
-                            .next_ai_group_id,
+                        vehicles: super::game_tick::script_vehicle::borrow_vehicles!(session),
+                        actions: borrow_actions!(session),
                     })
             },
         )
@@ -975,50 +1389,51 @@ impl MissionLoadSession {
     {
         self.global_program_source_admission()
             .map_err(NamedGlobalProgramError::SourceUnavailable)?;
-        Pc24PrecisionState::run_owner(
-            self,
-            |session| &mut session.precision,
-            |session| {
-                let lights = session_light_snapshot(session, |detail| {
-                    NamedGlobalProgramError::SourceUnavailable(detail)
-                })?;
-                let scene = session.scene.as_mut().ok_or_else(|| {
-                    NamedGlobalProgramError::SourceUnavailable("session Scene unavailable".into())
-                })?;
-                let mut effects = SessionProgramEffects {
-                    game: &mut session.game_inline,
-                    lights,
-                    police: &mut session.police_init,
-                    indicators: session.indicators.as_mut(),
-                    mission_counters: &mut session.mission_counters,
-                    next_ai_group_id: &mut session.gameplay_tick.mission_scripts.next_ai_group_id,
-                };
-                session
-                    .loader
-                    .as_mut()
-                    .unwrap()
-                    .content
-                    .global_program_run_in_world(
-                        name,
-                        game,
-                        budget,
-                        &mut MissionProgramWorldContext::new(
-                            &mut session.arena,
-                            scene,
-                            &mut effects,
-                            diagnostic,
-                            locales,
-                        )
-                        .with_vehicle_sectors(&mut session.vehicle_sectors)
-                        .with_freeride_traffic(
-                            session.freeride_profile.as_ref(),
-                            &session.freeride,
-                            &mut session.load_save_progress.steal_cars,
-                            &mut session.traffic_ratios,
-                        ),
-                    )
-            },
-        )
+        // A recorder event inside tick_gameplay_core already owns this
+        // session's PC24 scope. Re-entering would reload a stale status word.
+        let mut dispatch = |session: &mut Self| {
+            let scene = session.scene.as_mut().ok_or_else(|| {
+                NamedGlobalProgramError::SourceUnavailable("session Scene unavailable".into())
+            })?;
+            let loader = session.loader.as_mut().unwrap();
+            let mut effects = SessionProgramEffects {
+                objects: super::script_objects::borrow_objects!(session),
+                presentation: presentation::borrow_presentation!(session)
+                    .with_animation_models(&mut loader.anim_models),
+                game: &mut session.game_inline,
+                police: &mut session.police_init,
+                police_arrival: session.incoming_change.as_deref(),
+                ai_police: &mut session.ai_manager.police,
+                indicators: session.indicators.as_mut(),
+                mission_counters: &mut session.mission_counters,
+                vehicles: super::game_tick::script_vehicle::borrow_vehicles!(session),
+                actions: borrow_actions!(session),
+            };
+            loader.content.global_program_run_in_world(
+                name,
+                game,
+                budget,
+                &mut MissionProgramWorldContext::new(
+                    &mut session.arena,
+                    scene,
+                    &mut effects,
+                    diagnostic,
+                    locales,
+                )
+                .with_vehicle_sectors(&mut session.vehicle_sectors)
+                .with_inventory_definitions(&session.definition_tables)
+                .with_session_progress(
+                    super::garage::borrow_garage!(session),
+                    &session.freeride,
+                    &mut session.traffic_ratios,
+                ),
+            )
+        };
+        if crate::native_precision::current_precision().is_some() {
+            dispatch(self)
+        } else {
+            Pc24PrecisionState::run_owner(self, |session| &mut session.precision, dispatch)
+        }
     }
 
     /// Execute a retained program against this session's actual actors,
@@ -1041,27 +1456,28 @@ impl MissionLoadSession {
         Pc24PrecisionState::run_owner(
             self,
             |session| &mut session.precision,
-            |session| {
-                let lights = session_light_snapshot(session, |detail| {
-                    MissionGlobalProgramError::SourceUnavailable(detail)
-                })?;
-                let scene = session.scene.as_mut().ok_or_else(|| {
-                    MissionGlobalProgramError::SourceUnavailable("session Scene unavailable".into())
-                })?;
-                let mut effects = SessionProgramEffects {
-                    game: &mut session.game_inline,
-                    lights,
-                    police: &mut session.police_init,
-                    indicators: session.indicators.as_mut(),
-                    mission_counters: &mut session.mission_counters,
-                    next_ai_group_id: &mut session.gameplay_tick.mission_scripts.next_ai_group_id,
-                };
-                session
-                    .loader
-                    .as_mut()
-                    .unwrap()
-                    .content
-                    .process_program_in_world(
+            |session| loop {
+                let result = {
+                    let scene = session.scene.as_mut().ok_or_else(|| {
+                        MissionGlobalProgramError::SourceUnavailable(
+                            "session Scene unavailable".into(),
+                        )
+                    })?;
+                    let loader = session.loader.as_mut().unwrap();
+                    let mut effects = SessionProgramEffects {
+                        objects: super::script_objects::borrow_objects!(session),
+                        presentation: presentation::borrow_presentation!(session)
+                            .with_animation_models(&mut loader.anim_models),
+                        game: &mut session.game_inline,
+                        police: &mut session.police_init,
+                        police_arrival: session.incoming_change.as_deref(),
+                        ai_police: &mut session.ai_manager.police,
+                        indicators: session.indicators.as_mut(),
+                        mission_counters: &mut session.mission_counters,
+                        vehicles: super::game_tick::script_vehicle::borrow_vehicles!(session),
+                        actions: borrow_actions!(session),
+                    };
+                    loader.content.process_program_in_world(
                         index,
                         delta,
                         budget,
@@ -1073,13 +1489,58 @@ impl MissionLoadSession {
                             locales,
                         )
                         .with_vehicle_sectors(&mut session.vehicle_sectors)
-                        .with_freeride_traffic(
-                            session.freeride_profile.as_ref(),
+                        .with_inventory_definitions(&session.definition_tables)
+                        .with_session_progress(
+                            super::garage::borrow_garage!(session),
                             &session.freeride,
-                            &mut session.load_save_progress.steal_cars,
                             &mut session.traffic_ratios,
                         ),
                     )
+                };
+                match result {
+                    Err(MissionGlobalProgramError::Runtime(
+                        crate::original_program::RuntimeError::CarExplosionRequiresSession {
+                            issuer,
+                            pc,
+                            car,
+                        },
+                    )) => {
+                        let mut script_state =
+                            std::mem::take(&mut session.gameplay_tick.mission_scripts);
+                        let mut report = super::MissionScriptTickReport::default();
+                        let blast =
+                            session.script_car_explosion(&mut script_state, &mut report, car);
+                        session.gameplay_tick.mission_scripts = script_state;
+                        let program = session
+                            .loader
+                            .as_mut()
+                            .unwrap()
+                            .content
+                            .program_mut(index)
+                            .ok_or(MissionGlobalProgramError::MissingCurrentProgram(index))?;
+                        if let Err(detail) = blast {
+                            return Err(MissionGlobalProgramError::Runtime(
+                                program.interrupt_session_command(detail),
+                            ));
+                        }
+                        let keep_going = match issuer {
+                            Some(issuer) => {
+                                let cmd = crate::original_program::SessionCommand::CarExplosion {
+                                    issuer,
+                                    pc,
+                                    car,
+                                };
+                                program.complete_session_command(cmd)
+                            }
+                            None => program.complete_global_car_explosion(pc),
+                        }
+                        .map_err(MissionGlobalProgramError::Runtime)?;
+                        if !keep_going {
+                            return Ok(());
+                        }
+                    }
+                    other => return other,
+                }
             },
         )
     }
@@ -1099,11 +1560,8 @@ pub const GAME_INIT_PROGRAM_LOCALES: ProgramWorldLocales = ProgramWorldLocales {
 
 /// `C_game::GlobalProgramRun` (GAME 0x5afd50) as the required Game-global
 /// owner of `C_mission::GlobalProgramRun` (GAME 0x540580). It reads the
-/// live `C_game::diff_programs` through the session effects when the
-/// native call reads it. A matching diff program would need its
-/// `CallSubroutine`, which has no program owner (its only writer
-/// `LoadDiffData`, GAME 0x5ae480, is unported), so a match stops the run
-/// instead of being reported as handled.
+/// live `C_game::diff_programs` in reverse order, then dispatches the
+/// matching source through the same world as the mission programs.
 pub struct SessionGameDiffPrograms;
 
 struct MatchedDiffProgram(Option<usize>);
@@ -1119,9 +1577,9 @@ impl<'a, D: MissionProgramDiagnostic> GameGlobalProgramWorldRunner<SessionProgra
 {
     fn run_game_global(
         &mut self,
-        _: &mut crate::mission_content_loading::MissionContentOwner,
+        owner: &mut crate::mission_content_loading::MissionContentOwner,
         name: &[u8],
-        _: &mut DispatchBudget,
+        budget: &mut DispatchBudget,
         context: &mut MissionProgramWorldContext<'_, SessionProgramEffects<'a>, D>,
     ) -> Result<bool, String> {
         let name = std::str::from_utf8(name)
@@ -1134,9 +1592,11 @@ impl<'a, D: MissionProgramDiagnostic> GameGlobalProgramWorldRunner<SessionProgra
         );
         match (handled, matched.0) {
             (false, _) => Ok(false),
-            (true, index) => Err(format!(
-                "C_game::GlobalProgramRun (GAME 0x5afd50) matched diff program {index:?}, whose CallSubroutine has no program owner"
-            )),
+            (true, Some(index)) => {
+                owner.run_diff_program(index, name.as_bytes(), budget, context)?;
+                Ok(true)
+            }
+            (true, None) => Err("C_game::GlobalProgramRun lost its difference program".into()),
         }
     }
 }
@@ -1162,7 +1622,7 @@ impl MissionProgramDiagnostic for GameInitProgramDiagnostic {
         argument: i32,
     ) -> Result<(), crate::script_lookup::LookupError> {
         Err(crate::script_lookup::LookupError::Backend(format!(
-            "MessageBeep({argument}) during Init's GameInitStart has no host owner"
+            "MessageBeep({argument}) during a global script has no host owner"
         )))
     }
 }
@@ -1180,9 +1640,15 @@ pub struct GameInitPrograms {
     pub entered: bool,
     /// `C_mission::GlobalProgramGameInit` (GAME 0x540520) completed.
     pub initialized: bool,
-    /// The `GlobalProgramRun("GameInitStart")` result, once reached.
+    /// The `GlobalProgramRun("GameInitStart")` result, once the call
+    /// returns. It remains pending while a script menu holds the caller.
     pub game_init_start: Option<Result<NamedGlobalProgramOutcome, String>>,
-    /// Dispatches left in the host guard after that run.
+    /// A menu in GameInitStart may keep GameInitEnd pending past boot.
+    pub(super) end_requested: bool,
+    /// NoMatch is an absent optional entry. An interrupted entry remains
+    /// observable even when installation mode isolates the failed program.
+    pub game_init_end: Option<Result<NamedGlobalProgramOutcome, String>>,
+    /// Dispatches left in the host guard after the last run.
     pub budget_remaining: Option<usize>,
 }
 
@@ -1242,13 +1708,121 @@ impl MissionLoadSession {
             .map_err(|error| {
                 format!("GlobalProgramRun(\"GameInitStart\") (GAME 0x540580): {error:?}")
             });
-        self.game_init_programs.game_init_start = Some(result.clone());
+        if result.is_err() || !self.script_menu.global_suspended() {
+            self.game_init_programs.game_init_start = Some(result.clone());
+        }
         self.game_init_programs.budget_remaining = Some(budget.remaining());
         result
     }
 
-    /// What `Init`'s `GlobalProgramStart` did with the global programs.
+    pub(super) fn request_game_init_end(&mut self) -> Result<(), String> {
+        if self.game_init_programs.end_requested {
+            return Err("GameInitEnd was already requested".into());
+        }
+        self.game_init_programs.end_requested = true;
+        if self.script_menu.global_suspended() {
+            return Ok(());
+        }
+        self.run_game_init_end()
+    }
+
+    pub(super) fn run_game_init_end(&mut self) -> Result<(), String> {
+        let mut budget = DispatchBudget::new(GAME_INIT_DISPATCH_BUDGET)
+            .map_err(|error| format!("Init GameInitEnd dispatch guard: {error:?}"))?;
+        let result = self
+            .run_owned_global_program_in_world(
+                b"GameInitEnd",
+                &mut SessionGameDiffPrograms,
+                &mut budget,
+                &mut GameInitProgramDiagnostic,
+                GAME_INIT_PROGRAM_LOCALES,
+            )
+            .map_err(|error| format!("GameInitEnd: {error:?}"));
+        self.record_game_init_end(result, budget.remaining())
+    }
+
+    pub(super) fn record_game_init_end(
+        &mut self,
+        result: Result<NamedGlobalProgramOutcome, String>,
+        remaining: usize,
+    ) -> Result<(), String> {
+        self.game_init_programs.budget_remaining = Some(remaining);
+        self.sync_script_player_energy(None);
+        let suspended = self.script_menu.global_suspended();
+        if result.is_err() || !suspended {
+            self.game_init_programs.game_init_end = Some(result.clone());
+        }
+        match result {
+            Err(error) if self.permissive_original_data() => {
+                self.gameplay_tick.mission_scripts.global_init_frontier = Some(error);
+            }
+            other => {
+                other?;
+            }
+        }
+        if !suspended {
+            self.finish_game_init_programs();
+        }
+        self.update_mission_garage()
+    }
+
+    /// What `Init`'s global programs did before and after the actors were created.
     pub fn game_init_programs(&self) -> &GameInitPrograms {
         &self.game_init_programs
+    }
+
+    /// The GameDoneStart script boundary only. The caller captures carried
+    /// actors and inventory first, while both the scene and programs are live.
+    /// GameDoneEnd belongs after ClearDiffData and actor teardown, before
+    /// GlobalProgramGameDone. Host disposal of an interrupted Init skips both.
+    /// mafia-re 2a0d9f5 game/Main.cpp:258-267,270-305 and
+    /// game/mission/game.cpp:1100-1103,1132-1142,1196,1258-1292,1390-1391.
+    pub fn run_mission_done_start(&mut self) -> Result<(), String> {
+        self.open_terminal_guard()?;
+        if !self.game_initialized {
+            return Ok(());
+        }
+        if self.game_inline.mission_end_flags().game_done {
+            return self.game_done_start_error.clone().map_or(Ok(()), Err);
+        }
+        self.global_program_source_admission()?;
+        self.scene()
+            .map_err(|error| format!("GameDoneStart scene: {error:?}"))?
+            .ok_or("GameDoneStart requires a live scene")?;
+        // choose_failure_action has already consumed the dialog. Only its
+        // closing marker survives until the host leaves the old scene.
+        if matches!(
+            self.script_menu.state,
+            super::script_menu::MenuState::Closing
+        ) && matches!(self.game_inline.mission_end(), 1 | 2)
+            && !self.script_menu.global_suspended()
+        {
+            self.script_menu.state = super::script_menu::MenuState::Idle;
+        }
+        if self.script_menu.blocks_player_input() || self.script_menu.global_suspended() {
+            return Err("GameDoneStart is blocked by a script menu".into());
+        }
+        let mut budget = DispatchBudget::new(GAME_INIT_DISPATCH_BUDGET)
+            .map_err(|error| format!("GameDoneStart dispatch guard: {error:?}"))?;
+        self.game_inline.begin_game_done();
+        self.game_done_start_error = Some("GameDoneStart interrupted".into());
+        self.run_owned_global_program_in_world(
+            b"GameDoneStart",
+            &mut SessionGameDiffPrograms,
+            &mut budget,
+            &mut GameInitProgramDiagnostic,
+            GAME_INIT_PROGRAM_LOCALES,
+        )
+        .map_err(|error| format!("GameDoneStart: {error:?}"))
+        .and_then(|_| {
+            if self.script_menu.global_suspended() {
+                Err("GameDoneStart suspended by a script menu".to_owned())
+            } else {
+                Ok(())
+            }
+        })
+        .inspect_err(|error| self.game_done_start_error = Some(error.clone()))?;
+        self.game_done_start_error = None;
+        Ok(())
     }
 }

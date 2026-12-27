@@ -983,8 +983,10 @@ impl CreditEntry {
             y: read_f32_le(bytes, 0x04)?,
             title_id: read_u32_le(bytes, 0x08)?,
             title: None,
-            text: c_str_lossy(&bytes[0x0c..0x4c]),
-            text2: c_str_lossy(&bytes[0x4c..0x8c]),
+            // The PC credit strings are Windows-1250, including names with
+            // Czech diacritics. Decode only the occupied part of each field.
+            text: lhr_assets::decode_windows1250(c_str_bytes(&bytes[0x0c..0x4c])).ok()?,
+            text2: lhr_assets::decode_windows1250(c_str_bytes(&bytes[0x4c..0x8c])).ok()?,
         })
     }
 }
@@ -1384,9 +1386,16 @@ pub trait LoadSaveHost {
 // ============================================================================
 
 pub fn parse_credits<H: LoadSaveHost + ?Sized>(credits: &mut [CreditEntry], host: &H) {
+    parse_credits_with_lookup(credits, |id| host.text_db_get_or_none(id));
+}
+
+pub(crate) fn parse_credits_with_lookup(
+    credits: &mut [CreditEntry],
+    lookup: impl Fn(u32) -> Option<String>,
+) {
     let mut y = 600.0_f32;
     for entry in credits.iter_mut() {
-        entry.title = host.text_db_get_or_none(entry.title_id);
+        entry.title = lookup(entry.title_id);
         entry.y = y;
         let step = match entry.credit_type {
             CREDIT_HEADING => 60.0,
@@ -3573,14 +3582,7 @@ impl LoadSaveClass {
 
     /// `G_LoadSaveClass::EnableSteal` helper.
     pub fn enable_steal(&mut self, c: u8) {
-        let mut bit = 0u32;
-        if c.is_ascii_uppercase() {
-            bit = (c - b'A') as u32;
-        }
-        if c.is_ascii_lowercase() {
-            bit = (c - b'a') as u32;
-        }
-        self.steal_cars |= 1u32 << bit;
+        self.steal_cars |= crate::game_loadsave_lifecycle::car_permission_bit(c);
     }
 
     /// `G_LoadSaveClass::CanSteal` (`GAME 0x0060df20`).
@@ -3592,14 +3594,7 @@ impl LoadSaveClass {
 
     /// `G_LoadSaveClass::FreerideEnableCar` (`GAME 0x0060df90`).
     pub fn freeride_enable_car(&mut self, c: u8) {
-        let mut bit = 0u32;
-        if c.is_ascii_uppercase() {
-            bit = (c - b'A') as u32;
-        }
-        if c.is_ascii_lowercase() {
-            bit = (c - b'a') as u32;
-        }
-        self.freeride_cars |= 1u32 << bit;
+        self.freeride_cars |= crate::game_loadsave_lifecycle::car_permission_bit(c);
     }
 
     /// `G_LoadSaveClass::FreerideGetEnabledCars` (`GAME 0x0060dfd0`).

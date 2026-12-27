@@ -9,7 +9,7 @@
 use crate::{
     frame_name_comparison::{enum_name_matches, NameComparisonError},
     frame_transform::{FrameKey, FrameKind},
-    model_loading::{ModelArena, ModelError, ModelKey},
+    model_loading::{LoadedFrame, ModelArena, ModelError, ModelKey},
     native_transform::SQuat,
     vehicle_bodycol::{
         VehicleBodycolBackend, VehicleBodycolEnumeration, VehicleBodycolUnavailable,
@@ -37,6 +37,10 @@ mod crash;
 mod deform;
 #[path = "vehicle_frame_glass.rs"]
 mod glass;
+#[path = "vehicle_frame_init_collections.rs"]
+mod init_collections;
+use init_collections::InitLight;
+pub(crate) use init_collections::VehicleInitLeases;
 #[path = "vehicle_frame_lights.rs"]
 mod lights;
 #[path = "vehicle_frame_vertex_access.rs"]
@@ -77,19 +81,21 @@ impl<E> From<ModelError> for VehicleFrameError<E> {
     }
 }
 
-// Disjoint virtual regions. Each stable arena key receives one frame slot and
-// live property slots. Names use arena-wide allocation generations, so old
-// pointers cannot alias a renamed frame. These are host identities, not original heaps.
+// Disjoint virtual regions. Every addressable frame has a property slot,
+// including children created late in a mission. Names use the arena's
+// variable-length allocation identities. No storage is reserved here.
 const FRAME_BASE: u32 = 0x2000_0000;
 const FRAME_END: u32 = 0x3000_0000;
-const NAME_BASE: u32 = 0x4000_0000;
-const NAME_END: u32 = 0xc000_0000;
 const SLOT: u32 = 0x1000;
-const NAME_SLOT: u32 = 0x8000;
-const PROPERTY_BASE: u32 = 0x3000_0000;
-const PROPERTY_END: u32 = 0x4000_0000;
+const FRAME_SLOTS: u32 = (FRAME_END - FRAME_BASE) / SLOT;
+const PROPERTY_BASE: u32 = FRAME_END;
 const PROPERTY_SLOT: u32 = 0x2000;
+const PROPERTY_END: u32 = PROPERTY_BASE + FRAME_SLOTS * PROPERTY_SLOT;
+const NAME_BASE: u32 = PROPERTY_END;
+const NAME_END: u32 = RESOURCE_BASE;
+const NAME_LIMIT: usize = 0x8000;
 const RESOURCE_BASE: u32 = 0xc000_0000;
+const TEXTURE_END: u32 = 0xc100_0000;
 const RESOURCE_END: u32 = 0xf000_0000;
 // Filename allocation slots are separate from frame/name/resource identities.
 // The native reference word precedes the C string by four bytes. Arena slots
@@ -111,6 +117,11 @@ const NATIVE_LITERALS: &[(u32, &[u8])] = &[
     (0x634944, b"2ft19r.bmp\0"),
     (0x634950, b"2ft19r+.bmp\0"),
 ];
+fn property_address(key: FrameKey) -> Option<u32> {
+    (1..FRAME_SLOTS)
+        .contains(&key.0)
+        .then(|| PROPERTY_BASE + key.0 * PROPERTY_SLOT)
+}
 fn native_literal_byte(address: u32) -> Option<u8> {
     NATIVE_LITERALS.iter().find_map(|(base, bytes)| {
         address
@@ -125,6 +136,7 @@ pub struct VehicleFrameBackend<'a, B: VehicleInitBackend> {
     installation: Option<&'a lhr_assets::Installation>,
     car_tracks: Option<&'a mut crate::car_effects::CarTrackResources>,
     vehicle_tables: Option<&'a mut crate::car_actor_tables::VehicleTableResources>,
+    init_collections: init_collections::InitCollections<'a>,
     game_init_stack: Option<u32>,
     game_host: Option<&'a mut dyn VehicleFrameGameHost<B::Error>>,
 }
@@ -136,6 +148,7 @@ impl<'a, B: VehicleInitBackend> VehicleFrameBackend<'a, B> {
             installation: None,
             car_tracks: None,
             vehicle_tables: None,
+            init_collections: Default::default(),
             game_init_stack: None,
             game_host: None,
         }
@@ -151,6 +164,7 @@ impl<'a, B: VehicleInitBackend> VehicleFrameBackend<'a, B> {
             installation: Some(installation),
             car_tracks: None,
             vehicle_tables: None,
+            init_collections: Default::default(),
             game_init_stack: None,
             game_host: None,
         }
@@ -227,7 +241,7 @@ impl<'a, B: VehicleInitBackend> VehicleFrameBackend<'a, B> {
     }
     pub fn frame_address(&self, key: FrameKey) -> Result<u32, VehicleFrameError<B::Error>> {
         self.arena.frame(key)?;
-        if key.0 == 0 || key.0 >= (FRAME_END - FRAME_BASE) / SLOT {
+        if key.0 == 0 || key.0 >= FRAME_SLOTS {
             return Err(VehicleFrameError::Address(key.0));
         }
         key.0
@@ -259,14 +273,15 @@ impl<'a, B: VehicleInitBackend> VehicleFrameBackend<'a, B> {
             )
         })
     }
-    fn name_address(&self, key: FrameKey) -> Result<u32, VehicleFrameError<B::Error>> {
-        let generation = self.arena.frame(key)?.name_generation;
-        u32::try_from(generation)
+    fn name_address(frame: &LoadedFrame) -> Result<u32, VehicleFrameError<B::Error>> {
+        if frame.name_bytes.len() >= NAME_LIMIT {
+            return Err(VehicleFrameError::UnsupportedName(frame.key));
+        }
+        u32::try_from(frame.name_generation)
             .ok()
-            .and_then(|generation| generation.checked_mul(NAME_SLOT))
             .and_then(|offset| NAME_BASE.checked_add(offset))
-            .filter(|address| *address < NAME_END)
-            .ok_or(VehicleFrameError::Address(key.0))
+            .filter(|address| *address < NAME_END - frame.name_bytes.len() as u32)
+            .ok_or(VehicleFrameError::Address(frame.key.0))
     }
     fn field_word(&self, key: FrameKey, offset: u32) -> Result<u32, VehicleFrameError<B::Error>> {
         self.frame_address(key)?;
@@ -299,11 +314,7 @@ impl<'a, B: VehicleInitBackend> VehicleFrameBackend<'a, B> {
                 if frame.properties.is_empty() {
                     0
                 } else {
-                    key.0
-                        .checked_mul(PROPERTY_SLOT)
-                        .and_then(|offset| PROPERTY_BASE.checked_add(offset))
-                        .filter(|address| *address < PROPERTY_END)
-                        .ok_or(VehicleFrameError::Address(key.0))?
+                    property_address(key).ok_or(VehicleFrameError::Address(key.0))?
                 }
             }
             0x10..=0x4c if offset.is_multiple_of(4) => {
@@ -331,7 +342,7 @@ impl<'a, B: VehicleInitBackend> VehicleFrameBackend<'a, B> {
                 if frame.name_is_null {
                     0
                 } else {
-                    self.name_address(key)?
+                    Self::name_address(frame)?
                 }
             }
             0x104 => {
@@ -342,11 +353,10 @@ impl<'a, B: VehicleInitBackend> VehicleFrameBackend<'a, B> {
                             return Err(VehicleFrameError::UnsupportedField { frame: key, offset });
                         }
                     };
-                    self.name_address(key)?
-                        .checked_add(
-                            u32::try_from(offset).map_err(|_| VehicleFrameError::Address(key.0))?,
-                        )
-                        .ok_or(VehicleFrameError::Address(key.0))?
+                    if offset > frame.name_bytes.len() {
+                        return Err(VehicleFrameError::UnsupportedName(key));
+                    }
+                    Self::name_address(frame)? + offset as u32
                 } else {
                     0
                 }
@@ -457,24 +467,24 @@ impl<'a, B: VehicleInitBackend> VehicleFrameBackend<'a, B> {
         Ok(())
     }
     fn live_name_byte(&self, address: u32) -> Result<u8, VehicleFrameError<B::Error>> {
-        let relative = address - NAME_BASE;
-        let generation = u64::from(relative / NAME_SLOT);
-        let offset = (relative % NAME_SLOT) as usize;
+        let relative = u64::from(address - NAME_BASE);
         let key = self
             .arena
             .frames
             .iter()
-            .find(|frame| frame.name_generation == generation)
+            .find(|frame| {
+                relative
+                    .checked_sub(frame.name_generation)
+                    .is_some_and(|offset| offset <= frame.name_bytes.len() as u64)
+            })
             .map(|frame| frame.key)
             .ok_or(VehicleFrameError::Address(address))?;
         let frame = self.arena.frame(key)?;
         if frame.name_is_null {
             return Err(VehicleFrameError::Address(address));
         }
+        let offset = (address - Self::name_address(frame)?) as usize;
         let name = &frame.name_bytes;
-        if name.len() >= NAME_SLOT as usize {
-            return Err(VehicleFrameError::UnsupportedName(key));
-        }
         if offset == name.len() {
             Ok(0)
         } else {
@@ -882,7 +892,9 @@ impl<B: VehicleInitBackend> VehicleInitBackend for VehicleFrameBackend<'_, B> {
         if Self::field(address).is_some() || (PROPERTY_BASE..NAME_END).contains(&address) {
             return Err(VehicleFrameError::Address(address));
         }
-        self.host.free(address).map_err(VehicleFrameError::Host)
+        self.host.free(address).map_err(VehicleFrameError::Host)?;
+        self.init_collections.freed(address);
+        Ok(())
     }
     fn allocate(&mut self, bytes: u32) -> Result<u32, Self::Error> {
         let address = self.host.allocate(bytes).map_err(VehicleFrameError::Host)?;
@@ -904,6 +916,7 @@ impl<B: VehicleInitBackend> VehicleInitBackend for VehicleFrameBackend<'_, B> {
                 return Err(VehicleFrameError::Address(address));
             }
         }
+        self.init_collections.allocated(address, bytes);
         Ok(address)
     }
     fn allocate_projected(
@@ -933,6 +946,7 @@ impl<B: VehicleInitBackend> VehicleInitBackend for VehicleFrameBackend<'_, B> {
                 return Err(VehicleFrameError::Address(address));
             }
         }
+        self.init_collections.allocated(address, bytes);
         Ok(address)
     }
     fn free_projected(
@@ -949,7 +963,9 @@ impl<B: VehicleInitBackend> VehicleInitBackend for VehicleFrameBackend<'_, B> {
         }
         self.host
             .free_projected(memory, allocation)
-            .map_err(VehicleFrameError::Host)
+            .map_err(VehicleFrameError::Host)?;
+        self.init_collections.freed(allocation);
+        Ok(())
     }
     fn collect_frame(
         &mut self,
@@ -1803,6 +1819,121 @@ mod owned_memory_tests {
 #[cfg(test)]
 mod name_identity_tests {
     use super::*;
+
+    #[test]
+    fn property_slots_cover_high_frame_keys_and_stop_before_names() {
+        let mut arena = ModelArena::default();
+        let key = arena.create_model().unwrap().root();
+        let mut memory = VehicleFrameMemory::default();
+        let mut backend = VehicleFrameBackend::new(&mut arena, &mut memory);
+        let frame = backend.frame_address(key).unwrap();
+        assert_eq!(backend.read_word(frame + 0xc), Ok(0));
+        backend
+            .arena_mut()
+            .set_frame_property(key, Some(b"[I]"))
+            .unwrap();
+        let property = backend.read_word(frame + 0xc).unwrap();
+        assert_eq!(
+            backend.read_word(property),
+            Ok(u32::from_le_bytes(*b"[I]\0"))
+        );
+        assert!(backend.write_byte(property, b'X').is_err());
+        let longest = vec![b'x'; PROPERTY_SLOT as usize - 1];
+        backend
+            .arena_mut()
+            .set_frame_property(key, Some(&longest))
+            .unwrap();
+        assert_eq!(backend.read_byte(property + PROPERTY_SLOT - 2), Ok(b'x'));
+        assert_eq!(backend.read_byte(property + PROPERTY_SLOT - 1), Ok(0));
+
+        // Check the reverse lookup without building tens of thousands of frames.
+        for key in [FrameKey(0x8000), FrameKey(0xffff)] {
+            let address = property_address(key).unwrap();
+            assert_eq!(
+                backend.read_byte(address + PROPERTY_SLOT - 1),
+                Err(VehicleFrameError::Arena(ModelError::UnknownFrame(key)))
+            );
+        }
+        assert_eq!(
+            property_address(FrameKey(0xffff)),
+            Some(NAME_BASE - PROPERTY_SLOT)
+        );
+        assert_eq!(property_address(FrameKey(0)), None);
+        assert_eq!(property_address(FrameKey(0x10000)), None);
+        assert_eq!(property_address(FrameKey(u32::MAX)), None);
+    }
+
+    #[test]
+    fn late_name_allocations_preserve_long_suffixes_and_expire_on_rename() {
+        let mut arena = ModelArena::default();
+        for _ in 0..=u16::MAX {
+            arena.fresh_name_generation(1).unwrap();
+        }
+        let key = arena.create_model().unwrap().root();
+        arena.set_frame_name(key, Some(b"DOOR")).unwrap();
+        let prefix = vec![b'a'; NAME_LIMIT - 6];
+        arena.set_frame_model_name(key, &prefix).unwrap();
+        let other = arena.create_model().unwrap().root();
+        arena.set_frame_name(other, Some(b"other")).unwrap();
+        let mut memory = VehicleFrameMemory::default();
+        let mut backend = VehicleFrameBackend::new(&mut arena, &mut memory);
+        let frame = backend.frame_address(key).unwrap();
+        let other = backend.frame_address(other).unwrap();
+        let next = backend.read_word(other + 0x100).unwrap();
+        let full = backend.read_word(frame + 0x100).unwrap();
+        let suffix = backend.read_word(frame + 0x104).unwrap();
+        assert_eq!(suffix, full + prefix.len() as u32 + 1);
+        assert_eq!(backend.read_word(suffix), Ok(u32::from_le_bytes(*b"DOOR")));
+        assert_eq!(backend.read_byte(suffix + 4), Ok(0));
+        assert!(backend.read_byte(suffix + 5).is_err());
+        assert!(suffix + 4 < next);
+        backend.arena_mut().reset_frame_model_name(key).unwrap();
+        assert!(backend.read_byte(full).is_err());
+        assert!(backend.read_byte(suffix).is_err());
+        assert_eq!(backend.read_byte(next), Ok(b'o'));
+        let local = backend.read_word(frame + 0x100).unwrap();
+        assert_eq!(backend.read_word(frame + 0x104), Ok(local));
+        assert_eq!(backend.read_byte(local), Ok(b'D'));
+        let oversized = vec![b'x'; NAME_LIMIT];
+        backend
+            .arena_mut()
+            .set_frame_name(key, Some(&oversized))
+            .unwrap();
+        for field in [0x100, 0x104] {
+            assert_eq!(
+                backend.read_word(frame + field),
+                Err(VehicleFrameError::UnsupportedName(key))
+            );
+        }
+        assert!(backend.read_byte(local).is_err());
+        assert_eq!(backend.read_byte(next), Ok(b'o'));
+    }
+
+    #[test]
+    fn projected_names_require_space_for_the_nul_and_a_valid_original_offset() {
+        let mut arena = ModelArena::default();
+        let key = arena.create_model().unwrap().root();
+        arena.set_frame_name(key, Some(b"abc")).unwrap();
+        let index = arena.frame_index(key).unwrap();
+        arena.frames[index].name_generation = u64::from(NAME_END - NAME_BASE - 4);
+        let mut memory = VehicleFrameMemory::default();
+        let mut backend = VehicleFrameBackend::new(&mut arena, &mut memory);
+        let frame = backend.frame_address(key).unwrap();
+        assert_eq!(backend.read_word(frame + 0x100), Ok(NAME_END - 4));
+        assert_eq!(backend.read_byte(NAME_END - 1), Ok(0));
+        backend.arena_mut().frames[index].name_pointer =
+            crate::frame_fast_lookup::OriginalFrameName::Offset(4);
+        assert_eq!(
+            backend.read_word(frame + 0x104),
+            Err(VehicleFrameError::UnsupportedName(key))
+        );
+        backend.arena_mut().frames[index].name_generation += 1;
+        assert_eq!(
+            backend.read_word(frame + 0x100),
+            Err(VehicleFrameError::Address(key.0))
+        );
+    }
+
     #[test]
     fn renamed_name_allocation_rejects_old_pointer_and_original_aliases_full_name() {
         let mut arena = ModelArena::default();
@@ -1903,9 +2034,10 @@ impl<B: VehicleDestructorBackend> VehicleDestructorBackend for VehicleFrameBacke
         self.bodycol_link_frame(frame, 0, 0)
     }
     fn release_vehicle_object(&mut self, object: u32) -> Result<(), Self::Error> {
-        if (RESOURCE_BASE..0xc100_0000).contains(&object) {
+        if (RESOURCE_BASE..TEXTURE_END).contains(&object) {
             let key = self.texture_key(object)?;
             self.arena.release_cpu_texture(key)?;
+            self.init_collections.released(InitLight::Texture(key));
             return Ok(());
         }
 
@@ -1915,6 +2047,8 @@ impl<B: VehicleDestructorBackend> VehicleDestructorBackend for VehicleFrameBacke
         if Self::field(object).is_some() {
             let key = self.frame_key(object)?;
             self.arena.release(key)?;
+            self.init_collections
+                .released(InitLight::Frame(self.arena.lookup_reference(key)));
             Ok(())
         } else {
             self.host

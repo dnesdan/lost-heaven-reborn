@@ -933,10 +933,28 @@ impl ShotSkeleton {
     /// returning the hit body part (`HIT_PART_*`) of the closest bone whose biased
     /// squared distance along `dir` is strictly below `dist2`, or `0` (`HIT_PART_NONE`).
     pub fn test_collision(&self, from: Vec3, dir: Vec3, dist2: f32) -> i32 {
+        self.intersection(from, dir, dist2, false)
+            .map_or(HIT_PART_NONE, |(part, _)| part)
+    }
+
+    /// The live host also needs the point on the *forward* half of the ray
+    /// to clip it against cars, walls and detectors. Keep the bone-index
+    /// bias local to selection, never move the actual impact by that bias.
+    pub(crate) fn forward_hit(&self, from: Vec3, dir: Vec3, dist2: f32) -> Option<(i32, f32)> {
+        self.intersection(from, dir, dist2, true)
+    }
+
+    fn intersection(
+        &self,
+        from: Vec3,
+        dir: Vec3,
+        dist2: f32,
+        forward_only: bool,
+    ) -> Option<(i32, f32)> {
         if !from.is_finite() || !dir.is_finite() || !dist2.is_finite() {
-            return HIT_PART_NONE;
+            return None;
         }
-        let mut part = HIT_PART_NONE;
+        let mut hit = None;
         let mut best = dist2;
         for (i, b) in self.bones.iter().enumerate() {
             if b.joint0 >= SHOT_JOINT_COUNT || b.joint1 >= SHOT_JOINT_COUNT {
@@ -975,16 +993,19 @@ impl ShotSkeleton {
             if den.abs() < MRG_ZERO || !den.is_finite() {
                 continue;
             }
-            let mut t = (normal.dot(from) + d) * (-1.0 / den);
-            t += (i as f32) * 0.01;
+            let distance = (normal.dot(from) + d) * (-1.0 / den);
+            if forward_only && distance < 0.0 {
+                continue;
+            }
+            let mut t = distance + (i as f32) * 0.01;
             t *= t;
             if !t.is_finite() || t >= best {
                 continue;
             }
             best = t;
-            part = b.part;
+            hit = Some((b.part, distance));
         }
-        part
+        hit
     }
 }
 

@@ -94,7 +94,7 @@ CRATE_OF_SYMBOL_ROOT = {"lhr_engine": "lhr-engine", "lhr_assets": "lhr-assets"}
 
 
 def load_ledger():
-    document = json.loads(LEDGER.read_text())
+    document = json.loads(LEDGER.read_text(encoding="utf-8"))
     libraries = {
         lib["name"]: lib for lib in document["function_progress"]["libraries"]
     }
@@ -103,7 +103,7 @@ def load_ledger():
 
 
 def load_overlay():
-    return json.loads(OVERLAY.read_text())
+    return json.loads(OVERLAY.read_text(encoding="utf-8"))
 
 
 def ledger_ports_by_binary(ports):
@@ -335,7 +335,7 @@ def _glob_qualifier_names(body, module_file, crate_src, seen):
         if target in seen:
             continue
         try:
-            text = target.read_text()
+            text = target.read_text(encoding="utf-8")
         except OSError:
             continue
         names |= _qualifier_names(text)
@@ -385,7 +385,7 @@ def validate_overlay(overlay, libraries, ledger_ports):
         # behind itexture.rs). Whole-crate substring search is forbidden: it
         # would mask wrong-module symbol paths.
         try:
-            lib_body = (ROOT / "crates" / crate_dir / "src" / "lib.rs").read_text()
+            lib_body = (ROOT / "crates" / crate_dir / "src" / "lib.rs").read_text(encoding="utf-8")
         except OSError:
             lib_body = ""
         found = None
@@ -401,7 +401,7 @@ def validate_overlay(overlay, libraries, ledger_ports):
                 found = candidate
                 module_end = i
                 break
-        body = found.read_text() if found is not None else ""
+        body = found.read_text(encoding="utf-8") if found is not None else ""
         unresolved = set()
         if found is not None and parts[module_end:-1]:
             if found not in qualifier_cache:
@@ -429,7 +429,7 @@ def validate_overlay(overlay, libraries, ledger_ports):
                 if unresolved - {candidate.stem}:
                     continue
                 try:
-                    text = candidate.read_text()
+                    text = candidate.read_text(encoding="utf-8")
                 except OSError:
                     continue
                 if re.search(r"\b" + re.escape(parts[-1]) + r"\b", text):
@@ -444,7 +444,7 @@ def validate_overlay(overlay, libraries, ledger_ports):
                     found_body = ""
                     if found is not None:
                         try:
-                            found_body = found.read_text()
+                            found_body = found.read_text(encoding="utf-8")
                         except OSError:
                             found_body = ""
                     is_type_in_found = bool(
@@ -679,7 +679,7 @@ def build():
 
 
 def splice_readme(fragment):
-    text = README.read_text()
+    text = README.read_text(encoding="utf-8")
     if START not in text or END not in text:
         raise ValueError("README rewrite markers missing")
     before, rest = text.split(START, 1)
@@ -695,13 +695,13 @@ def main(argv):
         return 2
     fragment, svgs, cards = build()
     if check:
-        current = README.read_text()
+        current = README.read_text(encoding="utf-8")
         if splice_readme(fragment) != current:
             print("README rewrite fragment differs; run --write")
             return 1
         for path, content in svgs.items():
             existing = ROOT / path
-            if not existing.exists() or existing.read_text() != content:
+            if not existing.exists() or existing.read_text(encoding="utf-8") != content:
                 print(f"SVG differs: {path}; run --write")
                 return 1
         for card in cards:
@@ -711,11 +711,11 @@ def main(argv):
             )
         print("rewrite progress check passed")
         return 0
-    README.write_text(splice_readme(fragment))
+    README.write_text(splice_readme(fragment), encoding="utf-8")
     for path, content in svgs.items():
         target = ROOT / path
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content)
+        target.write_text(content, encoding="utf-8")
     print("rewrite progress written")
     return 0
 

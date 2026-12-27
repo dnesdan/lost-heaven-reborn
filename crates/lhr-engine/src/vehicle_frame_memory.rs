@@ -120,22 +120,29 @@ impl VehicleFrameMemory {
         }
         Ok((block, offset))
     }
-}
-impl VehicleInitBackend for VehicleFrameMemory {
-    type Error = VehicleMemoryError;
-    fn read_byte(&mut self, address: u32) -> Result<u8, Self::Error> {
+    fn checked_byte(&self, address: u32) -> Result<u8, VehicleMemoryError> {
         let (block, offset) = self.at(address)?;
         if !block.initialized[offset] {
             return Err(VehicleMemoryError::Uninitialized(address));
         }
         Ok(block.bytes[offset])
     }
-    fn read_word(&mut self, address: u32) -> Result<u32, Self::Error> {
+    /// Read from the same checked heap while a live predicate borrows it.
+    pub(crate) fn checked_word(&self, address: u32) -> Result<u32, VehicleMemoryError> {
         let mut out = [0; 4];
         for (i, value) in out.iter_mut().enumerate() {
-            *value = self.read_byte(address.wrapping_add(i as u32))?;
+            *value = self.checked_byte(address.wrapping_add(i as u32))?;
         }
         Ok(u32::from_le_bytes(out))
+    }
+}
+impl VehicleInitBackend for VehicleFrameMemory {
+    type Error = VehicleMemoryError;
+    fn read_byte(&mut self, address: u32) -> Result<u8, Self::Error> {
+        self.checked_byte(address)
+    }
+    fn read_word(&mut self, address: u32) -> Result<u32, Self::Error> {
+        self.checked_word(address)
     }
     fn write_byte(&mut self, address: u32, value: u8) -> Result<(), Self::Error> {
         let (block, offset) = self.at_mut(address)?;

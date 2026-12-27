@@ -641,7 +641,7 @@ impl AiLogs {
     }
 
     /// Computes initial log relation from owner faction and other actor's faction.
-    fn initial_relation(owner_faction: u32, kind: u32) -> u32 {
+    pub(crate) fn initial_relation(owner_faction: u32, kind: u32) -> u32 {
         match owner_faction {
             ENTITY_FACTION_3 => match kind {
                 ENTITY_FACTION_POLICE | ENTITY_FACTION_3 => LOGREL_FRIEND,

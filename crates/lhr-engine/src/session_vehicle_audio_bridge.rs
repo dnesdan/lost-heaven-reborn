@@ -35,6 +35,10 @@ use crate::vehicle_owner::VehicleOwnerState;
 
 #[path = "mafia_music.rs"]
 pub mod mafia_music;
+#[path = "session_vehicle_audio_bridge/speech.rs"]
+pub(crate) mod speech;
+#[path = "session_vehicle_audio_bridge/streams.rs"]
+mod streams;
 
 /// Default Mafia 1 gunshot WAV asset path (`Sounds/colt_l.wav`).
 pub const SFX_GUNSHOT_PATH: &str = "sounds/colt_l.wav";
@@ -854,6 +858,9 @@ impl VehicleDriveState {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct VehicleDriveStepOutput {
     pub speed_mps: f32,
+    /// Signed pedal fraction that supplied wheel power after gear selection,
+    /// clutch, service brake, handbrake and the drivetrain speed limit.
+    pub applied_throttle: f32,
     pub speed_kmh: f32,
     pub yaw_rate_rad_s: f32,
     pub gear: i32,
@@ -927,6 +934,7 @@ pub fn step_vehicle_drive(
         let rpm_norm = clamp01((state.rpm - idle_rpm) / (redline_rpm - idle_rpm));
         return VehicleDriveStepOutput {
             speed_mps: flush_normal(state.speed_mps),
+            applied_throttle: 0.0,
             speed_kmh: flush_normal(state.speed_mps.abs() * 3.6),
             yaw_rate_rad_s: 0.0,
             gear: state.gear,
@@ -1309,6 +1317,11 @@ pub fn step_vehicle_drive(
 
     VehicleDriveStepOutput {
         speed_mps: state.speed_mps,
+        applied_throttle: if wheel_drive_force * drive_sign > 0.0 {
+            drive_sign * engine_throttle
+        } else {
+            0.0
+        },
         speed_kmh: flush_normal(state.speed_mps.abs() * 3.6),
         yaw_rate_rad_s,
         gear: state.gear,
@@ -2049,9 +2062,11 @@ pub struct GameplayAudioBridge {
     music_cursor: usize,
     music_gain: f32,
     music_track: Option<String>,
+    streams: streams::StreamAudio,
     voice_pcm: Vec<f32>,
     voice_cursor: usize,
     voice_gain: f32,
+    speech: Option<speech::SpeechPlayback>,
     spatial_sample_index: u64,
     owned_sounds: Vec<SoundId>,
 }
@@ -2097,9 +2112,11 @@ impl Default for GameplayAudioBridge {
             music_cursor: 0,
             music_gain: 0.0,
             music_track: None,
+            streams: streams::StreamAudio::default(),
             voice_pcm: Vec::new(),
             voice_cursor: 0,
             voice_gain: 0.0,
+            speech: None,
             spatial_sample_index: 0,
             owned_sounds: Vec::new(),
         }
@@ -2252,6 +2269,7 @@ impl GameplayAudioBridge {
 
     /// Stop and clear any loaded looping background music PCM.
     pub fn clear_music(&mut self) {
+        self.streams = streams::StreamAudio::default();
         self.music_pcm.clear();
         self.music_cursor = 0;
         self.music_gain = 0.0;
@@ -2332,6 +2350,7 @@ impl GameplayAudioBridge {
                 *sample = 0.0;
             }
         }
+        self.clear_voice();
         self.voice_pcm = stereo_f32;
         self.voice_cursor = 0;
         self.voice_gain = clamped_gain;
@@ -2446,6 +2465,9 @@ impl GameplayAudioBridge {
 
     /// Stop and clear any active one-shot voice-over PCM buffer.
     pub fn clear_voice(&mut self) {
+        if let Some(speech) = self.speech.take() {
+            speech.finish();
+        }
         self.voice_pcm.clear();
         self.voice_cursor = 0;
         self.voice_gain = 0.0;
@@ -2453,7 +2475,9 @@ impl GameplayAudioBridge {
 
     /// Whether a one-shot voice-over clip is currently playing.
     pub fn has_voice(&self) -> bool {
-        self.voice_cursor + 1 < self.voice_pcm.len() && self.voice_gain > 0.0
+        self.voice_cursor + 1 < self.voice_pcm.len()
+            && self.voice_gain > 0.0
+            && self.speech.as_ref().is_none_or(|s| !s.stop.stopped())
     }
 
     /// Additively mix looping background music, any active one-shot voice-over,
@@ -2468,6 +2492,15 @@ impl GameplayAudioBridge {
     ///
     /// Returns the number of stereo frames mixed.
     pub fn mix_music_into(&mut self, stereo_out: &mut [f32]) -> usize {
+        self.discard_stopped_speech();
+        self.mix_audio_block(stereo_out, None)
+    }
+
+    fn mix_audio_block(
+        &mut self,
+        stereo_out: &mut [f32],
+        mut voice: Option<&mut crate::runtime_audio::VoiceMix>,
+    ) -> usize {
         if stereo_out.len() < 2 {
             return 0;
         }
@@ -2475,7 +2508,12 @@ impl GameplayAudioBridge {
         let sfx_vol = clamp01(self.sfx_volume);
 
         let music_gain = clamp01(self.music_gain) * music_vol;
-        let music_active = self.music_pcm.len() >= 2 && music_gain > 0.0;
+        let scripted = !self.streams.block.is_empty();
+        let music_active = if scripted {
+            music_vol > 0.0
+        } else {
+            self.music_pcm.len() >= 2 && music_gain > 0.0
+        };
 
         let voice_len = self.voice_pcm.len() & !1;
         let voice_gain = if self.voice_gain.is_finite() {
@@ -2483,7 +2521,17 @@ impl GameplayAudioBridge {
         } else {
             0.0
         };
-        let mut voice_active = self.voice_cursor + 1 < voice_len && voice_gain > 0.0;
+        // Muted speech advances without contributing any mixed frames or
+        // ducking music. It must not hold subsequent lines behind a silent clip.
+        if voice_gain == 0.0 && self.has_voice() {
+            self.voice_cursor = self.voice_cursor.saturating_add(stereo_out.len() & !1);
+            if self.voice_cursor >= voice_len {
+                self.clear_voice();
+            } else if let Some(speech) = self.speech.as_ref() {
+                speech.advance_to(self.voice_cursor / 2);
+            }
+        }
+        let mut voice_active = voice_gain > 0.0 && self.has_voice();
 
         let traffic_gain = self.nearest_traffic_dist_m.map_or(0.0, |d| {
             spatial_distance_gain(d, SPATIAL_TRAFFIC_REF_M, SPATIAL_TRAFFIC_MAX_M)
@@ -2497,6 +2545,7 @@ impl GameplayAudioBridge {
         let spatial_active = traffic_gain > 1e-4 || tram_gain > 1e-4 || pursuer_gain > 1e-4;
 
         if !music_active && !voice_active && !spatial_active {
+            self.streams.block.clear();
             return 0;
         }
 
@@ -2507,19 +2556,30 @@ impl GameplayAudioBridge {
         for frame in stereo_out.as_chunks_mut::<2>().0 {
             let mut mix_l = 0.0_f32;
             let mut mix_r = 0.0_f32;
-            let duck = if voice_active { VOICE_MUSIC_DUCK } else { 1.0 };
+            let voiced = voice_active;
+            let duck = if voiced { VOICE_MUSIC_DUCK } else { 1.0 };
+            let mut background = [0.0_f32; 2];
 
-            if music_active {
+            if scripted {
+                if let Some([left, right]) = self.streams.block.as_chunks::<2>().0.get(mixed_frames)
+                {
+                    background = [left * music_vol, right * music_vol];
+                    mix_l += background[0] * duck;
+                    mix_r += background[1] * duck;
+                }
+            } else if music_active {
                 if self.music_cursor + 1 >= music_len {
                     self.music_cursor = 0;
                 }
                 let ml = self.music_pcm[self.music_cursor];
                 let mr = self.music_pcm[self.music_cursor + 1];
                 if ml.is_finite() {
-                    mix_l += ml * music_gain * duck;
+                    background[0] = ml * music_gain;
+                    mix_l += background[0] * duck;
                 }
                 if mr.is_finite() {
-                    mix_r += mr * music_gain * duck;
+                    background[1] = mr * music_gain;
+                    mix_r += background[1] * duck;
                 }
                 self.music_cursor += 2;
                 if self.music_cursor >= music_len {
@@ -2544,6 +2604,12 @@ impl GameplayAudioBridge {
             }
 
             if spatial_active {
+                let mut add_spatial = |left: f32, right: f32| {
+                    mix_l += left;
+                    mix_r += right;
+                    background[0] += left;
+                    background[1] += right;
+                };
                 let t =
                     (self.spatial_sample_index as f64) / f64::from(SPATIAL_AMBIENT_SAMPLE_RATE_HZ);
                 self.spatial_sample_index = self.spatial_sample_index.wrapping_add(1);
@@ -2564,8 +2630,7 @@ impl GameplayAudioBridge {
                         * throb
                         * 0.10
                         * traffic_gain;
-                    mix_l += sig_l;
-                    mix_r += sig_r;
+                    add_spatial(sig_l, sig_r);
                 }
 
                 // Metallic rhythmic streetcar/tram rail rumble (46 Hz base + 2.4 Hz rail-joint clack).
@@ -2577,8 +2642,10 @@ impl GameplayAudioBridge {
                     let metallic_r = (0.60 * sin_phase(185.0, 0.35)
                         + 0.40 * sin_phase(310.0, 0.60))
                         * (0.25 + 0.75 * clack_pulse);
-                    mix_l += (rail_base + 0.45 * metallic_l) * 0.11 * tram_gain;
-                    mix_r += (rail_base + 0.45 * metallic_r) * 0.11 * tram_gain;
+                    add_spatial(
+                        (rail_base + 0.45 * metallic_l) * 0.11 * tram_gain,
+                        (rail_base + 0.45 * metallic_r) * 0.11 * tram_gain,
+                    );
                 }
 
                 // Tense approaching pursuer engine growl (92 Hz + 184 Hz + 276 Hz with 9 Hz throb).
@@ -2596,30 +2663,37 @@ impl GameplayAudioBridge {
                         * growl_mod
                         * 0.13
                         * pursuer_gain;
-                    mix_l += growl_l;
-                    mix_r += growl_r;
+                    add_spatial(growl_l, growl_r);
                 }
             }
 
             let base_l = if frame[0].is_finite() { frame[0] } else { 0.0 };
             let base_r = if frame[1].is_finite() { frame[1] } else { 0.0 };
-            let out_l = base_l + if mix_l.is_finite() { mix_l } else { 0.0 };
-            let out_r = base_r + if mix_r.is_finite() { mix_r } else { 0.0 };
-            frame[0] = if out_l.is_finite() {
-                out_l.clamp(-1.0, 1.0)
-            } else {
-                0.0
+            let output = |base: f32, mix: f32| {
+                let sum = base + if mix.is_finite() { mix } else { 0.0 };
+                if sum.is_finite() {
+                    sum.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                }
             };
-            frame[1] = if out_r.is_finite() {
-                out_r.clamp(-1.0, 1.0)
-            } else {
-                0.0
-            };
+            if voiced {
+                if let Some(mix) = voice.as_deref_mut() {
+                    mix.without_voice
+                        .push([output(base_l, background[0]), output(base_r, background[1])]);
+                }
+            }
+            frame[0] = output(base_l, mix_l);
+            frame[1] = output(base_r, mix_r);
             mixed_frames += 1;
 
             if !music_active && !voice_active && !spatial_active {
                 break;
             }
+        }
+        self.streams.block.clear();
+        if let Some(speech) = self.speech.as_ref() {
+            speech.advance_to(self.voice_cursor / 2);
         }
         mixed_frames
     }

@@ -232,6 +232,65 @@ impl AiSensors {
         self.smell.iter().any(|s| s.blob.is_some())
     }
 
+    /// SNIFF from a script supplies an owned, full-strength contact. Only
+    /// NEW and CHANGED are reachable here. See mafia-re 2a0d9f5
+    /// game/ai/jp_ai_entity.cpp:98-105,305-338,355-399,12060-12073.
+    pub(crate) fn sniff_script_blob(
+        &mut self,
+        actor: ActorReferenceId,
+        blob: AiBlob,
+        now: u32,
+    ) -> Result<(), &'static str> {
+        let previous = self
+            .smell
+            .iter_mut()
+            .find(|c| c.state != 0 && c.actor == Some(actor));
+        if let Some(slot) = previous {
+            // CHANGED retains both the first observation and the current
+            // level. The change filter uses binary32 operations in order.
+            slot.level_change = (slot.level_change * 3.0 + (1.0 - slot.level)) * 0.25;
+            slot.time = now;
+            slot.blob = Some(Box::new(blob));
+            self.smell_min = 0.0;
+            self.smell_max = 0.0;
+            for (index, contact) in self.smell.iter().enumerate() {
+                if contact.level >= self.smell_max {
+                    self.smell_max = contact.level;
+                    self.smell_max_i = index as u32;
+                }
+            }
+        } else {
+            let index = self.smell_min_i;
+            let slot = self
+                .smell
+                .get_mut(index as usize)
+                .ok_or("invalid smell slot")?;
+            *slot = AiSmellContact {
+                actor: Some(actor),
+                first_time: now,
+                time: now,
+                state: 1,
+                level: 1.0,
+                level_change: 0.0,
+                blob: Some(Box::new(blob)),
+            };
+            self.smell_min = 1.0;
+            if self.smell_max <= 1.0 {
+                self.smell_max = 1.0;
+                self.smell_max_i = index;
+            }
+        }
+        // Last equal slot wins. CHANGED deliberately starts the minimum at
+        // zero, leaving its index untouched if every contact has a level.
+        for (index, contact) in self.smell.iter().enumerate() {
+            if contact.level <= self.smell_min {
+                self.smell_min = contact.level;
+                self.smell_min_i = index as u32;
+            }
+        }
+        Ok(())
+    }
+
     fn clear_slots_and_extrema(&mut self) {
         for i in 0..SENSE_NUM_CONTACTS {
             self.visual[i].actor = None;
@@ -330,6 +389,56 @@ pub struct AiLogs {
 }
 
 impl AiLogs {
+    /// Only the UNDER_ATTACK branch used by NASERSE, on the entity's live
+    /// scoped history. A new non-human contact has no defined faction in
+    /// the original PC program. Preserve that boundary explicitly.
+    /// mafia-re 2a0d9f5 game/ai/jp_ai_actor_history.cpp:19-43,124-274,438-459.
+    pub(crate) fn note_script_attack(
+        &mut self,
+        actor: ActorReferenceId,
+        faction: u32,
+        other_faction: Option<u32>,
+        damage: f32,
+        now: u32,
+    ) -> Result<(), &'static str> {
+        use crate::ai_logs_fight_police::{
+            AiLogs as Relations, LOGREL_ENEMY, LOGREL_NEUTRAL, LOGREL_SUSPECT,
+        };
+        let index = match self
+            .logs
+            .iter()
+            .position(|log| log.character == Some(actor))
+        {
+            Some(index) => index,
+            None => {
+                let other = other_faction.ok_or("NASERSE: new contact has no human faction")?;
+                self.logs.push(AiCharacterLog {
+                    character: Some(actor),
+                    relation: Relations::initial_relation(faction, other),
+                    tick_time: now,
+                    ..AiCharacterLog::default()
+                });
+                self.logs.len() - 1
+            }
+        };
+        let entry = &mut self.logs[index];
+        entry.event_time = now;
+        entry.contact_end = now.wrapping_add(30_000);
+        if entry.contact_time == 0 {
+            entry.contact_time = now;
+            entry.encounters = entry.encounters.wrapping_add(1);
+            entry.damage_taken = 0.0;
+            entry.damage_dealt = 0.0;
+            entry.provocation = damage;
+        } else {
+            entry.provocation += damage;
+        }
+        if matches!(entry.relation, LOGREL_NEUTRAL | LOGREL_SUSPECT) {
+            entry.relation = LOGREL_ENEMY;
+        }
+        Ok(())
+    }
+
     /// GAME `0x47ba20` (RVA `0x7ba20`) `ai_logs::Clear()` (`jp_ai_entity.h:1212-1215`).
     pub fn clear(&mut self) {
         self.logs.clear();
@@ -345,18 +454,118 @@ impl AiLogs {
     }
 }
 
+/// The live parameters used by SpawnPolice and the host pursuit controller.
+/// mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:13143-13172,13276-13291.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum OfficerOrder {
+    #[default]
+    None,
+    PoliceAction {
+        target: ActorReferenceId,
+        mode: u32,
+        target_pos: [f32; 3],
+        path_range: f32,
+        way_mode: u32,
+        start_time: u32,
+        look_delay: u32,
+    },
+    CarJump {
+        flags: u32,
+    },
+}
+
 /// One queued AI job/idle/modifier record inside [`AiActionManager`].
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AiActionRecord {
     pub action_type: u32,
     pub uid: u32,
     pub parent_uid: u32,
     pub flags: u32,
+    pub officer_order: OfficerOrder,
+}
+
+/// Host execution state for the currently selected script action. The manager
+/// owns the action and its lifetime alongside its existing native queues.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ScriptActionJob {
+    pub uid: u32,
+    pub program_counter: u32,
+    pub action: crate::original_program::ScriptEntityAction,
+    pub(crate) restore_crouch: bool,
+    pub(crate) approach_run: Option<bool>,
+    pub(crate) cooldown_ms: u32,
+    pub(crate) reload_weapon: Option<u16>,
+}
+
+/// One host AI handoff. The VM keeps the issuing command live, and a
+/// different order finishing on this entity cannot acknowledge that command.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ScriptJobKey {
+    pub(crate) program_counter: u32,
+    pub(crate) uid: u32,
+}
+
+impl ScriptActionJob {
+    pub(crate) fn key(self) -> ScriptJobKey {
+        ScriptJobKey {
+            program_counter: self.program_counter,
+            uid: self.uid,
+        }
+    }
+}
+
+/// Only a passenger placed by the host USECAR path owns a saved frame link.
+/// The live human and car remain authoritative for seat ownership.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ScriptPassenger {
+    pub car: ActorReferenceId,
+    pub car_frame: crate::script_scheduler::FrameReferenceId,
+    pub rider_frame: crate::script_scheduler::FrameReferenceId,
+    pub parent: Option<crate::script_scheduler::FrameReferenceId>,
+}
+
+/// Host path for one script order. A failed directed leg is rechecked on
+/// the next search without changing shared web flags or the native AI list.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ScriptWalkRoute {
+    /// Ordered back to front, with the next node at the end.
+    pub(crate) nodes: Vec<usize>,
+    pub(crate) previous: Option<usize>,
+    pub(crate) blocked: Vec<(usize, usize)>,
+    pub(crate) no_detour: bool,
+}
+
+impl ScriptWalkRoute {
+    pub(crate) fn next(&self) -> Option<usize> {
+        self.nodes.last().copied()
+    }
+
+    pub(crate) fn advance(&mut self) {
+        self.previous = self.nodes.pop();
+        self.no_detour = false;
+        if self.nodes.is_empty() {
+            self.clear();
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
 }
 
 /// `ai_action_manager` (`C_entity +0x1164`, `jp_ai_entity.h:803-894`).
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AiActionManager {
+    pub script_job: Option<ScriptActionJob>,
+    /// Retained through the AI completion until Process consumes JOB_DONE2.
+    pub(crate) event_job: Option<ScriptJobKey>,
+    pub(crate) script_route: ScriptWalkRoute,
+    /// A LOOKTO issued without waiting for MOVE must face from the destination.
+    pub(crate) turn_after_move: Option<ScriptActionJob>,
     pub jobs: Vec<AiActionRecord>,
     pub idles: Vec<AiActionRecord>,
     pub modifiers: Vec<AiActionRecord>,
@@ -364,11 +573,33 @@ pub struct AiActionManager {
 }
 
 impl AiActionManager {
+    /// GetBaseJob searches backwards for the last root, ignoring any
+    /// subtasks. Only a matching police action can be reused by SpawnPolice.
+    /// mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:13520-13532,14445-14453.
+    pub(crate) fn arrest_range(&self, suspect: ActorReferenceId) -> Option<f32> {
+        use crate::ai_entity_core::AIACTION_POLICEACTION;
+        use crate::police_bulletin::POLICEACTION_MODE_ARREST;
+        let job = self.jobs.iter().rev().find(|job| job.parent_uid == 0)?;
+        match job.officer_order {
+            OfficerOrder::PoliceAction {
+                target,
+                mode: POLICEACTION_MODE_ARREST,
+                path_range,
+                ..
+            } if job.action_type == AIACTION_POLICEACTION && target == suspect => Some(path_range),
+            _ => None,
+        }
+    }
+
     /// GAME `0x524650` (RVA `0x124650`) `ai_action_manager::Clear(bool reset_uid)`
     /// (`jp_ai_entity.cpp:11916-11930`): tears down `jobs`, `idles`, and
     /// `modifiers` from back to front, clearing all three vectors, and resets
     /// `uid = 0` only when `reset_uid` is `true`.
     pub fn clear(&mut self, reset_uid: bool) {
+        self.script_job = None;
+        self.event_job = None;
+        self.script_route.clear();
+        self.turn_after_move = None;
         while self.jobs.pop().is_some() {}
         while self.idles.pop().is_some() {}
         while self.modifiers.pop().is_some() {}
@@ -384,9 +615,15 @@ impl AiActionManager {
         self.uid
     }
 
-    /// Whether all three queues (`jobs`, `idles`, `modifiers`) are empty.
+    /// Whether the manager holds any live work.
     pub fn is_empty(&self) -> bool {
-        self.jobs.is_empty() && self.idles.is_empty() && self.modifiers.is_empty()
+        self.script_job.is_none()
+            && self.event_job.is_none()
+            && self.script_route.is_empty()
+            && self.turn_after_move.is_none()
+            && self.jobs.is_empty()
+            && self.idles.is_empty()
+            && self.modifiers.is_empty()
     }
 }
 
@@ -621,6 +858,9 @@ pub struct AiBlockedCon {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EntityGameInitState {
     pub game_init_entered: bool,
+    /// Embedded action button. Removal from C_using_object leaves this
+    /// record in the entity for the next ChangeState or HUMAN_CREATEAB.
+    pub using_object: Option<crate::using_object::UsingObjectRecord>,
     pub vis_logs: AiVisLogs,
     pub sensors: AiSensors,
     pub logs: AiLogs,
@@ -649,6 +889,8 @@ pub struct EntityGameInitState {
     pub locked_substate: i32,
     pub talkman: AiTalkman,
     pub action_manager: AiActionManager,
+    pub(crate) script_passenger: Option<ScriptPassenger>,
+    pub(crate) script_speech: Option<(ActorReferenceId, u32)>,
     pub blocked_cons: Vec<AiBlockedCon>,
     pub action_flags: u32,
     pub group_id: u32,
@@ -669,6 +911,27 @@ pub struct EntityGameInitState {
     pub fight_target: Option<ActorReferenceId>,
     pub party_target: Option<ActorReferenceId>,
     pub party_time: u32,
+}
+
+impl EntityGameInitState {
+    /// These AI branches return without CallProcess, even during an event.
+    /// mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:1567-1578,1641-1682,1789-1798.
+    /// REA ev_57d105ea74da, GAME RVAs 0x1083eb, 0x10937a, 0x1093a9,
+    /// 0x109637-0x1096e4, 0x109ad3-0x109b69, tables 0x10a1f8 and 0x10a260.
+    pub(crate) fn police_owns_tick(&self) -> bool {
+        use crate::ai_entity_core::{
+            ENTITY_STATE_POLICE, ENTITY_SUB_POLICE_ACTION, ENTITY_SUB_POLICE_GET_OUT,
+            ENTITY_SUB_POLICE_IDLE, ENTITY_SUB_POLICE_IN_CAR,
+        };
+        self.ai_state == ENTITY_STATE_POLICE
+            && matches!(
+                self.ai_substate,
+                ENTITY_SUB_POLICE_IDLE
+                    | ENTITY_SUB_POLICE_IN_CAR
+                    | ENTITY_SUB_POLICE_GET_OUT
+                    | ENTITY_SUB_POLICE_ACTION
+            )
+    }
 }
 
 /// Inputs supplied by the session orchestrator for steps 3–24 of
@@ -868,6 +1131,7 @@ mod tests {
             uid: 1,
             parent_uid: 0,
             flags: 0,
+            officer_order: OfficerOrder::None,
         });
         mgr.idles.push(AiActionRecord::default());
         mgr.modifiers.push(AiActionRecord::default());
@@ -1047,6 +1311,7 @@ mod tests {
             uid,
             parent_uid: 0,
             flags: 0,
+            officer_order: OfficerOrder::None,
         });
         gi_mut.blocked_cons.push(AiBlockedCon {
             node: 1,

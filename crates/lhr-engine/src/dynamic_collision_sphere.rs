@@ -251,6 +251,29 @@ pub enum DynamicSphereObjectResult {
     Abort,
 }
 
+fn sweep_distance(q: &SphereParam, center: [f32; 3]) -> Result<R, &'static str> {
+    let square = ph_thing_norm_squared(q.delta, [0, 1, 2])?.store()?;
+    if square < EPS {
+        return n(-1e16);
+    }
+    let offset = difference(center, q.origin)?;
+    let t = dot(q.delta, offset, [2, 1, 0])?.div(n(square)?)?.store()?;
+    length(difference(plus(q.origin, scale(q.delta, n(t)?)?)?, center)?)
+}
+
+fn outside_sweep(
+    q: &SphereParam,
+    center: [f32; 3],
+    radius: f32,
+    distance: R,
+) -> Result<bool, &'static str> {
+    Ok(distance.value() > n(q.radius)?.add(n(radius)?)?.value()
+        || n(radius)?.add(n(center[0])?)?.value() < f64::from(q.min_xz[0])
+        || n(center[0])?.sub(n(radius)?)?.value() > f64::from(q.max_xz[0])
+        || n(radius)?.add(n(center[2])?)?.value() < f64::from(q.min_xz[1])
+        || n(center[2])?.sub(n(radius)?)?.value() > f64::from(q.max_xz[1]))
+}
+
 /// One eligible descriptor. Abort is the original cylinder branch's early
 /// false return, and deliberately retains any preceding query mutations.
 pub fn sphere_in_dynamic_object<B: VehicleInitBackend + ?Sized>(
@@ -260,21 +283,9 @@ pub fn sphere_in_dynamic_object<B: VehicleInitBackend + ?Sized>(
     q: &mut SphereParam,
 ) -> Out<DynamicSphereObjectResult, B::Error> {
     let center = vec3(b, object + 0x10)?;
-    let square = ph_thing_norm_squared(q.delta, [0, 1, 2])?.store()?;
-    let distance = if square >= EPS {
-        let offset = difference(center, q.origin)?;
-        let t = dot(q.delta, offset, [2, 1, 0])?.div(n(square)?)?.store()?;
-        length(difference(plus(q.origin, scale(q.delta, n(t)?)?)?, center)?)?
-    } else {
-        n(-1e16)?
-    };
+    let distance = sweep_distance(q, center)?;
     let radius = f(b, object + 0x1c)?;
-    if distance.value() > n(q.radius)?.add(n(radius)?)?.value()
-        || n(radius)?.add(n(center[0])?)?.value() < f64::from(q.min_xz[0])
-        || n(center[0])?.sub(n(radius)?)?.value() > f64::from(q.max_xz[0])
-        || n(radius)?.add(n(center[2])?)?.value() < f64::from(q.min_xz[1])
-        || n(center[2])?.sub(n(radius)?)?.value() > f64::from(q.max_xz[1])
-    {
+    if outside_sweep(q, center, radius, distance)? {
         return Ok(DynamicSphereObjectResult::Miss);
     }
     match read(b, object)? as u8 {
@@ -317,7 +328,7 @@ pub fn sphere_in_dynamic_object<B: VehicleInitBackend + ?Sized>(
                 Ok(DynamicSphereObjectResult::Miss)
             }
         }
-        0x42 => sphere_with_ground_bias(b, object, center, radius, q),
+        0x42 => sphere_with_ground_bias(object, center, radius, q).map_err(Into::into),
         0x43 => cylinder(object, center, f(b, object + 0x20)?, q).map_err(Into::into),
         0x44 => sphere(object, center, radius, q).map_err(Into::into),
         0x47 => {
@@ -333,6 +344,58 @@ pub fn sphere_in_dynamic_object<B: VehicleInitBackend + ?Sized>(
             Ok(DynamicSphereObjectResult::Miss)
         }
         _ => Ok(DynamicSphereObjectResult::Miss),
+    }
+}
+
+/// Boolean-only sweep for Do_Crouched. Use the same sphere and box
+/// workers as SphereInDynamics, without constructing a vehicle heap.
+/// mafia-re 2a0d9f5 game/collision/g_c_sph.cpp:95-301.
+pub(crate) fn headroom_hit(
+    q: &mut SphereParam,
+    object: &crate::game_collision::DynamicCollisionObject,
+    inverse: impl FnOnce() -> Result<[f32; 16], String>,
+) -> Result<DynamicSphereObjectResult, String> {
+    use crate::game_collision::{DYNCOLL_AABB, DYNCOLL_OBB, DYNCOLL_SPHERE, DYNCOLL_TRACK_SPHERE};
+    use DynamicSphereObjectResult::{Hit, Miss};
+    let center = object.sphere_pos;
+    let radius = object.sphere_radius;
+    if outside_sweep(q, center, radius, sweep_distance(q, center)?)? {
+        return Ok(Miss);
+    }
+    // Placed boxes have no actor. Only the sphere and cylinder workers
+    // take an actor identity, so defer that read until one is selected.
+    let actor_id = || match object.key() {
+        crate::game_collision::DynamicCollisionKey::Actor { actor, .. } => Ok(actor.identity()),
+        crate::game_collision::DynamicCollisionKey::BoxPlacement(_) => Err("expected actor shape"),
+    };
+    match object.kind & 0xff {
+        DYNCOLL_SPHERE => Ok(sphere_with_ground_bias(actor_id()?, center, radius, q)?),
+        DYNCOLL_TRACK_SPHERE => Ok(sphere(actor_id()?, center, radius, q)?),
+        0x43 => Ok(cylinder(actor_id()?, center, object.cylinder_radius, q)?),
+        DYNCOLL_OBB | DYNCOLL_AABB | 0x46 => {
+            let mut local = *q;
+            if object.kind & 0xff != DYNCOLL_AABB {
+                let matrix = inverse()?;
+                local.origin = transform(q.origin, matrix)?;
+                local.end = transform(q.end, matrix)?;
+                if object.kind & 0xff == 0x46 {
+                    local.radius = uniform_scale(matrix)?.mul(n(q.radius)?)?.store()?;
+                }
+                local.delta = difference(local.end, local.origin)?;
+                local.direction = normalized(local.delta, [2, 1, 0])?;
+            }
+            let [min, max] = object.bbox;
+            if crate::collision_swept_aabox::sphere_in_aa_box(min, max, &mut local)
+                .map_err(|e| format!("headroom box: {e:?}"))?
+            {
+                q.best_distance_squared = local.best_distance_squared;
+                Ok(Hit)
+            } else {
+                Ok(Miss)
+            }
+        }
+        // The session does not enable push_scatter for stand-up tests.
+        _ => Ok(Miss),
     }
 }
 
@@ -395,13 +458,12 @@ fn sphere(
     q.primitive = Some(object);
     Ok(DynamicSphereObjectResult::Hit)
 }
-fn sphere_with_ground_bias<B: VehicleInitBackend + ?Sized>(
-    _b: &mut B,
+fn sphere_with_ground_bias(
     object: u32,
     center: [f32; 3],
     radius: f32,
     q: &mut SphereParam,
-) -> Out<DynamicSphereObjectResult, B::Error> {
+) -> Result<DynamicSphereObjectResult, &'static str> {
     let x = n(center[0])?.sub(n(q.origin[0])?)?.store()?;
     let y = n(center[1])?.sub(n(q.origin[1])?)?;
     let z = n(center[2])?.sub(n(q.origin[2])?)?.store()?;

@@ -358,9 +358,30 @@ pub fn decode_audio_bytes_to_stereo_f32(
     input_format: &str,
     max_seconds: f32,
 ) -> Result<Vec<f32>, String> {
+    decode_audio_window(audio_bytes, input_format, max_seconds, None)
+}
+
+/// Read another bounded region of an existing IShow source. Sample trimming
+/// follows conversion to the mix rate, so even a seek on a non-44.1kHz input
+/// and a refill halfway through a block use the same frame coordinates.
+pub(super) fn decode_stream_window(
+    audio_bytes: &[u8],
+    format: &str,
+    first_frame: u64,
+) -> Result<Vec<f32>, String> {
+    decode_audio_window(audio_bytes, format, MAX_MUSIC_SECONDS, Some(first_frame))
+}
+
+fn decode_audio_window(
+    audio_bytes: &[u8],
+    input_format: &str,
+    max_seconds: f32,
+    first_frame: Option<u64>,
+) -> Result<Vec<f32>, String> {
     let format = match input_format {
         "ogg" => "ogg",
         "wav" => "wav",
+        "mp3" if first_frame.is_some() => "mp3",
         other => {
             return Err(format!(
                 "unsupported audio input format {other:?} (expected \"ogg\" or \"wav\")"
@@ -379,14 +400,15 @@ pub fn decode_audio_bytes_to_stereo_f32(
     let sample_rate_arg = MUSIC_SAMPLE_RATE.to_string();
     let format_label = format.to_ascii_uppercase();
 
-    let mut child = Command::new("ffmpeg")
+    let mut decoder = Command::new("ffmpeg");
+    decoder.args(["-v", "error", "-f", format, "-i", "pipe:0"]);
+    if let Some(frame) = first_frame {
+        let filter =
+            format!("aresample={sample_rate_arg},atrim=start_sample={frame},asetpts=PTS-STARTPTS");
+        decoder.args(["-af", &filter]);
+    }
+    let mut child = decoder
         .args([
-            "-v",
-            "error",
-            "-f",
-            format,
-            "-i",
-            "pipe:0",
             "-f",
             "f32le",
             "-ac",
@@ -474,7 +496,7 @@ pub fn decode_audio_bytes_to_stereo_f32(
 
     let raw_sample_count = (raw_stdout.len() / 4) & !1;
     let sample_count = raw_sample_count.min(max_samples);
-    if sample_count == 0 {
+    if sample_count == 0 && first_frame.unwrap_or(0) == 0 {
         return Err(format!(
             "ffmpeg produced 0 stereo PCM samples from {format_label} input"
         ));

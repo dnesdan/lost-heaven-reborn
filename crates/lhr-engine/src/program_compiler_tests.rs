@@ -331,9 +331,34 @@ fn unavailable_decoder_is_an_interruption_not_a_skipped_instruction() {
 }
 
 #[test]
-fn leading_empty_or_space_only_line_keeps_the_recognizers_admission_error() {
-    for (input, start) in [(&b"\nEND\0"[..], 0), (&b"  \rEND\0"[..], 2)] {
-        let mut source = input.to_vec();
+fn leading_separator_has_no_preceding_byte_for_recognition() {
+    let mut source = b"\nEND\0".to_vec();
+    let mut sink = Sink::default();
+    let mut diagnostic = sentinel();
+    assert_eq!(
+        compile(
+            Some(&mut source),
+            false,
+            Some(&mut diagnostic),
+            ParserLocale::AsciiC,
+            InstructionDecoder::Base,
+            &mut sink
+        ),
+        Err(CompileError::Parser {
+            offset: 0,
+            error: ProgramParserError::EmptyInstruction,
+            progress: CompileProgress::default(),
+        })
+    );
+    assert!(sink.calls.is_empty());
+    assert_eq!(diagnostic, sentinel());
+    assert_eq!(source, b"\0END\0");
+}
+
+#[test]
+fn spaces_only_report_zero_length_misses_without_dropping_the_suffix() {
+    for decoder in [InstructionDecoder::Base, InstructionDecoder::Entity] {
+        let mut source = b"  \rEND\r\n \nWAIT 2\n   \0".to_vec();
         let mut sink = Sink::default();
         let mut diagnostic = sentinel();
         assert_eq!(
@@ -342,19 +367,41 @@ fn leading_empty_or_space_only_line_keeps_the_recognizers_admission_error() {
                 false,
                 Some(&mut diagnostic),
                 ParserLocale::AsciiC,
-                crate::program_instructions::InstructionDecoder::Base,
+                decoder,
                 &mut sink
             ),
-            Err(CompileError::Parser {
-                offset: start,
-                error: ProgramParserError::EmptyInstruction,
-                progress: CompileProgress::default(),
+            Ok(CompileProgress {
+                errors: 3,
+                accepted: 2,
             })
         );
-        assert!(sink.calls.is_empty());
-        assert_eq!(diagnostic, sentinel());
-        assert_eq!(source[start], 0);
+        assert_eq!(sink.calls, [(6, vec![0]), (4, b"2\0".to_vec())]);
+        assert_eq!(
+            diagnostic,
+            CompileDiagnostic {
+                position: source.len() - 1,
+                length: 0
+            }
+        );
+        assert_eq!(source, b"  \0END\0\n \0WAIT 2\0   \0");
     }
+    let (progress, source, sink, diagnostic) = run(b"END\n \nWAIT 2\nEND\0", true);
+    assert_eq!(
+        progress,
+        CompileProgress {
+            errors: 1,
+            accepted: 1
+        }
+    );
+    assert_eq!(
+        diagnostic,
+        CompileDiagnostic {
+            position: 5,
+            length: 0
+        }
+    );
+    assert_eq!(sink.calls, [(6, vec![0])]);
+    assert_eq!(source, b"END\0 \0WAIT 2\nEND\0");
 }
 
 #[test]

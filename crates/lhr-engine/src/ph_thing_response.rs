@@ -5,6 +5,9 @@ use crate::{
     vehicle_init::VehicleInitBackend,
 };
 
+#[path = "ph_thing_response/live.rs"]
+pub(crate) mod live;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PhThingResponseError<E> {
     Backend(E),
@@ -373,6 +376,22 @@ fn compose(a: SQuat, b: SQuat) -> Result<SQuat, &'static str> {
         wxyz: [w, value[0], value[1], value[2]],
     })
 }
+fn motion_rotation(axes: [[f32; 3]; 3], delta: [f32; 3]) -> Result<SMatrix, &'static str> {
+    // Blast impulses can rotate a loose object by more than two radians
+    // in one tick. MoveCount passes all three transformed angles directly
+    // to Make. Use its wider verified domain without clipping the spin.
+    // mafia-re 2a0d9f5 game/actors/C_PhThings.cpp:689-702, REA ev_67e426fd0b24.
+    let q = |i: usize| {
+        SQuat::try_make_axis_angle_reduced(axes[i], delta[i])
+            .map_err(|_| "physical axis-angle dependency")
+    };
+    let rotation = compose(compose(q(0)?, q(1)?)?, q(2)?)?;
+    let mut m = SMatrix::identity();
+    m.try_set_rot3(rotation)
+        .map_err(|_| "physical RotationMatrix dependency")?;
+    Ok(m)
+}
+
 /// Original MoveCount45ddb0, retained PS2 MoveCount__9C_PhThingFfRC8S_vector.
 pub fn ph_thing_move_count<B: PhThingResponseBackend>(
     b: &mut B,
@@ -394,16 +413,7 @@ pub fn ph_thing_move_count<B: PhThingResponseBackend>(
     let side = vector(b, actor.wrapping_add(0xa0))?;
     let up = vector(b, actor.wrapping_add(0xac))?;
     let direction = vector(b, actor.wrapping_add(0x30))?;
-    let q = |axis, angle| {
-        SQuat::try_make_axis_angle(axis, angle).map_err(|_| "physical axis-angle dependency")
-    };
-    let rotation = compose(
-        compose(q(side, delta[0])?, q(up, delta[1])?)?,
-        q(direction, delta[2])?,
-    )?;
-    let mut m = SMatrix::identity();
-    m.try_set_rot3(rotation)
-        .map_err(|_| "physical RotationMatrix dependency")?;
+    let m = motion_rotation([side, up, direction], delta)?;
     put_vector(b, actor.wrapping_add(0x30), transform_assign(m, direction)?)?;
     put_vector(b, actor.wrapping_add(0xac), transform_assign(m, up)?)?;
     if b.read_byte(actor.wrapping_add(0x76))
@@ -762,6 +772,17 @@ mod tests {
         assert_eq!(vector(&mut b, 0x2080).unwrap(), [42.; 3]);
         assert_eq!(word(&mut b, 0x20ac).unwrap(), 0x4000_0090);
     }
+    #[test]
+    fn move_count_keeps_a_large_impulse_instead_of_clipping_its_angle() {
+        let mut b = Backend::actor();
+        b.set_vector(0x122c, [0., 0., -std::f32::consts::PI * 64.]);
+        ph_thing_move_count(&mut b, 0x1000, 1. / 64., [0.25, 0., 1.]).unwrap();
+        let up = vector(&mut b, 0x10ac).unwrap();
+        assert!(up[0].abs() < 1e-6 && (up[1] + 1.).abs() < 1e-6 && up[2].abs() < 1e-6);
+        assert_eq!(vector(&mut b, 0x2080).unwrap(), [0.25, 0., 1.]);
+        assert!(motion_rotation([[1., 0., 0.]; 3], [0., f32::NAN, 0.]).is_err());
+    }
+
     #[test]
     fn move_count_rotates_about_the_authored_center_before_displacement() {
         let mut b = Backend::actor();

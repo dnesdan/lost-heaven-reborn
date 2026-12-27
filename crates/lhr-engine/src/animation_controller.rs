@@ -341,6 +341,10 @@ pub struct IPolSet {
     owner: FrameKey,
     state: InterpolatorSet,
     animations: [Option<BoundAnimationResource>; 8],
+    // Host ownership only. SetAnimation restarts a slot even when the
+    // animation set is the same cached object (mafia-re 2a0d9f5
+    // game/actors/C_human.cpp:188-212). A later bind supersedes its lease.
+    binding_generation: [u64; 8],
     storage: Vec<EvaluatorId>,
     owned: Vec<ControllerEvaluator>,
     capacity: usize,
@@ -774,6 +778,7 @@ impl IPolSet {
                 ..Default::default()
             },
             animations: std::array::from_fn(|_| None),
+            binding_generation: [0; 8],
             storage: Vec::new(),
             owned: Vec::new(),
             capacity: 0,
@@ -821,8 +826,25 @@ impl IPolSet {
             .as_ref()
             .map(BoundAnimationResource::id)
     }
+    pub(crate) fn binding_generation(&self, slot: usize) -> Option<u64> {
+        self.binding_generation.get(slot).copied()
+    }
     pub fn evaluator(&self, id: EvaluatorId) -> Option<&ControllerEvaluator> {
         self.owned.iter().find(|e| e.id == id)
+    }
+    /// Disable only the outgoing base binding selected by PlayRecord.
+    /// mafia-re 2a0d9f5 game/actors/C_human.cpp:230-243.
+    pub(crate) fn disable_evaluator_slot(
+        &mut self,
+        id: EvaluatorId,
+        slot: usize,
+    ) -> Result<(), ControllerError<std::convert::Infallible>> {
+        self.owned
+            .iter_mut()
+            .find(|e| e.id == id)
+            .ok_or(ControllerError::InvalidView)?
+            .clear_slot_flags(slot)?;
+        Ok(())
     }
     pub fn active_evaluators(&self) -> &[EvaluatorId] {
         &self.storage[..self.active_count]
@@ -1085,6 +1107,7 @@ impl IPolSet {
                 return Err(ControllerError::AnimationIdentity);
             }
         }
+        self.binding_generation[slot] = self.binding_generation[slot].wrapping_add(1);
         let same = match (&self.animations[slot], animation) {
             (None, None) => true,
             (Some(a), Some(b)) => a.borrowed().same(b),

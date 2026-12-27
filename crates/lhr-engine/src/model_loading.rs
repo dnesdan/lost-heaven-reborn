@@ -393,6 +393,9 @@ pub struct ModelArena {
     static_load_profile: Option<StaticModelLoadProfile>,
     pub(crate) loaded_visual_resources:
         Option<crate::loaded_visual_resources::LoadedVisualResources>,
+    /// Non-owning vehicle texture slots. Their indices survive adapter
+    /// recreation and are never reassigned during this arena's lifetime.
+    pub(crate) vehicle_texture_keys: Vec<crate::visual_resources::TextureKey>,
     /// The driver's `I3D_animation_set` heap (`CreateAnimationSet`, LS3DF
     /// 0x192c0), whose sets the anim cache holds.
     pub(crate) animation_sets: crate::animation_set_store::AnimationSetArena,
@@ -723,12 +726,17 @@ impl ModelArena {
     ) -> crate::script_scheduler::FrameReferenceId {
         self.lookup_owner.reference(key.0)
     }
-    pub(crate) fn fresh_name_generation(&mut self) -> Result<u64, ModelError> {
-        self.next_name_generation = self
-            .next_name_generation
-            .checked_add(1)
+    // Reserve identities for the whole name, including the NUL and a gap
+    // before the next aligned allocation. Interior pointers stay unique after
+    // a rename without allocating a table or retaining the old string.
+    pub(crate) fn fresh_name_generation(&mut self, length: usize) -> Result<u64, ModelError> {
+        let generation = self.next_name_generation;
+        self.next_name_generation = generation
+            .checked_add(length as u64)
+            .and_then(|end| end.checked_add(2))
+            .and_then(|end| end.checked_next_multiple_of(4))
             .ok_or(ModelError::AllocationOverflow)?;
-        Ok(self.next_name_generation)
+        Ok(generation)
     }
     pub(crate) fn insert(
         &mut self,
@@ -741,7 +749,7 @@ impl ModelArena {
         self.frames
             .try_reserve(1)
             .map_err(|_| ModelError::AllocationOverflow)?;
-        let name_generation = self.fresh_name_generation()?;
+        let name_generation = self.fresh_name_generation(name_bytes.len())?;
         let key = if state.kind == FrameKind::Singlemesh {
             // PC constructor RVA0x54240 initializes this counter to -300.
             // This is only its binding/invalidation field projection; mesh
@@ -1200,7 +1208,7 @@ impl ModelArena {
         full.push(b'.');
         full.extend_from_slice(original);
         let local = original.to_vec();
-        let generation = self.fresh_name_generation()?;
+        let generation = self.fresh_name_generation(full.len())?;
         self.remove_frame_name_registration(key)?;
         let frame = &mut self.frames[fi];
         frame.name_bytes = full;
@@ -1230,7 +1238,7 @@ impl ModelArena {
         self.remove_frame_name_registration(key)?;
         let local = self.frames[fi].original_name_bytes.as_deref();
         let Some(local) = local else {
-            self.frames[fi].name_generation = self.fresh_name_generation()?;
+            self.frames[fi].name_generation = self.fresh_name_generation(0)?;
             self.frames[fi].name_bytes.clear();
             self.frames[fi].name_is_null = true;
             return Ok(());
@@ -1245,7 +1253,7 @@ impl ModelArena {
             )
             .map_err(|_| ModelError::AllocationOverflow)?;
         owned.extend_from_slice(local);
-        self.frames[fi].name_generation = self.fresh_name_generation()?;
+        self.frames[fi].name_generation = self.fresh_name_generation(owned.len())?;
         self.frames[fi].name_bytes = owned;
         self.frames[fi].name_is_null = false;
         self.frames[fi].name_pointer = OriginalFrameName::Offset(0);
@@ -3703,7 +3711,7 @@ impl ModelArena {
                 .try_reserve(src_name.len() + 1)
                 .map_err(|_| ModelError::AllocationOverflow)?;
             owned.extend_from_slice(&src_name);
-            let generation = self.fresh_name_generation()?;
+            let generation = self.fresh_name_generation(owned.len())?;
             let di = self.frame_index(dst)?;
             let d = &mut self.frames[di];
             d.name_bytes = owned;

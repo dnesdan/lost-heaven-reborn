@@ -73,6 +73,46 @@ impl Drop for ProgramDispatchLease<'_> {
 }
 
 impl ActorWorld {
+    /// Resolve GetType and the embedded script in one live incarnation
+    /// (mafia-re 2a0d9f5 game/mission/C_program.cpp:6397-6409).
+    /// A lease leaves its slot empty. A manual take must never look like one.
+    pub(crate) fn program_register_source(
+        &self,
+        actor: ActorReferenceId,
+    ) -> Result<crate::original_program::ScriptRegisterSource<'_>, ActorWorldError> {
+        use crate::game_mission_core::{ACTOR_DETECTOR, ACTOR_ENTITY};
+        use crate::original_program::{ProgramVtable, ScriptRegisterSource};
+
+        let entry = &self.actors[self.ready(actor)?];
+        let (kind, program) = match entry.state.actor_type() {
+            ACTOR_DETECTOR => (
+                ProgramVtable::Detector,
+                entry
+                    .detector
+                    .as_ref()
+                    .ok_or(ActorWorldError::NotDetector)?
+                    .program(),
+            ),
+            ACTOR_ENTITY => (
+                ProgramVtable::Entity,
+                entry
+                    .entity
+                    .as_ref()
+                    .ok_or(ActorWorldError::NotEntity)?
+                    .program(),
+            ),
+            _ => return Ok(ScriptRegisterSource::Unscripted),
+        };
+        match (entry.program_dispatch_leased, program) {
+            (true, None) => Ok(ScriptRegisterSource::Leased(kind)),
+            (false, Some(program)) if program.vtable() == kind => {
+                Ok(ScriptRegisterSource::Stored(program))
+            }
+            (false, Some(_)) => Err(ActorWorldError::UnsupportedVtable),
+            _ => Err(ActorWorldError::Busy(actor)),
+        }
+    }
+
     pub(super) fn guard_program_dispatch(
         &self,
         actor: ActorReferenceId,

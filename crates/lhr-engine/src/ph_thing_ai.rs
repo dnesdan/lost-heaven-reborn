@@ -303,7 +303,7 @@ fn normalize_corner<E>(v: [f32; 3]) -> Out<[f64; 3], E> {
     out[i] = if v[i] >= 0. { 1. } else { -1. };
     Ok(out)
 }
-fn extended_corner_delta<E>(arm: [f32; 3]) -> Out<[f32; 3], E> {
+pub(crate) fn extended_corner_delta<E>(arm: [f32; 3]) -> Out<[f32; 3], E> {
     let normal = normalize_corner(arm)?;
     let scaled = normal.map(|x| wide_mul(x, w(f32::from_bits(0x3e99999a))));
     let z = spill(scaled[2])?;

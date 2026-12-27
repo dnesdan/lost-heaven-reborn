@@ -8,6 +8,29 @@ use glam::Vec2;
 #[cfg(test)]
 mod tests;
 
+/// Keep story dialogue and messages visible. The existing objective card
+/// has three lines and appends the gate distance to the final one.
+pub(super) fn race_objective(
+    state: &crate::mission_load_session::GameplaySessionState,
+) -> Option<String> {
+    let race = &state.autodrom_race;
+    let Some((lap_ms, best_ms)) = state.script_race_clock() else {
+        return race.objective_text();
+    };
+    let laps = state.race_total_laps();
+    let count = state.race_competitor_count();
+    let total = format_championship_lap_ms(Some(race.race_elapsed_ms));
+    let lap = race.current_lap.min(laps);
+    let place = race.position;
+    Some(if race.finished {
+        let best = format_championship_lap_ms(best_ms);
+        format!("Cíl {lap}/{laps} | Pozice {place}/{count}\nCelkem {total}\nNej. kolo {best}")
+    } else {
+        let clock = format_championship_lap_ms(Some(lap_ms));
+        format!("Kolo {lap}/{laps} | Pozice {place}/{count}\nČas kola {clock}\nCelkem {total}")
+    })
+}
+
 // Keep at least 560 x 350 logical pixels for compact instruments. A 16:9 screen
 // uses the same proportions from 720p through 4K. Tall windows scale by width.
 pub(super) fn scale(w: f32, h: f32) -> f32 {
@@ -287,7 +310,13 @@ fn fire_label(ms: u32) -> String {
     format!("VŮZ HOŘÍ!  VYSTUP!  {} s", ms.div_ceil(1000))
 }
 
-fn warning_band(width: u32, height: u32, layout: &HudLayout, tel: &LiveHudTelemetry) -> Band {
+fn warning_band(
+    width: u32,
+    height: u32,
+    layout: &HudLayout,
+    tel: &LiveHudTelemetry,
+    font: Option<&MafiaBitmapFont>,
+) -> Band {
     let (w, h) = (width as f32, height as f32);
     let sc = scale(w, h);
     let gap = 8.0 * sc;
@@ -297,7 +326,7 @@ fn warning_band(width: u32, height: u32, layout: &HudLayout, tel: &LiveHudTeleme
         .or_else(|| top_center_status_bottom(width, height, layout, tel))
         .map_or(16.0 * sc, |bottom| bottom + gap);
     let radar_bottom = layout.radar_cy + layout.radar_outer_r;
-    let objective = objective_card_geometry(width, height, layout, tel);
+    let objective = objectives::card_geometry(width, height, layout, tel, font);
     let mut left = layout.radar_cx + layout.radar_outer_r + gap;
     let mut right = objective.as_ref().map_or(w - gap, |g| g.x - gap);
     if right - left < 320.0 * sc {
@@ -319,8 +348,15 @@ pub(super) fn draw_fire_warning(
     ms: u32,
     assets: Option<&MafiaHudAssets>,
 ) {
-    let band = warning_band(canvas.width as u32, canvas.height as u32, layout, telemetry);
-    band.notice(canvas, hud_font(assets), &fire_label(ms), true);
+    let font = hud_font(assets);
+    let band = warning_band(
+        canvas.width as u32,
+        canvas.height as u32,
+        layout,
+        telemetry,
+        font,
+    );
+    band.notice(canvas, font, &fire_label(ms), true);
 }
 
 fn chevron(canvas: &mut Canvas<'_>, center: Vec2, dir: Vec2, r: f32, color: [u8; 4]) {
@@ -405,9 +441,20 @@ impl Circuit {
         if fits(anchor) {
             return anchor;
         }
-        for radius in [11.0, 15.0, 22.0, 29.0] {
-            for i in 0..8 {
-                let (s, c) = (std::f32::consts::FRAC_PI_4 * i as f32).sin_cos();
+        // A whole staggered grid can collapse to one dot near the rim.
+        // Increase angular resolution as the search moves farther out.
+        for (radius, steps) in [
+            (11., 8),
+            (15., 8),
+            (22., 12),
+            (29., 16),
+            (36., 20),
+            (43., 24),
+            (50., 28),
+            (57., 32),
+        ] {
+            for i in 0..steps {
+                let (s, c) = (TAU * i as f32 / steps as f32).sin_cos();
                 let p = anchor + Vec2::new(s, -c) * (radius * sc);
                 if fits(p) {
                     return p;
@@ -470,7 +517,7 @@ pub(super) fn draw_map(
     let offset = map.project([x, z]) - center;
     let player = (offset.is_finite() && telemetry.player_yaw_rad.is_finite())
         .then(|| center + offset.clamp_length_max(map.radius));
-    let mut placed = Vec::with_capacity(CHAMPIONSHIP_COMPETITOR_COUNT);
+    let mut placed = Vec::with_capacity(telemetry.traffic_blips.len());
     for kind in [RadarBlipKind::Objective, RadarBlipKind::Pursuer] {
         for blip in telemetry.traffic_blips.iter().filter(|b| b.kind == kind) {
             let anchor = map.project(blip.world_xz);
@@ -513,4 +560,30 @@ pub(super) fn draw_map(
         );
     }
     true
+}
+
+#[test]
+fn all_mission_contacts_fit_at_the_radar_edge() {
+    for angle in 0..32 {
+        let (s, c) = (TAU * angle as f32 / 32.0).sin_cos();
+        let map = Circuit {
+            origin: Vec2::ZERO,
+            center: Vec2::splat(92.0),
+            radius: 61.0,
+            pixels_per_meter: 1.0,
+        };
+        let anchor = map.center + Vec2::new(s, c) * map.radius;
+        let mut placed = Vec::new();
+        for i in 0..=crate::race_course::MAX_RIVALS {
+            let p = map.marker_position(anchor, Some(anchor), &placed, 1.0);
+            assert!(p.distance(anchor) >= 14.0 && p.distance(map.center) <= 64.0);
+            assert!(placed.iter().all(|(_, prior)| p.distance(*prior) >= 11.0));
+            let kind = if i == 0 {
+                RadarBlipKind::Objective
+            } else {
+                RadarBlipKind::Pursuer
+            };
+            placed.push((kind, p));
+        }
+    }
 }

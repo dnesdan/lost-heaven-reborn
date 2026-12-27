@@ -3797,9 +3797,10 @@ fn actors_game_init_runs_tilted_doors_across_sectors_omni_and_restore() {
 fn an_open_slave_sets_its_master_opening_and_its_admission_refuses_the_unwritten_normal() {
     use crate::actor_world::{DoorGameInitCall, DoorGameInitPath, ACTSTATE_INACTIVE};
     use crate::door_actor::DoorMotionState;
-    for with_player in [false, true] {
+    for (with_player, permissive) in [(false, false), (true, false), (true, true)] {
         let fixture = Fixture::new();
         let mut session = session_after_shadow_models(&fixture);
+        session.set_permissive_original_data(permissive);
         session
             .collision_mut_for_test()
             .install_dynamic_grid_for_test(box_test_grid());
@@ -3829,11 +3830,11 @@ fn an_open_slave_sets_its_master_opening_and_its_admission_refuses_the_unwritten
         let (content, _) = session.content_and_arena_mut_for_test();
         content.actors.world.door_mut_for_test(slave).open = 1;
         assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
-        // Any actor serves: the refusal comes before its frame is read.
+        // A separate frame supplies a nonzero direction in permissive mode.
         session
             .game_inline_mut()
-            .set_player(with_player.then_some(master));
-        if with_player {
+            .set_player(with_player.then_some(slave));
+        if with_player && !permissive {
             let (result, _) = presented_actors_game_init(&mut session);
             assert!(result.unwrap_err().contains("open slave"));
             assert!(session.actors_game_init().is_none());
@@ -3854,7 +3855,7 @@ fn an_open_slave_sets_its_master_opening_and_its_admission_refuses_the_unwritten
         }
         let result = session.door_game_init_for_test(master);
         let world = &session.loader().unwrap().content.actors.world;
-        if with_player {
+        if with_player && !permissive {
             // The locked master: OPENING returns before open_away.
             assert!(result.is_ok(), "{result:?}");
             assert!(world.door(slave).unwrap().coll.in_cell());
@@ -3877,6 +3878,8 @@ fn an_open_slave_sets_its_master_opening_and_its_admission_refuses_the_unwritten
             let s = world.door(slave).unwrap();
             assert_eq!(s.state, DoorMotionState::Open as u32);
             assert_eq!(s.angle.to_bits(), 0x3fc9_0fdb);
+            assert!(s.normal_known && world.door(master).unwrap().normal_known);
+            assert!(s.coll.in_cell() && world.door(master).unwrap().coll.in_cell());
             let m = world.door(master).unwrap();
             assert_eq!(m.state, DoorMotionState::Closed as u32);
             assert_eq!(m.angle, 0.0);

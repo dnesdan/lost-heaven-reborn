@@ -569,12 +569,7 @@ pub fn build_session_dynamic_lights(
     }
 
     // 3. Player vehicle headlights (left & right forward spots).
-    let headlights_active = session.headlights_active();
-    if lights.len() < MAX_DYNAMIC_LIGHTS
-        && gs.in_car.is_some()
-        && !gs.player_vehicle_disabled()
-        && headlights_active
-    {
+    if lights.len() < MAX_DYNAMIC_LIGHTS && session.headlights_active() {
         let car_pos = sanitize_vec3(summary.player_pos);
         let (fwd_pc, right_pc) = horizontal_basis_pc(summary.player_yaw);
         let aim_pc = Vec3::new(fwd_pc[0], -0.14, fwd_pc[2])
@@ -666,13 +661,17 @@ pub fn build_session_dynamic_lights(
     }
 
     // 6. Nearby night traffic car headlights (up to 2 nearest within 45 m of camera).
-    if lights.len() < MAX_DYNAMIC_LIGHTS && headlights_active {
+    if lights.len() < MAX_DYNAMIC_LIGHTS
+        && session.city_traffic_visible()
+        && session.game_state().night_mission()
+    {
         let cam_pc = sanitize_vec3(summary.camera_pos);
         let max_dist_sq = MAX_TRAFFIC_HEADLIGHT_DIST_M * MAX_TRAFFIC_HEADLIGHT_DIST_M;
         let mut nearest: [Option<(f32, usize)>; MAX_TRAFFIC_HEADLIGHT_CARS] = [None; 2];
 
         for (idx, car) in gs.city_tick.traffic_cars.iter().enumerate() {
-            if gs.vehicle_disabled(car.frame)
+            if (gs.in_car.is_some() && car.car_actor == gs.in_car)
+                || gs.vehicle_disabled(car.frame)
                 || !is_finite_vec3(car.pos)
                 || !is_finite_vec3(car.dir)
             {
@@ -767,6 +766,59 @@ fn rotated_billboard_axes(right: [f32; 3], up: [f32; 3], angle_rad: f32) -> ([f3
     let rot_r = (r * cos_a + u * sin_a).try_normalize().unwrap_or(Vec3::X);
     let rot_u = (u * cos_a - r * sin_a).try_normalize().unwrap_or(Vec3::Y);
     (rot_r.to_array(), rot_u.to_array())
+}
+
+// Host visualization of the live C_Particle instances. WorldFx supplies
+// procedural shapes. LS3DF mesh and material animation remain outside it.
+// Preserve world position, scale, facing, opacity and the blend family
+// (mafia-re 2a0d9f5 ls3df/I3D/visuals/I3d_particle.h:7-13).
+fn push_script_particles(
+    batch: &mut WorldFxBatch,
+    session: &MissionLoadSession,
+    cam: &CameraBasisRh,
+    time: f32,
+) {
+    for (visual, sprite) in session.effects().particle_visuals() {
+        if batch.len() >= lhr_render::MAX_WORLD_FX_QUADS {
+            break;
+        }
+        let pos = [visual.pos.x, visual.pos.y, visual.pos.z];
+        let mut color = sprite.color;
+        color[3] = (color[3] * visual.transparency).clamp(0.0, 1.0);
+        if color[3] <= 0.0 || !is_finite_vec3(pos) {
+            continue;
+        }
+        let q = visual.rot;
+        let (right, up, x, y) = if visual.billboard {
+            let roll = 2.0 * q.v.z.atan2(q.s);
+            let (right, up) = rotated_billboard_axes(cam.right, cam.up, roll);
+            (right, up, 0, 1)
+        } else {
+            // Project the two broad axes of a mesh in its own orientation.
+            let rotation = glam::Quat::from_xyzw(q.v.x, q.v.y, q.v.z, q.s);
+            let mut axes = [0, 1, 2];
+            axes.sort_by(|&a, &b| sprite.size[b].total_cmp(&sprite.size[a]));
+            let axis = |i: usize| reflect_z((rotation * Vec3::AXES[i]).to_array());
+            (axis(axes[0]), axis(axes[1]), axes[0], axes[1])
+        };
+        let (blend, kind) = match visual.part_flags & 3 {
+            0 if sprite.animated => (WorldFxBlend::Additive, WorldFxKind::Flame),
+            0 => (WorldFxBlend::Additive, WorldFxKind::Glow),
+            2 if visual.billboard => (WorldFxBlend::Alpha, WorldFxKind::Smoke),
+            _ => (WorldFxBlend::Alpha, WorldFxKind::Solid),
+        };
+        batch.push_billboard(
+            reflect_z(pos),
+            right,
+            up,
+            0.5 * sprite.size[x] * visual.scale.component(x),
+            0.5 * sprite.size[y] * visual.scale.component(y),
+            color,
+            kind,
+            blend,
+            time,
+        );
+    }
 }
 
 /// Build the Z-buffered 3D GPU world FX quad batch in RH render space
@@ -1266,7 +1318,7 @@ pub fn build_session_world_fx(
 
     // 7. 3D projected ground contact shadows (`WorldFxKind::Shadow`).
     let sun_dir_pc = extract_sun_direction_pc(session);
-    let night_shadow_scale = if session.headlights_active() {
+    let night_shadow_scale = if session.game_state().night_mission() {
         0.58_f32
     } else {
         1.0_f32
@@ -1300,9 +1352,8 @@ pub fn build_session_world_fx(
     // 7b. Active traffic car shadows within `85 m` (`phase = 1.0`, aligned to `car.dir`).
     let max_traffic_sq = MAX_TRAFFIC_SHADOW_DIST_M * MAX_TRAFFIC_SHADOW_DIST_M;
     let car_sun_off = sun_shadow_offset_xz(sun_dir_pc, 0.45);
-    for car in gs
-        .city_tick
-        .traffic_cars
+    for car in session
+        .visible_traffic_cars()
         .iter()
         .map(crate::mission_load_session::collision_response::MovingCar::from)
         .chain(gs.race_opponents())
@@ -1456,7 +1507,12 @@ pub fn build_session_world_fx(
 
     // 7e. Active pedestrians within `70 m` (`phase = 0.0`, circular `r = 0.42 m`).
     let ped_sun_off = sun_shadow_offset_xz(sun_dir_pc, 0.22);
-    for ped in &gs.city_tick.pedestrians {
+    for ped in gs
+        .city_tick
+        .pedestrians
+        .iter()
+        .filter(|_| session.city_traffic_visible())
+    {
         push_human_shadow_quad(
             &mut batch,
             ped.pos,
@@ -1518,6 +1574,7 @@ pub fn build_session_world_fx(
         &cam,
         safe_time,
     );
+    push_script_particles(&mut batch, session, &cam, safe_time);
 
     batch
 }
@@ -1585,11 +1642,11 @@ mod tests {
     fn dynamic_lights_respect_cap_priority_and_night_headlights() {
         let (mut session, root) = make_empty_session("lights-cap");
         let summary = default_summary();
+        session.game_inline_mut().set_night_mission(true);
 
         {
             let gs = session.gameplay_tick_state_mut();
             gs.in_car = Some(ActorReferenceId::from_existing(1));
-            gs.city_tick.headlights_override = Some(true);
             gs.combat.muzzle_flash_ms = 60;
 
             // Add 2 explosions (priority 1), 6 fire zones (priority 4), and 4 traffic cars (priority 5).
@@ -1662,10 +1719,10 @@ mod tests {
     fn night_traffic_headlights_select_two_nearest_within_range() {
         let (mut session, root) = make_empty_session("traffic-spots");
         let summary = default_summary();
+        session.game_inline_mut().set_night_mission(true);
 
         {
             let gs = session.gameplay_tick_state_mut();
-            gs.city_tick.headlights_override = Some(true);
             for (idx, z) in [(0, 100.0_f32), (1, 30.0), (2, 22.0), (3, 40.0)] {
                 gs.city_tick.traffic_cars.push(ActiveTrafficCarState {
                     pool_index: idx,
@@ -1960,13 +2017,10 @@ mod tests {
         );
 
         // 3. Player in car replaces Tommy shadow with rounded-rect car shadow (1.08 x 2.38 m),
-        //    and night headlights soften shadow opacity.
+        //    and nighttime softens shadow opacity.
         let day_alpha = shadows[0].color[3];
-        {
-            let gs = session.gameplay_tick_state_mut();
-            gs.in_car = Some(ActorReferenceId::from_existing(5));
-            gs.city_tick.headlights_override = Some(true);
-        }
+        session.game_inline_mut().set_night_mission(true);
+        session.gameplay_tick_state_mut().in_car = Some(ActorReferenceId::from_existing(5));
         let night_car_batch = build_session_world_fx(&session, &summary, 1.0);
         let night_vehicles: Vec<_> = night_car_batch
             .quads
@@ -1984,7 +2038,7 @@ mod tests {
         assert!((half_l - 2.38).abs() < 1e-3);
         assert!(
             night_vehicles[1].color[3] < day_alpha * 0.75,
-            "night headlights should soften shadow alpha"
+            "nighttime should soften shadow alpha"
         );
 
         let _ = std::fs::remove_dir_all(&root);

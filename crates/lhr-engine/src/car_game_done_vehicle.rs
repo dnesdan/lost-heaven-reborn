@@ -129,7 +129,7 @@ impl<B: CarGameInitResourceBackend> GameInit<'_, B> {
         }
         Ok(())
     }
-    fn resource_remove_projectors(&mut self) -> Out<B, ()> {
+    pub(super) fn resource_remove_projectors(&mut self) -> Out<B, ()> {
         let v = self.car + 0x70;
         let count = self.resource_count(v + 0x100, v + 0x104, 0x20)?;
         for i in (0..count).rev() {

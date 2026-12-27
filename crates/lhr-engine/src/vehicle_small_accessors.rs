@@ -2328,37 +2328,62 @@ pub struct CarEnergyState {
     pub deform_zones: Vec<CarEnergyDeformZone>,
 }
 
-fn safe_energy_ratio(energy: f32, max_energy: f32) -> f32 {
-    if max_energy != 0.0 && max_energy.is_finite() {
-        energy / max_energy
-    } else {
-        0.0
+/// GAME RVA 0x29450, C_car::ShowCarEnergy. Read only the selected part.
+/// mafia-re 2a0d9f5 game/vehicles/C_car.cpp:4008-4032. The PC uses the
+/// last body zone and an unguarded division, including for a zero maximum.
+pub(crate) trait CarEnergySource {
+    type Error;
+    fn selector(&self) -> Result<i32, Self::Error>;
+    fn gearbox(&self) -> Result<(f32, f32), Self::Error>;
+    fn motor(&self) -> Result<(f32, f32), Self::Error>;
+    fn car_body(&self) -> Result<(f32, f32), Self::Error>;
+    fn last_body_zone(&mut self) -> Result<Option<(f32, f32)>, Self::Error>;
+
+    fn show(&mut self, dead: bool) -> Result<f32, Self::Error> {
+        if dead {
+            return Ok(0.0);
+        }
+        let pair = match self.selector()? {
+            0 => Some(self.gearbox()?),
+            1 => Some(self.motor()?),
+            2 => Some(self.car_body()?),
+            3 => self.last_body_zone()?,
+            _ => None,
+        };
+        Ok(pair.map_or(1.0, |(energy, full)| {
+            crate::native_precision::div(energy, full)
+        }))
     }
 }
 
-/// RVA 0x29450, VA 0x429450 (`C_car::ShowCarEnergy`,
-/// mafia-re `game/vehicles/C_car.cpp:4006-4027`).
-/// Returns `0.0` when `dead`, otherwise the normalized energy ratio for
-/// `show_energy`: `0` gearbox, `1` motor, `2` car body, `3` last `DEFZONE_BODY`
-/// deform zone, or `1.0` for any other selector / missing body zone.
-pub fn car_show_car_energy(state: &CarEnergyState) -> f32 {
-    if state.dead {
-        return 0.0;
+impl CarEnergySource for &CarEnergyState {
+    type Error = std::convert::Infallible;
+    fn selector(&self) -> Result<i32, Self::Error> {
+        Ok(self.show_energy)
     }
-    match state.show_energy {
-        0 => safe_energy_ratio(state.gearbox_energy, state.gearbox_max_energy),
-        1 => safe_energy_ratio(state.motor_energy, state.motor_max_energy),
-        2 => safe_energy_ratio(state.car_energy, state.car_max_energy),
-        3 => {
-            for zone in state.deform_zones.iter().rev() {
-                if zone.zone_type == DEFZONE_BODY {
-                    return safe_energy_ratio(zone.energy, zone.max_energy);
-                }
-            }
-            1.0
-        }
-        _ => 1.0,
+    fn gearbox(&self) -> Result<(f32, f32), Self::Error> {
+        Ok((self.gearbox_energy, self.gearbox_max_energy))
     }
+    fn motor(&self) -> Result<(f32, f32), Self::Error> {
+        Ok((self.motor_energy, self.motor_max_energy))
+    }
+    fn car_body(&self) -> Result<(f32, f32), Self::Error> {
+        Ok((self.car_energy, self.car_max_energy))
+    }
+    fn last_body_zone(&mut self) -> Result<Option<(f32, f32)>, Self::Error> {
+        Ok(self
+            .deform_zones
+            .iter()
+            .rev()
+            .find(|zone| zone.zone_type == DEFZONE_BODY)
+            .map(|zone| (zone.energy, zone.max_energy)))
+    }
+}
+
+/// C_car::ShowCarEnergy for the standalone typed vehicle state.
+pub fn car_show_car_energy(mut state: &CarEnergyState) -> f32 {
+    let Ok(value) = state.show(state.dead);
+    value
 }
 
 /// State mutated by `C_car::ChangeState` (`C_car.cpp:4203-4244`).

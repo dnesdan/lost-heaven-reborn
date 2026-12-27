@@ -262,7 +262,7 @@ pub fn stop_all_sounds<B: GameSpatialSoundBackend>(b: &mut B, game: u32) -> Out<
 }
 /// Logical PC24 precision is tracked. Faded durations above the exact binary32
 /// integer range remain explicit numeric frontiers (nonfaded sounds bypass it).
-fn fade_value<E>(milliseconds: u32, rate: f32, volume: f32) -> Out<f32, E> {
+pub(crate) fn fade_value<E>(milliseconds: u32, rate: f32, volume: f32) -> Out<f32, E> {
     use crate::vehicle_dynamics_prepare::{add, mul};
     if milliseconds > 1 << 24 {
         return Err(GameSpatialSoundError::NumericDomain);

@@ -402,13 +402,38 @@ impl PolicePursuitState {
         event
     }
 
-    fn enter_arrest(&mut self, event: &mut PolicePursuitEvent, toast: &'static str) {
+    /// A manager request can upgrade a ticket. Repeated orders must not
+    /// restart an arrest meter or demote a shootout.
+    pub(crate) fn request_script_arrest(&mut self, pos: [f32; 3]) -> bool {
+        if self.busted || self.tier >= PoliceTier::Arrest {
+            return false;
+        }
+        self.last_crime_pos = finite_pos3(pos);
+        self.start_arrest();
+        true
+    }
+
+    pub(crate) fn withdraw_script_arrest(&mut self) -> bool {
+        if self.busted || self.tier != PoliceTier::Arrest {
+            return false;
+        }
+        self.tier = PoliceTier::Clear;
+        self.arrest_progress = 0.0;
+        self.wanted_time_ms = 0;
+        true
+    }
+
+    fn start_arrest(&mut self) {
         self.tier = PoliceTier::Arrest;
         self.speeding_sustain_ms = 0;
         self.ticket_timer_ms = 0;
         self.ticket_stop_hold_ms = 0;
         self.arrest_progress = 0.0;
         self.wanted_time_ms = ARREST_EVASION_DURATION_MS;
+    }
+
+    fn enter_arrest(&mut self, event: &mut PolicePursuitEvent, toast: &'static str) {
+        self.start_arrest();
         event.escalated_to = Some(PoliceTier::Arrest);
         event.toast = Some(toast);
     }

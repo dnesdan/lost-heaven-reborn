@@ -27,13 +27,13 @@
 //! [`tick_cutscene_human_animations`] create zero new arena frames, sounds,
 //! poses, dynamic collisions, or using-objects, and lazily load at most the
 //! shared animation sets cached on [`CityTickState`] (walk, idle, alt-idle,
-//! hit, death, and seated passenger), all released by
+//! hit, death, seated passenger, driver and script locomotion), all released by
 //! [`release_city_tick_state`]. Every pre-existing frame whose visibility or
 //! parent link is modified is recorded in [`CityTickState::saved_frames`], and
 //! every masked animation callback flag is recorded in
 //! [`CityTickState::saved_ped_callback_flags`]; all are cleanly restored by
-//! [`release_city_tick_state`], guaranteeing zero leaks across all 44
-//! `MissionOwnedCounts` fields on terminal disposal.
+//! [`release_city_tick_state`]. Teardown tests compare the complete
+//! `MissionOwnedCounts` after terminal disposal.
 
 #![forbid(unsafe_code)]
 
@@ -50,7 +50,6 @@ use crate::frame_transform::{FrameKey, FrameKind};
 use crate::game_collision::{GameCollision, NoDynamicCollisionResolver};
 use crate::human_actor::ACTOR_PLAYER;
 use crate::mesh_bounds::MeshBoundVolume;
-use crate::mise01_mission::Mise01Phase;
 use crate::mission_components::WebPathView;
 use crate::mission_load_session::MissionLoadSession;
 use crate::mission_session_navigation::{WEBF_BLOCKED, WEBF_ONEWAY, WEBF_RAIL};
@@ -66,6 +65,13 @@ use crate::road_network::{
 };
 use crate::script_scheduler::ActorReferenceId;
 
+#[path = "session_city_tick/ambient_traffic.rs"]
+mod ambient_traffic;
+#[path = "session_city_tick/script_locomotion.rs"]
+mod script_locomotion;
+
+use ambient_traffic::{collect_candidate_road_segments, select_traffic_spawn_candidate};
+
 /// Native Mafia frame-step clamp matching `C_game::Tick` (`1..=83` ms).
 const CITY_TICK_MIN_MS: u32 = 1;
 const CITY_TICK_MAX_MS: u32 = 83;
@@ -73,7 +79,7 @@ const CITY_TICK_MAX_MS: u32 = 83;
 /// Default non-zero deterministic seed for xorshift32 turn/patrol selection.
 const DEFAULT_PRNG_SEED: u32 = 0x1930_cafe;
 
-/// Authentic 1930s Lost Heaven city traffic speed envelope (m/s, ~29..48 km/h).
+/// Host ambient traffic speed envelope (m/s, ~29..48 km/h).
 const TRAFFIC_SPEED_MIN_MPS: f32 = 8.0;
 const TRAFFIC_SPEED_MAX_MPS: f32 = 13.3;
 const TRAFFIC_SPEED_DEFAULT_MPS: f32 = 10.5;
@@ -82,9 +88,6 @@ const TRAFFIC_BRAKE_DECEL_MPS2: f32 = 24.0;
 
 /// Proximity yield / braking threshold for player or traffic car ahead (meters).
 const TRAFFIC_YIELD_DIST_M: f32 = 8.0;
-const TRAFFIC_STOP_PLAYER_DIST_M: f32 = 3.0;
-const TRAFFIC_STOP_CAR_DIST_M: f32 = 4.2;
-const TRAFFIC_LATERAL_LANE_WIDTH_M: f32 = 3.0;
 
 /// Right-hand lane lateral offset from road centerline (meters).
 const TRAFFIC_LANE_OFFSET_M: f32 = 1.75;
@@ -125,10 +128,6 @@ const ANIM_HUMAN_HIT_FALLBACK: u32 = 0x00c4; // "zasah Sm rameno FR.i3d"
 const ANIM_HUMAN_DEATH_PRIMARY: u32 = 0x0086; // "smrt stoj bricho A.i3d"
 const ANIM_HUMAN_DEATH_FALLBACK: u32 = 0x006a; // "smrt pad dozadu.I3D"
 
-/// `ORIGINAL_ANIMATION_CATALOG` codes for seated car passenger idle loop.
-const ANIM_HUMAN_PASSENGER_PRIMARY: u32 = 0x00f8; // "AutoSpolStativ.i3d"
-const ANIM_HUMAN_PASSENGER_FALLBACK: u32 = 0x00f6; // "AutoRidicStativ.i3d"
-
 /// Hit reaction stagger duration (ms) before resuming normal idle/walk playback.
 const NPC_HIT_ANIM_DURATION_MS: u32 = 450;
 
@@ -137,13 +136,6 @@ const PED_WALK_STRIDE_REF_MPS: f32 = 1.55;
 
 /// Minimum frame displacement (m) to treat a pedestrian as actively walking.
 const PED_MIN_WALK_DISPLACEMENT_M: f32 = 0.002;
-
-/// Horizontal spawn radius (meters) around Tommy's taxi in `MISE01` within
-/// which mission companions (Paulie & Sam) board the taxi once Tommy gets in.
-const MISE01_TAXI_BOARD_RADIUS_M: f32 = 20.0;
-
-/// Car-local passenger seat positions for `MISE01` seated companions (Paulie & Sam).
-const MISE01_PASSENGER_SEAT_OFFSETS: [[f32; 3]; 2] = [[-0.42, 0.25, -0.50], [0.42, 0.25, -0.50]];
 
 /// Unowned note/boundary callback flags (`0x1200 | 0x800`) masked off
 /// pedestrian bone child frames while walk playback runs, restored cleanly
@@ -231,15 +223,14 @@ pub struct ActivePedestrianState {
     pub hit_anim_ms: u32,
 }
 
-/// Runtime idle-animation and taxi-boarding state for one mission human/enemy/player actor.
+/// Presentation state for one mission human, enemy or player. Vehicle seats
+/// belong to the live human and car actors.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ActiveMissionHumanState {
     pub actor: ActorReferenceId,
     pub frame: FrameKey,
     pub is_player: bool,
-    pub spawn_pos: [f32; 3],
     pub bound_idle_anim: bool,
-    pub boarded_taxi: bool,
     pub defeated: bool,
     pub hit_anim_ms: u32,
 }
@@ -312,8 +303,7 @@ pub struct CityTickState {
     pub prng_state: u32,
     pub traffic_cars: Vec<ActiveTrafficCarState>,
     pub pedestrians: Vec<ActivePedestrianState>,
-    /// Tracked mission human/enemy/player actors animated with the shared
-    /// breathing idle loop (and boarded into Tommy's taxi in `MISE01`).
+    /// Mission actors using the city's idle, locomotion, combat and seat poses.
     pub mission_humans: Vec<ActiveMissionHumanState>,
     /// Live permissive ambient actors (`C_seagull` 23, `C_airplane` 22,
     /// `C_bottle` 10, `C_dyn_object` 9), all restored on `release_city_tick_state`.
@@ -327,6 +317,9 @@ pub struct CityTickState {
     pub pedestrian_walk_anim_set: Option<AnimationSetKey>,
     /// Guards one-shot lazy loading of [`Self::pedestrian_walk_anim_set`].
     pub pedestrian_walk_anim_attempted: bool,
+    /// Script-issued walk, run, crouch and pistol aim loops share the
+    /// ordinary animation cache and are released with their city owner.
+    pub script_locomotion: crate::human_anim_blender::HumanAnimSetCache,
     /// Shared looping breathing idle `.5ds` animation set (`breath01a.5ds`)
     /// lazily loaded for pedestrians, mission humans, and cutscene characters,
     /// and released cleanly in [`release_city_tick_state`].
@@ -350,11 +343,14 @@ pub struct CityTickState {
     /// Guards one-shot lazy loading of [`Self::human_death_anim_set`].
     pub human_death_anim_attempted: bool,
     /// Shared looping seated car passenger `.5ds` animation set (`AutoSpolStativ`)
-    /// lazily loaded for `MISE01` companions and released cleanly in
+    /// lazily loaded for seated companions and released cleanly in
     /// [`release_city_tick_state`].
     pub human_passenger_anim_set: Option<AnimationSetKey>,
     /// Guards one-shot lazy loading of [`Self::human_passenger_anim_set`].
     pub human_passenger_anim_attempted: bool,
+    /// Separate seated pose for script actors occupying the driver's seat.
+    pub human_driver_anim_set: Option<AnimationSetKey>,
+    pub human_driver_anim_attempted: bool,
     /// Original note/boundary callback flags (`0x1200 | 0x800`) masked off
     /// pedestrian/human child frames while animation playback runs, restored
     /// cleanly in [`release_city_tick_state`].
@@ -371,16 +367,22 @@ pub struct CityTickState {
     /// so exiting the vehicle keeps it parked in place instead of letting the
     /// autonomous road-pool respawner teleport it away, and allows re-boarding.
     pub commandeered_traffic_cars: Vec<(usize, ActorReferenceId, FrameKey)>,
-    /// Optional interactive override for vehicle headlights (`None` = follow
-    /// `session.game_inline.night_mission()`, `Some(true)` = force ON,
-    /// `Some(false)` = force OFF).
-    pub headlights_override: Option<bool>,
+    /// Manual lamp setting for the current driver's car only. The scoped
+    /// actor reference prevents a reused pool slot inheriting the switch.
+    pub(super) headlights_override: Option<(ActorReferenceId, bool)>,
     pub initialized: bool,
 }
 
 impl CityTickState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(super) fn driver_headlights(&self, session: &MissionLoadSession) -> Option<bool> {
+        let (car, on) = self.headlights_override?;
+        (session.player_driven_car() == Some(car)
+            && !session.gameplay_tick.player_vehicle_disabled())
+        .then_some(on)
     }
 }
 
@@ -413,17 +415,22 @@ pub fn tick_city_actors(
 ///
 /// Idempotent and safe whether invoked before or after `TrafficGeneratorRelease`,
 /// `BridgeRelease`, `TrafficCarRelease`, or `RailwayRelease` during terminal
-/// disposal; guarantees zero resource leaks across all 44 `MissionOwnedCounts`.
+/// disposal.
 pub fn release_city_tick_state(session: &mut MissionLoadSession, state: &mut CityTickState) {
-    let owned_anim_sets: [Option<AnimationSetKey>; 6] = [
+    let owned_anim_sets = [
         state.pedestrian_walk_anim_set,
         state.human_idle_anim_set,
         state.human_idle_alt_anim_set,
         state.human_hit_anim_set,
         state.human_death_anim_set,
         state.human_passenger_anim_set,
+        state.human_driver_anim_set,
     ];
-    let is_owned_anim_set = |key: AnimationSetKey| owned_anim_sets.contains(&Some(key));
+    let script_sets = &state.script_locomotion;
+    let is_owned_anim_set = |key: AnimationSetKey| {
+        owned_anim_sets.contains(&Some(key))
+            || script_sets.all_loaded_keys().any(|loaded| loaded == key)
+    };
 
     // Stop and unbind animations on every animated pedestrian model before
     // releasing any shared animation set so refcounts return to zero.
@@ -467,8 +474,8 @@ pub fn release_city_tick_state(session: &mut MissionLoadSession, state: &mut Cit
         }
     }
 
-    // Stop and unbind idle, passenger, hit, or death animations on mission
-    // human/enemy models before releasing shared animation sets.
+    // Unbind all city-owned poses, including live script locomotion and
+    // driver or passenger loops, before releasing the shared clips.
     for human in state.mission_humans.drain(..) {
         let model = ModelKey(human.frame);
         if session
@@ -533,9 +540,11 @@ pub fn release_city_tick_state(session: &mut MissionLoadSession, state: &mut Cit
         state.human_hit_anim_set.take(),
         state.human_death_anim_set.take(),
         state.human_passenger_anim_set.take(),
+        state.human_driver_anim_set.take(),
     ]
     .into_iter()
     .flatten()
+    .chain(state.script_locomotion.drain_loaded_keys())
     {
         let _ = session.arena.animation_sets_mut().release(anim_key);
     }
@@ -1204,71 +1213,78 @@ fn resolve_player_car_frame(session: &MissionLoadSession) -> Option<FrameKey> {
     None
 }
 
-/// Enable headlight/taillight glow frames on active traffic cars and the
-/// player's car during night missions (`session.game_inline.night_mission()`)
-/// or when overridden via [`CityTickState::headlights_override`].
+/// Traffic follows the mission lighting. The player's switch applies only
+/// to the current driver seat and expires on exit or a change of car.
 ///
 /// Every modified child frame's original `(orig_on, orig_parent)` is saved once
 /// in [`CityTickState::saved_frames`] and cleanly restored by
 /// [`release_city_tick_state`].
-fn tick_night_headlights(session: &mut MissionLoadSession, state: &mut CityTickState) -> usize {
-    // A burning car may have been parked since it was last lit. Extinguish
-    // the cached lamps even when that root is no longer in the active set.
-    state.lit_car_headlights.retain(|(car, lamps)| {
-        if !session.gameplay_tick.vehicle_disabled(*car) {
+pub(super) fn tick_night_headlights(
+    session: &mut MissionLoadSession,
+    state: &mut CityTickState,
+) -> usize {
+    let night = session.game_inline.night_mission();
+    let manual = state.driver_headlights(session);
+    if manual.is_none() {
+        state.headlights_override = None;
+    }
+    // Cars with native lamp records receive a single DoLights pass after
+    // scripts. Name discovery would also toggle their source transforms.
+    let player = resolve_player_car_frame(session).filter(|_| {
+        session
+            .gameplay_tick
+            .in_car
+            .and_then(|car| session.vehicle_main_lights(car))
+            .is_none()
+    });
+    let mut car_roots = Vec::new();
+    if night && session.city_traffic_visible() {
+        for car in &state.traffic_cars {
+            if car
+                .car_actor
+                .and_then(|actor| session.vehicle_main_lights(actor))
+                .is_some()
+            {
+                continue;
+            }
+            if session.arena.frame(car.frame).is_ok() && !car_roots.contains(&car.frame) {
+                car_roots.push(car.frame);
+            }
+        }
+    }
+    if let Some(frame) = player.filter(|_| night || manual.is_some()) {
+        if !car_roots.contains(&frame) {
+            car_roots.push(frame);
+        }
+    }
+
+    // Return parked cars and inactive lamps to their original visibility.
+    // Even a parked car must lose its glow if its engine caught fire.
+    state.lit_car_headlights.retain(|(root, lamps)| {
+        let disabled = session.gameplay_tick.vehicle_disabled(*root);
+        if !disabled && car_roots.contains(root) {
             return true;
         }
         for &lamp in lamps {
-            let _ = session.arena.set_frame_on(lamp, 0);
-            let _ = session.arena.update_frame(lamp);
+            if let Some(saved) = state.saved_frames.iter().find(|saved| saved.frame == lamp) {
+                let on = if disabled { 0 } else { saved.orig_on };
+                let _ = session.arena.set_frame_on(lamp, on);
+                let _ = session.arena.update_frame(lamp);
+            }
         }
         false
     });
-    let want_lights = state
-        .headlights_override
-        .unwrap_or_else(|| session.game_inline.night_mission());
-    if !want_lights {
-        if !state.lit_car_headlights.is_empty() {
-            for (_, light_frames) in state.lit_car_headlights.drain(..) {
-                for light_frame in light_frames {
-                    if let Some(saved) = state
-                        .saved_frames
-                        .iter()
-                        .find(|entry| entry.frame == light_frame)
-                    {
-                        if session.arena.frame(light_frame).is_ok() {
-                            let _ = session.arena.set_frame_on(light_frame, saved.orig_on);
-                            let _ = session.arena.update_frame(light_frame);
-                        }
-                    }
-                }
-            }
-        }
-        return 0;
-    }
-
-    // Prune any car roots whose frames are no longer live.
-    state
-        .lit_car_headlights
-        .retain(|(car_frame, _)| session.arena.frame(*car_frame).is_ok());
-
-    let mut car_roots: Vec<FrameKey> = Vec::with_capacity(state.traffic_cars.len() + 1);
-    for car in &state.traffic_cars {
-        if session.arena.frame(car.frame).is_ok() && !car_roots.contains(&car.frame) {
-            car_roots.push(car.frame);
-        }
-    }
-    if let Some(player_car_frame) = resolve_player_car_frame(session) {
-        if !car_roots.contains(&player_car_frame) {
-            car_roots.push(player_car_frame);
-        }
-    }
 
     let mut total_lit = 0usize;
     for car_frame in car_roots {
         if session.gameplay_tick.vehicle_disabled(car_frame) {
             continue;
         }
+        let on = if Some(car_frame) == player {
+            manual.unwrap_or(night)
+        } else {
+            night
+        };
         let light_frames = if let Some((_, cached)) = state
             .lit_car_headlights
             .iter()
@@ -1288,13 +1304,8 @@ fn tick_night_headlights(session: &mut MissionLoadSession, state: &mut CityTickS
                 continue;
             }
             save_frame_state_once(&session.arena, &mut state.saved_frames, light_frame);
-            if !session
-                .arena
-                .graph
-                .frame_is_on(light_frame)
-                .unwrap_or(false)
-            {
-                let _ = session.arena.set_frame_on(light_frame, 1);
+            if session.arena.graph.frame_is_on(light_frame).ok() != Some(on) {
+                let _ = session.arena.set_frame_on(light_frame, u32::from(on));
                 let _ = session.arena.update_frame(light_frame);
             }
             if session
@@ -1437,200 +1448,6 @@ pub(super) fn road_next_neighbors(net: &RoadNetwork, current: u16, prev: u16) ->
     forward
 }
 
-#[derive(Clone, Copy)]
-struct CandidateRoadSegment {
-    from_id: u16,
-    to_id: u16,
-    length: f32,
-    anchor_dist_sq: f32,
-}
-
-fn collect_candidate_road_segments(
-    net: &RoadNetwork,
-    anchor: [f32; 3],
-) -> Vec<CandidateRoadSegment> {
-    let mut segments = Vec::new();
-    for (idx, link) in net.links.iter().enumerate() {
-        if idx >= usize::from(ROAD_ZONE_BIT) {
-            break;
-        }
-        let idx_u16 = idx as u16;
-        let from_id = idx_u16 | ROAD_ZONE_BIT;
-        let p_from = link.position();
-        if !is_finite_vec3(p_from) {
-            continue;
-        }
-        let (e0, e1) = link.endpoints();
-        for ep in [e0, e1] {
-            if ep == ROAD_INVALID_NODE || ep == from_id {
-                continue;
-            }
-            let Some(p_to) = road_point_position(net, ep) else {
-                continue;
-            };
-            let d2 = dist_sq_3d(p_from, p_to);
-            if d2.is_finite() && d2 > 0.25 {
-                let mid = [
-                    (p_from[0] + p_to[0]) * 0.5,
-                    (p_from[1] + p_to[1]) * 0.5,
-                    (p_from[2] + p_to[2]) * 0.5,
-                ];
-                segments.push(CandidateRoadSegment {
-                    from_id,
-                    to_id: ep,
-                    length: d2.sqrt(),
-                    anchor_dist_sq: dist_sq_xz(mid, anchor),
-                });
-            }
-        }
-    }
-
-    // Fallback: direct crossing-to-crossing segments when a graph has only crossings.
-    if segments.is_empty() {
-        for (idx, node) in net.nodes.iter().enumerate() {
-            let Ok(from_id) = u16::try_from(idx) else {
-                break;
-            };
-            let p_from = node.position();
-            if !is_finite_vec3(p_from) {
-                continue;
-            }
-            for lane in 0..ROAD_LANES {
-                let ep = node.lane_neighbor(lane);
-                if ep == ROAD_INVALID_NODE || ep == from_id {
-                    continue;
-                }
-                if let Some(p_to) = road_point_position(net, ep) {
-                    let d2 = dist_sq_3d(p_from, p_to);
-                    if d2.is_finite() && d2 > 0.25 {
-                        let mid = [
-                            (p_from[0] + p_to[0]) * 0.5,
-                            (p_from[1] + p_to[1]) * 0.5,
-                            (p_from[2] + p_to[2]) * 0.5,
-                        ];
-                        segments.push(CandidateRoadSegment {
-                            from_id,
-                            to_id: ep,
-                            length: d2.sqrt(),
-                            anchor_dist_sq: dist_sq_xz(mid, anchor),
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    segments.sort_by(|a, b| {
-        a.anchor_dist_sq
-            .partial_cmp(&b.anchor_dist_sq)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.from_id.cmp(&b.from_id))
-            .then_with(|| a.to_id.cmp(&b.to_id))
-    });
-    segments
-}
-
-struct ChosenTrafficSpawn {
-    candidate_index: usize,
-    seg: CandidateRoadSegment,
-    seg_progress: f32,
-    pos: [f32; 3],
-    dir: [f32; 3],
-}
-
-fn select_traffic_spawn_candidate(
-    net: &RoadNetwork,
-    collision: &GameCollision,
-    candidates: &[CandidateRoadSegment],
-    start_cursor: usize,
-    player_pos: Option<[f32; 3]>,
-    existing_active: &[ActiveTrafficCarState],
-    staged: &[ActiveTrafficCarState],
-    prng_state: &mut u32,
-) -> Option<ChosenTrafficSpawn> {
-    if candidates.is_empty() {
-        return None;
-    }
-    let min_player_d2 = TRAFFIC_SPAWN_MIN_PLAYER_DIST_M * TRAFFIC_SPAWN_MIN_PLAYER_DIST_M;
-    let min_car_d2 = TRAFFIC_SPAWN_MIN_CAR_SPACING_M * TRAFFIC_SPAWN_MIN_CAR_SPACING_M;
-    let progress_frac = next_prng_unit(prng_state) * 0.5;
-
-    let mut fallback_player_and_cars_clear: Option<ChosenTrafficSpawn> = None;
-    let mut fallback_player_clear: Option<ChosenTrafficSpawn> = None;
-    let mut fallback_any: Option<ChosenTrafficSpawn> = None;
-
-    for step in 0..candidates.len() {
-        let idx = (start_cursor + step) % candidates.len();
-        let seg = candidates[idx];
-        let Some(p_from) = road_point_position(net, seg.from_id) else {
-            continue;
-        };
-        let Some(p_to) = road_point_position(net, seg.to_id) else {
-            continue;
-        };
-        let seg_progress = progress_frac * seg.length;
-        let (mut pos, dir) = compute_segment_pose(
-            p_from,
-            p_to,
-            seg_progress,
-            seg.length,
-            TRAFFIC_LANE_OFFSET_M,
-        );
-        pos[1] = query_ground_height_bounded(collision, pos, GROUND_MAX_SNAP_DELTA_M);
-
-        let clear_of_player = player_pos.is_none_or(|pp| dist_sq_xz(pos, pp) >= min_player_d2);
-        let clear_of_cars = existing_active
-            .iter()
-            .chain(staged.iter())
-            .all(|other| dist_sq_xz(pos, other.pos) >= min_car_d2);
-        let segment_unused = !existing_active
-            .iter()
-            .chain(staged.iter())
-            .any(|other| other.from_id == seg.from_id && other.to_id == seg.to_id);
-
-        if clear_of_player && clear_of_cars && segment_unused {
-            return Some(ChosenTrafficSpawn {
-                candidate_index: idx,
-                seg,
-                seg_progress,
-                pos,
-                dir,
-            });
-        }
-        if clear_of_player && clear_of_cars && fallback_player_and_cars_clear.is_none() {
-            fallback_player_and_cars_clear = Some(ChosenTrafficSpawn {
-                candidate_index: idx,
-                seg,
-                seg_progress,
-                pos,
-                dir,
-            });
-        }
-        if clear_of_player && fallback_player_clear.is_none() {
-            fallback_player_clear = Some(ChosenTrafficSpawn {
-                candidate_index: idx,
-                seg,
-                seg_progress,
-                pos,
-                dir,
-            });
-        }
-        if fallback_any.is_none() {
-            fallback_any = Some(ChosenTrafficSpawn {
-                candidate_index: idx,
-                seg,
-                seg_progress,
-                pos,
-                dir,
-            });
-        }
-    }
-
-    fallback_player_and_cars_clear
-        .or(fallback_player_clear)
-        .or(fallback_any)
-}
-
 pub(super) fn compute_segment_pose(
     p_from: [f32; 3],
     p_to: [f32; 3],
@@ -1686,7 +1503,10 @@ fn tick_traffic_cars(
         return Ok((0, 0));
     }
 
-    let player_driven_car = session.gameplay_tick.in_car;
+    let player_driven_car = session
+        .gameplay_tick
+        .in_car
+        .filter(|_| !session.player_is_passenger());
 
     // Prune stale or player-hijacked traffic cars from active tracking.
     state.traffic_cars.retain(|car| {
@@ -1707,8 +1527,7 @@ fn tick_traffic_cars(
             && session.arena.frame(car.frame).is_ok()
     });
 
-    // Activate pooled traffic cars onto loaded road links nearest the player/camera
-    // (`C_traffic_car::ActivateElems`, GAME 0x4ab910).
+    // Host pool placement on eligible directed roads near the player / camera.
     let pool_len = session.traffic_car_statics.v_elems_external.len();
     let can_activate = !session.traffic_car_statics.dame_slofika_vcil
         && state.traffic_cars.len() < TRAFFIC_MAX_ACTIVE_CARS
@@ -1763,6 +1582,9 @@ fn tick_traffic_cars(
                     };
                     if session.arena.frame(frame).is_err()
                         || session.gameplay_tick.vehicle_disabled(frame)
+                        || elem
+                            .car
+                            .is_some_and(|actor| session.traffic_car_hidden(actor))
                     {
                         continue;
                     }
@@ -1780,7 +1602,8 @@ fn tick_traffic_cars(
                         &to_spawn,
                         &mut state.prng_state,
                     ) else {
-                        continue;
+                        // All legal positions are occupied for this tick.
+                        break;
                     };
                     cand_cursor = (chosen.candidate_index + 1) % candidates.len();
                     let target_speed =
@@ -1807,6 +1630,9 @@ fn tick_traffic_cars(
         }
 
         for car in to_spawn {
+            if let Some(actor) = car.car_actor {
+                session.deploy_pooled_car_entry(actor)?;
+            }
             save_frame_state_once(&session.arena, &mut state.saved_frames, car.frame);
             let currently_unlinked = session
                 .arena
@@ -1844,15 +1670,31 @@ fn tick_traffic_cars(
         return Ok((0, 0));
     }
 
-    let mise01_pursuer_active =
-        session.gameplay_tick.mise01.active && session.gameplay_tick.mise01.pursuer_active;
-
-    // Snapshot current positions/headings for symmetric proximity braking.
-    let snapshots: Vec<([f32; 3], [f32; 3])> = state
+    // Keep the patrol driver's start-of-frame view. Ordinary traffic also
+    // sees the poses already committed this tick, so two approaching cars
+    // cannot both spend the same free space between their bumpers.
+    let snapshots: Vec<_> = state
         .traffic_cars
         .iter()
         .map(|car| (car.pos, car.dir))
         .collect();
+    let mut occupied: Vec<_> = state
+        .traffic_cars
+        .iter()
+        .map(|car| {
+            // A wreck still occupies its footprint but cannot claim a crossing.
+            let route = session
+                .roads
+                .network()
+                .filter(|_| !session.gameplay_tick.vehicle_disabled(car.frame));
+            ambient_traffic::Obstacle::traffic(car, route)
+        })
+        .collect();
+    let player_dir = session
+        .gameplay_tick
+        .in_car
+        .map(|_| direction_from_yaw(session.gameplay_tick.player_yaw));
+    let player = player_pos.map(|pos| ambient_traffic::Obstacle::player(pos, player_dir));
 
     let mut moved_count = 0usize;
 
@@ -1861,172 +1703,34 @@ fn tick_traffic_cars(
             car.speed_mps = 0.0;
             continue;
         }
+        let Some(braking) = session.traffic_car_brakes(car.car_actor, car.speed_mps)? else {
+            car.speed_mps = 0.0;
+            continue;
+        };
         let old_pos = car.pos;
-        let step: f32;
-
-        if idx == 0 && mise01_pursuer_active {
-            // Reserve `traffic_cars[0]` as Morello's live 3D gangster chase car
-            // during `MISE01`'s `EscapeMorello` phase. Road-graph fields
-            // (`from_id`, `to_id`, `seg_progress`, `seg_length`) remain intact
-            // so normal driving resumes seamlessly once `pursuer_active` ends.
-            let pursuer_x = flush_pc24(session.gameplay_tick.mise01.pursuer_xz[0]);
-            let pursuer_z = flush_pc24(session.gameplay_tick.mise01.pursuer_xz[1]);
-            let pursuer_yaw = wrap_angle(session.gameplay_tick.mise01.pursuer_yaw);
-            let base_y = flush_pc24(player_pos.map_or(anchor_pos[1], |p| p[1]));
-            let ground_y = query_ground_height_bounded(
+        let patrol = session.drive_patrol_car(car, idx, &snapshots, braking, dt_sec);
+        let step = if let Some(travel) = patrol {
+            travel
+        } else if let Some(net) = session.roads.network() {
+            let other_player = player.filter(|_| {
+                car.car_actor.is_none() || car.car_actor != session.gameplay_tick.in_car
+            });
+            ambient_traffic::drive(
+                car,
+                net,
                 &session.collision,
-                [pursuer_x, base_y, pursuer_z],
-                GROUND_MAX_SNAP_DELTA_M,
-            );
-            car.pos = flush_vec3([pursuer_x, ground_y, pursuer_z]);
-            car.dir = direction_from_yaw(pursuer_yaw);
-            let pursuer_mps =
-                flush_pc24((session.gameplay_tick.mise01.pursuer_speed_kmh / 3.6).max(0.0));
-            step = flush_pc24(pursuer_mps * dt_sec);
-
-            if session.arena.frame(car.frame).is_ok() {
-                save_frame_state_once(&session.arena, &mut state.saved_frames, car.frame);
-                let currently_unlinked = session
-                    .arena
-                    .links(car.frame)
-                    .ok()
-                    .is_some_and(|l| l.parent.is_none());
-                if let Some(primary) = primary_sector.filter(|_| currently_unlinked) {
-                    let _ = session.arena.link_frame(car.frame, Some(primary), 0);
-                }
-                let _ = session.arena.set_frame_on(car.frame, 1);
-            }
-        } else if let Some(travel) = session.drive_patrol_car(car, idx, &snapshots, dt_sec) {
-            // Use this same car's actor, wheel, driver and collision state.
-            step = travel;
+                &occupied,
+                idx,
+                other_player,
+                braking,
+                dt_sec,
+                &mut state.prng_state,
+            )
         } else {
-            let (my_pos, my_dir) = snapshots[idx];
-            let horiz = sanitize_direction([my_dir[0], 0.0, my_dir[2]]);
-            let fwd_x = horiz[0];
-            let fwd_z = horiz[2];
-
-            // Compute yield factor in [0.0, 1.0]: brake smoothly within 8m of
-            // the player or another traffic car ahead in the same lane.
-            let mut yield_factor = 1.0_f32;
-
-            if let Some(pp) = player_pos {
-                let dx = pp[0] - my_pos[0];
-                let dz = pp[2] - my_pos[2];
-                let dist = (dx * dx + dz * dz).sqrt();
-                if dist < TRAFFIC_YIELD_DIST_M {
-                    let ahead = dx * fwd_x + dz * fwd_z;
-                    let lateral = (dx * fwd_z - dz * fwd_x).abs();
-                    if ahead > -1.0 && lateral < TRAFFIC_LATERAL_LANE_WIDTH_M + 1.0 {
-                        let f = ((dist - TRAFFIC_STOP_PLAYER_DIST_M)
-                            / (TRAFFIC_YIELD_DIST_M - TRAFFIC_STOP_PLAYER_DIST_M))
-                            .clamp(0.0, 1.0);
-                        if f < yield_factor {
-                            yield_factor = f;
-                        }
-                    }
-                }
-            }
-
-            for (other_idx, &(other_pos, _)) in snapshots.iter().enumerate() {
-                if other_idx == idx {
-                    continue;
-                }
-                let dx = other_pos[0] - my_pos[0];
-                let dz = other_pos[2] - my_pos[2];
-                let dist = (dx * dx + dz * dz).sqrt();
-                if dist < TRAFFIC_YIELD_DIST_M {
-                    let ahead = dx * fwd_x + dz * fwd_z;
-                    let lateral = (dx * fwd_z - dz * fwd_x).abs();
-                    if ahead > 0.5 && lateral < TRAFFIC_LATERAL_LANE_WIDTH_M {
-                        let f = ((dist - TRAFFIC_STOP_CAR_DIST_M)
-                            / (TRAFFIC_YIELD_DIST_M - TRAFFIC_STOP_CAR_DIST_M))
-                            .clamp(0.0, 1.0);
-                        if f < yield_factor {
-                            yield_factor = f;
-                        }
-                    }
-                }
-            }
-
-            let desired_speed = flush_pc24(car.target_speed_mps * yield_factor);
-            let rate = if desired_speed < car.speed_mps {
-                TRAFFIC_BRAKE_DECEL_MPS2
-            } else {
-                TRAFFIC_ACCEL_MPS2
-            };
-            car.speed_mps = flush_pc24(move_toward(car.speed_mps, desired_speed, rate * dt_sec));
-
-            step = flush_pc24(car.speed_mps * dt_sec);
-
-            // Advance along the road network, transitioning across connected links/crossings.
-            if let Some(net) = session.roads.network() {
-                let mut remaining = step;
-                let mut transitions = 0usize;
-                while remaining > 0.0
-                    && car.seg_length > 1e-3
-                    && car.seg_progress + remaining >= car.seg_length
-                    && transitions < TRAFFIC_MAX_SEG_TRANSITIONS
-                {
-                    let to_end = (car.seg_length - car.seg_progress).max(0.0);
-                    remaining = (remaining - to_end).max(0.0);
-                    transitions += 1;
-
-                    let neighbors = road_next_neighbors(net, car.to_id, car.from_id);
-                    if neighbors.is_empty() {
-                        car.seg_progress = car.seg_length;
-                        car.speed_mps = 0.0;
-                        remaining = 0.0;
-                        break;
-                    }
-                    let pick = (next_prng(&mut state.prng_state) as usize) % neighbors.len();
-                    let next_id = neighbors[pick];
-                    let prev_to = car.to_id;
-                    car.from_id = prev_to;
-                    car.to_id = next_id;
-                    car.seg_progress = 0.0;
-                    if let (Some(pf), Some(pt)) = (
-                        road_point_position(net, car.from_id),
-                        road_point_position(net, car.to_id),
-                    ) {
-                        let len = dist_sq_3d(pf, pt).sqrt();
-                        car.seg_length = if len.is_finite() && len > 1e-3 {
-                            len
-                        } else {
-                            0.0
-                        };
-                        car.target_speed_mps =
-                            road_point_speed(net, car.to_id, &mut state.prng_state);
-                    } else {
-                        car.seg_length = 0.0;
-                        break;
-                    }
-                }
-
-                if car.seg_length > 1e-3 {
-                    car.seg_progress = (car.seg_progress + remaining).min(car.seg_length);
-                }
-
-                if let (Some(pf), Some(pt)) = (
-                    road_point_position(net, car.from_id),
-                    road_point_position(net, car.to_id),
-                ) {
-                    let (mut new_pos, new_dir) = compute_segment_pose(
-                        pf,
-                        pt,
-                        car.seg_progress,
-                        car.seg_length,
-                        car.lane_offset_m,
-                    );
-                    new_pos[1] = query_ground_height_bounded(
-                        &session.collision,
-                        new_pos,
-                        GROUND_MAX_SNAP_DELTA_M,
-                    );
-                    car.pos = new_pos;
-                    car.dir = new_dir;
-                }
-            }
-        }
+            car.speed_mps = 0.0;
+            0.0
+        };
+        occupied[idx].commit(car);
 
         // Apply updated transform to the car's arena frame and sync actor state.
         let car_frame = car.frame;
@@ -2077,6 +1781,9 @@ fn tick_traffic_cars(
             if let Ok(base) = loader.content.actors.world.state_mut_inner(actor) {
                 base.set_pos(new_pos);
                 base.set_dir(new_dir);
+            }
+            if let Ok(state) = loader.content.actors.world.car_mut(actor) {
+                state.set_script_speed_mps(car.speed_mps);
             }
         }
 
@@ -2329,27 +2036,46 @@ fn ensure_human_death_anim_set(
     death_set
 }
 
-fn ensure_human_passenger_anim_set(
+fn ensure_human_seated_anim_set(
     session: &mut MissionLoadSession,
     state: &mut CityTickState,
+    driver: bool,
 ) -> Option<AnimationSetKey> {
-    if state.human_passenger_anim_set.is_some() {
-        return state.human_passenger_anim_set;
+    use crate::human_anim_blender::{
+        catalog_codes_for, HumanAnimKey, HumanLocomotionKind, HumanWeaponStance,
+    };
+    let (cached, attempted, role) = if driver {
+        (
+            &mut state.human_driver_anim_set,
+            &mut state.human_driver_anim_attempted,
+            HumanLocomotionKind::CarDriver,
+        )
+    } else {
+        (
+            &mut state.human_passenger_anim_set,
+            &mut state.human_passenger_anim_attempted,
+            HumanLocomotionKind::CarPassenger,
+        )
+    };
+    if cached.is_some() {
+        return *cached;
     }
-    if state.human_passenger_anim_attempted || session.host_message_pump.mode().is_none() {
+    if *attempted || session.host_message_pump.mode().is_none() {
         return None;
     }
-    state.human_passenger_anim_attempted = true;
-    let pass_set = load_pedestrian_anim_set(session, ANIM_HUMAN_PASSENGER_PRIMARY)
-        .or_else(|| load_pedestrian_anim_set(session, ANIM_HUMAN_PASSENGER_FALLBACK))
+    *attempted = true;
+    let (primary, fallback) =
+        catalog_codes_for(HumanAnimKey::new(HumanWeaponStance::Unarmed, role));
+    let seated = load_pedestrian_anim_set(session, primary)
+        .or_else(|| load_pedestrian_anim_set(session, fallback))
         .or_else(|| load_pedestrian_anim_set(session, ANIM_HUMAN_IDLE_PRIMARY));
-    if let Some(key) = pass_set {
+    if let Some(key) = seated {
         if let Ok(owner) = session.arena.animation_sets_mut().get_mut(key) {
             owner.set_options(I3DANIMOP_LOOP);
         }
     }
-    state.human_passenger_anim_set = pass_set;
-    pass_set
+    *cached = seated;
+    seated
 }
 
 fn bind_pedestrian_loop_animation(
@@ -2496,10 +2222,19 @@ fn trigger_pedestrian_combat_reaction_inner(
         return;
     }
 
+    // A hit can precede the first city tick. Give the terminal reaction
+    // its normal model owner now, without starting other actors' idle clips.
+    let target = FrameKey(target_frame_id);
+    if defeated
+        && !state.mission_humans.iter().any(|h| h.frame == target)
+        && session.arena.model(ModelKey(target)).is_ok()
+    {
+        discover_mission_humans(session, state, Some(target));
+    }
     if let Some(human_idx) = state
         .mission_humans
         .iter()
-        .position(|human| human.frame.0 == target_frame_id)
+        .position(|human| human.frame == target)
     {
         if !defeated && state.mission_humans[human_idx].defeated {
             return;
@@ -3062,11 +2797,11 @@ fn bind_human_idle_animation(
     }
 }
 
-fn tick_mission_humans(
-    session: &mut MissionLoadSession,
+fn discover_mission_humans(
+    session: &MissionLoadSession,
     state: &mut CityTickState,
-    dt_ms: u32,
-) -> Result<usize, String> {
+    only: Option<FrameKey>,
+) {
     // Prune any mission human whose model frame is no longer live.
     state.mission_humans.retain(|human| {
         session
@@ -3074,6 +2809,7 @@ fn tick_mission_humans(
             .state(human.frame)
             .is_ok_and(|st| st.kind == FrameKind::Model)
             && session.arena.model(ModelKey(human.frame)).is_ok()
+            && resolve_live_actor_frame(session, human.actor) == Some(human.frame)
     });
 
     // Discover live mission human/enemy/player actors with `FrameKind::Model`.
@@ -3103,6 +2839,9 @@ fn tick_mission_humans(
                 let Some(frame) = resolve_live_actor_frame(session, actor) else {
                     continue;
                 };
+                if only.is_some_and(|target| target != frame) {
+                    continue;
+                }
                 if !session
                     .arena
                     .state(frame)
@@ -3127,129 +2866,54 @@ fn tick_mission_humans(
                 let is_player = base.vtable == ActorVtable::Player
                     || base.actor_type() == ACTOR_PLAYER
                     || player_actor == Some(actor);
-                let spawn_pos = session
-                    .arena
-                    .frame_world_position(frame)
-                    .ok()
-                    .filter(|&p| is_finite_vec3(p))
-                    .map(flush_vec3)
-                    .or_else(|| {
-                        let bp = base.pos();
-                        is_finite_vec3(bp).then_some(flush_vec3(bp))
-                    })
-                    .unwrap_or([0.0, 0.0, 0.0]);
-
                 discovered.push(ActiveMissionHumanState {
                     actor,
                     frame,
                     is_player,
-                    spawn_pos,
                     bound_idle_anim: false,
-                    boarded_taxi: false,
-                    defeated: false,
+                    // A script may have already killed this actor before
+                    // the first city tick. A fresh, pre-GameInit actor also
+                    // starts with alive clear, so use the death latches.
+                    defeated: base.get_dead() || world.human(actor).is_ok_and(|h| h.runtime.dead),
                     hit_anim_ms: 0,
                 });
             }
         }
     }
     state.mission_humans.extend(discovered);
+}
 
+fn tick_mission_humans(
+    session: &mut MissionLoadSession,
+    state: &mut CityTickState,
+    dt_ms: u32,
+) -> Result<usize, String> {
+    discover_mission_humans(session, state, None);
     if state.mission_humans.is_empty() {
         return Ok(0);
     }
 
-    // In `MISE01`, once Tommy boards his taxi (`phase != Mise01Phase::BoardTaxi`),
-    // seat nearby companions (Paulie & Sam within 20 m of the taxi) visibly
-    // inside the cab linked to `car_frame` with `AutoSpolStativ` passenger pose.
-    let mise01_boarded = session.gameplay_tick.mise01.active
-        && session.gameplay_tick.mise01.phase != Mise01Phase::BoardTaxi;
-    let player_car_frame = if mise01_boarded {
-        resolve_player_car_frame(session)
+    // The script vehicle owner links riders to their car and supplies the
+    // model's local seat transforms. The city owns only their animation.
+    let mut has_driver = false;
+    let mut has_passenger = false;
+    for human in state.mission_humans.iter().filter(|h| !h.is_player) {
+        match session.script_human_seat(human.actor) {
+            Some(0) => has_driver = true,
+            Some(_) => has_passenger = true,
+            None => {}
+        }
+    }
+    let driver_set = if has_driver {
+        ensure_human_seated_anim_set(session, state, true)
     } else {
-        None
+        state.human_driver_anim_set
     };
-    let passenger_set = if mise01_boarded && player_car_frame.is_some() {
-        ensure_human_passenger_anim_set(session, state)
+    let passenger_set = if has_passenger {
+        ensure_human_seated_anim_set(session, state, false)
     } else {
         state.human_passenger_anim_set
     };
-    if mise01_boarded {
-        let taxi_xz = session.gameplay_tick.mise01.taxi_xz;
-        let taxi_pos = [taxi_xz[0], 0.0, taxi_xz[1]];
-        let board_r2 = MISE01_TAXI_BOARD_RADIUS_M * MISE01_TAXI_BOARD_RADIUS_M;
-        let mut boarded_count = state
-            .mission_humans
-            .iter()
-            .filter(|h| h.boarded_taxi)
-            .count();
-        let CityTickState {
-            mission_humans,
-            saved_frames,
-            saved_ped_callback_flags,
-            prng_state,
-            ..
-        } = state;
-        for human in mission_humans.iter_mut() {
-            if human.is_player || human.boarded_taxi || human.defeated {
-                continue;
-            }
-            if dist_sq_xz(human.spawn_pos, taxi_pos) <= board_r2 {
-                save_frame_state_once(&session.arena, saved_frames, human.frame);
-                if let Some(car_frame) = player_car_frame {
-                    let seat_offset = MISE01_PASSENGER_SEAT_OFFSETS
-                        [boarded_count % MISE01_PASSENGER_SEAT_OFFSETS.len()];
-                    boarded_count += 1;
-                    let _ = session.arena.link_frame(human.frame, Some(car_frame), 0);
-                    let _ = session.arena.set_frame_on(human.frame, 1);
-                    let _ = session.arena.set_frame_position(human.frame, seat_offset);
-                    let _ = session
-                        .arena
-                        .set_frame_direction(human.frame, [0.0, 0.0, 1.0], 0.0);
-                    let _ = session.arena.update_frame(human.frame);
-                    if let Some(pass_set) = passenger_set {
-                        let model = ModelKey(human.frame);
-                        mask_unowned_callback_flags(
-                            &mut session.arena,
-                            saved_ped_callback_flags,
-                            model,
-                        );
-                        if session
-                            .arena
-                            .set_model_animation_set_host(
-                                model,
-                                Some(pass_set),
-                                0,
-                                1.0,
-                                I3DANIMOP_LOOP as i32,
-                            )
-                            .is_ok()
-                        {
-                            let duration_ms = session
-                                .arena
-                                .animation_sets()
-                                .get(pass_set)
-                                .map(|owner| owner.end_time_ms())
-                                .unwrap_or(0);
-                            if duration_ms > 0 {
-                                let stagger_ms = ((next_prng(prng_state) as usize)
-                                    % (duration_ms as usize))
-                                    as i32;
-                                let _ = session
-                                    .arena
-                                    .set_original_model_animation_time(model, 0, stagger_ms);
-                            }
-                            human.bound_idle_anim = true;
-                        }
-                    }
-                } else {
-                    let _ = session.arena.set_frame_on(human.frame, 0);
-                    let _ = session.arena.update_frame(human.frame);
-                }
-                human.boarded_taxi = true;
-            }
-        }
-    }
-
     let idle_set = ensure_human_idle_anim_set(session, state);
     let hit_set = state.human_hit_anim_set;
     let death_set = state.human_death_anim_set;
@@ -3260,12 +2924,24 @@ fn tick_mission_humans(
     let mut animated_count = 0usize;
     let CityTickState {
         mission_humans,
+        script_locomotion,
         saved_ped_callback_flags,
         prng_state,
         ..
     } = state;
 
     for human in mission_humans.iter_mut() {
+        if session
+            .gameplay_tick
+            .cutscene_host
+            .advances_model_clock(&session.arena, human.frame)
+        {
+            continue;
+        }
+        if session.script_controls_animation(human.frame) {
+            human.bound_idle_anim = false;
+            continue;
+        }
         if human.is_player && player_managed_by_gameplay {
             continue;
         }
@@ -3320,56 +2996,88 @@ fn tick_mission_humans(
             continue;
         }
 
-        if human.boarded_taxi {
-            if let Some(pass_set) = passenger_set {
-                let current_set = session
-                    .arena
-                    .original_model_driver_animation_set(model, 0)
-                    .ok()
-                    .flatten();
-                if current_set != Some(pass_set) {
-                    mask_unowned_callback_flags(
-                        &mut session.arena,
-                        saved_ped_callback_flags,
-                        model,
-                    );
-                    if session
-                        .arena
-                        .set_model_animation_set_host(
-                            model,
-                            Some(pass_set),
-                            0,
-                            1.0,
-                            I3DANIMOP_LOOP as i32,
-                        )
-                        .is_ok()
-                    {
-                        human.bound_idle_anim = true;
-                    }
-                }
+        let previous = session
+            .arena
+            .original_model_driver_animation_set(model, 0)
+            .ok()
+            .flatten();
+        // mafia-re 2a0d9f5 game/actors/C_animations.cpp:329-333,491-514.
+        // A missing file leaves the previous loop playing. Only advance
+        // a slot that still belongs to this city's animation owner.
+        let owned_loop = |cache: &crate::human_anim_blender::HumanAnimSetCache| {
+            previous.filter(|&key| {
+                human.bound_idle_anim
+                    && (Some(key) == idle_set
+                        || Some(key) == passenger_set
+                        || Some(key) == driver_set
+                        || cache.all_loaded_keys().any(|set| set == key))
+            })
+        };
+        if let Some(seat) = session.script_human_seat(human.actor) {
+            let seated = if seat == 0 { driver_set } else { passenger_set };
+            let code = if seat == 0 {
+                crate::human_actor::ANIM_AUTO_RIDIC_STATIV
+            } else {
+                crate::human_actor::ANIM_AUTO_SPOL_STATIV
+            };
+            let Some(clip) = session
+                .changed_human_clip(
+                    human.actor,
+                    human.frame,
+                    code as u32,
+                    Some(script_locomotion),
+                )?
+                .or_catalog(|| seated)
+                .or_else(|| owned_loop(script_locomotion))
+            else {
+                continue;
+            };
+            if previous != Some(clip) {
+                mask_unowned_callback_flags(&mut session.arena, saved_ped_callback_flags, model);
                 if session
                     .arena
-                    .tick_original_model_animation(model, dt_ms as i32)
-                    .unwrap_or(false)
+                    .set_model_animation_set_host(model, Some(clip), 0, 1.0, I3DANIMOP_LOOP as i32)
+                    .is_err()
                 {
-                    animated_count += 1;
+                    human.bound_idle_anim = false;
+                    continue;
                 }
+            }
+            human.bound_idle_anim = true;
+            if session
+                .arena
+                .tick_original_model_animation(model, dt_ms as i32)
+                .unwrap_or(false)
+            {
+                animated_count += 1;
             }
             continue;
         }
 
-        let Some(idle_key) = idle_set else {
+        let Some((loop_key, delta)) =
+            script_locomotion::select(session, script_locomotion, human, idle_set, dt_ms)?
+                .or_else(|| owned_loop(script_locomotion).map(|set| (set, dt_ms as i32)))
+        else {
             continue;
         };
 
+        // On exit, arrival or a pace change, only replace a pose that
+        // belongs to this city. Other scripts retain their own slot zero.
+        let switching = previous != Some(loop_key)
+            && (owned_loop(script_locomotion).is_some()
+                || previous
+                    .is_some_and(|key| Some(key) == passenger_set || Some(key) == driver_set));
+        if switching {
+            human.bound_idle_anim = false;
+        }
         if !human.bound_idle_anim
             && bind_human_idle_animation(
                 &mut session.arena,
                 saved_ped_callback_flags,
                 prng_state,
                 human.frame,
-                idle_key,
-                hit_set,
+                loop_key,
+                if switching { previous } else { hit_set },
             )
         {
             human.bound_idle_anim = true;
@@ -3381,14 +3089,14 @@ fn tick_mission_humans(
                 .original_model_driver_animation_set(model, 0)
                 .ok()
                 .flatten()
-                == Some(idle_key);
+                == Some(loop_key);
             if !still_ours {
                 human.bound_idle_anim = false;
                 continue;
             }
             if session
                 .arena
-                .tick_original_model_animation(model, dt_ms as i32)
+                .tick_original_model_animation(model, delta)
                 .unwrap_or(false)
             {
                 animated_count += 1;
@@ -3629,6 +3337,14 @@ fn tick_cutscene_human_animations_inner(
     } = state;
 
     for model in candidates {
+        if session.script_controls_animation(model.root())
+            || session
+                .gameplay_tick
+                .cutscene_host
+                .advances_model_clock(&session.arena, model.root())
+        {
+            continue;
+        }
         let chosen_idle = match (primary_idle, alt_idle) {
             (Some(p), Some(a)) => {
                 if (next_prng(prng_state) & 1) == 1 {
@@ -3654,6 +3370,19 @@ fn tick_cutscene_human_animations_inner(
     let mut animated_count = 0usize;
     let mut still_owned: Vec<ModelKey> = Vec::with_capacity(cutscene_human_models.len());
     for &model in cutscene_human_models.iter() {
+        if session
+            .gameplay_tick
+            .cutscene_host
+            .advances_model_clock(&session.arena, model.root())
+        {
+            // The outgoing idle may still be bound when playback ends.
+            // Retain its identity and recheck the set on the next city tick.
+            still_owned.push(model);
+            continue;
+        }
+        if session.script_controls_animation(model.root()) {
+            continue;
+        }
         let current_set = session
             .arena
             .original_model_driver_animation_set(model, 0)
@@ -4557,6 +4286,22 @@ mod tests {
     use crate::traffic_car_actor::driver::AiDriver;
     use crate::traffic_car_actor::TrafficCarElement;
 
+    mod ambient_traffic_tests {
+        include!("session_city_tick/ambient_traffic_tests.rs");
+    }
+
+    mod script_locomotion_tests {
+        include!("session_city_tick/script_locomotion_tests.rs");
+    }
+
+    mod script_vehicle_tests {
+        include!("session_city_tick/script_vehicle_tests.rs");
+    }
+
+    mod script_explosion {
+        include!("session_city_tick/script_explosion_tests.rs");
+    }
+
     struct TestFixture(std::path::PathBuf);
 
     impl TestFixture {
@@ -4667,6 +4412,11 @@ mod tests {
                 .copy_from_slice(&flag.to_le_bytes());
             let nbr_off = ROAD_LANE_NEIGHBOR_OFFSET + lane * ROAD_LANE_STRIDE;
             buf[nbr_off..nbr_off + 2].copy_from_slice(&nbr.to_le_bytes());
+            if nbr != ROAD_INVALID_NODE {
+                let sub = crate::road_network::ROAD_SUBLANE_COUNT_OFFSET + lane * ROAD_LANE_STRIDE;
+                buf[sub + 2] = crate::sledovacka::ROAD_LANE_TYPE_TRAFFIC;
+                buf[sub + 4..sub + 8].copy_from_slice(&(2.0 * TRAFFIC_LANE_OFFSET_M).to_le_bytes());
+            }
         }
         buf
     }
@@ -5064,9 +4814,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn pedestrian_walk_advance_and_clean_release() {
-        let fixture = TestFixture::new("pedestrian-walk");
+    fn open_pedestrian_session(tag: &str) -> (TestFixture, MissionLoadSession, SceneKey) {
+        let fixture = TestFixture::new(tag);
         fixture.write("Models/ped01.4ds", &four_ds(&[dummy_frame_bytes(b"base")]));
         // Sidewalk check.bin loop (non-rail flag 0x0001).
         let walk_nodes = [
@@ -5150,7 +4899,12 @@ mod tests {
                 .unwrap();
         }
         assert!(session.traffic_generator.tick().all_visible());
+        (fixture, session, scene)
+    }
 
+    #[test]
+    fn pedestrian_walk_advance_and_clean_release() {
+        let (_fixture, mut session, _scene) = open_pedestrian_session("pedestrian-walk");
         let mut city_state = CityTickState::default();
         let r1 = tick_city_actors(&mut session, &mut city_state, 50).unwrap();
         assert_eq!(city_state.pedestrians.len(), 2);
@@ -5715,6 +5469,9 @@ mod tests {
 
     #[test]
     fn nighttime_car_headlights_activate_and_restore_with_zero_leaks() {
+        use crate::mission_load_session::{GameTickReport, GameplayInputState};
+        use crate::session_world_fx::{build_session_dynamic_lights, GameplayTickSummary};
+
         let fixture = TestFixture::new("night-headlights");
         let nodes = [
             build_road_node([0.0, 0.0, 0.0], 11.0, &[(0x8000, 1)]),
@@ -5729,21 +5486,19 @@ mod tests {
             scene,
             2,
             Some(b"Tommy"),
-            [-60.0, 0.0, -60.0],
+            [-6.0, 0.0, 30.0],
             [0.0, 0.0, 1.0],
         );
         session.game_inline.set_player(Some(player));
 
-        // Player's car seated via `gameplay_tick.in_car`.
         let (player_car, player_car_frame) = spawn_dummy_actor(
             &mut session,
             scene,
             4,
             Some(b"YellowCab"),
-            [-60.0, 0.0, -60.0],
+            [-4.0, 0.0, 30.0],
             [0.0, 0.0, 1.0],
         );
-        session.gameplay_tick.in_car = Some(player_car);
 
         // Helper to attach an initially-off child dummy frame under a parent.
         let attach_child =
@@ -5783,41 +5538,83 @@ mod tests {
         ];
         let should_stay_off = [player_stop, brake_light, brake_billboard, stop_light];
 
-        let mut city_state = CityTickState::default();
+        let spots = |session: &MissionLoadSession, report: &GameTickReport| {
+            let summary = GameplayTickSummary::from_report(report);
+            build_session_dynamic_lights(session, &summary, 0.0)
+                .into_iter()
+                .filter(|light| light.spot_outer_cos > -1.0)
+                .map(|light| light.radius)
+                .collect::<Vec<_>>()
+        };
+        let toggle = GameplayInputState {
+            toggle_headlights: true,
+            ..Default::default()
+        };
+        let interact = GameplayInputState {
+            enter_exit_car_pressed: true,
+            ..Default::default()
+        };
 
-        // Daytime mission: headlights must stay off by default.
+        // Pressing L on foot cannot change traffic or pre-arm a parked car.
         session.game_inline.set_night_mission(false);
-        let r_day = tick_city_actors(&mut session, &mut city_state, 50).unwrap();
-        assert_eq!(r_day.traffic_cars_active, 1);
-        assert_eq!(r_day.headlights_lit, 0);
+        let r_day = session.tick_gameplay(50, &toggle).unwrap();
+        assert!(!r_day.in_car);
+        assert_eq!(r_day.city_tick.traffic_cars_active, 1);
+        assert_eq!(r_day.city_tick.headlights_lit, 0);
+        assert!(spots(&session, &r_day).is_empty());
+        assert!(session
+            .gameplay_tick
+            .city_tick
+            .headlights_override
+            .is_none());
         for &f in should_light.iter().chain(should_stay_off.iter()) {
             assert!(!session.arena.graph.frame_is_on(f).unwrap());
         }
 
-        // Interactive headlights override ON during daytime lights headlights cleanly.
-        city_state.headlights_override = Some(true);
-        let r_override_on = tick_city_actors(&mut session, &mut city_state, 50).unwrap();
-        assert_eq!(r_override_on.headlights_lit, should_light.len());
+        // The driver can light only this car during daytime.
+        assert!(session.tick_gameplay(50, &interact).unwrap().in_car);
+        assert_eq!(session.player_driven_car(), Some(player_car));
+        assert!(!session.headlights_active());
+        let r_override_on = session.tick_gameplay(50, &toggle).unwrap();
+        assert_eq!(r_override_on.city_tick.headlights_lit, 1);
+        assert_eq!(spots(&session, &r_override_on), [34.0, 34.0]);
         for &f in &should_light {
-            assert!(session.arena.graph.frame_is_on(f).unwrap());
+            assert_eq!(
+                session.arena.graph.frame_is_on(f).unwrap(),
+                f == player_headlight
+            );
         }
         for &f in &should_stay_off {
             assert!(!session.arena.graph.frame_is_on(f).unwrap());
         }
 
         // Interactive headlights override OFF restores original OFF state cleanly.
-        city_state.headlights_override = Some(false);
-        let r_override_off = tick_city_actors(&mut session, &mut city_state, 50).unwrap();
-        assert_eq!(r_override_off.headlights_lit, 0);
+        let r_override_off = session.tick_gameplay(50, &toggle).unwrap();
+        assert_eq!(r_override_off.city_tick.headlights_lit, 0);
+        assert!(spots(&session, &r_override_off).is_empty());
         for &f in should_light.iter().chain(should_stay_off.iter()) {
             assert!(!session.arena.graph.frame_is_on(f).unwrap());
         }
-        city_state.headlights_override = None;
 
-        // Nighttime mission (`MISE01`): headlights/taillights/glows light up, brakes stay off.
+        // The same switch cannot extinguish nearby traffic at night.
         session.game_inline.set_night_mission(true);
-        let r_night = tick_city_actors(&mut session, &mut city_state, 50).unwrap();
-        assert_eq!(r_night.headlights_lit, should_light.len());
+        let traffic_only = session
+            .tick_gameplay(50, &GameplayInputState::default())
+            .unwrap();
+        assert_eq!(
+            traffic_only.city_tick.headlights_lit,
+            should_light.len() - 1
+        );
+        assert_eq!(spots(&session, &traffic_only), [22.0]);
+        for &f in &should_light {
+            assert_eq!(
+                session.arena.graph.frame_is_on(f).unwrap(),
+                f != player_headlight
+            );
+        }
+        let r_night = session.tick_gameplay(50, &toggle).unwrap();
+        assert_eq!(r_night.city_tick.headlights_lit, should_light.len());
+        assert_eq!(spots(&session, &r_night), [34.0, 34.0, 22.0]);
         for &f in &should_light {
             assert!(
                 session.arena.graph.frame_is_on(f).unwrap(),
@@ -5831,9 +5628,23 @@ mod tests {
             );
         }
 
+        let parked = session.tick_gameplay(50, &interact).unwrap();
+        assert!(!parked.in_car);
+        assert!(session
+            .gameplay_tick
+            .city_tick
+            .headlights_override
+            .is_none());
+        assert!(!session.arena.graph.frame_is_on(player_headlight).unwrap());
+        assert_eq!(spots(&session, &parked), [22.0]);
+        let back_in = session.tick_gameplay(50, &interact).unwrap();
+        assert_eq!(back_in.city_tick.headlights_lit, should_light.len());
+        assert!(session.headlights_active());
+        assert!(session.arena.graph.frame_is_on(player_headlight).unwrap());
+
         // Clean release restores original off state & parent links with zero leaks.
-        release_city_tick_state(&mut session, &mut city_state);
-        assert_eq!(city_state, CityTickState::default());
+        session.release_gameplay_tick_host().unwrap();
+        assert_eq!(session.gameplay_tick.city_tick, CityTickState::default());
         for &f in should_light.iter().chain(should_stay_off.iter()) {
             assert!(
                 !session.arena.graph.frame_is_on(f).unwrap(),
@@ -5849,7 +5660,6 @@ mod tests {
             Some(player_car_frame)
         );
 
-        session.gameplay_tick.in_car = None;
         session.discard_terminal().unwrap();
         assert_eq!(
             session.owned_counts().unwrap(),
@@ -5911,213 +5721,6 @@ mod tests {
         base.set_pos(pos);
         base.set_dir([0.0, 0.0, 1.0]);
         (actor, model)
-    }
-
-    #[test]
-    fn mission_humans_play_breath_idle_board_mise01_taxi_and_release_zero_leaks() {
-        let fixture = TestFixture::new("mission-humans-idle");
-        fixture.write("Models/paulie.4ds", &four_ds(&[dummy_frame_bytes(b"base")]));
-        fixture.write("Anims/breath01a.5ds", &synthetic_5ds(b"base"));
-        fixture.write("Anims/AutoSpolStativ.5ds", &synthetic_5ds(b"base"));
-
-        let (mut session, scene, _cam) = open_city_test_session(&fixture);
-        session
-            .select_host_message_pump(HostMessagePumpMode::NoWindow)
-            .unwrap();
-        let primary = session.arena.scene_primary_sector(scene).unwrap().frame();
-
-        let (tommy, tommy_model) = spawn_model_actor(
-            &mut session,
-            scene,
-            2,
-            b"Tommy",
-            b"paulie.i3d",
-            [12.0, 0.0, 10.0],
-        );
-        session.game_inline.set_player(Some(tommy));
-
-        let (_paulie, paulie_model) = spawn_model_actor(
-            &mut session,
-            scene,
-            27,
-            b"Paulie",
-            b"paulie.i3d",
-            [14.0, 0.0, 12.0],
-        );
-        let (_sam, sam_model) = spawn_model_actor(
-            &mut session,
-            scene,
-            27,
-            b"Sam",
-            b"paulie.i3d",
-            [8.0, 0.0, 15.0],
-        );
-        let (_far_npc, far_npc_model) = spawn_model_actor(
-            &mut session,
-            scene,
-            27,
-            b"FarGuard",
-            b"paulie.i3d",
-            [60.0, 0.0, 60.0],
-        );
-        let (taxi_actor, taxi_frame) = spawn_dummy_actor(
-            &mut session,
-            scene,
-            4,
-            Some(b"YellowCab"),
-            [10.0, 0.0, 10.0],
-            [0.0, 0.0, 1.0],
-        );
-
-        // Plant unowned callback flags on Paulie's bone child to verify masking & restoration.
-        let paulie_bone = session.arena.model(paulie_model).unwrap().frames[0];
-        session
-            .arena
-            .graph
-            .change_flags(paulie_bone, 0, UNOWNED_ANIM_CALLBACK_FLAGS)
-            .unwrap();
-
-        // Activate MISE01 in BoardTaxi phase at taxi_xz = [10.0, 10.0].
-        session.enable_mise01_mission("mise01", [10.0, 0.0, 10.0], 0.0);
-        assert_eq!(session.gameplay_tick.mise01.phase, Mise01Phase::BoardTaxi);
-
-        let mut city_state = CityTickState::default();
-        let r1 = tick_city_actors(&mut session, &mut city_state, 50).unwrap();
-        assert_eq!(r1.mission_humans_animated, 4);
-        assert!(city_state.human_idle_anim_attempted);
-        assert!(city_state.human_idle_anim_set.is_some());
-        assert_eq!(city_state.mission_humans.len(), 4);
-
-        // Callback flags masked off during playback.
-        assert_eq!(
-            session.arena.state(paulie_bone).unwrap().flags & UNOWNED_ANIM_CALLBACK_FLAGS,
-            0
-        );
-
-        // Paulie and Sam remain visible while waiting to board.
-        assert!(session
-            .arena
-            .graph
-            .frame_is_on(paulie_model.root())
-            .unwrap());
-        assert!(session.arena.graph.frame_is_on(sam_model.root()).unwrap());
-        assert!(session
-            .arena
-            .graph
-            .frame_is_on(far_npc_model.root())
-            .unwrap());
-
-        let t_paulie_1 = session
-            .arena
-            .original_model_animation_time(paulie_model, 0)
-            .unwrap();
-        let t_sam_1 = session
-            .arena
-            .original_model_animation_time(sam_model, 0)
-            .unwrap();
-        assert_ne!(
-            t_paulie_1, t_sam_1,
-            "mission humans should have staggered idle phases"
-        );
-
-        // Tommy boards his taxi -> MISE01 transitions to EscapeMorello.
-        session.gameplay_tick.in_car = Some(taxi_actor);
-        session.gameplay_tick.mise01.phase = Mise01Phase::EscapeMorello;
-
-        let r2 = tick_city_actors(&mut session, &mut city_state, 50).unwrap();
-        // Paulie & Sam (within 20 m of taxi) stay visible, linked inside the cab in
-        // passenger seats playing `AutoSpolStativ`; Tommy is in_car; FarGuard idles.
-        assert_eq!(r2.mission_humans_animated, 3);
-        let pass_set = city_state
-            .human_passenger_anim_set
-            .expect("AutoSpolStativ passenger anim set should be loaded");
-        assert!(session
-            .arena
-            .graph
-            .frame_is_on(paulie_model.root())
-            .unwrap());
-        assert!(session.arena.graph.frame_is_on(sam_model.root()).unwrap());
-        assert!(session
-            .arena
-            .graph
-            .frame_is_on(far_npc_model.root())
-            .unwrap());
-        assert_eq!(
-            session.arena.links(paulie_model.root()).unwrap().parent,
-            Some(taxi_frame)
-        );
-        assert_eq!(
-            session.arena.links(sam_model.root()).unwrap().parent,
-            Some(taxi_frame)
-        );
-        let paulie_local = session
-            .arena
-            .frame_local_position(paulie_model.root())
-            .unwrap();
-        let sam_local = session
-            .arena
-            .frame_local_position(sam_model.root())
-            .unwrap();
-        assert!(
-            dist_sq_3d(paulie_local, [-0.42, 0.25, -0.50]) < 1e-4,
-            "Paulie should sit in left passenger seat: {paulie_local:?}"
-        );
-        assert!(
-            dist_sq_3d(sam_local, [0.42, 0.25, -0.50]) < 1e-4,
-            "Sam should sit in right passenger seat: {sam_local:?}"
-        );
-        assert_eq!(
-            session
-                .arena
-                .original_model_driver_animation_set(paulie_model, 0)
-                .unwrap(),
-            Some(pass_set)
-        );
-        assert_eq!(
-            session
-                .arena
-                .original_model_driver_animation_set(sam_model, 0)
-                .unwrap(),
-            Some(pass_set)
-        );
-
-        // Clean release restores original parents, visibility, callback flags, and unbinds all animations.
-        release_city_tick_state(&mut session, &mut city_state);
-        assert_eq!(city_state, CityTickState::default());
-        assert!(session
-            .arena
-            .graph
-            .frame_is_on(paulie_model.root())
-            .unwrap());
-        assert!(session.arena.graph.frame_is_on(sam_model.root()).unwrap());
-        assert_eq!(
-            session.arena.links(paulie_model.root()).unwrap().parent,
-            Some(primary)
-        );
-        assert_eq!(
-            session.arena.links(sam_model.root()).unwrap().parent,
-            Some(primary)
-        );
-        assert_eq!(
-            session.arena.state(paulie_bone).unwrap().flags & UNOWNED_ANIM_CALLBACK_FLAGS,
-            UNOWNED_ANIM_CALLBACK_FLAGS
-        );
-        for m in [tommy_model, paulie_model, sam_model, far_npc_model] {
-            assert_eq!(
-                session
-                    .arena
-                    .original_model_driver_animation_set(m, 0)
-                    .unwrap(),
-                None
-            );
-        }
-
-        session.gameplay_tick.in_car = None;
-        session.discard_terminal().unwrap();
-        assert_eq!(
-            session.owned_counts().unwrap(),
-            MissionOwnedCounts::default()
-        );
     }
 
     #[test]
@@ -6711,100 +6314,6 @@ mod tests {
                 .unwrap(),
             None
         );
-
-        session.discard_terminal().unwrap();
-        assert_eq!(
-            session.owned_counts().unwrap(),
-            MissionOwnedCounts::default()
-        );
-    }
-
-    #[test]
-    fn mise01_pursuer_chase_car_tracks_pursuer_xz_resumes_traffic_and_cleans_up_zero_leaks() {
-        let fixture = TestFixture::new("mise01-pursuer-chase-car");
-        let nodes = [
-            build_road_node([0.0, 0.0, 0.0], 12.0, &[(0x8000, 1)]),
-            build_road_node([0.0, 0.0, 100.0], 12.0, &[(0x8000, 0)]),
-        ];
-        let links = [build_road_link([0.0, 0.0, 50.0], 12.0, 0, 1)];
-        fixture.write("missions/mise01/road.bin", &build_road_bin(&nodes, &links));
-
-        let (mut session, scene, _cam) = open_city_test_session(&fixture);
-        let (player_actor, _player_frame) = spawn_dummy_actor(
-            &mut session,
-            scene,
-            2,
-            Some(b"Tommy"),
-            [25.0, 3.25, 40.0],
-            [0.0, 0.0, 1.0],
-        );
-        session.game_inline.set_player(Some(player_actor));
-
-        let (_car0, chase_frame, _) = attach_pooled_traffic_car(&mut session, scene, true);
-        let (_car1, other_frame, _) = attach_pooled_traffic_car(&mut session, scene, false);
-
-        // Start with normal traffic driving so both cars enter the road pool.
-        let mut city_state = CityTickState::default();
-        tick_city_actors(&mut session, &mut city_state, 16).unwrap();
-        assert_eq!(city_state.traffic_cars.len(), 2);
-        assert_eq!(city_state.traffic_cars[0].frame, chase_frame);
-
-        // Hide chase_frame temporarily to verify pursuer tick re-enables it cleanly.
-        session.arena.set_frame_on(chase_frame, 0).unwrap();
-        assert!(!session.arena.graph.frame_is_on(chase_frame).unwrap());
-
-        // Activate MISE01 EscapeMorello with live pursuer coordinates & yaw.
-        session.enable_mise01_mission("mise01", [25.0, 3.25, 40.0], 0.0);
-        session.gameplay_tick.mise01.phase = Mise01Phase::EscapeMorello;
-        session.gameplay_tick.mise01.pursuer_active = true;
-        session.gameplay_tick.mise01.pursuer_xz = [18.5, 14.0];
-        session.gameplay_tick.mise01.pursuer_yaw = PI * 0.25;
-        session.gameplay_tick.mise01.pursuer_speed_kmh = 36.0;
-
-        let rep = tick_city_actors(&mut session, &mut city_state, 50).unwrap();
-        assert_eq!(rep.traffic_cars_active, 2);
-        assert!(session.arena.graph.frame_is_on(chase_frame).unwrap());
-
-        let chase_pos = session.arena.frame_world_position(chase_frame).unwrap();
-        assert!(
-            (chase_pos[0] - 18.5).abs() < 1e-3
-                && (chase_pos[1] - 3.25).abs() < 1e-3
-                && (chase_pos[2] - 14.0).abs() < 1e-3,
-            "chase car frame must sit at [pursuer_xz[0], player_y, pursuer_xz[1]]: got {chase_pos:?}"
-        );
-        let expected_dir = direction_from_yaw(PI * 0.25);
-        assert!(
-            (city_state.traffic_cars[0].dir[0] - expected_dir[0]).abs() < 1e-3
-                && (city_state.traffic_cars[0].dir[2] - expected_dir[2]).abs() < 1e-3,
-            "chase car dir must match pursuer_yaw: got {:?}, expected {expected_dir:?}",
-            city_state.traffic_cars[0].dir
-        );
-
-        // Move pursuer further along chase and verify frame follows.
-        session.gameplay_tick.mise01.pursuer_xz = [22.0, 20.0];
-        tick_city_actors(&mut session, &mut city_state, 50).unwrap();
-        let chase_pos_2 = session.arena.frame_world_position(chase_frame).unwrap();
-        assert!(
-            (chase_pos_2[0] - 22.0).abs() < 1e-3 && (chase_pos_2[2] - 20.0).abs() < 1e-3,
-            "chase car frame must track updated pursuer_xz: got {chase_pos_2:?}"
-        );
-
-        // Once pursuer_active becomes false, traffic_cars[0] seamlessly resumes road-graph driving.
-        session.gameplay_tick.mise01.pursuer_active = false;
-        let seg_before = city_state.traffic_cars[0].seg_progress;
-        for _ in 0..5 {
-            tick_city_actors(&mut session, &mut city_state, 50).unwrap();
-        }
-        assert!(
-            city_state.traffic_cars[0].seg_progress > seg_before,
-            "chase car must resume normal road-graph driving after pursuer_active becomes false"
-        );
-
-        // Clean release restores original off state & parent links with zero leaks.
-        release_city_tick_state(&mut session, &mut city_state);
-        assert_eq!(city_state, CityTickState::default());
-        assert!(!session.arena.graph.frame_is_on(chase_frame).unwrap());
-        assert!(!session.arena.graph.frame_is_on(other_frame).unwrap());
 
         session.discard_terminal().unwrap();
         assert_eq!(

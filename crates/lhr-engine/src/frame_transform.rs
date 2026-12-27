@@ -4215,6 +4215,34 @@ impl I3dFrameGraph {
         self.update_matrix(key)?;
         Ok(self.state(key)?.local)
     }
+    /// Host presentation can run after SetPos but before the owner's next
+    /// Update. Refresh only the affected path, without consuming pending
+    /// updates or running unrelated child callbacks. A moved ancestor can
+    /// already have a valid world matrix after a separate read.
+    pub(crate) fn presentation_world_matrix(
+        &mut self,
+        key: FrameKey,
+    ) -> Result<SMatrix, FrameError> {
+        self.world_path.clear();
+        let mut current = key;
+        let mut affected = 0;
+        while let Some(parent) = self.links(current)?.parent {
+            if self.world_path.len() == self.nodes.len() {
+                return Err(FrameError::Cycle);
+            }
+            self.world_path.push(current);
+            if frame_needs_update(self.state(parent)?.flags) {
+                affected = self.world_path.len();
+            }
+            current = parent;
+        }
+        for index in 0..affected {
+            let child = self.world_path[index];
+            // Invalidate only the world matrix and world-space bounds.
+            self.node_mut(child)?.state.flags &= !(0x20 | 0x100);
+        }
+        self.world_matrix(key)
+    }
     /// Observed inline guard. A valid cache skips the exported procedure entirely.
     pub fn world_matrix(&mut self, key: FrameKey) -> Result<SMatrix, FrameError> {
         if self.state(key)?.flags & 0x20 == 0 {

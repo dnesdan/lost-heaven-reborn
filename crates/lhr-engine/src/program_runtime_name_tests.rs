@@ -89,13 +89,14 @@ fn cleanup(program: &mut CProgram, backend: &mut Probe) {
 }
 
 #[test]
-fn actual_compiler_owns_all_three_named_payloads_and_preserves_source() {
+fn actual_compiler_owns_all_named_payloads_and_preserves_source() {
     let mut backend = Probe::default();
-    let source = b"findframe 0,\"frame_A\"\nfindactor -2,\"Person\"\nrecaddactor 3,\"record\"";
+    let source = b"findframe 0,\"frame_A\"\nfindactor -2,\"Person\"\nrecaddactor 3,\"record\"\n\
+                   fuckingbox_add -5,\"parcel\"\nfuckingbox_add_dest -5,\"shelf\"";
     let mut p = program(source, &mut backend);
     let before = p.source().unwrap().bytes.clone();
     let progress = p.init_fresh_runtime(&mut backend).unwrap();
-    assert_eq!((progress.accepted, progress.errors), (3, 0));
+    assert_eq!((progress.accepted, progress.errors), (5, 0));
     assert_eq!(p.source().unwrap().bytes, before);
     assert!(p.runtime().unwrap().working_source.is_none());
     assert_eq!(p.runtime().unwrap().fields.last_pc, 123);
@@ -103,6 +104,8 @@ fn actual_compiler_owns_all_three_named_payloads_and_preserves_source() {
         (0, 13, 0, b"frame_A".as_slice()),
         (1, 18, -2, b"Person".as_slice()),
         (2, 43, 3, b"record".as_slice()),
+        (3, 153, -5, b"parcel".as_slice()),
+        (4, 155, -5, b"shelf".as_slice()),
     ] {
         assert_eq!(
             p.runtime().unwrap().instructions.active()[index].opcode,
@@ -125,10 +128,43 @@ fn actual_compiler_owns_all_three_named_payloads_and_preserves_source() {
             .iter()
             .filter(|&&e| e == RuntimeEffect::AllocateName)
             .count(),
-        3
+        5
     );
     assert!(!backend.events.contains(&RuntimeEffect::AllocateScalar));
     cleanup(&mut p, &mut backend);
+    for opcode in [153, 155] {
+        assert!(backend.events.contains(&RuntimeEffect::ReleaseName(opcode)));
+    }
+}
+
+#[test]
+fn box_commands_require_a_live_owner_after_the_register_guards() {
+    for instruction in [
+        "fuckingbox_add -1,\"parcel\"",
+        "fuckingbox_recompile",
+        "fuckingbox_add_dest -1,\"target\"",
+        "fuckingbox_getnumbox -1,0",
+        "fuckingbox_getnumdest -1,0",
+        "fuckingbox_move -1",
+    ] {
+        let mut backend = Probe::default();
+        let source = format!(
+            "commandblock 1\ndim_flt 1\nfuckingbox_getnumbox 0,-1\n\
+             fuckingbox_getnumdest 0,1\n{instruction}\ncommandblock 0"
+        );
+        let mut p = program(source.as_bytes(), &mut backend);
+        assert_eq!(p.init_fresh_runtime(&mut backend).unwrap().accepted, 6);
+        let result = p.call_owned_process(1, &mut DispatchBudget::new(8).unwrap(), &mut backend);
+        assert_eq!(
+            result,
+            Err(RuntimeError::Scheduler(
+                "Backend(Domain(\"script box world unavailable\"))".into()
+            ))
+        );
+        assert_eq!(p.runtime().unwrap().fields.program_counter(), 4);
+        assert_eq!(p.runtime().unwrap().stage, RuntimeStage::ProcessInterrupted);
+        cleanup(&mut p, &mut backend);
+    }
 }
 
 #[test]

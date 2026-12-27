@@ -594,6 +594,18 @@ impl<'a> WebPathView<'a> {
     /// nodes with `d < min_dist_sq`); passing `-1.0` (or `<= 0.0`) disables
     /// the minimum-distance filter.
     pub fn get_near_node(&self, pos: [f32; 3], radius: f32, flags: u16) -> Result<i32, String> {
+        self.get_near_node_excluding(pos, radius, flags, &[])
+    }
+
+    /// Exclusions act like temporary WEBF_BLOCKED bits for a single search.
+    /// Preserve the live web, both scan directions and the native tie order.
+    pub(crate) fn get_near_node_excluding(
+        &self,
+        pos: [f32; 3],
+        radius: f32,
+        flags: u16,
+        excluded: &[usize],
+    ) -> Result<i32, String> {
         let mut min_dist_sq = radius;
         if min_dist_sq > 0.0_f32 {
             min_dist_sq = min_dist_sq * min_dist_sq + 0.001_f32;
@@ -632,7 +644,7 @@ impl<'a> WebPathView<'a> {
         for idx in (0..=start).rev() {
             let n = read_node(idx)?;
             let nflags = n.flags();
-            if (nflags & flags) == 0 || (nflags & WEBF_BLOCKED) != 0 {
+            if (nflags & flags) == 0 || (nflags & WEBF_BLOCKED) != 0 || excluded.contains(&idx) {
                 continue;
             }
             let npos = n.pos();
@@ -655,7 +667,7 @@ impl<'a> WebPathView<'a> {
         for j in (start + 1)..(num_nodes as usize) {
             let n = read_node(j)?;
             let nflags = n.flags();
-            if (nflags & flags) == 0 || (nflags & WEBF_BLOCKED) != 0 {
+            if (nflags & flags) == 0 || (nflags & WEBF_BLOCKED) != 0 || excluded.contains(&j) {
                 continue;
             }
             let npos = n.pos();
@@ -708,6 +720,11 @@ impl WebPathNodeView<'_> {
     /// `FindNodeID` compares.
     pub fn id(&self) -> u16 {
         u16::from_le_bytes(self.bytes[0xe..0x10].try_into().unwrap())
+    }
+    /// The low word of the width dword is unsigned centimetres.
+    /// mafia-re 2a0d9f5 game/ai/pathweb.h:119-125,169-172, Game.exe RVA 0x101b3e.
+    pub fn width_meters(&self) -> f32 {
+        f32::from(u16::from_le_bytes([self.bytes[0x10], self.bytes[0x11]])) * 0.01
     }
     /// Packed navigation flags, without assigning meanings to unknown bits.
     pub fn flags(&self) -> u16 {

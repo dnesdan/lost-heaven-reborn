@@ -134,6 +134,13 @@ pub struct DabingFaceId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DabingSpeakerId(pub u32);
 
+/// One-shot PCM in the gameplay bridge has a cursor, but no scene SoundId.
+#[derive(Clone, Copy)]
+pub(crate) struct SpeechClock {
+    pub(crate) channel: usize,
+    pub(crate) position_ms: Option<u32>,
+}
+
 /// Host face-weight sink (the original `I3D_visual::SetWeight`).
 pub trait DabingFaceSink {
     fn set_face_weight(&mut self, face: DabingFaceId, region: u32, level: u32, weight: f32);
@@ -355,6 +362,15 @@ impl DabingOwner {
         NUM_DABING_CHANELS - 1
     }
 
+    /// Keep a recorder's channel when possible. A scene sound or another
+    /// speaker already using that number keeps its own clock and resources.
+    pub(crate) fn bridge_channel(&self, preferred: Option<usize>) -> Option<usize> {
+        let free = |slot: &DabingChannel| slot.state == DABING_STATE_FREE && slot.sound.is_none();
+        preferred
+            .filter(|&index| self.channels.get(index).is_some_and(free))
+            .or_else(|| self.channels.iter().rposition(free))
+    }
+
     /// `DabingSetHuman` marker (Game 0x5f4cd0, stub in
     /// mafia-re `game/ui/g_dabing.cpp:56-59`): records the speaker slot only.
     /// Face/sound linkage that the original derives from `C_human` is
@@ -505,6 +521,16 @@ impl DabingOwner {
         faces: &mut impl DabingFaceSink,
         elapsed_ms: u32,
     ) {
+        self.tick_with_speech(audio, faces, elapsed_ms, None);
+    }
+
+    pub(crate) fn tick_with_speech(
+        &mut self,
+        audio: &impl DabingAudioProbe,
+        faces: &mut impl DabingFaceSink,
+        elapsed_ms: u32,
+        speech: Option<SpeechClock>,
+    ) {
         for index in 0..NUM_DABING_CHANELS {
             // Borrow scope discipline: query audio first (immutable owner
             // view), then mutate the channel, mirroring the original's
@@ -516,12 +542,25 @@ impl DabingOwner {
             if state == DABING_STATE_FREE {
                 continue;
             }
-            if !has_sound {
+            let bridge = speech.filter(|clock| clock.channel == index && !has_sound);
+            if !has_sound && bridge.is_none() {
                 let channel = &mut self.channels[index];
                 channel.time_ms = channel.time_ms.wrapping_add(elapsed_ms);
             }
             if state == DABING_STATE_SPEAKING {
-                self.tick_speaking_clock(audio, index, elapsed_ms);
+                // mafia-re 2a0d9f5 game/ui/g_dabing.cpp:485-508. Game RVA
+                // 0x1f5dd0, checked against REA. The bridge never loops.
+                if let Some(clock) = bridge {
+                    let channel = &mut self.channels[index];
+                    if let Some(position) = clock.position_ms {
+                        channel.time_ms = position;
+                    } else {
+                        channel.fade_ms = DABING_FADE_TIME_MS;
+                        channel.state = DABING_STATE_FADING;
+                    }
+                } else {
+                    self.tick_speaking_clock(audio, index, elapsed_ms);
+                }
             }
             let state = self.channels[index].state;
             match state {
@@ -559,6 +598,19 @@ impl DabingOwner {
         }
 
         Self::tick_morphs(faces, &mut self.morphs, elapsed_ms);
+    }
+
+    pub(crate) fn release_bridge_channel(&mut self, index: usize, faces: &mut impl DabingFaceSink) {
+        if let Some(channel) = self.channels.get_mut(index) {
+            if channel.sound.is_none() && channel.state != DABING_STATE_SCENE_SOUND {
+                // mafia-re 2a0d9f5 game/ui/g_dabing.cpp:192-224. Invalidation
+                // restores just this speaker, including the neutral base level.
+                if let Some(face) = channel.face {
+                    dabing_reset_face_weights(faces, face);
+                }
+                channel.clear();
+            }
+        }
     }
 
     /// Speaking clock for channels with/without a voice

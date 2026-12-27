@@ -1,24 +1,30 @@
-//! Live DX12 interactive gameplay host and scripted headless gameplay capture
-//! harness over [`MissionLoadSession`].
-//!
-//! Provides two flagship host entry points over the real session owners:
-//! - [`run_scripted_gameplay_capture`]: boots `MISE01` or `freeride` with
-//!   color-key alpha cutouts, pre-streams nearest city `cache.bin` blocks,
-//!   executes deterministic 16 ms `tick_gameplay` steps for a [`ScriptedAction`],
-//!   renders one or more DX12 GPU screenshots with live HUD compositing, and
-//!   verifies zero resource leaks after terminal disposal.
-//! - [`run_interactive_gameplay_window`]: opens a `1280x720` `winit`/`wgpu`
-//!   DX12 window and runs a live 60 FPS interactive gameplay loop (`WASD`,
-//!   `Shift`/`Space`, `E`, arrows, `C`, `F12` screenshot with HUD, `Esc` exit)
-//!   with incremental GPU draw synchronization and zero-leak disposal on exit.
+//! Interactive gameplay and scripted capture share MissionLoadSession,
+//! its fixed 16 ms ticks, audio bridge, streamed world, HUD and disposal.
+//! The window handles keyboard and mouse input, script menus, scene
+//! changes and retries. F12 captures the current frame with its HUD.
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+#[path = "live_gameplay_host/campaign_tests.rs"]
+mod campaign_tests;
+#[path = "live_gameplay_host/first_mission_capture.rs"]
+mod first_mission_capture;
+#[path = "live_gameplay_host/playback.rs"]
+mod playback;
 #[path = "live_gameplay_host/race_capture.rs"]
 mod race_capture;
+#[path = "live_gameplay_host/script_menu.rs"]
+mod script_menu;
 #[path = "session_visual_environment.rs"]
 pub(crate) mod session_visual_environment;
+#[cfg(all(test, target_os = "windows"))]
+#[path = "live_gameplay_host/window_tests.rs"]
+mod window_tests;
 
 use self::session_visual_environment::apply_session_visual_environment;
+use lhr_engine::binary_savegame::profile::ProfileProgress;
+#[cfg(test)]
+use lhr_engine::load_save_ui::{ProfileFileHead, PROFILE_MAGIC, PROFILE_VERSION};
 use lhr_engine::{
     car_database::CarDatabase,
     cutscene_camera::CutsceneTimelineState,
@@ -26,46 +32,40 @@ use lhr_engine::{
     game_camera_projection::GameCameraProjection,
     game_init_order::{InitStep, PresentedFrame},
     game_loadsave_controls::profile_bindings_after_load_save_init,
-    game_loadsave_lifecycle::{FreerideState, ProfileFileIntake},
+    game_loadsave_lifecycle::{FreerideProfile, FreerideState, ProfileFileIntake},
     game_options::GameOptions,
     host_message_pump::HostMessagePumpMode,
     host_scene_adapters::InspectionScreen,
     indicators::IndicatorsState,
-    load_save_ui::{
-        GStream, ProfileFileHead, SaveGameFileHead, SaveGameInfo, FREERIDE_EXTREME, PROFILE_MAGIC,
-        PROFILE_NAME_LENGTH, PROFILE_VERSION, SAVEGAME_MAGIC, SAVEGAME_VERSION,
-    },
+    load_save_ui::{GStream, SaveGameFileHead, SaveGameInfo, SAVEGAME_MAGIC, SAVEGAME_VERSION},
     load_scene_callback::{LoadingScreenDevice, LoadingScreenFrame},
     loading_surface::LoadingSwapchain,
     mafia_hud_assets::MafiaHudAssets,
     mise01_mission::{Mise01MissionState, Mise01Phase},
     mission_load_session::{
         FreerideAttempt, FreeridePresentation, FreerideRequest, FreerideResult, FreerideRunError,
-        FreerideStep, GameTickReport, GameplayInputState, MissionLoadSession, MissionOwnedCounts,
-        FREERIDE_MISSION,
+        FreerideStep, GameTickReport, GameplayInputState, MissionDestination, MissionLoadSession,
+        MissionOwnedCounts, MissionTransition, FREERIDE_MISSION,
     },
     mission_new_game_order::{NewMissionAttempt, NewMissionRequest, NewMissionResult},
     model_loading::{ModelArena, ModelError},
     native_precision::Pc24PrecisionState,
     runtime_audio::DeviceAudioOutput,
-    save_profile::{self, GameSaveProfile, SAVE_PROFILE_VERSION},
+    save_profile::{self, GameSaveProfile, ACTIVE_PROFILE_FILE, SAVE_PROFILE_VERSION},
     scene_ownership::SceneKey,
     scene_projection::SceneRenderBackend,
     scene_render::SceneSnapshotSequence,
-    session_cutscene_host::{
-        auto_discover_rep_for_mission, CutsceneCameraPose as HostCutsceneCameraPose,
-        SessionCutsceneHost,
-    },
+    session_cutscene_host::CutsceneCameraPose as HostCutsceneCameraPose,
     session_hud_overlay::{
         build_hud_overlay_mesh, build_hud_overlay_texture_with_assets,
         composite_hud_on_png_with_assets, load_localized_text_db, project_world_fx_with_camera,
         telemetry_from_session_with_text, CarcyclopediaHudCard, HudTextLookup, LiveHudTelemetry,
-        PauseMenuOverlay, RadarBlip, RadarBlipKind,
+        PauseMenuOverlay,
     },
     session_input::KeyboardMouseInput,
     session_vehicle_audio_bridge::{
         mafia_music, release_gameplay_audio_bridge, select_authentic_gameplay_sound_paths,
-        sync_gameplay_audio, AudioCueInput, GameplayAudioBridge,
+        sync_gameplay_audio, GameplayAudioBridge,
     },
     session_world_fx,
 };
@@ -872,14 +872,27 @@ fn scene_camera_from_cutscene_pose(
 
 fn resolve_scene_camera_for_snapshot(
     boot_camera: Option<&SceneCameraPose>,
-    cutscene: Option<&CutsceneTimelineState>,
-    cutscene_host: Option<&SessionCutsceneHost>,
+    session: &MissionLoadSession,
     snapshot: &mut lhr_engine::scene_render::CanonicalSceneSnapshot,
     viewport: [u32; 2],
     summary: &mut TickSummary,
 ) {
-    if let Some(pose) = cutscene_host.and_then(|ch| ch.active_camera_pose) {
-        let scene_pose = scene_camera_from_cutscene_pose("cutscene_rep_camera", pose);
+    let cutscene_host = &session.gameplay_tick_state().cutscene_host;
+    if let Some(pose) = cutscene_host.active_camera_pose {
+        let mut scene_pose = scene_camera_from_cutscene_pose("cutscene_rep_camera", pose);
+        // A timed global may have changed the active camera's range after
+        // this frame's spline sample. Read the actual selection at render.
+        let arena = session.arena();
+        if let Some([near, far]) = session
+            .scene()
+            .ok()
+            .flatten()
+            .and_then(|scene| arena.scene_active_camera(scene).ok().flatten())
+            .and_then(|camera| arena.camera_clip_range(camera).ok().flatten())
+        {
+            scene_pose.near = near;
+            scene_pose.far = far;
+        }
         apply_scene_camera_to_frame(&scene_pose, viewport, &mut snapshot.frame);
         summary.camera_pos = scene_pose.eye_pc;
         summary.camera_target = [
@@ -889,7 +902,7 @@ fn resolve_scene_camera_for_snapshot(
         ];
         return;
     }
-    if let Some(pose) = cutscene_host.and_then(|ch| ch.dialog_camera_pose) {
+    if let Some(pose) = cutscene_host.dialog_camera_pose {
         let scene_pose = scene_camera_from_cutscene_pose("cutscene_dialog_camera", pose);
         apply_scene_camera_to_frame(&scene_pose, viewport, &mut snapshot.frame);
         summary.camera_pos = scene_pose.eye_pc;
@@ -911,19 +924,7 @@ fn resolve_scene_camera_for_snapshot(
         })
         .or_else(|| boot_camera.cloned());
 
-    if let Some(mut pose) = chosen {
-        if let Some(cs) = cutscene.filter(|c| c.active) {
-            let animated = cs.animate_camera(
-                pose.eye_pc,
-                pose.forward_pc,
-                pose.up_pc,
-                pose.vertical_fov_radians,
-            );
-            pose.eye_pc = animated.eye_pc;
-            pose.forward_pc = animated.forward_pc;
-            pose.up_pc = animated.up_pc;
-            pose.vertical_fov_radians = animated.vertical_fov_radians;
-        }
+    if let Some(pose) = chosen {
         apply_scene_camera_to_frame(&pose, viewport, &mut snapshot.frame);
         summary.camera_pos = pose.eye_pc;
         summary.camera_target = [
@@ -1115,30 +1116,9 @@ impl ScriptedAction {
                     }
                 }
             }
-            Self::Mise01Playthrough => {
-                // Ticks 0..10: idle so initial `BoardTaxi` subtitle & objective are visible.
-                if tick_index < 10 {
-                    GameplayInputState::default()
-                } else if tick_index == 10 {
-                    // Tick 10: press `E` to board Tommy's Falconer Yellowcar taxi.
-                    GameplayInputState {
-                        enter_exit_car_pressed: true,
-                        ..GameplayInputState::default()
-                    }
-                } else if !in_car {
-                    // Retry boarding every 10 ticks until seated in the taxi.
-                    GameplayInputState {
-                        enter_exit_car_pressed: tick_index.is_multiple_of(10),
-                        ..GameplayInputState::default()
-                    }
-                } else {
-                    // Drive smoothly forward toward Salieri's Bar until MissionComplete triggers.
-                    GameplayInputState {
-                        forward: 1.0,
-                        ..GameplayInputState::default()
-                    }
-                }
-            }
+            // The VM handles boarding. Street steering needs the live
+            // network and cab, so it is supplied by the capture loop.
+            Self::Mise01Playthrough => GameplayInputState::default(),
             Self::FreerideTaxi => {
                 // Drive smoothly forward in the Freeride taxi to pick up the
                 // passenger waypoint and head toward dropoff, exercising the
@@ -1419,8 +1399,7 @@ pub struct ScriptedCaptureConfig {
     pub script: ScriptedAction,
     pub ticks: u32,
     pub output_path: PathBuf,
-    /// Optional 44.1 kHz stereo WAV export of the real Mafia 1 OGG soundtrack
-    /// for the mission (`--gameplay-audio-out`).
+    /// Optional 44.1 kHz stereo WAV of the audio mixed on executed ticks.
     pub audio_out_path: Option<PathBuf>,
     /// Optional intermediate captures `(tick_1_based, path)` recorded during the run.
     /// The final frame is always written to [`Self::output_path`] after all ticks complete.
@@ -1529,6 +1508,44 @@ pub struct ScriptedCaptureReport {
     pub zero_leaks: bool,
 }
 
+/// Value-only state passed between two mission sessions. A host chapter
+/// completion carries garage progress even if no VM entry frame is involved.
+#[derive(Clone, Debug, Default)]
+pub struct CampaignArrival {
+    change: Option<MissionTransition>,
+    garage: lhr_engine::mission_load_session::garage::GarageRoster,
+}
+
+impl CampaignArrival {
+    fn from_session(session: &MissionLoadSession) -> Result<Self, String> {
+        Ok(Self {
+            change: session.capture_mission_change()?,
+            garage: session.garage_roster(),
+        })
+    }
+
+    // A retry reuses the incoming story slots, while unlocks belong to the
+    // selected profile and may have changed during the outgoing mission.
+    fn stage(
+        arrival: Option<&Self>,
+        profile: Option<FreerideProfile>,
+        session: &mut MissionLoadSession,
+        mission: &str,
+    ) -> Result<(), String> {
+        if let Some(change) = arrival.and_then(|a| a.change.as_ref()) {
+            session.stage_mission_change(mission, change.clone())?;
+        }
+        if arrival.is_some() || profile.is_some() {
+            let mut garage = arrival.map(|a| a.garage).unwrap_or_default();
+            if let Some(unlocks) = profile {
+                garage.set_profile(unlocks);
+            }
+            session.stage_garage_roster(garage)?;
+        }
+        Ok(())
+    }
+}
+
 /// Configuration for [`run_interactive_gameplay_window`].
 #[derive(Clone, Debug)]
 pub struct InteractiveGameplayConfig {
@@ -1543,6 +1560,7 @@ pub struct InteractiveGameplayConfig {
     pub active_profile_name: String,
     pub championship_mode: bool,
     pub pending_binary_save: Option<lhr_engine::binary_savegame::BinarySaveSnapshot>,
+    pub incoming_change: Option<CampaignArrival>,
 }
 
 impl InteractiveGameplayConfig {
@@ -1563,6 +1581,7 @@ impl InteractiveGameplayConfig {
             active_profile_name,
             championship_mode: false,
             pending_binary_save: None,
+            incoming_change: None,
         }
     }
 
@@ -1982,8 +2001,6 @@ fn encrypt_gstream_payload(magic: u32, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-const ACTIVE_PROFILE_FILE: &str = "active_profile.txt";
-
 /// Persist the active profile `(number, name)` into `save_dir/active_profile.txt`.
 pub fn save_active_profile(
     save_dir: &Path,
@@ -2053,34 +2070,11 @@ fn mirror_native_encrypted_save_headers(
         )
     })?;
 
-    let mut prof_head = ProfileFileHead {
-        magic: PROFILE_MAGIC,
-        version: PROFILE_VERSION,
-        number: clamped_profile_number,
-        unknown_c: 0,
-        name: [0u8; 0x34],
-        freeride_enabled: FREERIDE_EXTREME,
-        freeride_cars: 0xffff_ffff,
-        unknown_4c: 0,
-        race_cars: 0xffff_ffff,
-    };
-    let trimmed_name = profile_name.trim();
-    let effective_name = if trimmed_name.is_empty() {
-        "Tommy"
-    } else {
-        trimmed_name
-    };
-    let name_bytes = effective_name.as_bytes();
-    let copy_len = name_bytes.len().min(PROFILE_NAME_LENGTH);
-    prof_head.name[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
-    let prof_bytes = encrypt_gstream_payload(PROFILE_MAGIC, &prof_head.to_bytes());
-    let prof_path = native_dir.join(format!("mafia{clamped_profile_number:03}.sav"));
-    std::fs::write(&prof_path, &prof_bytes).map_err(|err| {
-        format!(
-            "Failed to mirror native profile header '{}': {err}",
-            prof_path.display()
-        )
-    })?;
+    let prof_path = lhr_engine::binary_savegame::profile::ensure_profile(
+        save_dir,
+        clamped_profile_number,
+        profile_name,
+    )?;
 
     let save_slot_idx = u32::from(profile.slot.saturating_sub(1));
     let save_head = SaveGameFileHead {
@@ -2152,12 +2146,34 @@ struct BootInfo {
     scene_camera: Option<SceneCameraPose>,
 }
 
-/// Cleanly retire retained program runtimes and run terminal disposal on
-/// `session`, returning the post-disposal [`MissionOwnedCounts`].
+/// A real transition has already sampled its outgoing player and car.
+/// Run the source global while its actors and differences are still live.
+/// An abandoned preview or interrupted boot only needs terminal disposal.
 fn teardown_session(session: &mut MissionLoadSession) -> Result<MissionOwnedCounts, String> {
+    let ending = session.pending_mission_change().is_some()
+        || matches!(session.game_state().mission_end(), 1 | 2);
+    let done = if ending {
+        session.run_mission_done_start()
+    } else {
+        Ok(())
+    };
+    let cleanup = discard_session(session);
+    match (done, cleanup) {
+        (Ok(()), result) => result,
+        (Err(error), Ok(counts)) => Err(format!("{error} (owners after disposal {counts:?})")),
+        (Err(error), Err(cleanup)) => Err(format!("{error}. Disposal also failed ({cleanup})")),
+    }
+}
+
+fn discard_session(session: &mut MissionLoadSession) -> Result<MissionOwnedCounts, String> {
     session
         .discard_terminal_after_interrupted_init_host()
-        .map_err(|error| format!("session terminal disposal failed: {error:?}"))?;
+        .map_err(|error| {
+            format!(
+                "session terminal disposal failed: {error:?} ({:?})",
+                session.discard_failure()
+            )
+        })?;
     session
         .owned_counts()
         .map_err(|error| format!("session owned_counts after disposal: {error:?}"))
@@ -2174,10 +2190,28 @@ fn boot_mission_session(
     viewport: [u32; 2],
     pump_mode: HostMessagePumpMode,
 ) -> Result<(MissionLoadSession, BootInfo, SceneSnapshotSequence), String> {
-    let size = match viewport.map(i32::try_from) {
-        [Ok(width), Ok(height)] => [width, height],
-        _ => return Err("Viewport extent exceeds signed Scene coordinate range".into()),
-    };
+    boot_mission_session_with_change(
+        root,
+        mission,
+        model_directories,
+        freeride_selection,
+        viewport,
+        pump_mode,
+        None,
+        None,
+    )
+}
+
+fn boot_mission_session_with_change(
+    root: &Path,
+    mission: &str,
+    model_directories: &[String],
+    freeride_selection: Option<FreerideState>,
+    viewport: [u32; 2],
+    pump_mode: HostMessagePumpMode,
+    arrival: Option<&CampaignArrival>,
+    profile: Option<FreerideProfile>,
+) -> Result<(MissionLoadSession, BootInfo, SceneSnapshotSequence), String> {
     let installation = lhr_assets::Installation::open(root)
         .map_err(|error| format!("Cannot open installation at {}: {error}", root.display()))?;
     let mut session = MissionLoadSession::new(installation, Pc24PrecisionState::new(false))
@@ -2185,20 +2219,23 @@ fn boot_mission_session(
     session.set_permissive_original_data(true);
 
     let mut sequence = SceneSnapshotSequence::default();
-    let boot = boot_mission_session_inner(
-        &mut session,
-        mission,
-        model_directories,
-        freeride_selection,
-        viewport,
-        size,
-        pump_mode,
-        &mut sequence,
-    );
+    let staged = CampaignArrival::stage(arrival, profile, &mut session, mission);
+    let boot = staged.and_then(|()| {
+        boot_mission_session_inner(
+            &mut session,
+            mission,
+            model_directories,
+            freeride_selection,
+            viewport,
+            arrival.is_some(),
+            pump_mode,
+            &mut sequence,
+        )
+    });
     match boot {
         Ok(info) => Ok((session, info, sequence)),
         Err(error) => {
-            let cleanup = teardown_session(&mut session);
+            let cleanup = discard_session(&mut session);
             match cleanup {
                 Ok(counts) if counts == MissionOwnedCounts::default() => Err(error),
                 Ok(counts) => Err(format!(
@@ -2216,10 +2253,14 @@ fn boot_mission_session_inner(
     model_directories: &[String],
     freeride_selection: Option<FreerideState>,
     viewport: [u32; 2],
-    size: [i32; 2],
+    from_campaign: bool,
     pump_mode: HostMessagePumpMode,
     sequence: &mut SceneSnapshotSequence,
 ) -> Result<BootInfo, String> {
+    let size = match viewport.map(i32::try_from) {
+        [Ok(width), Ok(height)] => [width, height],
+        _ => return Err("Viewport extent exceeds signed Scene coordinate range".into()),
+    };
     // Enable RGBA8 color-key cutouts before world/model texture uploads so
     // trees and foliage render with crisp alpha transparency.
     session
@@ -2229,11 +2270,12 @@ fn boot_mission_session_inner(
         .select_host_message_pump(pump_mode)
         .map_err(|error| format!("Select host message pump failed: {error}"))?;
 
+    // Story garage commands resolve the same vehicle descriptors as Freeride.
+    session
+        .read_car_database_for_startup()
+        .map_err(|error| format!("Car database intake failed: {error}"))?;
     let is_freeride = mission.eq_ignore_ascii_case(FREERIDE_MISSION);
     if is_freeride {
-        session
-            .read_car_database_for_startup()
-            .map_err(|error| format!("Freeride car database intake failed: {error}"))?;
         let sel = freeride_selection.unwrap_or_else(default_freeride_selection);
         session
             .adopt_freeride_selection_host(
@@ -2381,7 +2423,13 @@ fn boot_mission_session_inner(
     };
     let initial_player_yaw = session.gameplay_tick_state().player_yaw;
     session.enable_mise01_mission(mission, initial_player_pos, initial_player_yaw);
-    session.prepare_live_race()?;
+    session.finish_incoming_transition()?;
+    if from_campaign {
+        session.defer_race_to_script()?;
+    } else {
+        session.prepare_live_race()?;
+    }
+    session.start_unowned_recording(mission)?;
     let (initial_player_pos, has_player_actor) =
         if session.gameplay_tick_state().race_course_stats().is_some() {
             (
@@ -2402,17 +2450,6 @@ fn boot_mission_session_inner(
         has_player_actor,
         scene_camera,
     })
-}
-
-fn voice_track_stem(path: &str) -> Option<&str> {
-    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    let stem = base
-        .strip_suffix(".wav")
-        .or_else(|| base.strip_suffix(".WAV"))
-        .or_else(|| base.rsplit_once('.').map(|(s, _)| s))
-        .unwrap_or(base)
-        .trim();
-    (!stem.is_empty()).then_some(stem)
 }
 
 /// Incremental GPU scene synchronizer over [`lhr_render::Renderer`].
@@ -2667,38 +2704,6 @@ fn ensure_parent_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn apply_mise01_hud_overlay(hud: &mut LiveHudTelemetry, mise01: &Mise01MissionState) {
-    if !mise01.active {
-        return;
-    }
-    hud.objective_text = mise01
-        .objective_text()
-        .map(str::to_string)
-        .or_else(|| hud.objective_text.take());
-    hud.subtitle_text = mise01
-        .subtitle_text()
-        .map(str::to_string)
-        .or_else(|| hud.subtitle_text.take());
-    hud.mission_banner = mise01.banner_text().map(str::to_string);
-    hud.objective_distance_m = if mise01.is_complete() {
-        None
-    } else {
-        Some(mise01.distance_to_target_m)
-    };
-    if let Some(xz) = mise01.objective_world_xz() {
-        hud.traffic_blips.push(RadarBlip {
-            world_xz: xz,
-            kind: RadarBlipKind::Objective,
-        });
-    }
-    if let Some(xz) = mise01.pursuer_world_xz() {
-        hud.traffic_blips.push(RadarBlip {
-            world_xz: xz,
-            kind: RadarBlipKind::Pursuer,
-        });
-    }
-}
-
 fn build_live_hud_telemetry(
     session: &MissionLoadSession,
     text_db: Option<&lhr_assets::TextDb>,
@@ -2753,7 +2758,6 @@ fn build_live_hud_telemetry(
             &mut hud,
         );
     }
-    apply_mise01_hud_overlay(&mut hud, &tick_state.mise01);
     hud.suppress_2d_world_fx = true;
     hud
 }
@@ -2774,14 +2778,19 @@ fn build_cutscene_hud_telemetry(
 fn build_cutscene_hud_telemetry_with_host(
     session: &MissionLoadSession,
     text_db: Option<&lhr_assets::TextDb>,
-    cutscene: &CutsceneTimelineState,
+    _cutscene: &CutsceneTimelineState,
     pause_menu: Option<PauseMenuOverlay>,
 ) -> LiveHudTelemetry {
     let ch = &session.gameplay_tick_state().cutscene_host;
     let subtitle_text = ch
         .active_subtitle_id
         .and_then(|id| text_db.and_then(|db| db.lookup_hud_text(id)))
-        .or_else(|| cutscene.current_subtitle().map(str::to_string));
+        .or_else(|| {
+            lhr_engine::session_hud_overlay::resolve_staged_subtitle(
+                session.game_state().subtitles(),
+                text_db.map(|db| db as &dyn HudTextLookup),
+            )
+        });
     LiveHudTelemetry {
         cutscene_letterbox: true,
         cutscene_fade_alpha: if ch.overlay_fade_alpha.is_finite() {
@@ -2790,6 +2799,7 @@ fn build_cutscene_hud_telemetry_with_host(
             0.0
         },
         cutscene_fade_color: ch.overlay_fade_color,
+        credits_screen: ch.credits_overlay(),
         subtitle_text,
         pause_menu,
         ..LiveHudTelemetry::default()
@@ -2819,11 +2829,23 @@ fn build_save_profile_from_session(
 
 /// Restore saved pose, combat, and economy progress from `profile` onto a live
 /// [`MissionLoadSession`] and display the Czech load confirmation toast.
-pub fn apply_saved_profile_to_session(session: &mut MissionLoadSession, profile: &GameSaveProfile) {
+pub fn apply_saved_profile_to_session(
+    session: &mut MissionLoadSession,
+    profile: &GameSaveProfile,
+) -> Result<(), String> {
+    profile.validate_gameplay_restore()?;
+    let active = &session.gameplay_tick_state().active_mission_name;
+    if !active.is_empty() && !active.eq_ignore_ascii_case(&profile.mission_name) {
+        return Err("text save does not match the running mission".into());
+    }
     session.apply_saved_player_pose(profile.player_pos, profile.player_yaw);
+    let max_hp = session
+        .gameplay_tick_state()
+        .combat
+        .player_max_health
+        .max(1);
+    session.restore_player_lives(profile.player_health, max_hp);
     let state = session.gameplay_tick_state_mut();
-    let max_hp = state.combat.player_max_health.max(1);
-    state.combat.player_health = profile.player_health.clamp(0, max_hp);
     state.combat.car_health = if profile.car_health.is_finite() {
         profile.car_health.clamp(0.0, 100.0)
     } else {
@@ -2832,11 +2854,13 @@ pub fn apply_saved_profile_to_session(session: &mut MissionLoadSession, profile:
     state.freeride_economy.cash_usd = profile.cash_usd;
     state.freeride_economy.fares_completed = profile.fares_completed;
     state.combat.set_toast("Hra načtena (Slot 1)", 2500);
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn capture_frame_with_hud(
     session: &mut MissionLoadSession,
+    menu: &script_menu::MenuController,
     text_db: Option<&lhr_assets::TextDb>,
     hud_assets: Option<&MafiaHudAssets>,
     renderer: &mut Renderer,
@@ -2873,8 +2897,7 @@ fn capture_frame_with_hud(
     } else if use_scene_camera {
         resolve_scene_camera_for_snapshot(
             boot_scene_camera,
-            Some(cutscene),
-            Some(&session.gameplay_tick_state().cutscene_host),
+            session,
             &mut snapshot,
             viewport,
             summary,
@@ -2890,14 +2913,7 @@ fn capture_frame_with_hud(
             .dialog_camera_pose
             .is_some()
     {
-        resolve_scene_camera_for_snapshot(
-            None,
-            None,
-            Some(&session.gameplay_tick_state().cutscene_host),
-            &mut snapshot,
-            viewport,
-            summary,
-        );
+        resolve_scene_camera_for_snapshot(None, session, &mut snapshot, viewport, summary);
     }
     let elapsed_ms = session.gameplay_tick_state().elapsed_ms;
     let preview_seconds = if elapsed_ms > 0 {
@@ -2936,7 +2952,13 @@ fn capture_frame_with_hud(
             )
         })?;
     renderer.device.poll(wgpu::Maintain::Wait);
-    if let Some(cc) = carcyclopedia {
+    if menu.is_open() {
+        let telemetry = LiveHudTelemetry {
+            pause_menu: Some(menu.overlay(session, text_db)?),
+            ..LiveHudTelemetry::default()
+        };
+        composite_hud_on_png_with_assets(path, &telemetry, hud_assets)?;
+    } else if let Some(cc) = carcyclopedia {
         let telemetry = LiveHudTelemetry {
             carcyclopedia: Some(cc.to_hud_card()),
             ..LiveHudTelemetry::default()
@@ -2977,8 +2999,10 @@ pub fn run_scripted_gameplay_capture(
         HostMessagePumpMode::NoWindow,
     )?;
 
-    let body_result = execute_scripted_capture(&mut session, &config, &boot_info, &mut sequence);
-    let teardown_result = teardown_session(&mut session);
+    let mut audio = playback::Playback::default();
+    let body_result =
+        execute_scripted_capture(&mut session, &config, &boot_info, &mut sequence, &mut audio);
+    let teardown_result = teardown_live_resources(&mut session, &mut audio.bridge, &mut None);
 
     match (body_result, teardown_result) {
         (Ok(mut report), Ok(counts)) => {
@@ -3016,10 +3040,8 @@ pub fn run_scripted_gameplay_capture(
             );
             if report.final_mise01.active {
                 println!(
-                    "MISE01 mission summary: phase={:?} distance_to_bar_m={:.1} escape_progress={:.2} mission_complete={}",
+                    "MISE01 script phase={:?} mission_complete={}",
                     report.final_mise01.phase,
-                    report.final_mise01.distance_to_target_m,
-                    report.final_mise01.escape_progress,
                     report.final_mise01.is_complete(),
                 );
             }
@@ -3048,6 +3070,7 @@ fn execute_scripted_capture(
     config: &ScriptedCaptureConfig,
     boot_info: &BootInfo,
     sequence: &mut SceneSnapshotSequence,
+    audio: &mut playback::Playback,
 ) -> Result<ScriptedCaptureReport, String> {
     let instance = lhr_render::instance();
     let mut renderer = pollster::block_on(Renderer::new(
@@ -3067,17 +3090,9 @@ fn execute_scripted_capture(
     let camera_mode_label = CAMERA_MODE_LABELS[0];
     let use_scene_camera = is_menu_or_cutscene_mission(&config.mission);
     let _has_player_actor = boot_info.has_player_actor;
-    let mut cutscene = CutsceneTimelineState::for_scene(&config.mission);
-    if cutscene.active
-        && config.script != ScriptedAction::ChampionshipShowcase
-        && !session.gameplay_tick_state().cutscene_host.is_playing()
-    {
-        if let Some(ref installation) = installation_opt {
-            if let Some(rep_path) = auto_discover_rep_for_mission(&config.mission, installation) {
-                let _ = session.try_start_rep_cutscene(&rep_path);
-            }
-        }
-    }
+    // The scene detector owns the recording name, its differences and its
+    // start time. The scene classification only selects the host tick/HUD.
+    let cutscene = CutsceneTimelineState::for_scene(&config.mission);
     let mut carcyclopedia = (is_carcyclopedia_mission(&config.mission)
         || config.script == ScriptedAction::CarcyclopediaShowcase)
         .then(|| {
@@ -3095,16 +3110,27 @@ fn execute_scripted_capture(
         session.enable_racing_championship()?;
         session.championship_confirm_or_advance()?;
     }
+    let mut taxi_driver = None;
     let race_driver = matches!(
         config.script,
         ScriptedAction::AutodromRace | ScriptedAction::ChampionshipShowcase
     )
     .then(|| race_capture::CaptureDriver::from_grid(session))
     .transpose()?;
-    let mut scripted_audio_bridge = GameplayAudioBridge::default();
-    let mut scripted_native_voices: Vec<(f32, String)> = Vec::new();
-    let mut scripted_audio_scratch: Vec<f32> = Vec::new();
-    let mut scripted_audio_remainder: u64 = 0;
+    if let Some(installation) = &installation_opt {
+        audio.attach(session, installation, &config.mission);
+    }
+    let options = GameOptions::load_from_dir(&save_profile::default_save_dir());
+    audio
+        .bridge
+        .set_volume_levels(options.music_volume, options.sfx_volume);
+    session
+        .gameplay_tick_state_mut()
+        .audio_bridge
+        .set_volume_levels(options.music_volume, options.sfx_volume);
+    let mut capture = config.audio_out_path.as_ref().map(|_| Vec::new());
+    let mut menu = script_menu::MenuController::default();
+    menu.refresh(session);
     let mut total_streamed_blocks = boot_info.initial_streamed_blocks;
     let mut total_streamed_models = boot_info.initial_streamed_models;
     let mut player_anim_ticked_frames: u64 = 0;
@@ -3118,8 +3144,10 @@ fn execute_scripted_capture(
     };
 
     for tick_idx in 0..config.ticks {
+        if playback_stopped(session, &menu) {
+            break;
+        }
         let completed_tick = tick_idx + 1;
-        cutscene.tick(FIXED_TICK_MS);
         if let Some(cc) = carcyclopedia.as_mut() {
             cc.tick(FIXED_TICK_MS);
             if config.script == ScriptedAction::CarcyclopediaShowcase {
@@ -3136,43 +3164,35 @@ fn execute_scripted_capture(
             summary.tick_count = u64::from(completed_tick);
         } else if use_scene_camera {
             if cutscene.active || session.gameplay_tick_state().cutscene_host.is_playing() {
-                if let Ok(animated) = session.tick_cutscene_scene_frame(FIXED_TICK_MS) {
-                    summary.mission_humans_animated = animated;
-                }
-                if config.audio_out_path.is_some() {
-                    if !scripted_audio_bridge.has_voice() {
-                        if let Some(ref installation) = installation_opt {
-                            while !scripted_audio_bridge.has_voice() {
-                                let Some(voice_path) = session.pop_cutscene_voice_path() else {
-                                    break;
-                                };
-                                if scripted_audio_bridge.play_voice_track(installation, &voice_path)
-                                {
-                                    if let Some(stem) = voice_track_stem(&voice_path) {
-                                        session.start_lip_sync_speech(stem);
-                                    }
-                                    let tick_time_s =
-                                        (tick_idx as f32) * (FIXED_TICK_MS as f32) * 0.001;
-                                    scripted_native_voices.push((tick_time_s, voice_path));
-                                }
-                            }
-                        }
-                    }
-                    let frames = stereo_frames_for_ms(
-                        mafia_music::MUSIC_SAMPLE_RATE,
-                        FIXED_TICK_MS,
-                        &mut scripted_audio_remainder,
-                    );
-                    if frames > 0 && scripted_audio_bridge.has_voice() {
-                        scripted_audio_scratch.resize(frames * 2, 0.0);
-                        scripted_audio_scratch.fill(0.0);
-                        scripted_audio_bridge.mix_music_into(&mut scripted_audio_scratch);
-                    }
-                }
+                summary.mission_humans_animated = session
+                    .tick_cutscene_scene_frame(FIXED_TICK_MS)
+                    .map_err(|error| {
+                        format!(
+                            "tick_cutscene_scene_frame failed at tick {completed_tick}: {error}"
+                        )
+                    })?;
+                session.play_pending_speech(&mut audio.bridge);
             }
             summary.tick_count = u64::from(completed_tick);
         } else {
-            let mut input = if let Some(driver) = &race_driver {
+            let mut input = if config.script == ScriptedAction::Mise01Playthrough {
+                let state = session.gameplay_tick_state();
+                if !state.mise01.active {
+                    return Err("mise01-playthrough requires MISE01".into());
+                }
+                if state.cutscene_host.is_playing() {
+                    session.skip_active_cutscene();
+                    GameplayInputState::default()
+                } else if state.in_car.is_some() && session.pending_mission_change().is_none() {
+                    let driver = match &mut taxi_driver {
+                        Some(existing) => existing,
+                        None => taxi_driver.insert(first_mission_capture::Driver::new(session)?),
+                    };
+                    driver.input(session, summary.player_pos)
+                } else {
+                    GameplayInputState::default()
+                }
+            } else if let Some(driver) = &race_driver {
                 if tick_idx == 0 {
                     GameplayInputState::default()
                 } else {
@@ -3193,49 +3213,6 @@ fn execute_scripted_capture(
                 .map_err(|error| {
                     format!("tick_gameplay failed at tick {completed_tick}: {error}")
                 })?;
-            let _dt_ms = report.dt_ms;
-            if config.audio_out_path.is_some() {
-                if !scripted_audio_bridge.has_voice() {
-                    if let Some(ref installation) = installation_opt {
-                        while !scripted_audio_bridge.has_voice() {
-                            if let Some(voice_path) = session.pop_cutscene_voice_path() {
-                                if scripted_audio_bridge.play_voice_track(installation, &voice_path)
-                                {
-                                    if let Some(stem) = voice_track_stem(&voice_path) {
-                                        session.start_lip_sync_speech(stem);
-                                    }
-                                    let tick_time_s =
-                                        (tick_idx as f32) * (FIXED_TICK_MS as f32) * 0.001;
-                                    scripted_native_voices.push((tick_time_s, voice_path));
-                                }
-                                continue;
-                            }
-                            let Some(speech_id) = session.pop_staged_speech_id() else {
-                                break;
-                            };
-                            let voice_path = format!("sounds/{speech_id:08}.wav");
-                            if scripted_audio_bridge.play_voice_track(installation, &voice_path) {
-                                if let Some(stem) = voice_track_stem(&voice_path) {
-                                    session.start_lip_sync_speech(stem);
-                                }
-                                let tick_time_s =
-                                    (tick_idx as f32) * (FIXED_TICK_MS as f32) * 0.001;
-                                scripted_native_voices.push((tick_time_s, voice_path));
-                            }
-                        }
-                    }
-                }
-                let frames = stereo_frames_for_ms(
-                    mafia_music::MUSIC_SAMPLE_RATE,
-                    FIXED_TICK_MS,
-                    &mut scripted_audio_remainder,
-                );
-                if frames > 0 && scripted_audio_bridge.has_voice() {
-                    scripted_audio_scratch.resize(frames * 2, 0.0);
-                    scripted_audio_scratch.fill(0.0);
-                    scripted_audio_bridge.mix_music_into(&mut scripted_audio_scratch);
-                }
-            }
             total_streamed_blocks += report.streamed_blocks_activated;
             total_streamed_models += report.streamed_models_spawned;
             if report.player_anim_ticked {
@@ -3248,13 +3225,27 @@ fn execute_scripted_capture(
                     .explosions
                     .len(),
             );
+            audio.on_gameplay_tick(session, &summary, &report, &config.root, &config.mission)?;
             summary = TickSummary::from_report(&report);
         }
 
+        menu.refresh(session);
+        if !playback_stopped(session, &menu) {
+            let block = audio.mix_tick(session, FIXED_TICK_MS, &mut None)?;
+            if let Some(pcm) = &mut capture {
+                pcm.extend_from_slice(block);
+            }
+        }
+        // A headless game frame has one virtual presentation. An explicit
+        // diagnostic capture can inspect even a frame hidden in the window.
+        if carcyclopedia.is_none() && !playback_stopped(session, &menu) {
+            session.present_mission_frame()?;
+        }
         for (target_tick, extra_path) in &config.extra_captures {
             if *target_tick == completed_tick {
                 capture_frame_with_hud(
                     session,
+                    &menu,
                     text_db.as_ref(),
                     hud_assets.as_ref(),
                     &mut renderer,
@@ -3277,6 +3268,7 @@ fn execute_scripted_capture(
 
     capture_frame_with_hud(
         session,
+        &menu,
         text_db.as_ref(),
         hud_assets.as_ref(),
         &mut renderer,
@@ -3294,108 +3286,14 @@ fn execute_scripted_capture(
     )?;
     captured_paths.push(config.output_path.clone());
 
-    if let Some(ref audio_out_path) = config.audio_out_path {
-        let duration_s =
-            ((f64::from(config.ticks) * f64::from(FIXED_TICK_MS) / 1000.0) as f32).max(2.0);
-        let mise01_state = &session.gameplay_tick_state().mise01;
-        let mise01_phase = if config.script == ScriptedAction::Mise01Playthrough {
-            Some(lhr_engine::mise01_mission::Mise01Phase::EscapeMorello)
-        } else {
-            mise01_state.active.then_some(mise01_state.phase)
-        };
-        let track = mafia_music::music_track_for_mission(&config.mission, mise01_phase);
-        if let Some(ref installation) = installation_opt {
-            match mafia_music::load_mission_music_pcm(installation, track, duration_s) {
-                Ok(mut pcm) => {
-                    let mut mixed_voices = 0usize;
-                    if !scripted_native_voices.is_empty() {
-                        for (start_s, voice_path) in &scripted_native_voices {
-                            if *start_s < duration_s {
-                                if let Ok(voice) = mafia_music::load_wav_as_stereo_f32(
-                                    installation,
-                                    voice_path,
-                                    8.0,
-                                ) {
-                                    let start_frame =
-                                        (*start_s * mafia_music::MUSIC_SAMPLE_RATE as f32).round()
-                                            as usize;
-                                    mafia_music::overlay_stereo_pcm(
-                                        &mut pcm,
-                                        &voice,
-                                        start_frame,
-                                        1.0,
-                                        0.38,
-                                    );
-                                    mixed_voices += 1;
-                                }
-                            }
-                        }
-                    } else {
-                        let chapter_voices = mafia_music::chapter_voice_tracks_for_mission(
-                            &config.mission,
-                            installation,
-                        );
-                        let voice_start_times = [0.4_f32, 4.5_f32, (duration_s - 4.2).max(9.0)];
-                        for (voice_path, start_s) in chapter_voices
-                            .iter()
-                            .take(voice_start_times.len())
-                            .zip(voice_start_times)
-                        {
-                            if start_s < duration_s {
-                                if let Ok(voice) = mafia_music::load_wav_as_stereo_f32(
-                                    installation,
-                                    voice_path,
-                                    8.0,
-                                ) {
-                                    let start_frame =
-                                        (start_s * mafia_music::MUSIC_SAMPLE_RATE as f32).round()
-                                            as usize;
-                                    mafia_music::overlay_stereo_pcm(
-                                        &mut pcm,
-                                        &voice,
-                                        start_frame,
-                                        1.0,
-                                        0.38,
-                                    );
-                                    mixed_voices += 1;
-                                }
-                            }
-                        }
-                    }
-                    if let Err(err) = ensure_parent_dir(audio_out_path).and_then(|()| {
-                        mafia_music::write_stereo_wav_i16(
-                            audio_out_path,
-                            &pcm,
-                            mafia_music::MUSIC_SAMPLE_RATE,
-                        )
-                    }) {
-                        eprintln!(
-                            "Note: failed to write scripted gameplay audio WAV {}: {err}",
-                            audio_out_path.display()
-                        );
-                    } else {
-                        println!(
-                            "Saved scripted gameplay soundtrack WAV: {} (track='{}', duration={:.2}s, samples={}, czech_voiceovers={})",
-                            audio_out_path.display(),
-                            track,
-                            duration_s,
-                            pcm.len(),
-                            mixed_voices,
-                        );
-                    }
-                }
-                Err(err) => {
-                    eprintln!(
-                        "Note: scripted gameplay audio export skipped for track '{track}': {err}"
-                    );
-                }
-            }
-        } else {
-            eprintln!(
-                "Note: scripted gameplay audio export skipped: could not open installation at {}",
-                config.root.display()
-            );
-        }
+    if let (Some(path), Some(pcm)) = (&config.audio_out_path, capture) {
+        ensure_parent_dir(path)?;
+        mafia_music::write_stereo_wav_i16(path, &pcm, INTERACTIVE_AUDIO_SAMPLE_RATE)?;
+        println!(
+            "Saved gameplay audio to {} ({} stereo frames)",
+            path.display(),
+            pcm.len() / 2
+        );
     }
 
     let tick_state = session.gameplay_tick_state();
@@ -3404,10 +3302,11 @@ fn execute_scripted_capture(
     }
     if tick_state.autodrom_race.active {
         println!(
-            "Autodrom race summary: lap={}/{} position={}/4 checkpoints_passed={} finished={}",
+            "Autodrom race summary: lap={}/{} position={}/{} checkpoints_passed={} finished={}",
             tick_state.autodrom_race.current_lap,
-            lhr_engine::campaign_missions::AUTODROM_TOTAL_LAPS,
+            tick_state.race_total_laps(),
             tick_state.autodrom_race.position,
+            tick_state.race_competitor_count(),
             tick_state.autodrom_race.checkpoints_passed,
             tick_state.autodrom_race.finished,
         );
@@ -3440,21 +3339,17 @@ fn execute_scripted_capture(
             tick_state.police_siren_active(),
         );
     }
-    if tick_state.mise02a_taxi.active {
+    if lhr_engine::campaign_missions::script_owns_chapter(&tick_state.active_mission_name) {
+        let vm = &tick_state.mission_scripts;
         println!(
-            "MISE02A taxi summary: customers_completed={}/{} earnings_usd=${} phase={:?}",
-            tick_state.mise02a_taxi.customers_completed,
-            lhr_engine::campaign_missions::TAXI_SHIFT_TOTAL_CUSTOMERS,
-            tick_state.mise02a_taxi.earnings_usd,
-            tick_state.mise02a_taxi.phase,
-        );
-    }
-    if tick_state.mise03_morello.active {
-        println!(
-            "MISE03 Morello summary: cars_destroyed={}/{} phase={:?}",
-            tick_state.mise03_morello.cars_destroyed_count,
-            lhr_engine::campaign_missions::MORELLO_TOTAL_CARS,
-            tick_state.mise03_morello.phase,
+            "Campaign VM ticks={} isolated={} compass={:?} end={:?} change={:?}",
+            vm.tick_count,
+            vm.frontiers.len(),
+            tick_state.script_waypoint,
+            vm.mission_end_status,
+            session
+                .pending_mission_change()
+                .map(|request| request.target()),
         );
     }
     if tick_state.mise14_parnik.active {
@@ -3550,6 +3445,33 @@ pub enum PauseMenuAction {
     ReturnToMainMenu,
     QuitApp,
     NextMission(String),
+}
+
+// Both interactive windows service the same failure menu. Held keys,
+// releases and synthetic focus events cannot dismiss it.
+fn failure_key(
+    session: &mut MissionLoadSession,
+    code: KeyCode,
+    state: ElementState,
+    repeat: bool,
+    is_synthetic: bool,
+) -> Option<PauseMenuAction> {
+    if !session.campaign_failed() || state != ElementState::Pressed || repeat || is_synthetic {
+        return None;
+    }
+    let retry = match code {
+        KeyCode::KeyR => true,
+        KeyCode::Escape => false,
+        _ => return None,
+    };
+    if !session.choose_failure_action(retry) {
+        return None;
+    }
+    Some(if retry {
+        PauseMenuAction::RestartMission
+    } else {
+        PauseMenuAction::ReturnToMainMenu
+    })
 }
 
 /// Alias for [`PauseMenuAction`] representing live interactive gameplay exit / transition reasons.
@@ -3838,17 +3760,23 @@ pub(crate) fn teardown_live_resources(
     }
 }
 
+fn playback_stopped(session: &MissionLoadSession, menu: &script_menu::MenuController) -> bool {
+    menu.is_open()
+        || session.pending_mission_change().is_some()
+        || session.campaign_failed()
+        || session.campaign_finished()
+}
+
 struct LiveSessionBootBundle {
+    profile: ProfileProgress,
     renderer: Renderer,
     session: MissionLoadSession,
     boot_info: BootInfo,
     sequence: SceneSnapshotSequence,
     text_db: Option<lhr_assets::TextDb>,
     hud_assets: Option<MafiaHudAssets>,
-    host_audio_bridge: GameplayAudioBridge,
+    audio: playback::Playback,
     attached_sounds: usize,
-    initial_mise01_phase: Option<Mise01Phase>,
-    chapter_voice_tracks: Vec<String>,
     carcyclopedia: Option<CarcyclopediaHostState>,
 }
 
@@ -3858,6 +3786,7 @@ struct LiveSessionBootBundle {
 /// `winit` window/swapchain (such as the Czech Main Menu shell) without
 /// creating a second `winit::EventLoop`.
 pub struct LiveGameplaySessionController {
+    profile: ProfileProgress,
     config: InteractiveGameplayConfig,
     mission_label: String,
     renderer: Renderer,
@@ -3866,14 +3795,8 @@ pub struct LiveGameplaySessionController {
     session: MissionLoadSession,
     text_db: Option<lhr_assets::TextDb>,
     hud_assets: Option<MafiaHudAssets>,
-    host_audio_bridge: GameplayAudioBridge,
-    last_mise01_phase: Option<Mise01Phase>,
-    chapter_voice_tracks: Vec<String>,
-    next_chapter_voice_index: usize,
-    chapter_voice_elapsed_ms: u32,
+    audio: playback::Playback,
     audio_output: Option<DeviceAudioOutput>,
-    audio_pcm_buf: Vec<f32>,
-    audio_frame_remainder: u64,
     sequence: SceneSnapshotSequence,
     input: InteractiveInputTracker,
     summary: TickSummary,
@@ -3882,6 +3805,9 @@ pub struct LiveGameplaySessionController {
     accumulated_ms: u32,
     next_frame_at: Instant,
     pause_menu_open: bool,
+    script_menu: script_menu::MenuController,
+    script_menu_error: Option<String>,
+    failure_input_cleared: bool,
     pause_selected: usize,
     pending_pause_action: Option<PauseMenuAction>,
     options: GameOptions,
@@ -3895,28 +3821,64 @@ pub struct LiveGameplaySessionController {
     carcyclopedia: Option<CarcyclopediaHostState>,
 }
 
+// Only the suspended START instruction has a restorable story race record.
+// Saving the movie or its result as an ordinary circuit would lose the VM.
+fn can_save_session(session: &MissionLoadSession) -> bool {
+    if session.campaign_failed() || session.campaign_finished() {
+        return false;
+    }
+    let state = session.gameplay_tick_state();
+    if state.story_race() {
+        return state.race_course_stats().is_some()
+            && !state.autodrom_race.finished
+            && !state.combat.game_over;
+    }
+    // A pose alone cannot restore registers, jobs, cutscenes or the entry
+    // actors of a running script. Never replace a usable slot with that.
+    state.can_save_without_vm()
+}
+
 impl LiveGameplaySessionController {
     fn boot_bundle(
         config: &InteractiveGameplayConfig,
-        adapter: &wgpu::Adapter,
+        gpu: lhr_render::RenderDevice,
         format: wgpu::TextureFormat,
         viewport: [u32; 2],
     ) -> Result<LiveSessionBootBundle, String> {
-        let mut renderer = pollster::block_on(Renderer::with_adapter(
-            adapter,
+        let mut renderer = Renderer::with_device(
+            gpu,
             &Scene { meshes: Vec::new() },
             format,
             config.linear_filtering,
-        ))
+        )
         .map_err(|error| format!("Gameplay renderer initialization failed: {error}"))?;
 
-        let (mut session, boot_info, sequence) = boot_mission_session(
+        if config.incoming_change.is_some()
+            && (config.pending_binary_save.is_some() || config.championship_mode)
+        {
+            return Err("a scene change cannot also restore a save or start a championship".into());
+        }
+        // Restoring a nested story race also needs its script issuer and result
+        // register. Leave the direct-start grid unbuilt until the VM runs.
+        let saved_story = config
+            .pending_binary_save
+            .as_ref()
+            .and_then(|save| save.script_race_settings())
+            .map(|_| CampaignArrival::default());
+        let profile = ProfileProgress::open(
+            &save_profile::default_save_dir(),
+            config.active_profile_number,
+            &config.active_profile_name,
+        )?;
+        let (mut session, boot_info, sequence) = boot_mission_session_with_change(
             &config.root,
             &config.mission,
             &config.model_directories,
             config.freeride_selection,
             viewport,
             HostMessagePumpMode::NotPumpedOneShotWindow,
+            config.incoming_change.as_ref().or(saved_story.as_ref()),
+            Some(profile.unlocks()),
         )?;
 
         // Resolve the save and its live owners before rebinding the surface.
@@ -3934,14 +3896,9 @@ impl LiveGameplaySessionController {
         }
         let mut text_db = None;
         let mut hud_assets = None;
-        let mut host_audio_bridge = GameplayAudioBridge::default();
+        let mut audio = playback::Playback::default();
         let mut attached_sounds = 0usize;
-        let mut chapter_voice_tracks = Vec::new();
         let mut carcyclopedia = None;
-        let initial_mise01_phase = {
-            let mise01 = &session.gameplay_tick_state().mise01;
-            mise01.active.then_some(mise01.phase)
-        };
         if let Ok(installation) = lhr_assets::Installation::open(&config.root) {
             text_db = load_localized_text_db(&installation);
             hud_assets = Some(MafiaHudAssets::load(&installation));
@@ -3951,34 +3908,7 @@ impl LiveGameplaySessionController {
                     text_db.as_ref(),
                 ));
             }
-            attached_sounds = attach_installation_gameplay_sounds(
-                &session,
-                &installation,
-                &mut host_audio_bridge,
-            );
-            attached_sounds += host_audio_bridge
-                .attach_default_sfx_from_installation(session.audio(), &installation);
-            if let Err(error) = host_audio_bridge.load_and_play_mission_music(
-                &installation,
-                &config.mission,
-                initial_mise01_phase,
-                0.35,
-                45.0,
-            ) {
-                eprintln!(
-                    "Note: mission music load skipped for '{}': {error}",
-                    config.mission
-                );
-            }
-            chapter_voice_tracks =
-                mafia_music::chapter_voice_tracks_for_mission(&config.mission, &installation);
-            if let Some(first_voice) = chapter_voice_tracks.first() {
-                if host_audio_bridge.play_voice_track(&installation, first_voice) {
-                    if let Some(stem) = voice_track_stem(first_voice) {
-                        session.start_lip_sync_speech(stem);
-                    }
-                }
-            }
+            attached_sounds = audio.attach(&session, &installation, &config.mission);
         } else if is_carcyclopedia_mission(&config.mission) {
             carcyclopedia = Some(CarcyclopediaHostState::load_for_installation(None, None));
         }
@@ -3997,21 +3927,20 @@ impl LiveGameplaySessionController {
             0.0,
         ) {
             let mut no_audio = None;
-            let _ = teardown_live_resources(&mut session, &mut host_audio_bridge, &mut no_audio);
+            let _ = teardown_live_resources(&mut session, &mut audio.bridge, &mut no_audio);
             return Err(format!("Initial visual environment setup failed: {error}"));
         }
 
         Ok(LiveSessionBootBundle {
+            profile,
             renderer,
             session,
             boot_info,
             sequence,
             text_db,
             hud_assets,
-            host_audio_bridge,
+            audio,
             attached_sounds,
-            initial_mise01_phase,
-            chapter_voice_tracks,
             carcyclopedia,
         })
     }
@@ -4023,22 +3952,25 @@ impl LiveGameplaySessionController {
     ) -> Self {
         let options = GameOptions::load_from_dir(&save_profile::default_save_dir());
         bundle
-            .host_audio_bridge
+            .audio
+            .bridge
             .set_volume_levels(options.music_volume, options.sfx_volume);
         {
             let tick_state = bundle.session.gameplay_tick_state_mut();
             tick_state
                 .audio_bridge
                 .set_volume_levels(options.music_volume, options.sfx_volume);
-            if config
-                .pending_binary_save
-                .as_ref()
-                .and_then(|save| save.car)
-                .is_none()
-            {
-                tick_state.speed_limiter_enabled = options.speed_limiter_default;
-            }
             tick_state.rain_effects_enabled = options.rain_effects_enabled;
+        }
+        if config
+            .pending_binary_save
+            .as_ref()
+            .and_then(|save| save.car)
+            .is_none()
+        {
+            bundle
+                .session
+                .set_player_speed_limiter(options.speed_limiter_default);
         }
 
         let mut audio_output = None;
@@ -4065,23 +3997,7 @@ impl LiveGameplaySessionController {
         } else {
             CutsceneTimelineState::for_scene(&config.mission)
         };
-        if cutscene.active
-            && !championship_requested
-            && !bundle
-                .session
-                .gameplay_tick_state()
-                .cutscene_host
-                .is_playing()
-        {
-            if let Ok(installation) = lhr_assets::Installation::open(&config.root) {
-                if let Some(rep_path) =
-                    auto_discover_rep_for_mission(&config.mission, &installation)
-                {
-                    let _ = bundle.session.try_start_rep_cutscene(&rep_path);
-                }
-            }
-        }
-        let next_chapter_voice_index = usize::from(!bundle.chapter_voice_tracks.is_empty());
+        // Script-owned cutscenes start through the same detector as capture.
         let (init_player_pos, init_player_yaw, init_in_car) =
             if let Some(ref snapshot) = config.pending_binary_save {
                 let tick_state = bundle.session.gameplay_tick_state();
@@ -4109,32 +4025,29 @@ impl LiveGameplaySessionController {
             ..TickSummary::default()
         };
         println!(
-            "Lost Heaven Reborn live gameplay ready: mission={} streamed_blocks={} streamed_models={} audio={} attached_sounds={} chapter_voices={} controls=[WASD move/drive, Shift/Space sprint/handbrake, E enter/exit car, H horn, L headlights, F4 mouse-look lock, F5 speed limiter, Tab/M map, 1..6/Q/F/LMB/R/G weapons/throwables/reload/medkit/retry, Enter next chapter, RMB/Arrows orbit, C camera, F12 screenshot, Esc exit]",
+            "Lost Heaven Reborn live gameplay ready: mission={} streamed_blocks={} streamed_models={} audio={} attached_sounds={} chapter_voices={} controls=[WASD move/drive, Shift/Space sprint/handbrake, E enter/exit car, H horn, L headlights, F4 mouse-look lock, F5 speed limiter, Tab/M map, 1..6/Q/F/LMB/R/G weapons/throwables/reload/medkit/retry, Enter confirm or advance when offered, RMB/Arrows orbit, C camera, F12 screenshot, Esc skip/pause/back]",
             config.mission,
             bundle.boot_info.initial_streamed_blocks,
             bundle.boot_info.initial_streamed_models,
             audio_device_label,
             bundle.attached_sounds,
-            bundle.chapter_voice_tracks.len(),
+            bundle.audio.chapter_voice_tracks.len(),
         );
         let now = Instant::now();
+        let mut script_menu = script_menu::MenuController::default();
+        script_menu.refresh(&mut bundle.session);
         Self {
             config,
             mission_label,
+            profile: bundle.profile,
             renderer: bundle.renderer,
             surface_config,
             gpu_sync: SceneGpuSync::default(),
             session: bundle.session,
             text_db: bundle.text_db,
             hud_assets: bundle.hud_assets,
-            host_audio_bridge: bundle.host_audio_bridge,
-            last_mise01_phase: bundle.initial_mise01_phase,
-            chapter_voice_tracks: bundle.chapter_voice_tracks,
-            next_chapter_voice_index,
-            chapter_voice_elapsed_ms: 0,
+            audio: bundle.audio,
             audio_output,
-            audio_pcm_buf: Vec::new(),
-            audio_frame_remainder: 0,
             sequence: bundle.sequence,
             input: InteractiveInputTracker::default(),
             summary,
@@ -4143,6 +4056,9 @@ impl LiveGameplaySessionController {
             accumulated_ms: 0,
             next_frame_at: now,
             pause_menu_open: false,
+            script_menu,
+            script_menu_error: None,
+            failure_input_cleared: false,
             pause_selected: 0,
             pending_pause_action: None,
             options,
@@ -4176,7 +4092,7 @@ impl LiveGameplaySessionController {
 
         let mut bundle = Self::boot_bundle(
             &config,
-            adapter,
+            pollster::block_on(lhr_render::RenderDevice::request(adapter))?,
             format,
             [surface_config.width, surface_config.height],
         )?;
@@ -4185,7 +4101,7 @@ impl LiveGameplaySessionController {
             let mut no_audio = None;
             let _ = teardown_live_resources(
                 &mut bundle.session,
-                &mut bundle.host_audio_bridge,
+                &mut bundle.audio.bridge,
                 &mut no_audio,
             );
             return Err(error);
@@ -4197,14 +4113,15 @@ impl LiveGameplaySessionController {
 
     /// Restore saved pose, combat, and economy progress from `profile` onto this
     /// active gameplay session.
-    pub fn apply_saved_profile(&mut self, profile: &GameSaveProfile) {
-        apply_saved_profile_to_session(&mut self.session, profile);
+    pub fn apply_saved_profile(&mut self, profile: &GameSaveProfile) -> Result<(), String> {
+        apply_saved_profile_to_session(&mut self.session, profile)?;
         if profile.player_pos.iter().all(|v| v.is_finite()) {
             self.summary.player_pos = profile.player_pos;
         }
         if profile.player_yaw.is_finite() {
             self.summary.player_yaw = self.session.gameplay_tick_state().player_yaw;
         }
+        Ok(())
     }
 
     /// Boot a live gameplay session onto an existing [`LoadingSwapchain`]
@@ -4213,7 +4130,8 @@ impl LiveGameplaySessionController {
     pub fn start_on_swapchain(
         config: InteractiveGameplayConfig,
         adapter: &wgpu::Adapter,
-        swapchain: &mut LoadingSwapchain<'static>,
+        gpu: lhr_render::RenderDevice,
+        swapchain: &LoadingSwapchain<'static>,
         mut surface_config: wgpu::SurfaceConfiguration,
     ) -> Result<Self, String> {
         config.validate()?;
@@ -4227,7 +4145,7 @@ impl LiveGameplaySessionController {
 
         let mut bundle = Self::boot_bundle(
             &config,
-            adapter,
+            gpu,
             format,
             [surface_config.width, surface_config.height],
         )?;
@@ -4236,7 +4154,7 @@ impl LiveGameplaySessionController {
             let mut no_audio = None;
             let _ = teardown_live_resources(
                 &mut bundle.session,
-                &mut bundle.host_audio_bridge,
+                &mut bundle.audio.bridge,
                 &mut no_audio,
             );
             return Err(error);
@@ -4266,32 +4184,82 @@ impl LiveGameplaySessionController {
         self.pending_pause_action.take()
     }
 
+    pub fn pending_mission_change(&self) -> Option<&MissionDestination> {
+        if self.script_menu.is_open() || self.script_menu_error.is_some() {
+            return None;
+        }
+        self.session.pending_mission_change()
+    }
+
+    fn gameplay_stopped(&self) -> bool {
+        playback_stopped(&self.session, &self.script_menu)
+    }
+
+    pub fn campaign_finished(&self) -> bool {
+        !self.script_menu.is_open() && self.session.campaign_finished()
+    }
+
+    fn refresh_script_menu(&mut self) {
+        if self.session.campaign_failed() {
+            if !self.failure_input_cleared {
+                self.full_map_open = false;
+                self.input.on_focus_lost();
+                if let Some(output) = self.audio_output.as_mut() {
+                    let _ = output.clear_queue();
+                }
+                self.failure_input_cleared = true;
+            }
+            return;
+        }
+        self.failure_input_cleared = false;
+        let open = self.script_menu.is_open();
+        self.script_menu.refresh(&mut self.session);
+        if !open && self.script_menu.is_open() {
+            self.full_map_open = false;
+            self.input.on_focus_lost();
+            self.accumulated_ms = 0;
+        }
+    }
+
+    pub fn campaign_arrival(&self) -> Result<CampaignArrival, String> {
+        CampaignArrival::from_session(&self.session)
+    }
+
+    pub fn initial_mission_change(&self) -> Option<CampaignArrival> {
+        self.config.incoming_change.clone().or_else(|| {
+            self.session
+                .gameplay_tick_state()
+                .story_race()
+                .then(|| CampaignArrival {
+                    change: None,
+                    garage: self.session.garage_roster(),
+                })
+        })
+    }
+
     fn save_active_session_to_slot_1(&mut self) {
+        if !can_save_session(&self.session) {
+            self.session
+                .gameplay_tick_state_mut()
+                .combat
+                .set_toast("V tuto chvíli nelze hru uložit", 2500);
+            return;
+        }
         let profile =
             build_save_profile_from_session(&self.config.mission, &self.summary, &self.session, 1);
         let save_dir = save_profile::default_save_dir();
         let snapshot = self
             .session
             .capture_binary_save_snapshot(&self.config.mission, &profile.completed_missions);
-        let binary_res = lhr_engine::binary_savegame::save_binary_slot(
+        let saved = lhr_engine::binary_savegame::gameplay::save_slot_one(
             &save_dir,
             self.config.active_profile_number,
             &self.config.active_profile_name,
-            0,
             &snapshot,
+            &profile,
         );
-        // Loading gives the binary slot priority. Never announce success or
-        // overwrite its mirror after a failed primary write.
-        let toast = match binary_res {
-            Ok(path) => {
-                if let Err(error) = save_profile::save_slot(&save_dir, 1, &profile) {
-                    eprintln!(
-                        "Saved {} but could not update the legacy mirror: {error}",
-                        path.display()
-                    );
-                }
-                "Hra uložena (Slot 1)"
-            }
+        let toast = match saved {
+            Ok(()) => "Hra uložena (Slot 1)",
             Err(error) => {
                 eprintln!("Failed to save game to Slot 1: {error}");
                 "Chyba uložení"
@@ -4304,7 +4272,8 @@ impl LiveGameplaySessionController {
     }
 
     fn apply_and_save_options(&mut self) {
-        self.host_audio_bridge
+        self.audio
+            .bridge
             .set_volume_levels(self.options.music_volume, self.options.sfx_volume);
         {
             let tick_state = self.session.gameplay_tick_state_mut();
@@ -4333,6 +4302,34 @@ impl LiveGameplaySessionController {
         repeat: bool,
         is_synthetic: bool,
     ) -> GameplayKeyOutcome {
+        if self.script_menu_error.is_some() {
+            return GameplayKeyOutcome::Continue;
+        }
+        if self.session.campaign_failed() && !self.pause_menu_open && !self.options_menu_open {
+            if let Some(action) = failure_key(&mut self.session, code, state, repeat, is_synthetic)
+            {
+                self.pending_pause_action = Some(action);
+            } else if code == KeyCode::F12 {
+                let _ = self.input.on_key(code, state, repeat, is_synthetic);
+            }
+            return GameplayKeyOutcome::Continue;
+        }
+        if self.script_menu.is_open() {
+            if let Err(error) =
+                self.script_menu
+                    .handle_key(&mut self.session, code, state, repeat, is_synthetic)
+            {
+                // A failed return may already have changed the script owner.
+                // Report it on redraw and never replay the selection.
+                self.script_menu_error = Some(error);
+            }
+            if !self.script_menu.is_open() {
+                self.input.on_focus_lost();
+                self.last_redraw = Some(Instant::now());
+                self.accumulated_ms = 0;
+            }
+            return GameplayKeyOutcome::Continue;
+        }
         let was_options_open = self.options_menu_open;
         let options_result = handle_options_menu_key(
             &mut self.options_menu_open,
@@ -4412,6 +4409,7 @@ impl LiveGameplaySessionController {
                 .is_playing()
         {
             self.session.skip_active_cutscene();
+            self.audio.bridge.discard_stopped_speech();
             return GameplayKeyOutcome::Continue;
         }
         let was_paused = self.pause_menu_open;
@@ -4465,8 +4463,22 @@ impl LiveGameplaySessionController {
             }
             return GameplayKeyOutcome::Continue;
         }
+        // A story retry replaces the session even when the map is open.
+        // Never leak that R into the per-tick restart for standalone races.
+        if code == KeyCode::KeyR
+            && state == ElementState::Pressed
+            && !repeat
+            && !is_synthetic
+            && !self.pause_menu_open
+            && !self.options_menu_open
+            && self.session.requires_scene_retry()
+        {
+            self.full_map_open = false;
+            self.pending_pause_action = Some(PauseMenuAction::RestartMission);
+            return GameplayKeyOutcome::Continue;
+        }
         if handle_next_chapter_enter_key(
-            self.session.next_campaign_transition_target(),
+            self.session.manual_campaign_transition_target(),
             self.options_menu_open,
             self.full_map_open,
             self.pause_menu_open,
@@ -4495,7 +4507,11 @@ impl LiveGameplaySessionController {
     }
 
     fn mouse_look_enabled(&self) -> bool {
-        !self.pause_menu_open && !self.options_menu_open && !self.full_map_open
+        !self.pause_menu_open
+            && !self.options_menu_open
+            && !self.full_map_open
+            && !self.script_menu.is_open()
+            && !self.session.campaign_failed()
     }
 
     /// Forward one mouse button event to the live gameplay input tracker when
@@ -4564,10 +4580,13 @@ impl LiveGameplaySessionController {
         }
         let viewport = [self.surface_config.width, self.surface_config.height];
 
+        if let Some(error) = &self.script_menu_error {
+            return Err(format!("script menu failed: {error}"));
+        }
+        self.refresh_script_menu();
         let now = Instant::now();
-        if self.pause_menu_open || self.options_menu_open {
-            // Freeze gameplay simulation while the in-game pause/options menu is open so
-            // resuming never triggers a wall-clock catch-up burst.
+        if self.pause_menu_open || self.options_menu_open || self.gameplay_stopped() {
+            // A modal return or a scene change must not release a burst of old ticks.
             self.last_redraw = Some(now);
             self.accumulated_ms = 0;
         } else {
@@ -4587,7 +4606,6 @@ impl LiveGameplaySessionController {
             }
 
             for _ in 0..ticks_to_run {
-                self.cutscene.tick(FIXED_TICK_MS);
                 let tick_dt_ms = if let Some(cc) = self.carcyclopedia.as_mut() {
                     cc.tick(FIXED_TICK_MS);
                     if let Some(card) = cc.selected_card() {
@@ -4608,43 +4626,30 @@ impl LiveGameplaySessionController {
                             .cutscene_host
                             .is_playing()
                     {
-                        if let Ok(animated) = self.session.tick_cutscene_scene_frame(FIXED_TICK_MS)
-                        {
-                            self.summary.mission_humans_animated = animated;
-                        }
-                        if !self.host_audio_bridge.has_voice() {
-                            if let Some(first_voice_path) = self.session.pop_cutscene_voice_path() {
-                                if let Ok(installation) =
-                                    lhr_assets::Installation::open(&self.config.root)
-                                {
-                                    let mut next_path = Some(first_voice_path);
-                                    while let Some(voice_path) = next_path {
-                                        if self
-                                            .host_audio_bridge
-                                            .play_voice_track(&installation, &voice_path)
-                                        {
-                                            if let Some(stem) = voice_track_stem(&voice_path) {
-                                                self.session.start_lip_sync_speech(stem);
-                                            }
-                                            break;
-                                        }
-                                        next_path = self.session.pop_cutscene_voice_path();
-                                    }
-                                }
-                            }
-                        }
+                        self.summary.mission_humans_animated = self
+                            .session
+                            .tick_cutscene_scene_frame(FIXED_TICK_MS)
+                            .map_err(|error| {
+                                format!("tick_cutscene_scene_frame failed: {error}")
+                            })?;
+                        self.session.play_pending_speech(&mut self.audio.bridge);
                     }
                     self.summary.tick_count = self.summary.tick_count.saturating_add(1);
                     self.has_ticked = true;
                     FIXED_TICK_MS
                 } else {
-                    let prev_in_car = self.summary.in_car;
-                    let prev_shots_fired = self.summary.shots_fired;
                     let input = self.input.take_tick_input();
                     let report = self
                         .session
                         .tick_gameplay(FIXED_TICK_MS, &input)
                         .map_err(|error| format!("tick_gameplay failed: {error}"))?;
+                    self.audio.on_gameplay_tick(
+                        &mut self.session,
+                        &self.summary,
+                        &report,
+                        &self.config.root,
+                        &self.config.mission,
+                    )?;
                     self.summary = TickSummary::from_report(&report);
                     self.has_ticked = true;
                     if self.session.gameplay_tick_state().championship_modal_open() {
@@ -4652,203 +4657,15 @@ impl LiveGameplaySessionController {
                         self.input.on_focus_lost();
                     }
 
-                    if report.in_car != prev_in_car {
-                        self.host_audio_bridge.trigger_car_door();
-                    }
-                    if report.shots_fired > prev_shots_fired {
-                        self.host_audio_bridge.trigger_gunshot();
-                    }
-                    if self.session.take_glass_shatter_audio_trigger() {
-                        self.host_audio_bridge.trigger_glass_shatter();
-                    }
-                    let (siren_needed, car_rpm_norm, current_mise01_phase) = {
-                        let tick_state = self.session.gameplay_tick_state();
-                        (
-                            tick_state.police_siren_active(),
-                            tick_state.car_rpm.clamp(0.0, 1.0),
-                            tick_state.mise01.active.then_some(tick_state.mise01.phase),
-                        )
-                    };
-                    self.host_audio_bridge.set_siren(siren_needed);
-                    if current_mise01_phase != self.last_mise01_phase {
-                        self.last_mise01_phase = current_mise01_phase;
-                        if let Ok(installation) = lhr_assets::Installation::open(&self.config.root)
-                        {
-                            if let Err(error) = self.host_audio_bridge.load_and_play_mission_music(
-                                &installation,
-                                &self.config.mission,
-                                current_mise01_phase,
-                                0.35,
-                                45.0,
-                            ) {
-                                eprintln!("Note: mission music phase switch skipped: {error}");
-                            }
-                            let voice_idx = match current_mise01_phase {
-                                Some(Mise01Phase::BoardTaxi) => Some(0usize),
-                                Some(Mise01Phase::EscapeMorello) => Some(1usize),
-                                Some(Mise01Phase::MissionComplete) => Some(2usize),
-                                _ => None,
-                            };
-                            if let Some(idx) = voice_idx {
-                                if let Some(voice_path) = self.chapter_voice_tracks.get(idx) {
-                                    if self
-                                        .host_audio_bridge
-                                        .play_voice_track(&installation, voice_path)
-                                    {
-                                        if let Some(stem) = voice_track_stem(voice_path) {
-                                            self.session.start_lip_sync_speech(stem);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        let mut played_native_speech = false;
-                        if !self.host_audio_bridge.has_voice() {
-                            if let Some(first_voice_path) = self.session.pop_cutscene_voice_path() {
-                                if let Ok(installation) =
-                                    lhr_assets::Installation::open(&self.config.root)
-                                {
-                                    let mut next_path = Some(first_voice_path);
-                                    while let Some(voice_path) = next_path {
-                                        if self
-                                            .host_audio_bridge
-                                            .play_voice_track(&installation, &voice_path)
-                                        {
-                                            if let Some(stem) = voice_track_stem(&voice_path) {
-                                                self.session.start_lip_sync_speech(stem);
-                                            }
-                                            played_native_speech = true;
-                                            break;
-                                        }
-                                        next_path = self.session.pop_cutscene_voice_path();
-                                    }
-                                }
-                            }
-                        }
-                        if !self.host_audio_bridge.has_voice() {
-                            if let Some(first_speech_id) = self.session.pop_staged_speech_id() {
-                                if let Ok(installation) =
-                                    lhr_assets::Installation::open(&self.config.root)
-                                {
-                                    let mut next_id = Some(first_speech_id);
-                                    while let Some(speech_id) = next_id {
-                                        let voice_path = format!("sounds/{speech_id:08}.wav");
-                                        if self
-                                            .host_audio_bridge
-                                            .play_voice_track(&installation, &voice_path)
-                                        {
-                                            if let Some(stem) = voice_track_stem(&voice_path) {
-                                                self.session.start_lip_sync_speech(stem);
-                                            }
-                                            played_native_speech = true;
-                                            break;
-                                        }
-                                        next_id = self.session.pop_staged_speech_id();
-                                    }
-                                }
-                            }
-                        }
-                        if !played_native_speech
-                            && self.last_mise01_phase.is_none()
-                            && self.next_chapter_voice_index < self.chapter_voice_tracks.len()
-                        {
-                            self.chapter_voice_elapsed_ms =
-                                self.chapter_voice_elapsed_ms.saturating_add(report.dt_ms);
-                            let trigger_ms =
-                                (self.next_chapter_voice_index as u32).saturating_mul(14_000);
-                            if self.chapter_voice_elapsed_ms >= trigger_ms
-                                && !self.host_audio_bridge.has_voice()
-                            {
-                                if let Ok(installation) =
-                                    lhr_assets::Installation::open(&self.config.root)
-                                {
-                                    let voice_path = self.chapter_voice_tracks
-                                        [self.next_chapter_voice_index]
-                                        .clone();
-                                    if self
-                                        .host_audio_bridge
-                                        .play_voice_track(&installation, &voice_path)
-                                    {
-                                        if let Some(stem) = voice_track_stem(&voice_path) {
-                                            self.session.start_lip_sync_speech(stem);
-                                        }
-                                    }
-                                }
-                                self.next_chapter_voice_index += 1;
-                            }
-                        }
-                    }
-                    let cue_input = AudioCueInput {
-                        dt_s: report.dt_ms as f32 * 0.001,
-                        in_car: report.in_car,
-                        engine_running: report.in_car,
-                        car_speed_mps: report.car_speed_kmh / 3.6,
-                        car_gear: report.car_gear,
-                        car_rpm_norm,
-                        engine_load: report.engine_load,
-                        clutch_engagement: report.clutch_engagement,
-                        just_shifted: report.just_shifted,
-                        skid_intensity: report.skid_intensity,
-                        horn_pressed: input.horn_pressed,
-                        handbrake: input.sprint_or_handbrake || input.handbrake,
-                        brake_input: input.backward,
-                        on_foot_speed_mps: report.on_foot_speed_mps,
-                        player_pos: report.player_pos,
-                        camera_pos: report.camera_pos,
-                        camera_target: report.camera_target,
-                        ..AudioCueInput::default()
-                    };
-                    let (nearest_traffic_dist, nearest_tram_dist, pursuer_dist) = {
-                        let ab = &self.session.gameplay_tick_state().audio_bridge;
-                        (
-                            ab.nearest_traffic_dist_m,
-                            ab.nearest_tram_dist_m,
-                            ab.pursuer_dist_m,
-                        )
-                    };
-                    self.host_audio_bridge.set_spatial_distances(
-                        nearest_traffic_dist,
-                        nearest_tram_dist,
-                        pursuer_dist,
-                    );
-                    let _ = sync_gameplay_audio(
-                        &mut self.session,
-                        &mut self.host_audio_bridge,
-                        &cue_input,
-                    );
                     report.dt_ms
                 };
 
-                let frames = stereo_frames_for_ms(
-                    INTERACTIVE_AUDIO_SAMPLE_RATE,
-                    tick_dt_ms,
-                    &mut self.audio_frame_remainder,
-                );
-                if frames > 0 {
-                    self.audio_pcm_buf.resize(frames * 2, 0.0);
-                    if self
-                        .session
-                        .audio()
-                        .mix_stereo(INTERACTIVE_AUDIO_SAMPLE_RATE, &mut self.audio_pcm_buf)
-                        .is_ok()
-                    {
-                        self.host_audio_bridge
-                            .mix_music_into(&mut self.audio_pcm_buf);
-                        if let Some(output) = self.audio_output.as_mut() {
-                            let queued = output.status().map(|st| st.queued_frames).unwrap_or(0);
-                            if queued <= MAX_QUEUED_AUDIO_FRAMES {
-                                if let Err(error) = output.push(&self.audio_pcm_buf) {
-                                    eprintln!(
-                                        "Live CPAL audio output degraded to silent mode: {error}"
-                                    );
-                                    let _ = output.clear_queue();
-                                    self.audio_output = None;
-                                }
-                            }
-                        }
-                    }
+                self.refresh_script_menu();
+                if self.gameplay_stopped() {
+                    break;
                 }
+                self.audio
+                    .mix_tick(&mut self.session, tick_dt_ms, &mut self.audio_output)?;
             }
         }
 
@@ -4874,8 +4691,7 @@ impl LiveGameplaySessionController {
         } else if self.use_scene_camera {
             resolve_scene_camera_for_snapshot(
                 self.boot_scene_camera.as_ref(),
-                Some(&self.cutscene),
-                Some(&self.session.gameplay_tick_state().cutscene_host),
+                &self.session,
                 &mut snapshot,
                 viewport,
                 &mut self.summary,
@@ -4895,8 +4711,7 @@ impl LiveGameplaySessionController {
         {
             resolve_scene_camera_for_snapshot(
                 None,
-                None,
-                Some(&self.session.gameplay_tick_state().cutscene_host),
+                &self.session,
                 &mut snapshot,
                 viewport,
                 &mut self.summary,
@@ -4930,7 +4745,14 @@ impl LiveGameplaySessionController {
             &snapshot.lighting,
             &snapshot.reflections,
         )?;
-        if let Some(cc) = self.carcyclopedia.as_ref() {
+        if self.script_menu.is_open() {
+            let menu = self
+                .script_menu
+                .overlay(&self.session, self.text_db.as_ref())?;
+            let texture = menu.build_texture(viewport, self.hud_assets.as_ref());
+            self.gpu_sync
+                .sync_hud_overlay_texture(&mut self.renderer, viewport, texture)?;
+        } else if let Some(cc) = self.carcyclopedia.as_ref() {
             let mut telemetry = LiveHudTelemetry {
                 carcyclopedia: Some(cc.to_hud_card()),
                 ..LiveHudTelemetry::default()
@@ -4996,7 +4818,34 @@ impl LiveGameplaySessionController {
         }
         let hud_design = [viewport[0] as f32, viewport[1] as f32];
 
-        if self.input.take_screenshot_request() {
+        // One rendered frame, even when it needed several fixed updates.
+        // Never hide a blocking menu, or consume mission frames while paused.
+        if self.carcyclopedia.is_none()
+            && !self.pause_menu_open
+            && !self.options_menu_open
+            && !self.gameplay_stopped()
+            && !self.session.present_mission_frame()?
+        {
+            self.next_frame_at = Instant::now() + Duration::from_millis(u64::from(FIXED_TICK_MS));
+            return Ok(());
+        }
+        let frame = &snapshot.frame;
+        let renderer = &self.renderer;
+        let surface_config = &self.surface_config;
+        let presented = swapchain.present_redraw(window, renderer, surface_config, |texture| {
+            let view = texture.create_view(&Default::default());
+            let encoder = renderer.render_scene_frame_with_overlay(
+                &view,
+                viewport[0],
+                viewport[1],
+                frame,
+                hud_design,
+            )?;
+            Ok(vec![encoder.finish()])
+        })?;
+        // A timeout or surface reconfiguration did not display this frame.
+        // Leave F12 pending until the next successful presentation.
+        if presented && self.input.take_screenshot_request() {
             let screenshot_path = self
                 .config
                 .screenshot_dir
@@ -5022,21 +4871,6 @@ impl LiveGameplaySessionController {
                 screenshot_path.display()
             );
         }
-
-        let frame = &snapshot.frame;
-        let renderer = &self.renderer;
-        let surface_config = &self.surface_config;
-        let _scheduled = swapchain.present_redraw(window, renderer, surface_config, |texture| {
-            let view = texture.create_view(&Default::default());
-            let encoder = renderer.render_scene_frame_with_overlay(
-                &view,
-                viewport[0],
-                viewport[1],
-                frame,
-                hud_design,
-            )?;
-            Ok(vec![encoder.finish()])
-        })?;
         self.next_frame_at = Instant::now() + Duration::from_millis(u64::from(FIXED_TICK_MS));
         Ok(())
     }
@@ -5047,9 +4881,13 @@ impl LiveGameplaySessionController {
         self.renderer.device.poll(wgpu::Maintain::Wait);
         let counts = teardown_live_resources(
             &mut self.session,
-            &mut self.host_audio_bridge,
+            &mut self.audio.bridge,
             &mut self.audio_output,
         )?;
+        // Failed missions apply GarageGameDone during release. The profile
+        // survives terminal disposal, unlike mission actors and garage slots.
+        self.profile
+            .finish(self.session.garage_roster().profile())?;
         let zero_leaks = counts == MissionOwnedCounts::default();
         println!(
             "Live gameplay session disposed: mission={} ticks={} zero_leaks={} owned_counts={:?}",
@@ -5064,10 +4902,8 @@ impl LiveGameplaySessionController {
     }
 }
 
-/// Open a real `winit` DX12 gameplay window (`1280x720` default), boot the
-/// requested mission (`MISE01` or `freeride`), and run a live 60 FPS
-/// interactive gameplay loop until window close or `Esc`, verifying zero
-/// resource leaks on exit.
+/// Boot the requested mission in a winit window and run until a close,
+/// menu return or campaign completion. Check resource counts on exit.
 pub fn run_interactive_gameplay_window(config: InteractiveGameplayConfig) -> Result<(), String> {
     config.validate()?;
     let event_loop =
@@ -5134,6 +4970,81 @@ impl InteractiveGameplayApp {
         }
         self.exit_requested = true;
         event_loop.exit();
+    }
+
+    fn dispatch_key(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        code: KeyCode,
+        state: ElementState,
+        repeat: bool,
+        is_synthetic: bool,
+    ) {
+        let Some(controller) = self.controller.as_mut() else {
+            return;
+        };
+        let _ = controller.handle_key(code, state, repeat, is_synthetic);
+        match controller.take_pause_action() {
+            Some(PauseMenuAction::ReturnToMainMenu | PauseMenuAction::QuitApp) => {
+                self.exit_requested = true;
+                event_loop.exit();
+            }
+            Some(PauseMenuAction::RestartMission) => self.reload_scene(event_loop, None),
+            Some(PauseMenuAction::NextMission(next_scene)) => {
+                self.reload_scene(event_loop, Some(next_scene))
+            }
+            Some(PauseMenuAction::Resume) | None => {}
+        }
+    }
+
+    fn reload_scene(&mut self, event_loop: &ActiveEventLoop, next: Option<String>) {
+        if let Err(error) = self.replace_session(next) {
+            self.fail(event_loop, error);
+        }
+    }
+
+    fn replace_session(&mut self, next: Option<String>) -> Result<(), String> {
+        let old = self.controller.as_ref().ok_or("no mission to replace")?;
+        if let Some(scene) = next {
+            self.config.incoming_change = Some(old.campaign_arrival()?);
+            self.config.pending_binary_save = None;
+            self.config.championship_mode = false;
+            self.config.freeride_selection = scene
+                .eq_ignore_ascii_case(FREERIDE_MISSION)
+                .then(default_freeride_selection);
+            self.config.mission = scene;
+        } else {
+            self.config.incoming_change = old.initial_mission_change();
+            self.config.pending_binary_save = None;
+        }
+        // Keep only the presentation device across a restart. Closing a
+        // mission still releases all of its meshes, audio and game owners.
+        let gpu = old.renderer.render_device();
+        let old = self.controller.take().ok_or("no mission to close")?;
+        let report = old.shutdown()?;
+        if !report.zero_leaks || report.owned_counts_after_disposal != MissionOwnedCounts::default()
+        {
+            return Err(format!(
+                "scene change leaked mission owners: {:?}",
+                report.owned_counts_after_disposal
+            ));
+        }
+        let window = self.window.as_ref().ok_or("no gameplay window")?;
+        let size = window.inner_size();
+        let surface = self.surface_config.as_mut().ok_or("no gameplay surface")?;
+        surface.width = size.width.max(1);
+        surface.height = size.height.max(1);
+        let fresh = LiveGameplaySessionController::start_on_swapchain(
+            self.config.clone(),
+            self.adapter.as_ref().ok_or("no gameplay adapter")?,
+            gpu,
+            self.swapchain.as_ref().ok_or("no gameplay swapchain")?,
+            surface.clone(),
+        )?;
+        window.set_title(&fresh.window_title());
+        self.controller = Some(fresh);
+        window.request_redraw();
+        Ok(())
     }
 
     fn initialize_window_and_session(
@@ -5229,146 +5140,7 @@ impl ApplicationHandler for InteractiveGameplayApp {
                 ..
             } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
-                    if let Some(controller) = self.controller.as_mut() {
-                        let _ =
-                            controller.handle_key(code, event.state, event.repeat, is_synthetic);
-                        match controller.take_pause_action() {
-                            Some(PauseMenuAction::ReturnToMainMenu | PauseMenuAction::QuitApp) => {
-                                self.exit_requested = true;
-                                event_loop.exit();
-                            }
-                            Some(PauseMenuAction::RestartMission) => {
-                                println!(
-                                    "Restarting standalone mission '{}'...",
-                                    self.config.mission
-                                );
-                                if let Some(old_controller) = self.controller.take() {
-                                    match old_controller.shutdown() {
-                                        Ok(report) => {
-                                            if !report.zero_leaks
-                                                || report.owned_counts_after_disposal
-                                                    != MissionOwnedCounts::default()
-                                            {
-                                                self.fail(
-                                                    event_loop,
-                                                    format!(
-                                                        "Mission restart leaked mission owners: {:?}",
-                                                        report.owned_counts_after_disposal
-                                                    ),
-                                                );
-                                                return;
-                                            }
-                                        }
-                                        Err(error) => {
-                                            self.fail(event_loop, error);
-                                            return;
-                                        }
-                                    }
-                                }
-                                match (
-                                    self.adapter.as_ref(),
-                                    self.surface_config.as_mut(),
-                                    self.swapchain.as_mut(),
-                                    self.window.as_ref(),
-                                ) {
-                                    (
-                                        Some(adapter),
-                                        Some(surface_config),
-                                        Some(swapchain),
-                                        Some(win),
-                                    ) => {
-                                        let size = win.inner_size();
-                                        surface_config.width = size.width.max(1);
-                                        surface_config.height = size.height.max(1);
-                                        match LiveGameplaySessionController::start_on_swapchain(
-                                            self.config.clone(),
-                                            adapter,
-                                            swapchain,
-                                            surface_config.clone(),
-                                        ) {
-                                            Ok(new_controller) => {
-                                                self.controller = Some(new_controller);
-                                                win.request_redraw();
-                                            }
-                                            Err(error) => self.fail(event_loop, error),
-                                        }
-                                    }
-                                    _ => {
-                                        self.exit_requested = true;
-                                        event_loop.exit();
-                                    }
-                                }
-                            }
-                            Some(PauseMenuAction::NextMission(next_scene)) => {
-                                println!(
-                                    "Transitioning standalone campaign from '{}' to next chapter '{}'...",
-                                    self.config.mission, next_scene
-                                );
-                                if let Some(old_controller) = self.controller.take() {
-                                    match old_controller.shutdown() {
-                                        Ok(report) => {
-                                            if !report.zero_leaks
-                                                || report.owned_counts_after_disposal
-                                                    != MissionOwnedCounts::default()
-                                            {
-                                                self.fail(
-                                                    event_loop,
-                                                    format!(
-                                                        "Campaign chapter transition leaked mission owners: {:?}",
-                                                        report.owned_counts_after_disposal
-                                                    ),
-                                                );
-                                                return;
-                                            }
-                                        }
-                                        Err(error) => {
-                                            self.fail(event_loop, error);
-                                            return;
-                                        }
-                                    }
-                                }
-                                self.config.mission = next_scene.clone();
-                                self.config.freeride_selection = next_scene
-                                    .eq_ignore_ascii_case(FREERIDE_MISSION)
-                                    .then(default_freeride_selection);
-                                match (
-                                    self.adapter.as_ref(),
-                                    self.surface_config.as_mut(),
-                                    self.swapchain.as_mut(),
-                                    self.window.as_ref(),
-                                ) {
-                                    (
-                                        Some(adapter),
-                                        Some(surface_config),
-                                        Some(swapchain),
-                                        Some(win),
-                                    ) => {
-                                        let size = win.inner_size();
-                                        surface_config.width = size.width.max(1);
-                                        surface_config.height = size.height.max(1);
-                                        match LiveGameplaySessionController::start_on_swapchain(
-                                            self.config.clone(),
-                                            adapter,
-                                            swapchain,
-                                            surface_config.clone(),
-                                        ) {
-                                            Ok(new_controller) => {
-                                                win.set_title(&new_controller.window_title());
-                                                self.controller = Some(new_controller);
-                                                win.request_redraw();
-                                            }
-                                            Err(error) => self.fail(event_loop, error),
-                                        }
-                                    }
-                                    _ => {
-                                        self.exit_requested = true;
-                                        event_loop.exit();
-                                    }
-                                }
-                            }
-                            Some(PauseMenuAction::Resume) | None => {}
-                        }
-                    }
+                    self.dispatch_key(event_loop, code, event.state, event.repeat, is_synthetic);
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -5398,6 +5170,11 @@ impl ApplicationHandler for InteractiveGameplayApp {
                 {
                     if let Err(error) = controller.step_and_render(window, swapchain) {
                         self.fail(event_loop, error);
+                    } else if let Some(change) = controller.pending_mission_change() {
+                        let target = change.target().to_owned();
+                        self.reload_scene(event_loop, Some(target));
+                    } else if controller.campaign_finished() {
+                        event_loop.exit();
                     }
                 }
             }
@@ -5833,84 +5610,15 @@ mod tests {
     }
 
     #[test]
-    fn mise01_playthrough_script_and_hud_overlay_cover_full_mission_arc() {
-        // Ticks 0..10: idle for BoardTaxi prompt & subtitle visibility.
-        for t in 0..10 {
-            let input = ScriptedAction::Mise01Playthrough.input_for_tick(t, false);
-            assert_eq!(input, GameplayInputState::default());
+    fn mise01_capture_inputs_do_not_force_script_outcomes() {
+        for tick in [0, 10, 15, 20, 25] {
+            for seated in [false, true] {
+                assert_eq!(
+                    ScriptedAction::Mise01Playthrough.input_for_tick(tick, seated),
+                    GameplayInputState::default()
+                );
+            }
         }
-        // Tick 10: press E to board Tommy's taxi.
-        let t10 = ScriptedAction::Mise01Playthrough.input_for_tick(10, false);
-        assert!(t10.enter_exit_car_pressed);
-        assert_eq!(t10.forward, 0.0);
-
-        // Ticks 11..: retry boarding every 10 ticks while not yet in car.
-        assert!(
-            !ScriptedAction::Mise01Playthrough
-                .input_for_tick(15, false)
-                .enter_exit_car_pressed
-        );
-        assert!(
-            ScriptedAction::Mise01Playthrough
-                .input_for_tick(20, false)
-                .enter_exit_car_pressed
-        );
-
-        // Once in car: drive smoothly forward toward Salieri's Bar.
-        let drive = ScriptedAction::Mise01Playthrough.input_for_tick(25, true);
-        assert_eq!(drive.forward, 1.0);
-        assert!(!drive.enter_exit_car_pressed);
-
-        // Verify HUD overlay mapping for active MISE01 phases.
-        let mut mise01 = Mise01MissionState::for_mission("MISE01", [0.0, 0.0, 0.0], 0.0);
-        let mut hud_board = LiveHudTelemetry::default();
-        apply_mise01_hud_overlay(&mut hud_board, &mise01);
-        assert!(hud_board
-            .objective_text
-            .as_deref()
-            .unwrap()
-            .contains("Nastup do taxíku"));
-        assert!(hud_board
-            .subtitle_text
-            .as_deref()
-            .unwrap()
-            .contains("Podzim 1930"));
-        assert_eq!(hud_board.mission_banner, None);
-        assert!(hud_board.objective_distance_m.is_some());
-        assert!(hud_board
-            .traffic_blips
-            .iter()
-            .any(|b| b.kind == RadarBlipKind::Objective));
-        assert!(!hud_board
-            .traffic_blips
-            .iter()
-            .any(|b| b.kind == RadarBlipKind::Pursuer));
-
-        // Boarding triggers EscapeMorello with pursuer blip and chase banner.
-        mise01.tick(16, [0.0, 0.0, 0.0], 0.0, true, 0.0);
-        let mut hud_chase = LiveHudTelemetry::default();
-        apply_mise01_hud_overlay(&mut hud_chase, &mise01);
-        assert_eq!(
-            hud_chase.mission_banner.as_deref(),
-            Some("PRONÁSLEDOVÁNÍ MORELLOVÝCH GANGSTERŮ")
-        );
-        assert!(hud_chase
-            .traffic_blips
-            .iter()
-            .any(|b| b.kind == RadarBlipKind::Objective));
-        assert!(hud_chase
-            .traffic_blips
-            .iter()
-            .any(|b| b.kind == RadarBlipKind::Pursuer));
-
-        // Arriving at Salieri's Bar completes the mission and clears objective distance.
-        let bar = mise01.salieri_bar_xz;
-        mise01.tick(16, [bar[0], 0.0, bar[1]], 0.0, true, 30.0);
-        assert!(mise01.is_complete());
-        let mut hud_done = LiveHudTelemetry::default();
-        apply_mise01_hud_overlay(&mut hud_done, &mise01);
-        assert_eq!(hud_done.mission_banner.as_deref(), Some("MISE SPLNĚNA"));
-        assert_eq!(hud_done.objective_distance_m, None);
     }
 
     #[test]
@@ -6337,6 +6045,68 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retry_reuses_the_saved_garage_with_the_profiles_final_unlocks() {
+        let root = std::env::temp_dir().join(format!("lhr-profile-retry-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let fresh = || {
+            MissionLoadSession::new(
+                lhr_assets::Installation::open(&root).unwrap(),
+                Pc24PrecisionState::new(false),
+            )
+            .unwrap()
+        };
+        let mut arrival = CampaignArrival::default();
+        arrival.garage.cars[7] = 4;
+        arrival.garage.shown_cars[12] = 6;
+        arrival.garage.steal_cars = 0x80;
+        arrival.garage.set_profile(FreerideProfile::NEW_PROFILE);
+        let mut outgoing = fresh();
+        CampaignArrival::stage(Some(&arrival), None, &mut outgoing, "story").unwrap();
+        outgoing
+            .adopt_load_save_profile(ProfileFileIntake::NoProfileFile)
+            .unwrap();
+        outgoing.save_game_new_game_for_new_mission().unwrap();
+        assert_eq!(outgoing.garage_roster(), arrival.garage);
+
+        // A failed mission can unlock a race car during GarageGameDone.
+        // Its new campaign slots and theft permissions must stay behind.
+        let profile = ProfileProgress::open(&root, 1, "Driver").unwrap();
+        let mut changed = outgoing.garage_roster();
+        changed.cars[9] = 7;
+        changed.steal_cars |= 8;
+        changed.freeride_enabled = 3;
+        changed.freeride_cars = 1 << 20;
+        changed.race_cars = 0x11;
+        outgoing.restore_garage_roster(changed);
+        assert_eq!(
+            teardown_session(&mut outgoing).unwrap(),
+            MissionOwnedCounts::default()
+        );
+        profile.finish(outgoing.garage_roster().profile()).unwrap();
+
+        let incoming = ProfileProgress::open(&root, 1, "Driver").unwrap().unlocks();
+        assert_eq!(incoming, changed.profile());
+        for retry in [Some(&arrival), None] {
+            let mut session = fresh();
+            CampaignArrival::stage(retry, Some(incoming), &mut session, "story").unwrap();
+            session
+                .adopt_load_save_profile(ProfileFileIntake::NoProfileFile)
+                .unwrap();
+            session.save_game_new_game_for_new_mission().unwrap();
+            let mut expected = retry.map(|a| a.garage).unwrap_or_default();
+            expected.set_profile(incoming);
+            assert_eq!(session.garage_roster(), expected);
+            assert_eq!(
+                teardown_session(&mut session).unwrap(),
+                MissionOwnedCounts::default()
+            );
+        }
+        let other = ProfileProgress::open(&root, 4, "Other").unwrap();
+        assert_eq!(other.unlocks(), FreerideProfile::NEW_PROFILE);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -7054,7 +6824,12 @@ mod tests {
             fares_completed: 7,
             completed_missions: vec!["MISE01".to_string()],
         };
-        apply_saved_profile_to_session(&mut session, &profile);
+        let mut taxi = profile.clone();
+        taxi.mission_name = "mise02a-taxi".into();
+        let before = session.gameplay_tick_state().clone();
+        assert!(apply_saved_profile_to_session(&mut session, &taxi).is_err());
+        assert_eq!(session.gameplay_tick_state(), &before);
+        apply_saved_profile_to_session(&mut session, &profile).unwrap();
 
         let state = session.gameplay_tick_state();
         assert!((state.player_yaw - 0.75).abs() < 1e-5);

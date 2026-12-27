@@ -212,7 +212,9 @@ impl DynamicCollisionResolver for RailwayFloorResolver<'_> {
         &self,
         key: DynamicCollisionKey,
     ) -> Result<Option<&DynamicCollisionObject>, String> {
-        let DynamicCollisionKey::Actor { actor, slot } = key;
+        let DynamicCollisionKey::Actor { actor, slot } = key else {
+            return Ok(None);
+        };
         if actor == self.actor && slot >= 1000 {
             let idx = (slot - 1000) as usize;
             return Ok(self.rt.dummy_colls.get(idx).map(|d| &d.coll));

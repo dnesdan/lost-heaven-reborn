@@ -164,8 +164,8 @@ pub fn sample_rotation_channel(
     sample_rotation_keys(track.key_times(), track.key_values(), current_ms)
 }
 
-/// Slice adapter for caller-owned records, in original WXYZ order. Strictly
-/// increasing keys and nonnegative times through frame65535 are admitted.
+/// Slice adapter for caller-owned records, in original WXYZ order. Nondecreasing
+/// key times and nonnegative samples through frame 65535 are admitted.
 /// Selection uses integer time/40; the interpolation fraction separately uses
 /// the original f32 0.025 constant. Thus an exact key time can still execute
 /// Slerp, and times before/after the track clamp without looping.
@@ -177,7 +177,7 @@ pub fn sample_rotation_keys(
     if times.is_empty()
         || times.len() != values.len()
         || times.len() > u16::MAX as usize
-        || times.windows(2).any(|pair| pair[0] >= pair[1])
+        || !times.is_sorted()
     {
         return Err(RotationUnavailable::InvalidTrack);
     }
@@ -191,6 +191,10 @@ pub fn sample_rotation_keys(
     } else if frame >= times[last] {
         SQuat { wxyz: values[last] }
     } else {
+        // mafia-re 2a0d9f5 ls3df/I3D/anim/I3d_interpolator.cpp:143-166
+        // The first strictly later key ends this interval. A run of equal
+        // times is approached through its first value and left from its last.
+        // Thus times[left] <= frame < times[right] even at a repeated key.
         let right = times.partition_point(|&time| time <= frame);
         let left = right - 1;
         let frame_time = mul(current_ms as f32, f32::from_bits(0x3ccc_cccd))?;
@@ -359,6 +363,84 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_repeated_frames_keep_distinct_incoming_and_outgoing_rotations() {
+        let times = [0, 0, 1, 1, 1, 2, 2];
+        // Non-unit inputs keep both intervals linear. Each midpoint has
+        // components 3 and 4 before normalization. The middle NaN is never read.
+        let keys = [
+            [0., 0., 0., 1.],
+            [3., 0., 0., 0.],
+            [3., 8., 0., 0.],
+            [f32::NAN; 4],
+            [0., 0., 3., 0.],
+            [0., 0., 3., 8.],
+            [0., 2., 0., 0.],
+        ];
+        for (ms, expected) in [
+            (0, [1., 0., 0., 0.]),
+            (20, [0.6, 0.8, 0., 0.]),
+            (40, [0., 0., 1., 0.]),
+            (60, [0., 0., 0.6, 0.8]),
+            (80, [0., 1., 0., 0.]),
+            (81, [0., 1., 0., 0.]),
+        ] {
+            let sample = sample_rotation_keys(&times, &keys, ms).unwrap();
+            assert_eq!(
+                sample.wxyz.map(f32::to_bits),
+                expected.map(f32::to_bits),
+                "{ms} ms"
+            );
+        }
+    }
+
+    #[test]
+    fn coincident_endpoints_clamp_to_opposite_keys_at_the_last_frame() {
+        let times = [u16::MAX; 2];
+        let keys = [[2., 0., 0., 0.], [0., 0., -2., 0.]];
+        let start = u32::from(u16::MAX) * 40;
+        let sample = |ms| sample_rotation_keys(&times, &keys, ms).map(|q| q.wxyz);
+        assert_eq!(sample(start - 1), Ok([1., 0., 0., 0.]));
+        assert_eq!(sample(start), Ok([0., 0., -1., 0.]));
+        assert_eq!(sample(start + 39), Ok([0., 0., -1., 0.]));
+        assert_eq!(
+            sample(start + 40),
+            Err(RotationUnavailable::TimeOutsideVerifiedDomain)
+        );
+    }
+
+    #[test]
+    fn exact_repeated_key_still_runs_slerp_on_the_outgoing_pair() {
+        let a = [1., 0., 0., 0.];
+        let b = [0., 1., 0., 0.];
+        let keys = [a, [f32::NAN; 4], b, a];
+        let sample = |ms| sample_rotation_keys(&[0, 1, 1, 2], &keys, ms);
+        assert_eq!(sample(39), Err(RotationUnavailable::NumericDomain));
+        // At fraction zero, the orthogonal pair still exceeds the angle bound.
+        for ms in [40, 41] {
+            assert_eq!(sample(ms), Err(RotationUnavailable::SphericalInterpolation));
+        }
+        assert_eq!(sample(80), Ok(SQuat { wxyz: a }));
+    }
+
+    #[test]
+    fn repeated_times_preserve_track_shape_and_count_guards() {
+        let max = usize::from(u16::MAX);
+        let times = vec![0; max + 1];
+        let keys = vec![[1., 0., 0., 0.]; max + 1];
+        let invalid = Err(RotationUnavailable::InvalidTrack);
+        assert_eq!(sample_rotation_keys(&[], &[], 0), invalid);
+        assert_eq!(sample_rotation_keys(&[0, 0], &keys[..1], 0), invalid);
+        assert_eq!(sample_rotation_keys(&[0, 2, 2, 1], &keys[..4], 0), invalid);
+        assert_eq!(sample_rotation_keys(&times, &keys, 0), invalid);
+        assert_eq!(
+            sample_rotation_keys(&times[..max], &keys[..max], 0),
+            Ok(SQuat {
+                wxyz: keys[max - 1]
+            })
+        );
+    }
+
+    #[test]
     fn unavailable_paths_and_extended_exponent_edges_fail_explicitly() {
         let a = SQuat {
             wxyz: [1., 0., 0., 0.],
@@ -371,7 +453,7 @@ mod tests {
             Err(RotationUnavailable::SphericalInterpolation)
         );
         assert_eq!(
-            sample_rotation_keys(&[1, 1], &[a.wxyz; 2], 0),
+            sample_rotation_keys(&[2, 1], &[a.wxyz; 2], 0),
             Err(RotationUnavailable::InvalidTrack)
         );
         assert_eq!(

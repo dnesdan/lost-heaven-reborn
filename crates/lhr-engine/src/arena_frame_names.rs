@@ -271,7 +271,7 @@ impl ModelArena {
         if (!frame.name_is_null).then(|| c_name(&frame.name_bytes)) == name {
             return Ok(());
         }
-        let generation = self.fresh_name_generation()?;
+        let generation = self.fresh_name_generation(name.map_or(0, <[u8]>::len))?;
         self.remove_frame_name_registration(key)?;
         let frame = &mut self.frames[fi];
         frame.name_generation = generation;

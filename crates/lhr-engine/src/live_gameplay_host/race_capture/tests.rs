@@ -15,10 +15,10 @@ use std::path::{Path, PathBuf};
 
 const CIRCUIT: &str = "mise06-autodrom";
 
-struct Scratch(PathBuf);
+pub(in super::super) struct Scratch(pub(in super::super) PathBuf);
 
 impl Scratch {
-    fn new() -> Self {
+    pub(in super::super) fn new() -> Self {
         let path = std::env::temp_dir().join(format!(
             "lhr-circuit-{}-{}",
             std::process::id(),
@@ -143,12 +143,16 @@ fn results_protect_driver(s: &mut MissionLoadSession, dt: u32) -> Result<(), Str
     broken.car.as_mut().unwrap().car_health = 0.0;
     s.apply_binary_save_snapshot(&broken)?;
     let health = s.gameplay_tick_state().combat.player_health;
+    s.gameplay_tick_state_mut()
+        .combat
+        .set_toast("Chyba uložení", 2500);
     for _ in 0..(6000 / dt) {
         s.tick_gameplay(dt, &GameplayInputState::default())?;
     }
     let live = s.gameplay_tick_state();
     assert!(live.championship_modal_open());
     assert_eq!(live.vehicle_fire_warning_ms(), Some(5000));
+    assert!(live.combat.active_toast().is_none());
     assert_eq!(live.combat.player_health, health);
     assert!(!live.combat.game_over);
     Ok(())
@@ -157,6 +161,8 @@ fn results_protect_driver(s: &mut MissionLoadSession, dt: u32) -> Result<(), Str
 #[test]
 #[ignore = "requires LHR_GAME_ROOT and an optimized build"]
 fn installed_fairplay_resume_in_progress_and_after_both_outcomes() -> Result<(), String> {
+    use super::super::campaign_tests::check_race_enter;
+
     let root = PathBuf::from(std::env::var_os("LHR_GAME_ROOT").expect("set LHR_GAME_ROOT"));
     let dir = Scratch::new();
     for delayed in [false, true] {
@@ -168,7 +174,11 @@ fn installed_fairplay_resume_in_progress_and_after_both_outcomes() -> Result<(),
             DEFAULT_CAPTURE_VIEWPORT,
             HostMessagePumpMode::NoWindow,
         )?;
-        assert!(!s.gameplay_tick_state().championship.active);
+        let gt = s.gameplay_tick_state();
+        assert!(!gt.championship.active && !gt.story_race());
+        assert_eq!((gt.race_total_laps(), gt.race_competitor_count()), (3, 4));
+        assert_eq!(gt.race_course_stats().unwrap().2, 3);
+        check_race_enter(&s, None);
         let driver = CaptureDriver::from_grid(&s)?;
         let mut last = s.tick_gameplay(16, &GameplayInputState::default())?;
         if delayed {
@@ -204,12 +214,15 @@ fn installed_fairplay_resume_in_progress_and_after_both_outcomes() -> Result<(),
         );
         assert!(resumed && race.finished);
         assert_eq!(race.won, !delayed);
+        let target = race.won.then_some("mise06-oslava");
+        check_race_enter(&s, target);
         save_and_resume(&mut s, &dir.0)?;
         let state = s.gameplay_tick_state();
         assert!(state.autodrom_race.finished);
         assert_eq!(state.autodrom_race.won, !delayed);
         assert_eq!(state.race_retry_available(), delayed);
-        assert_eq!(s.next_campaign_transition_target().is_some(), !delayed);
+        assert_eq!(s.next_campaign_transition_target(), target);
+        check_race_enter(&s, target);
         assert_eq!(teardown_session(&mut s)?, MissionOwnedCounts::default());
     }
     Ok(())

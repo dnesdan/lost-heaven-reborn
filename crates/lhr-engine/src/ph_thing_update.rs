@@ -118,7 +118,7 @@ fn difference<E>(a: [f32; 3], b: [f32; 3]) -> Out<[R; 3], E> {
         R::load(a[2])?.sub(R::load(b[2])?)?,
     ])
 }
-fn length_at_least<E>(v: [f32; 3], threshold: f32) -> Out<bool, E> {
+pub(crate) fn length_at_least<E>(v: [f32; 3], threshold: f32) -> Out<bool, E> {
     let n = ph_thing_norm_squared(v, [0, 1, 2])?.store()?;
     if (n.to_bits() as i32) < 0x322bcc77 {
         return Ok(false);

@@ -44,8 +44,8 @@ fn decode(opcode: u32, input: &[u8]) -> (NameParameterSlot, Backend, Vec<u8>, bo
 }
 
 #[test]
-fn all_three_selectors_keep_original_name_bytes_and_integer_prefix() {
-    for opcode in [13, 18, 43] {
+fn named_selectors_keep_original_name_bytes_and_integer_prefix() {
+    for opcode in [13, 18, 43, 153, 155] {
         let (slot, backend, bytes, accepted) =
             decode(opcode, b"  -4294967295junk, \"p\x80\xff\"tail \0after");
         assert!(accepted);
@@ -54,6 +54,24 @@ fn all_three_selectors_keep_original_name_bytes_and_integer_prefix() {
         assert_eq!(p.register(), Some(1));
         assert_eq!(p.name(), Some(b"p\x80\xff".as_slice()));
         assert_eq!(bytes, b"  -4294967295junk\0 \"p\x80\xff\0tail\0\0after");
+    }
+}
+
+#[test]
+fn box_selectors_require_a_quoted_frame_name_and_keep_signed_group_ids() {
+    for opcode in [153, 155] {
+        assert!(!crate::original_program::supports_remaining_opcode(opcode));
+        for text in [b"-3\0".as_slice(), b"-3,\0", b"-3,\"abc\",2\0"] {
+            let (_, backend, _, accepted) = decode(opcode, text);
+            assert!(!accepted);
+            assert!(backend.calls.is_empty());
+        }
+        let (_, backend, _, accepted) = decode(opcode, b"-3,abc\0");
+        assert!(!accepted);
+        assert_eq!(backend.released_register, Some(-3));
+        let (slot, _, _, accepted) = decode(opcode, b"-3,\"\"\0");
+        assert!(accepted);
+        assert_eq!(slot.parameter().unwrap().name(), Some(b"".as_slice()));
     }
 }
 

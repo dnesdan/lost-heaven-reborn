@@ -9,13 +9,13 @@
 //! arena switch with deferred device side effects, the detector
 //! SETSIGNAL store plus the ISSIGNAL signal jump (both ride Process
 //! GAME 0x46d3b0), and the C_detector::Process tick dispatch (GAME RVA 0x33d10,
-//! C_detector.cpp:189-271) for Detector-vtable programs: PROGRAM_STORAGE (38)
-//! parks with ACTSTATE_NONE, DETECTOR_INRANGE (29) counts live in-range humans
-//! into the float bank, DETECTOR_WAITFORUSE (32) reaches the unavailable
-//! using-object owner, WAITFORHIT (33) latches before the unavailable static
-//! collisions, and CREATEDYNCOLL (346)/ERASEDYNCOLL (347) latch before the
-//! unavailable dynamic collisions. Base programs keep the base Process only.
-//! Recording and remaining unsupported commands still stop when reached.
+//! mafia-re 2a0d9f5 game/actors/C_detector.cpp:412-495) for Detector-vtable
+//! programs: PROGRAM_STORAGE (38) parks with ACTSTATE_NONE,
+//! DETECTOR_INRANGE (29) counts live in-range humans
+//! into the float bank, DETECTOR_WAITFORUSE (32) registers a live gameplay
+//! interaction, WAITFORHIT (33) parks on stationary collision shapes,
+//! and CREATEDYNCOLL (346)/ERASEDYNCOLL (347) register or retire collisions
+//! following the actor. Base programs keep the base Process only.
 //! Recording and remaining unsupported commands still stop when reached.
 //! Fresh compilation admits base, entity and detector sources (detector
 //! decodes with the base table, entity with its table plus base fallback;
@@ -28,10 +28,69 @@
 //! outside admission. Explicit host discard releases actual Rust allocations;
 //! it is additional cleanup, not original Done or a mission completion result.
 use super::*;
-use crate::game_housekeeping::{GameClockSource, GameRandomSource};
+use crate::game_housekeeping::{GameClockSource, GameRandomSource, GameScriptEvent};
 #[path = "program_runtime_lookup.rs"]
 mod lookup;
 pub use lookup::{LookupRuntimeBackend, RuntimeLookupWorld};
+#[path = "program_runtime/player_controls.rs"]
+mod player_controls;
+#[path = "program_runtime/player_police.rs"]
+mod player_police;
+pub use player_police::PlayerPoliceQuery;
+#[path = "program_runtime/actions.rs"]
+mod actions;
+pub use actions::{
+    ScriptCarStep, ScriptCarUse, ScriptDistance, ScriptDriveDeath, ScriptDriveOrder,
+    ScriptDriveStatus, ScriptEntityAction, ScriptHumanAction, ScriptJobPoll,
+};
+#[path = "program_runtime/boxes.rs"]
+mod boxes;
+pub use boxes::ScriptBoxCommand;
+#[path = "program_runtime/entity_control.rs"]
+mod entity_control;
+#[path = "program_runtime/events.rs"]
+mod events;
+pub use events::{ScriptControl, ScriptEventProgram};
+#[path = "program_runtime/garage.rs"]
+mod garage;
+#[path = "program_runtime/gun_shop.rs"]
+mod gun_shop;
+#[path = "program_runtime/inventory.rs"]
+mod inventory;
+#[path = "program_runtime/menu.rs"]
+mod menu;
+pub use garage::{ScriptGarageCommand, ScriptGarageResult};
+pub use gun_shop::{GunShopStatus, ScriptGunShopCall};
+pub use menu::{ScriptMenuTicket, ScriptMenuTicket as GarageManagerTicket};
+#[path = "program_runtime/presentation.rs"]
+mod presentation;
+pub use presentation::{ScriptPresentationCommand, ScriptPresentationWorld, ScriptSoundFade};
+#[path = "program_runtime/remote_registers.rs"]
+mod remote_registers;
+pub use remote_registers::ScriptRegisterSource;
+#[path = "program_runtime/scene_object.rs"]
+mod scene_object;
+pub use scene_object::{
+    ScriptActorPlacement, ScriptHandAction, ScriptObjectCommand, ScriptObjectWorld,
+};
+#[path = "program_runtime/vectors.rs"]
+mod vectors;
+pub use vectors::ScriptLineHit;
+#[path = "program_runtime/vehicle.rs"]
+mod vehicle;
+pub use vehicle::{ScriptCarLight, ScriptLightMode, ScriptVehicleCommand};
+
+/// A valid source register has been selected, but no snapshot is made until
+/// the live human and current mission stacks are borrowed by the backend.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScriptStackCommand {
+    PushInventory(ActorReferenceId),
+    PopInventory(ActorReferenceId),
+    PushCharacter(ActorReferenceId),
+    PopCharacter(ActorReferenceId),
+    PushFloat(usize),
+    PopFloat(usize),
+}
 #[path = "program_act_state_parameters.rs"]
 mod act_state_parameters;
 #[path = "program_block_parameters.rs"]
@@ -40,6 +99,7 @@ mod block_parameters;
 mod detector_parameters;
 #[path = "program_event_parameters.rs"]
 mod event_parameters;
+pub(crate) use event_parameters::{EVENT_DETECTOR_HIT, EVENT_ENEMY_TO_SCRIPT};
 #[path = "program_flow_parameters.rs"]
 mod flow_parameters;
 #[path = "program_getactorsdist_parameters.rs"]
@@ -70,7 +130,9 @@ use crate::program_parameters::{
     ascii_float_prefix, ascii_integer_prefix, ScalarDecodeError, ScalarParameter,
     ScalarParameterBackend, ScalarParameterSlot,
 };
-use crate::program_parser::{c_length, extrude_params, extrude_string, ParserLocale};
+use crate::program_parser::{
+    c_length, extrude_params, extrude_string, ExtrudedParams, ParserLocale,
+};
 use crate::script_scheduler::{
     run_scheduler, ActorReferenceId, DispatchBudget, FrameReferenceId, InstructionView,
     SchedulerBackend,
@@ -176,6 +238,7 @@ impl<T> RuntimeReferenceSlot<T> {
 }
 #[derive(Debug, Default)]
 pub struct RuntimeFlags {
+    script_menu: Option<ScriptMenuTicket>,
     pub stop_at_return: bool,
     pub in_block: bool,
     pub block_mode: u8,
@@ -208,6 +271,11 @@ pub struct RuntimeFields {
     random_source: Option<GameRandomSource>,
 }
 impl RuntimeFields {
+    /// C_program's priority word (mafia-re 2a0d9f5 game/mission/C_program.cpp:312).
+    pub fn ai_priority(&self) -> f32 {
+        f32::from_bits(self.command_budget_bits)
+    }
+
     pub fn program_counter(&self) -> u32 {
         self.scheduler.program_counter
     }
@@ -215,7 +283,49 @@ impl RuntimeFields {
         self.scheduler.continuation != 0
     }
 }
-impl RuntimeView<'_> {
+impl<'a> RuntimeView<'a> {
+    pub(crate) fn command_location(&self, actor_name: Option<&[u8]>) -> String {
+        let Some(source) = self.source else {
+            return format!("program (pc={})", self.program_counter());
+        };
+        let name = source.name.filter(|name| !name.is_empty()).or(actor_name);
+        let name = name
+            .map(String::from_utf8_lossy)
+            .unwrap_or_else(|| format!("{:?}", source.owner).into());
+        describe_instruction(&name, self.program_counter(), source.opcode)
+    }
+
+    pub(crate) fn program_actor(&self) -> Option<ActorReferenceId> {
+        self.source.and_then(|source| source.owner)
+    }
+
+    pub(crate) fn recording_filename(&self) -> Result<&'a [u8], String> {
+        match self
+            .parameter
+            .and_then(InstructionParameter::flow_parameter)
+        {
+            Some(FlowParameter::QuotedName(Some(name))) => Ok(name),
+            _ => Err("recording filename unavailable".into()),
+        }
+    }
+
+    pub(crate) fn extended(&self) -> Option<&'a ExtendedParameter> {
+        self.parameter
+            .and_then(InstructionParameter::extended_parameter)
+    }
+
+    fn mission_change(&self) -> Result<(&'a [u8], &'a [u8], f32), String> {
+        let p = self
+            .parameter
+            .and_then(InstructionParameter::change_mission_parameter)
+            .ok_or("current change_mission parameter unavailable")?;
+        Ok((
+            p.name1().unwrap_or_default(),
+            p.name2().unwrap_or_default(),
+            p.value().unwrap_or(0.0),
+        ))
+    }
+
     pub fn program_counter(&self) -> u32 {
         self.scheduler.program_counter
     }
@@ -337,7 +447,17 @@ impl RuntimeFields {
     /// empty (native null) slot. The native back-to-front order is
     /// unobservable: every match is cleared either way.
     pub fn invalidate_actor_reg(&mut self, actor: ActorReferenceId) {
-        if let Some(bank) = self.actors.as_mut() {
+        ProgramActorRegisters(self.actors.as_deref_mut()).invalidate(actor);
+    }
+}
+
+/// Only the actor slots of the program borrowed for the current instruction.
+/// A program without DIM_ACT still owns its dispatch lease.
+pub struct ProgramActorRegisters<'a>(Option<&'a mut [RuntimeReferenceSlot<ActorReferenceId>]>);
+
+impl ProgramActorRegisters<'_> {
+    pub(crate) fn invalidate(self, actor: ActorReferenceId) {
+        if let Some(bank) = self.0 {
             for slot in bank.iter_mut() {
                 if *slot == RuntimeReferenceSlot::Reference(actor) {
                     *slot = RuntimeReferenceSlot::Empty;
@@ -487,12 +607,74 @@ impl RuntimeFields {
 /// - `SOUNDFADE` (36) / `STREAM_FADEVOL` (187): `S_fade_params { int value1, value2; float value3, value4; }` (:1372-1383)
 /// - `COMPAREOWNERWITHEX` (101): `S_compareowner_params { int value1, value2; char name1[16], name2[16]; }` (:1581-1592)
 /// - `POLICEMANAGER_ON` (135): `int[2]` with 0..=2 args defaulting to `(TEXT_ARRESTED=980000, 0)` (:788-803)
-/// - `POLICEMANAGER_SETSPEED` (138): `float[2]` (:1384-1393)
+/// - `EXPLOSION` (49) / `POLICEMANAGER_SETSPEED` (138): `float[2]`
+///   (mafia-re 2a0d9f5 game/mission/C_program.cpp:1384-1393)
 /// - `GET_PM_STATE` (175): `int[3]` with third word `1 << clamp(atoi(p[2]), 0, 12)` (:934-950)
 /// - `COMPAREACTORS` (308) / `COMPAREFRAMES` (310): `int[3]` (:1311-1321)
-/// - `FREERIDE_SCORESET` (365) / `FREERIDE_SCOREADD` (367): `S_operand` (:878-888)
+/// - `CAMERA_SETFOV` (358), `FREERIDE_SCORESET` (365), `FREERIDE_SCOREADD` (367)
+///   and `POLICE_SPEED_FACTOR` (377) share `S_operand` with `SETMISSIONNUMBER` (85).
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExtendedParameter {
+    VectorSet {
+        start: i32,
+        value: [f32; 3],
+    },
+    CollisionLine {
+        result: i32,
+        origin: i32,
+        delta: i32,
+        point: i32,
+        normal: i32,
+    },
+    PlaySound {
+        name: Box<[u8]>,
+        frame_reg: i32,
+        range: f32,
+        volume: f32,
+        result_reg: i32,
+        fade: f32,
+    },
+    PlaySoundStop {
+        number_reg: i32,
+        fade: f32,
+    },
+    SoundSetVolume {
+        frame_reg: i32,
+        // FLT[-1] selects the literal slot without initializing it.
+        volume: Option<FlowOperand>,
+    },
+    SetAiPriority(f32),
+    EnemyChangeAnim {
+        primary: Box<[u8]>,
+        secondary: Box<[u8]>,
+    },
+    HumanChangeAnim {
+        actor_reg: i32,
+        primary: Box<[u8]>,
+        secondary: Box<[u8]>,
+    },
+    PersonPlayAnim {
+        actor_reg: i32,
+        name: Box<[u8]>,
+        result_reg: i32,
+        simple: bool,
+        load_track: bool,
+    },
+    CarPermissionLetter(u8),
+    DoorSetOpenPose {
+        actor_reg: i32,
+        percent: f32,
+    },
+    CreatePhysicalObject {
+        frame_reg: i32,
+        impulse: i32,
+        vertical_speed: f32,
+        weight: f32,
+    },
+    CarSetActLevel {
+        actor_reg: i32,
+        level: FlowOperand,
+    },
     StreamCreate {
         register: i32,
         name: [u8; 64],
@@ -536,8 +718,93 @@ pub enum ExtendedParameter {
 fn supports_extended_opcode(opcode: u32) -> bool {
     matches!(
         opcode,
-        36 | 56 | 85 | 101 | 124 | 135 | 138 | 175 | 181 | 187 | 236 | 308 | 310 | 365 | 367
+        21 | 22
+            | 36
+            | 49
+            | 56
+            | 72
+            | 76
+            | 77
+            | 85
+            | 96
+            | 101
+            | 111
+            | 124
+            | 135
+            | 138
+            | 144
+            | 175
+            | 181
+            | 187
+            | 205
+            | 218
+            | 236
+            | 261
+            | 295
+            | 308
+            | 310
+            | 326
+            | 358
+            | 363
+            | 365
+            | 367
+            | 377
+            | 380
     )
+}
+
+/// One writable argument list. Conversion reads only the counted token, and
+/// quoted strings and register operands retain their in-place terminator writes.
+struct ExtendedTokens<'a> {
+    source: &'a mut [u8],
+    params: ExtrudedParams,
+}
+
+impl ExtendedTokens<'_> {
+    fn offset(&self, index: usize) -> usize {
+        self.params.offsets[index].expect("counted parameter")
+    }
+
+    fn token(&self, index: usize) -> Result<&[u8], RuntimeError> {
+        let token = &self.source[self.offset(index)..];
+        let len = c_length(token).map_err(|error| RuntimeError::Parameter(format!("{error:?}")))?;
+        Ok(&token[..len])
+    }
+
+    fn integer(&self, index: usize) -> Result<i32, RuntimeError> {
+        ascii_integer_prefix(self.token(index)?)
+            .map_err(|error| RuntimeError::Parameter(error.to_string()))
+    }
+
+    fn float(&self, index: usize) -> Result<f32, RuntimeError> {
+        ascii_float_prefix(self.token(index)?)
+            .map_err(|error| RuntimeError::Parameter(error.to_string()))
+    }
+
+    fn operand(&mut self, index: usize) -> Result<Option<FlowOperand>, RuntimeError> {
+        let start = self.offset(index);
+        flow_parameters::decode_flow_operand(&mut self.source[start..])
+            .map_err(|error| RuntimeError::Parameter(format!("{error:?}")))
+    }
+
+    fn quoted_name(&mut self, opcode: u32, index: usize) -> Result<Option<&[u8]>, RuntimeError> {
+        let start = self.offset(index);
+        let token = &mut self.source[start..];
+        let Some(range) =
+            extrude_string(token).map_err(|error| RuntimeError::Parameter(format!("{error:?}")))?
+        else {
+            return Ok(None);
+        };
+        // mafia-re 2a0d9f5 game/mission/C_program.h:515-529,541-549,602-613.
+        // The fixed 64-byte fields must also hold the terminating NUL.
+        if range.len() >= 64 {
+            return Err(RuntimeError::Parameter(format!(
+                "opcode {opcode} name length {} exceeds 63 bytes",
+                range.len()
+            )));
+        }
+        Ok(Some(&token[range]))
+    }
 }
 
 fn decode_extended_parameter(
@@ -567,32 +834,164 @@ fn decode_extended_parameter(
     }
     let params =
         extrude_params(source).map_err(|error| RuntimeError::Parameter(format!("{error:?}")))?;
-    match opcode {
-        124 | 181 => {
-            if params.count != 2 {
-                return Ok(None);
-            }
-            let first = params.offsets[0].expect("first token");
-            let first_len = c_length(&source[first..])
-                .map_err(|error| RuntimeError::Parameter(format!("{error:?}")))?;
-            let register = ascii_integer_prefix(&source[first..first + first_len])
-                .map_err(|error| RuntimeError::Parameter(error.to_string()))?;
-            let second = params.offsets[1].expect("second token");
-            let Some(range) = extrude_string(&mut source[second..])
-                .map_err(|error| RuntimeError::Parameter(format!("{error:?}")))?
-            else {
+    let count = params.count;
+    let mut args = ExtendedTokens { source, params };
+    let parameter = match (opcode, count) {
+        // mafia-re 2a0d9f5 game/mission/C_program.cpp:836-847,1710-1722.
+        (261, 4) => ExtendedParameter::VectorSet {
+            start: args.integer(0)?,
+            value: [args.float(1)?, args.float(2)?, args.float(3)?],
+        },
+        (295, 5) => ExtendedParameter::CollisionLine {
+            result: args.integer(0)?,
+            origin: args.integer(1)?,
+            delta: args.integer(2)?,
+            point: args.integer(3)?,
+            normal: args.integer(4)?,
+        },
+        // mafia-re 2a0d9f5 game/mission/C_program.cpp:1131-1161. Fade
+        // is stored as a float before the optional reciprocal conversion.
+        (21, 4..=6) => {
+            let Some(name) = args.quoted_name(opcode, 0)? else {
                 return Ok(None);
             };
-            if range.len() >= 64 {
-                return Err(RuntimeError::Parameter(format!(
-                    "opcode {opcode} name length {} exceeds 63 bytes",
-                    range.len()
-                )));
+            let name = Box::from(name);
+            let frame_reg = args.integer(1)?;
+            let range = args.float(2)?;
+            let volume = args.float(3)?;
+            let result_reg = if count >= 5 { args.integer(4)? } else { 0 };
+            let fade = if count == 6 { args.float(5)? } else { 0.0 };
+            ExtendedParameter::PlaySound {
+                name,
+                frame_reg,
+                range,
+                volume,
+                result_reg,
+                fade: presentation::fade_rate(fade),
             }
+        }
+        // mafia-re 2a0d9f5 game/mission/C_program.cpp:1323-1338.
+        // This duration uses atoi, then a binary32 spill before division.
+        (22, 1 | 2) => {
+            let number_reg = args.integer(0)?;
+            let duration = if count == 2 { args.integer(1)? } else { 0 };
+            let single = duration as f32;
+            crate::native_precision::record_precision(f64::from(single) != f64::from(duration));
+            ExtendedParameter::PlaySoundStop {
+                number_reg,
+                fade: presentation::fade_rate(single),
+            }
+        }
+        // mafia-re 2a0d9f5 game/mission/C_program.cpp:1372-1383,6040-6056.
+        (36 | 187, 4) => ExtendedParameter::Fade {
+            value1: args.integer(0)?,
+            value2: args.integer(1)?,
+            value3: args.float(2)?,
+            value4: args.float(3)?,
+        },
+        // mafia-re 2a0d9f5 game/mission/C_program.cpp:1339-1350.
+        (144, 2) => {
+            let actor_reg = args.integer(0)?;
+            let percent = args.integer(1)?;
+            let single = percent as f32;
+            crate::native_precision::record_precision(f64::from(single) != f64::from(percent));
+            ExtendedParameter::DoorSetOpenPose {
+                actor_reg,
+                percent: single,
+            }
+        }
+        (205, 4) => ExtendedParameter::CreatePhysicalObject {
+            frame_reg: args.integer(0)?,
+            impulse: args.integer(1)?,
+            vertical_speed: args.float(2)?,
+            weight: args.float(3)?,
+        },
+        // mafia-re 2a0d9f5 game/mission/C_program.cpp:1474-1482,4077-4086.
+        // Clamping and priority inversion belong to Process.
+        (72, 1) => ExtendedParameter::SetAiPriority(args.float(0)?),
+        // mafia-re 2a0d9f5 game/mission/C_program.cpp:1483-1527. HUMAN
+        // reads a signed register before the same pair of names as ENEMY.
+        // A missing or unquoted second name leaves the field empty.
+        (76, 1 | 2) | (77, 2 | 3) => {
+            let actor_reg = (opcode == 77).then(|| args.integer(0)).transpose()?;
+            let first = usize::from(actor_reg.is_some());
+            let Some(primary) = args.quoted_name(opcode, first)? else {
+                return Ok(None);
+            };
+            let primary = Box::from(primary);
+            let secondary = if count == first + 2 {
+                args.quoted_name(opcode, first + 1)?
+                    .unwrap_or_default()
+                    .into()
+            } else {
+                Box::default()
+            };
+            match actor_reg {
+                Some(actor_reg) => ExtendedParameter::HumanChangeAnim {
+                    actor_reg,
+                    primary,
+                    secondary,
+                },
+                None => ExtendedParameter::EnemyChangeAnim { primary, secondary },
+            }
+        }
+        // mafia-re 2a0d9f5 game/mission/C_program.cpp:878-888,1695-1709.
+        // Resolve register operands only when the command executes.
+        (85 | 358 | 365 | 367 | 377, 1) => {
+            return Ok(args.operand(0)?.map(ExtendedParameter::Operand));
+        }
+        (326, 2) => return presentation::decode_sound_volume(&mut args),
+        (363, 2) => {
+            let actor_reg = args.integer(0)?;
+            let Some(level) = args.operand(1)? else {
+                return Ok(None);
+            };
+            ExtendedParameter::CarSetActLevel { actor_reg, level }
+        }
+        // mafia-re 2a0d9f5 game/mission/C_program.cpp:1055-1080.
+        (96, 2..=5) => {
+            let actor_reg = args.integer(0)?;
+            let Some(name) = args.quoted_name(opcode, 1)? else {
+                return Ok(None);
+            };
+            ExtendedParameter::PersonPlayAnim {
+                actor_reg,
+                name: name.into(),
+                result_reg: if count >= 3 { args.integer(2)? } else { -1 },
+                simple: count >= 4 && args.token(3)?.eq_ignore_ascii_case(b"SIMPLE"),
+                load_track: count < 5 || args.integer(4)? != 0,
+            }
+        }
+        (101, 4) => {
+            let label1 = args.token(2)?;
+            let label2 = args.token(3)?;
+            if label1.len() > 15 || label2.len() > 15 {
+                return Ok(None);
+            }
+            ExtendedParameter::CompareOwner {
+                value1: args.integer(0)?,
+                value2: args.integer(1)?,
+                name1: label1.into(),
+                name2: label2.into(),
+            }
+        }
+        // mafia-re 2a0d9f5 game/mission/C_program.cpp:1684-1694. Uppercase
+        // the whole token in the working source, store just the first byte.
+        (111 | 380, 1) => {
+            let start = args.offset(0);
+            let end = start + args.token(0)?.len();
+            args.source[start..end].make_ascii_uppercase();
+            ExtendedParameter::CarPermissionLetter(args.source[start])
+        }
+        (124 | 181, 2) => {
+            let register = args.integer(0)?;
+            let Some(bytes) = args.quoted_name(opcode, 1)? else {
+                return Ok(None);
+            };
             let mut name = [0u8; 64];
-            name[..range.len()].copy_from_slice(&source[second + range.start..second + range.end]);
-            let name_len = range.len() as u8;
-            Ok(Some(if opcode == 124 {
+            name[..bytes.len()].copy_from_slice(bytes);
+            let name_len = bytes.len() as u8;
+            if opcode == 124 {
                 ExtendedParameter::ModelPlayAnim {
                     register,
                     name,
@@ -604,162 +1003,29 @@ fn decode_extended_parameter(
                     name,
                     name_len,
                 }
-            }))
+            }
         }
-        36 | 187 => {
-            if params.count != 4 {
-                return Ok(None);
-            }
-            let tok = |idx: usize| -> Result<&[u8], RuntimeError> {
-                let off = params.offsets[idx].expect("counted token");
-                let len = c_length(&source[off..])
-                    .map_err(|error| RuntimeError::Parameter(format!("{error:?}")))?;
-                Ok(&source[off..off + len])
-            };
-            let value1 = ascii_integer_prefix(tok(0)?)
-                .map_err(|error| RuntimeError::Parameter(error.to_string()))?;
-            let value2 = ascii_integer_prefix(tok(1)?)
-                .map_err(|error| RuntimeError::Parameter(error.to_string()))?;
-            let value3 = ascii_float_prefix(tok(2)?)
-                .map_err(|error| RuntimeError::Parameter(error.to_string()))?;
-            let value4 = ascii_float_prefix(tok(3)?)
-                .map_err(|error| RuntimeError::Parameter(error.to_string()))?;
-            Ok(Some(ExtendedParameter::Fade {
-                value1,
-                value2,
-                value3,
-                value4,
-            }))
-        }
-        101 => {
-            if params.count != 4 {
-                return Ok(None);
-            }
-            let tok = |idx: usize| -> Result<&[u8], RuntimeError> {
-                let off = params.offsets[idx].expect("counted token");
-                let len = c_length(&source[off..])
-                    .map_err(|error| RuntimeError::Parameter(format!("{error:?}")))?;
-                Ok(&source[off..off + len])
-            };
-            let label1 = tok(2)?;
-            let label2 = tok(3)?;
-            if label1.len() > 15 || label2.len() > 15 {
-                return Ok(None);
-            }
-            let value1 = ascii_integer_prefix(tok(0)?)
-                .map_err(|error| RuntimeError::Parameter(error.to_string()))?;
-            let value2 = ascii_integer_prefix(tok(1)?)
-                .map_err(|error| RuntimeError::Parameter(error.to_string()))?;
-            Ok(Some(ExtendedParameter::CompareOwner {
-                value1,
-                value2,
-                name1: label1.into(),
-                name2: label2.into(),
-            }))
-        }
-        135 => {
-            // C_program.cpp:788-803: num in 0..=2, defaults (TEXT_ARRESTED=980000, 0).
-            if params.count > 2 {
-                return Ok(None);
-            }
-            let arrest_text = if params.count > 0 {
-                let off = params.offsets[0].expect("first token");
-                let len = c_length(&source[off..])
-                    .map_err(|error| RuntimeError::Parameter(format!("{error:?}")))?;
-                ascii_integer_prefix(&source[off..off + len])
-                    .map_err(|error| RuntimeError::Parameter(error.to_string()))?
+        (135, 0..=2) => ExtendedParameter::PoliceManagerOn {
+            arrest_text: if count >= 1 {
+                args.integer(0)?
             } else {
                 980_000
-            };
-            let unknown2 = if params.count > 1 {
-                let off = params.offsets[1].expect("second token");
-                let len = c_length(&source[off..])
-                    .map_err(|error| RuntimeError::Parameter(format!("{error:?}")))?;
-                ascii_integer_prefix(&source[off..off + len])
-                    .map_err(|error| RuntimeError::Parameter(error.to_string()))?
-            } else {
-                0
-            };
-            Ok(Some(ExtendedParameter::PoliceManagerOn {
-                arrest_text,
-                unknown2,
-            }))
+            },
+            unknown2: if count == 2 { args.integer(1)? } else { 0 },
+        },
+        (49 | 138 | 218, 2) => ExtendedParameter::FloatPair(args.float(0)?, args.float(1)?),
+        (175, 3) => ExtendedParameter::GetPmState {
+            actor_reg: args.integer(0)?,
+            float_reg: args.integer(1)?,
+            mask: 1u32 << args.integer(2)?.clamp(0, 12),
+        },
+        (308 | 310, 3) => {
+            ExtendedParameter::TripleInt(args.integer(0)?, args.integer(1)?, args.integer(2)?)
         }
-        138 => {
-            // C_program.cpp:1384-1393: float[2] speed limits in km/h.
-            if params.count != 2 {
-                return Ok(None);
-            }
-            let tok = |idx: usize| -> Result<&[u8], RuntimeError> {
-                let off = params.offsets[idx].expect("counted token");
-                let len = c_length(&source[off..])
-                    .map_err(|error| RuntimeError::Parameter(format!("{error:?}")))?;
-                Ok(&source[off..off + len])
-            };
-            let first = ascii_float_prefix(tok(0)?)
-                .map_err(|error| RuntimeError::Parameter(error.to_string()))?;
-            let second = ascii_float_prefix(tok(1)?)
-                .map_err(|error| RuntimeError::Parameter(error.to_string()))?;
-            Ok(Some(ExtendedParameter::FloatPair(first, second)))
-        }
-        175 => {
-            // C_program.cpp:934-950: int[3] with bit clamped to 0..=12, stored as 1 << bit.
-            if params.count != 3 {
-                return Ok(None);
-            }
-            let tok = |idx: usize| -> Result<&[u8], RuntimeError> {
-                let off = params.offsets[idx].expect("counted token");
-                let len = c_length(&source[off..])
-                    .map_err(|error| RuntimeError::Parameter(format!("{error:?}")))?;
-                Ok(&source[off..off + len])
-            };
-            let actor_reg = ascii_integer_prefix(tok(0)?)
-                .map_err(|error| RuntimeError::Parameter(error.to_string()))?;
-            let float_reg = ascii_integer_prefix(tok(1)?)
-                .map_err(|error| RuntimeError::Parameter(error.to_string()))?;
-            let bit = ascii_integer_prefix(tok(2)?)
-                .map_err(|error| RuntimeError::Parameter(error.to_string()))?
-                .clamp(0, 12);
-            Ok(Some(ExtendedParameter::GetPmState {
-                actor_reg,
-                float_reg,
-                mask: 1u32 << (bit as u32),
-            }))
-        }
-        308 | 310 => {
-            // C_program.cpp:1311-1321: int[3] for COMPAREACTORS / COMPAREFRAMES.
-            if params.count != 3 {
-                return Ok(None);
-            }
-            let tok = |idx: usize| -> Result<&[u8], RuntimeError> {
-                let off = params.offsets[idx].expect("counted token");
-                let len = c_length(&source[off..])
-                    .map_err(|error| RuntimeError::Parameter(format!("{error:?}")))?;
-                Ok(&source[off..off + len])
-            };
-            let v0 = ascii_integer_prefix(tok(0)?)
-                .map_err(|error| RuntimeError::Parameter(error.to_string()))?;
-            let v1 = ascii_integer_prefix(tok(1)?)
-                .map_err(|error| RuntimeError::Parameter(error.to_string()))?;
-            let v2 = ascii_integer_prefix(tok(2)?)
-                .map_err(|error| RuntimeError::Parameter(error.to_string()))?;
-            Ok(Some(ExtendedParameter::TripleInt(v0, v1, v2)))
-        }
-        85 | 365 | 367 => {
-            // C_program.cpp:878-888: S_operand for SETMISSIONNUMBER / FREERIDE_SCORESET / FREERIDE_SCOREADD.
-            if params.count != 1 {
-                return Ok(None);
-            }
-            let first = params.offsets[0].expect("first token");
-            let Some(operand) = flow_parameters::decode_flow_operand(&mut source[first..])
-                .map_err(|error| RuntimeError::Parameter(format!("{error:?}")))?
-            else {
-                return Ok(None);
-            };
-            Ok(Some(ExtendedParameter::Operand(operand)))
-        }
-        _ => Err(RuntimeError::UnsupportedParameters(opcode)),
-    }
+        _ if supports_extended_opcode(opcode) => return Ok(None),
+        _ => return Err(RuntimeError::UnsupportedParameters(opcode)),
+    };
+    Ok(Some(parameter))
 }
 
 /// The payload is owned once by its instruction, including a pending compile.
@@ -931,6 +1197,9 @@ impl InstructionStorage {
 #[derive(Debug)]
 pub struct ProgramRuntime {
     waiting_for_global: std::sync::Weak<()>,
+    // Only a successful SetEvent on a verified live caller can redirect
+    // the PC between dispatch of a session instruction and its return.
+    session_event: Option<(SessionCommand, u32)>,
     pub stage: RuntimeStage,
     pub fields: RuntimeFields,
     pub instructions: InstructionStorage,
@@ -942,12 +1211,25 @@ pub struct ProgramRuntime {
 /// Resolved target for `ENEMY_LOOKTO` (`0x1003`) and `HUMAN_LOOKTOACTOR` (`82`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScriptLookTarget {
+    Node(u16),
     Actor(ActorReferenceId),
     Frame(FrameReferenceId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptFilmCommand {
+    SetMusic(i32),
+    GetMusic { register: usize, index: i32 },
+    SetPosition { handle: i32, position_ms: u32 },
+    GetPosition { handle: i32, register: usize },
+    Credits,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeEffect {
+    Film(ScriptFilmCommand),
+    SceneObject(ScriptObjectCommand),
+    Presentation(ScriptPresentationCommand),
     AllocateWorkingSource(usize),
     ReleaseWorkingSource,
     AllocateScalar,
@@ -1069,20 +1351,18 @@ pub enum RuntimeEffect {
         action: i32,
         in_sector: bool,
     },
-    /// HUMAN_SET8SLOT (99) (`C_program.cpp:4396-4409`): toggles whether a
-    /// resolved human actor may carry a big weapon in slot 8
-    /// (`inventory.SetCanHaveBigWeapon(enabled, &items)`).
+    /// Host notification after a VM change to the live human's inventory.
+    /// Only the current player owns the HUD and keyboard shortcuts.
+    InventoryWritten(ActorReferenceId),
+    /// Read-only diagnostic after HUMAN_SET8SLOT has changed the live owner.
     HumanSet8Slot {
         human: u32,
         enabled: bool,
     },
-    /// HUMAN_HOLSTER (118) (`C_program.cpp:4800-4807`): holsters the resolved
-    /// human actor's active weapon (`C_human::Do_Holster`).
-    HumanHolster(u32),
     /// GETMISSIONNUMBER (84) (`C_program.cpp:4153-4160`): writes
     /// `act_mission->GetMissionNumber()` into `float_register`.
     GetMissionNumber(usize),
-    /// FRM_SETPOS (250) (`C_program.cpp:6312-6325`): updates the resolved
+    /// FRM_SETPOS (250) (mafia-re 2a0d9f5 game/mission/C_program.cpp:6690-6712): updates the resolved
     /// frame's local position from three consecutive float registers.
     FrameSetPos {
         frame: FrameReferenceId,
@@ -1140,8 +1420,8 @@ pub enum RuntimeEffect {
     /// 0x7E7, refreshes stale world matrices (flag 0x20 at +0xAC), and
     /// switches each frame on/off by camera distance against its +0x16C
     /// range plus the camera +0x148 range plus 15.0, then stores -1 back.
-    /// The backend records the request; the frame array, state words and
-    /// culling pass belong to a future game owner and stay open.
+    /// Session backends collect the active scene's lights at dispatch.
+    /// Recording backends keep the operandless request.
     UseLightCache,
     /// City-traffic visibility latch (`SETCITYTRAFFICVISIBLE` 213): true when
     /// the command's integer operand is nonzero, matching
@@ -1160,9 +1440,10 @@ pub enum RuntimeEffect {
     /// `TimerSetInterval(p[3])`, `AddFlags(INDF_TIMER)` and
     /// `C_traffic_generator::ZrusVsechnyMavajici()` (mafia-re fe7e746
     /// game/mission/C_program.cpp:3547-3555). Carries the raw hour,
-    /// minute, second and interval words; the HUD countdown display
-    /// stays deferred.
+    /// minute, second and interval words.
     TimerOn(u32, u32, u32, u32),
+    RegisterEvent(GameScriptEvent, Option<ActorReferenceId>, i32),
+    MissionStack(ScriptStackCommand),
     /// Mission objective staging (`MISSION_OBJECTIVES` 164): matches
     /// `ObjectivesAdd(*(int *)params)` (mafia-re 113b5b6
     /// game/mission/C_program.cpp:5164-5166, `G_LoadSaveClass::ObjectivesAdd`
@@ -1203,8 +1484,8 @@ pub enum RuntimeEffect {
     /// stored-volume and city-music follow-ups (mafia-re fe7e746
     /// game/mission/C_program.cpp:5301-5314). Carries the resolved integer
     /// show handle, not the float register. A missing show advances
-    /// silently through the backend (native null guard); a live show
-    /// needs the stream-audio application and stays deferred.
+    /// silently through the backend (native null guard). The session
+    /// starts a live show and the audio bridge consumes its next block.
     PlayStream(i32),
     /// Script autosave request (`AUTOSAVEGAME` 129 / `AUTOSAVEGAMEFULL` 130):
     /// matches `mafiaLoadSave.SaveGameFromScript(p[0], full, p[1] != 0)`
@@ -1219,16 +1500,6 @@ pub enum RuntimeEffect {
     /// (mafia-re fe7e746 game/mission/C_program.cpp:5475-5485; GAME 0x5b5e90/0x5b6110).
     CreateStream {
         register: usize,
-        name: [u8; 64],
-        name_len: u8,
-    },
-    /// Model animation playback request (`MODEL_PLAYANIM` 124): matches
-    /// `anim_cache.Create(name); anim->SetOptions(I3DANIMOP_LOOP);
-    /// model->SetAnimation(anim, 0, 1.0f, I3DANIMOP_NONE);
-    /// act_mission->AddAnimModel(model, true)`
-    /// (mafia-re game/mission/C_program.cpp:5134-5152).
-    ModelPlayAnim {
-        frame_identity: u32,
         name: [u8; 64],
         name_len: u8,
     },
@@ -1265,13 +1536,6 @@ pub enum RuntimeEffect {
     /// City music pause toggle (`CITYMUSIC_OFF` 318 -> `true`,
     /// `CITYMUSIC_ON` 319 -> `false`; `C_program.cpp:7046-7051`, GAME 0x5ae300).
     CityMusicPaused(bool),
-    /// Sound volume fade (`SOUNDFADE` 36, `C_program.cpp:3735-3752`).
-    SoundFade {
-        frame: Option<FrameReferenceId>,
-        duration_ms: i32,
-        from_bits: u32,
-        to_bits: u32,
-    },
     /// Mission end (`ENDOFMISSION` 37, `C_program.cpp:4927-4972`).
     EndOfMission {
         status: i32,
@@ -1280,13 +1544,9 @@ pub enum RuntimeEffect {
         sound_name_len: u8,
     },
     /// Mission transition (`CHANGE_MISSION` 52, `C_program.cpp:3791-3835`).
-    /// `names[..mission_len]` holds the target mission name and
-    /// `names[mission_len..mission_len + entry_len]` holds the optional entry frame.
+    /// The two byte strings remain borrowed from the current instruction.
     ChangeMission {
-        names: [u8; 64],
-        mission_len: u8,
-        entry_len: u8,
-        speed_bits: u32,
+        owner: Option<ActorReferenceId>,
     },
     /// Difference file load request (`LOADDIFFERENCES` 68, `C_program.cpp:4059`).
     LoadDifferences {
@@ -1299,8 +1559,11 @@ pub enum RuntimeEffect {
         speech_id: u32,
         kind: i32,
     },
-    /// Compass destination update (`SETCOMPASS` 30, `C_program.cpp:3582-3595`).
-    SetCompass(Option<FrameReferenceId>),
+    /// An in-range empty frame still enables the compass with no destination.
+    SetCompass {
+        enabled: bool,
+        target: Option<FrameReferenceId>,
+    },
     /// Debug text / marker (`DEBUG_TEXT` 56, `[DEBUG_ME]` 236).
     DebugText {
         opcode: u32,
@@ -1313,18 +1576,16 @@ pub enum RuntimeEffect {
     SetMissionNumber(i32),
     /// Model animation stop (`MODEL_STOPANIM` 125, `C_program.cpp:5153`).
     ModelStopAnim(FrameReferenceId),
+    /// A resolved script order for the live C_entity action manager.
+    EntityAction {
+        actor: ActorReferenceId,
+        action: ScriptEntityAction,
+    },
     /// Entity waypoint move (`ENEMY_MOVE` 0x1000, `jp_ai_entity.cpp:9848`).
     EntityMove {
         actor: ActorReferenceId,
         node_id: i32,
         run: bool,
-    },
-    /// Entity animation playback (`ENEMY_PLAYANIM` 0x1001, `jp_ai_entity.cpp:9907`).
-    EntityPlayAnim {
-        actor: ActorReferenceId,
-        name: [u8; 56],
-        name_len: u8,
-        simple: bool,
     },
     /// Entity AI state lock (`ENEMY_LOCKSTATE` 0x1026, `jp_ai_entity.cpp:11156`).
     EntityLockState {
@@ -1368,18 +1629,8 @@ pub enum RuntimeEffect {
         actor: ActorReferenceId,
         target: Option<ActorReferenceId>,
     },
-    /// Particle emission request (`EMITPARTICLE` 113, `C_program.cpp:4864`).
-    EmitParticle {
-        particle_id: i32,
-        target_frame: Option<FrameReferenceId>,
-        count: i32,
-    },
-    /// Forced car seating (`HUMAN_FORCE_SETTOCAR` 106, `C_program.cpp:4621`).
-    HumanForceSetToCar {
-        human: Option<ActorReferenceId>,
-        car: Option<ActorReferenceId>,
-        seat: i32,
-    },
+    /// Vehicle commands run synchronously, including in global subroutines.
+    Vehicle(ScriptVehicleCommand),
     /// Clear queued cutscene recording actor bindings (`RECCLEAR` 42).
     RecClear,
     /// Queue an actor binding for the next `RECLOAD` (`RECADDACTOR` 43).
@@ -1400,6 +1651,8 @@ pub enum RuntimeEffect {
     },
     /// Stop and unload the active cutscene recording (`RECUNLOAD` 47).
     RecUnload,
+    /// Standalone PlayLogo call, separate from the optional recorder movie.
+    PlayAviIntro,
     /// Begin a dialogue camera session (`DIALOG_BEGIN` 78).
     DialogBegin {
         left_actor: Option<ActorReferenceId>,
@@ -1419,6 +1672,10 @@ pub enum RuntimeEffect {
 /// after callback success. No native allocator-pointer/layout equivalence.
 /// This restricted backend cannot retire an instruction during its own borrow.
 pub struct RuntimeView<'a> {
+    source: Option<InstructionSource<'a>>,
+    /// Borrowed for the duration of a command only. Named operands stay in
+    /// their compiled instruction even for effects carrying two full names.
+    parameter: Option<&'a InstructionParameter>,
     pub flags: &'a mut RuntimeFlags,
     scheduler: &'a mut ResetState,
     pub last_pc: &'a mut u32,
@@ -1435,9 +1692,28 @@ pub struct RuntimeView<'a> {
     pub event_command_time: &'a mut u32,
     pub event_time: &'a mut u32,
 }
+#[derive(Clone, Copy)]
+struct InstructionSource<'a> {
+    name: Option<&'a [u8]>,
+    owner: Option<ActorReferenceId>,
+    opcode: u32,
+}
+
+fn describe_instruction(name: &str, pc: u32, opcode: u32) -> String {
+    use crate::program_instructions::{ENTITY_INSTRUCTION_KEYWORDS, INSTRUCTION_KEYWORDS};
+    let keyword = INSTRUCTION_KEYWORDS
+        .iter()
+        .chain(&ENTITY_INSTRUCTION_KEYWORDS)
+        .find(|word| word.id as u32 == opcode)
+        .map_or("<unknown>", |word| word.name.trim_end());
+    format!("program {name:?} {keyword} (pc={pc}, opcode={opcode})")
+}
+
 impl RuntimeFields {
     fn view(&mut self) -> RuntimeView<'_> {
         RuntimeView {
+            source: None,
+            parameter: None,
             flags: &mut self.flags,
             scheduler: &mut self.scheduler,
             last_pc: &mut self.last_pc,
@@ -1456,7 +1732,344 @@ impl RuntimeFields {
         }
     }
 }
+/// The race loop suspends the issuing instruction until the live race has
+/// returned. Only the original program may write the saved result register.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissionRacePoll {
+    Waiting,
+    Finished,
+    Write { register: u32, result: u32 },
+}
+
 pub trait RuntimeBackend {
+    fn poll_mission_race(
+        &mut self,
+        _owner: Option<ActorReferenceId>,
+        _pc: u32,
+        _register: Option<u32>,
+    ) -> Result<MissionRacePoll, RuntimeError> {
+        Err(RuntimeError::Domain("mission race owner unavailable"))
+    }
+
+    /// Resolve the game player at dispatch for holstering and the implicit
+    /// garage target. A missing game binding differs from an empty player slot.
+    fn script_player(&self) -> Result<Option<ActorReferenceId>, RuntimeError> {
+        Err(RuntimeError::Domain("script player owner unavailable"))
+    }
+
+    /// A displaced item is still owned by the actor until the mission
+    /// consumes this command's suffix of the pending list.
+    fn drop_script_items(
+        &mut self,
+        _human: ActorReferenceId,
+        _first: usize,
+    ) -> Result<(), RuntimeError> {
+        Err(RuntimeError::Domain("script weapon drop owner unavailable"))
+    }
+
+    fn script_player_controls(&mut self, locked: bool) -> Result<(), RuntimeError> {
+        self.lookup_world()
+            .and_then(|world| world.set_player_controls_locked(locked))
+            .map_err(RuntimeError::Lookup)
+    }
+
+    fn script_frame_set_on(
+        &mut self,
+        frame: FrameReferenceId,
+        on: bool,
+    ) -> Result<(), RuntimeError> {
+        self.lookup_world()
+            .and_then(|world| world.set_frame_on(frame, on))
+            .map(|_| ())
+            .map_err(RuntimeError::Lookup)
+    }
+
+    /// Detached lookup backends own the core switch. Live sessions also
+    /// supply the camera, frame placements, projectors and shadow lists.
+    fn execute_frame_set_on(
+        &mut self,
+        world: &mut dyn RuntimeLookupWorld,
+        frame: FrameReferenceId,
+        on: bool,
+    ) -> Result<(), RuntimeError> {
+        world
+            .set_frame_on(frame, on)
+            .map(|_| ())
+            .map_err(RuntimeError::Lookup)
+    }
+
+    fn script_indicators_mut(&mut self) -> Option<&mut crate::indicators::IndicatorsState> {
+        None
+    }
+
+    fn interrupt_player_theft(
+        &mut self,
+        _player: ActorReferenceId,
+        _human: &mut crate::human_actor::HumanState,
+        _arena: &mut crate::model_loading::ModelArena,
+    ) -> Result<(), String> {
+        Err("player theft session unavailable".into())
+    }
+
+    fn script_garage(
+        &mut self,
+        _command: ScriptGarageCommand,
+    ) -> Result<ScriptGarageResult, RuntimeError> {
+        Err(RuntimeError::Domain("garage script owner unavailable"))
+    }
+
+    fn script_gun_shop(
+        &mut self,
+        _call: &ScriptGunShopCall,
+    ) -> Result<GunShopStatus, RuntimeError> {
+        Err(RuntimeError::Domain("gun shop script owner unavailable"))
+    }
+
+    /// Hold CHANGE_MISSION at its current instruction while the game's
+    /// player-caught latch is set. Backends without a player cannot be caught.
+    fn mission_change_blocked(&self) -> bool {
+        false
+    }
+
+    /// Only the gameplay dispatcher can return the leased program to its
+    /// actor and lend the whole session to a potentially reentrant death.
+    fn supports_scripted_death(&self) -> bool {
+        false
+    }
+
+    fn supports_difference_loading(&self) -> bool {
+        false
+    }
+
+    /// Session effects borrow the live world before NextCommand. Detached
+    /// consumers retain the ordinary recorder effect queue.
+    fn supports_recording_session(&self) -> bool {
+        false
+    }
+
+    /// Only the live session can release the world and synchronously run
+    /// the victims' scripts. Record-only backends still observe Vehicle.
+    fn supports_car_explosion_session(&self) -> bool {
+        false
+    }
+
+    fn execute_recording(
+        &mut self,
+        _world: ScriptObjectWorld<'_>,
+        _fields: RuntimeView<'_>,
+        _command: RuntimeEffect,
+    ) -> Result<(), String> {
+        Err("script recording owner unavailable".into())
+    }
+
+    fn execute_mission_stack(
+        &mut self,
+        _world: &mut crate::actor_world::ActorWorld,
+        _fields: RuntimeView<'_>,
+        _command: ScriptStackCommand,
+    ) -> Result<(), String> {
+        Err("mission stack owner unavailable".into())
+    }
+
+    fn execute_mission_change(
+        &mut self,
+        _world: &mut crate::actor_world::ActorWorld,
+        _arena: &mut crate::model_loading::ModelArena,
+        _owner: Option<ActorReferenceId>,
+        _mission: &[u8],
+        _entry: &[u8],
+        _speed: f32,
+    ) -> Result<(), String> {
+        Err("mission transition owners unavailable".into())
+    }
+
+    fn script_control(&mut self, _command: ScriptControl<'_>) -> Result<(), RuntimeError> {
+        Err(RuntimeError::Domain("script control world unavailable"))
+    }
+
+    fn script_officer_arrest(
+        &mut self,
+        _officer: ActorReferenceId,
+        _active: ScriptEventProgram<'_>,
+    ) -> Result<(), RuntimeError> {
+        Err(RuntimeError::Domain("officer arrest world unavailable"))
+    }
+
+    fn execute_officer_arrest(
+        &mut self,
+        _world: &mut crate::actor_world::ActorWorld,
+        _arena: &mut crate::model_loading::ModelArena,
+        _officer: ActorReferenceId,
+        _active: ScriptEventProgram<'_>,
+    ) -> Result<(), String> {
+        Err("officer arrest owners unavailable".into())
+    }
+
+    fn execute_script_control(
+        &mut self,
+        _world: &mut crate::actor_world::ActorWorld,
+        _arena: &mut crate::model_loading::ModelArena,
+        _command: ScriptControl<'_>,
+    ) -> Result<(), String> {
+        Err("script control owners unavailable".into())
+    }
+
+    fn script_drive(
+        &mut self,
+        _owner: ActorReferenceId,
+        _car: ActorReferenceId,
+        _order: ScriptDriveOrder,
+    ) -> Result<ScriptDriveStatus, RuntimeError> {
+        Err(RuntimeError::Domain("script drive world unavailable"))
+    }
+
+    fn execute_script_drive(
+        &mut self,
+        _world: &mut crate::actor_world::ActorWorld,
+        _arena: &mut crate::model_loading::ModelArena,
+        _owner: ActorReferenceId,
+        _car: ActorReferenceId,
+        _order: ScriptDriveOrder,
+    ) -> Result<ScriptDriveStatus, String> {
+        Err("script chase manager unavailable".into())
+    }
+
+    fn script_human_action(
+        &mut self,
+        _actor: ActorReferenceId,
+        _action: ScriptHumanAction<'_>,
+    ) -> Result<(), RuntimeError> {
+        Err(RuntimeError::Domain("script human world unavailable"))
+    }
+
+    fn execute_human_action(
+        &mut self,
+        _world: &mut crate::actor_world::ActorWorld,
+        _arena: &mut crate::model_loading::ModelArena,
+        _actor: ActorReferenceId,
+        _action: ScriptHumanAction<'_>,
+    ) -> Result<(), String> {
+        Err("script human action session unavailable".into())
+    }
+
+    fn script_move_in_progress(&mut self, _actor: ActorReferenceId) -> Result<bool, RuntimeError> {
+        Err(RuntimeError::Domain("script movement world unavailable"))
+    }
+
+    fn script_car_use(
+        &mut self,
+        _actor: ActorReferenceId,
+        _pc: u32,
+        _request: ScriptCarUse,
+    ) -> Result<ScriptCarStep, RuntimeError> {
+        Err(RuntimeError::Domain("USECAR world unavailable"))
+    }
+
+    fn check_script_car_use(
+        &mut self,
+        _world: &mut crate::actor_world::ActorWorld,
+        _arena: &mut crate::model_loading::ModelArena,
+        _actor: ActorReferenceId,
+        _pc: u32,
+        _request: ScriptCarUse,
+    ) -> Result<ScriptCarStep, String> {
+        Err("USECAR session unavailable".into())
+    }
+
+    fn poll_event_job(
+        &mut self,
+        _actor: ActorReferenceId,
+        _pc: u32,
+    ) -> Result<ScriptJobPoll, RuntimeError> {
+        Err(RuntimeError::Domain("script event job owner unavailable"))
+    }
+
+    fn script_human_seat_index(
+        &mut self,
+        _actor: ActorReferenceId,
+    ) -> Result<Option<i32>, RuntimeError> {
+        Err(RuntimeError::Domain("script human seat owner unavailable"))
+    }
+
+    fn execute_entity_action(
+        &mut self,
+        _world: &mut crate::actor_world::ActorWorld,
+        _arena: &mut crate::model_loading::ModelArena,
+        _actor: ActorReferenceId,
+        _pc: u32,
+        _action: ScriptEntityAction,
+    ) -> Result<(), String> {
+        Err("script entity action session unavailable".into())
+    }
+
+    fn script_box_command(&mut self, _command: ScriptBoxCommand<'_>) -> Result<(), RuntimeError> {
+        Err(RuntimeError::Domain("script box world unavailable"))
+    }
+
+    fn execute_box_command(
+        &mut self,
+        _world: ScriptObjectWorld<'_>,
+        _command: ScriptBoxCommand<'_>,
+    ) -> Result<(), String> {
+        Err("script box placement session unavailable".into())
+    }
+
+    fn execute_scene_object(
+        &mut self,
+        _world: ScriptObjectWorld<'_>,
+        _command: ScriptObjectCommand,
+        _registers: Option<ProgramActorRegisters<'_>>,
+    ) -> Result<(), String> {
+        Err("script scene object session unavailable".into())
+    }
+
+    /// A session needs the live actor and frame owners at the command.
+    /// Record-only backends still observe the original scalar effect.
+    fn execute_traffic_visibility(
+        &mut self,
+        _world: &mut dyn RuntimeLookupWorld,
+        visible: bool,
+        fields: RuntimeView<'_>,
+        published: Option<&ScalarParameter>,
+    ) -> Result<(), String> {
+        self.effect(
+            fields,
+            RuntimeEffect::SetCityTrafficVisible(visible),
+            published,
+        )
+    }
+
+    /// Recording backends retain the ordinary effect. Session backends
+    /// borrow the scene at this instruction, after any earlier callbacks.
+    fn execute_light_cache(
+        &mut self,
+        _world: &mut dyn RuntimeLookupWorld,
+        fields: RuntimeView<'_>,
+        published: Option<&ScalarParameter>,
+    ) -> Result<(), String> {
+        self.effect(fields, RuntimeEffect::UseLightCache, published)
+    }
+
+    fn execute_presentation(
+        &mut self,
+        _world: ScriptPresentationWorld<'_>,
+        _fields: RuntimeView<'_>,
+        _command: ScriptPresentationCommand,
+    ) -> Result<(), String> {
+        Err("script presentation session unavailable".into())
+    }
+
+    /// The lookup adapter lends the live mission actors and arena for this
+    /// instruction. The backend supplies the session's remaining owners.
+    fn execute_vehicle(
+        &mut self,
+        _world: &mut crate::actor_world::ActorWorld,
+        _arena: &mut crate::model_loading::ModelArena,
+        _command: ScriptVehicleCommand,
+    ) -> Result<(), String> {
+        Err("script vehicle session unavailable".into())
+    }
+
     /// A retained shared stream; absent owners fail only when RND reaches a draw.
     fn random_source(&self) -> Option<GameRandomSource> {
         None
@@ -1476,6 +2089,11 @@ pub trait RuntimeBackend {
     fn cutscene_is_playing(&self) -> bool {
         false
     }
+    /// Read before the frame bank, including when a low setting suppresses
+    /// the command. Allocation-only backends need not install mission options.
+    fn particles_option(&self) -> Option<i32> {
+        None
+    }
     fn set_traffic_sector_sound(&mut self, _name: &[u8]) -> Result<(), RuntimeError> {
         Err(RuntimeError::Domain(
             "traffic sector sound owner unavailable",
@@ -1484,6 +2102,35 @@ pub trait RuntimeBackend {
     fn freeride_traffic_setup(&mut self) -> Result<(), RuntimeError> {
         Err(RuntimeError::Domain(
             "freeride traffic setup owner unavailable",
+        ))
+    }
+    /// The current AIManager police board is separate from the traffic
+    /// speed limits managed by POLICEMANAGER_SETSPEED.
+    fn ai_police_mut(&mut self) -> Option<&mut crate::ai_manager::AiPoliceNastenka> {
+        None
+    }
+    fn arm_detector_use(
+        &mut self,
+        _world: &mut crate::actor_world::ActorWorld,
+        _arena: &mut crate::model_loading::ModelArena,
+        _actor: ActorReferenceId,
+        _action: i32,
+        _in_sector: bool,
+    ) -> Result<(), String> {
+        Err("detector interaction owner unavailable".into())
+    }
+    fn police_manager(&self) -> Option<&crate::police_state::PoliceGameInitState> {
+        None
+    }
+    fn police_manager_mut(&mut self) -> Option<&mut crate::police_state::PoliceGameInitState> {
+        None
+    }
+    fn incoming_police_player(&self) -> Option<ActorReferenceId> {
+        None
+    }
+    fn player_police_query(&mut self, _query: PlayerPoliceQuery) -> Result<bool, RuntimeError> {
+        Err(RuntimeError::Domain(
+            "player police query requires the mission world",
         ))
     }
     fn effect(
@@ -1500,6 +2147,32 @@ pub trait RuntimeBackend {
     /// defaults cannot borrow the flag and the lookup world at once).
     fn game_act_state_changed(&mut self) -> Option<&mut bool> {
         None
+    }
+    fn game_collision(&mut self) -> Option<&mut crate::game_collision::GameCollision> {
+        None
+    }
+    fn script_test_line(
+        &mut self,
+        _origin: [f32; 3],
+        _delta: [f32; 3],
+    ) -> Result<Option<ScriptLineHit>, RuntimeError> {
+        Err(RuntimeError::Domain(
+            "COLL_TESTLINE requires a live collision world",
+        ))
+    }
+    fn detector_erase_colls(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<(), crate::script_lookup::LookupError> {
+        self.lookup_world()?.detector_erase_colls(actor, None)
+    }
+    fn detector_create_colls(
+        &mut self,
+        actor: ActorReferenceId,
+        dynamic: bool,
+    ) -> Result<(), crate::script_lookup::LookupError> {
+        self.lookup_world()?
+            .detector_create_colls(actor, dynamic, None)
     }
     /// `C_actor::SetActState` (GAME 0x406da0) on a resolved actor through the
     /// lookup world. The default lends no game flag, so a store that would
@@ -1522,6 +2195,17 @@ pub trait RuntimeBackend {
     ) -> Result<bool, crate::script_lookup::LookupError> {
         self.lookup_world()?
             .set_program_event(actor, event_id, None)
+    }
+    fn script_register_source(
+        &mut self,
+        _actor: ActorReferenceId,
+    ) -> Result<ScriptRegisterSource<'_>, RuntimeError> {
+        Err(RuntimeError::Domain("script register owner unavailable"))
+    }
+    /// Only the live session can distinguish its suspended caller from
+    /// an interrupted program that has already failed.
+    fn suspended_session_command(&self, _actor: ActorReferenceId) -> Option<SessionCommand> {
+        None
     }
     /// Required lookup world; allocation-only backends explicitly refuse lookup.
     fn lookup_world(
@@ -1699,6 +2383,118 @@ pub trait RuntimeBackend {
         self.effect(fields, effect, None)
     }
 }
+/// The live session must regain its actors before NewExplosion can invoke
+/// Hit or a nested death program. A callback on the issuer itself can take
+/// over its continuation before the explosion returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScriptExplosion {
+    pub(crate) source: ActorReferenceId,
+    pc: u32,
+    pub(crate) range_bits: u32,
+    pub(crate) power_bits: u32,
+}
+
+/// The register was resolved by Process. The target need not be the issuer.
+/// Keep the binary32 result of the script operand, never a copy of the human.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScriptEnergyCommand {
+    pub(crate) issuer: ActorReferenceId,
+    pc: u32,
+    pub(crate) target: ActorReferenceId,
+    pub(crate) change: ScriptEnergyChange,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScriptEnergyChange {
+    SetEnergy { stored_bits: u32 },
+    PopCharacter,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScriptLoadDifferences {
+    pub(crate) issuer: ActorReferenceId,
+    pc: u32,
+}
+
+impl ScriptLoadDifferences {
+    pub(crate) fn path(self, program: &CProgram) -> Result<&[u8], RuntimeError> {
+        SessionCommand::LoadDifferences(self).validate(program)?;
+        let payload = program.runtime().unwrap().instructions.active()[self.pc as usize]
+            .parameter
+            .as_ref()
+            .and_then(InstructionParameter::flow_parameter);
+        match payload {
+            Some(FlowParameter::QuotedName(Some(path))) => Ok(path),
+            _ => Err(RuntimeError::Domain("LOADDIFFERENCES path unavailable")),
+        }
+    }
+}
+
+/// A synchronous instruction whose effects run outside the program lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionCommand {
+    DriveDeath(ScriptDriveDeath),
+    Explosion(ScriptExplosion),
+    CarExplosion {
+        issuer: ActorReferenceId,
+        pc: u32,
+        car: ActorReferenceId,
+    },
+    Energy(ScriptEnergyCommand),
+    LoadDifferences(ScriptLoadDifferences),
+}
+
+impl SessionCommand {
+    pub(crate) fn issuer(self) -> ActorReferenceId {
+        match self {
+            Self::DriveDeath(call) => call.issuer,
+            Self::Explosion(call) => call.source,
+            Self::CarExplosion { issuer, .. } => issuer,
+            Self::Energy(call) => call.issuer,
+            Self::LoadDifferences(call) => call.issuer,
+        }
+    }
+
+    fn validate(self, program: &CProgram) -> Result<(), RuntimeError> {
+        let (pc, opcode) = match self {
+            Self::DriveDeath(call) => (call.pc, call.opcode),
+            Self::Explosion(call) => (call.pc, 49),
+            Self::CarExplosion { pc, .. } => (pc, 169),
+            Self::LoadDifferences(call) => (call.pc, 68),
+            Self::Energy(call) => match call.change {
+                ScriptEnergyChange::SetEnergy { .. } => (call.pc, 102),
+                ScriptEnergyChange::PopCharacter => (call.pc, 216),
+            },
+        };
+        if program.owner() != Some(self.issuer()) {
+            return Err(RuntimeError::Domain("session instruction owner changed"));
+        }
+        if !program.runtime().is_some_and(|runtime| {
+            runtime.stage == RuntimeStage::ProcessInterrupted
+                && match runtime.session_event {
+                    None => runtime.fields.program_counter() == pc,
+                    Some((call, entry)) => {
+                        call == self
+                            && runtime.fields.program_counter() == entry
+                            && runtime
+                                .instructions
+                                .active()
+                                .get(entry as usize)
+                                .is_some_and(|i| i.opcode == 73)
+                    }
+                }
+                && runtime
+                    .instructions
+                    .active()
+                    .get(pc as usize)
+                    .is_some_and(|i| i.opcode == opcode)
+        }) {
+            return Err(RuntimeError::Domain("session instruction changed"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum RuntimeError {
     UnsupportedDerivedRuntime(ProgramVtable),
@@ -1714,6 +2510,15 @@ pub enum RuntimeError {
     Parameter(String),
     Compile(String),
     UnsupportedCommand(u32),
+    DriveDeathRequiresSession(ScriptDriveDeath),
+    ExplosionRequiresSession(ScriptExplosion),
+    CarExplosionRequiresSession {
+        issuer: Option<ActorReferenceId>,
+        pc: u32,
+        car: ActorReferenceId,
+    },
+    EnergyRequiresSession(ScriptEnergyCommand),
+    LoadDifferencesRequiresSession(ScriptLoadDifferences),
     GlobalProgramOwnerUnavailable(String),
     Lookup(crate::script_lookup::LookupError),
     ReferenceCount(u32),
@@ -1724,6 +2529,7 @@ impl ProgramRuntime {
     fn fresh() -> Self {
         Self {
             waiting_for_global: Default::default(),
+            session_event: None,
             stage: RuntimeStage::Initializing,
             fields: RuntimeFields::initialized(),
             instructions: InstructionStorage::default(),
@@ -2618,80 +3424,139 @@ pub enum SetEventOutcome {
     Busy,
 }
 impl CProgram {
-    /// Original C_program::SetEvent (GAME 0x46cd90): search from the last
-    /// instruction for the last EVENT of that id, check the gosub stack for
-    /// an existing event, then jump and set the event times and actor state.
-    /// Returns the outcome for the caller and world to act on. This handles
-    /// the program-owned stack and times only; the caller's world handles the
-    /// actor SetActState. Time is read live at the original store boundary.
-    pub fn try_set_event(&mut self, event_id: i32) -> Result<SetEventOutcome, String> {
-        let runtime = match &mut self.runtime {
-            Some(runtime) => runtime,
-            None => return Ok(SetEventOutcome::NoEvent),
-        };
-        // Native Done clears the instruction list, so a later SetEvent finds
-        // no EVENT and reports none; only interrupted runtimes are refused.
-        if runtime.stage == RuntimeStage::Done {
-            return Ok(SetEventOutcome::NoEvent);
-        }
-        if runtime.stage != RuntimeStage::Ready {
-            return Err("runtime not ready for event".into());
-        }
-        // Search for the last EVENT with that id (reverse search, first hit
-        // from the end wins, matching the native while(i--) scan).
-        let mut found: Option<usize> = None;
-        for (index, instruction) in runtime.instructions.active().iter().enumerate().rev() {
-            if instruction.opcode == 73 {
-                if let Some(param) = instruction
-                    .parameter
-                    .as_ref()
-                    .and_then(|p| p.event_parameter())
-                {
-                    if param.id() == Some(event_id) {
-                        found = Some(index);
-                        break;
-                    }
-                }
-            }
-        }
-        let found = match found {
-            Some(idx) => idx,
-            None => return Ok(SetEventOutcome::NoEvent),
-        };
-        // Already inside an event if any stack entry has GOSUB_EVENT (0x8000).
-        if runtime
-            .fields
-            .gosub_stack
-            .iter()
-            .any(|entry| entry & 0x8000 != 0)
-        {
-            return Ok(SetEventOutcome::Busy);
-        }
-        if runtime.fields.gosub_stack.len() >= MAX_GOSUB_DEPTH {
-            return Err("gosub stack overflow".into());
-        }
-        // CallBack(CB_EVENT_BEGIN) is a no-op in the current reconstruction
-        // (detector base is empty, entity is a stub that just logs).
-        let cur = runtime.fields.scheduler.program_counter;
-        runtime.fields.gosub_stack.push(cur | 0x8000 | 0x4000);
-        runtime.fields.scheduler.program_counter = found as u32;
-        runtime.fields.event_command_time = runtime.fields.command_time;
-        runtime.fields.event_time = match read_game_clock(&runtime.fields.game_clock) {
-            Ok(time) => time,
-            Err(error) => {
-                // Keep the reached stack/PC/time stores; never replay them.
-                runtime.stage = RuntimeStage::ProcessInterrupted;
-                return Err(format!("{error:?}"));
-            }
-        };
-        runtime.fields.command_time = 0;
-        // The native SetActState(ACTSTATE_0) on the program's actor is
-        // handled by `ActorWorld::program_set_event` after this call, with
-        // the game's act_state_changed (the program owns no actor state).
-        Ok(SetEventOutcome::Started)
-    }
     pub fn runtime(&self) -> Option<&ProgramRuntime> {
         self.runtime.as_ref()
+    }
+
+    /// Read the live instruction before returning a failed or suspended call.
+    pub(crate) fn command_location(&self) -> String {
+        self.command_location_for(None)
+    }
+
+    pub(crate) fn command_location_for(&self, actor_name: Option<&[u8]>) -> String {
+        let name = self
+            .name()
+            .and_then(|name| name.c_bytes())
+            .filter(|name| !name.is_empty())
+            .or(actor_name)
+            .map(String::from_utf8_lossy)
+            .unwrap_or_else(|| "<unnamed>".into());
+        let Some(runtime) = self.runtime() else {
+            return format!("program {name:?} (no runtime)");
+        };
+        let pc = runtime.fields.program_counter();
+        let Some(instruction) = runtime.instructions.active().get(pc as usize) else {
+            return format!("program {name:?} (pc={pc}, outside instruction list)");
+        };
+        describe_instruction(&name, pc, instruction.opcode)
+    }
+
+    // mafia-re 2a0d9f5 game/mission/C_program.cpp:2850-2858. An uncompiled
+    // program has no register bank. Never create a runtime for invalidation.
+    pub(crate) fn invalidate_actor_reg(&mut self, actor: ActorReferenceId) {
+        if let Some(runtime) = &mut self.runtime {
+            runtime.fields.invalidate_actor_reg(actor);
+        }
+    }
+
+    // The host dispatch lease spans AI and the following collision Update.
+    // A partial Update must also prevent the direct VM entry points from
+    // replaying an actor, even if they do not have the session pause list.
+    pub(crate) fn with_detector_update(
+        &mut self,
+        update: impl FnOnce() -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        let runtime = self
+            .runtime
+            .as_mut()
+            .filter(|runtime| runtime.stage == RuntimeStage::Ready)
+            .ok_or(RuntimeError::Domain("detector runtime not ready"))?;
+        runtime.stage = RuntimeStage::ProcessInterrupted;
+        update()?;
+        runtime.stage = RuntimeStage::Ready;
+        Ok(())
+    }
+
+    /// An error can follow a successfully dispatched Death callback. Keep
+    /// its live PC and stack, and prevent direct VM entry from continuing.
+    pub(crate) fn interrupt_session_command(&mut self, detail: String) -> RuntimeError {
+        if let Some(runtime) = self.runtime.as_mut() {
+            runtime.session_event = None;
+            if runtime.stage == RuntimeStage::Ready {
+                runtime.stage = RuntimeStage::ProcessInterrupted;
+            }
+        }
+        RuntimeError::Effect(detail)
+    }
+
+    pub(crate) fn complete_session_command(
+        &mut self,
+        command: SessionCommand,
+    ) -> Result<bool, RuntimeError> {
+        command.validate(self)?;
+        let runtime = self.runtime.as_mut().expect("validated session command");
+        // NextCommand acts on the live PC, including a nested EVENT marker
+        // (mafia-re 2a0d9f5 game/mission/C_program.cpp:2697-2705,2798-2825).
+        runtime.session_event = None;
+        let fields = &mut runtime.fields;
+        Advance::Next.apply(
+            &mut fields.scheduler,
+            &mut fields.last_pc,
+            &mut fields.elapsed,
+            &mut fields.command_time,
+            0,
+        );
+        runtime.stage = RuntimeStage::Ready;
+        Ok(fields.continuation())
+    }
+
+    pub(crate) fn complete_global_car_explosion(&mut self, pc: u32) -> Result<bool, RuntimeError> {
+        if self.owner().is_some() {
+            return Err(RuntimeError::Domain("global car explosion mismatch"));
+        }
+        let runtime = self
+            .runtime
+            .as_mut()
+            .filter(|runtime| runtime.stage == RuntimeStage::ProcessInterrupted)
+            .ok_or(RuntimeError::Domain("global session command not suspended"))?;
+        if runtime.fields.scheduler.program_counter != pc
+            || runtime
+                .instructions
+                .active()
+                .get(pc as usize)
+                .map(|i| i.opcode)
+                != Some(169)
+        {
+            return Err(RuntimeError::Domain("global car explosion mismatch"));
+        }
+        runtime.session_event = None;
+        let fields = &mut runtime.fields;
+        Advance::Next.apply(
+            &mut fields.scheduler,
+            &mut fields.last_pc,
+            &mut fields.elapsed,
+            &mut fields.command_time,
+            0,
+        );
+        runtime.stage = RuntimeStage::Ready;
+        Ok(fields.continuation())
+    }
+
+    /// Hit and UseDetector call NextCommand(NULL) outside Process. The command
+    /// clock starts at zero (mafia-re 2a0d9f5 game/mission/C_program.cpp:2697-2705).
+    pub(crate) fn next_detector_command(&mut self) {
+        let fields = &mut self
+            .runtime
+            .as_mut()
+            .expect("checked detector command")
+            .fields;
+        Advance::Next.apply(
+            &mut fields.scheduler,
+            &mut fields.last_pc,
+            &mut fields.elapsed,
+            &mut fields.command_time,
+            0,
+        );
     }
     /// Whether [`Self::init_fresh_runtime`] admits this program: a source
     /// program that never had a runtime. Read with no effect.
@@ -2824,6 +3689,9 @@ impl CProgram {
         if runtime.stage != RuntimeStage::Ready {
             return Err(RuntimeError::Domain("runtime not ready"));
         }
+        if runtime.fields.flags.script_menu.is_some() {
+            return Err(RuntimeError::Domain("script menu call still suspended"));
+        }
         runtime.fields.scheduler.program_counter = 0;
         runtime.fields.scheduler.short_stack_end = runtime.fields.scheduler.short_stack_begin;
         // The native subroutine entry clears the return stack; the float bank,
@@ -2870,7 +3738,7 @@ impl CProgram {
             if !fields.continuation() {
                 return Ok(None);
             }
-        } else {
+        } else if self.script_menu_ticket().is_none() {
             self.reset_owned_subroutine()?;
         }
         Ok(self.run_process_segment(1, budget, backend)?.map(|name| {
@@ -2931,6 +3799,7 @@ impl CProgram {
             random_source,
         } = &mut runtime.fields;
         let mut dispatch = Process {
+            program_name: self.name.as_ref().and_then(|name| name.c_bytes()),
             owner: &mut self.owner,
             vtable: self.vtable,
             stage: &mut runtime.stage,
@@ -2960,9 +3829,19 @@ impl CProgram {
         use crate::script_scheduler::SchedulerError;
         match result {
             Ok(()) => Ok(None),
+            Err(SchedulerError::Backend(ProcessStop::ScriptMenu)) => {
+                runtime.stage = RuntimeStage::Ready;
+                Ok(None)
+            }
             Err(SchedulerError::Backend(ProcessStop::CallGlobal(name))) => Ok(Some(name)),
             Err(SchedulerError::Backend(ProcessStop::Runtime(error))) => match error {
-                RuntimeError::DestructiveEffect { .. } | RuntimeError::Lookup(_) => Err(error),
+                RuntimeError::DestructiveEffect { .. }
+                | RuntimeError::DriveDeathRequiresSession(_)
+                | RuntimeError::ExplosionRequiresSession(_)
+                | RuntimeError::CarExplosionRequiresSession { .. }
+                | RuntimeError::EnergyRequiresSession(_)
+                | RuntimeError::LoadDifferencesRequiresSession(_)
+                | RuntimeError::Lookup(_) => Err(error),
                 other => Err(RuntimeError::Scheduler(format!("Backend({other:?})"))),
             },
             Err(other) => Err(RuntimeError::Scheduler(format!("{other:?}"))),
@@ -3355,6 +4234,7 @@ impl CProgram {
 /// DETECTOR_ISSIGNAL payload: actor register plus the two jump labels.
 type DetectorSignalPayload = (i32, Box<[u8]>, Box<[u8]>);
 struct Process<'a, B> {
+    program_name: Option<&'a [u8]>,
     owner: &'a mut Option<ActorReferenceId>,
     /// The owning program's vtable selects derived dispatch: Detector-vtable
     /// programs run C_detector::Process (GAME RVA 0x33d10) arms before the
@@ -3404,9 +4284,21 @@ impl<B: RuntimeBackend> Process<'_, B> {
             _ => None,
         }
     }
+    /// An admitted but unreadable slot must never select the command's
+    /// null-frame branch (for example FRM_LINKTO's primary sector).
+    fn frame_operand(
+        &self,
+        command: &'static str,
+        register: i32,
+    ) -> Result<Option<FrameReferenceId>, RuntimeError> {
+        presentation::reference(register, *self.frame_count, self.frames.as_deref()).map_err(
+            |why| RuntimeError::Parameter(format!("{command} frame register {register}: {why:?}")),
+        )
+    }
     /// Original reverse scan over `act_mission->GetActors()` for
     /// `POLICEMANAGER_ADD` (136) and `POLICEMANAGER_DEL` (137)
-    /// (`C_program.cpp:5060-5094`): matches the last `ACTOR_ENTITY | ACTOR_PLAYER`
+    /// (mafia-re 2a0d9f5 game/mission/C_program.cpp:5291-5327).
+    /// Matches the last `ACTOR_ENTITY | ACTOR_PLAYER`
     /// whose frame name equals `name` ASCII case-insensitively (`_stricmp`),
     /// returning the actor plus its car when that car is `ACTOR_CAR`.
     fn find_named_human_in_primary(
@@ -3431,12 +4323,7 @@ impl<B: RuntimeBackend> Process<'_, B> {
             if let Some(frame_name) = frame_view.name {
                 if frame_name.eq_ignore_ascii_case(name) {
                     let valid_car = match car {
-                        Some(car_id)
-                            if world
-                                .is_car_usable(car_id)
-                                .map_err(RuntimeError::Lookup)?
-                                .is_some() =>
-                        {
+                        Some(car_id) if world.is_car(car_id).map_err(RuntimeError::Lookup)? => {
                             Some(car_id)
                         }
                         _ => None,
@@ -3476,6 +4363,66 @@ impl<B: RuntimeBackend> Process<'_, B> {
             .map(|parameter| parameter.values().to_vec())
             .ok_or(RuntimeError::Domain("current integer words unavailable"))
     }
+    /// mafia-re 2a0d9f5 game/mission/C_program.cpp:1307-1321,6140-6157.
+    /// The output survives an absent actor. Both positions and the forward
+    /// direction are in world space, including the vertical component.
+    fn angle_between_actors(&mut self, state: &ResetState) -> Result<(), RuntimeError> {
+        let words = self.instructions.active()[state.program_counter as usize]
+            .parameter
+            .as_ref()
+            .and_then(InstructionParameter::remaining_parameter)
+            .ok_or(RuntimeError::Domain(
+                "GETANGLEACTORTOACTOR missing parameters",
+            ))?;
+        let [Some(a), Some(b), Some(out)] = words.values()[..] else {
+            return Err(RuntimeError::Domain(
+                "GETANGLEACTORTOACTOR requires three registers",
+            ));
+        };
+        let actor = |reg| presentation::reference(reg, *self.actor_count, self.actors.as_deref());
+        let Some(a) = actor(a)? else { return Ok(()) };
+        let Some(b) = actor(b)? else { return Ok(()) };
+        if !(0..*self.float_count as i32).contains(&out) {
+            return Ok(());
+        }
+        let world = self.backend.lookup_world().map_err(RuntimeError::Lookup)?;
+        let frame_a =
+            world
+                .actor_frame(a)
+                .map_err(RuntimeError::Lookup)?
+                .ok_or(RuntimeError::Domain(
+                    "GETANGLEACTORTOACTOR source frame unavailable",
+                ))?;
+        let frame_b =
+            world
+                .actor_frame(b)
+                .map_err(RuntimeError::Lookup)?
+                .ok_or(RuntimeError::Domain(
+                    "GETANGLEACTORTOACTOR target frame unavailable",
+                ))?;
+        let from = world
+            .frame_world_position(frame_a)
+            .map_err(RuntimeError::Lookup)?;
+        let to = world
+            .frame_world_position(frame_b)
+            .map_err(RuntimeError::Lookup)?;
+        let dir = world
+            .frame_world_direction(frame_a)
+            .map_err(RuntimeError::Lookup)?;
+        let delta = std::array::from_fn(|i| crate::native_precision::sub(to[i], from[i]));
+        let radians = crate::native_transform::try_vector_angle_to(dir, delta)
+            .map_err(|_| RuntimeError::Domain("GETANGLEACTORTOACTOR AngleTo failed"))?;
+        let dest = self
+            .floats
+            .as_mut()
+            .and_then(|bank| bank.get_mut(out as usize))
+            .ok_or(RuntimeError::Domain(
+                "GETANGLEACTORTOACTOR destination unavailable",
+            ))?;
+        *dest = crate::native_precision::mul(radians, 180.0 / std::f32::consts::PI);
+        Ok(())
+    }
+
     /// Current HUMAN_SETPROPERTY/GETPROPERTY payload.
     fn current_human_property(&self, state: &ResetState) -> Option<&HumanPropertyParameter> {
         self.instructions
@@ -3651,9 +4598,8 @@ impl<B: RuntimeBackend> Process<'_, B> {
     /// protocol, VIDIM/SHUT_UP/NAPRDELIVAUTE/FOLLOWPLAYER apply their words.
     /// The actor stays the authoritative state owner: every value is loaded
     /// through the lookup backend and round-tripped back after the command.
-    /// WAIT's timer branch and the 0x2000/0x200 advance protocol have no
-    /// producer yet; parked waits stay, which matches the native wait while
-    /// its game condition is unmet.
+    /// Host orders publish the live movement and speech flags during
+    /// dispatch, including before a WAIT inside the same command block.
     fn dispatch_entity(
         &mut self,
         state: &mut ResetState,
@@ -3666,8 +4612,9 @@ impl<B: RuntimeBackend> Process<'_, B> {
             .map_err(RuntimeError::Lookup)?;
         let advance = match opcode {
             0x1000 => {
-                // ENEMY_MOVE (jp_ai_entity.cpp:8018, 9848):
-                // word(0) = waypoint node ID (literal or flt[reg]), word(1) = optional "run".
+                // mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:8018,9848.
+                // Game.exe RVAs 0x11fe33-0x11ff5a: test the signed register
+                // bound and the full converted -1 before FindNodeID(u16).
                 let param = self
                     .instructions
                     .active()
@@ -3683,118 +4630,81 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     .is_some_and(|w| w.eq_ignore_ascii_case(b"run"));
                 let mut buf = word0.to_vec();
                 buf.push(0);
-                let node_id = match flow_parameters::decode_flow_operand(&mut buf) {
-                    Ok(Some(op)) => {
-                        let raw = if op.register < 0 {
-                            op.value
-                        } else if (*self.float_count as i32) > op.register {
-                            self.resolve_float(op.register, op.value).unwrap_or(-1.0)
-                        } else {
-                            -1.0
-                        };
-                        if raw.is_finite() {
-                            raw as i32
-                        } else {
-                            -1
-                        }
-                    }
-                    _ => ascii_integer_prefix(word0).unwrap_or(-1),
-                };
-                if run {
-                    process.process_flags |= 0x4;
-                } else {
-                    process.process_flags &= !0x4;
+                let operand = flow_parameters::decode_flow_operand(&mut buf)
+                    .map_err(|error| RuntimeError::Parameter(error.to_string()))?
+                    .ok_or(RuntimeError::Domain("invalid MOVE operand"))?;
+                if operand.register >= *self.float_count as i32 {
+                    return Ok(Advance::Next);
                 }
-                self.backend
-                    .lookup_world()
-                    .map_err(RuntimeError::Lookup)?
-                    .store_entity_process_state(owner, &process)
-                    .map_err(RuntimeError::Lookup)?;
-                if let Some(actor) = owner {
-                    self.effect(
-                        state,
-                        RuntimeEffect::EntityMove {
-                            actor,
-                            node_id,
+                let value = if operand.register < 0 {
+                    operand.value
+                } else {
+                    self.resolve_float(operand.register, operand.value)?
+                };
+                if !(-2_147_483_648.0..2_147_483_648.0).contains(&value) {
+                    return Err(RuntimeError::Domain(
+                        "MOVE node outside signed integer range",
+                    ));
+                }
+                let node_id = value as i32;
+                if node_id == -1 {
+                    return Ok(Advance::Next);
+                }
+                let actor = owner.ok_or(RuntimeError::Domain("MOVE without entity owner"))?;
+                // Host scheduling in place of the native ForceAI/ScriptSwitch
+                // round trip. Adjacent MOVE instructions must visit both
+                // points. Leave the second on the VM until the first retires
+                // so its route starts at the actual position after collision.
+                if process.process_flags & crate::ai_entity_core::ESCRIPTF_JOB_RUNNING != 0
+                    && self.backend.script_move_in_progress(actor)?
+                {
+                    state.continuation = 0;
+                    return Ok(Advance::Stay);
+                }
+                self.effect(
+                    state,
+                    RuntimeEffect::EntityMove {
+                        actor,
+                        node_id,
+                        run,
+                    },
+                )?;
+                self.effect(
+                    state,
+                    RuntimeEffect::EntityAction {
+                        actor,
+                        action: ScriptEntityAction::Move {
+                            node_id: node_id as u16,
                             run,
                         },
-                    )?;
-                }
+                    },
+                )?;
                 return Ok(Advance::Next);
             }
             0x1001 => {
-                // ENEMY_PLAYANIM (jp_ai_entity.cpp:8032, 9907):
-                // word(0) = anim name (quoted), word(1) = optional result_reg,
-                // word(2) = optional "SIMPLE".
-                let param = self
-                    .instructions
-                    .active()
-                    .get(state.program_counter as usize)
-                    .and_then(|instruction| instruction.parameter.as_ref())
-                    .and_then(|parameter| parameter.entity_parameter())
-                    .ok_or(RuntimeError::Domain("current entity parameter unavailable"))?;
-                let raw0 = param.word(0).unwrap_or(b"unknown");
-                let trimmed = if raw0.len() >= 2 && raw0[0] == b'"' && raw0[raw0.len() - 1] == b'"'
-                {
-                    &raw0[1..raw0.len() - 1]
-                } else {
-                    raw0
-                };
-                let mut name = [0u8; 56];
-                let copy_len = trimmed.len().min(name.len());
-                name[..copy_len].copy_from_slice(&trimmed[..copy_len]);
-                let starts_with_signed_digit = |w: &[u8]| -> bool {
-                    let mut iter = w.iter().copied().skip_while(|b| b.is_ascii_whitespace());
-                    match iter.next() {
-                        Some(b) if b.is_ascii_digit() => true,
-                        Some(b'+' | b'-') => iter.next().is_some_and(|b| b.is_ascii_digit()),
-                        _ => false,
-                    }
-                };
-                let (result_reg, simple) = match param.word(1) {
-                    Some(w) if w.eq_ignore_ascii_case(b"simple") => (-1, true),
-                    Some(w) => {
-                        let reg = if starts_with_signed_digit(w) {
-                            ascii_integer_prefix(w).unwrap_or(-1)
-                        } else {
-                            -1
-                        };
-                        let simple = param
-                            .word(2)
-                            .is_some_and(|w2| w2.eq_ignore_ascii_case(b"simple"));
-                        (reg, simple)
-                    }
-                    None => (-1, false),
-                };
-                if result_reg >= 0 && (*self.float_count as i32) > result_reg {
-                    if let Some(bank) = self.floats.as_mut() {
-                        if let Some(slot) = bank.get_mut(result_reg as usize) {
-                            *slot = 0.0;
-                        }
-                    }
-                }
-                process.process_flags |= 0x2;
-                self.backend
-                    .lookup_world()
-                    .map_err(RuntimeError::Lookup)?
-                    .store_entity_process_state(owner, &process)
+                // mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:9907-9921.
+                // Game.exe RVAs 0x11ff5f..0x11ffe6 (REA ev_de8ea02106).
+                // SetAnim and the optional duration write precede the flag.
+                let actor =
+                    owner.ok_or(RuntimeError::Domain("ENEMY_PLAYANIM requires an entity"))?;
+                self.effect(
+                    state,
+                    RuntimeEffect::Presentation(ScriptPresentationCommand::EntityPlayAnim(actor)),
+                )?;
+                let world = self.backend.lookup_world().map_err(RuntimeError::Lookup)?;
+                let mut live = world
+                    .load_entity_process_state(owner)
                     .map_err(RuntimeError::Lookup)?;
-                if let Some(actor) = owner {
-                    self.effect(
-                        state,
-                        RuntimeEffect::EntityPlayAnim {
-                            actor,
-                            name,
-                            name_len: copy_len as u8,
-                            simple,
-                        },
-                    )?;
-                }
+                live.process_flags |= crate::ai_entity_core::ESCRIPTF_ANIM;
+                world
+                    .store_entity_process_state(owner, &live)
+                    .map_err(RuntimeError::Lookup)?;
                 return Ok(Advance::Next);
             }
             0x1003 => {
-                // ENEMY_LOOKTO (jp_ai_entity.cpp:8074, 9956):
-                // word(0) = target frame or actor register index (numeric, `flt[N]`, `act[N]`, or `frm[N]`).
+                // mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:8057-8065,9931-9938.
+                // Numeric LOOKTO names a web point. Explicit bank syntax
+                // is a host extension and must never shadow a numeric ID.
                 let param = self
                     .instructions
                     .active()
@@ -3818,57 +4728,40 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     } else {
                         None
                     }
-                } else {
-                    let reg = if let Some(flt_reg) = parse_indexed(trimmed, b"flt") {
-                        if flt_reg >= 0 && (*self.float_count as i32) > flt_reg {
-                            let raw = self.resolve_float(flt_reg, 0.0).unwrap_or(-1.0);
-                            if raw.is_finite() {
-                                raw as i32
-                            } else {
-                                -1
-                            }
-                        } else {
-                            -1
-                        }
-                    } else {
-                        parse_strict_int(trimmed).unwrap_or(-1)
-                    };
-                    if reg >= 0 {
-                        if (*self.frame_count as i32) > reg {
-                            self.frame_register(reg).map(ScriptLookTarget::Frame)
-                        } else {
-                            None
-                        }
-                        .or_else(|| {
-                            if (*self.actor_count as i32) > reg {
-                                self.actor_register(reg).map(ScriptLookTarget::Actor)
-                            } else {
-                                None
-                            }
-                        })
+                } else if let Some(reg) = parse_indexed(trimmed, b"flt") {
+                    if reg >= 0 && reg < *self.float_count as i32 {
+                        let raw = self.resolve_float(reg, 0.0)?;
+                        (-2_147_483_648.0..2_147_483_648.0)
+                            .contains(&raw)
+                            .then_some(ScriptLookTarget::Node(raw as i32 as u16))
                     } else {
                         None
                     }
+                } else {
+                    parse_strict_int(trimmed).map(|id| ScriptLookTarget::Node(id as u16))
                 };
-                self.backend
-                    .lookup_world()
-                    .map_err(RuntimeError::Lookup)?
-                    .store_entity_process_state(owner, &process)
-                    .map_err(RuntimeError::Lookup)?;
-                if let Some(actor) = owner {
-                    self.effect(state, RuntimeEffect::EntityLookTo { actor, target })?;
+                let actor = owner.ok_or(RuntimeError::Domain("LOOKTO without entity owner"))?;
+                self.effect(state, RuntimeEffect::EntityLookTo { actor, target })?;
+                if let Some(target) = target {
+                    self.effect(
+                        state,
+                        RuntimeEffect::EntityAction {
+                            actor,
+                            action: ScriptEntityAction::LookTo { target },
+                        },
+                    )?;
                 }
                 return Ok(Advance::Next);
             }
             0x1004 => {
-                if process.process_flags & 0x20 == 0 {
-                    if process.process_flags & 0x10 == 0 {
-                        Advance::Stay
-                    } else {
-                        Advance::Next
-                    }
-                } else {
+                // mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:9959-9980.
+                // Game.exe RVAs 0x1200ff-0x120161. The host speech clock
+                // owns TALKING independently of the motion owner's STOPPED.
+                if process.process_flags & 0x20 != 0 || process.process_flags & 0x10 == 0 {
+                    state.continuation = 0;
                     Advance::Stay
+                } else {
+                    Advance::Next
                 }
             }
             0x100b => {
@@ -3922,6 +4815,26 @@ impl<B: RuntimeBackend> Process<'_, B> {
                             run,
                         },
                     )?;
+                    // Legacy seat-intent diagnostics also accept non-car actors.
+                    // Only a live car can produce an approach job.
+                    if let Some(car) = car {
+                        if self
+                            .backend
+                            .lookup_world()
+                            .map_err(RuntimeError::Lookup)?
+                            .car_speed(car)
+                            .map_err(RuntimeError::Lookup)?
+                            .is_some()
+                        {
+                            self.effect(
+                                state,
+                                RuntimeEffect::EntityAction {
+                                    actor,
+                                    action: ScriptEntityAction::ApproachCar { car, seat, run },
+                                },
+                            )?;
+                        }
+                    }
                 }
                 return Ok(Advance::Next);
             }
@@ -4234,63 +5147,50 @@ impl<B: RuntimeBackend> Process<'_, B> {
                                 "float destination outside admitted bank",
                             ))?;
                     *slot = 0.0;
-                    // Live scan (C_detector.cpp:212-223): the detector's own
-                    // frame, human-type mask and the game active-actor vector
-                    // are reread here; each candidate's frame and position are
-                    // read live like GETACTORSDIST, never from a snapshot.
+                    // mafia-re 2a0d9f5 game/actors/C_detector.cpp:428-449.
+                    // The native scan visits the game list in reverse and
+                    // reaches world transforms only for matching humans.
                     let world = self.backend.lookup_world().map_err(RuntimeError::Lookup)?;
-                    let human_types = world
-                        .detector_human_types(owner)
-                        .map_err(RuntimeError::Lookup)?;
-                    let detector_frame = world.actor_frame(owner).map_err(RuntimeError::Lookup)?;
-                    if let Some(detector_frame) = detector_frame {
+                    let count = world.active_actor_count().map_err(RuntimeError::Lookup)?;
+                    for index in (0..count).rev() {
+                        let Some(actor) =
+                            world.active_actor_at(index).map_err(RuntimeError::Lookup)?
+                        else {
+                            continue;
+                        };
+                        let Some((frame, human_type)) = world
+                            .detector_inrange_candidate(actor)
+                            .map_err(RuntimeError::Lookup)?
+                        else {
+                            continue;
+                        };
+                        let human_types = world
+                            .detector_human_types(owner)
+                            .map_err(RuntimeError::Lookup)?;
+                        if human_type & human_types == 0 {
+                            continue;
+                        }
+                        // Frameless host actors keep the existing GETACTORSDIST
+                        // behavior. A stale frame still interrupts the scan.
+                        let (Some(detector_frame), Some(frame)) = (
+                            world.actor_frame(owner).map_err(RuntimeError::Lookup)?,
+                            frame,
+                        ) else {
+                            continue;
+                        };
                         let detector_pos = world
                             .frame_world_position(detector_frame)
                             .map_err(RuntimeError::Lookup)?;
-                        // Copy the membership vector first: the per-candidate
-                        // position reads below need the world mutably, which
-                        // the borrowed slice would forbid.
-                        let active: Vec<ActorReferenceId> = world
-                            .active_actors()
-                            .map_err(RuntimeError::Lookup)?
-                            .iter()
-                            .flatten()
-                            .copied()
-                            .collect();
-                        for actor in active {
-                            let candidate = world
-                                .detector_inrange_candidate(actor)
-                                .map_err(RuntimeError::Lookup)?;
-                            let Some((frame, human_type)) = candidate else {
-                                continue;
-                            };
-                            if human_type & human_types == 0 {
-                                continue;
-                            }
-                            let Some(frame) = frame else {
-                                // Frameless host-only actor: skip like the
-                                // frameless GETACTORSDIST actors keep 0.0.
-                                continue;
-                            };
-                            let pos = world
-                                .frame_world_position(frame)
-                                .map_err(RuntimeError::Lookup)?;
-                            let dx = detector_pos[0] - pos[0];
-                            let dy = detector_pos[1] - pos[1];
-                            let dz = detector_pos[2] - pos[2];
-                            if dx * dx + dy * dy + dz * dz <= inrange.range_squared {
-                                let bank = self.floats.as_mut().ok_or(RuntimeError::Domain(
-                                    "float bank unavailable for admitted count",
-                                ))?;
-                                let slot = bank.get_mut(inrange.register as usize).ok_or(
-                                    RuntimeError::Domain("float destination outside admitted bank"),
-                                )?;
-                                *slot += 1.0;
-                            }
+                        let pos = world
+                            .frame_world_position(frame)
+                            .map_err(RuntimeError::Lookup)?;
+                        let dx = detector_pos[0] - pos[0];
+                        let dy = detector_pos[1] - pos[1];
+                        let dz = detector_pos[2] - pos[2];
+                        if dx * dx + dy * dy + dz * dz <= inrange.range_squared {
+                            *slot += 1.0;
                         }
                     }
-                    // A frameless detector keeps the zeroed register, like the
-                    // frameless GETACTORSDIST actors keep their 0.0.
                 }
                 Ok(Advance::DetectorNext)
             }
@@ -4333,12 +5233,9 @@ impl<B: RuntimeBackend> Process<'_, B> {
                             state.program_counter = pc_before;
                             Ok(Advance::DetectorNext)
                         } else {
-                            match self.backend.set_actor_act_state(owner, 1) {
-                                Ok(())
-                                | Err(crate::script_lookup::LookupError::UnsupportedWorldBackend) =>
-                                    {}
-                                Err(error) => return Err(RuntimeError::Lookup(error)),
-                            }
+                            self.backend
+                                .set_actor_act_state(owner, crate::actor_world::ACTSTATE_INACTIVE)
+                                .map_err(RuntimeError::Lookup)?;
                             state.continuation = 0;
                             Ok(Advance::Stay)
                         }
@@ -4347,7 +5244,7 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 }
             }
             33 => {
-                // CMD_DETECTOR_WAITFORHIT (C_detector.cpp:238-247): waits for
+                // CMD_DETECTOR_WAITFORHIT (C_detector.cpp:461-470): waits for
                 // a hit with static collisions, unless dynamic ones run. The
                 // arm stays on the command (no NextCommand) while it latches.
                 let owner = self.detector_owner()?;
@@ -4364,23 +5261,23 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     self.backend
                         .set_actor_act_state(owner, 1)
                         .map_err(RuntimeError::Lookup)?;
-                    // Both collision calls await the dynamic-collision owner
-                    // (CreateColls itself is a STUB, GAME 0x4330b0) and refuse
-                    // loudly below; never a silent no-op.
-                    let world = self.backend.lookup_world().map_err(RuntimeError::Lookup)?;
-                    world
+                    // mafia-re 2a0d9f5 game/actors/C_detector.cpp:461-470.
+                    self.backend
                         .detector_erase_colls(owner)
                         .map_err(RuntimeError::Lookup)?;
-                    world
+                    self.backend
                         .detector_create_colls(owner, false)
                         .map_err(RuntimeError::Lookup)?;
+                    // Host scheduling boundary, like WAITFORUSE. An inactive
+                    // actor must not re-arm in a running command block.
+                    state.continuation = 0;
                     Ok(Advance::Stay)
                 } else {
                     Ok(Advance::DetectorNext)
                 }
             }
             346 => {
-                // CMD_DETECTOR_CREATEDYNCOLL (C_detector.cpp:249-256): latch
+                // CMD_DETECTOR_CREATEDYNCOLL (C_detector.cpp:471-479): latch
                 // dynamic collisions unless waiting for a hit or already
                 // latched, then advance past the command either way.
                 let owner = self.detector_owner()?;
@@ -4393,20 +5290,17 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     world
                         .set_detector_collision_flags(owner, flags)
                         .map_err(RuntimeError::Lookup)?;
-                    // Both collision calls await the dynamic-collision owner
-                    // (CreateColls itself is a STUB, GAME 0x4330b0) and refuse
-                    // loudly below; never a silent no-op.
-                    world
+                    self.backend
                         .detector_erase_colls(owner)
                         .map_err(RuntimeError::Lookup)?;
-                    world
+                    self.backend
                         .detector_create_colls(owner, true)
                         .map_err(RuntimeError::Lookup)?;
                 }
                 Ok(Advance::DetectorNext)
             }
             347 => {
-                // CMD_DETECTOR_ERASEDYNCOLL (C_detector.cpp:257-264): drop the
+                // CMD_DETECTOR_ERASEDYNCOLL (C_detector.cpp:480-488): drop the
                 // dynamic collisions unless waiting for a hit or none run,
                 // then advance past the command either way.
                 let owner = self.detector_owner()?;
@@ -4419,9 +5313,7 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     world
                         .set_detector_collision_flags(owner, flags)
                         .map_err(RuntimeError::Lookup)?;
-                    // Erase awaits the dynamic-collision owner with the calls
-                    // above and refuses loudly below; never a silent no-op.
-                    world
+                    self.backend
                         .detector_erase_colls(owner)
                         .map_err(RuntimeError::Lookup)?;
                 }
@@ -4446,8 +5338,18 @@ impl<B: RuntimeBackend> Process<'_, B> {
         if destructive {
             *self.stage = RuntimeStage::DisposalInterrupted;
         }
+        let instruction = self
+            .instructions
+            .active()
+            .get(state.program_counter as usize);
         let result = self.backend.effect(
             RuntimeView {
+                source: instruction.map(|instruction| InstructionSource {
+                    name: self.program_name,
+                    owner: *self.owner,
+                    opcode: instruction.opcode,
+                }),
+                parameter: instruction.and_then(|instruction| instruction.parameter.as_ref()),
                 flags: self.flags,
                 scheduler: state,
                 last_pc: self.last_pc,
@@ -4624,15 +5526,13 @@ impl<B: RuntimeBackend> Process<'_, B> {
         }
         Ok(Advance::Next)
     }
-    /// Original CMD_FRM_SETON (mafia-re 113b5b6
-    /// game/mission/C_program.cpp:3134): the register's frame when the
+    /// Original CMD_FRM_SETON (mafia-re 2a0d9f5
+    /// game/mission/C_program.cpp:3334-3387): the register's frame when the
     /// register names a live slot, else the script actor's frame. An empty
     /// slot, an out-of-range register without an owner, or no frame at all
     /// advances without effect, matching the native `if (frm)` guard. The
-    /// world applies the core arena on/off store; sound, chase-camera,
-    /// placement, projector and shadow side effects stay deferred with
-    /// explicit unavailable markers in its outcome. A refusing world stops
-    /// dispatch instead of faking the switch.
+    /// world applies the frame switch, including immediate sound playback.
+    /// A refusing world stops dispatch at the instruction.
     fn dispatch_frm_seton(&mut self, state: &mut ResetState) -> Result<Advance, RuntimeError> {
         let pair = self
             .instructions
@@ -4647,14 +5547,7 @@ impl<B: RuntimeBackend> Process<'_, B> {
             pair[1].ok_or(RuntimeError::Domain("current seton switch unavailable"))?,
         );
         let frame = if register >= 0 && (*self.frame_count as i32) > register {
-            match self
-                .frames
-                .as_deref()
-                .and_then(|slots| slots.get(register as usize))
-            {
-                Some(RuntimeReferenceSlot::Reference(frame)) => Some(*frame),
-                _ => None,
-            }
+            self.frame_operand("FRM_SETON", register)?
         } else if let Some(owner) = *self.owner {
             self.backend
                 .lookup_world()
@@ -4665,11 +5558,7 @@ impl<B: RuntimeBackend> Process<'_, B> {
             None
         };
         if let Some(frame) = frame {
-            self.backend
-                .lookup_world()
-                .map_err(RuntimeError::Lookup)?
-                .set_frame_on(frame, on_word != 0)
-                .map_err(RuntimeError::Lookup)?;
+            self.backend.script_frame_set_on(frame, on_word != 0)?;
         }
         Ok(Advance::Next)
     }
@@ -4709,16 +5598,16 @@ impl<B: RuntimeBackend> Process<'_, B> {
 }
 /// Post-dispatch program-counter movement. Mirrors NextCommand: every taken
 /// path resets the command clock; only staying on WAIT preserves it.
-/// DetectorNext is the C_detector::Process detector-arm tail (NextCommand
-/// plus `command_time += time`, C_detector.cpp:189-271): the shared dispatch
-/// top already added this tick's delta, so the tail resets to exactly that
-/// delta instead of zeroing.
+/// The detector and entity overrides can add the tick delta after NextCommand
+/// instead of leaving the new command's clock at zero.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Advance {
     Next,
     Jump(u32),
     Stay,
     DetectorNext,
+    EntityNext,
+    EntityJump(u32),
 }
 
 pub(crate) struct GlobalReturn(std::sync::Arc<()>);
@@ -4730,6 +5619,7 @@ pub(crate) struct PendingGlobalCall {
 
 #[derive(Debug)]
 enum ProcessStop {
+    ScriptMenu,
     CallGlobal(Box<[u8]>),
     Runtime(RuntimeError),
 }
@@ -4862,6 +5752,7 @@ impl<B: RuntimeBackend> SchedulerBackend for Process<'_, B> {
     fn dispatch(&mut self, state: &mut ResetState, delta: i32) -> Result<(), ProcessStop> {
         match self.execute(state, delta).map_err(ProcessStop::Runtime)? {
             Some(name) => Err(ProcessStop::CallGlobal(name)),
+            None if self.flags.script_menu.is_some() => Err(ProcessStop::ScriptMenu),
             None => Ok(()),
         }
     }
@@ -4873,10 +5764,21 @@ impl<B: RuntimeBackend> Process<'_, B> {
         state: &mut ResetState,
         delta: i32,
     ) -> Result<Option<Box<[u8]>>, RuntimeError> {
-        *self.elapsed = self.elapsed.wrapping_add(delta as u32);
-        *self.command_time = self.command_time.wrapping_add(delta as u32);
+        if self.vtable == ProgramVtable::Entity && self.flags.script_menu.is_none() {
+            self.consume_entity_next(state)?;
+        }
         let instruction = &self.instructions.active()[state.program_counter as usize];
         let opcode = instruction.opcode;
+        // A synchronous menu return completes the same instruction. It
+        // cannot add the next host frame's delta or reply to a different PC.
+        if let Some(ticket) = &self.flags.script_menu {
+            if !ticket.matches(opcode, *self.owner, state.program_counter) {
+                return Err(RuntimeError::Domain("script menu caller changed"));
+            }
+        } else {
+            *self.elapsed = self.elapsed.wrapping_add(delta as u32);
+            *self.command_time = self.command_time.wrapping_add(delta as u32);
+        }
         let mut advance = Advance::Next;
         match opcode {
             29 | 32 | 33 | 38 | 346 | 347 if self.vtable == ProgramVtable::Detector => {
@@ -4889,6 +5791,37 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 advance = self.dispatch_detector(state, opcode)?;
             }
             13 | 18 => self.dispatch_lookup(state, opcode == 18)?,
+            227 => self.get_remote_float(state)?,
+            261 | 295 => self.dispatch_vector(state, opcode)?,
+            59..=66 | 99 | 118 | 156 | 386 => self.dispatch_inventory(state, opcode)?,
+            153..=155 | 157..=159 => self.dispatch_boxes(state, opcode)?,
+            89..=94 | 111 | 200..=202 | 312 | 355 | 380 => {
+                self.dispatch_garage(state, opcode)?;
+                if self.flags.script_menu.is_some() {
+                    return Ok(None);
+                }
+            }
+            98 => {
+                self.dispatch_gun_shop(state)?;
+                if self.flags.script_menu.is_some() {
+                    return Ok(None);
+                }
+            }
+            72 => self.dispatch_ai_priority(state)?,
+            100 | 172 => self.dispatch_control(state, opcode)?,
+            0x1024 | 0x1028 if self.vtable == ProgramVtable::Entity => {
+                advance = self.dispatch_entity_control(state, opcode)?;
+            }
+            0x102d if self.vtable == ProgramVtable::Entity => {
+                advance = self.dispatch_officer_arrest(state)?;
+            }
+            133 | 134 | 192 | 221 | 0x1002 => self.dispatch_human_action(state, opcode)?,
+            0x102e => self.dispatch_naserse(state)?,
+            0x100c | 0x100e => advance = self.dispatch_drive(state, opcode, delta)?,
+            146 => self.dispatch_return_from_panic(state)?,
+            21..=23 | 76 | 77 | 96 | 97 | 113 | 114 | 119 | 120 | 218 | 326 | 358 => {
+                self.dispatch_presentation(state, opcode)?
+            }
             34 => {
                 let value = self.value_at(state)?;
                 state.continuation = u8::from(value != 0);
@@ -4993,36 +5926,25 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 advance = self.dispatch_frm_seton(state)?;
             }
             17 => {
-                // FRM_LINKTO (mafia-re C_program.cpp:3438-3451):
+                // FRM_LINKTO (mafia-re 2a0d9f5 game/mission/C_program.cpp:3438-3451):
                 // links `frame_regs[p[0]]` to `frame_regs[p[1]]`, or to the
                 // scene's primary sector when p[1] is out of range or empty.
                 let [child_reg, parent_reg] = self.pair_ints(state)?;
-                if child_reg >= 0 && (*self.frame_count as i32) > child_reg {
-                    if let Some(child) = self.frame_register(child_reg) {
-                        let parent = if parent_reg >= 0 && (*self.frame_count as i32) > parent_reg {
-                            self.frame_register(parent_reg)
-                        } else {
-                            None
-                        };
-                        self.backend
-                            .lookup_world()
-                            .map_err(RuntimeError::Lookup)?
-                            .link_frame_to(child, parent)
-                            .map_err(RuntimeError::Lookup)?;
-                    }
+                if let Some(child) = self.frame_operand("FRM_LINKTO", child_reg)? {
+                    let parent = self.frame_operand("FRM_LINKTO", parent_reg)?;
+                    self.backend
+                        .lookup_world()
+                        .and_then(|world| world.link_frame_to(child, parent))
+                        .map_err(RuntimeError::Lookup)?;
                 }
             }
             30 => {
-                // SETCOMPASS (mafia-re C_program.cpp:3582-3595):
-                // enables HUD compass toward `frame_regs[reg]`, or clears it
-                // when `reg` is out of range or empty.
+                // mafia-re 2a0d9f5 game/mission/C_program.cpp:3582-3599.
+                // Only an invalid index skips CompassSetDestination.
                 let reg = self.value_at(state)?;
-                let target = if reg >= 0 && (*self.frame_count as i32) > reg {
-                    self.frame_register(reg)
-                } else {
-                    None
-                };
-                self.effect(state, RuntimeEffect::SetCompass(target))?;
+                let enabled = (0..*self.frame_count as i32).contains(&reg);
+                let target = self.frame_operand("SETCOMPASS", reg)?;
+                self.effect(state, RuntimeEffect::SetCompass { enabled, target })?;
             }
             39 => {
                 // DOOR_LOCK (mafia-re C_program.cpp:3618-3625):
@@ -5038,19 +5960,8 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     }
                 }
             }
-            41 => {
-                // DOOR_ENABLEUS (mafia-re C_program.cpp:3648-3655):
-                // toggles `DOORF_NO_USE` in `DoorState::flags` on target `ACTOR_DOOR`.
-                let [actor_reg, enabled] = self.pair_ints(state)?;
-                if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
-                    if let Some(actor) = self.actor_register(actor_reg) {
-                        self.backend
-                            .lookup_world()
-                            .map_err(RuntimeError::Lookup)?
-                            .set_door_enable_using(actor, enabled != 0)
-                            .map_err(RuntimeError::Lookup)?;
-                    }
-                }
+            40 | 41 | 86..=88 | 108..=110 | 144 | 205 | 225 | 226 | 300 => {
+                self.dispatch_scene_object(state, opcode)?;
             }
             56 | 236 => {
                 // DEBUG_TEXT (56) / [DEBUG_ME] (236): record debug message and
@@ -5066,70 +5977,6 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     _ => ([0u8; 64], 0u8),
                 };
                 self.effect(state, RuntimeEffect::DebugText { opcode, text, len })?;
-            }
-            60 => {
-                // HUMAN_CANADDWEAPON (mafia-re C_program.cpp:3936-3952):
-                // p[0] = actor_reg, p[1] = weapon_id, p[2] = float_reg.
-                let values = self.current_remaining_words(state)?;
-                let actor_reg = values.first().copied().flatten().unwrap_or(-1);
-                let weapon_id = values.get(1).copied().flatten().unwrap_or(0);
-                let float_reg = values.get(2).copied().flatten().unwrap_or(-1);
-                if float_reg >= 0 && (*self.float_count as i32) > float_reg {
-                    if let Some(bank) = self.floats.as_mut() {
-                        if let Some(slot) = bank.get_mut(float_reg as usize) {
-                            *slot = 0.0;
-                        }
-                    }
-                    if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
-                        if let Some(actor) = self.actor_register(actor_reg) {
-                            if let Some(can_add) = self
-                                .backend
-                                .lookup_world()
-                                .map_err(RuntimeError::Lookup)?
-                                .human_can_add_weapon(actor, weapon_id as u16)
-                                .map_err(RuntimeError::Lookup)?
-                            {
-                                if let Some(bank) = self.floats.as_mut() {
-                                    if let Some(slot) = bank.get_mut(float_reg as usize) {
-                                        *slot = if can_add { 1.0 } else { 0.0 };
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            62 => {
-                // HUMAN_ISWEAPON (mafia-re C_program.cpp:4029-4046):
-                // p[0] = actor_reg, p[1] = float_reg, p[2] = weapon_id.
-                let values = self.current_remaining_words(state)?;
-                let actor_reg = values.first().copied().flatten().unwrap_or(-1);
-                let float_reg = values.get(1).copied().flatten().unwrap_or(-1);
-                let weapon_id = values.get(2).copied().flatten().unwrap_or(0);
-                if float_reg >= 0 && (*self.float_count as i32) > float_reg {
-                    if let Some(bank) = self.floats.as_mut() {
-                        if let Some(slot) = bank.get_mut(float_reg as usize) {
-                            *slot = 0.0;
-                        }
-                    }
-                    if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
-                        if let Some(actor) = self.actor_register(actor_reg) {
-                            if let Some(has_weapon) = self
-                                .backend
-                                .lookup_world()
-                                .map_err(RuntimeError::Lookup)?
-                                .human_is_weapon(actor, weapon_id as u16)
-                                .map_err(RuntimeError::Lookup)?
-                            {
-                                if let Some(bank) = self.floats.as_mut() {
-                                    if let Some(slot) = bank.get_mut(float_reg as usize) {
-                                        *slot = if has_weapon { 1.0 } else { 0.0 };
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
             }
             85 => {
                 // SETMISSIONNUMBER (mafia-re C_program.cpp:4293-4303):
@@ -5160,44 +6007,16 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 };
                 self.effect(state, RuntimeEffect::SetMissionNumber(number))?;
             }
-            110 => {
-                // ACTOR_SETPLACEMENT (mafia-re C_program.cpp:4787-4826):
-                // positions & orients `actor_regs[p[0]]` to `frame_regs[p[1]]`.
-                let [actor_reg, frame_reg] = self.pair_ints(state)?;
-                if actor_reg >= 0
-                    && (*self.actor_count as i32) > actor_reg
-                    && frame_reg >= 0
-                    && (*self.frame_count as i32) > frame_reg
-                {
-                    if let (Some(actor), Some(target_frame)) = (
-                        self.actor_register(actor_reg),
-                        self.frame_register(frame_reg),
-                    ) {
-                        self.backend
-                            .lookup_world()
-                            .map_err(RuntimeError::Lookup)?
-                            .set_actor_placement(actor, target_frame)
-                            .map_err(RuntimeError::Lookup)?;
-                    }
-                }
-            }
             125 => {
-                // MODEL_STOPANIM (mafia-re C_program.cpp:5153-5162):
+                // MODEL_STOPANIM (mafia-re 2a0d9f5 game/mission/C_program.cpp:5153-5162):
                 // stops slot-0 animation on `frame_regs[p[0]]` when it is a model.
                 let reg = self.value_at(state)?;
-                if reg >= 0 && (*self.frame_count as i32) > reg {
-                    if let Some(frame) = self.frame_register(reg) {
-                        match self
-                            .backend
-                            .lookup_world()
-                            .and_then(|world| world.stop_model_anim(frame))
-                        {
-                            Ok(())
-                            | Err(crate::script_lookup::LookupError::UnsupportedWorldBackend) => {}
-                            Err(error) => return Err(RuntimeError::Lookup(error)),
-                        }
-                        self.effect(state, RuntimeEffect::ModelStopAnim(frame))?;
-                    }
+                if let Some(frame) = self.frame_operand("MODEL_STOPANIM", reg)? {
+                    self.backend
+                        .lookup_world()
+                        .and_then(|world| world.stop_model_anim(frame))
+                        .map_err(RuntimeError::Lookup)?;
+                    self.effect(state, RuntimeEffect::ModelStopAnim(frame))?;
                 }
             }
             174 => {
@@ -5289,11 +6108,13 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 }
             }
             3 => {
-                if let Some(ret) = self.gosub_stack.pop() {
+                if let Some(&ret) = self.gosub_stack.last() {
                     let is_event = ret & 0x8000 != 0;
                     let back_in_time = ret & 0x4000 != 0;
-                    // CallBack(CB_EVENT_END) is a no-op in the current
-                    // reconstruction (detector base empty, entity stub).
+                    if is_event {
+                        self.end_entity_event()?;
+                    }
+                    self.gosub_stack.pop();
                     let target = ret & 0x3FFF;
                     // Native does NextCommand(NULL) (prev=cur, command_time=0, cur++)
                     // then cur=ret, then optional time restore and stop_at_return.
@@ -5303,7 +6124,9 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     *self.elapsed = 0;
                     *self.command_time = 0;
                     state.program_counter = target;
-                    if is_event && back_in_time && !self.leave_compact_block(state, false) {
+                    // EVENT_USE_CB can set the time bit on a nested ordinary
+                    // GOSUB too (mafia-re 2a0d9f5 game/mission/C_program.cpp:3094-3110).
+                    if back_in_time && !self.leave_compact_block(state, false) {
                         *self.command_time = self.event_command_time.wrapping_add(
                             read_game_clock(self.game_clock)?.wrapping_sub(*self.event_time),
                         );
@@ -5335,10 +6158,13 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 }
             }
             6 => {
-                // ClearAfterEnd needs the saved-code chain and actor owners,
-                // which do not exist yet; the scheduler already stopped the
-                // loop. Stay without advancing so a repeated call observes the
-                // same end instead of running past it.
+                // Fresh programs have no saved code. ClearAfterEnd still parks
+                // the owner (mafia-re 2a0d9f5 game/mission/C_program.cpp:2781-2795).
+                if let Some(actor) = *self.owner {
+                    self.backend
+                        .set_actor_act_state(actor, crate::actor_world::ACTSTATE_NONE)
+                        .map_err(RuntimeError::Lookup)?;
+                }
                 advance = Advance::Stay;
             }
             7 => {
@@ -5511,24 +6337,6 @@ impl<B: RuntimeBackend> Process<'_, B> {
                         .map_err(RuntimeError::Lookup)?;
                 }
             }
-            59 => {
-                // Original CMD_HUMAN_ADDWEAPON: the register's actor must
-                // resolve (no owner fallback); anything else advances without
-                // effect. Model attach and weapon choice stay open.
-                let values = self.quad_payload(state)?;
-                let actor = if values[0] >= 0 {
-                    self.actor_register(values[0])
-                } else {
-                    None
-                };
-                if let Some(actor) = actor {
-                    self.backend
-                        .lookup_world()
-                        .map_err(RuntimeError::Lookup)?
-                        .human_add_weapon(actor, values[1] as u16, values[2], values[3])
-                        .map_err(RuntimeError::Lookup)?;
-                }
-            }
             73 => {
                 // Original CMD_EVENT: no Process case; the common tail
                 // advances past the marker. Treat as a no-op (like LABEL).
@@ -5546,10 +6354,7 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     self.actor_register(register)
                 };
                 if let Some(actor) = target_actor {
-                    let ok = self
-                        .backend
-                        .set_program_event(actor, event_id)
-                        .map_err(RuntimeError::Lookup)?;
+                    let ok = self.set_event_target(state, actor, event_id)?;
                     if ok {
                         advance = Advance::Next;
                     } else if !label.is_empty() {
@@ -5647,8 +6452,26 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 )?;
             }
             37 => {
-                // ENDOFMISSION (mafia-re C_program.cpp:4927-4972):
-                // value1 = passed/status, value2 = text_id, name = optional sound.
+                // mafia-re 2a0d9f5 game/mission/C_program.cpp:4927-4973.
+                // The fade belongs to the HUD, so two scripts cannot start
+                // two effects or wind the same fade back on every frame.
+                let live_hud = self.backend.script_indicators_mut();
+                let interactive = live_hud.is_some();
+                if let Some(hud) = live_hud {
+                    if !hud.fade_in_out_get_state() {
+                        state.continuation = 0;
+                        return Ok(None);
+                    }
+                    if !hud.fade_in_out_is_dark() {
+                        hud.fade_in_out(true, 1000, 0);
+                        state.continuation = 0;
+                        self.effect(
+                            state,
+                            RuntimeEffect::Presentation(ScriptPresentationCommand::MissionEndSound),
+                        )?;
+                        return Ok(None);
+                    }
+                }
                 let param = self
                     .instructions
                     .active()
@@ -5673,36 +6496,22 @@ impl<B: RuntimeBackend> Process<'_, B> {
                         sound_name_len: copy_len as u8,
                     },
                 )?;
+                if status == 0 && interactive {
+                    // The native call blocks inside the menu. Both host
+                    // choices tear down the program without another command.
+                    state.continuation = 0;
+                    advance = Advance::Stay;
+                } else if let Some(hud) = self.backend.script_indicators_mut() {
+                    hud.fade_in_out(false, 0, 0);
+                }
+            }
+            52 if self.backend.mission_change_blocked() => {
+                // mafia-re 2a0d9f5 game/mission/C_program.cpp:3795
+                state.continuation = 0;
+                advance = Advance::Stay;
             }
             52 => {
-                // CHANGE_MISSION (mafia-re C_program.cpp:3791-3835):
-                // name1 = target mission, name2 = entry frame, value = speed.
-                let param = self
-                    .instructions
-                    .active()
-                    .get(state.program_counter as usize)
-                    .and_then(|instruction| instruction.parameter.as_ref())
-                    .and_then(InstructionParameter::change_mission_parameter)
-                    .ok_or(RuntimeError::Domain(
-                        "current change_mission parameter unavailable",
-                    ))?;
-                let raw1 = param.name1().unwrap_or(b"");
-                let raw2 = param.name2().unwrap_or(b"");
-                let speed = param.value().unwrap_or(0.0);
-                let mut names = [0u8; 64];
-                let mission_len = raw1.len().min(64);
-                names[..mission_len].copy_from_slice(&raw1[..mission_len]);
-                let entry_len = raw2.len().min(64 - mission_len);
-                names[mission_len..mission_len + entry_len].copy_from_slice(&raw2[..entry_len]);
-                self.effect(
-                    state,
-                    RuntimeEffect::ChangeMission {
-                        names,
-                        mission_len: mission_len as u8,
-                        entry_len: entry_len as u8,
-                        speed_bits: speed.to_bits(),
-                    },
-                )?;
+                self.effect(state, RuntimeEffect::ChangeMission { owner: *self.owner })?;
             }
             27 => {
                 // Original CMD_DETECTOR_ISSIGNAL (mafia-re 113b5b6
@@ -5816,16 +6625,10 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 }
             }
             102 => {
-                // HUMAN_SETPROPERTY (mafia-re c894500
-                // game/mission/C_program.cpp:4456-4501): a bad actor
-                // register or a non-human advances without effect. The value
-                // is the literal, or the float register when it is in range;
-                // the property becomes that percentage of its maximum. Energy
-                // dropping below 0.01 needs the death C_human::Hit, which has
-                // no owner yet, so the command stops before any store there.
-                // The player's or a wingman's lives then go to the HUD; a
-                // missing HUD stops after the store, which a retry repeats
-                // with the same value.
+                // mafia-re 2a0d9f5 game/mission/C_program.cpp:4629-4674.
+                // A threshold crossing needs the target's frame, a virtual
+                // Hit and fresh HUD reads. Return the lease before the store
+                // so that the session owns that whole ordered sequence.
                 let Some(&HumanPropertyParameter::Set {
                     actor,
                     value,
@@ -5846,20 +6649,28 @@ impl<B: RuntimeBackend> Process<'_, B> {
                             .ok_or(RuntimeError::Domain("float source outside admitted bank"))?;
                     }
                     let stored = percent * 0.01 * read.max;
-                    let energy_after = if property == crate::human_actor::HUMAN_PROPERTY_ENERGY {
-                        stored
-                    } else {
-                        read.energy
-                    };
-                    // `!(x < .01)` keeps the original's NaN behaviour.
-                    if read.energy.partial_cmp(&0.01) != Some(std::cmp::Ordering::Less)
-                        && energy_after < 0.01
-                    {
-                        return Err(RuntimeError::UnsupportedCommand(opcode));
-                    }
                     let target = self.actor_register(actor).ok_or(RuntimeError::Domain(
                         "setproperty actor vanished after its read",
                     ))?;
+                    // `!(x < .01)` keeps the original's NaN behaviour.
+                    if property == crate::human_actor::HUMAN_PROPERTY_ENERGY
+                        && read.energy.partial_cmp(&0.01) != Some(std::cmp::Ordering::Less)
+                        && stored < 0.01
+                    {
+                        if !self.backend.supports_scripted_death() {
+                            return Err(RuntimeError::UnsupportedCommand(opcode));
+                        }
+                        return Err(RuntimeError::EnergyRequiresSession(ScriptEnergyCommand {
+                            issuer: self
+                                .owner
+                                .ok_or(RuntimeError::Domain("missing energy command owner"))?,
+                            pc: state.program_counter,
+                            target,
+                            change: ScriptEnergyChange::SetEnergy {
+                                stored_bits: stored.to_bits(),
+                            },
+                        }));
+                    }
                     self.backend
                         .lookup_world()
                         .map_err(RuntimeError::Lookup)?
@@ -5980,6 +6791,7 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     self.effect(state, RuntimeEffect::PoliceManagerDel(actor.identity()))?;
                 }
             }
+            139 => self.force_arrest(state)?,
             138 => {
                 // POLICEMANAGER_SETSPEED (mafia-re c894500
                 // game/mission/C_program.cpp:5817-5823): converts km/h limits
@@ -6002,6 +6814,29 @@ impl<B: RuntimeBackend> Process<'_, B> {
                         arrest_bits: (arrest_kmh / 3.6).to_bits(),
                     },
                 )?;
+            }
+            377 => {
+                // mafia-re 2a0d9f5 game/mission/C_program.cpp:8350-8366.
+                // Beyond the upper bound the factor stays zero. A negative
+                // register other than the literal sentinel must not index
+                // before the float bank.
+                let Some(&ExtendedParameter::Operand(operand)) = instruction
+                    .parameter
+                    .as_ref()
+                    .and_then(InstructionParameter::extended_parameter)
+                else {
+                    return Err(RuntimeError::Domain("police speed operand unavailable"));
+                };
+                let factor =
+                    if operand.register == -1 || operand.register < *self.float_count as i32 {
+                        self.resolve_float(operand.register, operand.value)?
+                    } else {
+                        0.0
+                    };
+                self.backend
+                    .ai_police_mut()
+                    .ok_or(RuntimeError::Domain("AI police owner unavailable"))?
+                    .set_speed_factor(factor);
             }
             175 => {
                 // GET_PM_STATE (mafia-re c894500
@@ -6154,6 +6989,23 @@ impl<B: RuntimeBackend> Process<'_, B> {
                             };
                         }
                     }
+                }
+            }
+            296 | 306 => {
+                let register = self.value_at(state)?;
+                if register >= 0 && register < *self.float_count as i32 {
+                    let query = if opcode == 296 {
+                        PlayerPoliceQuery::RecentlySeen
+                    } else {
+                        PlayerPoliceQuery::PoliceItch
+                    };
+                    let result = self.backend.player_police_query(query)?;
+                    let slot = self
+                        .floats
+                        .as_mut()
+                        .and_then(|bank| bank.get_mut(register as usize))
+                        .ok_or(RuntimeError::Domain("police query float slot unavailable"))?;
+                    *slot = if result { 1.0 } else { 0.0 };
                 }
             }
             308 => {
@@ -6399,84 +7251,23 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     self.effect(state, RuntimeEffect::GetMissionNumber(reg as usize))?;
                 }
             }
-            99 => {
-                // HUMAN_SET8SLOT (99, mafia-re C_program.cpp:4396-4409):
-                // `((C_human *)actor_regs[p[0]])->inventory.SetCanHaveBigWeapon(p[1] != 0, &items)`.
-                // Bounds-checked safely in Rust; PLAYER/ENTITY type gate via `human_car`.
-                let [actor_reg, enabled] = self.pair_ints(state)?;
-                if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
-                    if let Some(actor) = self.actor_register(actor_reg) {
-                        if self
-                            .backend
-                            .lookup_world()
-                            .map_err(RuntimeError::Lookup)?
-                            .human_car(actor)
-                            .map_err(RuntimeError::Lookup)?
-                            .is_some()
-                        {
-                            self.effect(
-                                state,
-                                RuntimeEffect::HumanSet8Slot {
-                                    human: actor.identity(),
-                                    enabled: enabled != 0,
-                                },
-                            )?;
-                        }
-                    }
-                }
-            }
-            118 => {
-                // HUMAN_HOLSTER (118, mafia-re C_program.cpp:4800-4807):
-                // `((C_human *)actor_regs[reg])->Do_Holster()`.
-                // Bounds-checked safely; PLAYER/ENTITY type gate via `human_car`.
-                let reg = self.value_at(state)?;
-                if reg >= 0 && (*self.actor_count as i32) > reg {
-                    if let Some(actor) = self.actor_register(reg) {
-                        if self
-                            .backend
-                            .lookup_world()
-                            .map_err(RuntimeError::Lookup)?
-                            .human_car(actor)
-                            .map_err(RuntimeError::Lookup)?
-                            .is_some()
-                        {
-                            self.effect(state, RuntimeEffect::HumanHolster(actor.identity()))?;
-                        }
-                    }
-                }
-            }
             250 => {
-                // FRM_SETPOS (250, mafia-re C_program.cpp:6312-6325):
-                // moves `frame_regs[p[0]]` to `(flt[p[1]], flt[p[1]+1], flt[p[1]+2])`.
+                // mafia-re 2a0d9f5 game/mission/C_program.cpp:6690-6712.
                 let [frame_reg, float_reg] = self.pair_ints(state)?;
-                if frame_reg >= 0
-                    && (*self.frame_count as i32) > frame_reg
-                    && float_reg >= 0
-                    && float_reg
-                        .checked_add(2)
-                        .is_some_and(|last| (*self.float_count as i32) > last)
-                {
-                    let frame = self
-                        .frames
-                        .as_deref()
-                        .and_then(|slots| slots.get(frame_reg as usize))
-                        .and_then(|slot| match slot {
-                            RuntimeReferenceSlot::Reference(frame) => Some(*frame),
-                            _ => None,
-                        });
-                    if let Some(frame) = frame {
-                        let floats = self.floats.as_deref().unwrap_or(&[]);
+                if let Some(frame) = self.frame_operand("FRM_SETPOS", frame_reg)? {
+                    if float_reg >= 0
+                        && float_reg
+                            .checked_add(2)
+                            .is_some_and(|last| last < *self.float_count as i32)
+                    {
                         let idx = float_reg as usize;
-                        let x = floats.get(idx).copied().unwrap_or(0.0);
-                        let y = floats.get(idx + 1).copied().unwrap_or(0.0);
-                        let z = floats.get(idx + 2).copied().unwrap_or(0.0);
-                        self.effect(
-                            state,
-                            RuntimeEffect::FrameSetPos {
-                                frame,
-                                pos_bits: [x.to_bits(), y.to_bits(), z.to_bits()],
-                            },
-                        )?;
+                        let pos = self
+                            .floats
+                            .as_deref()
+                            .and_then(|bank| bank.get(idx..idx + 3))
+                            .ok_or(RuntimeError::Domain("FRM_SETPOS float bank unavailable"))?;
+                        let pos_bits = [pos[0], pos[1], pos[2]].map(f32::to_bits);
+                        self.effect(state, RuntimeEffect::FrameSetPos { frame, pos_bits })?;
                     }
                 }
             }
@@ -6557,16 +7348,12 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 )?;
             }
             124 => {
-                // Original CMD_MODEL_PLAYANIM (mafia-re
+                // Original CMD_MODEL_PLAYANIM (mafia-re 2a0d9f5
                 // game/mission/C_program.cpp:5134-5152, dispatching
                 // C_program::Process GAME 0x46d3b0):
                 // if (reg >= 0 && reg < num_frame_regs && frame_regs[reg])
                 //   anim_cache.Create(name); SetAnimation; AddAnimModel;
-                let Some(&ExtendedParameter::ModelPlayAnim {
-                    register,
-                    name,
-                    name_len,
-                }) = self
+                let Some(&ExtendedParameter::ModelPlayAnim { register, .. }) = self
                     .instructions
                     .active()
                     .get(state.program_counter as usize)
@@ -6577,25 +7364,13 @@ impl<B: RuntimeBackend> Process<'_, B> {
                         "current model_playanim parameter unavailable",
                     ));
                 };
-                if register >= 0 && (*self.frame_count as i32) > register {
-                    let frame = self
-                        .frames
-                        .as_ref()
-                        .and_then(|bank| bank.get(register as usize))
-                        .and_then(|slot| match slot {
-                            RuntimeReferenceSlot::Reference(id) => Some(*id),
-                            _ => None,
-                        });
-                    if let Some(frame) = frame {
-                        self.effect(
-                            state,
-                            RuntimeEffect::ModelPlayAnim {
-                                frame_identity: frame.identity(),
-                                name,
-                                name_len,
-                            },
-                        )?;
-                    }
+                if let Some(frame) = self.frame_operand("MODEL_PLAYANIM", register)? {
+                    self.effect(
+                        state,
+                        RuntimeEffect::Presentation(ScriptPresentationCommand::ModelPlayAnim(
+                            frame,
+                        )),
+                    )?;
                 }
             }
             181 => {
@@ -6708,6 +7483,61 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     )?;
                 }
             }
+            // mafia-re 2a0d9f5 game/mission/C_program.cpp:7916-7942.
+            189 | 190 => {
+                let [stream, position] = self.pair_ints(state)?;
+                let valid = 0..*self.float_count as i32;
+                if valid.contains(&stream) && valid.contains(&position) {
+                    let bank = self.floats.as_deref().ok_or(RuntimeError::Domain(
+                        "stream position float bank unavailable",
+                    ))?;
+                    let read = |reg: i32| {
+                        bank.get(reg as usize)
+                            .copied()
+                            .map(ftol_low_word)
+                            .ok_or(RuntimeError::Domain("stream position register unavailable"))
+                    };
+                    let handle = read(stream)?;
+                    let command = if opcode == 189 {
+                        ScriptFilmCommand::SetPosition {
+                            handle,
+                            position_ms: read(position)? as u32,
+                        }
+                    } else {
+                        ScriptFilmCommand::GetPosition {
+                            handle,
+                            register: position as usize,
+                        }
+                    };
+                    self.effect(state, RuntimeEffect::Film(command))?;
+                }
+            }
+            // mafia-re 2a0d9f5 game/mission/C_program.cpp:7749-7764.
+            335 => {
+                let register = self.value_at(state)?;
+                if (0..*self.float_count as i32).contains(&register) {
+                    let handle = self
+                        .floats
+                        .as_deref()
+                        .and_then(|bank| bank.get(register as usize))
+                        .copied()
+                        .ok_or(RuntimeError::Domain("SETFILMMUSIC register unavailable"))?;
+                    let command = ScriptFilmCommand::SetMusic(ftol_low_word(handle));
+                    self.effect(state, RuntimeEffect::Film(command))?;
+                }
+            }
+            336 => {
+                let [register, index] = self.pair_ints(state)?;
+                if (0..*self.float_count as i32).contains(&register) {
+                    let command = ScriptFilmCommand::GetMusic {
+                        register: register as usize,
+                        index,
+                    };
+                    self.effect(state, RuntimeEffect::Film(command))?;
+                }
+            }
+            // mafia-re 2a0d9f5 game/mission/C_program.cpp:8045-8048.
+            351 => self.effect(state, RuntimeEffect::Film(ScriptFilmCommand::Credits))?,
             51 => {
                 // TIMEROFF (mafia-re fe7e746 game/mission/C_program.cpp:3729-3731):
                 // mafiaIndicators.RemoveFlags(INDF_TIMER).
@@ -6726,50 +7556,40 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 self.effect(state, RuntimeEffect::CityMusicPaused(opcode == 318))?;
             }
             36 => {
-                // SOUNDFADE (mafia-re C_program.cpp:3735-3752):
-                // value1 = frame_reg, value2 = duration_ms, value3 = from, value4 = to.
-                let Some(&ExtendedParameter::Fade {
-                    value1,
-                    value2,
-                    value3,
-                    value4,
-                }) = self
-                    .instructions
-                    .active()
-                    .get(state.program_counter as usize)
-                    .and_then(|instruction| instruction.parameter.as_ref())
-                    .and_then(InstructionParameter::extended_parameter)
-                else {
-                    return Err(RuntimeError::Domain(
-                        "current soundfade parameter unavailable",
-                    ));
-                };
-                let frame = if value1 >= 0 && (*self.frame_count as i32) > value1 {
-                    self.frame_register(value1)
-                } else {
-                    None
-                };
-                self.effect(
-                    state,
-                    RuntimeEffect::SoundFade {
-                        frame,
-                        duration_ms: value2,
-                        from_bits: value3.to_bits(),
-                        to_bits: value4.to_bits(),
-                    },
-                )?;
+                if !self.dispatch_sound_fade(state)? {
+                    return Ok(None);
+                }
             }
             68 => {
-                // LOADDIFFERENCES (mafia-re C_program.cpp:4059):
-                // stages the requested difference file path.
+                // mafia-re 2a0d9f5 game/mission/C_program.cpp:4059.
+                // LoadDiffData needs the world, caches and actor factory
+                // together, before this instruction's NextCommand.
+                if self.vtable == ProgramVtable::Detector
+                    && self.backend.supports_difference_loading()
+                {
+                    let issuer = self
+                        .owner
+                        .ok_or(RuntimeError::Domain("LOADDIFFERENCES missing detector"))?;
+                    return Err(RuntimeError::LoadDifferencesRequiresSession(
+                        ScriptLoadDifferences {
+                            issuer,
+                            pc: state.program_counter,
+                        },
+                    ));
+                }
                 let FlowParameter::QuotedName(Some(raw_path)) = self.flow_payload(state)? else {
                     return Err(RuntimeError::Domain(
                         "current loaddifferences path unavailable",
                     ));
                 };
                 let mut path = [0u8; 64];
-                let path_len = raw_path.len().min(64);
-                path[..path_len].copy_from_slice(&raw_path[..path_len]);
+                let path_len = raw_path.len();
+                if path_len > path.len() {
+                    return Err(RuntimeError::Domain(
+                        "LOADDIFFERENCES path exceeds effect capacity",
+                    ));
+                }
+                path[..path_len].copy_from_slice(&raw_path);
                 self.effect(
                     state,
                     RuntimeEffect::LoadDifferences {
@@ -6819,6 +7639,10 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     }
                 }
             }
+            357 if self.backend.supports_recording_session() => {
+                // mafia-re 2a0d9f5 game/mission/C_program.cpp:8112-8115.
+                self.effect(state, RuntimeEffect::PlayAviIntro)?;
+            }
             44 | 45 => {
                 // RECLOAD (44) / RECLOADFULL (45): load a cutscene recording file.
                 if !self.backend.supports_cutscene_and_dialog_effects() {
@@ -6860,6 +7684,27 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 }
                 self.effect(state, RuntimeEffect::RecUnload)?;
             }
+            49 => {
+                // mafia-re 2a0d9f5 game/mission/C_program.cpp:3767-3775.
+                // The session reads this actor's world position before the
+                // common NextCommand tail. No actor register is involved.
+                let source = self
+                    .owner
+                    .ok_or(RuntimeError::Domain("EXPLOSION requires a program actor"))?;
+                let Some(&ExtendedParameter::FloatPair(range, power)) = instruction
+                    .parameter
+                    .as_ref()
+                    .and_then(InstructionParameter::extended_parameter)
+                else {
+                    return Err(RuntimeError::Domain("EXPLOSION parameters unavailable"));
+                };
+                return Err(RuntimeError::ExplosionRequiresSession(ScriptExplosion {
+                    source,
+                    pc: state.program_counter,
+                    range_bits: range.to_bits(),
+                    power_bits: power.to_bits(),
+                }));
+            }
             82 => {
                 // HUMAN_LOOKTOACTOR (mafia-re C_program.cpp:4197):
                 // p[0] = actor_reg, p[1] = optional target_actor_reg (default -1),
@@ -6878,48 +7723,24 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     }
                 }
             }
-            106 => {
-                // HUMAN_FORCE_SETTOCAR (mafia-re C_program.cpp:4621):
-                // p[0] = human_reg, p[1] = car_reg, p[2] = seat index.
-                let values = self.current_remaining_words(state)?;
-                let human_reg = values.first().copied().flatten().unwrap_or(-1);
-                let car_reg = values.get(1).copied().flatten().unwrap_or(-1);
-                let seat = values.get(2).copied().flatten().unwrap_or(0);
-                let human = if human_reg >= 0 && (*self.actor_count as i32) > human_reg {
-                    self.actor_register(human_reg)
-                } else {
-                    None
-                };
-                let car = if car_reg >= 0 && (*self.actor_count as i32) > car_reg {
-                    self.actor_register(car_reg)
-                } else {
-                    None
-                };
-                self.effect(
-                    state,
-                    RuntimeEffect::HumanForceSetToCar { human, car, seat },
-                )?;
-            }
-            113 => {
-                // EMITPARTICLE (mafia-re C_program.cpp:4864):
-                // p[0] = particle_id, p[1] = frame_reg, p[2] = optional count (default -1).
-                let values = self.current_remaining_words(state)?;
-                let particle_id = values.first().copied().flatten().unwrap_or(0);
-                let frame_reg = values.get(1).copied().flatten().unwrap_or(-1);
-                let count = values.get(2).copied().flatten().unwrap_or(-1);
-                let target_frame = if frame_reg >= 0 && (*self.frame_count as i32) > frame_reg {
-                    self.frame_register(frame_reg)
-                } else {
-                    None
-                };
-                self.effect(
-                    state,
-                    RuntimeEffect::EmitParticle {
-                        particle_id,
-                        target_frame,
-                        count,
-                    },
-                )?;
+            58
+            | 106
+            | 107
+            | 140
+            | 169
+            | 193..=198
+            | 214
+            | 238
+            | 303
+            | 304
+            | 315
+            | 330
+            | 331
+            | 337
+            | 363
+            | 387
+            | 392 => {
+                self.vehicle_command(state, opcode)?;
             }
             352 => {
                 // HUMAN_CANDIE (mafia-re C_program.cpp:7470):
@@ -6933,6 +7754,7 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     },
                 )?;
             }
+            212 => self.angle_between_actors(state)?,
             57 => {
                 // Original CMD_GETACTORSDIST (mafia-re 113b5b6
                 // game/mission/C_program.cpp:3631-3650, dispatching
@@ -7088,6 +7910,30 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 // MISSION_OBJECTIVESCLEAR: ObjectivesClear(), no operands
                 self.effect(state, RuntimeEffect::MissionObjectivesClear)?;
             }
+            168 => {
+                // mafia-re 2a0d9f5 game/mission/C_program.cpp:5625-5638.
+                // An invalid destination still starts the race, with no writeback.
+                let index = self.value_at(state)? as u32;
+                let output = (index < *self.float_count).then_some(index);
+                match self
+                    .backend
+                    .poll_mission_race(*self.owner, state.program_counter, output)?
+                {
+                    MissionRacePoll::Waiting => {
+                        state.continuation = 0;
+                        advance = Advance::Stay;
+                    }
+                    MissionRacePoll::Finished => {}
+                    MissionRacePoll::Write { register, result } => {
+                        let value = self
+                            .floats
+                            .as_deref_mut()
+                            .and_then(|bank| bank.get_mut(register as usize))
+                            .ok_or(RuntimeError::Domain("race result bank was released"))?;
+                        *value = result as f32;
+                    }
+                }
+            }
             167 => {
                 // Original CMD_RACING_MISSION6_INIT (mafia-re
                 // game/mission/C_program.cpp:5618-5624, dispatching
@@ -7115,20 +7961,9 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 self.effect(state, RuntimeEffect::SubtitleAdd(id as u32))?;
             }
             95 => {
-                // Original CMD_PLAYER_LOCKCONTROLS (mafia-re 113b5b6
-                // game/mission/C_program.cpp:4172-4180, dispatching
-                // C_program::Process GAME 0x46d3b0; C_player::LockControls
-                // GAME 0x595f00 STUB): records `param != 0` on the game player
-                // for a future owner; the native body is an empty STUB
-                // storing nothing. No player advances without effect; Do_Breath stays
-                // DEFERRED (needs the player breath/animation owner). Only a
-                // refusing world stops dispatch.
+                // mafia-re 2a0d9f5 game/mission/C_program.cpp:4518-4525.
                 let value = self.value_at(state)?;
-                self.backend
-                    .lookup_world()
-                    .map_err(RuntimeError::Lookup)?
-                    .set_player_controls_locked(value != 0)
-                    .map_err(RuntimeError::Lookup)?;
+                self.backend.script_player_controls(value != 0)?;
             }
             105 => {
                 // Original CMD_HUMAN_GETOWNER (mafia-re 113b5b6
@@ -7187,15 +8022,9 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 }
             }
             143 => {
-                // Original CMD_ISCARUSABLE (mafia-re 113b5b6
-                // game/mission/C_program.cpp:4954-4960, dispatching
-                // C_program::Process GAME 0x46d3b0; C_car::IsCarUsable GAME
-                // 0x429850 STUB false): with bad registers breaks leaving the
-                // float bank untouched. A resolved non-car advances without
-                // store (native type gate). A car stores the predicate as a
-                // float (1.0/0.0; always 0.0 until the stub is replaced).
-                // Partial: the full usable predicate stays DEFERRED. Only a
-                // refusing world stops dispatch.
+                // mafia-re 2a0d9f5 game/mission/C_program.cpp:5374-5380.
+                // ISCARUSABLE stores 1.0 or 0.0. A missing register or
+                // resolved non-car leaves the destination unchanged.
                 let pair = self
                     .instructions
                     .active()
@@ -7283,6 +8112,82 @@ impl<B: RuntimeBackend> Process<'_, B> {
                         ))?;
                         *slot = speed * 3.6;
                     }
+                }
+            }
+            151 | 152 | 215 | 216 => {
+                // mafia-re 2a0d9f5 game/mission/C_program.cpp:5436-5474.
+                use ScriptStackCommand::*;
+                if let Some(actor) = self.actor_register(self.value_at(state)?) {
+                    let command = match opcode {
+                        151 => PushInventory(actor),
+                        152 => PopInventory(actor),
+                        215 => PushCharacter(actor),
+                        216 if self.backend.supports_scripted_death() => {
+                            return Err(RuntimeError::EnergyRequiresSession(ScriptEnergyCommand {
+                                issuer: self
+                                    .owner
+                                    .ok_or(RuntimeError::Domain("missing character pop owner"))?,
+                                pc: state.program_counter,
+                                target: actor,
+                                change: ScriptEnergyChange::PopCharacter,
+                            }));
+                        }
+                        216 => PopCharacter(actor),
+                        _ => unreachable!(),
+                    };
+                    self.effect(state, RuntimeEffect::MissionStack(command))?;
+                }
+            }
+            339 | 340 => {
+                // mafia-re 2a0d9f5 game/mission/C_program.cpp:7879-7894.
+                let reg = self.value_at(state)?;
+                if reg >= 0 && (reg as u32) < *self.float_count {
+                    let command = if opcode == 339 {
+                        ScriptStackCommand::PushFloat(reg as usize)
+                    } else {
+                        ScriptStackCommand::PopFloat(reg as usize)
+                    };
+                    self.effect(state, RuntimeEffect::MissionStack(command))?;
+                }
+            }
+            112 | 115 | 117 => {
+                // mafia-re 2a0d9f5 game/mission/C_program.cpp:4838-4867,4977-4992.
+                // A wrong actor type keeps the binding. A null register
+                // clears it, with the original horn-to-fire quirk.
+                use GameScriptEvent::{PlayerFire, PlayerHorn, Timeout};
+                let [register, event] = self.pair_ints(state)?;
+                let recipient = self.actor_register(register);
+                let kind = match (opcode, recipient) {
+                    (112, _) => Timeout,
+                    (117, Some(_)) => PlayerHorn,
+                    _ => PlayerFire,
+                };
+                match recipient {
+                    None => self.effect(state, RuntimeEffect::RegisterEvent(kind, None, 0))?,
+                    Some(actor)
+                        if self
+                            .backend
+                            .lookup_world()
+                            .map_err(RuntimeError::Lookup)?
+                            .has_event_program_type(actor)
+                            .map_err(RuntimeError::Lookup)? =>
+                    {
+                        self.effect(
+                            state,
+                            RuntimeEffect::RegisterEvent(kind, Some(actor), event),
+                        )?;
+                    }
+                    Some(_) => {}
+                }
+            }
+            204 => {
+                let register = self.value_at(state)?;
+                if let Some(actor) = self.actor_register(register) {
+                    self.backend
+                        .lookup_world()
+                        .map_err(RuntimeError::Lookup)?
+                        .force_human_fall(actor)
+                        .map_err(RuntimeError::Lookup)?;
                 }
             }
             149 => {
@@ -7399,12 +8304,31 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     ),
                 )?;
             }
-            0x1000 | 0x1001 | 0x1003 | 0x1004 | 0x100b | 0x101a | 0x1026 | 0x102a | 0x102b
-            | 0x1031 | 0x1034 | 0x103a | 0x103b => {
+            0x1000 | 0x100b | 0x1012 | 0x1014 | 0x1016 => {
+                advance = self.dispatch_entity_job(state, opcode)?;
+            }
+            0x1005..=0x1009 | 0x102f => {
+                advance = self.dispatch_entity_action(state, opcode)?;
+            }
+            0x1001 | 0x1003 | 0x1004 | 0x101a | 0x1026 | 0x102a | 0x102b | 0x1031 | 0x1034
+            | 0x103a | 0x103b => {
                 advance = self.dispatch_entity(state, opcode)?;
             }
             0x1000..=0x103f => return Err(RuntimeError::UnsupportedCommand(opcode)),
             opcode => return Err(RuntimeError::UnsupportedCommand(opcode)),
+        }
+        // mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:11710-11720 and
+        // game/mission/C_program.cpp:2697-2720,3049-3054. Game.exe RVAs 0x120007-0x12001e,
+        // 0x12048d-0x1204d6,0x12322c-0x12323b (REA ev_de8ea02106).
+        // Both labelled and sequential NextCommand reset the clock before
+        // the entity adds this dispatch's delta. A held PC already counted
+        // that delta at entry. Base commands keep their own timing.
+        if self.vtable == ProgramVtable::Entity && (0x1000..=0x103f).contains(&opcode) {
+            advance = match advance {
+                Advance::Next => Advance::EntityNext,
+                Advance::Jump(target) => Advance::EntityJump(target),
+                other => other,
+            };
         }
         advance.apply(state, self.last_pc, self.elapsed, self.command_time, delta);
         Ok(None)
@@ -7427,13 +8351,17 @@ impl Advance {
                 *command_time = 0;
                 state.program_counter = state.program_counter.wrapping_add(1);
             }
-            Advance::Jump(target) => {
-                *command_time = 0;
+            Advance::Jump(target) | Advance::EntityJump(target) => {
+                *command_time = if matches!(self, Advance::EntityJump(_)) {
+                    delta as u32
+                } else {
+                    0
+                };
                 state.program_counter = target;
             }
             Advance::Stay => {}
-            Advance::DetectorNext => {
-                // C_detector::Process detector-arm tail: NextCommand(NULL),
+            Advance::DetectorNext | Advance::EntityNext => {
+                // C_detector::Process and C_entity::Process: NextCommand(NULL),
                 // then `command_time += time`. The shared dispatch top already
                 // added this tick's delta once, so reset to exactly that
                 // delta instead of zeroing.

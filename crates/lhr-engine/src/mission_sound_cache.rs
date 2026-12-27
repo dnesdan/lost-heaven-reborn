@@ -4,7 +4,25 @@
 //! real I3D_sound frames and derived source/voice state, not PCM data alone.
 use super::*;
 use crate::frame_sound::SoundKey;
-use crate::runtime_audio::AudioError;
+use crate::runtime_audio::{AudioError, ISOUND_GENERIC, ISOUND_NOFILE};
+
+/// Only an empty or space-only request in a regular cache directory denotes
+/// no file. A supplied separator, control byte or malformed directory must
+/// still reach the installation's normal path checks.
+fn blank_sound_filename(name: &[u8], path: &str) -> bool {
+    if !name.iter().all(|&b| b == b' ') || !path.is_ascii() || path.len() > 1024 {
+        return false;
+    }
+    let Some((directory, leaf)) = path.rsplit_once('\\') else {
+        return false;
+    };
+    leaf.as_bytes() == name
+        && directory.split(['\\', '/']).all(|part| {
+            !part.is_empty()
+                && !part.ends_with(['.', ' '])
+                && !part.bytes().any(|b| b == b':' || b.is_ascii_control())
+        })
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SoundCachePhase {
@@ -303,7 +321,22 @@ impl MissionCaches {
                     entry: 0x542f2f,
                     detail: "sound path outside original ASCII admission",
                 })?;
-            let result = audio.open_sound_source(&target_id, path_str, 0x10, installation)?;
+            // mafia-re 2a0d9f5 game/I3D_cache.h:242-259 and
+            // ls3df/ISound/IS_source.cpp:63-67. Even a blank name reaches
+            // each directory. It cannot be passed to host file I/O.
+            let request = &self.sound_open.as_ref().unwrap().name;
+            let source = if blank_sound_filename(request, path_str) {
+                audio.open_blank_sound_source(&target_id, path_str, 0x10)?
+            } else {
+                audio.open_sound_source(&target_id, path_str, 0x10, installation)?
+            };
+            // I3D_sound::Open maps a source miss to I3DERR_GENERIC. An
+            // empty directory list still returns the cache's I3DERR_NOFILE.
+            // mafia-re 2a0d9f5 ls3df/I3D/frames/I3d_sound.cpp:100-127.
+            let result = match source {
+                ISOUND_NOFILE => ISOUND_GENERIC,
+                result => result,
+            };
             self.strings
                 .destruct_string(temporary, backend)
                 .map_err(MissionCacheError::Strings)?;

@@ -16,17 +16,16 @@
 //! its installation. The loaded table survives disposal (it is not a mission
 //! allocation); `Mission_Done` empties the mission's emitter lists and pools.
 //!
-//! The emitter, particle-type and particle owners behind `CreateSParticle`
-//! (GAME 0x44a3a0: the effect's I3D model through `model_cache`, the scene's
-//! `AddFrame`, `C_ParticleEmitter`/`C_ParticleType`/`S_particle_subpart`
-//! `Init`) are unported: a reached call that passes the effect checks stops
-//! with a named boundary, and no emitter is invented.
+//! Dynamic script particles use the shared table, live model cache and
+//! particle owners. Static effects.bin handles remain a separate boundary.
 #![forbid(unsafe_code)]
+
+mod particles;
 
 use crate::effects_table::{Effect, EffectsTable};
 use crate::frame_transform::FrameKey;
 use crate::mission_effects::{
-    effects_create, effects_mission_done, effects_mission_start, EffectsFreePools, EffectsState,
+    effects_create, effects_mission_done_with, effects_mission_start, EffectsState,
     EffectsTableBackend,
 };
 
@@ -109,7 +108,7 @@ pub enum StaticParticlesOutcome {
 #[derive(Debug)]
 pub struct SessionEffects {
     state: EffectsState<Effect>,
-    pools: EffectsFreePools,
+    dynamic: particles::DynamicParticles,
     static_particles: Option<StaticParticlesOutcome>,
     table_load_error: Option<String>,
 }
@@ -127,7 +126,7 @@ impl SessionEffects {
     ) -> Result<Self, String> {
         Ok(Self {
             state: effects_create(backend)?,
-            pools: EffectsFreePools::default(),
+            dynamic: particles::DynamicParticles::default(),
             static_particles: None,
             table_load_error: None,
         })
@@ -162,9 +161,7 @@ impl SessionEffects {
         self.state.in_use.len()
             + self.state.static_emitters.len()
             + self.state.free_emitters.len()
-            + self.pools.particles.len()
-            + self.pools.parts.len()
-            + self.pools.subparts.len()
+            + self.dynamic.pooled_entries()
     }
 
     /// `C_effects::Mission_Start` (GAME 0x449180) over the installation.
@@ -192,7 +189,9 @@ impl SessionEffects {
     /// `C_effects::Mission_Done` (GAME 0x4491d0): nothing without a started
     /// mission; otherwise the emitter lists and pools are emptied.
     pub fn mission_done(&mut self) -> bool {
-        effects_mission_done(&mut self.state, &mut self.pools)
+        effects_mission_done_with(&mut self.state, || {
+            self.dynamic = particles::DynamicParticles::default();
+        })
     }
 
     /// `C_effects::LoadStaticParticles` (GAME 0x44ad30) over the mission's

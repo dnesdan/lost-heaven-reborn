@@ -4353,9 +4353,10 @@ impl AiEntityCombat {
 
     /// Blocks entity AI for a cutscene and optionally hides the entity, its shadow, and voice.
     ///
-    /// Mirrors `C_entity::SedniNaPrdelASledujKino` (`jp_ai_entity.cpp:16692-16704`).
+    /// mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:16962-16974. The state
+    /// increment is a 32-bit ADD (Game.exe RVA 0x12ff59).
     pub fn sedni_na_prdel_a_sleduj_kino(&mut self, hide: bool) -> CutsceneBlockEffect {
-        self.ai_state = self.ai_state.saturating_add(ENTITY_STATE_BLOCKED);
+        self.ai_state = self.ai_state.wrapping_add(ENTITY_STATE_BLOCKED);
         self.breathing = true;
         let mut effect = CutsceneBlockEffect {
             breathed: true,

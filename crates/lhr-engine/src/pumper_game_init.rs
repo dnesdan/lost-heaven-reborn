@@ -65,6 +65,29 @@ use crate::native_precision;
 use crate::pumper_actor::{PumperAnimationMachine, PUMPER_GROUND_SELECTOR};
 use crate::scene_ownership::SceneKey;
 
+/// Shared by the pumper ground query and live physical-object contacts.
+/// Resolve the actor descriptor and each referenced matrix at query time.
+pub(crate) struct ActorCollisionResolver<'a> {
+    pub(crate) world: &'a ActorWorld,
+    pub(crate) arena: &'a mut ModelArena,
+}
+
+impl crate::game_collision::DynamicCollisionResolver for ActorCollisionResolver<'_> {
+    type Error = String;
+
+    fn dynamic_object(
+        &self,
+        key: DynamicCollisionKey,
+    ) -> Result<Option<&DynamicCollisionObject>, String> {
+        Ok(self.world.resolve_dynamic_collision_object(key))
+    }
+
+    fn resolve_matrix(&mut self, matrix: DynamicCollisionMatrix) -> Result<[f32; 16], String> {
+        self.world
+            .resolve_dynamic_collision_matrix(self.arena, matrix)
+    }
+}
+
 /// `ENUMF_ALL`, the mask each lookup of GameInit passes.
 pub(crate) const PUMPER_ENUMF_ALL: u32 = 0xffff;
 
@@ -415,18 +438,26 @@ impl ActorWorld {
         Ok(())
     }
 
-    /// Resolve any live [`DynamicCollisionObject`] owned by an actor in this
-    /// world (`PhThing`, `Door`, `Pumper`, or `TrafficGenerator` element).
+    /// Resolve a live [`DynamicCollisionObject`] from this world, including
+    /// non-actor box placements and individual detector, vehicle and human slots.
     pub fn resolve_dynamic_collision_object(
         &self,
         key: DynamicCollisionKey,
     ) -> Option<&DynamicCollisionObject> {
-        let DynamicCollisionKey::Actor { actor, slot } = key;
+        let (actor, slot) = match key {
+            DynamicCollisionKey::Actor { actor, slot } => (actor, slot),
+            DynamicCollisionKey::BoxPlacement(key) => {
+                return self.placed_boxes.get(&key).map(|placement| &placement.coll);
+            }
+        };
         let index = self.index(actor).ok()?;
         let entry = &self.actors[index];
-        if let Some(box_new) = entry.box_new.as_ref() {
+        if let Some(detector) = entry.detector.as_ref() {
+            return detector.hit_collisions.object(slot as usize);
+        }
+        if let Some(thing) = entry.physical_thing() {
             if slot == 0 {
-                return Some(&box_new.thing.coll);
+                return Some(&thing.coll);
             }
         }
         if let Some(door) = entry.door.as_ref() {
@@ -509,25 +540,40 @@ impl ActorWorld {
         matrix: DynamicCollisionMatrix,
     ) -> Result<[f32; 16], String> {
         match matrix {
+            DynamicCollisionMatrix::DetectorMatrix {
+                actor,
+                index,
+                generation,
+                inverse,
+            } => self
+                .detector(actor)
+                .map_err(|e| format!("detector collision matrix actor: {e:?}"))?
+                .hit_collisions
+                .matrix(index, generation, inverse),
             DynamicCollisionMatrix::PhThingMatrix(actor) => {
                 let index = self
                     .index(actor)
                     .map_err(|error| format!("PhThingMatrix actor: {error:?}"))?;
                 self.actors[index]
-                    .box_new
-                    .as_ref()
-                    .map(|box_new| box_new.thing.matrix.elements)
-                    .ok_or_else(|| format!("PhThingMatrix: actor {actor:?} has no BoxNewState"))
+                    .physical_thing()
+                    .map(|thing| thing.matrix.elements)
+                    .ok_or_else(|| format!("PhThingMatrix: actor {actor:?} has no C_PhThing"))
             }
             DynamicCollisionMatrix::PhThingInvMatrix(actor) => {
                 let index = self
                     .index(actor)
                     .map_err(|error| format!("PhThingInvMatrix actor: {error:?}"))?;
                 self.actors[index]
-                    .box_new
-                    .as_ref()
-                    .map(|box_new| box_new.thing.inv_matrix.elements)
-                    .ok_or_else(|| format!("PhThingInvMatrix: actor {actor:?} has no BoxNewState"))
+                    .physical_thing()
+                    .map(|thing| thing.inv_matrix.elements)
+                    .ok_or_else(|| format!("PhThingInvMatrix: actor {actor:?} has no C_PhThing"))
+            }
+            DynamicCollisionMatrix::BoxInvMatrix(key) => {
+                live_frame_key(arena, key.frame())?;
+                self.placed_boxes
+                    .get(&key)
+                    .map(|placement| placement.inverse.elements)
+                    .ok_or_else(|| "expired box placement inverse".into())
             }
             DynamicCollisionMatrix::FrameWorld(frame_ref) => {
                 let key = live_frame_key(arena, frame_ref)?;

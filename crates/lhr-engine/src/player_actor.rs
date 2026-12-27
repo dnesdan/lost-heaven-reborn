@@ -15,7 +15,7 @@ use crate::human_actor::{
     WEAPON_KIND_FISTS, WEAPON_KIND_THROWN,
 };
 use crate::indicators::{INDF_AMMO, INDF_CAR_DAMAGE, INDF_CROSSHAIR};
-use crate::script_scheduler::FrameReferenceId;
+use crate::script_scheduler::{ActorReferenceId, FrameReferenceId};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PlayerSeed {
@@ -188,9 +188,9 @@ pub struct PlayerState {
     controls_locked: bool,
     /// The player's alpha and the one it fades to (mafia-re 113b5b6
     /// game/actors/C_player.h:67-70: 0xab8 fade_alpha and 0xabc fade_target,
-    /// 1 from C_game::Init and FadeReset). Written by the FadeReset core of
-    /// this slice; the SetAlpha consumer (GAME 0x595e10, frame owner) stays
-    /// DEFERRED. Starts at the fully-visible unit pair (working deterministic
+    /// 1 from C_game::Init and FadeReset). HUMAN_RESET changes only fade_alpha
+    /// before applying SetAlpha to the live visual objects. Starts at the
+    /// fully-visible unit pair (working deterministic
     /// default: the C_player constructor at GAME 0x58f170 is an unowned
     /// STUB, so no original default is evidenced on this path).
     fade_alpha: f32,
@@ -203,10 +203,10 @@ pub struct PlayerState {
     /// GameInit; the AI countdown stays DEFERRED).
     aim_time: i32,
     /// Struck car whose damage the HUD shows (mafia-re fe7e746
-    /// game/actors/C_player.h:177-180: 0xadc time, 0xae0 car; opaque native
-    /// identity, None for NULL; the HUD bar effect stays with its owner).
+    /// game/actors/C_player.h:177-180: 0xadc time, 0xae0 car). Keep the
+    /// actor's incarnation so a replacement never inherits a running bar.
     car_damage_time: i32,
-    damage_car: Option<u32>,
+    damage_car: Option<ActorReferenceId>,
     /// Footstep horn sound played by AI_walk (mafia-re fe7e746
     /// game/actors/C_player.h:173-176: 0xaf8, NULL from GameInit; opaque
     /// native identity; stop/release stays with the sound owner).
@@ -261,6 +261,11 @@ impl PlayerState {
     pub fn apply_fade_reset(&mut self) {
         self.fade_alpha = 1.0;
         self.fade_target = 1.0;
+    }
+    /// Inline SetFadeAlpha in ResetActions preserves the fade target.
+    /// mafia-re 2a0d9f5 game/actors/C_player.h:175-179.
+    pub(crate) fn set_fade_alpha(&mut self, alpha: f32) {
+        self.fade_alpha = alpha;
     }
     /// GAME 0x595440 (RVA 0x195440) `C_player::SetSniperMode` (mafia-re
     /// `c894500` `game/actors/C_player.cpp:1592-1626`): toggles sniper mode on
@@ -338,20 +343,42 @@ impl PlayerState {
         show_damage: bool,
         indicator_flags: &mut u32,
     ) -> bool {
-        if let Some(car_id) = car {
-            if car_id != 0 && show_damage {
-                self.damage_car = Some(car_id);
-                self.car_damage_time = CAR_DAMAGE_TIME;
-                *indicator_flags |= INDF_CAR_DAMAGE;
-                return true;
-            }
-        }
-        false
+        let Some(id) = car.filter(|&id| id != 0 && show_damage) else {
+            return false;
+        };
+        self.watch_struck_car(ActorReferenceId::from_existing(id));
+        *indicator_flags |= INDF_CAR_DAMAGE;
+        true
     }
 
     /// Watched car id staged by [`Self::set_car_damage`], if any.
     pub fn damage_car(&self) -> Option<u32> {
-        self.damage_car
+        self.damage_car.map(ActorReferenceId::identity)
+    }
+
+    pub(crate) fn watch_struck_car(&mut self, car: ActorReferenceId) {
+        self.damage_car = Some(car);
+        self.car_damage_time = CAR_DAMAGE_TIME;
+    }
+
+    pub(crate) fn watched_car(&self) -> Option<ActorReferenceId> {
+        self.damage_car.filter(|_| self.car_damage_time > 0)
+    }
+
+    pub(crate) fn clear_watched_car(&mut self) {
+        self.car_damage_time = -1;
+        self.damage_car = None;
+    }
+
+    /// The caller refreshes the HUD first, even on the last tick.
+    /// mafia-re 2a0d9f5 game/actors/C_player.cpp:1014-1029.
+    pub(crate) fn advance_car_damage_time(&mut self, elapsed_ms: u32) -> bool {
+        self.car_damage_time = self.car_damage_time.wrapping_sub(elapsed_ms as i32);
+        if self.car_damage_time > 0 {
+            return false;
+        }
+        self.clear_watched_car();
+        true
     }
 
     /// Remaining HUD car-damage time in ms staged by [`Self::set_car_damage`].
@@ -467,9 +494,8 @@ impl PlayerState {
         car: u32,
         driving_car_type_is_car: bool,
     ) -> Option<bool> {
-        if car != 0 && self.damage_car == Some(car) {
-            self.damage_car = None;
-            self.car_damage_time = -1;
+        if car != 0 && self.damage_car() == Some(car) {
+            self.clear_watched_car();
             Some(!driving_car_type_is_car)
         } else {
             None
@@ -733,6 +759,15 @@ mod lock_tests {
         );
         player.set_player_navi_point(None);
         assert_eq!(player.navi_frame(), None);
+    }
+    #[test]
+    fn set_fade_alpha_for_human_reset_preserves_the_fade_target() {
+        let mut human = HumanState::construct(human_seed());
+        let mut player = PlayerState::construct(0xd7, &mut human);
+        player.fade_alpha = 0.25;
+        player.fade_target = 0.0;
+        player.set_fade_alpha(1.0);
+        assert_eq!((player.fade_alpha(), player.fade_target()), (1.0, 0.0));
     }
     #[test]
     // GAME 0x5961b0 (RVA 0x1961b0) C_player::FadeReset (mafia-re 113b5b6
@@ -1013,13 +1048,13 @@ mod lock_tests {
         let mut human = HumanState::construct(human_seed());
         let mut player = PlayerState::construct(0xd7, &mut human);
         assert_eq!(player.invalidate_car_damage(9, false), None);
-        player.damage_car = Some(9);
+        player.damage_car = Some(ActorReferenceId::from_existing(9));
         player.car_damage_time = 3000;
         assert_eq!(player.invalidate_car_damage(4, false), None);
-        assert_eq!(player.damage_car, Some(9));
+        assert_eq!(player.damage_car, Some(ActorReferenceId::from_existing(9)));
         assert_eq!(player.invalidate_car_damage(9, false), Some(true));
         assert_eq!((player.damage_car, player.car_damage_time), (None, -1));
-        player.damage_car = Some(9);
+        player.damage_car = Some(ActorReferenceId::from_existing(9));
         player.car_damage_time = 3000;
         assert_eq!(player.invalidate_car_damage(9, true), Some(false));
         assert_eq!((player.damage_car, player.car_damage_time), (None, -1));
@@ -1127,7 +1162,7 @@ mod lock_tests {
         player.aim_time = 2500;
         player.controls_locked = true;
         player.car_damage_time = 3000;
-        player.damage_car = Some(42);
+        player.damage_car = Some(ActorReferenceId::from_existing(42));
         player.runtime.side_step_state = 2;
         player.runtime.side_step_time = 99;
         player.shown_weapon = 9;

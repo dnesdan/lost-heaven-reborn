@@ -4,17 +4,14 @@ The program reads a legally obtained original PC installation through `--root`.
 Keep game files outside this repository. Rust 1.99.1 and `Cargo.lock` are pinned.
 The original executable and reverse-engineering tools are not runtime inputs.
 
-The live application (Vulkan on Linux, Metal on macOS, and Vulkan by default on
-Windows or Direct3D 12 via `WGPU_BACKEND=dx12`) runs the Czech Main Menu (`00menu`), all **79/79
-retail PC Mafia scenes** (100% of `a1.dta` + `a8.dta`), the playable 20-chapter
-campaign (`MISE01` -> `MISE20-GALERY` -> `fmv konec`) with native `A7.dta` `.rep`
-in-engine cutscenes, all 5 Freeride presets with 3-tier `C_shvestky` police,
-all **19/19** authentic Czech Freeride Extreme challenges, the 3-race **Lost
-Heaven Grand Prix Racing Championship**, the 3D Carcyclopedia (`autosalon`),
-and primary `GStream`-encrypted binary mid-mission actor-state saves
-(`savegame/mafiaNNN.NNN`) with `zero_leaks=true` on teardown. The
-`--freeride-start-probe` and `--mission-load-probe` commands documented further
-below remain intact as strict native startup/frontier diagnostic harnesses.
+The menu opens the story, Freeride, Extreme, racing, training and the
+Carcyclopedia. Select a campaign from its first scene when you want the
+previous scene's equipment, vehicles and script entry. A direct load can
+leave these inputs unset. See [coverage](../COVERAGE.md) for tested routes.
+
+Use Vulkan on Linux, Metal on macOS and Vulkan or `WGPU_BACKEND=dx12` on
+Windows. The startup probes below diagnose particular subsystems. For
+interactive play, use the menu or `--play-mission`.
 
 ## Live gameplay, controls & showcase scripts
 
@@ -34,55 +31,98 @@ Launch the original Czech Main Menu or jump straight into any retail scene:
 
 ### Live gameplay & menu controls
 
-- **On foot / driving / world interaction:** `WASD` move/drive, `Shift` sprint,
-  `Ctrl` crouch (Mafia 1 `0x2000`/`0x4000`/`0x8000` crouch banks + tightened
-  crosshair), `Space` jump (`0x005f`) on foot / handbrake in vehicle, `E`
-  interact (enter/exit nearby vehicle, lockpick locked vehicles via the `2.2s`
-  `INDF_THIEF` progress bar, open/close `C_door` doors, board/exit `C_railway`
-  trams), `H` horn, `L` toggle dynamic headlights, `F5` toggle 60 km/h speed
-  limiter.
-- **Combat, throwables & Medkits:** `1` Colt 1911, `2` Thompson 1928, `3` Pump
-  Shotgun, `4` Baseball Bat, `5` Molotov Cocktail, `6` Frag Grenade, `Q`
-  holster/draw (unarmed punch when holstered), `F` / `LMB` fire/swing/throw,
-  `R` reload (or retry on the Tier 2 `"ZATČEN"` police bust screen), `G` use
-  nearby Medkit (`+50 HP`).
-- **Camera, map, cutscenes & menus:** `RMB` hold or `F4` lock for Mouse-Look,
-  arrow keys orbit camera, `C` cycle chase/far/hood camera, `Tab` / `M` toggle
-  full-screen Lost Heaven City Map, `F12` save screenshot with HUD, `Enter`
-  advance to the next chapter after completion, `Esc` skip active `.rep`
-  cutscenes or toggle the Pause Menu (*Uložit hru* writes primary
-  `GStream`-encrypted binary mid-mission actor-state saves to
-  `savegame/mafiaNNN.NNN` with `SaveGameFileHead` `"GvaS"`).
-- **Czech Main Menu:** `1` / *Nová hra* (`MISE01`), `2` / `F` / *Volná jízda*
-  (active Freeride preset), `3` / `S` (Scene Selector across all 79 verified
-  scenes + `"championship"`), `4` / `N` (cycle Freeride preset), `5` / `L` /
-  *Nahrát hru* (load primary binary mid-mission save `savegame/mafiaNNN.NNN`
-  directly without `.lhrsave`), `6` / `O` / *Nastavení* (Options submenu), `7` /
-  `T` / *Výuka* (`TUTORIAL`), `8` / `X` / *Extrémní jízda* (`EXTREME` — all
-  19/19 authentic Czech challenges & prototype unlocks), `G` / *Závodní šampionát*
-  (3-race **Lost Heaven Grand Prix Racing Championship**: `Left`/`Right` cycle
-  car class, `Up`/`Down` cycle difficulty, `Enter` start/advance round), `C` /
-  `9` (scrolling **Credits** from `tables/credits.def`, 234 entries), `P` / `0`
-  (**Profile selector** `GM_ProfileSelect` with `GStream`-encrypted
-  `savegame/mafiaNNN.sav` profiles), *Encyklopedie aut* (`autosalon` 3D
-  Carcyclopedia: `Left`/`Right` or `A`/`D` browse cars, `Up`/`Down` zoom, `R`
-  toggle `"NGon02"` turntable rotation, `Esc` return).
+Use WASD to walk or drive, Shift to sprint, Ctrl to crouch and Space to
+jump or apply the handbrake. Press E to interact. When stealing a car, the
+vehicle and the player's permissions determine whether the attempt can
+start and how long it takes. Press E again to enter after opening the lock.
+Use H for the horn, L for headlights and F5 for the speed limiter.
+
+Select a weapon family with 1–6. Press the same key again to cycle through
+weapons in that family. Scripted chapters use the character's inventory,
+so a slot may be empty. Press Q to holster or draw, F or the left mouse
+button to attack and R to reload. Use E near a searchable body, a first-aid
+cabinet, a door or a movable box. Press Q while carrying a box to put it
+down. Use G for a nearby host medkit where available.
+
+Hold the right mouse button or press F4 for mouse look. Use the arrow keys
+to orbit the camera, C to change view, Tab or M for the map and F12 for a
+screenshot. Esc closes the map, skips an active recording or opens the
+pause menu. R retries after a mission failure or arrest. In script-driven
+chapters, the mission requests each transition. Enter does not skip an
+objective. Other chapters can still prompt for Enter.
+
+In story mode, reach Fairplay through the preceding scene for the
+five-lap race against twelve opponents. The script handles the result.
+Starting `mise06-autodrom` directly selects the standalone race with three
+opponents. Use Enter when its results screen offers a continuation.
+
+The pause menu saves to the first slot of the active profile under
+`lost-heaven-reborn/saves` in the user's data directory. On Windows this
+is under `%LOCALAPPDATA%`. Keep backups of existing profiles. The host can
+restore an active story race. Elsewhere in script-driven chapters, a
+manual save is refused because it cannot yet restore a running program,
+its actors and pending work. A script checkpoint records progress without
+providing a general mid-mission snapshot.
+
+#### Main menu shortcuts
+
+| Key | Action |
+| --- | --- |
+| 1 | Start the story |
+| 2 or F, 4 or N | Start Freeride or cycle its preset |
+| 3 or S | Open the scene selector |
+| 5 or L, 6 or O | Load a save or open options |
+| 7 or T, 8 or X | Start training or Extreme |
+| G | Choose championship class with Left/Right and difficulty with Up/Down, then start with Enter |
+| C or 9, P or 0 | Credits or profiles |
+
+In the showroom, Left/Right or A/D browse cars, Up/Down zoom, R toggles
+the turntable and Esc returns to the menu.
+
+### Campaign checks with local game data
+
+From the repository root in PowerShell, point `LHR_GAME_ROOT` at a
+separate test installation or a working copy of the game data.
+
+```powershell
+$env:LHR_GAME_ROOT = 'D:\Games\Mafia'
+cargo test --release --locked -p lhr-engine --bin lhr-engine campaign_tests:: -- --ignored --test-threads=1
+```
+
+These opt-in tests load original scenes through the gameplay host without a
+window. They check state changes and resource ownership. Several tests skip
+recordings or position the player near later triggers to isolate an
+interaction. Run the whole filter in one process to exercise repeated scene
+changes and disposal. Read the individual tests for each route.
+
+On Windows the following test opens a real window. It drives the normal
+keyboard handler, skips the opening recording, opens and closes the map,
+leaves the taxi and retries after the resulting failure. It checks F12
+captures and owner counts using an isolated profile. Set
+`LHR_WINDOW_TEST_DIR` to choose a parent directory for the captures.
+The default is the system temporary directory.
+
+```powershell
+$env:WGPU_BACKEND = 'dx12'
+cargo test --release --locked -p lhr-engine --bin lhr-engine window_tests::installed_window_taxi_failure_and_retry -- --ignored --nocapture --test-threads=1
+```
 
 ### Headless `--gameplay-script` showcases
 
-Deterministic scripted captures (Vulkan on Linux, Metal on macOS, and Vulkan or
-`WGPU_BACKEND=dx12` on Windows) verify rendering, 3D GPU World FX, 3D projected
-shadows, 3D vehicle deformation & glass shattering, audio
-(`--gameplay-audio-out`), and `zero_leaks=true` disposal:
+These commands send scripted input to the headless renderer. Inspect the
+resulting frame and the close report. To capture the audio mixed during
+these ticks, add `--gameplay-audio-out` with a WAV path. The tick count is
+an upper bound. An open interaction menu, a failure, a mission end or a
+request for another scene can end a capture earlier.
 
 ```sh
-# MISE01 end-to-end playthrough
+# MISE01 opening chase, bounded capture
 ./scripts/run.sh --gameplay-capture out.png --root /path/to/Mafia --mission MISE01 \
   --gameplay-script mise01-playthrough --gameplay-ticks 1050
 
-# M37 combat mechanics showcase (3D skinned hostiles, crouch, jump, doors/lockpick, 3D FX)
-./scripts/run.sh --gameplay-capture combat.png --root /path/to/Mafia --mission MISE20-GALERY \
-  --gameplay-script combat-mechanics-showcase --gameplay-ticks 240
+# View a scene from the installation through the gameplay renderer
+./scripts/run.sh --gameplay-capture gallery.png --root /path/to/Mafia --mission MISE20-GALERY \
+  --gameplay-script idle --gameplay-ticks 240
 
 # M38 3D Carcyclopedia showroom showcase (live .4ds vehicle on NGon02 turntable + parchment specs)
 ./scripts/run.sh --gameplay-capture carcyclopedia.png --root /path/to/Mafia --mission autosalon \

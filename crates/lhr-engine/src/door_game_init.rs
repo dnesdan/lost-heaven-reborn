@@ -48,6 +48,10 @@ use crate::using_object::{
     USING_ACTION_CLOSE_DOOR, USING_ACTION_OPEN_DOOR,
 };
 
+#[path = "door_game_init/motion.rs"]
+mod motion;
+pub(crate) use motion::{DoorMotionHost, DoorSound};
+
 /// The owners `C_door::GameInit` and `SetState` reach beyond the actor
 /// world: the frames, the mission Scene, `gifCollision`, the game's
 /// `C_using_object` (+0x29ec), `GetPlayer()` (+0xe4), `IsInitialized()`
@@ -127,6 +131,20 @@ pub(crate) fn door_sphere_radius(scale: [f32; 3], radius: f32) -> f32 {
     let yz = if y > z { y } else { z };
     let largest = if x > yz { x } else { yz };
     mul(largest, radius)
+}
+
+fn leaf_world_normal(arena: &mut ModelArena, frame: FrameKey) -> Result<[f32; 3], String> {
+    let bbox = arena
+        .hr_bound_volume(frame)
+        .map_err(|error| arena_error("GetHRBoundVolume", error))?
+        .bbox;
+    let world = arena
+        .world_matrix(frame)
+        .map_err(|error| arena_error("GetMatrix", error))?;
+    Ok(vector_times_matrix(
+        door_local_normal(bbox),
+        &without_translation(&world),
+    ))
 }
 
 /// The normal before the frame's rotation: across the leaf's thinner
@@ -327,12 +345,13 @@ impl ActorWorld {
     /// availability domain (`TurnFrame` turns it by that angle), and,
     /// unless `DOORF_IN_GAMEINIT` already returns at once, a collision
     /// object in no cell and a using object not listed (a second whole
-    /// GameInit is not ported). It also refuses an open slave whose
+    /// GameInit is not ported). Strict admission also refuses an open slave whose
     /// `SetState(OPENING, player, 1, 1)` would reach an unlocked
     /// `open_away` master before that master's `GameInit` stored its
     /// `normal`: natively `AngleTo` then reads the master's leftover
     /// allocation memory as the normal and continues; this port has no such
-    /// value, and refusing here keeps the step free of effects.
+    /// value, and refusing here keeps the step free of effects. In the
+    /// interactive host we can measure the current leaf instead.
     pub fn door_game_init_admission(
         &self,
         arena: &ModelArena,
@@ -345,7 +364,11 @@ impl ActorWorld {
         door.linked.door()?;
         door.master.door()?;
         door_open_angle_admission(door)?;
-        if door.flags & DOORF_IN_GAMEINIT == 0 && door.open != 0 && player.is_some() {
+        if !self.permissive_original_data()
+            && door.flags & DOORF_IN_GAMEINIT == 0
+            && door.open != 0
+            && player.is_some()
+        {
             let parent = arena
                 .links(frame)
                 .map_err(|error| arena_error("GetParent", error))?
@@ -493,16 +516,7 @@ impl ActorWorld {
             .map_err(|error| arena_error("GetWorldRot", error))?;
         self.door_mut(actor)?.rot = rot;
         self.door_collision(owners, actor, frame)?;
-        let bbox = owners
-            .arena
-            .hr_bound_volume(frame)
-            .map_err(|error| arena_error("GetHRBoundVolume", error))?
-            .bbox;
-        let world = owners
-            .arena
-            .world_matrix(frame)
-            .map_err(|error| arena_error("GetMatrix", error))?;
-        let normal = vector_times_matrix(door_local_normal(bbox), &without_translation(&world));
+        let normal = leaf_world_normal(owners.arena, frame)?;
         let door = self.door_mut(actor)?;
         door.normal = normal;
         door.normal_known = true;
@@ -527,7 +541,7 @@ impl ActorWorld {
         if self.door_ref(actor)?.flags & DOORF_NO_USE == 0 {
             self.door_using_object(owners, actor, frame, edge)?;
         }
-        self.door_turn_frame(owners, actor, frame)?;
+        self.door_turn_frame(owners.arena, owners.collision, actor, frame)?;
         self.set_actor_act_state(actor, ACTSTATE_INACTIVE, Some(owners.act_state_changed))
             .map_err(|error| arena_error("SetActState", error))?;
         self.door_mut(actor)?.flags |= DOORF_IN_GAMEINIT;
@@ -745,11 +759,11 @@ impl ActorWorld {
     /// `DynUpdate`.
     pub(crate) fn door_turn_frame(
         &mut self,
-        owners: &mut DoorGameInitOwners<'_>,
+        arena: &mut ModelArena,
+        collision: &mut GameCollision,
         actor: ActorReferenceId,
         frame: FrameKey,
     ) -> Result<(), String> {
-        let arena = &mut *owners.arena;
         let door = self.door_ref(actor)?;
         let (reverse, angle, rot) = (door.reverse, door.angle, door.rot);
         let world = arena
@@ -784,8 +798,7 @@ impl ActorWorld {
         let door = self.door_mut(actor)?;
         door.inv_matrix = inverse;
         door.coll.sphere_pos = center;
-        owners
-            .collision
+        collision
             .dyn_update(&mut door.coll)
             .map_err(|error| arena_error("DynUpdate", error))
     }
@@ -807,9 +820,9 @@ impl ActorWorld {
     /// `IsInitialized()` (the lock sound also when more than 1000 ms passed
     /// since the last). The conditions are pure reads: with the game not
     /// initialized, or the door silent or the name empty, no sound plays
-    /// whatever the option. Otherwise the call refuses: the options, the
-    /// game time and `Play3DSound` (GAME 0x5aca70) have no owner here.
-    /// Reading `normal` before GameInit stored it refuses: natively
+    /// whatever the option. The init-only adapter refuses a reached sound.
+    /// A live session supplies the game clock, options and spatial sound owner.
+    /// Reading `normal` before GameInit stored it refuses in strict mode: natively
     /// `AngleTo` reads the leftover allocation memory there and continues
     /// (`door_game_init_admission` refuses the one `ActorsGameInit` case,
     /// an open slave under an unlocked `open_away` master, before any
@@ -824,45 +837,42 @@ impl ActorWorld {
         to_master: bool,
     ) -> Result<(), String> {
         let _ = unknown1;
+        self.door_set_state_with(owners, actor, state, notify, to_master)
+    }
+
+    pub(crate) fn door_set_state_with(
+        &mut self,
+        owners: &mut impl DoorMotionHost,
+        actor: ActorReferenceId,
+        state: DoorMotionState,
+        notify: Option<ActorReferenceId>,
+        to_master: bool,
+    ) -> Result<(), String> {
         let master = self.door_ref(actor)?.master.door()?;
         if let (Some(master), true) = (master, to_master) {
-            return self.door_set_state(owners, master, state, notify, unknown1, true);
+            return self.door_set_state_with(owners, master, state, notify, true);
         }
-        let initialized = owners.initialized;
-        let sound_gate = |door: &DoorState, name: &[u8; 16]| -> Result<(), String> {
-            let empty = name[0] == 0;
-            if door.flags & DOORF_SILENT == 0 && !empty && initialized {
-                return Err(
-                    "C_door::SetState: a door sound would play (game initialized); the game_sounds option, game time and Play3DSound have no owner"
-                        .into(),
-                );
-            }
-            Ok(())
-        };
         match state {
             DoorMotionState::Closing => {
-                let door = self.door_ref(actor)?;
-                sound_gate(door, &door.close_sound)?;
-                if door.in_omni_sector == 0 {
-                    let frame = self.door_frame_key(owners.arena, actor)?;
-                    let position = owners
-                        .arena
+                self.door_play_sound(owners, actor, DoorSound::Close)?;
+                if self.door_ref(actor)?.in_omni_sector == 0 {
+                    let (arena, scene) = owners.scene();
+                    let frame = self.door_frame_key(arena, actor)?;
+                    let position = arena
                         .frame_world_position(frame)
                         .map_err(|error| arena_error("GetWorldPos", error))?;
-                    owners
-                        .arena
-                        .set_frame_sector_pos(owners.scene, frame, position)
+                    arena
+                        .set_frame_sector_pos(scene, frame, position)
                         .map_err(|error| arena_error("SetFrameSectorPos", error))?;
                 }
             }
             DoorMotionState::Opening => {
-                let door = self.door_ref(actor)?;
-                if door.locked != 0 {
-                    sound_gate(door, &door.lock_sound)?;
+                if self.door_ref(actor)?.locked != 0 {
+                    self.door_play_sound(owners, actor, DoorSound::Locked)?;
                     return Ok(());
                 }
-                sound_gate(door, &door.open_sound)?;
-                if door.open_away != 0 {
+                self.door_play_sound(owners, actor, DoorSound::Open)?;
+                if self.door_ref(actor)?.open_away != 0 {
                     if let Some(notify) = notify {
                         self.door_open_away(owners, actor, notify)?;
                     }
@@ -871,10 +881,10 @@ impl ActorWorld {
             DoorMotionState::Open | DoorMotionState::Closed => {}
         }
         if let Some(linked) = self.door_ref(actor)?.linked.door()? {
-            self.door_set_state(owners, linked, state, notify, true, false)?;
+            self.door_set_state_with(owners, linked, state, notify, false)?;
         }
         self.door_mut(actor)?.state = state as u32;
-        self.set_actor_act_state(actor, ACTSTATE_ACTIVE, Some(owners.act_state_changed))
+        self.set_actor_act_state(actor, ACTSTATE_ACTIVE, Some(owners.act_state_changed()))
             .map_err(|error| arena_error("SetActState", error))?;
         Ok(())
     }
@@ -882,20 +892,27 @@ impl ActorWorld {
     /// SetState's `open_away` side choice (see [`Self::door_set_state`]).
     fn door_open_away(
         &mut self,
-        owners: &mut DoorGameInitOwners<'_>,
+        owners: &mut impl DoorMotionHost,
         actor: ActorReferenceId,
         notify: ActorReferenceId,
     ) -> Result<(), String> {
-        let arena = &mut *owners.arena;
+        let (arena, scene) = owners.scene();
         let door = self.door_ref(actor)?;
-        if !door.normal_known {
+        let frame = self.door_frame_key(arena, actor)?;
+        let normal = if door.normal_known {
+            door.normal
+        } else if self.permissive_original_data() && door.flags & DOORF_IN_GAMEINIT != 0 {
+            // An initially open linked leaf can notify its parent recursively,
+            // before that parent computes its normal. The PC reads allocation
+            // residue here. Host policy uses the same geometry as GameInit,
+            // without publishing an early normal or reordering either leaf.
+            leaf_world_normal(arena, frame)?
+        } else {
             return Err(
                 "C_door::SetState: normal still holds its allocation value (this door's GameInit has not stored it; natively AngleTo reads that leftover memory and continues)"
                     .into(),
             );
-        }
-        let normal = door.normal;
-        let frame = self.door_frame_key(arena, actor)?;
+        };
         let i = self
             .index(notify)
             .map_err(|error| arena_error("SetState actor", error))?;
@@ -918,7 +935,7 @@ impl ActorWorld {
             let side: f32 = if reverse { -1.0 } else { 1.0 };
             let position = [0, 1, 2].map(|lane| add(own[lane], mul(normal[lane], side)));
             arena
-                .set_frame_sector_pos(owners.scene, frame, position)
+                .set_frame_sector_pos(scene, frame, position)
                 .map_err(|error| arena_error("SetFrameSectorPos", error))?;
         }
         Ok(())

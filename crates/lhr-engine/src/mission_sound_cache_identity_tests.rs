@@ -60,12 +60,16 @@ impl Fixture {
     }
 
     fn open(&mut self, target: SoundKey) -> Result<i32, String> {
+        self.open_named(target, b"a.wav")
+    }
+
+    fn open_named(&mut self, target: SoundKey, name: &[u8]) -> Result<i32, String> {
         self.caches
             .open_static_sound(
                 &mut self.arena,
                 &self.installation,
                 target,
-                b"a.wav",
+                name,
                 &mut self.memory,
             )
             .map_err(|error| format!("{error:?}"))
@@ -98,6 +102,106 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         // Faulted owners remain faulted; only this test's authored files go away.
         let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn blank_or_missing_file_releases_only_the_target_voice_and_exhausts_directories() {
+    use crate::runtime_audio::{PlaybackQuery, SoundKind};
+
+    let mut fixture = Fixture::new(true);
+    fixture
+        .caches
+        .add_dir(
+            MissionCacheKind::Sound,
+            b"Other\\Nested",
+            &mut fixture.memory,
+        )
+        .unwrap();
+    let target = fixture.arena.create_owned_sound_frame().unwrap();
+    let id = fixture.arena.sound(target).unwrap().audio_id().clone();
+    let audio = fixture.audio.clone();
+    audio.set_listener([0.; 3], [1., 0., 0.], None).unwrap();
+    assert_eq!(fixture.open(target), Ok(0));
+    let cached = fixture
+        .caches
+        .sound_open_progress()
+        .unwrap()
+        .cached_source
+        .unwrap();
+    let cached_before = fixture.snapshot(cached);
+    for request in [b"".as_slice(), b"   ", b"absent.wav"] {
+        audio.set_sound_kind(&id, SoundKind::Ambient).unwrap();
+        audio.set_sound_playback(&id, true, true).unwrap();
+        assert!(audio.sound_is_playing(&id, PlaybackQuery::Voice).unwrap());
+        assert_eq!(fixture.open_named(target, request), Ok(ISOUND_GENERIC));
+        let progress = fixture.caches.sound_open_progress().unwrap();
+        assert_eq!(progress.target, target);
+        assert_eq!(progress.phase, SoundCachePhase::Complete);
+        assert_eq!(progress.directory, 2);
+        assert_eq!(progress.name, request);
+        let path = [b"Other\\Nested\\".as_slice(), request].concat();
+        assert_eq!(progress.path.as_deref(), Some(path.as_slice()));
+        assert_eq!(progress.sound_open_result, Some(ISOUND_GENERIC));
+        assert!(progress.cached_source.is_none());
+        assert!(!fixture.caches.is_interrupted(MissionCacheKind::Sound));
+        assert!(!fixture.caches.sound_cache_contains_name(request).unwrap());
+        assert_eq!(fixture.caches.len(MissionCacheKind::Sound), 1);
+        assert_eq!(fixture.snapshot(cached), cached_before);
+        assert_eq!(audio.sound_duration_ms(&id).unwrap(), 0);
+        assert!(!audio.sound_is_playing(&id, PlaybackQuery::Logical).unwrap());
+        assert!(!audio.sound_is_playing(&id, PlaybackQuery::Voice).unwrap());
+        assert_eq!(fixture.open(target), Ok(0));
+        assert_eq!(
+            fixture.caches.sound_open_progress().unwrap().cached_source,
+            Some(cached)
+        );
+        assert_eq!(audio.sound_duration_ms(&id).unwrap(), 2_000);
+    }
+}
+
+#[test]
+fn blank_name_cannot_bypass_a_stale_destination() {
+    let mut fixture = Fixture::new(true);
+    let target = fixture.arena.create_owned_sound_frame().unwrap();
+    let before = fixture.replace(target);
+    assert!(fixture
+        .open_named(target, b"")
+        .unwrap_err()
+        .contains("stale sound identity"));
+    assert_eq!(fixture.snapshot(target), before);
+    assert!(fixture.caches.is_interrupted(MissionCacheKind::Sound));
+    let progress = fixture.caches.sound_open_progress().unwrap();
+    assert_eq!(progress.phase, SoundCachePhase::SoundOpen);
+    assert_eq!(progress.sound_open_result, None);
+}
+
+#[test]
+fn unsafe_sound_names_and_directories_still_interrupt_the_entered_cache_operation() {
+    for (directory, name) in [
+        (b"Sounds".as_slice(), b"..\\a.wav".as_slice()),
+        (b"Sounds", b"subdir\\"),
+        (b"Sounds", b"subdir/ "),
+        (b"Sounds", b"\\"),
+        (b"Sounds", b"\t"),
+        (b"Sounds", b" a.wav "),
+        (b"Sounds", b"C:\\a.wav"),
+        (b"..\\Sounds", b""),
+        (b"Sounds\\.\\Other", b"  "),
+    ] {
+        let mut fixture = Fixture::new(false);
+        fixture
+            .caches
+            .add_dir(MissionCacheKind::Sound, directory, &mut fixture.memory)
+            .unwrap();
+        let target = fixture.arena.create_owned_sound_frame().unwrap();
+        let error = fixture.open_named(target, name).unwrap_err();
+        assert!(error.contains("unsafe"), "{error}");
+        assert!(fixture.caches.is_interrupted(MissionCacheKind::Sound));
+        let progress = fixture.caches.sound_open_progress().unwrap();
+        assert_eq!(progress.phase, SoundCachePhase::SoundOpen);
+        assert_eq!(progress.sound_open_result, None);
+        assert!(fixture.open(target).unwrap_err().contains("Interrupted"));
     }
 }
 

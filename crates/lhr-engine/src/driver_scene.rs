@@ -381,14 +381,16 @@ impl DriverSceneOwner {
         scene: SceneKey,
     ) -> Result<crate::frame_transform::FrameKey, DriverSceneError<std::convert::Infallible>> {
         self.validate_scene_domain(arena, resources, scene)?;
-        let next_emitor_id = &mut self.next_emitor_id;
         arena
-            .create_emitor_frame_with_id(|| {
-                let id = *next_emitor_id;
-                *next_emitor_id = id.wrapping_add(1);
-                id
-            })
+            .create_emitor_frame_with_id(|| self.allocate_emitor_id())
             .map_err(DriverSceneError::Model)
+    }
+    /// Also used by C_ParticleEmitter::Init (mafia-re 2a0d9f5
+    /// game/mission/C_ParticleEmitter.cpp:37-51). Script GUIDs are separate.
+    pub(crate) fn allocate_emitor_id(&mut self) -> u16 {
+        let id = self.next_emitor_id;
+        self.next_emitor_id = id.wrapping_add(1);
+        id
     }
     /// The id the next emitter constructor takes (read only).
     pub fn next_emitor_id(&self) -> u16 {

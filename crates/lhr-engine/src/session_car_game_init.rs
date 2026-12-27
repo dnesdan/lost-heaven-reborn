@@ -112,6 +112,57 @@ struct SessionCarShadowOwners<'a> {
     scene: Option<SceneKey>,
 }
 
+/// Script placement borrows the same shadow resources as GameInit. A pool
+/// car can have lost its registration during DeactivateCar. Deactivate(0)
+/// alone always keeps the existing shadow and its list position.
+pub(super) struct PlacedCarShadows<'a> {
+    pub(super) driver: &'a mut DriverSceneOwner,
+    pub(super) resources: &'a SceneResources,
+    pub(super) lists: &'a mut crate::game_housekeeping::GameInitLists,
+    pub(super) database: &'a crate::car_database::CarDatabase,
+}
+
+impl PlacedCarShadows<'_> {
+    // mafia-re 2a0d9f5 game/vehicles/C_car.cpp:4253-4269. The session
+    // provides the same template and optional name as car_game_init_in_session.
+    pub(super) fn restore(
+        self,
+        car: &mut CarActorState,
+        arena: &mut ModelArena,
+        scene: SceneKey,
+        frame: FrameKey,
+    ) -> Result<(), String> {
+        if car.game_init_entered() && car.session_handles().shadow_registered_frame.is_none() {
+            if let Some(template) = select_car_shadow_template_index(self.lists.shadow_temp.len()) {
+                let name = car
+                    .model_name()
+                    .and_then(|model| self.database.get_shadow_by_model(model))
+                    .filter(|name| !name.is_empty());
+                let mut owners = SessionCarShadowOwners {
+                    arena,
+                    driver: self.driver,
+                    resources: self.resources,
+                    scene: Some(scene),
+                };
+                if let Some(shadow) = add_frame_for_shadow_live(
+                    self.lists,
+                    Some(frame),
+                    CAR_SHADOW_LIST_TYPE,
+                    template,
+                    None,
+                    name,
+                    &mut owners,
+                )? {
+                    let handles = car.session_handles_mut();
+                    handles.shadow_model = Some(shadow);
+                    handles.shadow_registered_frame = Some(frame);
+                }
+            }
+        }
+        car.mark_placement_shadow_on()
+    }
+}
+
 impl ShadowFrameOwners for SessionCarShadowOwners<'_> {
     fn create_shadow_frame(&mut self) -> Result<FrameKey, String> {
         let scene = self
@@ -343,7 +394,7 @@ fn car_seat_using_object_ids(
             seat: seat as u32,
             as_driver: false,
         });
-        if seat == 1 {
+        if seat == 1 && car.seat_owner(0).is_none() && car.seat_owner(1).is_none() {
             ids.push(UsingObjectId::CarSeat {
                 actor,
                 seat: 1,
@@ -560,6 +611,22 @@ impl MissionLoadSession {
             .content
             .actors
             .world;
+        Self::select_driving_level_in_world(
+            world,
+            &mut self.arena,
+            &self.installation,
+            actor,
+            index,
+        )
+    }
+
+    pub(super) fn select_driving_level_in_world(
+        world: &mut crate::actor_world::ActorWorld,
+        arena: &mut ModelArena,
+        installation: &lhr_assets::Installation,
+        actor: ActorReferenceId,
+        index: u32,
+    ) -> Result<bool, String> {
         let (car, services) = world
             .car_and_services_mut(actor)
             .map_err(|e| format!("select tuning for {actor:?}: {e:?}"))?;
@@ -572,7 +639,7 @@ impl MissionLoadSession {
             .and_then(|v| v.car_live_memory(&mut scratch))
             .ok_or("tuning requires an initialized vehicle")?;
         services.with_precision(|services| {
-            let mut backend = services.init_backend(&mut self.arena, Some(&self.installation));
+            let mut backend = services.init_backend(arena, Some(installation));
             crate::vehicle_init::apply_session_driving_level(
                 &mut backend,
                 memory,
@@ -635,11 +702,13 @@ impl MissionLoadSession {
                 .car_mut(actor)
                 .map_err(|error| format!("C_car::GameInit: {error:?}"))?;
             car.set_game_init_entered(true);
+            car.reset_script_controls()?;
             car.session_handles_mut().deactivated = false;
+            car.session_handles_mut().pool_entry_protection = false;
             car.session_handles_mut().calm_report = None;
             write_vehicle_words(car, VEH_OFF_CAR_ACTUAL_LEVEL, &[u32::MAX]);
             write_vehicle_words(car, VEH_OFF_CAR_ENTER_PROTECT, &[u32::MAX]);
-            let _ = car.set_enter_protect_flag(false);
+            car.set_enter_protect_flag(false)?;
             car.model_name().unwrap_or_default().to_vec()
         };
 
@@ -669,6 +738,8 @@ impl MissionLoadSession {
                         level_count = summary.records;
                     }
                 }
+                // A failed LoadLevelTables must leave the driver status untouched.
+                car.reset_driver_killed()?;
             }
         }
 
@@ -776,6 +847,7 @@ impl MissionLoadSession {
             write_vehicle_words(car, VEH_OFF_SPEED, &[0.0_f32.to_bits()]);
             car.set_script_speed_mps(0.0);
             let _ = car.set_gear(1);
+            car.reset_light_controls(self.game_inline.night_mission())?;
 
             let (min, max) = car_local_bbox(car);
             let size = car.vehicle_size(false).unwrap_or([0.0; 3]);
@@ -809,15 +881,26 @@ impl MissionLoadSession {
                 dyn_colls_inserted += 1;
             }
         }
-        self.loader
-            .as_mut()
-            .unwrap()
-            .content
-            .actors
-            .world
-            .car_mut(actor)
-            .map_err(|error| format!("C_car::GameInit: {error:?}"))?
-            .set_dynamic_colls_on(true, true);
+        {
+            let world = &mut self.loader.as_mut().unwrap().content.actors.world;
+            let (car, services) = world
+                .car_and_services_mut(actor)
+                .map_err(|error| format!("C_car::GameInit energy: {error:?}"))?;
+            car.set_dynamic_colls_on(true, true);
+            car.init_wheel_motion(services, &mut self.arena)?;
+            car.init_seat_masses(services)?;
+            car.init_vehicle_energy(services)?;
+            car.init_wheel_damage(services)?;
+            car.fill_tank_at_game_init(services)?;
+            // Establish host wheel support before GameInitEnd can query a car.
+            car.sample_host_wheels(services, &mut self.arena, |bottom| {
+                super::game_tick::host_wheel_touches_road(&self.collision, bottom)
+            })?;
+            // mafia-re 2a0d9f5 game/vehicles/C_car.cpp:1099-1112.
+            world
+                .set_actor_dead(actor, false)
+                .map_err(|error| format!("C_car::GameInit dead: {error:?}"))?;
+        }
 
         // 4. Register seat `UsingObjectId::CarSeat` entries in `self.using_object`.
         let (seat_ids, seat_mask) = {
@@ -927,7 +1010,26 @@ impl MissionLoadSession {
             self.arena
                 .set_frame_sector_pos(scene, frame, raised)
                 .map_err(|error| format!("C_car::GameInit SetFrameSectorPos: {error:?}"))?;
+            let parent = self
+                .arena
+                .links(frame)
+                .map_err(|error| format!("C_car::GameInit model parent: {error:?}"))?
+                .parent;
+            let world = &mut self.loader.as_mut().unwrap().content.actors.world;
+            let (car, services) = world
+                .car_and_services_mut(actor)
+                .map_err(|error| format!("C_car::GameInit lights: {error:?}"))?;
+            car.set_placement_sector(services, &mut self.arena, parent)?;
         }
+        self.loader
+            .as_mut()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .car_mut(actor)
+            .map_err(|error| format!("C_car::GameInit: {error:?}"))?
+            .init_car_energy()?;
 
         // 6. Initialize `C_driver` (`0x43c180` Reset + `0x43c350` SetCar).
         let rand_off = self.game_inline.random_source().next_raw().unwrap_or(0);
@@ -1028,6 +1130,12 @@ impl MissionLoadSession {
             let _ = lightness_del_live(&mut self.game_lists, frame);
         }
 
+        let world = &mut self.loader.as_mut().unwrap().content.actors.world;
+        let (car, services) = world
+            .car_and_services_mut(actor)
+            .map_err(|error| format!("C_car::GameDone lights: {error:?}"))?;
+        car.finish_light_frames(services, &mut self.arena)?;
+
         // 5. Release any skid/light/auxiliary frames created during `GameInit`.
         loop {
             let next_frame = self
@@ -1123,6 +1231,7 @@ impl MissionLoadSession {
             handles.driver.car = None;
             handles.calm_report = None;
             handles.deactivated = false;
+            handles.pool_entry_protection = false;
         }
 
         // 8. Base `C_actor::GameDone` (`0x4063e0`: restore saved placement & clear frame-actor slot).
@@ -1197,6 +1306,11 @@ impl MissionLoadSession {
                     .map_err(|error| format!("C_car::DeactivateCar SetOn(0): {error:?}"))?;
             }
         }
+        let world = &mut self.loader.as_mut().unwrap().content.actors.world;
+        let (car, services) = world
+            .car_and_services_mut(actor)
+            .map_err(|error| format!("C_car::DeactivateCar lights: {error:?}"))?;
+        car.detach_light_frames(services, &mut self.arena)?;
         for sound in &created_sounds {
             self.arena
                 .set_frame_on(sound.frame(), 0)
@@ -1214,6 +1328,9 @@ impl MissionLoadSession {
             .car_mut(actor)
             .map_err(|error| format!("C_car::DeactivateCar: {error:?}"))?;
         car.session_handles_mut().deactivated = true;
+        let pool_protected =
+            car.traffic_car() == Some(true) && car.enter_protect_flag() == Some(true);
+        car.session_handles_mut().pool_entry_protection = pool_protected;
         write_vehicle_vec3(car, VEH_OFF_VELOCITY, [0.0; 3]);
         write_vehicle_vec3(car, VEH_OFF_ANGULAR_VELOCITY, [0.0; 3]);
         write_vehicle_words(car, VEH_OFF_SPEED, &[0.0_f32.to_bits()]);
@@ -1229,74 +1346,7 @@ impl MissionLoadSession {
         actor: ActorReferenceId,
         protect: bool,
     ) -> Result<(), String> {
-        let _ = self.validate_car_actor(actor, "C_car::SetEnterProtect")?;
-        if protect {
-            self.remove_car_using_objects(actor, "C_car::SetEnterProtect")?;
-            let car = self
-                .loader
-                .as_mut()
-                .unwrap()
-                .content
-                .actors
-                .world
-                .car_mut(actor)
-                .map_err(|error| format!("C_car::SetEnterProtect: {error:?}"))?;
-            let _ = car.set_enter_protect_flag(true);
-            return Ok(());
-        }
-
-        let (should_restore, seat_ids, seat_mask) = {
-            let car = self
-                .loader
-                .as_ref()
-                .unwrap()
-                .content
-                .actors
-                .world
-                .car(actor)
-                .map_err(|error| format!("C_car::SetEnterProtect: {error:?}"))?;
-            let restore = car.game_init_entered() && !car.session_handles().deactivated;
-            let enter_mask = read_vehicle_word(car, VEH_OFF_CAR_ENTER_PROTECT).unwrap_or(u32::MAX);
-            let (all_ids, mut mask) = car_seat_using_object_ids(car, actor);
-            let filtered: Vec<UsingObjectId> = all_ids
-                .into_iter()
-                .filter(|id| match *id {
-                    UsingObjectId::CarSeat { seat, .. } => {
-                        seat >= 32 || (enter_mask & (1u32 << seat)) != 0
-                    }
-                    _ => true,
-                })
-                .collect();
-            mask &= enter_mask;
-            (restore, filtered, mask)
-        };
-
-        if should_restore {
-            for id in &seat_ids {
-                self.using_object.add_object(UsingObjectEntry {
-                    object: *id,
-                    flags: 0,
-                    frame: None,
-                });
-            }
-            let car = self
-                .loader
-                .as_mut()
-                .unwrap()
-                .content
-                .actors
-                .world
-                .car_mut(actor)
-                .map_err(|error| format!("C_car::SetEnterProtect: {error:?}"))?;
-            let handles = car.session_handles_mut();
-            for id in seat_ids {
-                if !handles.using_objects.contains(&id) {
-                    handles.using_objects.push(id);
-                }
-            }
-            write_vehicle_words(car, VEH_OFF_CAR_SEAT_OBJECTS, &[seat_mask]);
-        }
-
+        self.validate_car_actor(actor, "C_car::SetEnterProtect")?;
         let car = self
             .loader
             .as_mut()
@@ -1306,7 +1356,70 @@ impl MissionLoadSession {
             .world
             .car_mut(actor)
             .map_err(|error| format!("C_car::SetEnterProtect: {error:?}"))?;
-        let _ = car.set_enter_protect_flag(false);
+        Self::set_car_entry_in_world(car, actor, &mut self.using_object, protect)
+    }
+
+    /// The VM and GameInit share the same seat list and global UsingObjects.
+    /// Update each handle after its own successful callback, including on an
+    /// interrupted removal. The per-seat mask survives global protection.
+    /// mafia-re 2a0d9f5 game/vehicles/C_car.cpp:4050-4091.
+    pub(super) fn set_car_entry_in_world(
+        car: &mut CarActorState,
+        actor: ActorReferenceId,
+        objects: &mut crate::using_object::UsingObjects,
+        protect: bool,
+    ) -> Result<(), String> {
+        Self::sync_car_seat_objects(car, actor, objects, protect)?;
+        car.set_enter_protect_flag(protect)?;
+        car.session_handles_mut().pool_entry_protection = false;
+        Ok(())
+    }
+
+    pub(super) fn sync_car_seat_objects(
+        car: &mut CarActorState,
+        actor: ActorReferenceId,
+        objects: &mut crate::using_object::UsingObjects,
+        protect: bool,
+    ) -> Result<(), String> {
+        if !car.game_init_entered() {
+            return Ok(());
+        }
+        let offer = !protect && !car.session_handles().deactivated;
+        // SetEnterProtect walks backwards, processing the normal entry first
+        // and then seat one's extra driver entry. DelObject uses swap-remove,
+        // so the order is visible even to unrelated entries in the global list.
+        for index in (0..car.num_seats()).rev() {
+            let seat = index as u32;
+            let listed =
+                offer && car.seat_enabled(seat) && car.v_seat_occupied(index) != Some(false);
+            for as_driver in [false, true] {
+                if as_driver && seat != 1 {
+                    continue;
+                }
+                let wanted = listed
+                    && (!as_driver || (car.seat_owner(0).is_none() && car.seat_owner(1).is_none()));
+                let id = UsingObjectId::CarSeat {
+                    actor,
+                    seat,
+                    as_driver,
+                };
+                let handles = &mut car.session_handles_mut().using_objects;
+                if wanted {
+                    objects.add_object(UsingObjectEntry {
+                        object: id,
+                        flags: 0,
+                        frame: None,
+                    });
+                    if !handles.contains(&id) {
+                        handles.push(id);
+                    }
+                } else if let Some(at) = handles.iter().position(|&entry| entry == id) {
+                    objects.del_object(id)?;
+                    handles.remove(at);
+                }
+            }
+            car.set_seat_listed(seat, listed)?;
+        }
         Ok(())
     }
 

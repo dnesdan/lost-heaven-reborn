@@ -459,7 +459,7 @@ pub fn bodycol_descendant_pass<B: VehicleBodycolBackend + ?Sized>(
 
 /// Addressable imported mutating S_vector::operator*=, LS3DF RVA0x2e920.
 /// All arithmetic finishes before the native Z,X,Y stores, preserving aliases.
-fn transform_in_place<B: VehicleInitBackend + ?Sized>(
+pub(crate) fn transform_in_place<B: VehicleInitBackend + ?Sized>(
     b: &mut B,
     point: u32,
     matrix: u32,

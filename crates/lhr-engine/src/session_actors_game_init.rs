@@ -161,6 +161,9 @@ fn game_init_class(vtable: ActorVtable) -> (String, Option<ClassGameInit>) {
         ActorVtable::TrafficCar => ("C_traffic_car".into(), Some(ClassGameInit::TrafficCar)),
         ActorVtable::Pumper => ("C_pumper".into(), Some(ClassGameInit::Pumper)),
         ActorVtable::BoxNew => ("C_box_new".into(), Some(ClassGameInit::BoxNew)),
+        // A temporary public physics actor runs its own GameInit when added.
+        ActorVtable::PublicPhysics => ("C_public_physics".into(), None),
+        ActorVtable::DropInWeapon => ("C_drop_in_weapon".into(), None),
         ActorVtable::Human => ("C_human".into(), Some(ClassGameInit::Human)),
         ActorVtable::Player => ("C_player".into(), Some(ClassGameInit::Player)),
         ActorVtable::Entity => ("C_entity".into(), Some(ClassGameInit::Entity)),
@@ -1602,13 +1605,17 @@ impl MissionLoadSession {
 /// onto the session's `ModelArena`, `MissionCaches` (`anim_cache`),
 /// `Installation`, and `HostMessagePump`.
 pub(crate) struct SessionSetAnimBackend<'a> {
-    model: crate::model_loading::ModelKey,
-    arena: &'a mut crate::model_loading::ModelArena,
-    caches: &'a mut crate::mission_resources::MissionCaches,
-    cache_memory: &'a mut crate::mission_resources::CpuMissionCacheMemory,
-    installation: &'a lhr_assets::Installation,
-    ls3df_loading_anim: &'a mut bool,
-    host_message_pump: &'a mut crate::host_message_pump::HostMessagePump,
+    pub(super) model: crate::model_loading::ModelKey,
+    /// Non-owning identities of the two human blend slots this script bound.
+    /// Other hosts retain their existing single-slot tick path.
+    pub(super) script_slots:
+        Option<&'a mut [Option<crate::animation_set_store::AnimationSetKey>; 2]>,
+    pub(super) arena: &'a mut crate::model_loading::ModelArena,
+    pub(super) caches: &'a mut crate::mission_resources::MissionCaches,
+    pub(super) cache_memory: &'a mut crate::mission_resources::CpuMissionCacheMemory,
+    pub(super) installation: &'a lhr_assets::Installation,
+    pub(super) ls3df_loading_anim: &'a mut bool,
+    pub(super) host_message_pump: &'a mut crate::host_message_pump::HostMessagePump,
 }
 
 impl crate::animation_blending::SetAnimBackend for SessionSetAnimBackend<'_> {
@@ -1709,10 +1716,29 @@ impl crate::animation_blending::SetAnimBackend for SessionSetAnimBackend<'_> {
         weight: f32,
         mode: i32,
     ) -> Result<(), String> {
-        self.arena
+        let result = self
+            .arena
             .set_model_animation_set_host(self.model, Some(set), slot, weight, mode)
-            .map(|_| ())
-            .map_err(|error| format!("I3D_model::SetAnimation: {error:?}"))
+            .map_err(|error| format!("I3D_model::SetAnimation: {error:?}"))?;
+        if let Some(slots) = self.script_slots.as_deref_mut() {
+            // A failed evaluator allocation can leave the destination
+            // changed. Record only the set the live model actually owns.
+            let bound = self
+                .arena
+                .original_model_driver_animation_set(self.model, slot)
+                .map_err(|error| format!("I3D_model::GetAnimationSet: {error:?}"))?;
+            if bound == Some(set) {
+                *slots
+                    .get_mut(slot as usize)
+                    .ok_or("script animation outside blend slots")? = bound;
+            }
+            if result != 0 || bound != Some(set) {
+                return Err(format!(
+                    "PERSON_PLAYANIM SetAnimation slot {slot} failed ({result:#x})"
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn model_set_anim_blend(&mut self, slot: u32, blend: f32) -> Result<(), String> {
@@ -1765,10 +1791,13 @@ impl crate::animation_blending::SetAnimBackend for SessionSetAnimBackend<'_> {
     }
 
     fn model_tick(&mut self, delta: i32) -> Result<(), String> {
-        self.arena
-            .tick_original_model_animation(self.model, delta)
-            .map(|_| ())
-            .map_err(|error| format!("I3D_model::Tick({delta}): {error:?}"))
+        if self.script_slots.is_some() {
+            self.arena.tick_blended_model_animation(self.model, delta)
+        } else {
+            self.arena.tick_original_model_animation(self.model, delta)
+        }
+        .map(|_| ())
+        .map_err(|error| format!("I3D_model::Tick({delta}): {error:?}"))
     }
 }
 
@@ -1785,6 +1814,7 @@ impl MissionLoadSession {
     ) -> Result<Option<crate::animation_set_store::AnimationSetKey>, String> {
         let mut backend = SessionSetAnimBackend {
             model,
+            script_slots: None,
             arena: &mut self.arena,
             caches: &mut self.caches,
             cache_memory: &mut self.cache_memory,
@@ -1893,6 +1923,7 @@ impl MissionLoadSession {
         };
         let mut backend = SessionSetAnimBackend {
             model,
+            script_slots: None,
             arena,
             caches,
             cache_memory,
@@ -1945,7 +1976,7 @@ impl MissionLoadSession {
             let pumper = world
                 .pumper(actor)
                 .map_err(|error| format!("C_pumper::ground: {error:?}"))?;
-            let mut resolver = SessionDynamicCollisionResolver {
+            let mut resolver = crate::actor_world::ActorCollisionResolver {
                 world,
                 arena: &mut self.arena,
             };
@@ -2766,13 +2797,13 @@ impl MissionLoadSession {
 /// `C_sound_table::ConstructSound` (GAME `0x55f820`) directly to the session's
 /// `sound_cache`, `RuntimeAudio`, `ModelArena`, `Installation`, and shared
 /// `GameRandomSource`.
-struct SessionSoundTableBackend<'a> {
-    sound: crate::frame_sound::SoundKey,
-    arena: &'a mut crate::model_loading::ModelArena,
-    caches: &'a mut crate::mission_resources::MissionCaches,
-    cache_memory: &'a mut crate::mission_resources::CpuMissionCacheMemory,
-    installation: &'a lhr_assets::Installation,
-    random: crate::game_housekeeping::GameRandomSource,
+pub(super) struct SessionSoundTableBackend<'a> {
+    pub(super) sound: crate::frame_sound::SoundKey,
+    pub(super) arena: &'a mut crate::model_loading::ModelArena,
+    pub(super) caches: &'a mut crate::mission_resources::MissionCaches,
+    pub(super) cache_memory: &'a mut crate::mission_resources::CpuMissionCacheMemory,
+    pub(super) installation: &'a lhr_assets::Installation,
+    pub(super) random: crate::game_housekeeping::GameRandomSource,
 }
 
 impl SessionSoundTableBackend<'_> {
@@ -3022,34 +3053,6 @@ impl crate::pumper_actor::PumperSoundBackend for SessionPumperSoundBackend<'_> {
             .link_frame(sound.frame(), self.actor_frame, 0)
             .map(|_| ())
             .map_err(|error| format!("I3D_sound::LinkTo: {error:?}"))
-    }
-}
-
-/// Live session implementation of
-/// [`crate::game_collision::DynamicCollisionResolver`] over `&ActorWorld` and
-/// `&mut ModelArena` (lazily resolving `FrameWorld` matrices via
-/// `I3D_frame::GetMatrix()`).
-struct SessionDynamicCollisionResolver<'a> {
-    world: &'a crate::actor_world::ActorWorld,
-    arena: &'a mut crate::model_loading::ModelArena,
-}
-
-impl crate::game_collision::DynamicCollisionResolver for SessionDynamicCollisionResolver<'_> {
-    type Error = String;
-
-    fn dynamic_object(
-        &self,
-        key: crate::game_collision::DynamicCollisionKey,
-    ) -> Result<Option<&crate::game_collision::DynamicCollisionObject>, String> {
-        Ok(self.world.resolve_dynamic_collision_object(key))
-    }
-
-    fn resolve_matrix(
-        &mut self,
-        matrix: crate::game_collision::DynamicCollisionMatrix,
-    ) -> Result<[f32; 16], String> {
-        self.world
-            .resolve_dynamic_collision_matrix(self.arena, matrix)
     }
 }
 

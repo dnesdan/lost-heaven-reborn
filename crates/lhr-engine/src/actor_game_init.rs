@@ -663,9 +663,9 @@ impl ActorWorld {
     /// base actor frame placement via [`Self::base_game_done`], runs
     /// `C_program::Done` only when the embedded detector program is in `Ready`
     /// or `ProcessInterrupted` (skipping `done_fresh_runtime` for
-    /// `CompileInterrupted`), and always discards the host runtime via
-    /// `discard_runtime_host()` so shutdown, restart, and scene switch leave
-    /// zero leaks.
+    /// `CompileInterrupted`), then discards the host runtime and erases
+    /// registered detector collisions. A missing grid owner leaves any
+    /// reached collision storage attached for explicit cleanup.
     pub fn detector_game_done<B: crate::original_program::RuntimeBackend>(
         &mut self,
         arena: &mut ModelArena,
@@ -691,6 +691,9 @@ impl ActorWorld {
             Ok::<(), String>(())
         })
         .map_err(|error| arena_error("C_detector::GameDone program", error))??;
+        // mafia-re 2a0d9f5 game/actors/C_detector.cpp:76-82. The script's
+        // Done runs before removing the detector from the game's grid.
+        self.detector_erase_colls(actor, effects.game_collision())?;
         let i = self.index(actor).unwrap();
         if let Some(detector) = self.actors[i].detector.as_mut() {
             detector.apply_game_init();

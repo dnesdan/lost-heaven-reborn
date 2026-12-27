@@ -23,6 +23,32 @@ impl MissionLoadSession {
         pos: [f32; 3],
         dir: [f32; 3],
     ) -> Result<BoundActor, String> {
+        let bound = self.attach_gameplay_actor(kind, model_file, label, pos, dir)?;
+        let scene = self
+            .scene()
+            .map_err(|e| format!("actor scene: {e:?}"))?
+            .ok_or("cannot initialize an actor without a scene")?;
+        match kind {
+            SetupActorKind::Car => {
+                self.car_game_init_in_session(scene, bound.id)?;
+            }
+            SetupActorKind::Player => {
+                self.player_game_init_in_session(scene, bound.id)?;
+            }
+        }
+        Ok(bound)
+    }
+
+    /// During a scene change the normal ActorsGameInit pass still lies ahead.
+    /// Attach now for script lookups and let that pass initialize the actor once.
+    pub(super) fn attach_gameplay_actor(
+        &mut self,
+        kind: SetupActorKind,
+        model_file: &str,
+        label: &str,
+        pos: [f32; 3],
+        dir: [f32; 3],
+    ) -> Result<BoundActor, String> {
         let scene = self
             .scene()
             .map_err(|e| format!("actor scene: {e:?}"))?
@@ -109,14 +135,6 @@ impl MissionLoadSession {
             owner
                 .add_setup_actor(id)
                 .map_err(|e| format!("register {label}: {e:?}"))?;
-            match kind {
-                SetupActorKind::Car => {
-                    self.car_game_init_in_session(scene, id)?;
-                }
-                SetupActorKind::Player => {
-                    self.player_game_init_in_session(scene, id)?;
-                }
-            }
             Ok(BoundActor { id, frame })
         })();
         if !attached {

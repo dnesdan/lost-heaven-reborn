@@ -9,8 +9,51 @@ use super::{
 };
 use crate::script_lookup::{self, LookupError, LookupRegisters, LookupWorldBackend};
 
+#[path = "program_runtime/frame_effects.rs"]
+mod frame_effects;
+
 /// A bound world must perform diagnostics against the live CProgram owner.
 pub trait RuntimeLookupWorld: LookupWorldBackend {
+    fn script_register_actors(&mut self) -> Result<&crate::actor_world::ActorWorld, String> {
+        let (actors, _) = self.mission_actor_owners()?;
+        Ok(actors)
+    }
+    fn show_mission_failure(&mut self, _text_id: i32) -> Result<(), String> {
+        Err("mission failure menu owner unavailable".into())
+    }
+    fn script_gun_shop(
+        &mut self,
+        _call: &super::ScriptGunShopCall,
+    ) -> Result<super::GunShopStatus, RuntimeError> {
+        Err(RuntimeError::Domain("mission gun shop owner unavailable"))
+    }
+    fn script_garage(
+        &mut self,
+        _command: super::ScriptGarageCommand,
+    ) -> Result<super::ScriptGarageResult, RuntimeError> {
+        Err(RuntimeError::Domain("mission garage owner unavailable"))
+    }
+    fn presentation_owners(&mut self) -> Result<super::ScriptPresentationWorld<'_>, String> {
+        Err("script presentation world unavailable".into())
+    }
+    fn scene_object_owners(&mut self) -> Result<super::ScriptObjectWorld<'_>, String> {
+        Ok(super::ScriptObjectWorld {
+            view: self.presentation_owners()?,
+            lists: None,
+            factory: None,
+        })
+    }
+    fn mission_actor_owners(
+        &mut self,
+    ) -> Result<
+        (
+            &mut crate::actor_world::ActorWorld,
+            &mut crate::model_loading::ModelArena,
+        ),
+        String,
+    > {
+        Err("script mission world unavailable".into())
+    }
     fn freeride_traffic_setup(&mut self) -> Result<(), RuntimeError> {
         Err(RuntimeError::Domain(
             "freeride traffic setup owner unavailable",
@@ -30,6 +73,9 @@ pub trait RuntimeLookupWorld: LookupWorldBackend {
 }
 
 impl RuntimeLookupWorld for crate::actor_world::ActorWorldLookup<'_> {
+    fn script_register_actors(&mut self) -> Result<&crate::actor_world::ActorWorld, String> {
+        Ok(self.world)
+    }
     fn runtime_message_beep(
         &mut self,
         _fields: RuntimeView<'_>,
@@ -44,13 +90,260 @@ impl RuntimeLookupWorld for crate::actor_world::ActorWorldLookup<'_> {
 pub struct LookupRuntimeBackend<'a, B, W> {
     effects: &'a mut B,
     world: &'a mut W,
+    actor_factory: Option<&'a mut crate::mission_content_loading::ContentMemory>,
 }
 impl<'a, B, W> LookupRuntimeBackend<'a, B, W> {
     pub fn new(effects: &'a mut B, world: &'a mut W) -> Self {
-        Self { effects, world }
+        Self {
+            effects,
+            world,
+            actor_factory: None,
+        }
+    }
+
+    pub(crate) fn with_actor_factory(
+        mut self,
+        factory: Option<&'a mut crate::mission_content_loading::ContentMemory>,
+    ) -> Self {
+        self.actor_factory = factory;
+        self
+    }
+}
+impl<B: RuntimeBackend, W: RuntimeLookupWorld> LookupRuntimeBackend<'_, B, W> {
+    fn refresh_weapon_model(&mut self, human: ActorReferenceId, force: bool) -> Result<(), String> {
+        let (actors, _) = self.world.mission_actor_owners()?;
+        // A non-human stack target and a program run before the rig exists
+        // have no model to update. Never create a second model in the VM.
+        if actors
+            .human(human)
+            .is_ok_and(|h| h.runtime.weapon_model.is_some())
+        {
+            self.effects.execute_scene_object(
+                self.world.scene_object_owners()?,
+                super::ScriptObjectCommand::ChangeWeaponModel { human, force },
+                None,
+            )?;
+        }
+        Ok(())
     }
 }
 impl<B: RuntimeBackend, W: RuntimeLookupWorld> RuntimeBackend for LookupRuntimeBackend<'_, B, W> {
+    fn script_player(&self) -> Result<Option<ActorReferenceId>, RuntimeError> {
+        self.effects.script_player()
+    }
+    fn script_box_command(
+        &mut self,
+        command: super::ScriptBoxCommand<'_>,
+    ) -> Result<(), RuntimeError> {
+        let owners = self
+            .world
+            .scene_object_owners()
+            .map_err(RuntimeError::Effect)?;
+        self.effects
+            .execute_box_command(owners, command)
+            .map_err(RuntimeError::Effect)
+    }
+
+    fn drop_script_items(
+        &mut self,
+        human: ActorReferenceId,
+        first: usize,
+    ) -> Result<(), RuntimeError> {
+        let mut owners = self
+            .world
+            .scene_object_owners()
+            .map_err(RuntimeError::Effect)?;
+        owners.factory = self.actor_factory.as_deref_mut();
+        self.effects
+            .execute_scene_object(
+                owners,
+                super::ScriptObjectCommand::DropInventoryItems { human, first },
+                None,
+            )
+            .map_err(RuntimeError::Effect)
+    }
+    fn script_player_controls(&mut self, locked: bool) -> Result<(), RuntimeError> {
+        super::player_controls::set(self.effects, self.world, locked)
+    }
+    fn script_frame_set_on(
+        &mut self,
+        frame: FrameReferenceId,
+        on: bool,
+    ) -> Result<(), RuntimeError> {
+        self.effects.execute_frame_set_on(self.world, frame, on)
+    }
+    fn script_move_in_progress(&mut self, actor: ActorReferenceId) -> Result<bool, RuntimeError> {
+        let (world, _) = self
+            .world
+            .mission_actor_owners()
+            .map_err(RuntimeError::Effect)?;
+        let entity = world
+            .entity(actor)
+            .map_err(|e| RuntimeError::Effect(format!("{e:?}")))?;
+        Ok(entity
+            .game_init_state()
+            .action_manager
+            .script_job
+            .is_some_and(|job| matches!(job.action, super::ScriptEntityAction::Move { .. })))
+    }
+    fn script_car_use(
+        &mut self,
+        actor: ActorReferenceId,
+        pc: u32,
+        request: super::ScriptCarUse,
+    ) -> Result<super::ScriptCarStep, RuntimeError> {
+        let (world, arena) = self
+            .world
+            .mission_actor_owners()
+            .map_err(RuntimeError::Effect)?;
+        self.effects
+            .check_script_car_use(world, arena, actor, pc, request)
+            .map_err(RuntimeError::Effect)
+    }
+    fn poll_event_job(
+        &mut self,
+        actor: ActorReferenceId,
+        pc: u32,
+    ) -> Result<super::ScriptJobPoll, RuntimeError> {
+        let (world, _) = self
+            .world
+            .mission_actor_owners()
+            .map_err(RuntimeError::Effect)?;
+        world
+            .entity_mut(actor)
+            .map_err(|e| RuntimeError::Effect(format!("{e:?}")))?
+            .poll_event_job(pc)
+            .map_err(RuntimeError::Domain)
+    }
+    fn script_human_seat_index(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<Option<i32>, RuntimeError> {
+        // mafia-re 2a0d9f5 game/mission/C_program.cpp:7765-7786. A non-human
+        // preserves the register. A human with no car or a tram writes -1.
+        // The signed seat remains visible during an entry or exit animation.
+        use crate::human_actor::{ACTOR_CAR, ACTOR_ENTITY, ACTOR_PLAYER};
+        let (world, _) = self
+            .world
+            .mission_actor_owners()
+            .map_err(RuntimeError::Effect)?;
+        let error = |e| RuntimeError::Effect(format!("HUMAN_GETSEATIDX: {e:?}"));
+        if !matches!(
+            world.actor_type_word(actor).map_err(error)?,
+            ACTOR_PLAYER | ACTOR_ENTITY
+        ) {
+            return Ok(None);
+        }
+        let human = world.human(actor).map_err(error)?;
+        if let Some(car) = human.car() {
+            if world.actor_type_word(car).map_err(error)? == ACTOR_CAR {
+                return Ok(Some(human.seat()));
+            }
+        }
+        Ok(Some(-1))
+    }
+    fn script_control(&mut self, command: super::ScriptControl<'_>) -> Result<(), RuntimeError> {
+        let (world, arena) = self
+            .world
+            .mission_actor_owners()
+            .map_err(RuntimeError::Effect)?;
+        self.effects
+            .execute_script_control(world, arena, command)
+            .map_err(RuntimeError::Effect)
+    }
+    fn script_officer_arrest(
+        &mut self,
+        officer: ActorReferenceId,
+        active: super::ScriptEventProgram<'_>,
+    ) -> Result<(), RuntimeError> {
+        let (world, arena) = self
+            .world
+            .mission_actor_owners()
+            .map_err(RuntimeError::Effect)?;
+        self.effects
+            .execute_officer_arrest(world, arena, officer, active)
+            .map_err(RuntimeError::Effect)
+    }
+    fn script_drive(
+        &mut self,
+        owner: ActorReferenceId,
+        car: ActorReferenceId,
+        order: super::ScriptDriveOrder,
+    ) -> Result<super::ScriptDriveStatus, RuntimeError> {
+        let (world, arena) = self
+            .world
+            .mission_actor_owners()
+            .map_err(RuntimeError::Effect)?;
+        self.effects
+            .execute_script_drive(world, arena, owner, car, order)
+            .map_err(RuntimeError::Effect)
+    }
+    fn script_human_action(
+        &mut self,
+        actor: ActorReferenceId,
+        action: super::ScriptHumanAction<'_>,
+    ) -> Result<(), RuntimeError> {
+        let (world, arena) = self
+            .world
+            .mission_actor_owners()
+            .map_err(RuntimeError::Effect)?;
+        self.effects
+            .execute_human_action(world, arena, actor, action)
+            .map_err(RuntimeError::Effect)
+    }
+    fn script_gun_shop(
+        &mut self,
+        call: &super::ScriptGunShopCall,
+    ) -> Result<super::GunShopStatus, RuntimeError> {
+        self.world.script_gun_shop(call)
+    }
+    fn script_garage(
+        &mut self,
+        command: super::ScriptGarageCommand,
+    ) -> Result<super::ScriptGarageResult, RuntimeError> {
+        self.world.script_garage(command)
+    }
+    fn poll_mission_race(
+        &mut self,
+        owner: Option<ActorReferenceId>,
+        pc: u32,
+        result: Option<u32>,
+    ) -> Result<crate::original_program::MissionRacePoll, RuntimeError> {
+        self.effects.poll_mission_race(owner, pc, result)
+    }
+
+    fn script_indicators_mut(&mut self) -> Option<&mut crate::indicators::IndicatorsState> {
+        self.effects.script_indicators_mut()
+    }
+
+    fn mission_change_blocked(&self) -> bool {
+        self.effects.mission_change_blocked()
+    }
+    fn supports_scripted_death(&self) -> bool {
+        self.effects.supports_scripted_death()
+    }
+    fn supports_difference_loading(&self) -> bool {
+        self.effects.supports_difference_loading()
+    }
+
+    fn supports_recording_session(&self) -> bool {
+        self.effects.supports_recording_session()
+    }
+    fn supports_car_explosion_session(&self) -> bool {
+        self.effects.supports_car_explosion_session()
+    }
+    fn ai_police_mut(&mut self) -> Option<&mut crate::ai_manager::AiPoliceNastenka> {
+        self.effects.ai_police_mut()
+    }
+    fn police_manager_mut(&mut self) -> Option<&mut crate::police_state::PoliceGameInitState> {
+        self.effects.police_manager_mut()
+    }
+    fn player_police_query(
+        &mut self,
+        query: super::PlayerPoliceQuery,
+    ) -> Result<bool, RuntimeError> {
+        query.read(self.effects, self.world)
+    }
     fn freeride_traffic_setup(&mut self) -> Result<(), RuntimeError> {
         self.world.freeride_traffic_setup()
     }
@@ -69,12 +362,154 @@ impl<B: RuntimeBackend, W: RuntimeLookupWorld> RuntimeBackend for LookupRuntimeB
     fn cutscene_is_playing(&self) -> bool {
         self.effects.cutscene_is_playing()
     }
+    fn particles_option(&self) -> Option<i32> {
+        self.effects.particles_option()
+    }
     fn effect(
         &mut self,
         fields: RuntimeView<'_>,
         effect: RuntimeEffect,
         published: Option<&ScalarParameter>,
     ) -> Result<(), String> {
+        if matches!(
+            effect,
+            RuntimeEffect::RecClear
+                | RuntimeEffect::RecAddActor { .. }
+                | RuntimeEffect::RecLoad { .. }
+                | RuntimeEffect::RecLoadFull { .. }
+                | RuntimeEffect::RecUnload
+                | RuntimeEffect::PlayAviIntro
+                | RuntimeEffect::DialogBegin { .. }
+                | RuntimeEffect::DialogEnd
+                | RuntimeEffect::DialogCamSwitch { .. }
+        ) && self.effects.supports_recording_session()
+        {
+            return self.effects.execute_recording(
+                self.world.scene_object_owners()?,
+                fields,
+                effect,
+            );
+        }
+        if matches!(effect, RuntimeEffect::PoliceManagerOn { .. })
+            && self
+                .effects
+                .police_manager()
+                .is_some_and(|police| !police.active())
+        {
+            self.effects.effect(fields, effect, published)?;
+            return super::player_police::register_player(self.effects, self.world);
+        }
+        if let RuntimeEffect::EndOfMission {
+            status: 0, text_id, ..
+        } = effect
+        {
+            self.world.show_mission_failure(text_id)?;
+        }
+        if let RuntimeEffect::MissionStack(command) = effect {
+            let (actors, _) = self.world.mission_actor_owners()?;
+            self.effects
+                .execute_mission_stack(actors, fields, command)?;
+            if let super::ScriptStackCommand::PopInventory(actor) = command {
+                self.refresh_weapon_model(actor, true)?;
+            }
+            return Ok(());
+        }
+        if let RuntimeEffect::InventoryWritten(actor) = effect {
+            let (actors, _) = self.world.mission_actor_owners()?;
+            actors
+                .reset_npc_inventory_reload(actor)
+                .map_err(|error| format!("inventory reload: {error:?}"))?;
+            // mafia-re 2a0d9f5 game/mission/C_program.cpp:3927-3930,3966-3968.
+            // Publish the hand before the next instruction can select a gun.
+            self.effects.effect(fields, effect, published)?;
+            return self.refresh_weapon_model(actor, true);
+        }
+        if let RuntimeEffect::ChangeMission { owner } = effect {
+            let (mission, entry, speed) = fields.mission_change()?;
+            let (actors, arena) = self.world.mission_actor_owners()?;
+            return self
+                .effects
+                .execute_mission_change(actors, arena, owner, mission, entry, speed);
+        }
+        if let RuntimeEffect::FrameSetPos { frame, pos_bits } = effect {
+            return frame_effects::set_position(self.world.presentation_owners()?, frame, pos_bits);
+        }
+        if let RuntimeEffect::SetCompass {
+            target: Some(frame),
+            ..
+        } = effect
+        {
+            crate::actor_world::live_frame_key(self.world.presentation_owners()?.arena, frame)
+                .map_err(|why| format!("SETCOMPASS: {why}"))?;
+        }
+        if let RuntimeEffect::DetectorWaitForUse {
+            actor,
+            action,
+            in_sector,
+        } = effect
+        {
+            let (actors, arena) = self.world.mission_actor_owners()?;
+            return self
+                .effects
+                .arm_detector_use(actors, arena, actor, action, in_sector);
+        }
+        if let RuntimeEffect::EntityAction { actor, action } = effect {
+            let (world, arena) = self.world.mission_actor_owners()?;
+            self.effects.execute_entity_action(
+                world,
+                arena,
+                actor,
+                fields.program_counter(),
+                action,
+            )?;
+            if matches!(action, super::ScriptEntityAction::Fire { .. }) {
+                self.refresh_weapon_model(actor, false)?;
+            }
+            return Ok(());
+        }
+        if let RuntimeEffect::SceneObject(command) = effect {
+            let mut owners = self.world.scene_object_owners()?;
+            owners.factory = self.actor_factory.as_deref_mut();
+            let registers = super::ProgramActorRegisters(fields.actors.as_deref_mut());
+            return self
+                .effects
+                .execute_scene_object(owners, command, Some(registers));
+        }
+        if let RuntimeEffect::SetCityTrafficVisible(visible) = effect {
+            return self
+                .effects
+                .execute_traffic_visibility(self.world, visible, fields, published);
+        }
+        if let RuntimeEffect::UseLightCache = effect {
+            return self
+                .effects
+                .execute_light_cache(self.world, fields, published);
+        }
+        if let RuntimeEffect::Presentation(command) = effect {
+            return self.effects.execute_presentation(
+                self.world.presentation_owners()?,
+                fields,
+                command,
+            );
+        }
+        if let RuntimeEffect::Vehicle(command) = effect {
+            let (world, arena) = self.world.mission_actor_owners()?;
+            self.effects.execute_vehicle(world, arena, command)?;
+            if let super::ScriptVehicleCommand::ForceSeat {
+                human: Some(human),
+                car: Some(car),
+                seat,
+            } = command
+            {
+                if world
+                    .human(human)
+                    .is_ok_and(|rider| rider.car() == Some(car) && rider.seat() == seat)
+                {
+                    self.refresh_weapon_model(human, false)?;
+                }
+            }
+            return Ok(());
+        }
         self.effects.effect(fields, effect, published)
     }
     fn name_parameter_effect(
@@ -89,6 +524,35 @@ impl<B: RuntimeBackend, W: RuntimeLookupWorld> RuntimeBackend for LookupRuntimeB
     fn game_act_state_changed(&mut self) -> Option<&mut bool> {
         self.effects.game_act_state_changed()
     }
+    fn game_collision(&mut self) -> Option<&mut crate::game_collision::GameCollision> {
+        self.effects.game_collision()
+    }
+    fn script_test_line(
+        &mut self,
+        origin: [f32; 3],
+        delta: [f32; 3],
+    ) -> Result<Option<super::ScriptLineHit>, RuntimeError> {
+        let collision = self.effects.game_collision().ok_or(RuntimeError::Domain(
+            "COLL_TESTLINE collision owner unavailable",
+        ))?;
+        let (world, arena) = self
+            .world
+            .mission_actor_owners()
+            .map_err(RuntimeError::Effect)?;
+        super::vectors::test_line(collision, world, arena, origin, delta)
+    }
+    fn detector_erase_colls(&mut self, actor: ActorReferenceId) -> Result<(), LookupError> {
+        self.world
+            .detector_erase_colls(actor, self.effects.game_collision())
+    }
+    fn detector_create_colls(
+        &mut self,
+        actor: ActorReferenceId,
+        dynamic: bool,
+    ) -> Result<(), LookupError> {
+        self.world
+            .detector_create_colls(actor, dynamic, self.effects.game_collision())
+    }
     fn set_actor_act_state(
         &mut self,
         actor: ActorReferenceId,
@@ -102,8 +566,38 @@ impl<B: RuntimeBackend, W: RuntimeLookupWorld> RuntimeBackend for LookupRuntimeB
         actor: ActorReferenceId,
         event_id: i32,
     ) -> Result<bool, LookupError> {
+        let suspended = self.effects.suspended_session_command(actor);
         let game = self.effects.game_act_state_changed();
+        if let Some(call) = suspended {
+            let (actors, _) = self
+                .world
+                .mission_actor_owners()
+                .map_err(LookupError::Backend)?;
+            return actors
+                .program_set_event_with_caller(actor, event_id, game, Some(call))
+                .map_err(|error| LookupError::Backend(format!("{error:?}")));
+        }
         self.world.set_program_event(actor, event_id, game)
+    }
+    fn suspended_session_command(&self, actor: ActorReferenceId) -> Option<super::SessionCommand> {
+        self.effects.suspended_session_command(actor)
+    }
+    fn script_register_source(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<super::ScriptRegisterSource<'_>, RuntimeError> {
+        let actors = self
+            .world
+            .script_register_actors()
+            .map_err(RuntimeError::Effect)?;
+        actors
+            .program_register_source(actor)
+            .map_err(|error| match error {
+                crate::actor_world::ActorWorldError::StaleActor(id) => {
+                    RuntimeError::Lookup(LookupError::StaleActor(id))
+                }
+                other => RuntimeError::Effect(format!("script register owner: {other:?}")),
+            })
     }
     fn lookup_world(&mut self) -> Result<&mut dyn LookupWorldBackend, LookupError> {
         Ok(self.world)
@@ -220,6 +714,8 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 self.backend
                     .lookup_message_beep(
                         RuntimeView {
+                            source: None,
+                            parameter: None,
                             flags: self.flags,
                             scheduler: state,
                             last_pc: self.last_pc,

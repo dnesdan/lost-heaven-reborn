@@ -82,6 +82,16 @@ pub const INDF_WINGMAN2: u32 = 0x20000000;
 pub const INDF_WINGMAN3: u32 = 0x40000000;
 pub const INDF_WINGMAN4: u32 = 0x80000000;
 
+/// Shared atlas crop for the DrawAll command list and the live HUD.
+/// The script value itself remains unclamped in the indicator owner.
+pub(crate) fn car_damage_bar_fraction(damage: f32) -> f32 {
+    if damage.is_finite() {
+        (f64::from(damage) * 0.95 + 0.03) as f32
+    } else {
+        0.03
+    }
+}
+
 /// HUD font count (`g_indicators.h:20`).
 pub const NUM_FONTS: usize = 4;
 /// `BonusSetCount` count that shows no bonus (`g_indicators.h:23`).
@@ -4238,11 +4248,7 @@ impl IndicatorsState {
                         ),
                     ],
                 });
-                let frac = if self.car_damage.is_finite() {
-                    (f64::from(self.car_damage) * 0.95 + 0.03) as f32
-                } else {
-                    0.03
-                };
+                let frac = car_damage_bar_fraction(self.car_damage);
                 let fill_w = frac * sx * 63.0;
                 let fill_u = frac * 63.0 / 64.0;
                 ops.push(HudDrawOp::DrawPrimitive {
@@ -6225,6 +6231,7 @@ mod tests {
             freeride_profile: FreerideProfile {
                 freeride_enabled: 0,
                 race_cars: 0,
+                freeride_cars: 0,
             },
             unknown_9c: 0,
             camera_setting: 0,

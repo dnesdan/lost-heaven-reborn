@@ -111,6 +111,31 @@ pub const POLICE_SHIFT_START_CAUGHT_TIME_MS: u32 = 0x0fff_ffff;
 /// (`jp_ai_prislusnici.cpp:1436, 1532`).
 pub const POLICE_RECENT_SIGHT_WINDOW_MS: u32 = 2_000;
 
+/// Shared sight query for this bulletin and the mission's AIManager board.
+/// The live actor lookup can fail on a retired member. Visit members lazily
+/// so a confirmed sighting ends the search before any later lookup.
+/// mafia-re 2a0d9f5 game/ai/jp_ai_prislusnici.cpp:1522-1535.
+pub(crate) fn try_recent_sighting<'a, E>(
+    now: u32,
+    suspect: ActorReferenceId,
+    actions: impl Iterator<Item = (Option<ActorReferenceId>, &'a [ActorReferenceId])>,
+    mut seen_time: impl FnMut(ActorReferenceId, ActorReferenceId) -> Result<Option<u32>, E>,
+) -> Result<bool, E> {
+    for (target, members) in actions {
+        if target != Some(suspect) {
+            continue;
+        }
+        for &member in members {
+            if seen_time(member, suspect)?
+                .is_some_and(|seen| now.wrapping_sub(seen) < POLICE_RECENT_SIGHT_WINDOW_MS)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Squared close-range line-of-sight threshold (`10.0 * 10.0` m^2) used by
 /// `PanoveKokotPremistujePrdel` (`jp_ai_prislusnici.cpp:1442`).
 pub const POLICE_CLOSE_SIGHT_DIST_SQ: f32 = 100.0;
@@ -1236,19 +1261,15 @@ impl PoliceBulletin {
         suspect: ActorReferenceId,
         host: &impl PoliceBulletinHost,
     ) -> bool {
-        let now = host.game_time();
-        for action in &self.actions {
-            if action.suspect == Some(suspect) {
-                for &member in &action.members {
-                    if let Some(seen_time) = host.entity_character_log_seen_time(member, suspect) {
-                        if now.wrapping_sub(seen_time) < POLICE_RECENT_SIGHT_WINDOW_MS {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        false
+        try_recent_sighting::<std::convert::Infallible>(
+            host.game_time(),
+            suspect,
+            self.actions
+                .iter()
+                .map(|a| (a.suspect, a.members.as_slice())),
+            |member, target| Ok(host.entity_character_log_seen_time(member, target)),
+        )
+        .unwrap_or_else(|never| match never {})
     }
 
     /// Port of `Game.exe` RVA `0x13d3d0` (VA `0x53d3d0`, `ai_police_nastenka::PanoveJdeteNekdoPoZmrdovi`).

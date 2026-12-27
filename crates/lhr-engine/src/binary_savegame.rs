@@ -12,6 +12,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod gameplay;
+pub mod profile;
 mod race;
 pub(crate) use race::SavedRace;
 
@@ -22,12 +24,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use crate::load_save_ui::{
-    GStream, ProfileFileHead, SaveGameActorHead, SaveGameFileHead, SaveGameGameHead, SaveGameInfo,
-    ACTOR_CAR, ACTOR_ENTITY, ACTOR_PLAYER, FREERIDE_EXTREME, MAX_PROFILES, MAX_SAVE_ACTORS,
-    MAX_STREAM_RECORD_BYTES, PROFILE_MAGIC, PROFILE_NAME_LENGTH, PROFILE_SAVE_FILES,
-    PROFILE_VERSION, SAVEGAME_ACTOR_HEAD_BYTES, SAVEGAME_GAME_HEAD_BYTES, SAVEGAME_HEAD_BYTES,
+    GStream, SaveGameActorHead, SaveGameFileHead, SaveGameGameHead, SaveGameInfo, ACTOR_CAR,
+    ACTOR_ENTITY, ACTOR_PLAYER, MAX_PROFILES, MAX_SAVE_ACTORS, MAX_STREAM_RECORD_BYTES,
+    PROFILE_SAVE_FILES, SAVEGAME_ACTOR_HEAD_BYTES, SAVEGAME_GAME_HEAD_BYTES, SAVEGAME_HEAD_BYTES,
     SAVEGAME_HEAD_MAGIC, SAVEGAME_INFO_BYTES, SAVEGAME_MAGIC, SAVEGAME_VERSION, STREAM_HEAD_BYTES,
 };
+#[cfg(test)]
+use crate::load_save_ui::{ProfileFileHead, PROFILE_MAGIC, PROFILE_VERSION};
 
 /// Number of player weapon slots serialized per binary snapshot.
 pub const BINARY_WEAPON_SLOTS: usize = 6;
@@ -554,7 +557,7 @@ fn encode_extensions(buf: &mut Vec<u8>, extensions: &BinarySaveExtensions) {
         section(b"VEH1", &encode_vehicles(&extensions.vehicles));
     }
     if let Some(race) = &extensions.race {
-        section(b"RAC1", &race.encode());
+        section(race.tag(), &race.encode());
     }
     buf[count_at..count_at + 4].copy_from_slice(&count.to_le_bytes());
 }
@@ -575,8 +578,15 @@ fn decode_extensions(g: &mut Cursor<'_>) -> Result<BinarySaveExtensions, String>
         let payload = g.read_bytes(len, "extension.payload")?;
         if tag == b"VEH1" {
             extensions.vehicles = decode_vehicles(payload)?;
-        } else if tag == b"RAC1" {
-            extensions.race = Some(SavedRace::decode(payload)?);
+        } else if tag == b"RAC1" || tag == b"RAC2" {
+            if extensions.race.is_some() {
+                return Err("conflicting race save extensions".into());
+            }
+            extensions.race = Some(if tag == b"RAC2" {
+                SavedRace::decode_script(payload)?
+            } else {
+                SavedRace::decode(payload)?
+            });
         }
     }
     Ok(extensions)
@@ -948,6 +958,33 @@ fn push_actor_record(
     out.extend_from_slice(payload);
 }
 
+// A probe followed by a second open loses both the original error and the
+// identity of the file. Only a missing file at open is an absent slot.
+fn read_save_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    use std::io::{ErrorKind, Read};
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot open save '{}': {error}", path.display())),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_STREAM_RECORD_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read save '{}': {error}", path.display()))?;
+    if bytes.len() > MAX_STREAM_RECORD_BYTES {
+        return Err(format!("save '{}' exceeds the size limit", path.display()));
+    }
+    Ok(Some(bytes))
+}
+
+fn path_absent(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(format!("cannot inspect '{}': {error}", path.display())),
+    }
+}
+
 fn atomic_write_file(target_path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = target_path
         .parent()
@@ -965,39 +1002,24 @@ fn atomic_write_file(target_path: &Path, bytes: &[u8]) -> Result<(), String> {
         .unwrap_or("save");
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
-    fs::write(&tmp_path, bytes).map_err(|err| {
-        format!(
-            "failed to write temporary savegame '{}': {err}",
-            tmp_path.display()
-        )
-    })?;
-
-    if let Err(rename_err) = fs::rename(&tmp_path, target_path) {
-        if target_path.exists() {
-            let _ = fs::remove_file(target_path);
-            if let Err(retry_err) = fs::rename(&tmp_path, target_path) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(format!(
-                    "failed to replace savegame '{}': {retry_err}",
-                    target_path.display()
-                ));
-            }
-        } else {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "failed to move savegame into '{}': {rename_err}",
-                target_path.display()
-            ));
-        }
+    use std::io::Write;
+    let mut tmp = fs::File::create_new(&tmp_path)
+        .map_err(|error| format!("cannot create '{}': {error}", tmp_path.display()))?;
+    let result = tmp.write_all(bytes).and_then(|()| tmp.sync_all());
+    drop(tmp);
+    // Never delete a valid destination after a failed replace. In particular
+    // a sharing violation on Windows can leave the old slot perfectly usable.
+    if let Err(error) = result.and_then(|()| fs::rename(&tmp_path, target_path)) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("cannot save '{}': {error}", target_path.display()));
     }
-
     Ok(())
 }
 
 /// Serialize `snapshot` into the encrypted binary Mafia 1 savegame format (`GStream`,
 /// `SaveGameFileHead` with `SAVEGAME_HEAD_MAGIC` `"GvaS"`, `SaveGameInfo`, `SaveGameGameHead`,
 /// `"LHRG"` blob, and `SaveGameActorHead` records) at `save_dir/savegame/mafiaNNN.SSS`
-/// using an atomic temp-file + rename, and update the companion `mafiaNNN.sav` profile header.
+/// using an atomic temp-file + rename, and ensure the companion `mafiaNNN.sav` exists.
 pub fn save_binary_slot(
     save_dir: &Path,
     profile_num: u32,
@@ -1006,34 +1028,8 @@ pub fn save_binary_slot(
     snapshot: &BinarySaveSnapshot,
 ) -> Result<PathBuf, String> {
     validate_snapshot(snapshot)?;
-    let prof_path = binary_profile_path(save_dir, profile_num)?;
     let slot_path = binary_slot_path(save_dir, profile_num, slot)?;
-
-    // 1. Write / refresh companion encrypted ProfileFileHead (`mafiaNNN.sav`).
-    let mut prof_head = ProfileFileHead {
-        magic: PROFILE_MAGIC,
-        version: PROFILE_VERSION,
-        number: profile_num,
-        unknown_c: 0,
-        name: [0u8; 0x34],
-        freeride_enabled: FREERIDE_EXTREME,
-        freeride_cars: 0xffff_ffff,
-        unknown_4c: 0,
-        race_cars: 0xffff_ffff,
-    };
-    let effective_name = {
-        let trimmed = profile_name.trim();
-        if trimmed.is_empty() {
-            "Tommy"
-        } else {
-            trimmed
-        }
-    };
-    let name_bytes = effective_name.as_bytes();
-    let copy_len = name_bytes.len().min(PROFILE_NAME_LENGTH);
-    prof_head.name[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
-    let prof_bytes = encode_gstream(PROFILE_MAGIC, &prof_head.to_bytes());
-    atomic_write_file(&prof_path, &prof_bytes)?;
+    profile::ensure_profile(save_dir, profile_num, profile_name)?;
 
     // 2. Assemble plaintext savegame payload with 4-byte-aligned native headers & blobs.
     let lhrg_blob = encode_lhrg_blob(snapshot);
@@ -1150,8 +1146,7 @@ pub fn inspect_binary_slot_header(
     slot: u32,
 ) -> Result<(SaveGameFileHead, SaveGameInfo, SaveGameGameHead), String> {
     let path = binary_slot_path(save_dir, profile_num, slot)?;
-    let raw = fs::read(&path)
-        .map_err(|err| format!("failed to read savegame '{}': {err}", path.display()))?;
+    let raw = read_save_file(&path)?.ok_or_else(|| format!("missing save '{}'", path.display()))?;
     let plaintext = decode_gstream(SAVEGAME_MAGIC, &raw)?;
     let mut c = Cursor::new(&plaintext);
 
@@ -1186,8 +1181,7 @@ pub fn load_binary_slot(
     slot: u32,
 ) -> Result<BinarySaveSnapshot, String> {
     let path = binary_slot_path(save_dir, profile_num, slot)?;
-    let raw = fs::read(&path)
-        .map_err(|err| format!("failed to read savegame '{}': {err}", path.display()))?;
+    let raw = read_save_file(&path)?.ok_or_else(|| format!("missing save '{}'", path.display()))?;
     decode_binary_savegame_bytes(&raw)
 }
 
@@ -1407,7 +1401,7 @@ mod tests {
 
     static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    fn unique_test_dir(tag: &str) -> PathBuf {
+    pub(super) fn unique_test_dir(tag: &str) -> PathBuf {
         let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "lhr_binary_savegame_test_{tag}_{}_{}",
@@ -1416,6 +1410,153 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn native_profile_unlocks_survive_slot_saves_and_reselection_without_touching_other_profiles() {
+        use crate::game_loadsave_lifecycle::FreerideProfile;
+        use profile::{ensure_profile, read_profile_head, ProfileProgress};
+        let dir = unique_test_dir("profile_progress");
+        let primary = ProfileProgress::open(&dir, 1, "Player one").unwrap();
+        assert_eq!(primary.unlocks(), FreerideProfile::NEW_PROFILE);
+        assert!(read_profile_head(&dir, 1).unwrap().is_none());
+        let next = FreerideProfile {
+            freeride_enabled: 3,
+            race_cars: 0x8000_0041,
+            freeride_cars: 0x0200_0002,
+        };
+        // A slot can be the first file saved during the live session.
+        let slot = save_binary_slot(&dir, 1, "Player one", 0, &rich_snapshot()).unwrap();
+        let data = fs::read(&slot).unwrap();
+        primary.finish(next).unwrap();
+        let path = ensure_profile(&dir, 1, "Unrelated name").unwrap();
+        let before = fs::read(&path).unwrap();
+        save_binary_slot(&dir, 1, "Unrelated name", 2, &rich_snapshot()).unwrap();
+        assert_eq!(fs::read(slot).unwrap(), data);
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert_eq!(
+            read_profile_head(&dir, 1).unwrap().unwrap().name_str(),
+            "Player one"
+        );
+        assert_eq!(
+            ProfileProgress::open(&dir, 1, "one").unwrap().unlocks(),
+            next
+        );
+        ensure_profile(&dir, 2, "Player two").unwrap();
+        let other = ProfileProgress::open(&dir, 2, "two").unwrap();
+        assert_eq!(other.unlocks(), FreerideProfile::NEW_PROFILE);
+        let reset = FreerideProfile {
+            freeride_enabled: 1,
+            ..next
+        };
+        ProfileProgress::open(&dir, 1, "one")
+            .unwrap()
+            .finish(reset)
+            .unwrap();
+        assert_eq!(
+            ProfileProgress::open(&dir, 1, "one").unwrap().unlocks(),
+            reset
+        );
+        assert_eq!(
+            ProfileProgress::open(&dir, 2, "two").unwrap().unlocks(),
+            other.unlocks()
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn profile_change_preserves_live_settings_and_opaque_stream_fields() {
+        use crate::game_loadsave_lifecycle::FreerideProfile;
+        use profile::{ensure_profile, ProfileProgress};
+        let dir = unique_test_dir("profile_tail");
+        let path = ensure_profile(&dir, 0, "One").unwrap();
+        let session = ProfileProgress::open(&dir, 0, "One").unwrap();
+        let mut head = profile::read_profile_head(&dir, 0).unwrap().unwrap();
+        head.unknown_c = 0xffdd_aa22;
+        head.unknown_4c = 0xa5a5_ffe1;
+        head.name[49] = 0x9a;
+        let mut payload = head.to_bytes().to_vec();
+        let suffix = [0xff, 0x04, 0x38, 0xa3, 0x82, 0x18, 0, 3];
+        payload.extend_from_slice(&suffix);
+        let mut encoded = encode_gstream(PROFILE_MAGIC, &payload);
+        encoded[17] = 0x47;
+        fs::write(&path, encoded).unwrap();
+        session
+            .finish(FreerideProfile {
+                freeride_cars: u32::MAX,
+                ..FreerideProfile::NEW_PROFILE
+            })
+            .unwrap();
+        let disk = fs::read(path).unwrap();
+        assert_eq!(disk[17], 0x47);
+        head.freeride_cars = u32::MAX;
+        payload[..head.to_bytes().len()].copy_from_slice(&head.to_bytes());
+        assert_eq!(decode_gstream(PROFILE_MAGIC, &disk).unwrap(), payload);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_or_changed_profiles_are_never_overwritten() {
+        use crate::game_loadsave_lifecycle::FreerideProfile;
+        use profile::{ensure_profile, ProfileProgress};
+        let dir = unique_test_dir("profile_invalid");
+        let path = ensure_profile(&dir, 0, "One").unwrap();
+        let head = profile::read_profile_head(&dir, 0).unwrap().unwrap();
+        let old = ProfileProgress::open(&dir, 0, "One").unwrap();
+        let snapshot = rich_snapshot();
+        let mut invalid = vec![
+            vec![],
+            vec![0; STREAM_HEAD_BYTES - 1],
+            encode_gstream(PROFILE_MAGIC, &[0; 8]),
+        ];
+        for bad in [
+            ProfileFileHead {
+                magic: SAVEGAME_MAGIC,
+                ..head
+            },
+            ProfileFileHead {
+                version: PROFILE_VERSION + 1,
+                ..head
+            },
+            ProfileFileHead { number: 1, ..head },
+        ] {
+            invalid.push(encode_gstream(PROFILE_MAGIC, &bad.to_bytes()));
+        }
+        for bytes in invalid {
+            fs::write(&path, &bytes).unwrap();
+            assert!(ProfileProgress::open(&dir, 0, "One").is_err());
+            assert!(ensure_profile(&dir, 0, "One").is_err());
+            assert!(save_binary_slot(&dir, 0, "One", 0, &snapshot).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert!(!binary_slot_path(&dir, 0, 0).unwrap().exists());
+        }
+        let changed = ProfileFileHead {
+            race_cars: u32::MAX,
+            ..head
+        };
+        let bytes = encode_gstream(PROFILE_MAGIC, &changed.to_bytes());
+        fs::write(&path, &bytes).unwrap();
+        assert!(old
+            .finish(FreerideProfile {
+                freeride_enabled: 2,
+                ..FreerideProfile::NEW_PROFILE
+            })
+            .is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(ensure_profile(&dir, MAX_PROFILES as u32, "Invalid").is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_save_replacement_leaves_the_target_and_removes_only_the_new_temp_file() {
+        let dir = unique_test_dir("replace_error");
+        let target = dir.join("occupied");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("old"), [42]).unwrap();
+        assert!(atomic_write_file(&target, b"new").is_err());
+        assert_eq!(fs::read(target.join("old")).unwrap(), [42]);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn rich_snapshot() -> BinarySaveSnapshot {

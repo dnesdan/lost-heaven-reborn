@@ -34,8 +34,18 @@ pub enum UsingObjectId {
     /// An object `C_using_object` allocated (`USINGF_DELETE`), by its
     /// owner's serial.
     Allocated(u32),
+    /// Independently owned item model. Its creation reference transfers
+    /// to this object until collection or mission teardown.
+    ItemFrame(FrameReferenceId),
+    /// While a dropped weapon is moving its physical actor owns the frame.
+    DroppedWeapon(ActorReferenceId),
+    /// The pickup belongs to a placement, the drop action to the game.
+    BoxPlacement(crate::game_housekeeping::BoxPlacementRef),
+    BoxDestination(FrameReferenceId),
     /// The object a door embeds (`C_door::using_object`, +0x180).
     Door(ActorReferenceId),
+    /// The special action a detector registers while waiting for use.
+    Detector(ActorReferenceId),
     /// The object a traffic generator's pedestrian embeds
     /// (`C_traffic_element::using_object`, +0x1bc), by the generator and the
     /// element's index in its `elements` array.
@@ -45,6 +55,14 @@ pub enum UsingObjectId {
     },
     /// The object an entity embeds (`C_entity`).
     Entity(ActorReferenceId),
+    /// The human's search action is distinct from its script button.
+    /// The model identifies the incarnation that supplied the position.
+    /// The action itself has no owned frame (mafia-re 2a0d9f5
+    /// game/actors/C_human.cpp:3146-3160).
+    DeadBodySearch {
+        actor: ActorReferenceId,
+        model: FrameReferenceId,
+    },
     /// One seat entry of a car (`C_car`).
     CarSeat {
         actor: ActorReferenceId,
@@ -98,6 +116,10 @@ pub const USING_ACTION_CLOSE_DOOR: i32 = 2001;
 /// `Game.exe` `0x494eee`, `0x494f60`, `0x495045`, `0x4950ba`).
 pub const USING_ACTION_BOARD_TRAIN: i32 = 2007;
 pub const USING_ACTION_EXIT_TRAIN: i32 = 2008;
+/// Body actions are separate from an entity's scripted use event.
+/// mafia-re 2a0d9f5 game/tools.h:61-62.
+pub const USING_ACTION_SEARCH_DEAD_BODY: i32 = 2012;
+pub const USING_ACTION_MOVE_DEAD_BODY: i32 = 2013;
 /// The special action a pedestrian offers (mafia-re c894500 game/tools.h:63,
 /// name mafia-re's; GAME 0x456e8e stores 0x7de).
 pub const USING_ACTION_TALK: i32 = 2014;
@@ -213,9 +235,46 @@ impl UsingObjects {
         Ok(true)
     }
 
+    /// mafia-re 2a0d9f5 game/tools.cpp:281-302. The owner-backed form
+    /// handles the frame and deletion flags in the same order as ClearObjects.
+    /// A failed destructive callback leaves the entry listed. Its owner
+    /// must keep the interrupted state and must not retry the operation.
+    pub(crate) fn del_object_with<B: UsingObjectClearBackend>(
+        &mut self,
+        object: UsingObjectId,
+        backend: &mut B,
+    ) -> Result<bool, B::Error> {
+        let Some(index) = self
+            .objects
+            .iter()
+            .rposition(|entry| entry.object == object)
+        else {
+            return Ok(false);
+        };
+        clear_object(self.objects[index], backend)?;
+        self.objects.swap_remove(index);
+        Ok(true)
+    }
+
     /// The special actions the player can't use (`AddInvalidItem`'s ids).
     pub fn invalid_items(&self) -> &[u32] {
         &self.invalid_items
+    }
+
+    // mafia-re 2a0d9f5 game/tools.cpp:396-419. AddInvalidItem adds once.
+    // DelInvalidItem removes every match from the back by swapping the tail.
+    pub(crate) fn set_action_invalid(&mut self, id: u32, invalid: bool) {
+        if invalid {
+            if !self.invalid_items.contains(&id) {
+                self.invalid_items.push(id);
+            }
+        } else {
+            for index in (0..self.invalid_items.len()).rev() {
+                if self.invalid_items[index] == id {
+                    self.invalid_items.swap_remove(index);
+                }
+            }
+        }
     }
 
     /// FUNCTION: GAME RVA 0x15dfe0, VA 0x55dfe0 (mafia-re c894500
@@ -312,7 +371,14 @@ mod tests {
                 "delete",
                 match object {
                     UsingObjectId::Allocated(id) => id,
-                    UsingObjectId::Door(actor) | UsingObjectId::Entity(actor) => actor.identity(),
+                    UsingObjectId::ItemFrame(frame) => frame.identity(),
+                    UsingObjectId::BoxPlacement(key) => key.frame().identity(),
+                    UsingObjectId::BoxDestination(frame) => frame.identity(),
+                    UsingObjectId::DroppedWeapon(actor) => actor.identity(),
+                    UsingObjectId::Door(actor)
+                    | UsingObjectId::Detector(actor)
+                    | UsingObjectId::DeadBodySearch { actor, .. }
+                    | UsingObjectId::Entity(actor) => actor.identity(),
                     UsingObjectId::TrafficElement { element, .. } => element,
                     UsingObjectId::CarSeat { seat, .. } => seat,
                     UsingObjectId::RailwayInner { index, .. }

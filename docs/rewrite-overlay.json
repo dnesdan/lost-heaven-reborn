@@ -8946,10 +8946,10 @@
       "binary": "Game.exe",
       "rva": "0x1a8470",
       "va": "0x5a8470",
-      "name": "C_game::SetTrafficVisible (STUB state)",
+      "name": "C_game::SetTrafficVisible",
       "symbol": "lhr_engine::traffic_generator::game_set_traffic_visible",
       "tier": "contract",
-      "evidence": "REA ev_c4f38f21ef + Ghidra body 11 insns, ported bool store p[0]!=0; pin test city_traffic_visible_starts_visible_and_stores_bool"
+      "evidence": "mafia-re 2a0d9f5 game/mission/game.cpp:2732-2738 and REA ev_c4f38f21ef. rva_1a8470_game_set_traffic_visible_updates_peds_cars_and_railway covers ordered effects. The session traffic_tests exercise actor and recording commands on live owners."
     },
     {
       "binary": "Game.exe",
@@ -10006,12 +10006,39 @@
     },
     {
       "binary": "Game.exe",
+      "rva": "0x32db0",
+      "va": "0x432db0",
+      "name": "C_detector::Update",
+      "symbol": "lhr_engine::actor_world::ActorWorld::detector_update",
+      "tier": "contract",
+      "evidence": "mafia-re 2a0d9f5 game/actors/C_detector.cpp:177. detector_tests::hits covers live dynamic geometry, inactive and removed owners, interrupted updates and teardown."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x33670",
+      "va": "0x433670",
+      "name": "C_detector::S_hlp::cbDummyCreate",
+      "symbol": "lhr_engine::actor_world::detector_hit::DetectorCollisions::cb_dummy_create",
+      "tier": "contract",
+      "evidence": "mafia-re 2a0d9f5 game/actors/C_detector.cpp:293. detector_tests::hits exercises dummy registration, repeated waits, removal and generation checks."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x124070",
+      "va": "0x524070",
+      "name": "C_entity::CallBack",
+      "symbol": "lhr_engine::entity_actor::EntityProcessState::call_back",
+      "tier": "contract",
+      "evidence": "mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:12008-12019 and Game.exe REA ev_de8ea02106. control_actions and control_events tests exercise callback delivery to the executing script and nested events."
+    },
+    {
+      "binary": "Game.exe",
       "rva": "0x29850",
       "va": "0x429850",
       "name": "C_car::IsCarUsable",
       "symbol": "lhr_engine::actor_world::ActorWorld::is_car_usable",
-      "tier": "differential",
-      "evidence": "REA ev_2b66e65624 + Ghidra body 135 insns, stub-false + None gate; pin test is_car_usable_none_for_non_car_and_stub_false_for_car"
+      "tier": "contract",
+      "evidence": "mafia-re 2a0d9f5 game/vehicles/C_car.cpp:4133 and Game.exe REA ev_2b66e65624. car_usability_checks_power_fuel_and_driver_before_the_wheel_array, car_usability_reads_live_contacts_on_both_sides_and_rejects_lost_wheels and iscarusable_stores_both_results_and_gates_non_cars cover the flags=2 script route. Wheel contacts come from the host vehicle."
     },
     {
       "binary": "Game.exe",
@@ -14004,7 +14031,7 @@
       "binary": "Game.exe",
       "rva": "0x195c30",
       "va": "0x595c30",
-      "name": "C_player car-damage (STUB)",
+      "name": "C_player::SetCarDamage",
       "symbol": "lhr_engine::player_actor::PlayerState::set_car_damage",
       "tier": "contract",
       "evidence": "Ported from mafia-re c894500 game/actors/C_player.cpp:1722-1731 (GAME 0x595c30) in player_actor.rs. Contract tier: no differential run."
@@ -16500,7 +16527,7 @@
       "name": "C_traffic_car::Scipni",
       "symbol": "lhr_engine::traffic_car_actor::scipni",
       "tier": "contract",
-      "evidence": "Ported from mafia-re c894500 game/vehicles/C_trf_c.cpp:141-165 (GAME 0x4aaa00) in traffic_car_actor.rs. Contract tier: no differential run."
+      "evidence": "mafia-re 2a0d9f5 game/vehicles/C_trf_c.cpp:141-165. traffic_car_actor::scipni tests the ordered contract. script_vehicle_visibility applies it to deployed pool slots and refreshes lights for the 1 ms update. The session does not integrate a second physics step there."
     },
     {
       "binary": "Game.exe",
@@ -23465,7 +23492,7 @@
       "name": "C_entity::SpawnPolice",
       "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::spawn_police",
       "tier": "contract",
-      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x005297e0) with unit tests."
+      "evidence": "mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:14405-14455, REA ev_137e475e5973. test_spawn_police_substates_and_blob_smell exercises the state changes. officer_arrest_tests covers live order delivery, re-entry and the visible officer requirement."
     },
     {
       "binary": "Game.exe",
@@ -24433,7 +24460,7 @@
       "name": "G_LoadSaveClass::GarageGameDone",
       "symbol": "lhr_engine::load_save_ui::LoadSaveClass::garage_game_done",
       "tier": "contract",
-      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x0060c640) with unit tests."
+      "evidence": "mafia-re 2a0d9f5 game/ui/g_loadsave.cpp:3115-3428, REA ev_58d3d8d5faf7. garage_game_done_tests checks live eligibility, invalidation, waiting for the overflow choice, retained unlocks and cleanup at mission end."
     },
     {
       "binary": "Game.exe",
@@ -24481,7 +24508,7 @@
       "name": "G_LoadSaveClass::FreerideEnableCar",
       "symbol": "lhr_engine::load_save_ui::LoadSaveClass::freeride_enable_car",
       "tier": "contract",
-      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x0060df90) with unit tests."
+      "evidence": "mafia-re 2a0d9f5 game/ui/g_loadsave.cpp:3711 and game/mission/C_program.cpp:8385-8388. setfreeride_updates_the_live_profile_without_changing_the_selected_area checks mixed case, invalid characters, existing bits and both script paths."
     },
     {
       "binary": "Game.exe",
@@ -33097,7 +33124,7 @@
       "name": "C_Particle::Tick",
       "symbol": "lhr_engine::game_mission_misc::Particle::tick",
       "tier": "contract",
-      "evidence": "mafia-re game/mission/C_Particle.cpp (94.67% match) + Rust unit tests in game_mission_misc"
+      "evidence": "mafia-re 2a0d9f5 game/mission/C_Particle.cpp, REA ev_89d0c23baf37. Unit coverage in game_mission_misc and particle_tests covers phase updates, expiry and release. WorldFx uses approximated presentation."
     },
     {
       "binary": "Game.exe",
@@ -34265,7 +34292,7 @@
       "name": "C_effects::CreateParticle(class C_effect *, struct S_vector const &, struct S_vector const &, int, class I3D_frame *)",
       "symbol": "lhr_engine::game_final_parity::EffectsManager::create_particle",
       "tier": "contract",
-      "evidence": "Ported from mafia-re game/mission/C_effects.cpp (0x4496e0) with unit test effects_create_particle_and_s_particle_lifecycle"
+      "evidence": "mafia-re 2a0d9f5 game/mission/C_effects.cpp, REA ev_9a92439e0e51. effects_create_particle_and_s_particle_lifecycle and particle_tests cover emitter allocation, parent placement, GUID output, stop and teardown. Rendering remains a host approximation."
     },
     {
       "binary": "Game.exe",

@@ -1,11 +1,14 @@
 //! Model-owned animation producer and controls. LS3DF SHA256
 //! e211c85009440d6c032f2074d79184f074a9a046574648745c2594b4cef178a6,
 //! SetAnimation RVA0x337b0; model controls0x33860..0x33a60.
-//! Original allocation boundaries remain explicit. No Game selection, loader,
-//! scene scheduling or multi-slot blending is supplied here. Model Tick admits
-//! callback-free position/rotation/scale channels through the bounded
-//! samplers; unsupported work stops at its reached phase without rollback.
+//! Game selection, loading and scene scheduling stay with their owners.
+//! Model Tick admits bounded transform samplers, optional multi-slot blending
+//! and synchronous numeric notes. Unsupported work stops at its reached
+//! phase without rollback.
 #![forbid(unsafe_code)]
+
+mod notes;
+pub(crate) use notes::{ModelNote, ModelNoteSink};
 
 use crate::{
     animation_controller::{
@@ -1117,6 +1120,13 @@ pub enum ModelAnimationTickError {
         slot: usize,
         message: String,
     },
+    Note {
+        evaluator: EvaluatorId,
+        slot: usize,
+        value: u32,
+        time_ms: u32,
+        message: String,
+    },
 }
 impl From<ModelError> for ModelAnimationTickError {
     fn from(error: ModelError) -> Self {
@@ -1126,6 +1136,7 @@ impl From<ModelError> for ModelAnimationTickError {
 
 struct OwnedModelTick<'a> {
     arena: &'a mut ModelArena,
+    notes: Option<&'a mut dyn ModelNoteSink>,
     model: ModelKey,
     pose_written: bool,
     allow_multi_slot_blend: bool,
@@ -1147,35 +1158,7 @@ impl LiveModelTickOwner for OwnedModelTick<'_> {
             .transpose()
     }
     fn tick_current_controller(&mut self, delta: i32) -> Result<(), Self::Error> {
-        let mi = self.arena.model_index(self.model)?;
-        let Some(OriginalModelController::Owned(allocation)) =
-            &mut self.arena.models[mi].original_ipol_set
-        else {
-            return Err(ModelError::UnsupportedActiveModelController(self.model).into());
-        };
-        if allocation.tick_interrupted {
-            return Err(ModelAnimationTickError::Interrupted);
-        }
-        let (state, view) = allocation
-            .controller
-            .borrow_tick_parts()
-            .map_err(ModelAnimationTickError::Controller)?;
-        let mut backend = OwnedInterpolatorTick {
-            view,
-            graph: &mut self.arena.graph,
-            animation_sets: &self.arena.animation_sets,
-            failure: None,
-            pose_written: false,
-            allow_multi_slot_blend: self.allow_multi_slot_blend,
-        };
-        // This is the actual stored InterpolatorSet. It remains in place and
-        // callbacks receive that same mutable state, including reached clocks.
-        let result = state.tick(&mut backend, delta);
-        self.pose_written |= backend.pose_written;
-        if let Some(error) = backend.failure {
-            return Err(error);
-        }
-        result.map_err(ModelAnimationTickError::Interpolator)
+        self.tick_slots([delta; 8])
     }
     fn update_current_model(&mut self) -> Result<(), Self::Error> {
         // Actual live frame-kind dispatch replaces a native vtable read. No
@@ -1191,6 +1174,7 @@ struct OwnedInterpolatorTick<'a> {
     graph: &'a mut I3dFrameGraph,
     animation_sets: &'a crate::animation_set_store::AnimationSetArena,
     failure: Option<ModelAnimationTickError>,
+    note_frame: Option<FrameKey>,
     pose_written: bool,
     allow_multi_slot_blend: bool,
 }
@@ -1601,17 +1585,13 @@ impl OwnedInterpolatorTick<'_> {
             .state(destination)
             .map_err(ModelError::from)?
             .flags;
-        if frame_flags & 0x1200 != 0 {
-            for slot_index in 0..8 {
-                if set.slots[slot_index].enabled && evaluator.bindings[slot_index].flags & 0x30 != 0
-                {
-                    return Err(Self::unsupported(
-                        id,
-                        slot_index,
-                        "note callback/resource owner",
-                    ));
-                }
-            }
+        if frame_flags & 0x1200 != 0
+            && evaluator
+                .bindings
+                .iter()
+                .any(|binding| binding.flags & 0x30 != 0)
+        {
+            self.note_frame = Some(destination);
         }
         Ok(())
     }
@@ -1680,11 +1660,12 @@ impl InterpolatorBackend for OwnedInterpolatorTick<'_> {
 }
 
 impl ModelArena {
-    fn tick_model_animation_inner(
-        &mut self,
+    fn tick_model_animation_inner<'a>(
+        &'a mut self,
         model: ModelKey,
         delta: i32,
         allow_multi_slot_blend: bool,
+        notes: Option<&'a mut dyn ModelNoteSink>,
     ) -> Result<bool, ModelAnimationTickError> {
         let mi = self.model_index(model)?;
         if self.models[mi].closing {
@@ -1692,6 +1673,7 @@ impl ModelArena {
         }
         let mut owner = OwnedModelTick {
             arena: self,
+            notes,
             model,
             pose_written: false,
             allow_multi_slot_blend,
@@ -1718,7 +1700,7 @@ impl ModelArena {
         model: ModelKey,
         delta: i32,
     ) -> Result<bool, ModelAnimationTickError> {
-        self.tick_model_animation_inner(model, delta, false)
+        self.tick_model_animation_inner(model, delta, false, None)
     }
 
     /// Multi-slot cross-fade blended skeletal animation tick on the model's
@@ -1731,7 +1713,7 @@ impl ModelArena {
         model: ModelKey,
         delta: i32,
     ) -> Result<bool, ModelAnimationTickError> {
-        self.tick_model_animation_inner(model, delta, true)
+        self.tick_model_animation_inner(model, delta, true, None)
     }
 }
 
@@ -1741,35 +1723,7 @@ impl LiveModelTimesOwner for OwnedModelTick<'_> {
         Ok(self.arena.original_model_controller(self.model)?.is_some())
     }
     fn tick_current_controller_with_times(&mut self, times: [i32; 8]) -> Result<(), Self::Error> {
-        // Same borrowed-state shape as the broadcast path; only the clock
-        // application differs (contract-assisted InterpolatorSet helper).
-        let mi = self.arena.model_index(self.model)?;
-        let Some(OriginalModelController::Owned(allocation)) =
-            &mut self.arena.models[mi].original_ipol_set
-        else {
-            return Err(ModelError::UnsupportedActiveModelController(self.model).into());
-        };
-        if allocation.tick_interrupted {
-            return Err(ModelAnimationTickError::Interrupted);
-        }
-        let (state, view) = allocation
-            .controller
-            .borrow_tick_parts()
-            .map_err(ModelAnimationTickError::Controller)?;
-        let mut backend = OwnedInterpolatorTick {
-            view,
-            graph: &mut self.arena.graph,
-            animation_sets: &self.arena.animation_sets,
-            failure: None,
-            pose_written: false,
-            allow_multi_slot_blend: self.allow_multi_slot_blend,
-        };
-        let result = state.tick_with_times(&mut backend, times);
-        self.pose_written |= backend.pose_written;
-        if let Some(error) = backend.failure {
-            return Err(error);
-        }
-        result.map_err(ModelAnimationTickError::Interpolator)
+        self.tick_slots(times)
     }
     fn update_current_model(&mut self) -> Result<(), Self::Error> {
         self.arena
@@ -1794,6 +1748,7 @@ impl ModelArena {
         }
         let mut owner = OwnedModelTick {
             arena: self,
+            notes: None,
             model,
             pose_written: false,
             allow_multi_slot_blend: false,
@@ -1840,6 +1795,9 @@ impl ModelArena {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod note_dispatch {
+        include!("model_animation_runtime/note_tests.rs");
+    }
     use lhr_assets::{
         animation::{AnimationSet, AnimationTrack},
         Model,
@@ -3123,6 +3081,54 @@ mod tests {
         arena.close(model).unwrap();
         arena.release(model.root()).unwrap();
         assert_eq!(arena.live_frame_count(), 0);
+    }
+
+    #[test]
+    fn driver_tick_zero_and_next_frame_use_the_last_rotation_at_each_time() {
+        use crate::animation_set_keys::{AnimationSetData, FrameAnim, ANIMF_ROT};
+        let mut arena = ModelArena::default();
+        let (model, frames) = load(&mut arena, parsed(&[b"bone"]));
+        let mut keys_words = vec![ANIMF_ROT as u16, 0, 4, 0, 0, 1, 1, 0xa53c];
+        for quat in [
+            [1_f32, 0., 0., 0.],
+            [0., 1., 0., 0.],
+            [0., 0.5, 0.75, 0.],
+            [0., 0., 0., 1.],
+        ] {
+            for component in quat {
+                let bits = component.to_bits();
+                keys_words.extend([bits as u16, (bits >> 16) as u16]);
+            }
+        }
+        let key = arena.animation_sets_mut().create();
+        arena.animation_sets_mut().get_mut(key).unwrap().data = Some(AnimationSetData {
+            num_anims: 1,
+            end_time: 10,
+            anims: vec![FrameAnim {
+                frame_name: b"bone".to_vec(),
+                keys_words,
+                guard_lo: 0,
+                guard_hi: 0,
+            }],
+        });
+        arena
+            .set_original_model_animation_set(model, Some(key), 0, 1., 0, &mut Factory::default())
+            .unwrap();
+        assert_eq!(arena.animation_sets_mut().release(key), Ok(1));
+        // The quarter point uses the spherical reference case in rotation_animation
+        // with its two nonzero components shifted from W,X to X,Y.
+        for (delta, bits) in [
+            (0, [0, 0x3f80_0000, 0, 0]),
+            (10, [0, 0x3f79_5fbb, 0x3e67_783e, 0]),
+            (30, [0, 0, 0, 0x3f80_0000]),
+        ] {
+            assert!(arena.tick_original_model_animation(model, delta).unwrap());
+            let rotation = arena.state(frames[0]).unwrap().rotation;
+            assert_eq!(rotation.wxyz.map(f32::to_bits), bits, "delta {delta}");
+        }
+        arena.close(model).unwrap();
+        arena.release(model.root()).unwrap();
+        assert_eq!(arena.animation_sets().live_count(), 0);
     }
 
     #[test]

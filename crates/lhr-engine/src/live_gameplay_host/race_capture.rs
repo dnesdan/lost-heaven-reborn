@@ -9,7 +9,7 @@ use lhr_engine::session_vehicle_audio_bridge::VehicleDriveParams;
 
 #[cfg(test)]
 #[path = "race_capture/tests.rs"]
-mod tests;
+pub(super) mod tests;
 
 pub(super) struct CaptureDriver {
     path: Vec<Vec2>,

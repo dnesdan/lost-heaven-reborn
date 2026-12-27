@@ -1,35 +1,79 @@
 //! Light/projector operations share the frame arena and its loaded texture owner.
 use super::*;
 use crate::visual_resources::TextureKey;
-const TEXTURE_END: u32 = 0xc100_0000;
+const TEXTURE_SLOT: u32 = 16;
+
+// CPU storage identities are global u64s shared with buffers, blocks and
+// locks. Only textures actually projected by this arena consume slots.
+// Keep slot zero invalid and retain spent keys to prevent stale aliases.
+fn project_texture<E>(
+    keys: &mut Vec<TextureKey>,
+    key: TextureKey,
+) -> Result<u32, VehicleFrameError<E>> {
+    let index = keys
+        .iter()
+        .position(|&old| old == key)
+        .unwrap_or(keys.len());
+    let slot = u32::try_from(index)
+        .ok()
+        .and_then(|index| index.checked_add(1))
+        .filter(|&slot| slot < (TEXTURE_END - RESOURCE_BASE) / TEXTURE_SLOT)
+        .ok_or(VehicleFrameError::Address(RESOURCE_BASE))?;
+    if index == keys.len() {
+        keys.try_reserve(1)
+            .map_err(|_| ModelError::AllocationOverflow)?;
+        keys.push(key);
+    }
+    Ok(RESOURCE_BASE + slot * TEXTURE_SLOT)
+}
+
+fn projected_texture(keys: &[TextureKey], address: u32) -> Option<TextureKey> {
+    if !(RESOURCE_BASE..TEXTURE_END).contains(&address) {
+        return None;
+    }
+    let offset = address - RESOURCE_BASE;
+    if !offset.is_multiple_of(TEXTURE_SLOT) {
+        return None;
+    }
+    let index = (offset / TEXTURE_SLOT).checked_sub(1)?;
+    keys.get(index as usize).copied()
+}
+
 impl<B: VehicleInitBackend> VehicleFrameBackend<'_, B> {
     pub(super) fn texture_address(
-        &self,
+        &mut self,
         key: TextureKey,
     ) -> Result<u32, VehicleFrameError<B::Error>> {
-        let owner = self
-            .arena
-            .loaded_visual_resources()
-            .ok_or(VehicleFrameError::UnavailableFrameMethod("texture owner"))?;
-        owner.cpu_texture(key).map_err(ModelError::LoadedVisual)?;
-        u32::try_from(key.0)
-            .ok()
-            .and_then(|v| v.checked_mul(16))
-            .and_then(|v| RESOURCE_BASE.checked_add(v))
-            .filter(|p| *p < TEXTURE_END)
-            .ok_or(VehicleFrameError::Address(RESOURCE_BASE))
+        self.resource_owner()?
+            .cpu_texture(key)
+            .map_err(ModelError::LoadedVisual)?;
+        project_texture(&mut self.arena.vehicle_texture_keys, key)
     }
+
+    // Both light and glass loaders return a new reference. Until projection
+    // succeeds that reference has no recipient in the vehicle.
+    pub(super) fn acquired_texture_address(
+        &mut self,
+        key: TextureKey,
+    ) -> Result<u32, VehicleFrameError<B::Error>> {
+        match self.texture_address(key) {
+            Ok(address) => Ok(address),
+            Err(error) => {
+                self.arena.release_cpu_texture(key)?;
+                Err(error)
+            }
+        }
+    }
+
     pub(super) fn texture_key(
         &self,
         address: u32,
     ) -> Result<TextureKey, VehicleFrameError<B::Error>> {
-        if !(RESOURCE_BASE..TEXTURE_END).contains(&address)
-            || !(address - RESOURCE_BASE).is_multiple_of(16)
-        {
-            return Err(VehicleFrameError::Address(address));
-        }
-        let key = TextureKey(u64::from((address - RESOURCE_BASE) / 16));
-        self.texture_address(key)?;
+        let key = projected_texture(&self.arena.vehicle_texture_keys, address)
+            .ok_or(VehicleFrameError::Address(address))?;
+        self.resource_owner()?
+            .cpu_texture(key)
+            .map_err(ModelError::LoadedVisual)?;
         Ok(key)
     }
 }
@@ -42,6 +86,8 @@ impl<B: VehicleComponentTailBackend> VehicleLightResourceBackend for VehicleFram
             ));
         }
         let key = self.arena.create_projector()?;
+        self.init_collections
+            .acquired(InitLight::Frame(self.arena.lookup_reference(key)));
         self.frame_address(key)
     }
     fn create_vehicle_light_frame(&mut self, kind: u32) -> Result<u32, Self::Error> {
@@ -51,6 +97,8 @@ impl<B: VehicleComponentTailBackend> VehicleLightResourceBackend for VehicleFram
             ));
         }
         let key = self.arena.create_light()?;
+        self.init_collections
+            .acquired(InitLight::Frame(self.arena.lookup_reference(key)));
         self.frame_address(key)
     }
     fn vehicle_light_virtual(
@@ -65,6 +113,7 @@ impl<B: VehicleComponentTailBackend> VehicleLightResourceBackend for VehicleFram
             }
             let key = self.texture_key(object)?;
             self.arena.release_cpu_texture(key)?;
+            self.init_collections.released(InitLight::Texture(key));
             return Ok(self
                 .arena
                 .loaded_visual_resources()
@@ -77,6 +126,8 @@ impl<B: VehicleComponentTailBackend> VehicleLightResourceBackend for VehicleFram
             (0, []) => {
                 let refs = self.arena.frame(key)?.references;
                 self.arena.release(key)?;
+                self.init_collections
+                    .released(InitLight::Frame(self.arena.lookup_reference(key)));
                 return Ok(refs.wrapping_sub(1));
             }
             (0x18, []) => {
@@ -176,7 +227,11 @@ impl<B: VehicleComponentTailBackend> VehicleLightResourceBackend for VehicleFram
         let name = std::str::from_utf8(name)
             .map_err(|_| VehicleFrameError::UnavailableFrameMethod("texture filename encoding"))?;
         match self.arena.load_cpu_texture(installation, name) {
-            Ok(key) => Ok((0, self.texture_address(key)?)),
+            Ok(key) => {
+                let address = self.acquired_texture_address(key)?;
+                self.init_collections.acquired(InitLight::Texture(key));
+                Ok((0, address))
+            }
             Err(ModelError::LoadedVisual(
                 crate::loaded_visual_resources::LoadedVisualError::Asset(ref msg),
             )) if self.arena.graph.permissive_original_data()
@@ -198,8 +253,13 @@ impl<B: VehicleComponentTailBackend> VehicleLightInitBackend for VehicleFrameBac
         query: VehicleLightQuery,
         target: &mut VehicleLightEnumeration<'_>,
     ) -> Result<(), Self::Error> {
+        use crate::car_actor::CarInitTemporaryKind;
+        let kind = match query {
+            VehicleLightQuery::ProjectorChildren => CarInitTemporaryKind::ProjectorChildren,
+            _ => CarInitTemporaryKind::LightFrames,
+        };
         self.enumerate_frames(root, query.pattern(), query.mask(), |b, f| {
-            target.visit(b, f)
+            b.collect_init_frame(kind, |b| target.visit(b, f))
         })
         .map(|_| ())
     }
@@ -217,6 +277,10 @@ impl<B: VehicleComponentTailBackend> VehicleLightInitBackend for VehicleFrameBac
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "vehicle_frame_texture_tests.rs"]
+mod texture_tests;
 
 #[cfg(test)]
 mod projector_dispatch_tests {

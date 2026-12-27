@@ -473,6 +473,28 @@ pub fn set_anim<B: SetAnimBackend>(
     open_track: &mut TrackFileOpen<'_>,
     backend: &mut B,
 ) -> Result<(), SetAnimError<B::Error>> {
+    set_anim_with_tick(
+        machine,
+        name,
+        params,
+        tracks,
+        open_track,
+        backend,
+        |backend, _| backend.model_tick(0),
+    )
+}
+
+// mafia-re 2a0d9f5 game/actors/C_animations.cpp:401-406. A key at time
+// zero can reach the same live machine before SetAnimTime seeks the clip.
+pub(crate) fn set_anim_with_tick<B: SetAnimBackend>(
+    machine: &mut AnimationMachine,
+    name: &[u8],
+    params: SetAnimParams,
+    tracks: &mut AnimationTracks,
+    open_track: &mut TrackFileOpen<'_>,
+    backend: &mut B,
+    tick_zero: impl FnOnce(&mut B, &mut AnimationMachine) -> Result<(), B::Error>,
+) -> Result<(), SetAnimError<B::Error>> {
     if machine.disabled || machine.model.is_none() {
         return Ok(());
     }
@@ -584,7 +606,7 @@ pub fn set_anim<B: SetAnimBackend>(
         return Ok(());
     };
 
-    let body = set_anim_with_set(machine, set, params, once, tracks, backend);
+    let body = set_anim_with_set(machine, set, params, once, tracks, backend, tick_zero);
     let release = backend.release_anim_set(set).map_err(SetAnimError::Backend);
     body?;
     release
@@ -597,6 +619,7 @@ fn set_anim_with_set<B: SetAnimBackend>(
     once: bool,
     tracks: &AnimationTracks,
     backend: &mut B,
+    tick_zero: impl FnOnce(&mut B, &mut AnimationMachine) -> Result<(), B::Error>,
 ) -> Result<(), SetAnimError<B::Error>> {
     backend
         .set_anim_options(set, if once { I3DANIMOP_ONCE } else { I3DANIMOP_LOOP })
@@ -687,7 +710,7 @@ fn set_anim_with_set<B: SetAnimBackend>(
             .anim_set_end_time(set)
             .map_err(SetAnimError::Backend)? as u32;
         let time = ((end as f32) * start) as i64 as i32;
-        backend.model_tick(0).map_err(SetAnimError::Backend)?;
+        tick_zero(backend, machine).map_err(SetAnimError::Backend)?;
         backend
             .model_set_anim_time(machine.anim_index, time)
             .map_err(SetAnimError::Backend)?;

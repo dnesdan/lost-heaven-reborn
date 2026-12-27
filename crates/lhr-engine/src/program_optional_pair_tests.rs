@@ -43,6 +43,192 @@ impl RemainingParameterBackend for RecordingBackend {
 }
 
 #[test]
+fn force_arrest_only_defaults_an_omitted_alert_after_both_required_words() {
+    for (input, expected) in [
+        (b"3,-256\0".as_slice(), [3, -256, 0]),
+        (b"-1,0,65536\0", [-1, 0, 65536]),
+    ] {
+        let mut backend = RecordingBackend::default();
+        let mut slot = RemainingParameterSlot::default();
+        assert_eq!(
+            slot.decode(139, &mut input.to_vec(), &mut backend),
+            Ok(true)
+        );
+        assert_eq!(backend.allocations, [3]);
+        assert_eq!(slot.parameter().unwrap().values(), &expected.map(Some));
+        assert_eq!(
+            backend.conversions.len(),
+            if expected[2] == 0 { 2 } else { 3 }
+        );
+    }
+    for input in [b"\0".as_slice(), b"4\0", b"4,1,1,0\0"] {
+        let mut backend = RecordingBackend::default();
+        let mut slot = RemainingParameterSlot::default();
+        assert_eq!(
+            slot.decode(139, &mut input.to_vec(), &mut backend),
+            Ok(false)
+        );
+        assert!(backend.allocations.is_empty());
+    }
+    for (index, expected) in [(1, [Some(4), None, None]), (2, [Some(4), Some(-1), None])] {
+        let mut backend = RecordingBackend {
+            fail_at: Some(index),
+            ..Default::default()
+        };
+        let mut slot = RemainingParameterSlot::default();
+        assert_eq!(
+            slot.decode(139, &mut b"4,-1,1\0".to_vec(), &mut backend),
+            Err(RemainingDecodeError::Conversion {
+                index,
+                error: "conversion failure"
+            })
+        );
+        assert_eq!(slot.parameter().unwrap().values(), &expected);
+    }
+}
+
+#[test]
+fn hand_keywords_are_positional_and_item_defaults_precede_optional_conversions() {
+    for (input, expected) in [
+        (b"3,4\0".as_slice(), [3, 4, 0, 0]),
+        (b"3,4,LeFt\0", [3, 4, 1, 0]),
+        (b"3,4,right,dont_MOVE\0", [3, 4, 0, 1]),
+        (b"3,4,LEFT,DONT_MOVE\0", [3, 4, 1, 1]),
+        (b"3,4,1,1\0", [3, 4, 0, 0]),
+        (b"3,4,DONT_MOVE,LEFT\0", [3, 4, 0, 0]),
+    ] {
+        let mut backend = RecordingBackend::default();
+        let mut slot = RemainingParameterSlot::default();
+        assert_eq!(slot.decode(86, &mut input.to_vec(), &mut backend), Ok(true));
+        assert_eq!(backend.allocations, [4]);
+        assert_eq!(backend.conversions.len(), 2);
+        assert_eq!(backend.conversions[1].1, [Some(3), None, None, None]);
+        assert_eq!(slot.parameter().unwrap().values(), &expected.map(Some));
+    }
+    for (input, expected) in [
+        (b"0,1\0".as_slice(), [0, 1, 0, 0, 0]),
+        (b"0,1,-1\0", [0, 1, -1, 0, 0]),
+        (b"0,1,0,23\0", [0, 1, 0, 23, 0]),
+        (b"0,1,65545,-4,52\0", [0, 1, 65545, -4, 52]),
+    ] {
+        let mut backend = RecordingBackend::default();
+        let mut slot = RemainingParameterSlot::default();
+        assert_eq!(slot.decode(87, &mut input.to_vec(), &mut backend), Ok(true));
+        assert_eq!(backend.allocations, [5]);
+        assert_eq!(backend.conversions[1].1, [Some(0), None, None, None, None]);
+        assert_eq!(slot.parameter().unwrap().values(), &expected.map(Some));
+    }
+    for (opcode, input) in [
+        (86, b"0\0".as_slice()),
+        (86, b"0,1,left,dont_move,3\0"),
+        (87, b"0\0"),
+        (87, b"0,1,2,3,4,5\0"),
+    ] {
+        let mut backend = RecordingBackend::default();
+        let mut slot = RemainingParameterSlot::default();
+        assert_eq!(
+            slot.decode(opcode, &mut input.to_vec(), &mut backend),
+            Ok(false)
+        );
+        assert!(backend.allocations.is_empty());
+    }
+    for (index, expected) in [
+        (2, [0, 1, 0, 0, 0]),
+        (3, [0, 1, 9, 0, 0]),
+        (4, [0, 1, 9, 5, 0]),
+    ] {
+        let mut backend = RecordingBackend {
+            fail_at: Some(index),
+            ..Default::default()
+        };
+        let mut slot = RemainingParameterSlot::default();
+        assert_eq!(
+            slot.decode(87, &mut b"0,1,9,5,7\0".to_vec(), &mut backend),
+            Err(RemainingDecodeError::Conversion {
+                index,
+                error: "conversion failure"
+            })
+        );
+        assert_eq!(slot.parameter().unwrap().values(), &expected.map(Some));
+    }
+}
+
+#[test]
+fn create_weapon_from_frame_publishes_zero_ammo_after_the_id_and_rejects_bad_arity() {
+    for (input, expected) in [
+        (b"3,9\0".as_slice(), [3, 9, 0, 0]),
+        (b"3,9,-2\0".as_slice(), [3, 9, -2, 0]),
+        (b"3,65545,7,-10\0".as_slice(), [3, 65545, 7, -10]),
+    ] {
+        let mut backend = RecordingBackend::default();
+        let mut slot = RemainingParameterSlot::default();
+        assert_eq!(slot.decode(88, &mut input.to_vec(), &mut backend), Ok(true));
+        assert_eq!(backend.allocations, [4]);
+        assert_eq!(slot.parameter().unwrap().values(), &expected.map(Some));
+        assert_eq!(backend.conversions[1].1, [Some(3), None, None, None]);
+    }
+    for input in [b"\0".as_slice(), b"1\0", b"1,2,3,4,5\0"] {
+        let mut backend = RecordingBackend::default();
+        let mut slot = RemainingParameterSlot::default();
+        assert_eq!(
+            slot.decode(88, &mut input.to_vec(), &mut backend),
+            Ok(false)
+        );
+        assert!(backend.allocations.is_empty());
+        assert!(slot.parameter().is_none());
+    }
+    for index in 2..4 {
+        let mut backend = RecordingBackend {
+            fail_at: Some(index),
+            ..Default::default()
+        };
+        let mut slot = RemainingParameterSlot::default();
+        assert_eq!(
+            slot.decode(88, &mut b"0,9,7,5\0".to_vec(), &mut backend),
+            Err(RemainingDecodeError::Conversion {
+                index,
+                error: "conversion failure"
+            })
+        );
+        assert_eq!(
+            slot.parameter().unwrap().values(),
+            &[0, 9, if index == 2 { 0 } else { 7 }, 0].map(Some)
+        );
+    }
+}
+
+#[test]
+fn wait_for_use_allocates_a_pair_and_converts_only_supplied_arguments() {
+    for (source, expected, conversions) in [
+        (b"\0".as_slice(), [0, 0], 0),
+        (b"7\0".as_slice(), [7, 0], 1),
+        (b"7,\0".as_slice(), [7, 0], 1),
+        (b",1\0".as_slice(), [0, 1], 2),
+        (b"-7,2\0".as_slice(), [-7, 2], 2),
+    ] {
+        let mut backend = RecordingBackend::default();
+        let mut slot = RemainingParameterSlot::default();
+        assert_eq!(
+            slot.decode(32, &mut source.to_vec(), &mut backend),
+            Ok(true)
+        );
+        assert_eq!(backend.allocations, [2]);
+        assert_eq!(backend.conversions.len(), conversions);
+        assert_eq!(slot.parameter().unwrap().values(), &expected.map(Some));
+    }
+
+    let mut backend = RecordingBackend::default();
+    let mut slot = RemainingParameterSlot::default();
+    assert_eq!(
+        slot.decode(32, &mut b"1,2,3\0".to_vec(), &mut backend),
+        Ok(false)
+    );
+    assert!(backend.allocations.is_empty());
+    assert!(backend.conversions.is_empty());
+    assert!(slot.parameter().is_none());
+}
+
+#[test]
 fn optional_second_defaults_use_two_owned_words() {
     for opcode in [129, 130, 234] {
         for (source, second) in [
@@ -221,6 +407,8 @@ fn actor_optional_parameters_reject_wrong_arity_without_effects() {
 fn actor_optional_parameters_retain_failed_conversion_prefixes() {
     type FallbackCase<'a> = (u32, &'a [u8], usize, &'a [Option<i32>]);
     let cases: &[FallbackCase<'_>] = &[
+        (32, b"7\0", 0, &[None, None]),
+        (32, b"7,9\0", 1, &[Some(7), None]),
         (142, b"7\0", 0, &[None, None]),
         (142, b"7,9\0", 1, &[Some(7), None]),
         (113, b"7,9\0", 0, &[None, None, None]),

@@ -1380,6 +1380,7 @@ pub const PARTF_UNKNOWN_100: u32 = 0x100;
 pub struct ParticleFrame {
     pub id: u32,
     pub matrix: Mat4,
+    pub rotation: Quat,
     pub ref_count: u32,
     pub has_animated_material: bool,
 }
@@ -1395,6 +1396,7 @@ impl ParticleFrame {
         Self {
             id,
             matrix: Mat4::IDENTITY,
+            rotation: Quat::IDENTITY,
             ref_count: 1,
             has_animated_material: false,
         }
@@ -1644,12 +1646,22 @@ impl Particle {
         if let Some(ref mut v) = self.visual {
             if let Some(ref frm) = part.frame {
                 let fb = frm.borrow();
+                // Duplicate replaces the local orientation and mesh even on a
+                // recycled visual. See mafia-re 2a0d9f5 game/mission/C_Particle.cpp:52-69,
+                // ls3df/I3D/frames/I3d_frame.cpp:818-828 and visuals/I3d_object.cpp:113-143.
                 v.duplicated_from_frame = Some(fb.id);
+                v.rot = fb.rotation;
                 v.mesh_animated = fb.has_animated_material;
+                v.mesh_detached = false;
+                v.material_detached = false;
+                v.anim_current_frame = -1;
             }
             v.name = String::from("MaraJe");
             let blend_shift = (part.blend.max(0) as u32).min(30);
             v.part_flags = (1u32 << blend_shift) | PARTF_UNKNOWN_100;
+            // Host membership for SetFrameSector (mafia-re 2a0d9f5
+            // ls3df/I3D/I3d_scene.cpp:565-580), without a native sector tree.
+            v.linked = true;
             v.sector_updates = v.sector_updates.saturating_add(1);
             v.scale = part.scale + part.scale_spread * rng.next_signed();
             v.transparency = rng.next_signed() * part.transparency_spread + part.transparency;
@@ -2226,6 +2238,13 @@ impl ParticleEmitter {
 
     /// `C_ParticleEmitter::Init` (`Game.exe` RVA `0x48680`).
     pub fn init(&mut self, params: ParticleEmitterInitParams, pools: &mut ParticlePools) {
+        let id = pools.next_emitor_id;
+        pools.next_emitor_id = id.wrapping_add(1);
+        self.init_with_id(params, id);
+    }
+
+    /// Live sessions allocate this sort group from their I3D driver.
+    pub(crate) fn init_with_id(&mut self, params: ParticleEmitterInitParams, id: u16) {
         self.parent = params.parent;
         self.dir = params.dir;
         self.pos = params.pos;
@@ -2233,9 +2252,7 @@ impl ParticleEmitter {
         self.local_dir = params.local_dir;
         self.offset = params.offset;
         self.offset_spread = params.offset_spread;
-        let n = pools.next_emitor_id;
-        pools.next_emitor_id = n.wrapping_add(1);
-        self.id = n;
+        self.id = id;
     }
 
     /// `C_ParticleEmitter::CreateParticle` (`Game.exe` RVA `0x48710`).

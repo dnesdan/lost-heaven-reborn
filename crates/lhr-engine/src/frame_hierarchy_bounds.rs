@@ -215,10 +215,14 @@ impl ModelArena {
             self.graph.projected_state_mut(key)?.flags |= 0x40;
             return Ok(());
         }
+        // A loaded mirror uses the host Model carrier but owns a visual
+        // bound like any other FRAME_VISUAL (mafia-re 2a0d9f5
+        // ls3df/I3D/frames/I3d_frame.cpp:984-990, visuals/I3d_mirror.cpp:459-469).
         if matches!(
             kind,
             FrameKind::Mesh | FrameKind::Projector | FrameKind::Singlemesh | FrameKind::Lensflare
-        ) {
+        ) || self.frames[fi].mirror.is_some()
+        {
             if kind == FrameKind::Singlemesh {
                 // Joint::UpdateV invalidates the derived bound. Re-evaluate
                 // the owned definition and pose through its cached native

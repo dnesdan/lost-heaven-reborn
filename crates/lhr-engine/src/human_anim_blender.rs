@@ -405,6 +405,10 @@ impl HumanAnimBlender {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct HumanAnimSetCache {
     entries: Vec<(u32, Option<AnimationSetKey>)>,
+    // Actor-specific names must never replace a shared catalog entry.
+    // Each successful anim_cache.Create owns one reference, including
+    // when an alias resolves to a set also held by a numeric entry.
+    replacements: Vec<(Box<str>, Option<AnimationSetKey>)>,
 }
 
 impl HumanAnimSetCache {
@@ -412,7 +416,25 @@ impl HumanAnimSetCache {
     pub const fn new() -> Self {
         Self {
             entries: Vec::new(),
+            replacements: Vec::new(),
         }
+    }
+
+    pub(crate) fn resolve_replacement(
+        &mut self,
+        name: &str,
+        load: impl FnOnce() -> Result<Option<AnimationSetKey>, String>,
+    ) -> Result<Option<AnimationSetKey>, String> {
+        if let Some((_, set)) = self
+            .replacements
+            .iter()
+            .find(|(cached, _)| cached.eq_ignore_ascii_case(name))
+        {
+            return Ok(*set);
+        }
+        let set = load()?;
+        self.replacements.push((name.into(), set));
+        Ok(set)
     }
 
     /// Look up `code` in the cache.
@@ -484,32 +506,39 @@ impl HumanAnimSetCache {
             .any(|&(entry_code, _)| entry_code == code)
     }
 
-    /// Number of cached catalog codes (both loaded and negative entries).
+    /// Number of cached codes and replacement names, including misses.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.len() + self.replacements.len()
     }
 
-    /// Returns `true` if no catalog codes have been cached.
+    /// Returns `true` if no codes or replacement names have been cached.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.replacements.is_empty()
     }
 
     /// Iterate over every loaded [`AnimationSetKey`] in deterministic insertion
     /// order for zero-leak teardown/release.
     pub fn all_loaded_keys(&self) -> impl Iterator<Item = AnimationSetKey> + '_ {
-        self.entries.iter().filter_map(|&(_, key)| key)
+        self.entries
+            .iter()
+            .filter_map(|&(_, key)| key)
+            .chain(self.replacements.iter().filter_map(|(_, key)| *key))
     }
 
     /// Drain all entries from the cache and yield every loaded
     /// [`AnimationSetKey`] in deterministic insertion order.
     pub fn drain_loaded_keys(&mut self) -> impl Iterator<Item = AnimationSetKey> + '_ {
-        self.entries.drain(..).filter_map(|(_, key)| key)
+        self.entries
+            .drain(..)
+            .filter_map(|(_, key)| key)
+            .chain(self.replacements.drain(..).filter_map(|(_, key)| key))
     }
 
     /// Clear all cached entries. Callers should release keys from
     /// [`Self::all_loaded_keys`] beforehand (or use [`Self::drain_loaded_keys`]).
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.replacements.clear();
     }
 }
 

@@ -8,8 +8,11 @@ use std::collections::{HashMap, HashSet};
 struct Memory {
     clock: crate::game_housekeeping::GameClock,
     random: crate::game_housekeeping::GameRandom,
+    particles: Option<i32>,
     next: u64,
     events: Vec<(RuntimeEffect, u32, u32, u32, u32)>,
+    change: Option<(Vec<u8>, Vec<u8>, u32)>,
+    entity_clips: Vec<(Vec<u8>, i32, bool)>,
     fail: Option<RuntimeEffect>,
     redirect_release: bool,
     entity_world: FakeEntityWorld,
@@ -18,7 +21,10 @@ struct Memory {
 struct FakeEntityWorld {
     states: HashMap<ActorReferenceId, EntityProcessState>,
     act_states: HashMap<ActorReferenceId, u32>,
-    weapons: HashMap<ActorReferenceId, Vec<(u16, i32, i32)>>,
+    inventories: HashMap<ActorReferenceId, crate::human_actor::HumanInventory>,
+    item_defs: Vec<crate::inventory_system::ItemDef>,
+    inventory_player: Option<ActorReferenceId>,
+    carrying: HashSet<ActorReferenceId>,
     fail_writes: bool,
     set_event_calls: Vec<(ActorReferenceId, i32)>,
     set_event_results: HashMap<(ActorReferenceId, i32), bool>,
@@ -43,6 +49,7 @@ struct FakeEntityWorld {
     property_sets: Vec<(ActorReferenceId, usize, f32)>,
     wingman_sets: Vec<(ActorReferenceId, i32, u32)>,
     car_speeds: HashMap<ActorReferenceId, f32>,
+    usable_cars: HashSet<ActorReferenceId>,
     non_cars: HashSet<ActorReferenceId>,
     fail_car: Option<ActorReferenceId>,
     break_motors: HashMap<ActorReferenceId, bool>,
@@ -77,6 +84,26 @@ impl crate::frame_lookup::FrameLookupBackend for FakeFrameNames {
             child: None,
             next: None,
         })
+    }
+}
+impl crate::script_lookup::ScriptItemDefinitions for Vec<crate::inventory_system::ItemDef> {
+    fn items(&self) -> Option<&[crate::inventory_system::ItemDef]> {
+        (!self.is_empty()).then_some(self.as_slice())
+    }
+}
+impl FakeEntityWorld {
+    fn add_inventory(&mut self, actor: ActorReferenceId, id: u16) {
+        use crate::human_actor::{HumanInventory, HumanInventorySeed};
+        use crate::inventory_system::{ItemDef, ITEMF_WEAPON};
+        self.inventories.insert(
+            actor,
+            HumanInventory::construct(HumanInventorySeed { allocator_tag: 0 }),
+        );
+        if self.item_defs.len() <= usize::from(id) {
+            self.item_defs
+                .resize(usize::from(id) + 1, ItemDef::default());
+        }
+        self.item_defs[usize::from(id)].flags = ITEMF_WEAPON;
     }
 }
 impl LookupWorldBackend for FakeEntityWorld {
@@ -143,28 +170,22 @@ impl LookupWorldBackend for FakeEntityWorld {
         self.act_states.insert(actor, state);
         Ok(())
     }
-    fn human_add_weapon(
+    fn human_inventory(
         &mut self,
         actor: ActorReferenceId,
-        id: u16,
-        loaded: i32,
-        spare: i32,
-    ) -> Result<(), LookupError> {
-        self.weapons
-            .entry(actor)
-            .or_default()
-            .push((id, loaded, spare));
-        Ok(())
-    }
-    fn human_can_add_weapon(
-        &self,
-        actor: ActorReferenceId,
-        _weapon_id: u16,
-    ) -> Result<Option<bool>, LookupError> {
+    ) -> Result<Option<crate::script_lookup::ScriptHumanInventory<'_>>, LookupError> {
         if self.non_humans.contains(&actor) {
             return Ok(None);
         }
-        Ok(Some(self.human_cars.contains_key(&actor)))
+        let inventory = self
+            .inventories
+            .get_mut(&actor)
+            .ok_or(LookupError::StaleActor(actor))?;
+        Ok(Some(crate::script_lookup::ScriptHumanInventory {
+            inventory,
+            holster_requires_carry_drop: self.carrying.contains(&actor),
+            definitions: Some(&self.item_defs),
+        }))
     }
     fn set_program_event(
         &mut self,
@@ -316,17 +337,22 @@ impl LookupWorldBackend for FakeEntityWorld {
         }
         Err(LookupError::StaleActor(actor))
     }
+    fn is_car(&self, actor: ActorReferenceId) -> Result<bool, LookupError> {
+        if self.non_cars.contains(&actor) {
+            return Ok(false);
+        }
+        if self.car_speeds.contains_key(&actor) || self.break_motors.contains_key(&actor) {
+            return Ok(true);
+        }
+        Err(LookupError::StaleActor(actor))
+    }
     fn is_car_usable(&self, actor: ActorReferenceId) -> Result<Option<bool>, LookupError> {
         if self.fail_car == Some(actor) {
             return Err(LookupError::Backend("injected car failure".into()));
         }
-        if self.non_cars.contains(&actor) {
-            return Ok(None);
-        }
-        if self.car_speeds.contains_key(&actor) || self.break_motors.contains_key(&actor) {
-            return Ok(Some(false));
-        }
-        Err(LookupError::StaleActor(actor))
+        Ok(self
+            .is_car(actor)?
+            .then(|| self.usable_cars.contains(&actor)))
     }
     fn set_car_break_motor(
         &mut self,
@@ -377,11 +403,14 @@ impl LookupWorldBackend for FakeEntityWorld {
         }
         Err(LookupError::StaleActor(actor))
     }
-    fn active_actors(&self) -> Result<&[Option<ActorReferenceId>], LookupError> {
+    fn active_actor_count(&self) -> Result<usize, LookupError> {
         if self.fail_active_list {
             return Err(LookupError::Backend("injected active-list failure".into()));
         }
-        Ok(&self.active_list)
+        Ok(self.active_list.len())
+    }
+    fn active_actor_at(&self, index: usize) -> Result<Option<ActorReferenceId>, LookupError> {
+        Ok(self.active_list[index])
     }
     fn detector_inrange_candidate(
         &self,
@@ -450,6 +479,52 @@ impl ProgramBackend for Memory {
     }
 }
 impl RuntimeBackend for Memory {
+    // This VM fixture supplies ready humans and nearby, empty test cars.
+    // The session tests exercise the real seat, frame and speed checks.
+    fn script_car_use(
+        &mut self,
+        actor: ActorReferenceId,
+        _pc: u32,
+        request: ScriptCarUse,
+    ) -> Result<ScriptCarStep, RuntimeError> {
+        let current = self
+            .entity_world
+            .human_car(actor)
+            .map_err(RuntimeError::Lookup)?
+            .ok_or(RuntimeError::Domain("USECAR expected a human"))?;
+        Ok(match (request, current) {
+            (ScriptCarUse::Enter { .. }, Some(_)) | (ScriptCarUse::Leave, None) => {
+                ScriptCarStep::Advance
+            }
+            (ScriptCarUse::Leave, Some(car)) => {
+                ScriptCarStep::Issue(ScriptEntityAction::LeaveCar { car })
+            }
+            (ScriptCarUse::Enter { target: None, .. }, None) => ScriptCarStep::Wait,
+            (
+                ScriptCarUse::Enter {
+                    target: Some(car),
+                    seat,
+                },
+                None,
+            ) => match self
+                .entity_world
+                .car_speed(car)
+                .map_err(RuntimeError::Lookup)?
+            {
+                Some(speed) if speed.abs() <= 0.1 => {
+                    ScriptCarStep::Issue(ScriptEntityAction::EnterCar { car, seat })
+                }
+                _ => ScriptCarStep::Wait,
+            },
+        })
+    }
+
+    fn script_player(&self) -> Result<Option<ActorReferenceId>, RuntimeError> {
+        Ok(self.entity_world.inventory_player)
+    }
+    fn particles_option(&self) -> Option<i32> {
+        self.particles.or(Some(crate::mission_options::OPTION_HIGH))
+    }
     fn random_source(&self) -> Option<crate::game_housekeeping::GameRandomSource> {
         Some(self.random.source())
     }
@@ -462,6 +537,17 @@ impl RuntimeBackend for Memory {
         effect: RuntimeEffect,
         published: Option<&ScalarParameter>,
     ) -> Result<(), String> {
+        if matches!(
+            effect,
+            RuntimeEffect::Presentation(ScriptPresentationCommand::EntityPlayAnim(_))
+        ) {
+            let (name, register, simple) = fields.entity_animation()?;
+            self.entity_clips.push((name.to_vec(), register, simple));
+        }
+        if matches!(effect, RuntimeEffect::ChangeMission { .. }) {
+            let (mission, entry, speed) = fields.mission_change()?;
+            self.change = Some((mission.to_vec(), entry.to_vec(), speed.to_bits()));
+        }
         self.events.push((
             effect,
             fields.scheduler.program_counter,
@@ -1161,6 +1247,8 @@ fn interrupted_process_release_blocks_done_and_execution(
 fn act_setstate_and_addweapon_resolve_owners_and_registers() {
     use crate::original_program::RuntimeReferenceSlot;
     let mut memory = Memory::default();
+    let actor = ActorReferenceId::from_existing(11);
+    memory.entity_world.add_inventory(actor, 9);
     let mut p = program(
         b"act_setstate -1,inactive\nhuman_addweapon 0,9,7,100",
         &mut memory,
@@ -1169,6 +1257,7 @@ fn act_setstate_and_addweapon_resolve_owners_and_registers() {
         .unwrap();
     let progress = p.init_fresh_runtime(&mut memory).unwrap();
     assert_eq!((progress.accepted, progress.errors), (2, 0));
+    p.runtime.as_mut().unwrap().fields.actor_count = 1;
     p.runtime.as_mut().unwrap().fields.actors = Some(
         vec![RuntimeReferenceSlot::Reference(
             ActorReferenceId::from_existing(11),
@@ -1190,11 +1279,10 @@ fn act_setstate_and_addweapon_resolve_owners_and_registers() {
         .unwrap();
     assert_eq!(p.runtime().unwrap().fields.program_counter(), 2);
     assert_eq!(
-        memory
-            .entity_world
-            .weapons
-            .get(&ActorReferenceId::from_existing(11)),
-        Some(&vec![(9, 7, 100)])
+        memory.entity_world.inventories[&actor]
+            .right_hand()
+            .representation_bits(),
+        [9, 7, 100, 0]
     );
 }
 #[test]
@@ -1235,8 +1323,11 @@ fn act_setstate_in_range_empty_slot_resolves_to_no_actor() {
 fn weapon_id_truncates_to_u16_and_host_failures_propagate() {
     use crate::original_program::RuntimeReferenceSlot;
     let mut memory = Memory::default();
+    let actor = ActorReferenceId::from_existing(11);
+    memory.entity_world.add_inventory(actor, u16::MAX);
     let mut p = program(b"human_addweapon 0,-1,7,100", &mut memory);
     p.init_fresh_runtime(&mut memory).unwrap();
+    p.runtime.as_mut().unwrap().fields.actor_count = 1;
     p.runtime.as_mut().unwrap().fields.actors = Some(
         vec![RuntimeReferenceSlot::Reference(
             ActorReferenceId::from_existing(11),
@@ -1246,11 +1337,10 @@ fn weapon_id_truncates_to_u16_and_host_failures_propagate() {
     p.call_owned_process(1, &mut DispatchBudget::new(8).unwrap(), &mut memory)
         .unwrap();
     assert_eq!(
-        memory
-            .entity_world
-            .weapons
-            .get(&ActorReferenceId::from_existing(11)),
-        Some(&vec![(0xffff, 7, 100)])
+        memory.entity_world.inventories[&actor]
+            .right_hand()
+            .representation_bits(),
+        [0xffff, 7, 100, 0]
     );
     // A failing world write propagates instead of advancing silently.
     memory.entity_world.fail_writes = true;
@@ -1670,6 +1760,11 @@ fn detector_inrange_counts_live_in_range_humans() {
         format!("{error:?}").contains("injected frame-pos failure"),
         "{error:?}"
     );
+    // The failed frame is the first list entry. The reverse scan has
+    // already counted the boundary hit and leaves the PC at INRANGE.
+    let fields = &p.runtime().unwrap().fields;
+    assert_eq!(fields.program_counter(), 1);
+    assert_eq!(fields.floats.as_deref().unwrap(), &[1.0]);
 }
 #[test]
 fn detector_inrange_out_of_range_register_still_advances() {
@@ -1892,32 +1987,6 @@ fn detector_create_and_erase_colls_latch_around_unavailable_collisions() {
 }
 #[test]
 fn detector_waitforuse_parks_and_advances_when_triggered() {
-    // With a live game clock owner (`Memory`), WAITFORUSE emits
-    // `DetectorWaitForUse`, parks the detector in ACTSTATE_INACTIVE on PC 0,
-    // and clears continuation so command blocks yield cleanly.
-    let mut memory = Memory::default();
-    let owner = ActorReferenceId::from_existing(7);
-    let mut p = program(
-        b"commandblock 1\ndetector_waitforuse 4, 0\nend\ncommandblock 0",
-        &mut memory,
-    );
-    p.set_detector_vtable();
-    p.set_owner(Some(owner)).unwrap();
-    p.init_fresh_runtime(&mut memory).unwrap();
-    p.call_owned_process(5, &mut DispatchBudget::new(8).unwrap(), &mut memory)
-        .unwrap();
-    assert_eq!(p.runtime().unwrap().fields.program_counter(), 1);
-    assert!(!p.runtime().unwrap().fields.continuation());
-    assert_eq!(memory.entity_world.act_states.get(&owner), Some(&1));
-    assert!(memory.events.iter().any(|(effect, ..)| {
-        *effect
-            == RuntimeEffect::DetectorWaitForUse {
-                actor: owner,
-                action: 4,
-                in_sector: true,
-            }
-    }));
-
     // When a backend consumes a use trigger (advancing PC in `effect`),
     // WAITFORUSE advances cleanly via DetectorNext to the next instruction.
     struct TriggerBackend {
@@ -1947,16 +2016,64 @@ fn detector_waitforuse_parks_and_advances_when_triggered() {
             Ok(&mut self.world)
         }
     }
-    let mut trigger = TriggerBackend {
-        clock: crate::game_housekeeping::GameClock::default(),
-        world: FakeEntityWorld::default(),
-        triggered: true,
-    };
-    p.call_owned_process(7, &mut DispatchBudget::new(8).unwrap(), &mut trigger)
-        .unwrap();
-    assert_eq!(p.runtime().unwrap().fields.program_counter(), 2);
-    assert_eq!(p.runtime().unwrap().fields.command_time, 7);
-    p.discard_runtime_host().unwrap();
+    for (args, action, second) in [("", 0, 0), (" 5", 5, 0), (" 4, 0", 4, 0), (" 8, 1", 8, 1)] {
+        let mut memory = Memory::default();
+        let owner = ActorReferenceId::from_existing(7);
+        let source =
+            format!("commandblock 1\ndetector_waitforuse{args}\ndim_flt 1\ncommandblock 0");
+        let mut p = program(source.as_bytes(), &mut memory);
+        p.set_detector_vtable();
+        p.set_owner(Some(owner)).unwrap();
+        let progress = p.init_fresh_runtime(&mut memory).unwrap();
+        assert_eq!((progress.accepted, progress.errors), (4, 0));
+        let wait = &p.runtime().unwrap().instructions.active()[1];
+        assert_eq!(wait.opcode, 32);
+        assert_eq!(
+            wait.parameter
+                .as_ref()
+                .unwrap()
+                .remaining_parameter()
+                .unwrap()
+                .values(),
+            &[Some(action), Some(second)]
+        );
+
+        // A second tick without a use trigger still cannot run the next command.
+        for delta in [5, 6] {
+            p.call_owned_process(delta, &mut DispatchBudget::new(8).unwrap(), &mut memory)
+                .unwrap();
+            let fields = &p.runtime().unwrap().fields;
+            assert_eq!(fields.program_counter(), 1);
+            assert!(!fields.continuation());
+            assert!(fields.floats.is_none());
+            assert_eq!(memory.entity_world.act_states.get(&owner), Some(&1));
+        }
+        let expected = RuntimeEffect::DetectorWaitForUse {
+            actor: owner,
+            action,
+            in_sector: second == 0,
+        };
+        assert!(memory.events.iter().any(|event| event.0 == expected));
+
+        let mut trigger = TriggerBackend {
+            clock: crate::game_housekeeping::GameClock::default(),
+            world: FakeEntityWorld::default(),
+            triggered: true,
+        };
+        p.call_owned_process(7, &mut DispatchBudget::new(8).unwrap(), &mut trigger)
+            .unwrap();
+        assert!(!trigger.triggered);
+        assert_eq!(p.runtime().unwrap().fields.program_counter(), 2);
+        assert_eq!(p.runtime().unwrap().fields.command_time, 7);
+        p.call_owned_process(8, &mut DispatchBudget::new(8).unwrap(), &mut trigger)
+            .unwrap();
+        assert_eq!(p.runtime().unwrap().fields.program_counter(), 3);
+        assert_eq!(
+            p.runtime().unwrap().fields.floats.as_deref().unwrap(),
+            &[0.0]
+        );
+        p.discard_runtime_host().unwrap();
+    }
 }
 #[test]
 fn event_use_cb_toggles_top_flag_and_needs_stack() {
@@ -2060,12 +2177,21 @@ fn commands_without_reconstructed_owners_stop_instead_of_advancing() {
     // EMITPARTICLE (113), and HUMAN_CANDIE (352) now emit live RuntimeEffects.
     let mut memory = Memory::default();
     let mut p = program(
-        b"commandblock 1\nloaddifferences \"dif.chg\"\nsoundfade 0,1000,0.0,1.0\nhuman_force_settocar 0,1,0\nemitparticle 42,0\nemitparticle 42,0,5\nhuman_candie 0\ncommandblock 0",
+        b"commandblock 1\nloaddifferences \"dif.chg\"\nsoundfade 0,1000,0.0,1.0\nhuman_force_settocar 0,1,0\nemitparticle 1,42\nemitparticle 1,42,5\nhuman_candie 0\ncommandblock 0",
         &mut memory,
     );
     p.init_fresh_runtime(&mut memory).unwrap();
-    p.call_owned_process(1, &mut DispatchBudget::new(16).unwrap(), &mut memory)
-        .unwrap();
+    let parent = FrameReferenceId::from_existing(17);
+    let fields = &mut p.runtime.as_mut().unwrap().fields;
+    fields.frame_count = 2;
+    fields.frames = Some(Box::new([
+        RuntimeReferenceSlot::Empty,
+        RuntimeReferenceSlot::Reference(parent),
+    ]));
+    // The compact block repeats even an untargeted fade with the same delta.
+    let mut budget = DispatchBudget::new(1007).unwrap();
+    p.call_owned_process(1, &mut budget, &mut memory).unwrap();
+    assert_eq!(budget.remaining(), 0);
     let effects: Vec<RuntimeEffect> = memory.events.iter().map(|e| e.0).collect();
     let mut expected_diff = [0u8; 64];
     expected_diff[..7].copy_from_slice(b"dif.chg");
@@ -2073,27 +2199,32 @@ fn commands_without_reconstructed_owners_stop_instead_of_advancing() {
         path: expected_diff,
         path_len: 7,
     }));
-    assert!(effects.contains(&RuntimeEffect::SoundFade {
+    let fade = RuntimeEffect::Presentation(ScriptPresentationCommand::SoundFade(ScriptSoundFade {
         frame: None,
         duration_ms: 1000,
-        from_bits: 0.0f32.to_bits(),
-        to_bits: 1.0f32.to_bits(),
+        from_vol_bits: 0.0f32.to_bits(),
+        to_vol_bits: 1.0f32.to_bits(),
     }));
-    assert!(effects.contains(&RuntimeEffect::HumanForceSetToCar {
-        human: None,
-        car: None,
-        seat: 0,
-    }));
-    assert!(effects.contains(&RuntimeEffect::EmitParticle {
-        particle_id: 42,
-        target_frame: None,
-        count: -1,
-    }));
-    assert!(effects.contains(&RuntimeEffect::EmitParticle {
-        particle_id: 42,
-        target_frame: None,
-        count: 5,
-    }));
+    assert_eq!(
+        effects.iter().filter(|effect| **effect == fade).count(),
+        1000
+    );
+    assert!(
+        effects.contains(&RuntimeEffect::Vehicle(ScriptVehicleCommand::ForceSeat {
+            human: None,
+            car: None,
+            seat: 0,
+        }))
+    );
+    for result_reg in [-1, 5] {
+        assert!(effects.contains(&RuntimeEffect::Presentation(
+            ScriptPresentationCommand::EmitParticle {
+                parent,
+                effect_index: 42,
+                result_reg,
+            }
+        )));
+    }
     assert!(effects.contains(&RuntimeEffect::HumanCanDie {
         actor: None,
         can_die: false,
@@ -2133,7 +2264,8 @@ fn policemanager_add_and_del_resolve_human_and_car_back_to_front() {
     memory.entity_world.human_cars.insert(human_b, Some(car));
     memory.entity_world.car_speeds.insert(car, 0.0);
     memory.entity_world.non_humans.insert(non_human);
-    // `car` is a live car (`is_car_usable` returns Some(false) when not in non_cars).
+    // The car type resolves even if the condition cannot be read.
+    memory.entity_world.fail_car = Some(car);
 
     let mut p = program(
         b"commandblock 1\npolicemanager_add \"Paulie\"\npolicemanager_del \"PAULIE\"\npolicemanager_add \"Missing\"\ncommandblock 0",
@@ -2187,16 +2319,14 @@ fn mission_flow_commands_emit_effects_and_dispose_parameters() {
     p.call_owned_process(1, &mut DispatchBudget::new(8).unwrap(), &mut memory)
         .unwrap();
     assert_eq!(p.runtime().unwrap().fields.program_counter(), 1);
-    let mut expected_names = [0u8; 64];
-    expected_names[0] = b'a';
-    expected_names[1] = b'b';
-    assert!(memory.events.iter().any(|e| e.0
-        == RuntimeEffect::ChangeMission {
-            names: expected_names,
-            mission_len: 1,
-            entry_len: 1,
-            speed_bits: 1.0f32.to_bits(),
-        }));
+    assert!(memory
+        .events
+        .iter()
+        .any(|e| e.0 == RuntimeEffect::ChangeMission { owner: None }));
+    assert_eq!(
+        memory.change,
+        Some((b"a".to_vec(), b"b".to_vec(), 1.0f32.to_bits()))
+    );
     let report = p.discard_runtime_host().unwrap();
     assert_eq!(report.end_of_mission_allocations, 0);
     assert_eq!(report.change_mission_allocations, 1);
@@ -2387,7 +2517,7 @@ fn act_setstate_and_addweapon_advance_silently_without_resolution() {
         assert_eq!(p.runtime().unwrap().fields.program_counter(), expected);
     }
     assert!(memory.entity_world.act_states.is_empty());
-    assert!(memory.entity_world.weapons.is_empty());
+    assert!(memory.entity_world.inventories.is_empty());
 }
 
 #[test]
@@ -2484,13 +2614,11 @@ fn no_payload_instructions_compile_without_scalar_allocation_and_stop_at_dispatc
     p.discard_runtime_host().unwrap();
 }
 #[test]
-fn compiled_end_keeps_scheduler_preclear_but_never_fakes_end_execution() {
+fn compiled_end_keeps_scheduler_preclear_and_the_ownerless_pc() {
     let mut memory = Memory::default();
     let mut p = program(b"commandblock 1\nend", &mut memory);
     p.init_fresh_runtime(&mut memory).unwrap();
-    // The scheduler stops the loop; END itself stays on its instruction
-    // without advancing and without saved-code/actor effects, so a repeated
-    // call observes the same end instead of running past it.
+    // Without an owner or saved code, a repeated call observes the same END.
     p.call_owned_process(9, &mut DispatchBudget::new(5).unwrap(), &mut memory)
         .unwrap();
     let f = &p.runtime().unwrap().fields;
@@ -2501,6 +2629,27 @@ fn compiled_end_keeps_scheduler_preclear_but_never_fakes_end_execution() {
     p.call_owned_process(9, &mut DispatchBudget::new(5).unwrap(), &mut memory)
         .unwrap();
     assert_eq!(p.runtime().unwrap().fields.program_counter(), 1);
+    assert!(memory.entity_world.act_states.is_empty());
+    p.done_fresh_runtime(&mut memory).unwrap();
+    p.discard_runtime_host().unwrap();
+}
+#[test]
+fn compiled_end_preserves_the_reached_pc_when_parking_the_owner_fails() {
+    let mut memory = Memory::default();
+    let mut p = program(b"commandblock 1\nend\ndim_flt 1", &mut memory);
+    p.set_owner(Some(ActorReferenceId::from_existing(9)))
+        .unwrap();
+    p.init_fresh_runtime(&mut memory).unwrap();
+    memory.entity_world.fail_writes = true;
+    assert!(matches!(
+        p.call_owned_process(9, &mut DispatchBudget::new(5).unwrap(), &mut memory),
+        Err(RuntimeError::Lookup(LookupError::Backend(_)))
+    ));
+    let runtime = p.runtime().unwrap();
+    assert_eq!(runtime.stage, RuntimeStage::ProcessInterrupted);
+    assert_eq!(runtime.fields.program_counter(), 1);
+    assert!(!runtime.fields.continuation());
+    assert!(runtime.fields.floats.is_none());
     p.done_fresh_runtime(&mut memory).unwrap();
     p.discard_runtime_host().unwrap();
 }
@@ -4322,44 +4471,34 @@ fn car_getspeed_scales_mps_to_kmh_and_gates_non_cars() {
 }
 
 #[test]
-fn iscarusable_stores_stub_false_and_gates_non_cars() {
+fn iscarusable_stores_both_results_and_gates_non_cars() {
     use crate::original_program::RuntimeReferenceSlot;
-    // The native body is a STUB returning false; a car stores 0.0.
-    let mut memory = Memory::default();
-    let mut p = program(b"iscarusable 0,0", &mut memory);
-    p.init_fresh_runtime(&mut memory).unwrap();
-    let car = ActorReferenceId::from_existing(11);
-    p.runtime.as_mut().unwrap().fields.actor_count = 1;
-    p.runtime.as_mut().unwrap().fields.actors =
-        Some(vec![RuntimeReferenceSlot::Reference(car)].into_boxed_slice());
-    p.runtime.as_mut().unwrap().fields.float_count = 1;
-    p.runtime.as_mut().unwrap().fields.floats = Some(vec![7.0f32].into_boxed_slice());
-    memory.entity_world.car_speeds.insert(car, 0.0);
-    p.call_owned_process(1, &mut DispatchBudget::new(8).unwrap(), &mut memory)
-        .unwrap();
-    assert_eq!(
-        p.runtime().unwrap().fields.floats.as_ref().unwrap()[0].to_bits(),
-        0.0f32.to_bits()
-    );
-
-    // Resolved non-car leaves the bank untouched (native type gate).
-    let mut memory = Memory::default();
-    let mut p = program(b"iscarusable 0,0", &mut memory);
-    p.init_fresh_runtime(&mut memory).unwrap();
-    let other = ActorReferenceId::from_existing(13);
-    p.runtime.as_mut().unwrap().fields.actor_count = 1;
-    p.runtime.as_mut().unwrap().fields.actors =
-        Some(vec![RuntimeReferenceSlot::Reference(other)].into_boxed_slice());
-    p.runtime.as_mut().unwrap().fields.float_count = 1;
-    p.runtime.as_mut().unwrap().fields.floats = Some(vec![7.0f32].into_boxed_slice());
-    memory.entity_world.non_cars.insert(other);
-    p.call_owned_process(1, &mut DispatchBudget::new(8).unwrap(), &mut memory)
-        .unwrap();
-    assert_eq!(
-        p.runtime().unwrap().fields.floats.as_ref().unwrap()[0].to_bits(),
-        7.0f32.to_bits()
-    );
-    p.discard_runtime_host().unwrap();
+    let actor = ActorReferenceId::from_existing(11);
+    for (usable, expected) in [(Some(false), 0.0_f32), (Some(true), 1.0), (None, 7.0)] {
+        let mut memory = Memory::default();
+        let mut p = program(b"iscarusable 0,0", &mut memory);
+        p.init_fresh_runtime(&mut memory).unwrap();
+        let fields = &mut p.runtime.as_mut().unwrap().fields;
+        fields.actor_count = 1;
+        fields.actors = Some(vec![RuntimeReferenceSlot::Reference(actor)].into_boxed_slice());
+        fields.float_count = 1;
+        fields.floats = Some(vec![7.0_f32].into_boxed_slice());
+        if let Some(condition) = usable {
+            memory.entity_world.car_speeds.insert(actor, 0.0);
+            if condition {
+                memory.entity_world.usable_cars.insert(actor);
+            }
+        } else {
+            memory.entity_world.non_cars.insert(actor);
+        }
+        p.call_owned_process(1, &mut DispatchBudget::new(8).unwrap(), &mut memory)
+            .unwrap();
+        assert_eq!(
+            p.runtime().unwrap().fields.floats.as_ref().unwrap()[0].to_bits(),
+            expected.to_bits()
+        );
+        p.discard_runtime_host().unwrap();
+    }
 }
 
 #[test]
@@ -4945,7 +5084,14 @@ fn human_set8slot_emits_effect_for_human_and_skips_non_human() {
     let mut memory = Memory::default();
     let human = ActorReferenceId::from_existing(51);
     let non_human = ActorReferenceId::from_existing(52);
-    memory.entity_world.human_cars.insert(human, None);
+    memory.entity_world.add_inventory(human, 9);
+    let item = crate::inventory_system::GameItem::new(9, 7, 14);
+    memory
+        .entity_world
+        .inventories
+        .get_mut(&human)
+        .unwrap()
+        .set_right_hand(item);
     memory.entity_world.non_humans.insert(non_human);
 
     let source = b"commandblock 1\nhuman_set8slot 0, 1\nhuman_set8slot 0, 0\nhuman_set8slot 1, 1\nhuman_set8slot 9, 1\nhuman_holster 0\nhuman_holster 1\ncommandblock 0";
@@ -4968,12 +5114,7 @@ fn human_set8slot_emits_effect_for_human_and_skips_non_human() {
         .events
         .iter()
         .map(|e| e.0)
-        .filter(|e| {
-            matches!(
-                e,
-                RuntimeEffect::HumanSet8Slot { .. } | RuntimeEffect::HumanHolster(_)
-            )
-        })
+        .filter(|e| matches!(e, RuntimeEffect::HumanSet8Slot { .. }))
         .collect();
     assert_eq!(
         slot_effects,
@@ -4986,9 +5127,12 @@ fn human_set8slot_emits_effect_for_human_and_skips_non_human() {
                 human: 51,
                 enabled: false,
             },
-            RuntimeEffect::HumanHolster(51),
         ]
     );
+    let inventory = &memory.entity_world.inventories[&human];
+    assert!(!inventory.can_have_big_weapon());
+    assert_eq!(inventory.right_hand().item_id(), 0);
+    assert_eq!(inventory.pockets()[0], item);
     p.discard_runtime_host().unwrap();
 }
 
@@ -5034,6 +5178,76 @@ fn racing_mission6_init_emits_quad_effect() {
 }
 
 #[test]
+fn particle_level_is_checked_before_reading_the_frame_but_the_smoke_bomb_still_needs_it() {
+    let mut memory = Memory {
+        particles: Some(crate::mission_options::OPTION_LOW),
+        ..Default::default()
+    };
+    let mut p = program(
+        b"commandblock 1\nemitparticle 0,1\nemitparticle 0,90\ncommandblock 0",
+        &mut memory,
+    );
+    p.init_fresh_runtime(&mut memory).unwrap();
+    let fields = &mut p.runtime.as_mut().unwrap().fields;
+    fields.frame_count = 1;
+    fields.frames = Some(Box::new([RuntimeReferenceSlot::Uninitialized]));
+    // Exclude the source compiler's allocations and parameter conversions.
+    memory.events.clear();
+    let error = p
+        .call_owned_process(16, &mut DispatchBudget::new(32).unwrap(), &mut memory)
+        .unwrap_err();
+    assert!(format!("{error:?}").contains("uninitialized"), "{error:?}");
+    assert_eq!(p.runtime().unwrap().fields.program_counter(), 2);
+    assert!(memory.events.is_empty(), "{:?}", memory.events);
+    p.discard_runtime_host().unwrap();
+}
+
+#[test]
+fn frame_commands_stop_at_an_uninitialized_operand_instead_of_using_an_empty_slot() {
+    for instruction in [
+        "frm_linkto 0,1",
+        "frm_linkto 1,0",
+        "frm_seton 1,0",
+        "frm_setpos 1,0",
+        "setcompass 1",
+        "model_playanim 1,\"wave.5ds\"",
+        "model_stopanim 1",
+    ] {
+        let mut memory = Memory::default();
+        let source = format!("commandblock 1\n{instruction}\nsetmissionnumber 7\ncommandblock 0");
+        let mut p = program(source.as_bytes(), &mut memory);
+        p.init_fresh_runtime(&mut memory).unwrap();
+        let fields = &mut p.runtime.as_mut().unwrap().fields;
+        fields.frame_count = 2;
+        fields.frames = Some(Box::new([
+            RuntimeReferenceSlot::Reference(FrameReferenceId::from_existing(88)),
+            RuntimeReferenceSlot::Uninitialized,
+        ]));
+        let error = p
+            .call_owned_process(16, &mut DispatchBudget::new(32).unwrap(), &mut memory)
+            .unwrap_err();
+        let command = instruction
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_ascii_uppercase();
+        let reason = format!("{error:?}");
+        assert!(
+            reason.contains(&format!("{command} frame register 1")),
+            "{reason}"
+        );
+        assert!(reason.contains("uninitialized"), "{reason}");
+        assert_eq!(p.runtime().unwrap().fields.program_counter(), 1);
+        assert!(memory.entity_world.frame_switches.is_empty());
+        assert!(!memory
+            .events
+            .iter()
+            .any(|e| e.0 == RuntimeEffect::SetMissionNumber(7)));
+        p.discard_runtime_host().unwrap();
+    }
+}
+
+#[test]
 fn model_playanim_decodes_and_emits_effect() {
     let mut memory = Memory::default();
     let frame = FrameReferenceId::from_existing(88);
@@ -5051,45 +5265,53 @@ fn model_playanim_decodes_and_emits_effect() {
     let anim = b"flag_wave.5ds";
     expected_name[..anim.len()].copy_from_slice(anim);
     let effects: Vec<RuntimeEffect> = memory.events.iter().map(|e| e.0).collect();
-    assert!(effects.contains(&RuntimeEffect::ModelPlayAnim {
-        frame_identity: frame.identity(),
-        name: expected_name,
-        name_len: anim.len() as u8,
-    }));
+    assert!(effects.contains(&RuntimeEffect::Presentation(
+        ScriptPresentationCommand::ModelPlayAnim(frame)
+    )));
+    let instruction = &p.runtime().unwrap().instructions.active()[1];
+    assert!(matches!(
+        instruction.parameter.as_ref().and_then(InstructionParameter::extended_parameter),
+        Some(ExtendedParameter::ModelPlayAnim { register: 0, name, name_len })
+            if *name == expected_name && *name_len as usize == anim.len()
+    ));
     p.discard_runtime_host().unwrap();
 }
 
 #[test]
-fn enemy_playanim_simple_in_word1_preserves_flt0_and_sets_simple() {
-    let mut memory = Memory::default();
+fn enemy_playanim_decodes_register_before_simple_and_preserves_the_full_name() {
     let owner = ActorReferenceId::from_existing(91);
-    memory.entity_world.states.insert(
-        owner,
-        EntityProcessState {
-            process_flags: 0,
-            visibility_bits: 0,
-            shut_up: 0,
-        },
-    );
-    let source = b"commandblock 1\ndim_flt 2\nlet flt[0] = 7.5\nenemy_playanim \"walk.i3d\", SIMPLE\ncommandblock 0";
-    let mut p = program(source, &mut memory);
-    p.set_entity_vtable();
-    p.set_owner(Some(owner)).unwrap();
-    p.init_fresh_runtime(&mut memory).unwrap();
-    p.call_owned_process(16, &mut DispatchBudget::new(32).unwrap(), &mut memory)
-        .unwrap();
-    let floats = p.runtime().unwrap().fields.floats.as_deref().unwrap();
-    assert_eq!(floats[0], 7.5);
-    let mut expected_name = [0u8; 56];
-    expected_name[..8].copy_from_slice(b"walk.i3d");
-    let effects: Vec<RuntimeEffect> = memory.events.iter().map(|e| e.0).collect();
-    assert!(effects.contains(&RuntimeEffect::EntityPlayAnim {
-        actor: owner,
-        name: expected_name,
-        name_len: 8,
-        simple: true,
-    }));
-    p.discard_runtime_host().unwrap();
+    let long = "x".repeat(55) + ".i3d";
+    for (args, name, register, simple) in [
+        ("\"walk.i3d\", SIMPLE", "walk.i3d", 0, false),
+        ("\"sit down.i3d\", -1, SiMpLe", "sit down.i3d", -1, true),
+        ("unquoted, 1", "unknown", 1, false),
+        (&format!("\"{long}\"")[..], &long[..], -1, false),
+    ] {
+        let mut memory = Memory::default();
+        memory.entity_world.states.insert(
+            owner,
+            EntityProcessState {
+                process_flags: 0x10,
+                visibility_bits: 0,
+                shut_up: 0,
+            },
+        );
+        let source = format!("commandblock 1\ndim_flt 2\nenemy_playanim {args}\ncommandblock 0");
+        let mut p = program(source.as_bytes(), &mut memory);
+        p.set_entity_vtable();
+        p.set_owner(Some(owner)).unwrap();
+        p.init_fresh_runtime(&mut memory).unwrap();
+        p.call_owned_process(16, &mut DispatchBudget::new(32).unwrap(), &mut memory)
+            .unwrap();
+        assert_eq!(
+            memory.entity_clips,
+            [(name.as_bytes().to_vec(), register, simple)]
+        );
+        assert!(memory.events.iter().any(|e| e.0
+            == RuntimeEffect::Presentation(ScriptPresentationCommand::EntityPlayAnim(owner))));
+        assert_eq!(memory.entity_world.states[&owner].process_flags, 0x12);
+        p.discard_runtime_host().unwrap();
+    }
 }
 
 #[test]
@@ -5172,6 +5394,9 @@ fn enemy_move_to_car_and_group_opcodes_honor_indexed_regs_and_reject_bogus_token
     let actor0 = ActorReferenceId::from_existing(97);
     let actor1 = ActorReferenceId::from_existing(98);
     let actor2 = ActorReferenceId::from_existing(99);
+    // The approach controller now asks the world whether this generic group
+    // member has a car owner before admitting an actual movement order.
+    memory.entity_world.non_cars.insert(actor2);
     memory.entity_world.states.insert(
         owner,
         EntityProcessState {
@@ -5256,7 +5481,7 @@ fn enemy_move_to_car_and_group_opcodes_honor_indexed_regs_and_reject_bogus_token
 }
 
 #[test]
-fn human_canaddweapon_zeroes_float_reg_for_invalid_or_non_human_actor() {
+fn human_canaddweapon_preserves_float_reg_for_invalid_or_non_human_actor() {
     let mut memory = Memory::default();
     let non_human = ActorReferenceId::from_existing(95);
     memory.entity_world.non_humans.insert(non_human);
@@ -5271,9 +5496,36 @@ fn human_canaddweapon_zeroes_float_reg_for_invalid_or_non_human_actor() {
     p.call_owned_process(16, &mut DispatchBudget::new(32).unwrap(), &mut memory)
         .unwrap();
     let floats = p.runtime().unwrap().fields.floats.as_deref().unwrap();
-    assert_eq!(floats, &[0.0, 0.0]);
+    assert_eq!(floats, &[9.0, 8.0]);
     p.discard_runtime_host().unwrap();
 }
+
+#[path = "program_extended_parameters_tests.rs"]
+mod extended_parameters_tests;
+
+#[path = "program_runtime/inventory_tests.rs"]
+mod inventory_tests;
+
+#[path = "program_runtime/garage_tests.rs"]
+mod garage_tests;
+
+#[path = "program_runtime/gun_shop_tests.rs"]
+mod gun_shop_tests;
+
+#[path = "program_runtime/presentation_tests.rs"]
+mod presentation_tests;
+
+#[path = "program_runtime/vehicle_tests.rs"]
+mod vehicle_tests;
+
+#[path = "program_runtime/placement_tests.rs"]
+mod placement_tests;
+
+#[path = "program_runtime/action_tests.rs"]
+mod action_tests;
+
+#[path = "program_runtime/control_event_tests.rs"]
+mod control_events;
 
 #[path = "program_flow_register_guards_tests.rs"]
 mod flow_register_guards_tests;

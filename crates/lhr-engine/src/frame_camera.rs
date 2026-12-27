@@ -45,11 +45,21 @@ pub struct CameraCreateFailure<E> {
     pub camera: Option<CameraKey>,
     pub error: CameraCreateError<E>,
 }
+// Host ownership stamps, separate from the native projection update count.
+// A later camera lock or FOV command can write the same values. Only
+// successful range writes count (mafia-re 2a0d9f5 ls3df/I3D/frames/I3d_camera.cpp:161-197).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CameraWrites {
+    pub(crate) pose: u64,
+    pub(crate) fov: u64,
+    pub(crate) range: u64,
+}
 #[derive(Debug)]
 pub struct CameraFrame {
     pub key: CameraKey,
     pub scene: Option<SceneKey>,
     pub sector: Option<SectorKey>,
+    pub(crate) writes: CameraWrites,
     words: [Option<u32>; CAMERA_WORDS],
     projection_complete: bool,
     constructor_complete: bool,
@@ -198,6 +208,7 @@ impl CameraFrame {
             key,
             scene: None,
             sector: None,
+            writes: CameraWrites::default(),
             words: [None; CAMERA_WORDS],
             projection_complete: false,
             constructor_complete: false,
@@ -530,7 +541,11 @@ impl ModelArena {
                 f32::from_bits(0x40490fdb)
             };
         }
-        self.camera_mut(key)?.put(offset, value);
+        let camera = self.camera_mut(key)?;
+        camera.put(offset, value);
+        if offset == 0x140 {
+            camera.writes.fov = camera.writes.fov.wrapping_add(1);
+        }
         if u32::from(self.camera(key)?.orthographic) == 0 {
             self.camera_update_projection(key)?;
         }
@@ -572,6 +587,9 @@ impl ModelArena {
         // through FLD/FSTP. Far is copied directly with MOV.
         camera.put(offset, quiet_fld_fstp_single(near));
         camera.put(offset + 4, far);
+        if offset == 0x144 {
+            camera.writes.range = camera.writes.range.wrapping_add(1);
+        }
         self.camera_update_projection(key)
     }
     pub fn camera_set_orthographic(
@@ -624,6 +642,8 @@ impl ModelArena {
         self.require_camera_ready(key)?;
         self.camera(key)?;
         self.graph.assign_position(key.frame(), value)?;
+        let camera = self.camera_mut(key)?;
+        camera.writes.pose = camera.writes.pose.wrapping_add(1);
         Ok(())
     }
     pub fn camera_set_direction(
@@ -637,6 +657,8 @@ impl ModelArena {
         let rotation = SQuat::try_make_frame_direction(direction, roll)
             .map_err(|_| CameraError::NumericUnavailable("frame SetDir"))?;
         self.graph.apply_evaluated_rotation(key.frame(), rotation)?;
+        let camera = self.camera_mut(key)?;
+        camera.writes.pose = camera.writes.pose.wrapping_add(1);
         Ok(())
     }
     pub fn scene_active_camera(&self, scene: SceneKey) -> Result<Option<CameraKey>, ModelError> {

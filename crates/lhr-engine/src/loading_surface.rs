@@ -45,15 +45,17 @@ impl<'window> LoadingSwapchain<'window> {
         self.configure_using(&self.device, config)
     }
 
-    /// Replace the configured device only after its configuration succeeds.
+    /// Validate the device before changing the presentation format. On DX12
+    /// switching devices on a live surface can succeed at configure time and
+    /// lose the device on the first present. Create fresh render resources on
+    /// the original device for scene and menu changes.
     pub fn configure_for_device(
-        &mut self,
+        &self,
         device: &wgpu::Device,
         config: &wgpu::SurfaceConfiguration,
     ) -> Result<(), String> {
-        self.configure_using(device, config)?;
-        self.device = device.clone();
-        Ok(())
+        self.require_device(device)?;
+        self.configure(config)
     }
 
     pub fn supports_format(&self, adapter: &wgpu::Adapter, format: wgpu::TextureFormat) -> bool {

@@ -27,9 +27,18 @@ pub struct FreerideProfile {
     pub freeride_enabled: u32,
     /// `G_LoadSaveClass::race_cars`, the unlocked race-car bitmask.
     pub race_cars: u32,
+    /// Free Ride car groups unlocked through FREERIDE_ENABLECAR.
+    pub freeride_cars: u32,
 }
 
 impl FreerideProfile {
+    /// mafia-re 2a0d9f5 game/ui/g_loadsave.cpp:189-199 (AllDefault).
+    pub const NEW_PROFILE: Self = Self {
+        freeride_enabled: 0,
+        race_cars: 1,
+        freeride_cars: 0,
+    };
+
     pub(crate) fn freeride_setup_from_script(
         &self,
         selection: &FreerideState,
@@ -49,19 +58,12 @@ impl FreerideProfile {
         *steal_cars = self.race_cars;
     }
 
-    /// The two profile words left by `G_LoadSaveClass::Init` (GAME 0x604ee0)
-    /// on a confirmed fresh installation. The Init head clears both words;
-    /// `AllDefault` (GAME 0x6051e0) leaves `freeride_enabled = 0` and
-    /// `race_cars = 1`. This is not the full `AllDefault` or `ProfileLoad`.
+    /// Settings for a fresh installation. Reading an existing file requires
+    /// the actual profile header, not just an indication of its presence.
     pub fn after_load_save_init(intake: ProfileFileIntake) -> Result<Self, &'static str> {
         match intake {
-            ProfileFileIntake::NoProfileFile => Ok(Self {
-                freeride_enabled: 0,
-                race_cars: 1,
-            }),
-            ProfileFileIntake::ProfileFilePresent => Err(
-                "G_LoadSaveClass::ProfileLoad (GAME 0x6057f0) reads an existing savegame\\mafiaNNN.sav through G_Stream, which has no owner",
-            ),
+            ProfileFileIntake::NoProfileFile => Ok(Self::NEW_PROFILE),
+            ProfileFileIntake::ProfileFilePresent => Err(PROFILE_CONTENTS_REQUIRED),
         }
     }
 }
@@ -86,6 +88,7 @@ impl ProfileState {
         self.init_flag = true;
         self.freeride_profile.race_cars = 0;
         self.freeride_profile.freeride_enabled = 0;
+        self.freeride_profile.freeride_cars = 0;
         self.unknown_9c = 0;
         progress.last_stolen = None;
     }
@@ -461,6 +464,7 @@ mod tests {
             freeride_profile: FreerideProfile {
                 freeride_enabled: 0xa5a5_a5a5,
                 race_cars: 0xa5a5_a5a5,
+                freeride_cars: 0xa5a5_a5a5,
             },
             unknown_9c: 0xa5a5_a5a5,
             camera_setting: 7,
@@ -502,6 +506,7 @@ mod tests {
             FreerideProfile {
                 freeride_enabled: 0,
                 race_cars: 0,
+                freeride_cars: 0,
             }
         );
         assert_eq!(
@@ -509,6 +514,7 @@ mod tests {
             Ok(FreerideProfile {
                 freeride_enabled: 0,
                 race_cars: 1,
+                freeride_cars: 0,
             })
         );
     }
@@ -1159,14 +1165,17 @@ pub fn garage_results_diff(garage: &LoadSaveGarage) -> GarageResultsDiff {
 /// sets bit 0, as in the original fall-through. Verified: `.text` entry
 /// compares the parameter against `'A'` first.
 pub fn enable_steal(steal_cars: &mut u32, c: u8) {
-    let mut bit = 0;
-    if c.is_ascii_uppercase() {
-        bit = c - b'A';
-    }
-    if c.is_ascii_lowercase() {
-        bit = c - b'a';
-    }
-    *steal_cars |= 1 << bit;
+    *steal_cars |= car_permission_bit(c);
+}
+
+/// mafia-re 2a0d9f5 game/ui/g_loadsave.cpp:3683-3693,3712-3720.
+/// The campaign and Free Ride use separate words but the same fallback bit.
+pub(crate) fn car_permission_bit(letter: u8) -> u32 {
+    let index = match letter.to_ascii_uppercase() {
+        c @ b'A'..=b'Z' => c - b'A',
+        _ => 0,
+    };
+    1 << index
 }
 
 /// FUNCTION: GAME RVA 0x20df60, VA 0x60df60 (mafia-re pin 113b5b6,
@@ -1317,15 +1326,16 @@ pub enum ProfileFileIntake {
     /// fails, `load_failed` stays set and `AllDefault` supplies the
     /// profile defaults (a fresh installation).
     NoProfileFile,
-    /// A profile file exists; its stored values would come from the G_Stream
-    /// read, which has no owner yet.
+    /// The caller has seen the profile file but has supplied no contents.
     ProfileFilePresent,
 }
 
+const PROFILE_CONTENTS_REQUIRED: &str =
+    "G_LoadSaveClass::ProfileLoad (GAME 0x6057f0) requires the existing profile's file contents";
+
 /// The represented options `G_LoadSaveClass::Init` leaves for a new game,
-/// from the profile intake. A present profile file is refused: its
-/// G_Stream decode (`ProfileLoad`, GAME 0x6057f0) is unported, and
-/// defaults are never substituted for its bytes. This descriptive helper
+/// from the profile intake. Existing profiles require the file contents.
+/// The presence flag alone cannot supply options. This descriptive helper
 /// receives no function credit (`AllDefault`/`DefaultSettings` write many
 /// unrepresented options).
 pub fn profile_settings_after_load_save_init(
@@ -1336,9 +1346,7 @@ pub fn profile_settings_after_load_save_init(
         ProfileFileIntake::NoProfileFile => Ok(ProfileSettings {
             speedometer_mph: true,
         }),
-        ProfileFileIntake::ProfileFilePresent => Err(
-            "G_LoadSaveClass::ProfileLoad (GAME 0x6057f0) reads an existing savegame\\mafiaNNN.sav through G_Stream, which has no owner",
-        ),
+        ProfileFileIntake::ProfileFilePresent => Err(PROFILE_CONTENTS_REQUIRED),
     }
 }
 

@@ -1311,7 +1311,7 @@ impl App {
                 .meshes
                 .push(menu::quad(self.ui.as_ref().unwrap().pixels()));
         }
-        // Stage the device, target format and lighting before touching active
+        // Stage the scene, target format and lighting before touching active
         // owners. Unsupported source content leaves the current view usable.
         let prepared = (|| -> Result<_, String> {
             let adapter = self.adapter.as_ref().ok_or("Graphics adapter absent")?;
@@ -1333,12 +1333,12 @@ impl App {
             } else if canonical.is_some() || car.is_some() {
                 return Err("Canonical Scene requires an unorm presentation target".into());
             }
-            let mut renderer = pollster::block_on(Renderer::with_adapter(
-                adapter,
-                &scene,
-                config.format,
-                candidate.linear,
-            ))?;
+            let gpu = self
+                .renderer
+                .as_ref()
+                .ok_or("Graphics device absent")?
+                .render_device();
+            let mut renderer = Renderer::with_device(gpu, &scene, config.format, candidate.linear)?;
             if let Some(owner) = &canonical {
                 owner.upload_lighting(&mut renderer)?;
             }
@@ -3579,92 +3579,25 @@ impl lhr_engine::load_save_ui::LoadSaveHost for DiskLoadSaveHost<'_> {
     fn actor_game_done_and_release(&mut self, _car_id: lhr_engine::load_save_ui::ActorId) {}
 }
 
-/// Write an authentic encrypted Mafia 1 `savegame/mafiaNNN.sav` binary profile
-/// header via [`lhr_engine::load_save_ui::GStream`] (`STREAM_KEY1`/`STREAM_KEY2`).
+/// Selecting an existing profile leaves its unlocks and native settings intact.
 fn write_native_profile_sav(
     base_dir: &std::path::Path,
     profile_number: u32,
     profile_name: &str,
 ) -> Result<PathBuf, String> {
-    use lhr_engine::load_save_ui::{
-        GStream, ProfileFileHead, FREERIDE_EXTREME, PROFILE_MAGIC, PROFILE_NAME_LENGTH,
-        PROFILE_VERSION,
-    };
-
-    let trimmed = profile_name.trim();
-    if trimmed.is_empty() {
+    if profile_name.trim().is_empty() {
         return Err("Profile name must not be empty".into());
     }
-    let mut head = ProfileFileHead {
-        magic: PROFILE_MAGIC,
-        version: PROFILE_VERSION,
-        number: profile_number,
-        unknown_c: 0,
-        name: [0u8; 0x34],
-        freeride_enabled: FREERIDE_EXTREME,
-        freeride_cars: 0xffff_ffff,
-        unknown_4c: 0,
-        race_cars: 0xffff_ffff,
-    };
-    let raw = trimmed.as_bytes();
-    let copy_len = raw.len().min(PROFILE_NAME_LENGTH);
-    head.name[..copy_len].copy_from_slice(&raw[..copy_len]);
-    head.name[copy_len] = 0;
-
-    let rel_path = format!("savegame/mafia{profile_number:03}.sav");
-    let mut host = DiskLoadSaveHost {
-        base_dir,
-        text_db: None,
-    };
-    let mut stream = GStream::new();
-    stream.set_params(PROFILE_MAGIC, true, false);
-    if !stream.open_write() {
-        return Err("Failed to initialize encrypted GStream for profile save".into());
-    }
-    stream.write_adr(&head.to_bytes());
-    stream.close_write(&mut host, &rel_path);
-    let full = base_dir.join(&rel_path);
-    if !full.exists() {
-        return Err(format!(
-            "Failed to persist native profile {}",
-            full.display()
-        ));
-    }
-    Ok(full)
+    lhr_engine::binary_savegame::profile::ensure_profile(base_dir, profile_number, profile_name)
 }
 
-/// Read and decrypt an authentic Mafia 1 `savegame/mafiaNNN.sav` binary profile
-/// header via [`lhr_engine::load_save_ui::GStream`].
 fn read_native_profile_sav(
     base_dir: &std::path::Path,
     profile_number: u32,
 ) -> Option<lhr_engine::load_save_ui::ProfileFileHead> {
-    use lhr_engine::load_save_ui::{
-        GStream, ProfileFileHead, PROFILE_HEAD_BYTES, PROFILE_MAGIC, PROFILE_VERSION,
-    };
-
-    let rel_path = format!("savegame/mafia{profile_number:03}.sav");
-    let host = DiskLoadSaveHost {
-        base_dir,
-        text_db: None,
-    };
-    let mut stream = GStream::new();
-    stream.set_params(PROFILE_MAGIC, true, false);
-    if !stream.open_read(&host, &rel_path) {
-        return None;
-    }
-    let mut buf = [0u8; PROFILE_HEAD_BYTES];
-    let read_len = stream.read_adr(&mut buf);
-    stream.close();
-    if read_len != PROFILE_HEAD_BYTES {
-        return None;
-    }
-    let mut head = ProfileFileHead::from_bytes(&buf)?;
-    if head.magic != PROFILE_MAGIC || head.version != PROFILE_VERSION {
-        return None;
-    }
-    head.number = profile_number;
-    Some(head)
+    lhr_engine::binary_savegame::profile::read_profile_head(base_dir, profile_number)
+        .ok()
+        .flatten()
 }
 
 /// Discover all valid encrypted `savegame/mafiaNNN.sav` profiles in `base_dir`.
@@ -3938,7 +3871,7 @@ impl ProfileSelectState {
         }
         let name = format!("Mafián {}", number + 1);
         let _ = write_native_profile_sav(save_dir, number, &name)?;
-        let _ = live_gameplay_host::save_active_profile(save_dir, number, &name);
+        live_gameplay_host::save_active_profile(save_dir, number, &name)?;
         self.profiles.push((number, name.clone()));
         self.selected_index = self.profiles.len().saturating_sub(1);
         self.active_profile_number = number;
@@ -3952,7 +3885,7 @@ impl ProfileSelectState {
         }
         let (number, name) = self.profiles[self.selected_index].clone();
         let _ = write_native_profile_sav(save_dir, number, &name)?;
-        let _ = live_gameplay_host::save_active_profile(save_dir, number, &name);
+        live_gameplay_host::save_active_profile(save_dir, number, &name)?;
         self.active_profile_number = number;
         self.active_profile_name = name.clone();
         Ok((number, name))
@@ -4398,54 +4331,40 @@ impl MainShellApp {
     }
 
     fn load_saved_game_slot_1(&mut self, event_loop: &ActiveEventLoop) {
+        use lhr_engine::binary_savegame::gameplay::{load_slot_one, GameplaySave};
         let save_dir = lhr_engine::save_profile::default_save_dir();
-        let binary_exists =
-            lhr_engine::binary_savegame::binary_slot_path(&save_dir, self.active_profile_number, 0)
-                .is_ok_and(|path| path.exists());
-        if binary_exists {
-            match lhr_engine::binary_savegame::load_binary_slot(
-                &save_dir,
-                self.active_profile_number,
-                0,
-            ) {
-                Ok(snapshot) => {
-                    println!(
-                        "Loaded binary savegame slot 0 (profile {}): mission='{}' hp={}/{} cash=${} police_tier={}",
-                        self.active_profile_number,
-                        snapshot.mission_name,
-                        snapshot.player.health,
-                        snapshot.player.max_health,
-                        snapshot.cash_usd,
-                        snapshot.police_tier,
-                    );
-                    let launch = if snapshot.championship_active
-                        || snapshot.mission_name.eq_ignore_ascii_case("championship")
-                    {
-                        MenuGameplayLaunch::RacingChampionship
-                    } else {
-                        MenuGameplayLaunch::CustomMission(snapshot.mission_name.clone())
-                    };
-                    self.start_live_gameplay_with_binary_save(event_loop, launch, Some(snapshot));
-                    return;
-                }
-                Err(error) => {
-                    eprintln!(
-                        "Nepodařilo se načíst binární uloženou hru (mafia{:03}.000): {error}; zůstávám v hlavním menu",
-                        self.active_profile_number
-                    );
-                    return;
-                }
+        match load_slot_one(
+            &save_dir,
+            self.active_profile_number,
+            &self.active_profile_name,
+        ) {
+            Ok(Some(GameplaySave::Binary(snapshot))) => {
+                println!(
+                    "Loaded binary savegame slot 0 (profile {}): mission='{}' hp={}/{} cash=${} police_tier={}",
+                    self.active_profile_number,
+                    snapshot.mission_name,
+                    snapshot.player.health,
+                    snapshot.player.max_health,
+                    snapshot.cash_usd,
+                    snapshot.police_tier,
+                );
+                let launch = if snapshot.restores_championship() {
+                    MenuGameplayLaunch::RacingChampionship
+                } else {
+                    MenuGameplayLaunch::CustomMission(snapshot.mission_name.clone())
+                };
+                self.start_live_gameplay_with_state(event_loop, launch, Some(*snapshot), None);
             }
-        }
-        match lhr_engine::save_profile::load_slot(&save_dir, 1) {
-            Ok(Some(profile)) => {
+            Ok(Some(GameplaySave::Text(profile))) => {
                 println!("Loaded saved profile: {}", profile.summary_label());
                 self.start_live_gameplay(
                     event_loop,
                     MenuGameplayLaunch::CustomMission(profile.mission_name.clone()),
                 );
                 if let Some(controller) = self.state.active_mut() {
-                    controller.apply_saved_profile(&profile);
+                    if let Err(error) = controller.apply_saved_profile(&profile) {
+                        eprintln!("Nepodařilo se obnovit uloženou hru: {error}");
+                    }
                 }
             }
             Ok(None) => {
@@ -4463,14 +4382,15 @@ impl MainShellApp {
     }
 
     fn start_live_gameplay(&mut self, event_loop: &ActiveEventLoop, launch: MenuGameplayLaunch) {
-        self.start_live_gameplay_with_binary_save(event_loop, launch, None);
+        self.start_live_gameplay_with_state(event_loop, launch, None, None);
     }
 
-    fn start_live_gameplay_with_binary_save(
+    fn start_live_gameplay_with_state(
         &mut self,
         event_loop: &ActiveEventLoop,
         launch: MenuGameplayLaunch,
         pending_binary_save: Option<lhr_engine::binary_savegame::BinarySaveSnapshot>,
+        incoming_change: Option<live_gameplay_host::CampaignArrival>,
     ) {
         let launch = launch.resolved_with_freeride_preset(self.freeride_preset_index);
         let Some(root) = self.app.options.root.clone() else {
@@ -4488,9 +4408,13 @@ impl MainShellApp {
                 ));
             }
         }
-        if let Some(menu_renderer) = &self.app.renderer {
-            menu_renderer.device.poll(wgpu::Maintain::Wait);
-        }
+        let Some(menu_renderer) = &self.app.renderer else {
+            self.app
+                .fail(event_loop, "Menu graphics device unavailable");
+            return;
+        };
+        menu_renderer.device.poll(wgpu::Maintain::Wait);
+        let gpu = menu_renderer.render_device();
         let Some(window) = self.app.window.as_ref() else {
             self.app.fail(event_loop, "Menu window unavailable");
             return;
@@ -4510,6 +4434,7 @@ impl MainShellApp {
         gameplay_config.active_profile_number = self.active_profile_number;
         gameplay_config.active_profile_name = self.active_profile_name.clone();
         gameplay_config.pending_binary_save = pending_binary_save;
+        gameplay_config.incoming_change = incoming_change;
         let Some(adapter) = self.app.adapter.as_ref() else {
             self.app.fail(event_loop, "Graphics adapter unavailable");
             return;
@@ -4529,6 +4454,7 @@ impl MainShellApp {
             live_gameplay_host::LiveGameplaySessionController::start_on_swapchain(
                 gameplay_config,
                 adapter,
+                gpu,
                 swapchain,
                 surface_config,
             )
@@ -4572,6 +4498,10 @@ impl MainShellApp {
     }
 
     fn restart_live_gameplay(&mut self, event_loop: &ActiveEventLoop) {
+        let incoming = self
+            .state
+            .active()
+            .and_then(|session| session.initial_mission_change());
         let Some(relaunch) = self.active_launch.clone() else {
             self.return_to_main_menu(event_loop);
             return;
@@ -4596,10 +4526,22 @@ impl MainShellApp {
             }
         }
         self.active_launch = None;
-        self.start_live_gameplay(event_loop, relaunch);
+        self.start_live_gameplay_with_state(event_loop, relaunch, None, incoming);
     }
 
     fn transition_to_next_mission(&mut self, event_loop: &ActiveEventLoop, next_scene: String) {
+        let incoming = match self
+            .state
+            .active()
+            .map(|session| session.campaign_arrival())
+            .transpose()
+        {
+            Ok(arrival) => arrival,
+            Err(error) => {
+                self.app.fail(event_loop, &error);
+                return;
+            }
+        };
         match self
             .state
             .teardown_to_menu(live_gameplay_host::LiveGameplaySessionController::shutdown)
@@ -4621,7 +4563,12 @@ impl MainShellApp {
             }
         }
         self.active_launch = None;
-        self.start_live_gameplay(event_loop, MenuGameplayLaunch::CustomMission(next_scene));
+        self.start_live_gameplay_with_state(
+            event_loop,
+            MenuGameplayLaunch::CustomMission(next_scene),
+            None,
+            incoming,
+        );
     }
 
     fn return_to_main_menu(&mut self, event_loop: &ActiveEventLoop) {
@@ -4814,13 +4761,24 @@ impl ApplicationHandler for MainShellApp {
                         self.app.swapchain.as_ref(),
                     ) {
                         (Some(controller), Some(window), Some(swapchain)) => {
-                            controller.step_and_render(window, swapchain)
+                            controller.step_and_render(window, swapchain).map(|()| {
+                                controller
+                                    .pending_mission_change()
+                                    .map(|change| change.target().to_owned())
+                            })
                         }
-                        _ => Ok(()),
+                        _ => Ok(None),
                     };
-                    if let Err(error) = result {
-                        self.teardown_live_gameplay_for_exit();
-                        self.app.fail(event_loop, &error);
+                    match result {
+                        Ok(Some(target)) => self.transition_to_next_mission(event_loop, target),
+                        Ok(None) if self.state.active().is_some_and(|c| c.campaign_finished()) => {
+                            self.return_to_main_menu(event_loop);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            self.teardown_live_gameplay_for_exit();
+                            self.app.fail(event_loop, &error);
+                        }
                     }
                 }
                 _ => {}

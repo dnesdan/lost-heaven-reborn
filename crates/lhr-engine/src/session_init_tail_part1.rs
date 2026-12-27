@@ -277,6 +277,15 @@ impl MissionLoadSession {
         {
             return Err("ActorLists requires completed ActorsGameInit".into());
         }
+        self.rebuild_actor_lists_from_mission()
+    }
+
+    // OpenBin appends each initialized actor in stream order. GameInit runs
+    // forward, then Init fills the active list from the last primary slot.
+    // mafia-re 2a0d9f5 game/mission/Mission.cpp:311-318,1544-1582 and
+    // game/mission/game.cpp:575-595. Game.exe REA ev_a7dc9ee7c1, RVAs
+    // 0x144a16-0x144b82 and ev_30921810c9, RVAs 0x1a1ba6-0x1a1cdf.
+    pub(super) fn rebuild_actor_lists_from_mission(&mut self) -> Result<(), String> {
         let world = &self
             .loader
             .as_ref()

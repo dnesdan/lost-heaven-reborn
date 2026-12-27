@@ -10,7 +10,7 @@
 #![forbid(unsafe_code)]
 
 use super::MissionLoadSession;
-use crate::actor_world::ActorVtable;
+use crate::actor_world::{ActorVtable, ActorWorld};
 use crate::car_actor::calm::{calm_vehicle, CalmVehicleReport, VehicleCalmBackend, VEHF_AT_REST};
 use crate::car_actor::CarActorState;
 use crate::collision_query::{CollisionLineOutputs, CollisionLineRequest, CollisionTraversalState};
@@ -832,14 +832,35 @@ impl MissionLoadSession {
         actor: ActorReferenceId,
         time_ms: u32,
     ) -> Result<CalmVehicleReport, String> {
+        let scene = self.scene().ok().flatten();
+        let world = &mut self
+            .loader
+            .as_mut()
+            .ok_or("C_Vehicle::CalmVehicle: no loaded mission actors")?
+            .content
+            .actors
+            .world;
+        Self::calm_vehicle_in_world(
+            world,
+            &mut self.arena,
+            &self.collision,
+            scene,
+            actor,
+            time_ms,
+        )
+    }
+
+    /// The script VM already holds the mission's actor and frame borrows.
+    /// Reuse GameInit's settling backend on those same live owners.
+    pub(super) fn calm_vehicle_in_world(
+        world: &mut ActorWorld,
+        arena: &mut ModelArena,
+        collision: &GameCollision,
+        scene: Option<SceneKey>,
+        actor: ActorReferenceId,
+        time_ms: u32,
+    ) -> Result<CalmVehicleReport, String> {
         let actor_frame = {
-            let world = &self
-                .loader
-                .as_ref()
-                .ok_or("C_Vehicle::CalmVehicle: no loaded mission actors")?
-                .content
-                .actors
-                .world;
             let state = world
                 .state(actor)
                 .map_err(|error| format!("C_Vehicle::CalmVehicle actor: {error:?}"))?;
@@ -854,9 +875,7 @@ impl MissionLoadSession {
             match state.frame {
                 Some(frame_ref) => {
                     let key = FrameKey(frame_ref.identity());
-                    if self.arena.lookup_reference(key) != frame_ref
-                        || self.arena.frame(key).is_err()
-                    {
+                    if arena.lookup_reference(key) != frame_ref || arena.frame(key).is_err() {
                         return Err(format!(
                             "C_Vehicle::CalmVehicle: frame {frame_ref:?} is not live"
                         ));
@@ -867,13 +886,11 @@ impl MissionLoadSession {
             }
         };
 
-        let scene = self.scene().ok().flatten();
         let (pos, right, up, dir) = if let Some(frame) = actor_frame {
-            self.arena
+            arena
                 .update_frame(frame)
                 .map_err(|error| format!("C_Vehicle::CalmVehicle frame->Update: {error:?}"))?;
-            let mat = self
-                .arena
+            let mat = arena
                 .world_matrix(frame)
                 .map_err(|error| format!("C_Vehicle::CalmVehicle frame->GetMatrix: {error:?}"))?;
             let r = vec_normalize(
@@ -894,7 +911,6 @@ impl MissionLoadSession {
             ([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0])
         };
 
-        let world = &mut self.loader.as_mut().unwrap().content.actors.world;
         let (car, services) = world
             .car_and_services_mut(actor)
             .map_err(|error| format!("C_Vehicle::CalmVehicle: {error:?}"))?;
@@ -922,8 +938,8 @@ impl MissionLoadSession {
         let mut backend = SessionVehicleCalmBackend {
             car,
             services_memory,
-            arena: &mut self.arena,
-            collision: &self.collision,
+            arena,
+            collision,
             scene,
             actor_frame,
             wheels,

@@ -289,15 +289,25 @@ pub fn effects_mission_start<E, B: EffectsTableBackend<E>>(
 /// the static emitters and every free pool entry, and marks unstarted.
 /// Returns whether the teardown ran.
 pub fn effects_mission_done<E>(state: &mut EffectsState<E>, pools: &mut EffectsFreePools) -> bool {
+    effects_mission_done_with(state, || {
+        pools.particles.clear();
+        pools.parts.clear();
+        pools.subparts.clear();
+    })
+}
+
+/// Session emitters use the typed particle pools instead of opaque handles.
+pub(crate) fn effects_mission_done_with<E>(
+    state: &mut EffectsState<E>,
+    release: impl FnOnce(),
+) -> bool {
     if !state.started {
         return false;
     }
     effects_clear_emitters(&mut state.in_use);
     state.last_guid = -1;
     state.static_emitters.clear();
-    pools.particles.clear();
-    pools.parts.clear();
-    pools.subparts.clear();
+    release();
     state.free_emitters.clear();
     state.started = false;
     true
@@ -341,20 +351,35 @@ pub fn effects_client_tick<E>(
     for index in 0..state.static_emitters.len() {
         backend.tick_emitter(state.static_emitters[index], time);
     }
+    let Ok(()) = try_tick_active_emitters(state, |emitter| {
+        let alive = backend.tick_emitter(emitter, time);
+        if !alive {
+            backend.reset_emitter(emitter);
+        }
+        Ok::<_, std::convert::Infallible>(alive)
+    });
+}
+
+/// The dynamic part of ClientTick. A live frame lookup can fail partway
+/// through this pass. Keep the completed prefix and leave the suffix alone.
+pub(crate) fn try_tick_active_emitters<E, Error>(
+    state: &mut EffectsState<E>,
+    mut tick_and_reset_if_finished: impl FnMut(EmitterHandle) -> Result<bool, Error>,
+) -> Result<(), Error> {
     if state.last_guid == -1 {
-        return;
+        return Ok(());
     }
     let mut index = 0;
     while index < state.in_use.len() {
         let emitter = state.in_use[index];
-        if !backend.tick_emitter(emitter, time) {
-            backend.reset_emitter(emitter);
+        if !tick_and_reset_if_finished(emitter)? {
             state.free_emitters.push(emitter);
             state.in_use.remove(index);
         } else {
             index += 1;
         }
     }
+    Ok(())
 }
 
 pub trait MapResourceBackend {

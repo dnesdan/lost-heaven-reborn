@@ -26,6 +26,11 @@ use crate::ph_thing_state::{
 };
 use crate::scene_ownership::SceneKey;
 
+#[path = "ph_thing_game_init/public_physics.rs"]
+mod public_physics;
+pub(super) use public_physics::PublicPhysics;
+pub(crate) use public_physics::TemporaryBoxKind;
+
 /// `CreateFrame(FRAME_SOUND)` as the caller's driver owner runs it. A host
 /// failure that leaves a frame behind releases it before returning.
 pub type PhThingSoundCreator<'a> = dyn FnMut(&mut ModelArena) -> Result<SoundKey, String> + 'a;
@@ -71,7 +76,16 @@ impl ActorWorld {
         arena: &mut ModelArena,
         actor: ActorReferenceId,
     ) -> Result<(), String> {
-        let key = self.box_frame_key(arena, actor)?;
+        let key = if self.state(actor).is_ok_and(|base| {
+            matches!(
+                base.vtable,
+                ActorVtable::PublicPhysics | ActorVtable::DropInWeapon
+            )
+        }) {
+            self.public_physics_frame(arena, actor)?
+        } else {
+            self.box_frame_key(arena, actor)?
+        };
         let pos = arena
             .frame_world_position(key)
             .map_err(|error| arena_error("GetWorldPos", error))?;
@@ -80,7 +94,9 @@ impl ActorWorld {
             .map_err(|error| arena_error("GetMatrix", error))?;
         let i = self.index(actor).unwrap();
         self.actors[i].state.set_pos(pos);
-        let thing = &mut self.actors[i].box_new.as_mut().unwrap().thing;
+        let thing = self.actors[i]
+            .physical_thing_mut()
+            .ok_or("C_PhThing state unavailable")?;
         let dir = thing.take_world_matrix(world)?;
         self.actors[i].state.set_dir(dir);
         debustize_frame(arena, Some(key))
@@ -326,24 +342,26 @@ impl ActorWorld {
         let i = self
             .index(actor)
             .map_err(|error| arena_error("C_PhThing actor", error))?;
-        let Some(bx) = self.actors[i].box_new.as_mut() else {
+        let Some(thing) = self.actors[i].physical_thing_mut() else {
             return Ok(false);
         };
         let mut held = false;
-        if let PhThingSound::Frame(sound) = bx.thing.sound {
+        if let PhThingSound::Frame(sound) = thing.sound {
             let key = live_frame_key(arena, sound)?;
             arena
                 .release(key)
                 .map_err(|error| arena_error("sound Release", error))?;
-            bx.thing.sound = PhThingSound::Null;
+            thing.sound = PhThingSound::Null;
             held = true;
         }
-        if bx.thing.coll.in_cell() {
+        if thing.coll.in_cell() {
             collision
-                .dyn_erase(&mut bx.thing.coll)
+                .dyn_erase(&mut thing.coll)
                 .map_err(|error| arena_error("DynErase", error))?;
             held = true;
         }
+        // mafia-re 2a0d9f5 game/actors/C_PhThings.cpp:158-165.
+        thing.surrounding.clear();
         Ok(held)
     }
 
@@ -353,8 +371,8 @@ impl ActorWorld {
         self.actors
             .iter()
             .filter(|entry| {
-                entry.box_new.as_ref().is_some_and(|bx| {
-                    bx.thing.coll.in_cell() || matches!(bx.thing.sound, PhThingSound::Frame(_))
+                entry.physical_thing().is_some_and(|thing| {
+                    thing.coll.in_cell() || matches!(thing.sound, PhThingSound::Frame(_))
                 })
             })
             .map(|entry| entry.lifetime.reference())

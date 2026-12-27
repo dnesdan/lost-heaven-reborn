@@ -19,7 +19,7 @@
 //!
 //! Native follow-ups after the reads (`SortNodesByX`/`RecompileDistances`
 //! 0x55c890/0x55a620 and the virtual call) are separate dependencies and are
-//! not claimed here. `MergeData` 0x55a210 and `FindPath` 0x55c4e0 remain open.
+//! not claimed here. `MergeData` 0x55a210 remains open.
 #![forbid(unsafe_code)]
 
 /// Version word admitted by `LoadData`; anything else reads nothing.
@@ -43,13 +43,12 @@ pub const ROAD_LINK_SNAP_OFFSET: usize = 0x0C;
 /// in 4,857 code units). Node IDs are u16; `0xFFFF` on either side returns
 /// false without touching the output. Bit `0x8000` marks zone-resolved IDs
 /// (via 0x55be10); the zone search is 0x55bf60 with per-edge validation
-/// 0x55b5d0/0x55c440 and fixups 0x55bcd0. The search cluster is unimplemented;
-/// only the sentinel/zone-bit rules below are ported.
+/// 0x55b5d0/0x55c440 and fixups 0x55bcd0.
 /// Invalid node sentinel: either `FindPath` side equal to this returns false.
 pub const ROAD_INVALID_NODE: u16 = 0xFFFF;
 /// Zone-resolution bit: set IDs resolve through 0x55be10 before the search.
 pub const ROAD_ZONE_BIT: u16 = 0x8000;
-/// `C_roads::FindPath` entry for the explicit unsupported boundary.
+/// `C_roads::FindPath` entry (mafia-re 2a0d9f5 game/ai/road_web.cpp:830-903).
 pub const FIND_PATH_ENTRY: u32 = 0x55c4e0;
 
 /// Sentinel rule: any side equal to `ROAD_INVALID_NODE` rejects the query.
@@ -132,59 +131,48 @@ pub fn find_path(
         emit_chain(network, from, start, out, ROAD_INVALID_NODE, to)
             .map_err(FindPathError::Walk)?;
     }
-    if from_zone != to_zone {
-        // Cross-side fixup unification, in native order: each side's fixup
-        // through its selected link endpoint; when they reach each other's
-        // zone the query collapses to one zone (and `to_side` becomes whether
-        // the old `to_side` was 0). Both masked link indices must be live;
-        // otherwise there is nothing to unify through and the search decides.
-        let unify = (usize::from(from) & 0x7FFF) < network.links.len()
-            && (usize::from(to) & 0x7FFF) < network.links.len();
-        if unify {
-            let from_endpoints = network.link(from).map_err(FindPathError::Walk)?.endpoints();
-            let from_ep = if from_side == 0 {
-                from_endpoints.0
-            } else {
-                from_endpoints.1
-            };
-            let to_endpoints = network.link(to).map_err(FindPathError::Walk)?.endpoints();
-            let to_ep = if to_side == 0 {
-                to_endpoints.0
-            } else {
-                to_endpoints.1
-            };
-            let seen_from = fixup_distance(network, from, from_ep).map_err(FindPathError::Walk)?;
-            let seen_to = fixup_distance(network, to, to_ep).map_err(FindPathError::Walk)?;
-            if seen_from.0 == to_zone && seen_to.0 == from_zone {
-                to_zone = from_zone;
-                to_side = u8::from(to_side == 0);
-            }
+    // mafia-re 2a0d9f5 game/ai/road_web.cpp:853-872. The *other* ends
+    // identify two nodes on one street. Plain crossings have no link side.
+    if from_zone != to_zone && road_node_has_zone(from) && road_node_has_zone(to) {
+        let opposite = |id, side| {
+            let (a, b) = network.link(id)?.endpoints();
+            fixup_distance(network, id, if side == 0 { b } else { a }).map(|p| p.0)
+        };
+        let a = opposite(from, from_side).map_err(FindPathError::Walk)?;
+        let b = opposite(to, to_side).map_err(FindPathError::Walk)?;
+        if a == to_zone && b == from_zone {
+            to_zone = from_zone;
+            to_side = u8::from(to_side == 0);
         }
-        if from_zone != to_zone {
-            let zones = match dijkstra_zones(network, from_zone as usize, to_zone as usize) {
-                Ok(zones) => zones,
-                Err(RoadWalkError::Unreachable) => return Ok(false),
-                Err(other) => return Err(FindPathError::Walk(other)),
+    }
+    if from_zone != to_zone {
+        let zones = match dijkstra_zones(network, from_zone as usize, to_zone as usize) {
+            Ok(zones) => zones,
+            Err(RoadWalkError::Unreachable) => return Ok(false),
+            Err(other) => return Err(FindPathError::Walk(other)),
+        };
+        // mafia-re 2a0d9f5 game/ai/road_web.cpp:873-890. Each lane names
+        // both its far crossing and its first neighbour. PreparePath needs
+        // every neighbour in between to recover the actual lane geometry.
+        for pair in zones.windows(2) {
+            let (crossing, next) = (pair[0], pair[1]);
+            let Some(lane) =
+                edge_lane(network, crossing, next, false).map_err(FindPathError::Walk)?
+            else {
+                return Ok(false);
             };
-            let mut index = 1usize;
-            while index < zones.len() {
-                let previous = zones[index - 1];
-                let current = zones[index];
-                let lane =
-                    edge_lane(network, previous, current, false).map_err(FindPathError::Walk)?;
-                if lane.is_none() {
-                    return Ok(false);
-                }
-                let reached =
-                    edge_validate(network, current, out, from, to).map_err(FindPathError::Walk)?;
-                if !reached {
-                    break;
-                }
-                index += 1;
+            let first = network
+                .node(crossing)
+                .map_err(FindPathError::Walk)?
+                .lane_flag(lane);
+            if !edge_validate(network, crossing, first, out, from, to)
+                .map_err(FindPathError::Walk)?
+            {
+                return Ok(true);
             }
         }
     }
-    if !out.is_empty() && *out.last().unwrap() == to {
+    if out.last() == Some(&to) {
         return Ok(true);
     }
     if to & ROAD_ZONE_BIT != 0 {
@@ -204,12 +192,13 @@ pub fn find_path(
             ROAD_INVALID_NODE,
         )
         .map_err(FindPathError::Walk)?;
-        let count = segment.len();
-        for step in (1..count).rev() {
-            if segment[step] == from {
+        // The crossing is already present. Trim the prefix at the node
+        // being appended (mafia-re 2a0d9f5 game/ai/road_web.cpp:891-901).
+        for node in segment.into_iter().rev().skip(1) {
+            if node == from {
                 out.clear();
             }
-            out.push(segment[step - 1]);
+            out.push(node);
         }
     }
     Ok(true)
@@ -291,21 +280,23 @@ pub fn edge_lane(
     }
 }
 
-/// Chain validator, logical rewrite of PC 0x55c440 (REA `ev_b1ea4914…`,
+/// FillPathFromCrossToCross, mafia-re 2a0d9f5 game/ai/road_web.cpp:804-825.
+/// Logical rewrite of PC 0x55c440 (REA `ev_b1ea4914…`,
 /// 62 instructions / 13 blocks / 5 params / 1 callee). Unlike `emit_chain`
-/// it does not seed the output with `id`: it pushes `start` first, then
-/// follows stored link chains with the same stop rules (`stop_truncate`
+/// it does not seed the output with `crossing`: it pushes `start` first,
+/// then follows the links away from `crossing` (`stop_truncate`
 /// clears before the push lands, `stop_done` ends). Returns `true` when the
 /// walk stops early (plain id or `0xFFFF` start) and `false` when it reaches
 /// `stop_done`, matching the native 1/0 convention. Cycle-capped.
 pub fn edge_validate(
     network: &RoadNetwork,
+    crossing: u16,
     start: u16,
     out: &mut Vec<u16>,
     stop_truncate: u16,
     stop_done: u16,
 ) -> Result<bool, RoadWalkError> {
-    let mut prev = start;
+    let mut prev = crossing;
     let mut current = start;
     let cap = network.links.len() + network.nodes.len() + 1;
     for _ in 0..cap {
@@ -349,14 +340,16 @@ pub fn resolve_zone(
     use ZoneResolveError as E;
     let link = network.link(id).map_err(E::Walk)?;
     let (endpoint0, endpoint1) = link.endpoints();
-    let first = fixup_distance(network, id, endpoint0).map_err(E::Walk);
-    let second = fixup_distance(network, id, endpoint1).map_err(E::Walk);
-    let (first, second) = match (first, second) {
-        (Err(_), Err(_)) => return Err(E::Walk(RoadWalkError::Unreachable)),
-        (Ok(first), Err(_)) => return Ok((first.0, 0)),
-        (Err(_), Ok(second)) => return Ok((second.0, 1)),
-        (Ok(first), Ok(second)) => (first, second),
-    };
+    let first = fixup_distance(network, id, endpoint0).map_err(E::Walk)?;
+    let second = fixup_distance(network, id, endpoint1).map_err(E::Walk)?;
+    // A road may end without a crossing. The walk reports the sentinel
+    // as a successful read (mafia-re 2a0d9f5 game/ai/road_web.cpp:665-684).
+    match (first.0, second.0) {
+        (ROAD_INVALID_NODE, ROAD_INVALID_NODE) => return Err(E::Walk(RoadWalkError::Unreachable)),
+        (ROAD_INVALID_NODE, _) => return Ok((second.0, 1)),
+        (_, ROAD_INVALID_NODE) => return Ok((first.0, 0)),
+        _ => {}
+    }
     let adjacent_first = edge_lane(network, second.0, first.0, true).map_err(E::Walk)?;
     let adjacent_second = edge_lane(network, first.0, second.0, true).map_err(E::Walk)?;
     let (mut weight_first, mut weight_second) =
@@ -1498,20 +1491,20 @@ mod tests {
         let graph = line_graph();
         // Plain start: pushed, then walk ends immediately with true.
         let mut out = Vec::new();
-        assert_eq!(edge_validate(&graph, 1, &mut out, 0xFFFF, 2), Ok(true));
+        assert_eq!(edge_validate(&graph, 0, 1, &mut out, 0xFFFF, 2), Ok(true));
         assert_eq!(out, vec![1]);
         // stop_done reached: false, output retains the chain.
         let mut out = Vec::new();
-        assert_eq!(edge_validate(&graph, 0, &mut out, 0xFFFF, 0), Ok(false));
+        assert_eq!(edge_validate(&graph, 1, 0, &mut out, 0xFFFF, 0), Ok(false));
         assert_eq!(out, vec![0]);
         // stop_truncate clears before the push lands.
         let mut out = vec![9u16];
-        assert_eq!(edge_validate(&graph, 0, &mut out, 0, 2), Ok(true));
+        assert_eq!(edge_validate(&graph, 1, 0, &mut out, 0, 2), Ok(true));
         assert_eq!(out, vec![0]);
         // Invalid start ends early with true and empty output.
         let mut out = Vec::new();
         assert_eq!(
-            edge_validate(&graph, ROAD_INVALID_NODE, &mut out, 0xFFFF, 0xFFFF),
+            edge_validate(&graph, 1, ROAD_INVALID_NODE, &mut out, 0xFFFF, 0xFFFF),
             Ok(true)
         );
         assert!(out.is_empty());
@@ -1544,6 +1537,9 @@ mod tests {
         let mut bytes = [0u8; ROAD_NODE_SIZE];
         bytes[0..4].copy_from_slice(&x.to_le_bytes());
         for (lane, (neighbor, weight)) in lanes.iter().enumerate() {
+            // A direct street has the same first neighbour and terminal.
+            let first = ROAD_LANE_FLAG_OFFSET + lane * 2;
+            bytes[first..first + 2].copy_from_slice(&neighbor.to_le_bytes());
             bytes[ROAD_LANE_NEIGHBOR_OFFSET + lane * ROAD_LANE_STRIDE
                 ..ROAD_LANE_NEIGHBOR_OFFSET + lane * ROAD_LANE_STRIDE + 2]
                 .copy_from_slice(&neighbor.to_le_bytes());
@@ -1707,6 +1703,83 @@ mod tests {
         bytes[ROAD_LINK_ENDPOINT_OFFSET + 2..ROAD_LINK_ENDPOINT_OFFSET + 4]
             .copy_from_slice(&endpoints.1.to_le_bytes());
         RoadLink { bytes }
+    }
+
+    #[test]
+    fn find_path_expands_each_selected_lane_in_either_endpoint_order() {
+        let z = ROAD_ZONE_BIT;
+        let mut graph = line_graph();
+        graph.nodes[0].set_lane_flag(0, z);
+        graph.nodes[1].set_lane_flag(0, z | 2);
+        graph.links = vec![
+            x_link(2.0, (0, z | 1)),
+            x_link(7.0, (1, z)),
+            x_link(13.0, (z | 3, 1)),
+            x_link(25.0, (z | 2, 2)),
+        ];
+        let mut path = Vec::new();
+        assert_eq!(dijkstra_zones(&graph, 0, 2).unwrap(), [0, 1, 2]);
+        assert_eq!(find_path(&graph, 0, 2, &mut path), Ok(true));
+        assert_eq!(path, [0, z, z | 1, 1, z | 2, z | 3, 2]);
+        assert_eq!(find_path(&graph, 0, z | 2, &mut path), Ok(true));
+        assert_eq!(path, [0, z, z | 1, 1, z | 2]);
+        assert_eq!(find_path(&graph, z | 1, 2, &mut path), Ok(true));
+        assert_eq!(path, [z | 1, 1, z | 2, z | 3, 2]);
+        assert_eq!(find_path(&graph, 2, 0, &mut path), Ok(false));
+        assert_eq!(path, [2]);
+    }
+
+    #[test]
+    fn find_path_clips_same_street_to_the_requested_nodes_in_both_directions() {
+        let z = ROAD_ZONE_BIT;
+        let mut graph = two_node_network();
+        graph.nodes[1].bytes[..4].copy_from_slice(&10.0_f32.to_le_bytes());
+        graph.nodes[1].bytes[4..8].fill(0);
+        graph.nodes[0].set_lane_flag(0, z);
+        graph.nodes[1].set_lane_flag(0, z | 2);
+        graph.links = vec![
+            x_link(1.0, (0, z | 1)),
+            x_link(4.0, (z, z | 2)),
+            x_link(8.0, (z | 1, 1)),
+        ];
+        let mut path = Vec::new();
+        for (start, end) in [(z, z | 2), (z | 2, z)] {
+            assert_eq!(find_path(&graph, start, end, &mut path), Ok(true));
+            assert_eq!(path, [start, z | 1, end]);
+        }
+        // The middle node clears an already emitted prefix in the reversed
+        // destination segment. It must remain as the first node itself.
+        assert_eq!(find_path(&graph, z | 1, z | 2, &mut path), Ok(true));
+        assert_eq!(path, [z | 1, z | 2]);
+        // Reaching the target during the crossing walk omits the far end.
+        assert_eq!(find_path(&graph, 0, z | 2, &mut path), Ok(true));
+        assert_eq!(path, [0, z, z | 1, z | 2]);
+    }
+
+    #[test]
+    fn resolve_zone_distinguishes_dead_ends_from_invalid_references() {
+        let mut graph = two_node_network();
+        let z = ROAD_ZONE_BIT;
+        let end = ROAD_INVALID_NODE;
+        graph.links = vec![
+            plain_link(z | 1, 0),
+            plain_link(z, end),
+            plain_link(end, end),
+            plain_link(0, 17),
+        ];
+        for back in [false, true] {
+            assert_eq!(resolve_zone(&graph, z, back), Ok((0, 1)));
+            assert_eq!(resolve_zone(&graph, z | 1, back), Ok((0, 0)));
+        }
+        let mut path = vec![1];
+        assert_eq!(find_path(&graph, 0, z | 2, &mut path), Ok(false));
+        assert!(path.is_empty());
+        assert_eq!(
+            resolve_zone(&graph, z | 3, false),
+            Err(ZoneResolveError::Walk(RoadWalkError::NodeOutOfRange {
+                id: 17
+            }))
+        );
     }
 
     #[test]

@@ -180,6 +180,34 @@ struct DepthTarget {
     size: [u32; 2],
     view: wgpu::TextureView,
 }
+
+/// Keep the queue paired with the device for a window's entire lifetime.
+/// A new scene needs fresh pipelines and resource caches, even when it
+/// continues presenting to the same swapchain.
+#[derive(Clone)]
+pub struct RenderDevice {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
+impl RenderDevice {
+    pub async fn request(adapter: &wgpu::Adapter) -> Result<Self, String> {
+        let (device, queue) = adapter
+            .request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some("LHR renderer"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: wgpu::Limits::default(),
+                    memory_hints: wgpu::MemoryHints::MemoryUsage,
+                },
+                None,
+            )
+            .await
+            .map_err(|_| "Graphics device initialization failed")?;
+        Ok(Self { device, queue })
+    }
+}
+
 pub struct Renderer {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -244,18 +272,23 @@ impl Renderer {
         format: wgpu::TextureFormat,
         linear: bool,
     ) -> Result<Self, String> {
-        let (device, queue) = adapter
-            .request_device(
-                &wgpu::DeviceDescriptor {
-                    label: Some("LHR renderer"),
-                    required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::default(),
-                    memory_hints: wgpu::MemoryHints::MemoryUsage,
-                },
-                None,
-            )
-            .await
-            .map_err(|_| "Graphics device initialization failed")?;
+        Self::with_device(RenderDevice::request(adapter).await?, scene, format, linear)
+    }
+
+    pub fn render_device(&self) -> RenderDevice {
+        RenderDevice {
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+        }
+    }
+
+    pub fn with_device(
+        gpu: RenderDevice,
+        scene: &Scene,
+        format: wgpu::TextureFormat,
+        linear: bool,
+    ) -> Result<Self, String> {
+        let RenderDevice { device, queue } = gpu;
         let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: &[

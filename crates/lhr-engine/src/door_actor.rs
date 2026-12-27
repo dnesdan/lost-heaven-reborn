@@ -100,12 +100,9 @@ pub struct DoorState {
     pub using_object: UsingObjectRecord,
     /// Host state, not a native member, that gates behaviour: a mirror of
     /// whether the session's `C_using_object` lists this door's
-    /// `using_object`. GameInit's `AddObject` sets it and the host release's
-    /// `DelObject` clears it; a deletion and a second GameInit refuse while
-    /// it is set. It could drift only if another path took the entry out of
-    /// the list: the session's one `ClearObjects` (`HydrantsAndWheels`,
-    /// which refuses a replay) runs before `ActorsGameInit`, and nothing
-    /// else removes a door's entry.
+    /// `using_object`. GameInit, EnableUsingObject and terminal release
+    /// update it after each successful list mutation. Deletion and a second
+    /// GameInit refuse while the door is still registered.
     pub using_listed: bool,
     /// Host state, not a native member, that gates behaviour: whether
     /// GameInit stored `normal`. Until then the native member holds the

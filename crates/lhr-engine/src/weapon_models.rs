@@ -7,6 +7,7 @@
 //! matches `mafia-re/game/actors/C_human.cpp:9949`.
 
 use crate::frame_transform::FrameKey;
+use crate::script_scheduler::{ActorReferenceId, FrameReferenceId};
 
 /// Exact byte length of one `S_item_def` entry in `tables/predmety.def`.
 pub const ITEM_DEF_RECORD_BYTES: usize = 0xbc;
@@ -47,12 +48,44 @@ pub struct ItemDefSummary {
     pub power: f32,
 }
 
+/// Non-owning observation of one load of a model. Close/Open keeps the root
+/// key but replaces its children, including the muzzle and slide.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct WeaponModelFrame {
+    pub root: FrameReferenceId,
+    pub epoch: u64,
+    pub parent: Option<FrameReferenceId>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct WeaponBinding {
+    pub actor: Option<ActorReferenceId>,
+    pub carrier: FrameReferenceId,
+    pub carrier_epoch: Option<u64>,
+    pub primary: WeaponModelFrame,
+    pub secondary: Option<WeaponModelFrame>,
+    pub item: u16,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EquippedModel {
+    /// Only C_human::GameDone can release these model roots.
+    Human(WeaponBinding),
+    /// Standalone quick slots and hosts without a GameInit rig.
+    Host(WeaponBinding),
+}
+
 /// Visual attachment and recoil-slide state for the currently equipped weapon.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EquippedWeaponVisualState {
     pub items_loaded: bool,
     pub items: Vec<ItemDefSummary>,
     pub attached_slot: Option<usize>,
+    /// Exact item, including weapons with no legacy hotkey.
+    pub attached_item: Option<u16>,
+    pub muzzle_frame: Option<FrameKey>,
+    pub(crate) inventory_owner: Option<ActorReferenceId>,
+    pub(crate) attachment: Option<EquippedModel>,
     pub weapon_model_frame: Option<FrameKey>,
     /// `"zaver1"` child frame on Colt 1911, kicks back `-0.04 m` on fire.
     pub slide_frame: Option<FrameKey>,

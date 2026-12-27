@@ -17,8 +17,6 @@
 //!   mission scene owner (frame deletion) and the actor owner.
 //! - `C_game::TickShoot` (GAME 0x5a8e70) needs the collision and effects
 //!   owners.
-//! - `BoxPlacement*` (GAME 0x5b2a00-0x5b41d0, `game.cpp:3307`) needs the box
-//!   placement owner.
 //! - `SaveGame*` (GAME region near `game.h:612`) needs the save-game owner.
 #![forbid(unsafe_code)]
 
@@ -380,6 +378,11 @@ impl<I> Default for InterMissionStacks<I> {
 }
 
 impl<I> InterMissionStacks<I> {
+    pub(crate) fn prepare_live_push(&mut self, game: &mut GameInlineState) {
+        self.stacks_clear |= std::mem::take(&mut game.stacks_clear);
+        self.clear_if_armed();
+    }
+
     fn clear_if_armed(&mut self) {
         if self.stacks_clear {
             self.stacks_clear = false;
@@ -1242,6 +1245,10 @@ pub const RACE6_STATE_RUNNING: i32 = 1;
 pub const RACE6_STATE_STARTED: i32 = 2;
 pub const RACE6_STATE_END: i32 = 10;
 
+mod script_events;
+use script_events::EventBinding;
+pub use script_events::GameScriptEvent;
+
 /// Minimal scalar/event state behind the `C_game` inline accessors
 /// (`game.h:841-961` at pin 113b5b6). The camera, using-object,
 /// sledovacka, sound-arena and shvestky objects stay with their owners;
@@ -1274,14 +1281,10 @@ pub struct GameInlineState {
     game_frames: i32,
     random: GameRandom,
     init_frames: u32,
-    timeout_program: u32,
-    timeout_event: i32,
-    player_fire_program: u32,
-    player_fire_event: i32,
-    player_horn_program: u32,
-    player_horn_event: i32,
-    player_wfall_program: u32,
-    player_wfall_event: i32,
+    timeout: EventBinding,
+    player_fire: EventBinding,
+    player_horn: EventBinding,
+    player_wfall: EventBinding,
     /// `game_done` (+0x2ed8), `mission_end` (+0x48) and
     /// `growing_projectors` (+0x29e8).
     mission_end: MissionEndFlags,
@@ -1343,7 +1346,7 @@ pub struct GameInlineState {
     /// Staged timer request (`TIMERON` 50: `TimerSetTime(h, m, s)` plus
     /// `TimerSetInterval(i)` and the `INDF_TIMER` flag, mafia-re
     /// game/mission/C_program.cpp:3547-3555 at pin fe7e746). Written by the
-    /// `timer_on` setter below; the HUD countdown display stays deferred.
+    /// `timer_on` setter below. The indicators own the running clock.
     pub timer_request: Option<StagedTimer>,
     /// Live IShow ids (`C_game::i_shows` ids at +0x2f18, mafia-re
     /// game/mission/game.h:592 at pin fe7e746). Empty until `STREAM_CREATE`
@@ -1368,9 +1371,9 @@ pub struct GameInlineState {
     /// `score_on` (+0x363e) and `score` (+0x3640), the single owner of the
     /// pair `ScoreSetOn`/`ScoreSet` and `C_game::Init` write.
     score: ScoreState,
-    /// `camera_rot_repair` (+0x3644): `SetCameraRotRepair`'s flag, cleared by
-    /// `Init` (GAME 0x5a0960).
-    camera_rot_repair: bool,
+    /// `SetCameraRotRepair`'s flag (+0x3644) and the captured quaternion.
+    /// Clearing the flag in `Init` (GAME 0x5a0960) retires the saved value.
+    camera_rot_repair: Option<[u32; 4]>,
     /// `heal_cheat` (+0x3664): set by `Init` (GAME 0x5a0966), cleared by the
     /// `KREFJEZIVOT` cheat once it heals.
     heal_cheat: bool,
@@ -1447,9 +1450,24 @@ pub struct GameStreamEntry {
     pub playing: bool,
     pub paused: bool,
     pub position_ms: u32,
+    /// Retain the exact audio frame within a millisecond across mixer blocks.
+    pub(crate) sub_ms_frames: u32,
+    /// Set from the opened source. A requested .ogg may actually be an MP3.
+    pub(crate) vorbis: bool,
+    pub(crate) play_source: Option<String>,
 }
 
 impl GameStreamEntry {
+    pub(crate) fn seek_ms(&mut self, ms: u32) {
+        self.position_ms = ms;
+        self.sub_ms_frames = 0;
+        // mafia-re 2a0d9f5 ls3df/IGraph/IShow.cpp:923-945. A seek while
+        // stopped primes the Ogg buffer for Play at this position.
+        if self.vorbis && !self.playing {
+            self.paused = true;
+        }
+    }
+
     pub fn own_volume(&self) -> f32 {
         f32::from_bits(self.own_volume_bits)
     }
@@ -1502,6 +1520,44 @@ impl GameStreamRegistry {
         self.city_music_paused = false;
         self.city_music_off_calls = 0;
         self.next_token = 0;
+    }
+
+    /// Script IShows share the native game-clock fade list. The mixer applies
+    /// the device music setting once, after combining all stream gains.
+    /// mafia-re 2a0d9f5 game/mission/game.cpp:2131-2171, confirmed in
+    /// GAME 0x5a6459..0x5a65ce (16-bit age, signed comparison, PC24 math).
+    pub(crate) fn tick_script_fades(&mut self, elapsed_ms: u32) {
+        use crate::native_precision::{add, div, mul, sub};
+        let mut index = 0;
+        while index < self.fades.len() {
+            let fade = &mut self.fades[index];
+            fade.time = fade.time.wrapping_add(elapsed_ms as i16);
+            let fade = *fade;
+            let done = fade.time >= fade.length;
+            if let Some(pos) = self.find_index(fade.id) {
+                let show = &mut self.shows[pos];
+                let (from, to) = (fade.from_volume(), fade.to_volume());
+                if done && to < 0.005 && to < from {
+                    // The fade calls Stop only. STREAM_STOP also seeks to zero.
+                    show.playing = false;
+                    show.paused = false;
+                } else {
+                    let volume = if done {
+                        to
+                    } else {
+                        let amount = div(fade.time as f32, fade.length as f32);
+                        add(mul(amount, sub(to, from)), from)
+                    };
+                    show.device_volume_bits = volume.to_bits();
+                    show.own_volume_bits = volume.to_bits();
+                }
+            }
+            if done {
+                self.fades.swap_remove(index);
+            } else {
+                index += 1;
+            }
+        }
     }
 
     pub fn find(&self, id: i32) -> Option<&GameStreamEntry> {
@@ -1617,6 +1673,10 @@ impl GameInlineState {
         self.clear_diff_data
     }
 
+    pub(crate) fn take_clear_diff_data(&mut self) -> bool {
+        std::mem::take(&mut self.clear_diff_data)
+    }
+
     /// The POD erases and stores at GAME 0x5a0d82-0x5a0de4, inside
     /// `C_game::Init` (REA ev_67ab357fe5f281740e780f4e3b413abe2cfe2da884f45c533a229c3b1ea9f020).
     /// Clears borrowed references, not the named frames/actors, then the
@@ -1697,49 +1757,45 @@ impl GameInlineState {
     /// FUNCTION: GAME 0x47b5a0 (RVA 0x7b5a0, VA 0x47b5a0; `game.h:888-894`,
     /// `C_game::SetTimeOutEvent`): stores the timeout script and event.
     pub fn set_timeout_event(&mut self, program: u32, event: i32) {
-        self.timeout_program = program;
-        self.timeout_event = event;
+        self.timeout = EventBinding::external(program, event);
     }
 
-    /// Reads the pair written by [`GameInlineState::set_timeout_event`].
+    /// Actor-backed registrations never leak a numeric script pointer.
     pub fn timeout_event(&self) -> (u32, i32) {
-        (self.timeout_program, self.timeout_event)
+        self.timeout.external_pair()
     }
 
     /// FUNCTION: GAME 0x47b5c0 (RVA 0x7b5c0, VA 0x47b5c0; `game.h:895-900`,
     /// `C_game::SetPlayerFireEvent`): stores the player-fire script and event.
     pub fn set_player_fire_event(&mut self, program: u32, event: i32) {
-        self.player_fire_program = program;
-        self.player_fire_event = event;
+        self.player_fire = EventBinding::external(program, event);
     }
 
     /// Reads the pair written by [`GameInlineState::set_player_fire_event`].
     pub fn player_fire_event(&self) -> (u32, i32) {
-        (self.player_fire_program, self.player_fire_event)
+        self.player_fire.external_pair()
     }
 
     /// FUNCTION: GAME 0x47b5e0 (RVA 0x7b5e0, VA 0x47b5e0; `game.h:901-906`,
     /// `C_game::SetPlayerHornEvent`): stores the player-horn script and event.
     pub fn set_player_horn_event(&mut self, program: u32, event: i32) {
-        self.player_horn_program = program;
-        self.player_horn_event = event;
+        self.player_horn = EventBinding::external(program, event);
     }
 
     /// Reads the pair written by [`GameInlineState::set_player_horn_event`].
     pub fn player_horn_event(&self) -> (u32, i32) {
-        (self.player_horn_program, self.player_horn_event)
+        self.player_horn.external_pair()
     }
 
     /// FUNCTION: GAME 0x47b600 (RVA 0x7b600, VA 0x47b600; `game.h:907-912`,
     /// `C_game::SetPlayerWFallEvent`): stores the player-fall script and event.
     pub fn set_player_wfall_event(&mut self, program: u32, event: i32) {
-        self.player_wfall_program = program;
-        self.player_wfall_event = event;
+        self.player_wfall = EventBinding::external(program, event);
     }
 
     /// Reads the pair written by [`GameInlineState::set_player_wfall_event`].
     pub fn player_wfall_event(&self) -> (u32, i32) {
-        (self.player_wfall_program, self.player_wfall_event)
+        self.player_wfall.external_pair()
     }
 
     /// FUNCTION: GAME 0x47b630 (RVA 0x7b630, VA 0x47b630; `game.h:917-922`,
@@ -1769,6 +1825,15 @@ impl GameInlineState {
     /// `C_game::GetRace6State`): reads the race state.
     pub fn get_race6_state(&self) -> i32 {
         self.race6_state
+    }
+
+    /// The host drives the nested racing loop across interactive frames.
+    pub(crate) fn enter_mission_race(&mut self) {
+        self.race6_state = RACE6_STATE_RUNNING;
+    }
+
+    pub(crate) fn leave_mission_race(&mut self) {
+        self.race6_state = RACE6_STATE_END;
     }
 
     /// FUNCTION: GAME 0x47b6c0 (RVA 0x7b6c0, VA 0x47b6c0; `game.h:957-961`,
@@ -1873,14 +1938,26 @@ impl GameInlineState {
 
     /// Reads `camera_rot_repair`.
     pub fn camera_rot_repair(&self) -> bool {
-        self.camera_rot_repair
+        self.camera_rot_repair.is_some()
     }
 
-    /// Test staging of `camera_rot_repair` while its writer
-    /// `SetCameraRotRepair` (GAME 0x5ba010) stays unported.
+    /// Keep the exact WXYZ words captured by SetCameraRotRepair. An absent
+    /// camera skips the store, preserving any earlier request.
+    pub(crate) fn remember_camera_rotation(&mut self, rotation: crate::native_transform::SQuat) {
+        self.camera_rot_repair = Some(rotation.wxyz.map(f32::to_bits));
+    }
+
+    pub(crate) fn take_camera_rotation(&mut self) -> Option<crate::native_transform::SQuat> {
+        self.camera_rot_repair
+            .take()
+            .map(|bits| crate::native_transform::SQuat {
+                wxyz: bits.map(f32::from_bits),
+            })
+    }
+
     #[cfg(test)]
     pub(crate) fn stage_camera_rot_repair(&mut self, on: bool) {
-        self.camera_rot_repair = on;
+        self.camera_rot_repair = on.then_some([1.0_f32.to_bits(), 0, 0, 0]);
     }
 
     /// Reads `heal_cheat`.
@@ -1905,7 +1982,7 @@ impl GameInlineState {
     /// name for an inline span of the occupied `Init` entry; no function
     /// credit is taken.
     pub fn game_init_flag_resets(&mut self) {
-        self.camera_rot_repair = false;
+        self.camera_rot_repair = None;
         self.heal_cheat = game_init_heal_cheat();
         self.stacks_clear = true;
         self.death_fade_time = game_init_death_fade_time();
@@ -2007,13 +2084,17 @@ impl GameInlineState {
         self.mission_end
     }
 
+    // mafia-re 2a0d9f5 game/mission/game.cpp:1132, before GameDoneStart.
+    pub(crate) fn begin_game_done(&mut self) {
+        self.mission_end.game_done = true;
+    }
+
     /// `diff_programs`, the game's own scripts.
     pub fn diff_programs(&self) -> &[DiffProgram] {
         &self.diff_programs
     }
 
-    /// Test staging of `diff_programs` while `LoadDiffData` stays unported.
-    #[cfg(test)]
+    /// Ordered names for the live source programs owned by mission content.
     pub(crate) fn diff_programs_mut(&mut self) -> &mut Vec<DiffProgram> {
         &mut self.diff_programs
     }
@@ -2052,9 +2133,26 @@ impl GameInlineState {
         )
     }
 
-    /// Test staging of the state the `PhysicsClear` span overwrites while
-    /// its writers (`CheatKey`, `Done`, `CreateIShow`, `Play3DSound`, the
-    /// fade tick) stay unported.
+    pub(crate) fn allocate_sound_number(&mut self) -> i32 {
+        let number = self.next_sound_number;
+        self.next_sound_number = number.wrapping_add(1);
+        number
+    }
+
+    pub(crate) fn begin_sound_fade(&mut self) {
+        self.sounds_fading = self.sounds_fading.wrapping_add(1);
+    }
+
+    pub(crate) fn finish_sound_fade(&mut self) {
+        self.sounds_fading = self.sounds_fading.wrapping_sub(1);
+    }
+
+    pub(crate) fn sound_effects_due(&mut self, elapsed_ms: u32) -> bool {
+        self.sounds_fading != 0 || self.sound_play_timer.tick(elapsed_ms)
+    }
+
+    /// Test staging of the counters, timer and flags that `PhysicsClear`
+    /// overwrites, independently of the real sound owners.
     #[cfg(test)]
     pub(crate) fn stage_physics_clear_state(
         &mut self,
@@ -3048,15 +3146,6 @@ pub fn new_shoot(
     true
 }
 
-/// Static locality collision entry returned to [`new_explosion`] (`game.cpp:3205-3235`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ExplosionLocalityColl {
-    pub coll: u32,
-    pub frame: Option<FrameId>,
-    pub frame_world_pos: [f32; 3],
-    pub flags: u32,
-}
-
 /// Child frame view tested by `_explosion` line-of-sight (`game.cpp:3276-3286`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ExplosionChildView {
@@ -3066,8 +3155,8 @@ pub struct ExplosionChildView {
 
 /// Input parameters for [`new_explosion`] (`game.cpp:3167-3168`).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct NewExplosionParams {
-    pub actor: Option<ActorId>,
+pub struct NewExplosionParams<A = ActorId> {
+    pub actor: Option<A>,
     pub pos: [f32; 3],
     pub range: f32,
     pub power: f32,
@@ -3079,23 +3168,55 @@ pub struct NewExplosionParams {
 
 /// Hit payload delivered to an actor by [`new_explosion`] (`game.cpp:3179, 3192, 3294`).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ExplosionActorHit {
-    pub target: ActorId,
+pub struct ExplosionActorHit<A = ActorId> {
+    pub target: A,
     pub hit_type: i32,
     pub v1: [f32; 3],
     pub v2: [f32; 3],
     pub v3: [f32; 3],
     pub power: f32,
-    pub attacker: Option<ActorId>,
+    pub attacker: Option<A>,
 }
 
 /// Backend callbacks for [`new_explosion`] (`game.cpp:3167-3295`).
-pub trait NewExplosionBackend {
-    fn actor_type(&self, actor: ActorId) -> u32;
-    fn actor_world_pos(&self, actor: ActorId) -> [f32; 3];
-    fn actor_children(&self, actor: ActorId) -> Vec<ExplosionChildView>;
+/// The live session uses generation-checked references. Reading positions
+/// may update the transform hierarchy after an earlier actor's callback.
+pub trait NewExplosionBackend<A = ActorId> {
+    /// Locality queries return identities. An earlier crash may disable
+    /// other volumes before the reverse walk reaches them.
+    type LocalCollision: Copy;
+
+    /// An embedded Hit callback can change the live actor lists. A host
+    /// supplying immutable inputs directly needs no list override.
+    fn explosion_actors(&self) -> Option<[&[A]; 2]> {
+        None
+    }
+
+    fn receives_explosion(&mut self, _actor: A) -> bool {
+        true
+    }
+
+    fn actor_type(&mut self, actor: A) -> u32;
+    fn actor_world_pos(&mut self, actor: A) -> [f32; 3];
+    fn actor_children(&mut self, actor: A) -> Vec<ExplosionChildView>;
+
+    /// Live frame reads can refresh transform caches. Stop at the first
+    /// exposed part, leaving subsequent children untouched.
+    fn any_actor_child(
+        &mut self,
+        actor: A,
+        mut visible: impl FnMut(&mut Self, ExplosionChildView) -> bool,
+    ) -> bool
+    where
+        Self: Sized,
+    {
+        self.actor_children(actor)
+            .into_iter()
+            .any(|child| visible(self, child))
+    }
+
     fn test_line_h_static_blocked(&mut self, pos: [f32; 3], dir: [f32; 3]) -> bool;
-    fn actor_hit(&mut self, hit: ExplosionActorHit);
+    fn actor_hit(&mut self, hit: ExplosionActorHit<A>);
     fn traffic_explosion(&mut self, pos: [f32; 3], range: f32, power: f32);
     fn find_static_colls_in_locality(
         &mut self,
@@ -3103,8 +3224,11 @@ pub trait NewExplosionBackend {
         radius: f32,
         mat_min: u8,
         mat_max: u8,
-    ) -> Vec<ExplosionLocalityColl>;
-    fn disable_static_coll(&mut self, coll: u32);
+    ) -> Vec<Self::LocalCollision>;
+    fn local_collision_frame(&mut self, coll: Self::LocalCollision) -> Option<FrameId>;
+    fn local_collision_flags(&mut self, coll: Self::LocalCollision) -> u32;
+    fn local_frame_position(&mut self, frame: FrameId) -> [f32; 3];
+    fn disable_static_coll(&mut self, coll: Self::LocalCollision);
     fn break_glass(&mut self, frame: FrameId, dir: [f32; 3], sound_name: &str, flag: bool);
     fn create_crash_model(&mut self, frame: FrameId, pos: [f32; 3], dir: [f32; 3], power: f32);
     fn create_particle(&mut self, particle: i32, pos: [f32; 3], dir: [f32; 3], flags: u32);
@@ -3123,28 +3247,45 @@ pub trait NewExplosionBackend {
     fn add_shoot_light(&mut self, pos: [f32; 3], range: f32, time: i32, flags: u16);
 }
 
-fn explosion_apply_actor(
-    target: ActorId,
+// mafia-re 2a0d9f5 game/mission/game.cpp:3174-3200 and game/tools.cpp:242-261.
+// Both area effects read each slot after the previous hit. Death callbacks
+// can change the lists before the next slot or the inactive count is read.
+pub(crate) fn visit_area_actors<A: Copy, B: NewExplosionBackend<A>>(
+    inputs: [&[A]; 2],
+    backend: &mut B,
+    mut visit: impl FnMut(&mut B, A),
+) {
+    for list in 0..inputs.len() {
+        let count = backend.explosion_actors().unwrap_or(inputs)[list].len();
+        for index in (0..count).rev() {
+            if let Some(&target) = backend.explosion_actors().unwrap_or(inputs)[list].get(index) {
+                visit(backend, target);
+            }
+        }
+    }
+}
+
+pub(crate) fn area_distance_squared(target: [f32; 3], origin: [f32; 3]) -> f32 {
+    let delta = sub_vec3(target, origin);
+    dot_vec3(delta, delta)
+}
+
+fn explosion_apply_actor<A: Copy>(
+    target: A,
     dist2: f32,
     pos: [f32; 3],
     range: f32,
     power: f32,
-    backend: &mut impl NewExplosionBackend,
+    backend: &mut impl NewExplosionBackend<A>,
 ) {
     let mut dir = sub_vec3(backend.actor_world_pos(target), pos);
-    let mut blocked = backend.test_line_h_static_blocked(pos, dir);
-    if blocked {
-        for child in backend.actor_children(target) {
-            if child.frame_type == FRAME_TYPE_VISUAL || child.frame_type == FRAME_TYPE_JOINT {
-                blocked = backend.test_line_h_static_blocked(pos, sub_vec3(child.world_pos, pos));
-                if !blocked {
-                    break;
-                }
-            }
-        }
-        if blocked {
-            return;
-        }
+    if backend.test_line_h_static_blocked(pos, dir)
+        && !backend.any_actor_child(target, |backend, child| {
+            matches!(child.frame_type, FRAME_TYPE_VISUAL | FRAME_TYPE_JOINT)
+                && !backend.test_line_h_static_blocked(pos, sub_vec3(child.world_pos, pos))
+        })
+    {
+        return;
     }
     let mut f = if range != 0.0f32 {
         1.0f32 - (f64::from(dist2).sqrt() as f32) / range
@@ -3178,86 +3319,97 @@ pub const NEW_EXPLOSION_ENTRY: u32 = 0x5aae10;
 /// `PARTICLE_EXPLOSION`), 8..=13 smoke trails at `game_effects >= OPTION_HIGH`
 /// when `smoke` is set, grenade track effect, pedestrian panic, 3D sound at
 /// `game_sounds >= OPTION_MEDIUM`, and a 12 m / 100 ms shoot light.
-pub fn new_explosion(
-    active_actors: &[ActorId],
-    inactive_actors: &[ActorId],
-    params: NewExplosionParams,
-    backend: &mut impl NewExplosionBackend,
+pub fn new_explosion<A: Copy + Eq>(
+    active_actors: &[A],
+    inactive_actors: &[A],
+    params: NewExplosionParams<A>,
+    backend: &mut impl NewExplosionBackend<A>,
 ) {
-    let range2 = params.range * params.range;
     if params.damage {
-        for list in [active_actors, inactive_actors] {
-            for &target in list.iter().rev() {
-                if params.actor == Some(target) {
-                    continue;
-                }
-                let actor_type = backend.actor_type(target);
-                if actor_type == ACTOR_TYPE_TRAFFIC_CAR || actor_type == ACTOR_TYPE_UNKNOWN_B {
-                    backend.actor_hit(ExplosionActorHit {
-                        target,
-                        hit_type: HIT_EXPLOSION,
-                        v1: params.pos,
-                        v2: params.pos,
-                        v3: [params.range, params.range, params.range],
-                        power: params.power,
-                        attacker: params.actor,
-                    });
-                } else {
-                    let delta = sub_vec3(backend.actor_world_pos(target), params.pos);
-                    let dist2 = dot_vec3(delta, delta);
-                    if dist2 < range2 {
-                        explosion_apply_actor(
-                            target,
-                            dist2,
-                            params.pos,
-                            params.range,
-                            params.power,
-                            backend,
-                        );
-                    }
-                }
+        apply_explosion_damage(
+            [active_actors, inactive_actors],
+            params.actor,
+            params.pos,
+            params.range,
+            params.power,
+            backend,
+        );
+    }
+    present_explosion(params, backend);
+}
+
+/// Host projectiles and wrecks already own their fireball, smoke and flash.
+/// Run only the damaging part of NewExplosion for those events.
+pub(crate) fn apply_explosion_damage<A: Copy + Eq>(
+    inputs: [&[A]; 2],
+    source: Option<A>,
+    pos: [f32; 3],
+    range: f32,
+    power: f32,
+    backend: &mut impl NewExplosionBackend<A>,
+) {
+    let range2 = range * range;
+    visit_area_actors(inputs, backend, |backend, target| {
+        if source == Some(target) || !backend.receives_explosion(target) {
+            return;
+        }
+        let actor_type = backend.actor_type(target);
+        if actor_type == ACTOR_TYPE_TRAFFIC_CAR || actor_type == ACTOR_TYPE_UNKNOWN_B {
+            backend.actor_hit(ExplosionActorHit {
+                target,
+                hit_type: HIT_EXPLOSION,
+                v1: pos,
+                v2: pos,
+                v3: [range; 3],
+                power,
+                attacker: source,
+            });
+        } else {
+            let dist2 = area_distance_squared(backend.actor_world_pos(target), pos);
+            if dist2 < range2 {
+                explosion_apply_actor(target, dist2, pos, range, power, backend);
             }
         }
-        backend.traffic_explosion(params.pos, params.range, params.power);
+    });
+    backend.traffic_explosion(pos, range, power);
 
-        let r = params.range * 0.3f32;
-        let glass_colls =
-            backend.find_static_colls_in_locality(params.pos, r, MAT_GLASS, MAT_GLASS);
-        for item in glass_colls.iter().rev() {
-            if let Some(frame) = item.frame {
-                let mut dir = sub_vec3(item.frame_world_pos, params.pos);
-                normalize_vec3_mrg(&mut dir);
-                dir = [dir[0] * 2.0, dir[1] * 2.0, dir[2] * 2.0];
-                backend.disable_static_coll(item.coll);
-                backend.break_glass(frame, dir, "lustr1.wav", true);
-            }
-        }
-
-        let crash_colls =
-            backend.find_static_colls_in_locality(params.pos, r, MAT_CRASH, MAT_CRASH);
-        for item in crash_colls.iter().rev() {
-            if let Some(frame) = item.frame {
-                if (item.flags & COLLHF_DISABLED) == 0 {
-                    let mut dir = sub_vec3(item.frame_world_pos, params.pos);
-                    normalize_vec3_mrg(&mut dir);
-                    dir = [dir[0] * 5.0, dir[1] * 5.0, dir[2] * 5.0];
-                    let to_frame = sub_vec3(params.pos, item.frame_world_pos);
-                    let dist = dot_vec3(to_frame, to_frame).sqrt();
-                    let mut f = if r != 0.0f32 {
-                        1.0f32 - dist / r
-                    } else {
-                        0.0f32
-                    };
-                    if f < 0.0f32 {
-                        f = 0.0f32;
-                    }
-                    f *= params.power;
-                    backend.create_crash_model(frame, params.pos, dir, f);
-                }
-            }
+    let r = range * 0.3f32;
+    let glass_colls = backend.find_static_colls_in_locality(pos, r, MAT_GLASS, MAT_GLASS);
+    for coll in glass_colls.into_iter().rev() {
+        if let Some(frame) = backend.local_collision_frame(coll) {
+            let mut dir = sub_vec3(backend.local_frame_position(frame), pos);
+            normalize_vec3_mrg(&mut dir);
+            dir = [dir[0] * 2.0, dir[1] * 2.0, dir[2] * 2.0];
+            backend.disable_static_coll(coll);
+            backend.break_glass(frame, dir, "lustr1.wav", true);
         }
     }
 
+    let crash_colls = backend.find_static_colls_in_locality(pos, r, MAT_CRASH, MAT_CRASH);
+    for coll in crash_colls.into_iter().rev() {
+        if let Some(frame) = backend.local_collision_frame(coll) {
+            if (backend.local_collision_flags(coll) & COLLHF_DISABLED) == 0 {
+                let mut dir = sub_vec3(backend.local_frame_position(frame), pos);
+                normalize_vec3_mrg(&mut dir);
+                dir = [dir[0] * 5.0, dir[1] * 5.0, dir[2] * 5.0];
+                let to_frame = sub_vec3(pos, backend.local_frame_position(frame));
+                let dist = dot_vec3(to_frame, to_frame).sqrt();
+                let mut f = if r != 0.0f32 {
+                    1.0f32 - dist / r
+                } else {
+                    0.0f32
+                };
+                if f < 0.0f32 {
+                    f = 0.0f32;
+                }
+                f *= power;
+                backend.create_crash_model(frame, pos, dir, f);
+            }
+        }
+    }
+}
+
+fn present_explosion<A>(params: NewExplosionParams<A>, backend: &mut impl NewExplosionBackend<A>) {
     let particle = if params.big {
         PARTICLE_EXPLOSION_BIG
     } else {
@@ -3503,6 +3655,9 @@ impl GameInlineState {
             playing: false,
             paused: false,
             position_ms: 0,
+            sub_ms_frames: 0,
+            vorbis: false,
+            play_source: None,
         });
         self.ishows.insert(id);
         id
@@ -3621,6 +3776,12 @@ impl GameInlineState {
     pub fn stream_play(&mut self, id: i32, music_volume: f32) -> Result<bool, &'static str> {
         if let Some(pos) = self.stream_shows.find_index(id) {
             let entry = &mut self.stream_shows.shows[pos];
+            // mafia-re 2a0d9f5 ls3df/IGraph/IShow.cpp:605-611,692-718,724-771.
+            // A drained or stopped Ogg is refilled from zero. Pause and a
+            // positioning command keep the current cursor instead.
+            if entry.vorbis && !entry.playing && !entry.paused {
+                entry.seek_ms(0);
+            }
             entry.playing = true;
             entry.paused = false;
             entry.device_volume_bits = music_volume.to_bits();
@@ -3635,14 +3796,26 @@ impl GameInlineState {
         Ok(false)
     }
 
+    pub(crate) fn play_script_stream(&mut self, id: i32, source: String) -> Result<(), String> {
+        if self.stream_play(id, 1.0).map_err(str::to_string)? {
+            if let Some(pos) = self.stream_shows.find_index(id) {
+                self.stream_shows.shows[pos].play_source = Some(source);
+            }
+        }
+        Ok(())
+    }
+
     /// `STREAM_PAUSE` (opcode 184, `C_program.cpp:5502-5512`): pauses a live
     /// stream if present; missing ids advance silently (native null guard).
     pub fn stream_pause(&mut self, id: i32) -> bool {
         let Some(pos) = self.stream_shows.find_index(id) else {
             return false;
         };
-        self.stream_shows.shows[pos].playing = false;
-        self.stream_shows.shows[pos].paused = true;
+        let entry = &mut self.stream_shows.shows[pos];
+        if entry.playing || !entry.vorbis {
+            entry.playing = false;
+            entry.paused = true;
+        }
         true
     }
 
@@ -3654,8 +3827,8 @@ impl GameInlineState {
         };
         let entry = &mut self.stream_shows.shows[pos];
         entry.playing = false;
+        entry.seek_ms(0);
         entry.paused = false;
-        entry.position_ms = 0;
         true
     }
 
@@ -3682,8 +3855,7 @@ impl GameInlineState {
     }
 
     /// `TIMERON` (opcode 50): stages the timer request words. Overwrites
-    /// any earlier request, mirroring the native stores; the HUD
-    /// countdown display stays deferred.
+    /// any earlier request. The live clock is kept by the indicators.
     pub fn timer_on(&mut self, hour: u32, minute: u32, second: u32, interval: u32) {
         self.timer_request = Some(StagedTimer {
             hour,
@@ -4388,32 +4560,40 @@ pub struct BlockCandidate {
 /// Native `C_entity` sink for [`entity_block`]: seating for the cinema versus
 /// waking for the subtitles.
 pub trait EntityBlockBackend {
-    fn seat_for_cinema(&mut self, actor: ActorId, unknown: bool);
+    fn seat_for_cinema(&mut self, actor: ActorId, hide: bool);
     fn wake_for_subtitles(&mut self, actor: ActorId);
 }
 
-/// FUNCTION: GAME RVA 0x1b7ed0, VA 0x5b7ed0 (`game.cpp:3778-3802`,
+/// Share the native visit order with the live session without converting
+/// owner-scoped references to the fixture backend's numeric actor IDs.
+/// mafia-re 2a0d9f5 game/mission/game.cpp:6504-6527.
+pub(crate) fn entity_block_order<'a, T>(
+    active: &'a [T],
+    inactive: &'a [T],
+) -> impl Iterator<Item = &'a T> {
+    active.iter().rev().chain(inactive.iter().rev())
+}
+
+/// FUNCTION: GAME RVA 0x1b7ed0, VA 0x5b7ed0 (`game.cpp:6504-6527`,
 /// `C_game::EntityBlock`): every entity actor of the active list, then of the
 /// inactive list, both scanned from the back, is seated for the cinema while
-/// `block` holds (carrying `unknown`) and woken for the subtitles otherwise.
+/// `block` holds (carrying `hide`) and woken for the subtitles otherwise.
 /// Entity behavior stays with the actor owner behind the backend.
 pub fn entity_block(
     block: bool,
-    unknown: bool,
+    hide: bool,
     active: &[BlockCandidate],
     inactive: &[BlockCandidate],
     backend: &mut impl EntityBlockBackend,
 ) {
-    for list in [active, inactive] {
-        for candidate in list.iter().rev() {
-            if !candidate.is_entity {
-                continue;
-            }
-            if block {
-                backend.seat_for_cinema(candidate.actor, unknown);
-            } else {
-                backend.wake_for_subtitles(candidate.actor);
-            }
+    for candidate in entity_block_order(active, inactive) {
+        if !candidate.is_entity {
+            continue;
+        }
+        if block {
+            backend.seat_for_cinema(candidate.actor, hide);
+        } else {
+            backend.wake_for_subtitles(candidate.actor);
         }
     }
 }
@@ -4679,7 +4859,7 @@ pub trait LoadDiffDataBackend {
     fn load_program_from_chunk(&mut self, chunk_bytes: &[u8]) -> Option<(DiffProgram, usize)>;
 }
 
-struct DiffChunkReader<'a> {
+pub(crate) struct DiffChunkReader<'a> {
     data: &'a [u8],
     pos: usize,
     stack: Vec<usize>,
@@ -4690,7 +4870,7 @@ impl<'a> DiffChunkReader<'a> {
     const MAX_FIXED_STRING_LEN: usize = 255;
     const MAX_SECTOR_NAME_LEN: usize = 4096;
 
-    fn new(data: &'a [u8]) -> Self {
+    pub(crate) fn new(data: &'a [u8]) -> Self {
         Self {
             data,
             pos: 0,
@@ -4702,17 +4882,17 @@ impl<'a> DiffChunkReader<'a> {
         self.stack.last().copied().unwrap_or(self.data.len())
     }
 
-    fn size(&self) -> usize {
+    pub(crate) fn size(&self) -> usize {
         self.current_end().saturating_sub(self.pos)
     }
 
-    fn remaining_slice(&self) -> &'a [u8] {
+    pub(crate) fn remaining_slice(&self) -> &'a [u8] {
         let end = self.current_end().min(self.data.len());
         let start = self.pos.min(end);
         &self.data[start..end]
     }
 
-    fn advance(&mut self, n: usize) -> Result<(), DiffDataError> {
+    pub(crate) fn advance(&mut self, n: usize) -> Result<(), DiffDataError> {
         if n > self.size() {
             return Err(DiffDataError::Truncated);
         }
@@ -4720,7 +4900,7 @@ impl<'a> DiffChunkReader<'a> {
         Ok(())
     }
 
-    fn r_ascend(&mut self) -> Result<u16, DiffDataError> {
+    pub(crate) fn r_ascend(&mut self) -> Result<u16, DiffDataError> {
         if self.stack.len() >= Self::MAX_STACK_DEPTH {
             return Err(DiffDataError::ChunkNestingOverflow);
         }
@@ -4750,7 +4930,7 @@ impl<'a> DiffChunkReader<'a> {
         Ok(chunk_type)
     }
 
-    fn descend(&mut self) {
+    pub(crate) fn descend(&mut self) {
         if let Some(end) = self.stack.pop() {
             self.pos = end;
         }
@@ -4769,31 +4949,31 @@ impl<'a> DiffChunkReader<'a> {
         Ok(slice)
     }
 
-    fn read_i32(&mut self) -> Result<i32, DiffDataError> {
+    pub(crate) fn read_i32(&mut self) -> Result<i32, DiffDataError> {
         let b = self.read_exact(4)?;
         Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    fn read_u32(&mut self) -> Result<u32, DiffDataError> {
+    pub(crate) fn read_u32(&mut self) -> Result<u32, DiffDataError> {
         let b = self.read_exact(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    fn read_f32(&mut self) -> Result<f32, DiffDataError> {
+    pub(crate) fn read_f32(&mut self) -> Result<f32, DiffDataError> {
         let b = self.read_exact(4)?;
         Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    fn read_bool(&mut self) -> Result<bool, DiffDataError> {
+    pub(crate) fn read_bool(&mut self) -> Result<bool, DiffDataError> {
         let b = self.read_exact(1)?;
         Ok(b[0] != 0)
     }
 
-    fn read_vec3(&mut self) -> Result<[f32; 3], DiffDataError> {
+    pub(crate) fn read_vec3(&mut self) -> Result<[f32; 3], DiffDataError> {
         Ok([self.read_f32()?, self.read_f32()?, self.read_f32()?])
     }
 
-    fn read_quat(&mut self) -> Result<[f32; 4], DiffDataError> {
+    pub(crate) fn read_quat(&mut self) -> Result<[f32; 4], DiffDataError> {
         Ok([
             self.read_f32()?,
             self.read_f32()?,
@@ -4803,16 +4983,27 @@ impl<'a> DiffChunkReader<'a> {
     }
 
     fn read_len_string(&mut self) -> Result<String, DiffDataError> {
+        Ok(String::from_utf8_lossy(self.read_name()?).into_owned())
+    }
+
+    pub(crate) fn position(&self) -> usize {
+        self.pos
+    }
+
+    pub(crate) fn read_name(&mut self) -> Result<&'a [u8], DiffDataError> {
         let len = self.read_i32()?;
         if len < 0 || (len as usize) > Self::MAX_FIXED_STRING_LEN {
             return Err(DiffDataError::InvalidStringLength);
         }
         let bytes = self.read_exact(len as usize)?;
-        let nul_trimmed = bytes.split(|&b| b == 0).next().unwrap_or(bytes);
-        Ok(String::from_utf8_lossy(nul_trimmed).into_owned())
+        Ok(bytes.split(|&b| b == 0).next().unwrap_or(bytes))
     }
 
     fn read_nul_string(&mut self) -> Result<String, DiffDataError> {
+        Ok(String::from_utf8_lossy(self.read_sector_name()?).into_owned())
+    }
+
+    pub(crate) fn read_sector_name(&mut self) -> Result<&'a [u8], DiffDataError> {
         let len = self.read_i32()?;
         if len < 0 || (len as usize) > Self::MAX_SECTOR_NAME_LEN {
             return Err(DiffDataError::InvalidStringLength);
@@ -4821,8 +5012,7 @@ impl<'a> DiffChunkReader<'a> {
             .checked_add(1)
             .ok_or(DiffDataError::InvalidStringLength)?;
         let bytes = self.read_exact(total)?;
-        let nul_trimmed = bytes.split(|&b| b == 0).next().unwrap_or(bytes);
-        Ok(String::from_utf8_lossy(nul_trimmed).into_owned())
+        Ok(bytes.split(|&b| b == 0).next().unwrap_or(bytes))
     }
 }
 
@@ -5153,8 +5343,8 @@ pub struct GameInitLists {
     /// `created_frames` (+0x20): borrowed frames. Init neither unlinks nor
     /// releases them; those operations belong to Done, not this clear.
     pub created_frames: Vec<crate::script_scheduler::FrameReferenceId>,
-    /// `diff_frames` (+0x2adc): borrowed live-owner identities. `LoadDiffData`
-    /// is unported; Init drops references without releasing the frames.
+    /// `diff_frames` (+0x2adc): borrowed live-owner identities. Init drops
+    /// references without releasing the frames.
     pub diff_frames: Vec<crate::script_scheduler::FrameReferenceId>,
     /// `diff_actors` (+0x2aec): borrowed actor incarnations, not allocations.
     pub diff_actors: Vec<crate::script_scheduler::ActorReferenceId>,
@@ -5187,10 +5377,16 @@ pub struct GameInitLists {
     /// identities of the boxes the scripts place. `Done` takes each box out
     /// through `BoxPlacementDel`; `Init`'s `clear()` drops the pointers only.
     pub boxes: Vec<BoxPlacementRef>,
-    /// `box_dests` (+0x2e90, `std::vector<S_box_dest*>`): borrowed
-    /// identities of the boxes' destinations. `Done` deletes them; `Init`'s
-    /// `clear()` drops the pointers only.
+    /// `box_dests` (+0x2e90). Each destination borrows its scene frame.
     pub box_dests: Vec<BoxDestRef>,
+    /// The game's single drop action, shared by carried and script-moved boxes.
+    pub(crate) box_dest_object: Option<crate::using_object::UsingObjectRecord>,
+    /// A frame's former mission actor waits for the script lease to return
+    /// before InvalidateActor, GameDone and Release can run.
+    pub(crate) removed_box_actors: Vec<crate::script_scheduler::ActorReferenceId>,
+    pub(crate) interrupted_box_actor: Option<crate::script_scheduler::ActorReferenceId>,
+    /// A failed pickup/drop can already have moved a model or released a clip.
+    pub(crate) interrupted_box_action: Option<crate::using_object::UsingObjectId>,
     /// `box_placement_temp` (+0x30, `std::vector<S_box_placement_temp>`):
     /// the trivially-destructible records `BoxPlacement_SaveInfo` keeps.
     pub box_placement_temp: Vec<BoxPlacementTemp>,
@@ -5236,7 +5432,7 @@ impl GameInitLists {
     /// `box_placement_temp` (+0x30, move helper 0x5bc870), each followed by
     /// the range-destroy call 0x4d2040 and the store of the new end into
     /// the vector's `last` (+0x8). No `delete` runs: the
-    /// pointees of `boxes`/`box_dests` stay with their (unported) owners and
+    /// pointees of `boxes` stay with their live owners and
     /// the temporary records are trivial. Working name, no function credit.
     pub fn init_box_placement_clear(&mut self) {
         self.boxes.clear();
@@ -5294,7 +5490,7 @@ impl BloodRef {
 /// this host projection is not a native-layout overlay. Frames and parent
 /// are borrowed owner-scoped identities; the saved scalars stay f32 and
 /// quaternion components retain native x/y/z/s order without normalization.
-/// Its writer AddFramePlacement (0x5b0300) remains unported.
+/// Scripted world items also save their original model placements here.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SavedFramePlacement {
     frame: crate::script_scheduler::FrameReferenceId,
@@ -5326,9 +5522,8 @@ impl SavedFramePlacement {
     }
 }
 
-#[cfg(test)]
 impl SavedFramePlacement {
-    pub(crate) const fn staged(
+    pub(crate) const fn new(
         frame: crate::script_scheduler::FrameReferenceId,
         pos: [f32; 3],
         rot: [f32; 4],
@@ -5376,41 +5571,75 @@ fn clear_blood_and_frame_pools(lists: &mut impl BloodAndFramePoolLists) {
     lists.created_frames().clear();
 }
 
-/// Borrowed identity of one `C_game::S_box_placement` (mafia-re
-/// game/mission/game.h:322-337 at pin fe7e746). Its allocation and members
-/// belong to `BoxPlacementAdd` (mafia-re's BoxPlacement span GAME
-/// 0x5b2a00-0x5b4547, unported), so
-/// no member is represented here and holding the identity grants no access.
+/// One placement of one frame. Removing and replacing the box retires
+/// the old collision and action even if the frame itself stays alive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct BoxPlacementRef(u32);
+pub struct BoxPlacementRef {
+    frame: crate::script_scheduler::FrameReferenceId,
+    generation: u64,
+}
 
-/// Borrowed identity of one `C_game::S_box_dest` (game.h:339-343 at pin
-/// fe7e746), allocated by `BoxPlacementDestAdd` (unported); opaque here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct BoxDestRef(u32);
-
-#[cfg(test)]
 impl BoxPlacementRef {
-    /// Test staging while `BoxPlacementAdd` stays unported.
+    pub(crate) fn new(frame: crate::script_scheduler::FrameReferenceId) -> Self {
+        Self {
+            frame,
+            generation: crate::frame_lookup::incarnation(),
+        }
+    }
+
+    pub fn frame(self) -> crate::script_scheduler::FrameReferenceId {
+        self.frame
+    }
+
+    /// Deliberately lacks an allocation in the live world.
+    #[cfg(test)]
     pub(crate) const fn staged(identity: u32) -> Self {
-        Self(identity)
+        Self {
+            frame: crate::script_scheduler::FrameReferenceId::from_existing(identity),
+            generation: 0,
+        }
     }
 }
 
-#[cfg(test)]
+/// mafia-re 2a0d9f5 game/mission/game.h:340-361. The grid and action
+/// list borrow this allocation by the same handle as the game's list.
+#[derive(Debug)]
+pub(crate) struct LiveBoxPlacement {
+    pub(crate) id: i32,
+    pub(crate) on: bool,
+    pub(crate) coll: crate::game_collision::DynamicCollisionObject,
+    pub(crate) inverse: crate::native_transform::SMatrix,
+    pub(crate) action: Option<crate::using_object::UsingObjectRecord>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BoxDestRef {
+    pub(crate) frame: crate::script_scheduler::FrameReferenceId,
+    pub(crate) id: i32,
+}
+
 impl BoxDestRef {
-    /// Test staging while `BoxPlacementDestAdd` stays unported.
+    pub fn frame(self) -> crate::script_scheduler::FrameReferenceId {
+        self.frame
+    }
+
+    pub fn id(self) -> i32 {
+        self.id
+    }
+
+    #[cfg(test)]
     pub(crate) const fn staged(identity: u32) -> Self {
-        Self(identity)
+        Self {
+            frame: crate::script_scheduler::FrameReferenceId::from_existing(identity),
+            id: 0,
+        }
     }
 }
 
 /// `C_game::S_box_placement_temp` (mafia-re game/mission/game.h:173-179 at
 /// pin fe7e746, member names mafia-re's): where a box was when
 /// `BoxPlacement_SaveInfo` (GAME 0x5b36b0) kept it. The frames are borrowed;
-/// `parent` is `None` for a native NULL `GetParent()`. Its writer
-/// `BoxPlacement_SaveInfo` is unported, so only tests construct one
-/// ([`BoxPlacementTemp::staged`]); the fields are read through accessors.
+/// `parent` is `None` for a native NULL `GetParent()`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BoxPlacementTemp {
     frame: crate::script_scheduler::FrameReferenceId,
@@ -5434,13 +5663,18 @@ impl BoxPlacementTemp {
     pub fn dir(&self) -> [f32; 3] {
         self.dir
     }
-}
 
-#[cfg(test)]
-impl BoxPlacementTemp {
-    /// Test staging while `BoxPlacement_SaveInfo` (GAME 0x5b36b0) stays
-    /// unported.
+    #[cfg(test)]
     pub(crate) const fn staged(
+        frame: crate::script_scheduler::FrameReferenceId,
+        parent: Option<crate::script_scheduler::FrameReferenceId>,
+        pos: [f32; 3],
+        dir: [f32; 3],
+    ) -> Self {
+        Self::new(frame, parent, pos, dir)
+    }
+
+    pub(crate) const fn new(
         frame: crate::script_scheduler::FrameReferenceId,
         parent: Option<crate::script_scheduler::FrameReferenceId>,
         pos: [f32; 3],
@@ -5464,49 +5698,24 @@ pub struct InvisibleActor {
     pub frame: u32,
 }
 
-/// `C_game::sound_arena` (+0x2b3c), a `soundArena` (mafia-re
-/// game/tools.h:144-157 at pin fe7e746). Its members' meanings are not
-/// recovered: the 0x200-byte block and the two words stay opaque until
-/// `SoundEmit`/`InvalidateActor` (unported) are reconstructed.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SoundArena {
-    unknown_0: [u8; 0x200],
-    unknown_200: i32,
-    unknown_204: i32,
-}
-
-impl Default for SoundArena {
-    /// `C_game` construction zero-fills it (no constructor of its own).
-    fn default() -> Self {
-        Self {
-            unknown_0: [0; 0x200],
-            unknown_200: 0,
-            unknown_204: 0,
-        }
-    }
-}
+/// C_game::sound_arena. Init, SoundEmit and InvalidateActor share this
+/// ring (mafia-re 2a0d9f5 game/tools.cpp:855-936, game/tools.h:197-226).
+pub use crate::game_tail_helpers::SoundArena;
 
 impl SoundArena {
-    /// FUNCTION: GAME 0x55fcf0 (`soundArena::Init`, mafia-re
-    /// game/tools.cpp:399-404 at pin fe7e746; PS2 name). `rep stosd` of
-    /// 0x80 zero dwords over +0x0, then `+0x200 = 0`, `+0x204 = 0`.
-    pub fn init(&mut self) {
-        self.unknown_0 = [0; 0x200];
-        self.unknown_200 = 0;
-        self.unknown_204 = 0;
-    }
-
     /// Whether every member holds its `Init` zero.
     pub fn is_cleared(&self) -> bool {
         *self == Self::default()
     }
 
-    /// Test staging while the arena's writers stay unported.
+    /// Stage a nonempty ring before testing the game's Init reset.
     #[cfg(test)]
-    pub(crate) fn stage(&mut self, byte: u8, unknown_200: i32, unknown_204: i32) {
-        self.unknown_0 = [byte; 0x200];
-        self.unknown_200 = unknown_200;
-        self.unknown_204 = unknown_204;
+    pub(crate) fn stage(&mut self, id: u8, last: usize, next_clear: u32) {
+        for sound in &mut self.sounds {
+            sound.id = u32::from(id);
+        }
+        self.last = last;
+        self.next_clear = next_clear;
     }
 }
 
@@ -8227,11 +8436,7 @@ impl GameInlineState {
     /// `docs/rewrite-overlay.json` nor `docs/progress.json`. No
     /// original-runtime validation is claimed.
     pub fn timer_timeout(&self, backend: &mut impl ScriptEventBackend) -> bool {
-        if self.timeout_program != 0 {
-            backend.set_event(self.timeout_program, self.timeout_event);
-            return true;
-        }
-        false
+        self.timeout.fire_external(backend)
     }
 
     /// FUNCTION: GAME RVA 0x1b0680, VA 0x5b0680 (`game/mission/game.cpp:4529-4534`,
@@ -8245,11 +8450,7 @@ impl GameInlineState {
     /// `docs/rewrite-overlay.json` nor `docs/progress.json`. No
     /// original-runtime validation is claimed.
     pub fn pfire_fire(&self, backend: &mut impl ScriptEventBackend) -> bool {
-        if self.player_fire_program != 0 {
-            backend.set_event(self.player_fire_program, self.player_fire_event);
-            return true;
-        }
-        false
+        self.player_fire.fire_external(backend)
     }
 
     /// FUNCTION: GAME RVA 0x1b06a0, VA 0x5b06a0 (`game/mission/game.cpp:4536-4541`,
@@ -8263,11 +8464,7 @@ impl GameInlineState {
     /// `docs/rewrite-overlay.json` nor `docs/progress.json`. No
     /// original-runtime validation is claimed.
     pub fn phorn_horn(&self, backend: &mut impl ScriptEventBackend) -> bool {
-        if self.player_horn_program != 0 {
-            backend.set_event(self.player_horn_program, self.player_horn_event);
-            return true;
-        }
-        false
+        self.player_horn.fire_external(backend)
     }
 
     /// FUNCTION: GAME RVA 0x1b06c0, VA 0x5b06c0 (`game/mission/game.cpp:4543-4548`,
@@ -8281,11 +8478,7 @@ impl GameInlineState {
     /// `docs/rewrite-overlay.json` nor `docs/progress.json`. No
     /// original-runtime validation is claimed.
     pub fn wfall_player(&self, backend: &mut impl ScriptEventBackend) -> bool {
-        if self.player_wfall_program != 0 {
-            backend.set_event(self.player_wfall_program, self.player_wfall_event);
-            return true;
-        }
-        false
+        self.player_wfall.fire_external(backend)
     }
 }
 
@@ -11006,17 +11199,14 @@ mod tests {
             .blood_manager
             .bloods
             .extend([BloodRef::staged(1, 7), BloodRef::staged(2, 7)]);
-        pools
-            .lists
-            .frame_placements
-            .push(SavedFramePlacement::staged(
-                frame,
-                [1.0, 2.0, 3.0],
-                [4.0, 5.0, 6.0, 7.0],
-                [8.0, 9.0, 10.0],
-                None,
-                false,
-            ));
+        pools.lists.frame_placements.push(SavedFramePlacement::new(
+            frame,
+            [1.0, 2.0, 3.0],
+            [4.0, 5.0, 6.0, 7.0],
+            [8.0, 9.0, 10.0],
+            None,
+            false,
+        ));
         pools.lists.hidden_frames.extend([frame; 3]);
         pools.lists.created_frames.extend([frame; 2]);
 
@@ -11081,7 +11271,7 @@ mod tests {
             .bloods
             .extend([BloodRef::staged(1, 7), BloodRef::staged(1, 7)]);
         lists.frame_placements = Vec::with_capacity(8);
-        lists.frame_placements.push(SavedFramePlacement::staged(
+        lists.frame_placements.push(SavedFramePlacement::new(
             child_ref,
             [75.0, 50.0, 25.0],
             [2.0, 3.0, 4.0, 5.0],
@@ -11135,7 +11325,7 @@ mod tests {
         let position_bits = [0x80000000, 0x00000001, 0x7fc000a1];
         let rotation_bits = [0x40000000, 0xc0400000, 0x80000000, 0x7fc000b2];
         let scale_bits = [0xffc000c3, 0x7f800000, 0x80000001];
-        let placement = SavedFramePlacement::staged(
+        let placement = SavedFramePlacement::new(
             frame,
             position_bits.map(f32::from_bits),
             rotation_bits.map(f32::from_bits),
@@ -11151,7 +11341,7 @@ mod tests {
         assert_eq!(placement.rot().map(f32::to_bits), rotation_bits);
         assert_eq!(placement.scale().map(f32::to_bits), scale_bits);
 
-        let disabled = SavedFramePlacement::staged(
+        let disabled = SavedFramePlacement::new(
             frame,
             placement.pos(),
             placement.rot(),
@@ -13784,17 +13974,19 @@ mod tests {
             lights: usize,
         }
         impl NewExplosionBackend for FakeExplosion {
-            fn actor_type(&self, actor: ActorId) -> u32 {
+            type LocalCollision = u32;
+
+            fn actor_type(&mut self, actor: ActorId) -> u32 {
                 if actor == 2 {
                     ACTOR_TYPE_TRAFFIC_CAR
                 } else {
                     ACTOR_TYPE_ENTITY
                 }
             }
-            fn actor_world_pos(&self, _actor: ActorId) -> [f32; 3] {
+            fn actor_world_pos(&mut self, _actor: ActorId) -> [f32; 3] {
                 [5.0, 0.0, 0.0]
             }
-            fn actor_children(&self, _actor: ActorId) -> Vec<ExplosionChildView> {
+            fn actor_children(&mut self, _actor: ActorId) -> Vec<ExplosionChildView> {
                 vec![ExplosionChildView {
                     frame_type: FRAME_TYPE_VISUAL,
                     world_pos: [5.0, 1.0, 0.0],
@@ -13814,22 +14006,33 @@ mod tests {
                 _radius: f32,
                 mat_min: u8,
                 _mat_max: u8,
-            ) -> Vec<ExplosionLocalityColl> {
+            ) -> Vec<u32> {
                 if mat_min == MAT_GLASS {
-                    vec![ExplosionLocalityColl {
-                        coll: 10,
-                        frame: Some(200),
-                        frame_world_pos: [1.0, 0.0, 0.0],
-                        flags: 0,
-                    }]
+                    vec![10]
                 } else {
-                    vec![ExplosionLocalityColl {
-                        coll: 11,
-                        frame: Some(300),
-                        frame_world_pos: [1.0, 0.0, 0.0],
-                        flags: 0,
-                    }]
+                    // Creating crash 11 disables its sibling 12. Do not
+                    // read the latter's transform after that side effect.
+                    vec![12, 11]
                 }
+            }
+            fn local_collision_frame(&mut self, coll: u32) -> Option<FrameId> {
+                Some(match coll {
+                    10 => 200,
+                    11 => 300,
+                    12 => 400,
+                    _ => unreachable!(),
+                })
+            }
+            fn local_collision_flags(&mut self, coll: u32) -> u32 {
+                if coll == 12 && self.crashes.contains(&300) {
+                    COLLHF_DISABLED
+                } else {
+                    0
+                }
+            }
+            fn local_frame_position(&mut self, frame: FrameId) -> [f32; 3] {
+                assert_ne!(frame, 400);
+                [1.0, 0.0, 0.0]
             }
             fn disable_static_coll(&mut self, _coll: u32) {}
             fn break_glass(

@@ -58,6 +58,24 @@ pub struct EntityProcessState {
     /// C_entity +0x630 byte: SHUT_UP stores 1 for a decoded 0, else 0.
     pub shut_up: u8,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EntityCallback {
+    EventBegin,
+    EventEnd,
+}
+
+impl EntityProcessState {
+    /// C_entity::CallBack, Game.exe RVA 0x124070. See mafia-re 2a0d9f5
+    /// game/ai/jp_ai_entity.cpp:12008-12019 and game/mission/C_program.h:687-691.
+    pub(crate) fn call_back(&mut self, action: EntityCallback) {
+        use crate::ai_entity_core::{ESCRIPTF_JOB_DONE, ESCRIPTF_JOB_STATE};
+        match action {
+            EntityCallback::EventBegin => self.process_flags |= ESCRIPTF_JOB_DONE,
+            EntityCallback::EventEnd => self.process_flags &= !ESCRIPTF_JOB_STATE,
+        }
+    }
+}
+
 impl EntityState {
     pub(crate) fn construct(seed: EntitySeed) -> Self {
         let mut program = CProgram::construct(seed.program);
@@ -84,9 +102,66 @@ impl EntityState {
     pub fn process_state(&self) -> EntityProcessState {
         self.process
     }
+    /// SetEvent changes the entity's flags before pushing the return command.
+    /// During its own dispatch the caller already holds the program half.
+    pub(crate) fn program_and_process_mut(
+        &mut self,
+    ) -> (Option<&mut CProgram>, &mut EntityProcessState) {
+        (self.program.as_mut(), &mut self.process)
+    }
     pub(crate) fn store_process_state(&mut self, state: &EntityProcessState) {
         self.process = *state;
     }
+
+    /// Only a job actually admitted by this command can hold an event.
+    /// mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:9871-9905,10144-10159,
+    /// 10375-10399,10572-10588,10729-10744.
+    pub(crate) fn bind_event_job(&mut self, job: game_init::ScriptActionJob) {
+        use crate::ai_entity_core::{ESCRIPTF_JOB_DONE, ESCRIPTF_JOB_DONE2};
+        use crate::original_program::ScriptEntityAction as Action;
+        if self.process.process_flags & ESCRIPTF_JOB_DONE == 0
+            || !matches!(
+                job.action,
+                Action::Move { .. }
+                    | Action::ApproachCar { .. }
+                    | Action::Follow { .. }
+                    | Action::Fire { .. }
+                    | Action::RunAway { .. }
+            )
+        {
+            return;
+        }
+        self.game_init.action_manager.event_job = Some(job.key());
+        self.game_init.command_state = 1;
+        self.process.process_flags &= !ESCRIPTF_JOB_DONE2;
+    }
+
+    /// Consume the AI return once. JOB_DONE itself belongs to EventEnd.
+    /// Game.exe RVAs 0x11ff37-0x11ff5a,0x12314e-0x12317b (REA ev_de8ea02106).
+    pub(crate) fn poll_event_job(
+        &mut self,
+        pc: u32,
+    ) -> Result<crate::original_program::ScriptJobPoll, &'static str> {
+        use crate::ai_entity_core::{ESCRIPTF_JOB_DONE2, ESCRIPTF_JOB_RUNNING};
+        use crate::original_program::ScriptJobPoll;
+        let manager = &mut self.game_init.action_manager;
+        let Some(key) = manager.event_job else {
+            return Ok(ScriptJobPoll::Issue);
+        };
+        if key.program_counter != pc || self.game_init.command_state != 1 {
+            return Err("event job lost its issuing command");
+        }
+        match manager.script_job {
+            Some(job) if job.key() == key => return Ok(ScriptJobPoll::Pending),
+            None if self.process.process_flags & ESCRIPTF_JOB_DONE2 != 0 => {}
+            _ => return Err("event job lost its AI owner"),
+        }
+        self.process.process_flags &= !(ESCRIPTF_JOB_DONE2 | ESCRIPTF_JOB_RUNNING);
+        self.game_init.command_state = 0;
+        manager.event_job = None;
+        Ok(ScriptJobPoll::Complete)
+    }
+
     /// Single-source-of-truth `C_entity::script_flags` (`+0xf08`, `process.process_flags`).
     pub fn script_flags(&self) -> u32 {
         self.process.process_flags
@@ -98,6 +173,33 @@ impl EntityState {
     /// Single-source-of-truth `C_entity::talkman.enabled` (`+0x10cc`, `process.shut_up != 0`).
     pub fn talkman_enabled(&self) -> bool {
         self.process.shut_up != 0
+    }
+    /// The script getter removes a block level. Scheduling checks the raw
+    /// owner instead (mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:1175-1179).
+    /// Game.exe 08398317 RVAs 0x108347 / 0x108351 branch unsigned to the
+    /// return at 0x10a1ed (REA ev_74714db0f9, ev_c7453193c1, ev_14ee1ed93f).
+    pub fn is_ai_blocked(&self) -> bool {
+        self.game_init.ai_state >= crate::ai_entity_core::ENTITY_STATE_BLOCKED
+    }
+    // mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:16962-16991. GAME
+    // RVAs 0x12ff59 / 0x12ffe9 use a 32-bit add and unsigned comparison.
+    pub(crate) fn block_ai(&mut self) {
+        self.game_init.ai_state = self
+            .game_init
+            .ai_state
+            .wrapping_add(crate::ai_entity_core::ENTITY_STATE_BLOCKED);
+    }
+    pub(crate) fn unblock_ai(&mut self) {
+        if self.is_ai_blocked() {
+            self.game_init.ai_state -= crate::ai_entity_core::ENTITY_STATE_BLOCKED;
+        }
+    }
+    pub(crate) fn set_hidden_by_block(&mut self, hidden: bool) {
+        if hidden {
+            self.process.process_flags |= crate::ai_entity_core::ESCRIPTF_HIDDEN;
+        } else {
+            self.process.process_flags &= !crate::ai_entity_core::ESCRIPTF_HIDDEN;
+        }
     }
     pub fn game_init_state(&self) -> &game_init::EntityGameInitState {
         &self.game_init
@@ -165,6 +267,8 @@ impl EntityState {
 
         // Step 10: action_manager.Clear(true).
         self.game_init.action_manager.clear(true);
+        self.game_init.script_passenger = None;
+        self.game_init.script_speech = None;
 
         // Steps 11–12: EVENT_USE_AB & EVENT_HIT_FROM_PLAYER reported for caller.
         // Step 13: "Neck" (fallback "neck") frame handle.
@@ -244,6 +348,8 @@ impl EntityState {
     /// `UsingObjects::del_object`.
     pub fn apply_game_done_head(&mut self) {
         self.game_init.action_manager.clear(false);
+        self.game_init.script_passenger = None;
+        self.game_init.script_speech = None;
         self.game_init.blocked_cons.clear();
         self.game_init.fight_modes.destroy();
         self.game_init.sensors.destroy();

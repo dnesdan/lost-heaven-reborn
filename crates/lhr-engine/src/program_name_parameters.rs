@@ -1,8 +1,8 @@
-//! FINDFRAME / FINDACTOR / RECADDACTOR parameters on the existing tokenizer.
+//! Named frame, actor and box parameters on the existing tokenizer.
 //! Reference: mafia-re 6c9f71c9bb52da7188eced90f9f732e7290657e9,
 //! game/mission/C_program.cpp DecodeParams and C_program.h S_name_params.
 //! This is source-backed parameter handling, not original-runtime equivalence
-//! or execution of the three commands. The original fixed name field is 64 bytes.
+//! or execution of the commands. The original fixed name field is 64 bytes.
 #![forbid(unsafe_code)]
 
 use crate::program_parser::{c_length, extrude_params, extrude_string, ProgramParserError};
@@ -98,7 +98,11 @@ impl NameParameterSlot {
         if !supports_name_opcode(opcode) {
             return Err(NameDecodeError::UnsupportedOpcode(opcode));
         }
-        if !(1..=2).contains(&parameters.count) {
+        // mafia-re 2a0d9f5 game/mission/C_program.cpp:1081-1118. Box IDs
+        // share S_name_params but require a second, quoted argument.
+        if !(1..=2).contains(&parameters.count)
+            || (matches!(opcode, 153 | 155) && parameters.count != 2)
+        {
             return Ok(false);
         }
         self.parameter = backend
@@ -143,7 +147,7 @@ impl NameParameterSlot {
 }
 
 pub fn supports_name_opcode(opcode: u32) -> bool {
-    matches!(opcode, 13 | 18 | 43)
+    matches!(opcode, 13 | 18 | 43 | 153 | 155)
 }
 
 #[cfg(test)]

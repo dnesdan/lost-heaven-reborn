@@ -260,6 +260,39 @@ impl RuntimeAudio {
     pub fn set_sound_volume(&self, id: &SoundId, volume: f32) -> Result<()> {
         self.sound_command(id, Command::Volume(volume)).map(|_| ())
     }
+    pub(crate) fn sound_volume(&self, id: &SoundId) -> Result<f32> {
+        id.check_owner(self)?;
+        let mixer = self.lock()?;
+        Ok(mixer.sounds[&id.checked_handle(&mixer)?].volume)
+    }
+
+    pub(crate) fn sound_looping(&self, id: &SoundId) -> Result<bool> {
+        id.check_owner(self)?;
+        let mixer = self.lock()?;
+        Ok(mixer.sounds[&id.checked_handle(&mixer)?].looping)
+    }
+
+    /// Synchronize a single scene frame without walking or changing sounds
+    /// owned by other bridges. Validation and mutation share the mixer lock.
+    pub(crate) fn set_sound_transform(
+        &self,
+        id: &SoundId,
+        position: [f32; 3],
+        direction: [f32; 3],
+        scale: f32,
+    ) -> Result<()> {
+        id.check_owner(self)?;
+        let mut mixer = self.lock()?;
+        let handle = id.checked_handle(&mixer)?;
+        finite(&[scale])?;
+        finite(&position)?;
+        finite(&direction)?;
+        let sound = sound_mut(&mut mixer, handle)?;
+        sound.set_world_scale(scale);
+        sound.set_world_pose(position, direction);
+        Ok(())
+    }
+
     pub fn set_sound_looping(&self, id: &SoundId, looping: bool) -> Result<()> {
         self.sound_command(id, Command::Loop(looping)).map(|_| ())
     }

@@ -84,11 +84,11 @@ pub trait CompileBackend {
 /// below ASCII space (including tabs), but an initial tab is not leading space.
 /// Error positions refer to the trimmed line; the last error wins when continuing.
 ///
-/// Null/empty source clears instructions without changing the diagnostic. Empty
-/// physical lines that reach DecodeInstruction retain its explicit unsupported
-/// boundary; they are not silently dropped. Non-ASCII control classification is
-/// likewise not guessed from the host's `char` signedness. Comment bodies may
-/// contain arbitrary bytes because they do not reach that classification.
+/// Null/empty source clears instructions without changing the diagnostic.
+/// A space-only line is an unrecognized command of length zero. A leading
+/// separator with no preceding byte remains outside recognition's admission.
+/// Non-ASCII control classification is not guessed from the host's `char`
+/// signedness. Comment bodies may contain arbitrary bytes.
 ///
 /// There is no transactional rollback and no implicit script activation. On an
 /// interruption, `progress` counts only callbacks which completed successfully.
@@ -138,13 +138,22 @@ pub fn compile<B: CompileBackend>(
                 InstructionDecoder::Base => decode_instruction,
                 InstructionDecoder::Entity => decode_entity_instruction,
             };
-            let opcode = decode(&source[line..=end], &mut compared, locale).map_err(|error| {
-                CompileError::Parser {
-                    offset: line,
-                    error,
-                    progress,
-                }
-            })?;
+            // mafia-re 2a0d9f5 game/mission/C_program.cpp:2551-2558,2586-2602
+            // and game/ai/jp_ai_entity.cpp:9417-9432. After trimming a line
+            // of spaces, the recognizer's preceding byte is a known space in
+            // this buffer. No keyword can fit, so report an ordinary miss
+            // without asking the standalone recognizer to read before a slice.
+            let opcode = if line == end && line > 0 && source[line - 1] == b' ' {
+                -1
+            } else {
+                decode(&source[line..=end], &mut compared, locale).map_err(|error| {
+                    CompileError::Parser {
+                        offset: line,
+                        error,
+                        progress,
+                    }
+                })?
+            };
             let accepted = if opcode == -1 {
                 false
             } else {

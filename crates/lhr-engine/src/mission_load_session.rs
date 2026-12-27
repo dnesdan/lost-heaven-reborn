@@ -311,7 +311,7 @@ pub enum MissionDiscardCause {
     UnregisteredScene(SceneResourceError),
     DriverRegistry(DriverSceneError<Infallible>),
     /// `C_game::Done`'s `BoxPlacementDel(boxes[i]->frame)` loop (GAME
-    /// 0x5b2ee0, `game.cpp:1347-1348`) is unported; the boxes stay listed.
+    /// 0x5b2ee0) encountered a missing owner or failed to unregister a box.
     BoxPlacementDel {
         boxes: usize,
     },
@@ -404,6 +404,17 @@ impl MissionOwnedCounts {
         segments: Option<&crate::game_ai_segments::CheckSegClusters>,
     ) -> Result<Self, MissionOwnerDiagnosticsError> {
         let collision_counts = collision.map(|owner| owner.counts()).unwrap_or_default();
+        // Init clears the ordered handles, but does not unregister objects.
+        // Count each live allocation and any listed handle lacking its owner.
+        let placed = loader.map(|loader| &loader.content.actors.world.placed_boxes);
+        let box_placements = placed.map_or(0, |live| live.len())
+            + game_lists.map_or(0, |lists| {
+                lists
+                    .boxes
+                    .iter()
+                    .filter(|&key| placed.is_none_or(|live| !live.contains_key(key)))
+                    .count()
+            });
         let visual = arena.loaded_visual_resources();
         let visual_backend = visual.map(|owner| owner.backend());
         let sound_backend = driver.host_sound_backend();
@@ -484,7 +495,7 @@ impl MissionOwnedCounts {
             collision_dynamic_objects: collision_counts.dynamic_objects,
             using_objects: 0,
             effects_mission_entries: effects.map_or(0, |owner| owner.live_mission_entries()),
-            box_placements: game_lists.map_or(0, |lists| lists.boxes.len()),
+            box_placements,
             box_destinations: game_lists.map_or(0, |lists| lists.box_dests.len()),
             box_placement_temporaries: game_lists.map_or(0, |lists| lists.box_placement_temp.len()),
             diff_frames: game_lists.map_or(0, |lists| lists.diff_frames.len()),
@@ -598,6 +609,8 @@ pub struct MissionLoadSession {
     /// Known divergence: natively the screen carries over to the next
     /// session's Open; here each session starts without one.
     load_save_progress: crate::game_loadsave_lifecycle::LoadSaveProgress,
+    garage_session: garage::GarageSession,
+    script_menu: script_menu::ScriptMenuSession,
     /// The `freeride` global's `active` byte (GAME 0x6d4558).
     freeride: crate::game_loadsave_lifecycle::FreerideState,
     freeride_selection_adopted: bool,
@@ -751,6 +764,8 @@ pub struct MissionLoadSession {
     fires: crate::game_inter_city::FiresState,
     weather_apply: crate::game_weather_apply::WeatherApplyState,
     camera_runtime: crate::game_camera_runtime::GameCameraRuntime,
+    script_presentation: mission_script_tick::presentation::ScriptPresentationState,
+    differences: mission_script_tick::differences::DifferenceState,
     sledovacka: crate::sledovacka::SledovackaState,
     debris: crate::debris::DebrisState,
     mission_systems: crate::game_mission_systems::MissionSystemsState,
@@ -761,6 +776,7 @@ pub struct MissionLoadSession {
     base_cache_streamed_frames: Vec<(usize, Vec<crate::frame_transform::FrameKey>)>,
     /// Live gameplay tick runtime state (movement, driving, camera, player animations).
     gameplay_tick: GameplaySessionState,
+    incoming_change: Option<Box<game_tick::transition::Arrival>>,
     /// The `C_traffic_generator` statics (`all_visible` with the tick
     /// statics `t_horn`, `try_do_rici`, `taxi_timer`, `t_scream` and
     /// `first_frame`, `array`, `anims`; GAME 0x63d730, 0x63d738, 0x63d734,
@@ -785,14 +801,13 @@ pub struct MissionLoadSession {
     /// borrow this session's sector frames, so disposal empties them before
     /// the scene closes, as native `Done`/`DoneIntern` do.
     vehicle_sectors: crate::vehicle_owner::VehicleSectorStatics,
-    /// `C_public_physics::unknown_63d78c` (GAME 0x63d78c, mafia-re
-    /// `std::vector<uint>`, meaning unrecovered: `Init`'s clear is its only
-    /// known access) and `C_actor::posscoll_frame` (GAME 0x63d2a4), the
-    /// two class statics `Init`'s `PhysicsClear` span empties.
-    /// Session-scoped like the other process statics: each session starts
-    /// from their empty process-start state, and their writers
-    /// (`AddFrameForPossibleColl`/`DelFrameForPossibleColl`) stay unported.
-    public_physics_unknown_63d78c: Vec<u32>,
+    /// Session-scoped C_public_physics::spawned_things and temporary actors.
+    /// See mafia-re 2a0d9f5 game/actors/C_public_physics.cpp:9-10,59-84.
+    script_physics: script_objects::TemporaryPhysics,
+    world_items: script_objects::WorldItems,
+    /// Use the mission constructor's sound quality until profile settings load.
+    mission_options: crate::mission_options::MissionOptions,
+    /// C_actor::posscoll_frame, cleared by PhysicsClear.
     posscoll_frames: Vec<crate::actor_registry::PossCollEntry>,
     /// `C_game::sound_arena` (+0x2b3c), the `soundArena` `Init` resets.
     sound_arena: crate::game_housekeeping::SoundArena,
@@ -830,6 +845,8 @@ pub struct MissionLoadSession {
     /// returns false from `Init` when already initialized; the host
     /// reports the boundary instead of re-running.
     game_initialized: bool,
+    /// Once the live game_done flag is set, a failed callback must not replay.
+    game_done_start_error: Option<String>,
     /// Native `mission_name` copy (mission +0x68): the parent folder name,
     /// not the `scene2.bin` filename. `None` until `CopyMissionName`.
     open_mission_name: Option<Vec<u8>>,
@@ -1106,6 +1123,10 @@ mod entity_game_init;
 mod freeride_setup_after;
 #[path = "session_game_tick.rs"]
 mod game_tick;
+#[path = "session_program_runtime/garage.rs"]
+pub mod garage;
+#[path = "session_program_runtime/gun_shop.rs"]
+pub mod gun_shop;
 #[path = "session_human_player_game_init.rs"]
 mod human_player_game_init;
 #[path = "session_init_tail_part1.rs"]
@@ -1120,6 +1141,14 @@ mod owned_program_runtime;
 mod player_select;
 #[path = "session_railway_game_init.rs"]
 mod railway_game_init;
+#[path = "session_cutscene_host/catalog.rs"]
+pub(crate) mod recorded_animation;
+#[path = "session_program_runtime/menu.rs"]
+pub(crate) mod script_menu;
+#[path = "session_script_objects.rs"]
+mod script_objects;
+#[path = "session_program_runtime/timer.rs"]
+mod script_timer;
 #[path = "session_traffic_car_game_init.rs"]
 mod traffic_car_game_init;
 pub use actors_game_init::{
@@ -1132,8 +1161,11 @@ pub use city_tick::{release_city_tick_state, tick_city_actors, CityTickReport, C
 pub use collision_response::{OnFootCollisionResolution, VehicleCollisionResolution};
 pub use entity_game_init::EntityGameInitSessionReport;
 pub use freeride_setup_after::FreerideSetupAfterReport;
+pub use game_tick::transition::{MissionDestination, MissionTransition};
 pub use game_tick::{GameTickReport, GameplayInputState, GameplaySessionState};
-pub use human_player_game_init::{HumanGameInitSessionReport, PlayerGameInitSessionReport};
+pub use human_player_game_init::{
+    EntityBlockWorld, HumanGameInitSessionReport, PlayerGameInitSessionReport,
+};
 pub use mission_script_tick::{
     release_mission_script_tick_state, tick_mission_scripts_in_gameplay, MissionScriptTickReport,
     MissionScriptTickState, ScriptActorFrontier,
@@ -1206,6 +1238,8 @@ impl MissionLoadSession {
             mission_counters: crate::mission_actor_lists::MissionCounterState::default(),
             collision: crate::game_collision::GameCollision::default(),
             load_save_progress: Default::default(),
+            garage_session: Default::default(),
+            script_menu: Default::default(),
             freeride: Default::default(),
             freeride_selection_adopted: false,
             freeride_profile: None,
@@ -1258,6 +1292,8 @@ impl MissionLoadSession {
             fires: Default::default(),
             weather_apply: Default::default(),
             camera_runtime: Default::default(),
+            script_presentation: Default::default(),
+            differences: Default::default(),
             sledovacka: Default::default(),
             debris: Default::default(),
             mission_systems: Default::default(),
@@ -1266,10 +1302,13 @@ impl MissionLoadSession {
             time_transparent: Default::default(),
             base_cache_streamed_frames: Vec::new(),
             gameplay_tick: GameplaySessionState::default(),
+            incoming_change: None,
             traffic_generator: Default::default(),
             load_scene_callback: Default::default(),
             vehicle_sectors: Default::default(),
-            public_physics_unknown_63d78c: Vec::new(),
+            script_physics: Default::default(),
+            world_items: Default::default(),
+            mission_options: Default::default(),
             posscoll_frames: Vec::new(),
             sound_arena: Default::default(),
             game_init_programs: Default::default(),
@@ -1281,6 +1320,7 @@ impl MissionLoadSession {
             open_restore_volume: false,
             open_mission_opened: false,
             game_initialized: false,
+            game_done_start_error: None,
             open_mission_name: None,
             open_configured_volume: 1.0,
             open_muted: false,
@@ -1388,10 +1428,10 @@ impl MissionLoadSession {
                             locales,
                         )
                         .with_vehicle_sectors(&mut session.vehicle_sectors)
-                        .with_freeride_traffic(
-                            session.freeride_profile.as_ref(),
+                        .with_inventory_definitions(&session.definition_tables)
+                        .with_session_progress(
+                            garage::borrow_garage!(session),
                             &session.freeride,
-                            &mut session.load_save_progress.steal_cars,
                             &mut session.traffic_ratios,
                         ),
                     )
@@ -1440,10 +1480,10 @@ impl MissionLoadSession {
                             locales,
                         )
                         .with_vehicle_sectors(&mut session.vehicle_sectors)
-                        .with_freeride_traffic(
-                            session.freeride_profile.as_ref(),
+                        .with_inventory_definitions(&session.definition_tables)
+                        .with_session_progress(
+                            garage::borrow_garage!(session),
                             &session.freeride,
-                            &mut session.load_save_progress.steal_cars,
                             &mut session.traffic_ratios,
                         ),
                     )
@@ -1523,14 +1563,12 @@ impl MissionLoadSession {
         &mut self,
     ) -> Result<Vec<crate::actor_world::ActorProgramDiscard>, String> {
         self.global_program_source_admission()?;
-        self.loader
-            .as_mut()
-            .unwrap()
-            .content
-            .actors
-            .world
+        let world = &mut self.loader.as_mut().unwrap().content.actors.world;
+        let retired = world
             .discard_embedded_program_runtimes_host()
-            .map_err(|error| format!("actor program host discard: {error:?}"))
+            .map_err(|error| format!("actor program host discard: {error:?}"))?;
+        world.release_detector_collisions(&mut self.collision)?;
+        Ok(retired)
     }
 
     /// Terminal disposal of a session whose `Init` stopped with program
@@ -1737,6 +1775,23 @@ impl MissionLoadSession {
         self.mission_counters.get_skip_frames()
     }
 
+    /// Consume the presentation decision once per game frame. Menu redraws
+    /// and one-off screen captures have no independent simulation step.
+    pub fn present_mission_frame(&mut self) -> Result<bool, String> {
+        self.open_terminal_guard()?;
+        Ok(self.mission_counters.present_frame())
+    }
+
+    /// The standalone actor and renderer probes can run before a full Open.
+    /// Only an opened mission has a pending audio restore to dispatch.
+    fn begin_mission_tick(&mut self) -> Result<(), String> {
+        self.open_terminal_guard()?;
+        if self.open_mission_opened && self.open_restore_volume {
+            self.tick_restore_volume_head()?;
+        }
+        Ok(())
+    }
+
     /// The first C_mission::Tick effect (GAME RVA 0x1407e0, VA 0x5407e0):
     /// when skip_frames < 1, clear restore_volume BEFORE calling the audio
     /// owner. If the gain cannot be applied, this flag stays consumed, exactly
@@ -1935,7 +1990,7 @@ impl MissionLoadSession {
             &mut self.load_save_progress,
             &mut self.freeride,
         );
-        Ok(())
+        self.apply_staged_garage_roster()
     }
 
     /// The session's `G_LoadSaveClass` new-game progress owner.
@@ -1958,7 +2013,7 @@ impl MissionLoadSession {
     pub fn reset_mission_numbers_for_new_mission(&mut self) -> Result<(), String> {
         self.open_terminal_guard()?;
         self.mission_counters.reset_mission_numbers();
-        Ok(())
+        self.attach_incoming_actors()
     }
 
     /// Live pending and current mission numbers (`next_mission_number`,
@@ -2754,7 +2809,7 @@ impl MissionLoadSession {
     /// here can stop once admitted, and nothing an entry names is released.
     pub fn physics_clear_for_init(&mut self) -> Result<(), String> {
         self.game_init_admission()?;
-        self.public_physics_unknown_63d78c.clear();
+        self.script_physics.spawned.clear();
         self.game_inline.init_physics_clear(&mut self.game_lists);
         self.posscoll_frames.clear();
         Ok(())
@@ -2972,8 +3027,8 @@ impl MissionLoadSession {
     /// `AutoRidicVolant.I3D` and `FormuleVolant.I3D`: a set found stores
     /// `(float)GetEndTime()` and is released, the cache keeping its own
     /// reference; a NULL set (the file in no directory) leaves 0. Hydrant
-    /// particles/frames and using-object frames/objects have no session
-    /// owner: a listed one stops the step with the list kept. The step runs
+    /// particles/frames and foreign using objects without a session owner
+    /// stop the step with the refused entry kept. The step runs
     /// once: a stop partway leaves applied effects that a replay would
     /// repeat, so re-entry is refused. Both wheel `Create`s reach
     /// `LoadAnimation`'s `ProcessWinMessages`, so a session whose host has
@@ -2996,8 +3051,7 @@ impl MissionLoadSession {
             &mut UnownedHydrantEffects,
         )?;
         self.dabing.dabing_init();
-        self.using_object
-            .clear_objects(&mut UnownedUsingObjectEffects)?;
+        self.clear_using_objects_for_init()?;
         self.using_object.clear_invalid_items();
         self.game_lists.driver_men.clear();
         self.game_inline.reset_wheel_anim_times();
@@ -3268,8 +3322,11 @@ impl MissionLoadSession {
             return Err("Freeride profile already set by the profile intake".into());
         }
         let settings = profile_settings_after_load_save_init(intake)?;
-        let profile = FreerideProfile::after_load_save_init(intake)?;
+        let mut profile = FreerideProfile::after_load_save_init(intake)?;
         self.adopt_profile_settings(settings)?;
+        if let Some(incoming) = self.garage_session.incoming_profile.take() {
+            profile = incoming;
+        }
         self.freeride_profile = Some(profile);
         Ok(settings)
     }
@@ -3279,10 +3336,14 @@ impl MissionLoadSession {
         &self.sound_arena
     }
 
-    /// The `C_public_physics::unknown_63d78c` and `C_actor::posscoll_frame`
-    /// statics.
-    pub fn physics_clear_statics(&self) -> (&[u32], &[crate::actor_registry::PossCollEntry]) {
-        (&self.public_physics_unknown_63d78c, &self.posscoll_frames)
+    /// The C_public_physics::spawned_things and C_actor::posscoll_frame statics.
+    pub fn physics_clear_statics(
+        &self,
+    ) -> (
+        &[crate::script_scheduler::ActorReferenceId],
+        &[crate::actor_registry::PossCollEntry],
+    ) {
+        (&self.script_physics.spawned, &self.posscoll_frames)
     }
 
     /// The live `C_Vehicle` sector statics owner.
@@ -3854,6 +3915,8 @@ impl MissionLoadSession {
         self.release_bridges_for_disposal()
             .map_err(MissionDiscardCause::BridgeRelease)?;
         self.discard.phase = MissionDiscardPhase::GameplayTickRelease;
+        self.clear_script_differences()
+            .map_err(MissionDiscardCause::GameplayTickRelease)?;
         self.release_gameplay_tick_host()
             .map_err(MissionDiscardCause::GameplayTickRelease)?;
         self.discard.phase = MissionDiscardPhase::InitTailPart1Release;
@@ -3912,15 +3975,11 @@ impl MissionLoadSession {
             });
         }
         self.ai_manager.segments.clear();
-        if !self.game_lists.boxes.is_empty() {
-            return Err(MissionDiscardCause::BoxPlacementDel {
+        self.release_placed_boxes()
+            .map_err(|_| MissionDiscardCause::BoxPlacementDel {
                 boxes: self.game_lists.boxes.len(),
-            });
-        }
-        // The destinations are opaque borrowed identities until
-        // `BoxPlacementDestAdd` is ported; dropping them is the clear.
+            })?;
         self.game_lists.box_dests.clear();
-        self.game_lists.boxes.clear();
         self.game_lists.box_placement_temp.clear();
         // Native `C_game::Done` clears the level through
         // `gifCollision.GameDone()` (mafia-re game/mission/game.cpp:1379)
@@ -4072,6 +4131,9 @@ impl MissionLoadSession {
     /// frame released, then its collision object erased from the grid (see
     /// [`crate::actor_world::ActorWorld::release_ph_thing_game_init`]).
     fn release_ph_things_for_disposal(&mut self) -> Result<(), String> {
+        self.retire_box_actors()?;
+        self.release_world_items()?;
+        self.release_script_physics()?;
         let Some(loader) = self.loader.as_mut() else {
             return Ok(());
         };

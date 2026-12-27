@@ -15,14 +15,17 @@ use crate::mission_load_session::city_tick::{
     compute_segment_pose, query_ground_height_bounded, road_next_neighbors, road_point_position,
     ActiveTrafficCarState,
 };
-use crate::mission_load_session::collision_response::{
-    resolve_on_foot_move, VehicleCollisionResolution, PLAYER_COLLISION_RADIUS_M,
+use crate::mission_load_session::collision_response::VehicleCollisionResolution;
+use crate::police_pursuit::{
+    PolicePursuitEvent, PolicePursuitInput, PolicePursuitState, PoliceTier, POLICE_HOSTILE_ID_BASE,
 };
-use crate::police_pursuit::{PoliceTier, POLICE_HOSTILE_ID_BASE};
 use crate::road_network::{RoadNetwork, ROAD_INVALID_NODE, ROAD_ZONE_BIT};
 use glam::Vec3;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+
+#[path = "pursuit/forced_arrest.rs"]
+mod forced_arrest;
 
 const MAX_PATROLS: usize = 2;
 const FIRST_PATROL_OFFICER: u32 = POLICE_HOSTILE_ID_BASE + 2;
@@ -31,6 +34,36 @@ const MAX_DISPATCH_DISTANCE: f32 = 200.0;
 const MAX_FOOT_APPROACH: f32 = 44.0;
 const OFFICER_HEALTH: i32 = 85;
 const STOPPED_MPS: f32 = 0.45;
+
+/// An explicit officer order can still use the host surrender meter when
+/// the scene has disabled automatic policing. It must not enable new crimes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PoliceResponse {
+    Disabled,
+    OfficerOnly,
+    Automatic,
+}
+
+impl PoliceResponse {
+    pub(super) fn tick(
+        self,
+        police: &mut PolicePursuitState,
+        mut input: PolicePursuitInput,
+        patrol_distance_m: Option<f32>,
+    ) -> PolicePursuitEvent {
+        match self {
+            Self::Disabled => return PolicePursuitEvent::default(),
+            Self::OfficerOnly => {
+                input.fired_weapon = false;
+                input.explosion_near = false;
+                input.rammed_police = false;
+                input.killed_officer = false;
+            }
+            Self::Automatic => {}
+        }
+        police.tick_with_patrol_distance(input, patrol_distance_m)
+    }
+}
 
 fn is_roadblock_officer(id: u32) -> bool {
     (POLICE_HOSTILE_ID_BASE..FIRST_PATROL_OFFICER).contains(&id)
@@ -54,17 +87,34 @@ pub(super) fn officer_present(
     visuals: &[HostileVisualBinding],
     id: u32,
 ) -> bool {
-    visuals.iter().any(|binding| {
-        binding.hostile_id == id
-            && !binding.defeated
-            && arena.graph.frame_is_on(binding.frame).unwrap_or(false)
-    })
+    officer_frame(arena, visuals, id).is_some()
+}
+
+fn officer_frame(
+    arena: &ModelArena,
+    visuals: &[HostileVisualBinding],
+    id: u32,
+) -> Option<FrameKey> {
+    visuals
+        .iter()
+        .find(|binding| {
+            binding.hostile_id == id
+                && !binding.defeated
+                && arena.graph.frame_is_on(binding.frame).unwrap_or(false)
+        })
+        .map(|binding| binding.frame)
 }
 
 pub(super) fn visible(collision: &GameCollision, mut from: [f32; 3], mut to: [f32; 3]) -> bool {
     from[1] += 1.35;
     to[1] += 1.35;
-    raycast_static_fraction_in_collision(collision, from, to).is_none_or(|f| f >= 0.99)
+    raycast_static_fraction_in_collision(
+        collision,
+        from,
+        to,
+        crate::collision_queries::COLF2_SEE_THROUGH,
+    )
+    .is_none_or(|f| f >= 0.99)
 }
 
 /// Traffic renames every root to "traffic_element". Check the live pool
@@ -435,7 +485,7 @@ impl MissionLoadSession {
         pose
     }
 
-    pub(super) fn police_enabled(&self) -> bool {
+    fn allows_police_response(&self) -> bool {
         let gt = &self.gameplay_tick;
         gt.race_grid.is_none()
             && !gt.championship.active
@@ -449,6 +499,60 @@ impl MissionLoadSession {
             && (!self.freeride_selection_adopted || self.freeride.police_density > 0.0)
     }
 
+    /// C_shvestky::Tick skips crime evaluation when inactive (mafia-re
+    /// 2a0d9f5 game/ai/C_shvestky.cpp:225-228). Freeride uses its selected
+    /// density. An Open-only controller need not have selected a chapter.
+    pub(super) fn police_enabled(&self) -> bool {
+        if !self.allows_police_response() {
+            return false;
+        }
+        if self.freeride_selection_adopted || self.police_init.active() {
+            return true;
+        }
+        let name = &self.gameplay_tick.active_mission_name;
+        if !name.is_empty() {
+            return !crate::campaign_missions::script_owns_chapter(name);
+        }
+        let scripted = self.game_initialized
+            || self.player_select().is_some()
+            || self
+                .loader
+                .as_ref()
+                .is_some_and(|loader| !loader.content.programs().is_empty());
+        !scripted
+            || !self
+                .open_mission_name()
+                .and_then(|name| std::str::from_utf8(name).ok())
+                .is_some_and(crate::campaign_missions::script_owns_chapter)
+    }
+
+    pub(super) fn prepare_police_response(&mut self, rammed: bool) -> PoliceResponse {
+        // The officer action retires on game over. Its completed arrest
+        // must still block CHANGE_MISSION until the game is retried.
+        if self.gameplay_tick.combat.game_over && self.gameplay_tick.police.is_busted() {
+            return PoliceResponse::Disabled;
+        }
+        if self.police_enabled() {
+            if rammed && !self.gameplay_tick.combat.game_over {
+                if let Some(action) = &mut self.ai_manager.police.patrol_action {
+                    action.retain_independent_pursuit();
+                }
+            }
+            return PoliceResponse::Automatic;
+        }
+        if self.allows_police_response()
+            && self.gameplay_tick.police.tier() == PoliceTier::Arrest
+            && self.has_ordered_arrest()
+        {
+            if self.has_police_response() {
+                self.release_police_roadblocks();
+            }
+            return PoliceResponse::OfficerOnly;
+        }
+        self.disable_police_response();
+        PoliceResponse::Disabled
+    }
+
     pub(super) fn disable_police_response(&mut self) {
         if self.has_police_response() {
             self.release_police_roadblocks();
@@ -460,7 +564,8 @@ impl MissionLoadSession {
 
     fn has_police_response(&self) -> bool {
         let gt = &self.gameplay_tick;
-        gt.police_patrols.cars.iter().any(Option::is_some)
+        self.ai_manager.police.patrol_action.is_some()
+            || gt.police_patrols.cars.iter().any(Option::is_some)
             || !gt.police_patrols.retired_seats.is_empty()
             || gt.police_patrols.route.is_some()
             || gt.police_patrols.player != PlayerMotion::default()
@@ -559,10 +664,10 @@ impl MissionLoadSession {
     ) -> Option<usize> {
         let gt = &self.gameplay_tick;
         if !self.police_enabled()
-            || city.traffic_cars.iter().enumerate().any(|(i, car)| {
-                !(i == 0 && gt.mise01.active && gt.mise01.pursuer_active)
-                    && self.eligible_police_car(car)
-            })
+            || city
+                .traffic_cars
+                .iter()
+                .any(|car| self.eligible_police_car(car))
         {
             return None;
         }
@@ -588,7 +693,11 @@ impl MissionLoadSession {
             })
     }
 
-    pub(super) fn nearest_police_officer(&self, player: [f32; 3]) -> Option<f32> {
+    pub(in crate::mission_load_session) fn nearest_police_officer(
+        &mut self,
+        player: [f32; 3],
+    ) -> Option<f32> {
+        let ordered = self.nearest_ordered_officer(player, false);
         self.gameplay_tick
             .hostile_ai
             .shooters()
@@ -600,27 +709,40 @@ impl MissionLoadSession {
                     && visible(&self.collision, s.pos, player)
             })
             .map(|s| distance(s.pos, player))
+            .chain(ordered)
             .filter(|d| d.is_finite())
             .reduce(f32::min)
     }
 
-    pub(super) fn nearest_patrol_car(&self, player: [f32; 3]) -> Option<f32> {
-        let gt = &self.gameplay_tick;
-        if !gt.police.siren_active() {
+    fn occupied_patrol(&self, car: &ActiveTrafficCarState) -> bool {
+        self.eligible_police_car(car)
+            && self.arena.graph.frame_is_on(car.frame).unwrap_or(false)
+            && self
+                .gameplay_tick
+                .police_patrols
+                .cars
+                .iter()
+                .flatten()
+                .any(|patrol| {
+                    patrol.matches(car)
+                        && patrol.frame == self.arena.lookup_reference(car.frame)
+                        && patrol.has_driver()
+                })
+    }
+
+    pub(in crate::mission_load_session) fn nearest_patrol_car(
+        &mut self,
+        player: [f32; 3],
+    ) -> Option<f32> {
+        if !self.gameplay_tick.police.siren_active() {
             return None;
         }
-        gt.police_pursuers()
-            .filter(|car| {
-                self.eligible_police_car(car)
-                    && gt
-                        .police_patrols
-                        .cars
-                        .iter()
-                        .flatten()
-                        .find(|patrol| patrol.matches(car))
-                        .is_some_and(Patrol::has_driver)
-            })
+        let ordered = self.nearest_ordered_officer(player, true);
+        self.gameplay_tick
+            .police_pursuers()
+            .filter(|car| self.occupied_patrol(car))
             .map(|car| distance(car.pos, player))
+            .chain(ordered)
             .filter(|d| d.is_finite())
             .reduce(f32::min)
     }
@@ -695,6 +817,7 @@ impl MissionLoadSession {
     }
 
     pub(super) fn release_patrol_cars(&mut self) {
+        self.ai_manager.police.patrol_action = None;
         let response = std::mem::take(&mut self.gameplay_tick.police_patrols);
         for mut patrol in response.cars.into_iter().flatten() {
             patrol.restore_seat(&mut self.arena, 0);
@@ -721,7 +844,23 @@ impl MissionLoadSession {
 
     pub(super) fn update_police_response(&mut self, pos: [f32; 3], dt_ms: u32) {
         self.hide_taken_traffic_seats();
-        if !self.gameplay_tick.police.siren_active() || self.gameplay_tick.combat.game_over {
+        if !self.gameplay_tick.police.siren_active()
+            || self.gameplay_tick.combat.game_over
+            || !self.police_enabled()
+        {
+            // M45 owns evasion. Release the corresponding case once so a
+            // persistent offense cannot dispatch a fresh patrol on escape.
+            if self.gameplay_tick.police.tier() == PoliceTier::Clear {
+                if let Some(action) = self
+                    .ai_manager
+                    .police
+                    .patrol_action
+                    .as_ref()
+                    .filter(|action| action.manager_requested())
+                {
+                    self.police_init.release_script_arrest(action.suspect, true);
+                }
+            }
             if self.has_police_response() {
                 self.release_police_roadblocks();
             }
@@ -750,18 +889,13 @@ impl MissionLoadSession {
             driving,
         };
 
-        // Preserve claims across traffic vector reordering. The player and
-        // Morello's mission chase always retain ownership of their own car.
+        // Preserve claims across traffic vector reordering. Scripted chase
+        // cars have their own actors and never claim an ambient pool index.
         let mut candidates: Vec<_> = gt
             .city_tick
             .traffic_cars
             .iter()
-            .enumerate()
-            .filter(|(index, car)| {
-                !(*index == 0 && gt.mise01.active && gt.mise01.pursuer_active)
-                    && self.eligible_police_car(car)
-            })
-            .map(|(_, c)| c)
+            .filter(|car| self.eligible_police_car(car))
             .collect();
         let target = response.player.target();
         let network = self.roads.network();
@@ -857,6 +991,7 @@ impl MissionLoadSession {
 
         self.update_patrol_crews(&mut response, dt_ms);
         self.gameplay_tick.police_patrols = response;
+        self.observe_script_patrol(pos);
     }
 
     fn move_patrol_officer(
@@ -884,12 +1019,7 @@ impl MissionLoadSession {
         let step = (delta.length() - hold).clamp(0.0, 4.1 * dt_ms as f32 * 0.001);
         if step > 0.0 {
             let desired = Vec3::from_array(officer.pos) + delta.normalize_or_zero() * step;
-            let moved = resolve_on_foot_move(
-                &self.collision,
-                officer.pos,
-                desired.to_array(),
-                PLAYER_COLLISION_RADIUS_M,
-            );
+            let moved = self.resolve_session_npc_move(officer.pos, desired.to_array());
             self.gameplay_tick
                 .hostile_ai
                 .update_shooter_pos_only(officer.id, moved.pos);
@@ -999,6 +1129,7 @@ impl MissionLoadSession {
         car: &mut ActiveTrafficCarState,
         index: usize,
         others: &[([f32; 3], [f32; 3])],
+        braking: bool,
         dt: f32,
     ) -> Option<f32> {
         let gt = &mut self.gameplay_tick;
@@ -1024,7 +1155,7 @@ impl MissionLoadSession {
         let stand_off = if target.driving { 5.2 } else { 4.0 };
         let pull_over = !target.fleeing() && player_gap <= stand_off + 0.2;
         let reverse = remaining < -0.5 && !pull_over;
-        if reverse && speed <= STOPPED_MPS {
+        if reverse && !braking && speed <= STOPPED_MPS {
             std::mem::swap(&mut car.from_id, &mut car.to_id);
             car.seg_progress = car.seg_length - car.seg_progress;
             // Keep the current world position when changing heading, then
@@ -1043,7 +1174,7 @@ impl MissionLoadSession {
         } else {
             remaining.max(0.0)
         };
-        let stopping = pull_over || (reverse && speed > STOPPED_MPS) || turn.abs() > 1.1;
+        let stopping = braking || pull_over || (reverse && speed > STOPPED_MPS) || turn.abs() > 1.1;
         let mut cruise = if stopping {
             0.0
         } else {
@@ -1091,11 +1222,15 @@ impl MissionLoadSession {
         let available = (travel_cap - 0.05).max(0.0);
         cruise = cruise.min((2.0 * 10.0 * available).sqrt());
         car.speed_mps = (speed + (cruise - speed).clamp(-14.0 * dt, 6.0 * dt)).max(0.0);
+        patrol.arrived = pull_over || remaining.abs() < 0.6 || (available < 0.1 && !reverse);
+        if braking && car.speed_mps == 0.0 {
+            // Lane merging and heading changes also move a stopped cruiser.
+            return Some(0.0);
+        }
         let step = (car.speed_mps * dt)
             .min(travel_cap)
             .min((car.seg_length - car.seg_progress).max(0.0));
         car.dir = sanitize_direction([steering.sin(), along[1], steering.cos()]);
-        patrol.arrived = pull_over || remaining.abs() < 0.6 || (available < 0.1 && !reverse);
         car.seg_progress += step;
         let left = car.seg_length - car.seg_progress;
         let lane = if corner {
@@ -1146,6 +1281,10 @@ mod tests {
     };
     use crate::traffic_car_actor::{driver::AiDriver, TrafficCarElement};
     use lhr_render::WorldFxKind;
+
+    mod force_arrest_tests {
+        include!("pursuit/force_arrest_tests.rs");
+    }
 
     fn point(bytes: &mut [u8], x: f32, z: f32) {
         for (out, v) in bytes.as_chunks_mut::<4>().0.iter_mut().zip([x, 0.0, z]) {
@@ -1449,8 +1588,9 @@ mod tests {
             is_fire: false,
         }];
         let away = [0.0, 0.0, -30.0];
-        s.tick_vehicle_damage(16, away, &mut blast);
-        s.tick_vehicle_damage(VEHICLE_ESCAPE_MS, away, &mut Vec::new());
+        s.tick_vehicle_damage(16, away, &mut blast).unwrap();
+        s.tick_vehicle_damage(VEHICLE_ESCAPE_MS, away, &mut Vec::new())
+            .unwrap();
         assert_eq!(
             s.gameplay_tick.vehicle_condition(wreck),
             VehicleCondition::Wreck
@@ -1470,7 +1610,7 @@ mod tests {
         assert_eq!(contact.frame, wreck);
         assert!(distance(contact.point, other_pos) < distance(contact.point, pos));
         assert!(!s.rammed_police(Some(hit)));
-        s.damage_vehicle_at_impact(contact, 10.0);
+        s.damage_vehicle_at_impact(contact, 10.0).unwrap();
         assert_eq!(s.gameplay_tick.vehicle_health(patrol), 100.0);
         assert_eq!(
             s.gameplay_tick.vehicle_condition(wreck),
@@ -1525,9 +1665,10 @@ mod tests {
         let start = [x, y + 0.1, z - 5.0];
         let end = [x, y + 0.1, z + 5.0];
         let shot = s.first_shot_obstruction(&cars, start, end).unwrap();
-        assert_eq!(shot.vehicle, Some(root));
+        assert_eq!(shot.vehicle.map(|hit| hit.root()), Some(root));
         assert_eq!(s.gameplay_tick.vehicle_health(root), 100.0);
-        s.damage_vehicle_on_shot(root, start, shot.point, 12.0);
+        s.damage_vehicle_on_shot(shot.vehicle.unwrap(), start, shot.point, 12.0)
+            .unwrap();
         assert_eq!(s.gameplay_tick.vehicle_health(root), 88.0);
         let mut events = vec![ExplosionEvent {
             pos: [x, y, z],
@@ -1535,7 +1676,7 @@ mod tests {
             power: 100.0,
             is_fire: false,
         }];
-        s.tick_vehicle_damage(16, player, &mut events);
+        s.tick_vehicle_damage(16, player, &mut events).unwrap();
         assert_eq!(
             s.gameplay_tick.vehicle_condition(root),
             VehicleCondition::Burning {
@@ -1544,7 +1685,8 @@ mod tests {
         );
         assert_eq!(s.gameplay_tick.vehicle_health(frames[1]), 100.0);
         events.clear();
-        s.tick_vehicle_damage(VEHICLE_ESCAPE_MS, player, &mut events);
+        s.tick_vehicle_damage(VEHICLE_ESCAPE_MS, player, &mut events)
+            .unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(
             s.gameplay_tick.vehicle_condition(root),
@@ -1557,7 +1699,10 @@ mod tests {
         assert_eq!(wreck.vehicle_contact.unwrap().frame, root);
         assert!(!s.rammed_police(Some(wreck)));
         assert_eq!(
-            s.first_shot_obstruction(&cars, start, end).unwrap().vehicle,
+            s.first_shot_obstruction(&cars, start, end)
+                .unwrap()
+                .vehicle
+                .map(|hit| hit.root()),
             Some(root)
         );
         s.release_police_roadblocks();
@@ -1753,9 +1898,10 @@ mod tests {
         assert_eq!(contact.frame, frame);
         assert!(s.rammed_police(Some(hit)));
         for _ in 0..5 {
-            s.damage_vehicle_at_impact(contact, 10.0);
+            s.damage_vehicle_at_impact(contact, 10.0).unwrap();
         }
-        s.tick_vehicle_damage(16, [0.0, 0.0, 9.0], &mut Vec::new());
+        s.tick_vehicle_damage(16, [0.0, 0.0, 9.0], &mut Vec::new())
+            .unwrap();
         assert!(s.gameplay_tick.vehicle_disabled(frame));
         s.update_police_response([0.0, 0.0, 9.0], 16);
         assert_eq!(s.gameplay_tick.police_pursuers().count(), 0);
@@ -1802,7 +1948,7 @@ mod tests {
         ));
         let mut car = s.gameplay_tick.city_tick.traffic_cars[0].clone();
         car.speed_mps = 2.0;
-        assert_eq!(s.drive_patrol_car(&mut car, 0, &[], 0.05), Some(0.0));
+        assert_eq!(s.drive_patrol_car(&mut car, 0, &[], false, 0.05), Some(0.0));
         assert_eq!(car.speed_mps, 0.0);
         close(s);
     }
@@ -1914,7 +2060,8 @@ mod tests {
                 power: 100.0,
                 is_fire: false,
             }],
-        );
+        )
+        .unwrap();
         s.gameplay_tick
             .police
             .restore_from_save(PoliceTier::Arrest.as_u8(), 1.0);
@@ -1956,7 +2103,7 @@ mod tests {
         s.gameplay_tick
             .police
             .restore_from_save(PoliceTier::Arrest.as_u8(), 1.0);
-        s.gameplay_tick.city_tick.headlights_override = Some(false);
+        s.game_inline.set_night_mission(false);
         s.update_police_response(player, 16);
         let summary = GameplayTickSummary {
             camera_pos: [0.0, 2.0, 2.0],

@@ -1012,6 +1012,23 @@ impl Default for CFire {
 }
 
 impl CFire {
+    // mafia-re 2a0d9f5 game/tools.cpp:164-173,239-250. The host Molotov
+    // pool retains its own lifetime and uses these same timer and hit rules.
+    pub(crate) fn damage_timer(jitter: u32) -> STimer {
+        let mut timer = STimer::new();
+        timer.reset(jitter.saturating_add(450));
+        timer
+    }
+
+    pub(crate) fn damage_for_life(life_ms: i32, damage: f32) -> f32 {
+        let raw = (life_ms as f32 * 0.001_f32) * damage;
+        if raw.is_finite() {
+            raw
+        } else {
+            0.0
+        }
+    }
+
     /// `C_fire::C_fire` (`Game.exe` RVA `0x15d880`).
     pub const fn new() -> Self {
         Self {
@@ -1064,7 +1081,7 @@ impl CFire {
         self.life = time;
         self.range_sq = if range_sq.is_finite() { range_sq } else { 0.0 };
         self.damage = safe_dmg;
-        self.timer.reset(host.rnd_u32(100).saturating_add(450));
+        self.timer = Self::damage_timer(host.rnd_u32(100));
         self.hurts = hurt;
         self.particle = host.create_particle(
             PARTICLE_FIRE,
@@ -1153,8 +1170,7 @@ impl CFire {
             act = host.frame_actor(f);
         }
 
-        let raw_dmg = ((self.life as f32) * 0.001_f32) * self.damage;
-        let dmg = if raw_dmg.is_finite() { raw_dmg } else { 0.0 };
+        let dmg = Self::damage_for_life(self.life, self.damage);
 
         let active = host.active_actors();
         for actor in active.iter().rev() {

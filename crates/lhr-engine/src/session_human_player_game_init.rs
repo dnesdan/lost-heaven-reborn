@@ -54,7 +54,13 @@ use crate::script_scheduler::{ActorReferenceId, FrameReferenceId};
 
 const ENUMF_ALL: u32 = 0xffff;
 const ENUMF_DUMMY: u32 = 0x20;
-const SHADOW_TYPE_HUMAN: i32 = 0;
+pub(super) const SHADOW_TYPE_HUMAN: i32 = 0;
+
+#[path = "session_entity_block.rs"]
+mod entity_block;
+#[path = "session_human_placement.rs"]
+mod placement;
+pub use entity_block::EntityBlockWorld;
 const HUMAN_NOTIFY_CALLBACK_TOKEN: FrameCallbackToken =
     FrameCallbackToken(HUMAN_NOTIFY_CALLBACK_ENTRY);
 
@@ -275,11 +281,63 @@ impl HumanGameInitBackend for SessionHumanPrefixBackend<'_> {
 }
 
 /// Live session implementation of [`ShadowFrameOwners`] for human shadow items.
-struct SessionHumanShadowOwners<'a> {
-    arena: &'a mut ModelArena,
-    driver: &'a mut DriverSceneOwner,
-    resources: &'a SceneResources,
-    scene: Option<SceneKey>,
+pub(super) struct SessionHumanShadowOwners<'a> {
+    pub(super) arena: &'a mut ModelArena,
+    pub(super) driver: &'a mut DriverSceneOwner,
+    pub(super) resources: &'a SceneResources,
+    pub(super) scene: Option<SceneKey>,
+}
+
+impl MissionLoadSession {
+    /// Death and GameDone can both reach this registration. The live list
+    /// owns the shadow frame and removes the entry on the first release.
+    /// mafia-re 2a0d9f5 game/actors/C_human.cpp:1694-1701.
+    pub(super) fn remove_human_shadow(
+        &mut self,
+        actor: ActorReferenceId,
+        frame: Option<FrameKey>,
+    ) -> Result<(), String> {
+        self.loader
+            .as_mut()
+            .ok_or("C_human shadow: no loaded mission actors")?
+            .content
+            .actors
+            .world
+            .human_mut(actor)
+            .map_err(|error| format!("C_human shadow: {error:?}"))?
+            .runtime
+            .shadow_frame = None;
+        if let Some(frame) = frame {
+            let scene = self.scene().ok().flatten();
+            let mut owners = SessionHumanShadowOwners {
+                arena: &mut self.arena,
+                driver: &mut self.driver,
+                resources: &self.resources,
+                scene,
+            };
+            del_frame_for_shadow_live(&mut self.game_lists, frame, SHADOW_TYPE_HUMAN, &mut owners)?;
+        }
+        Ok(())
+    }
+
+    // mafia-re 2a0d9f5 game/actors/C_human.cpp:8642-8643.
+    pub(super) fn refresh_box_carrier_shadow(&mut self, frame: FrameKey) -> Result<(), String> {
+        let scene = self.scene().map_err(|error| format!("{error:?}"))?;
+        let mut owners = SessionHumanShadowOwners {
+            arena: &mut self.arena,
+            driver: &mut self.driver,
+            resources: &self.resources,
+            scene,
+        };
+        set_frame_for_shadow_live(
+            &mut self.game_lists,
+            frame,
+            SHADOW_TYPE_HUMAN,
+            SHADOW_TYPE_HUMAN,
+            &mut owners,
+        )?;
+        Ok(())
+    }
 }
 
 impl ShadowFrameOwners for SessionHumanShadowOwners<'_> {
@@ -574,6 +632,12 @@ impl ChangeWeaponModelBackend for SessionChangeWeaponModelBackend<'_> {
         let visuals = collect_visual_object_frames(self.arena, model.root());
         if let Some(player) = self.player.as_deref_mut() {
             let _ = player.del_alpha_objects(visuals);
+            // Close/Open may already have retired the previous generation
+            // before this change. Its visuals are no longer in the subtree.
+            player
+                .runtime
+                .alpha_objects
+                .retain(|&key| self.arena.frame(key).is_ok());
         }
         Ok(())
     }
@@ -636,22 +700,42 @@ impl ChangeWeaponModelBackend for SessionChangeWeaponModelBackend<'_> {
 
     fn close_and_unlink_model(&mut self, model: ModelKey) -> Result<(), Self::Error> {
         self.arena
+            .retire_weapon_members(model)
+            .map_err(|error| format!("ChangeWeaponModel shadow: {error:?}"))?;
+        self.arena
             .close(model)
             .map_err(|error| format!("ChangeWeaponModel model->Close: {error:?}"))?;
         self.arena
-            .link_frame(model.root(), None, 0)
-            .map(|_| ())
-            .map_err(|error| format!("ChangeWeaponModel model->LinkTo(NULL): {error:?}"))
+            .unlink_all_frame_children(model.root())
+            .map_err(|error| format!("ChangeWeaponModel UnlinkAllFrameChild: {error:?}"))
     }
 
     fn open_weapon_model(&mut self, model: ModelKey, path: &str) -> Result<bool, Self::Error> {
+        // A missing installation asset is an empty hand. A host error after
+        // entering the shared model cache would interrupt all later opens.
+        let Some(asset) = crate::weapon_models::normalize_model_asset_path(path) else {
+            return Ok(false);
+        };
+        let input = super::game_tick::weapon_open_input_name(&asset["models/".len()..]);
+        let Some((stem, _)) = input.rsplit_once('.') else {
+            return Ok(false);
+        };
+        let geometry = format!("models/{stem}.4ds");
+        if self
+            .installation
+            .read_optional(&geometry)
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Ok(false);
+        }
         let hr = self
             .caches
             .open_static_model(
                 self.arena,
                 self.installation,
                 model,
-                path.as_bytes(),
+                input.as_bytes(),
                 self.cache_memory,
             )
             .map_err(|error| format!("ChangeWeaponModel model_cache.Open({path}): {error:?}"))?;
@@ -689,6 +773,8 @@ impl ChangeWeaponModelBackend for SessionChangeWeaponModelBackend<'_> {
         model: ModelKey,
         parent: FrameKey,
     ) -> Result<(), Self::Error> {
+        debustize_frame(self.arena, Some(model.root()))?;
+        no_shadow_frame(self.arena, Some(model.root()))?;
         self.arena
             .link_frame(model.root(), Some(parent), 0)
             .map_err(|error| format!("ChangeWeaponModel attach LinkTo: {error:?}"))?;
@@ -788,8 +874,8 @@ impl ChangeWeaponModelBackend for SessionChangeWeaponModelBackend<'_> {
 }
 
 /// Live session backend for `C_human::PoseValidate` (`0x57a5f0`).
-struct SessionHumanPoseValidateBackend<'a> {
-    arena: &'a mut ModelArena,
+pub(super) struct SessionHumanPoseValidateBackend<'a> {
+    pub(super) arena: &'a mut ModelArena,
 }
 
 impl HumanPoseValidateBackend for SessionHumanPoseValidateBackend<'_> {
@@ -830,7 +916,9 @@ impl DynamicCollisionResolver for SessionHumanCollisionResolver<'_> {
         &self,
         key: DynamicCollisionKey,
     ) -> Result<Option<&DynamicCollisionObject>, String> {
-        let DynamicCollisionKey::Actor { actor, slot } = key;
+        let DynamicCollisionKey::Actor { actor, slot } = key else {
+            return Ok(self.world.resolve_dynamic_collision_object(key));
+        };
         if let Ok(human) = self.world.human(actor) {
             if let Some(obj) = human
                 .runtime
@@ -1118,6 +1206,8 @@ impl MissionLoadSession {
                 .world
                 .human_mut(actor)
                 .map_err(|error| format!("C_human::GameInit scalars: {error:?}"))?;
+            // mafia-re 2a0d9f5 game/actors/C_human.cpp:3348-3356.
+            human.clear_resource(crate::human_actor::HumanResourceSlot::CustomAnimations);
             human.apply_do_aimed(false);
             human.set_fire_held(false);
             human.set_crouching(false);
@@ -1392,7 +1482,7 @@ impl MissionLoadSession {
                     seat: human.seat(),
                     using_car_is_car,
                 };
-                let _ = change_weapon_model(human, ctx, &mut backend)?;
+                backend.change(actor, human, ctx)?;
             } else {
                 let human = world
                     .human_mut(actor)
@@ -1418,7 +1508,7 @@ impl MissionLoadSession {
                     seat: human.seat(),
                     using_car_is_car,
                 };
-                let _ = change_weapon_model(human, ctx, &mut backend)?;
+                backend.change(actor, human, ctx)?;
             }
         }
 
@@ -1597,6 +1687,8 @@ impl MissionLoadSession {
             }
         }
 
+        self.release_dead_body_search(actor)?;
+
         // Base `C_actor::GameDone` (`0x4063e0`).
         self.loader
             .as_mut()
@@ -1624,31 +1716,7 @@ impl MissionLoadSession {
         }
 
         // Shadow removal (`DelFrameForShadow(frame, SHADOW_TYPE_HUMAN)`).
-        self.loader
-            .as_mut()
-            .ok_or("C_human::GameDone: no loaded mission actors")?
-            .content
-            .actors
-            .world
-            .human_mut(actor)
-            .map_err(|error| format!("C_human::GameDone shadow: {error:?}"))?
-            .runtime
-            .shadow_frame = None;
-        if let Some(actor_frame) = actor_frame_opt {
-            let scene = self.scene().ok().flatten();
-            let mut shadow_owners = SessionHumanShadowOwners {
-                arena: &mut self.arena,
-                driver: &mut self.driver,
-                resources: &self.resources,
-                scene,
-            };
-            let _ = del_frame_for_shadow_live(
-                &mut self.game_lists,
-                actor_frame,
-                SHADOW_TYPE_HUMAN,
-                &mut shadow_owners,
-            )?;
-        }
+        self.remove_human_shadow(actor, actor_frame_opt)?;
 
         // `anim_machine.StopAnims()`.
         if let Some(actor_frame) = actor_frame_opt {
@@ -1786,8 +1854,9 @@ impl MissionLoadSession {
             }
         }
 
-        // Unlink, close, and release weapon models and hand target frames.
-        let (weapon_model, weapon_model2, left_target, right_target, target_e, target_n) = {
+        // mafia-re 2a0d9f5 game/actors/C_human.cpp:3528-3549. Release
+        // the creator reference. Only the last Release closes the model.
+        let (left_target, right_target, target_e, target_n) = {
             let human = self
                 .loader
                 .as_mut()
@@ -1797,8 +1866,33 @@ impl MissionLoadSession {
                 .world
                 .human_mut(actor)
                 .map_err(|error| format!("C_human::GameDone weapons: {error:?}"))?;
-            let wm1 = human.runtime.weapon_model.take();
-            let wm2 = human.runtime.weapon_model2.take();
+            self.arena
+                .check_weapon_owner(actor, actor_frame_opt, human)?;
+            if let Some(model) = human.runtime.weapon_model {
+                for target in [
+                    human.runtime.left_hand_target,
+                    human.runtime.right_hand_target,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    self.arena
+                        .target_delete_frame(target, model.root())
+                        .map_err(|error| format!("C_human::GameDone weapon target: {error:?}"))?;
+                }
+                self.arena.release_weapon_model(model).map_err(|error| {
+                    format!("C_human::GameDone weapon_model Release: {error:?}")
+                })?;
+                human.runtime.weapon_model = None;
+            }
+            human.runtime.weapon_binding = None;
+            self.gameplay_tick.weapon_visual.forget_human_weapon(actor);
+            if let Some(model) = human.runtime.weapon_model2 {
+                self.arena.release_weapon_model(model).map_err(|error| {
+                    format!("C_human::GameDone weapon_model2 Release: {error:?}")
+                })?;
+                human.runtime.weapon_model2 = None;
+            }
             let lt = human.runtime.left_hand_target.take();
             let rt = human.runtime.right_hand_target.take();
             human.runtime.right_hand = None;
@@ -1809,37 +1903,9 @@ impl MissionLoadSession {
             human.runtime.num_strike_frames = 0;
             human.runtime.shot_skeleton.clear();
             human.runtime.game_init_entered = false;
-            (wm1, wm2, lt, rt, human.target_e(), human.target_n())
+            (lt, rt, human.target_e(), human.target_n())
         };
 
-        if let Some(wm) = weapon_model {
-            if let Some(lt) = left_target {
-                let _ = self.arena.target_delete_frame(lt, wm.root());
-            }
-            if let Some(rt) = right_target {
-                let _ = self.arena.target_delete_frame(rt, wm.root());
-            }
-            self.arena
-                .link_frame(wm.root(), None, 0)
-                .map_err(|error| format!("C_human::GameDone weapon_model LinkTo: {error:?}"))?;
-            self.arena
-                .close(wm)
-                .map_err(|error| format!("C_human::GameDone weapon_model Close: {error:?}"))?;
-            self.arena
-                .release(wm.root())
-                .map_err(|error| format!("C_human::GameDone weapon_model Release: {error:?}"))?;
-        }
-        if let Some(wm2) = weapon_model2 {
-            self.arena
-                .link_frame(wm2.root(), None, 0)
-                .map_err(|error| format!("C_human::GameDone weapon_model2 LinkTo: {error:?}"))?;
-            self.arena
-                .close(wm2)
-                .map_err(|error| format!("C_human::GameDone weapon_model2 Close: {error:?}"))?;
-            self.arena
-                .release(wm2.root())
-                .map_err(|error| format!("C_human::GameDone weapon_model2 Release: {error:?}"))?;
-        }
         if let Some(lt) = left_target {
             self.arena
                 .link_frame(lt, None, 0)
@@ -1868,6 +1934,17 @@ impl MissionLoadSession {
             }
         }
 
+        // mafia-re 2a0d9f5 game/actors/C_human.cpp:3555-3563. The
+        // human drops the names after restoring both target links.
+        self.loader
+            .as_mut()
+            .ok_or("C_human::GameDone: no loaded mission actors")?
+            .content
+            .actors
+            .world
+            .human_mut(actor)
+            .map_err(|error| format!("C_human::GameDone animations: {error:?}"))?
+            .clear_resource(crate::human_actor::HumanResourceSlot::CustomAnimations);
         Ok(())
     }
 
@@ -2169,7 +2246,7 @@ impl MissionLoadSession {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::game_camera_projection::GameCameraProjection;
     use crate::game_collision::DynamicCollisionGrid;
@@ -2303,7 +2380,7 @@ mod tests {
         (session, scene)
     }
 
-    fn attach_human_rig(
+    pub(in crate::mission_load_session) fn attach_human_rig(
         session: &mut MissionLoadSession,
         scene: SceneKey,
         actor: ActorReferenceId,

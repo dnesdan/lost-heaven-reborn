@@ -1161,8 +1161,14 @@ fn mission_tick_head_restores_real_pcm_master_gain_once_after_skipped_frames() {
     assert_eq!(session.tick_restore_volume_head(), Ok(false));
     assert!(session.open_restore_volume());
     assert_eq!(session.audio().master_gain().unwrap(), 0.0);
-    session.set_skip_frames_for_tick(0).unwrap();
-    assert_eq!(session.tick_restore_volume_head(), Ok(true));
+    assert_eq!(session.present_mission_frame(), Ok(false));
+    session.begin_mission_tick().unwrap();
+    assert_eq!(session.skip_frames_for_tick(), 1);
+    assert!(session.open_restore_volume());
+    assert_eq!(session.audio().master_gain().unwrap(), 0.0);
+    assert_eq!(session.present_mission_frame(), Ok(false));
+    session.begin_mission_tick().unwrap();
+    assert_eq!(session.present_mission_frame(), Ok(true));
     assert!(!session.open_restore_volume());
     assert_eq!(session.open_restored(), Some(0.6));
     assert_eq!(session.audio().master_gain().unwrap(), 0.6);

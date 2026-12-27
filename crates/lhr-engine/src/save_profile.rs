@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 /// Current on-disk format version for `.lhrsave` files.
 pub const SAVE_PROFILE_VERSION: u32 = 1;
+pub const ACTIVE_PROFILE_FILE: &str = "active_profile.txt";
 
 const SAVE_HEADER: &str = "LHR_SAVE_V1";
 const MIN_SLOT: u8 = 1;
@@ -30,6 +31,17 @@ pub struct GameSaveProfile {
 }
 
 impl GameSaveProfile {
+    /// A legacy position has neither a suspended VM nor a race owner.
+    pub fn validate_gameplay_restore(&self) -> Result<(), String> {
+        let name = self.mission_name.trim();
+        if crate::campaign_missions::script_owns_chapter(name)
+            || name.eq_ignore_ascii_case("championship")
+        {
+            return Err(format!("cannot restore '{name}' from a pose-only save"));
+        }
+        Ok(())
+    }
+
     /// Human-readable one-line summary for save/load slot UIs.
     pub fn summary_label(&self) -> String {
         format!(

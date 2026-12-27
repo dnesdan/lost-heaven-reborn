@@ -23,13 +23,25 @@ use crate::cutscene_recorder::{
     FILE_ACTOR_SIZE, FILE_HEADER_SIZE,
 };
 use crate::frame_camera::CameraKey;
-use crate::frame_transform::{frm_wmat_valid, FrameKey, FrameKind};
+use crate::frame_transform::{frm_wmat_valid, FrameKey};
 use crate::host_message_pump::HostMessagePump;
-use crate::mission_load_session::MissionLoadSession;
+use crate::mission_load_session::{EntityBlockWorld, MissionLoadSession};
 use crate::model_loading::{ModelArena, ModelKey};
 use crate::native_transform::SQuat;
 use crate::scene_ownership::SceneKey;
 use crate::script_scheduler::ActorReferenceId;
+
+#[path = "session_cutscene_host/film.rs"]
+mod film;
+#[path = "session_cutscene_host/recording.rs"]
+mod recording;
+pub(crate) use recording::Recording;
+#[path = "session_cutscene_host/humans.rs"]
+mod humans;
+#[path = "session_cutscene_host/visuals.rs"]
+mod visuals;
+#[path = "session_cutscene_host/voices.rs"]
+mod voices;
 
 /// Maximum queued cutscene voice track paths retained on [`SessionCutsceneHost`].
 pub const MAX_PENDING_VOICE_PATHS: usize = 16;
@@ -73,6 +85,16 @@ pub struct CutsceneCameraPose {
 pub struct SessionCutsceneHost {
     pub recorder: CutsceneRecorder,
     pub active_rep_name: Option<String>,
+    /// VM location retained for failures in a later playback tick.
+    pub(crate) recording_source: Option<String>,
+    /// The recorder cursor has already consumed this call. Resume the
+    /// remaining tracks only after dispatch on the complete session.
+    pub(crate) pending_global_program: Option<String>,
+    /// A failed recording action must never turn into a completed wait.
+    pub(crate) recording_error: Option<String>,
+    pub(crate) credits: Option<crate::session_hud_overlay::CreditsOverlay>,
+    /// Tick delta while dispatching a program, including blocking credits.
+    pub(crate) suspended_tracks_ms: Option<u32>,
     pub active_camera_pose: Option<CutsceneCameraPose>,
     pub overlay_fade_alpha: f32,
     pub overlay_fade_color: u32,
@@ -81,16 +103,18 @@ pub struct SessionCutsceneHost {
     pub active_subtitle_id: Option<u32>,
     pub active_subtitle_remaining_ms: u32,
     pub pending_voice_paths: VecDeque<String>,
+    voices: voices::RecordingVoices,
     opened_anim_sets: Vec<AnimationSetKey>,
     saved_frames: Vec<(FrameKey, [f32; 3], SQuat, u32)>,
-    saved_camera_optics: Option<(CameraKey, Option<[f32; 2]>, Option<f32>)>,
+    visuals: visuals::RecordedVisuals,
     actor_records_handles: HashMap<ActorId, RecordHandle>,
     actor_cutscene_flags: HashMap<ActorId, u32>,
+    // One layer per acquisition. Keep owner-scoped identities even when a
+    // load reaches only a prefix or the game moves an actor between lists.
+    entity_blocks: Vec<VecDeque<ActorReferenceId>>,
     anim_id_to_key: HashMap<AnimSetId, AnimationSetKey>,
     next_anim_id: AnimSetId,
-    touched_model_frames: Vec<FrameKey>,
     dialog_participants: (Option<ActorReferenceId>, Option<ActorReferenceId>),
-    skip_frames: i32,
     active_overlay_texture: Option<String>,
     overlay_opaque: bool,
 }
@@ -108,6 +132,11 @@ impl PartialEq for SessionCutsceneHost {
             && self.recorder.scaled_time == other.recorder.scaled_time
             && self.recorder.closed == other.recorder.closed
             && self.active_rep_name == other.active_rep_name
+            && self.recording_source == other.recording_source
+            && self.pending_global_program == other.pending_global_program
+            && self.recording_error == other.recording_error
+            && self.credits == other.credits
+            && self.suspended_tracks_ms == other.suspended_tracks_ms
             && self.active_camera_pose == other.active_camera_pose
             && self.overlay_fade_alpha == other.overlay_fade_alpha
             && self.overlay_fade_color == other.overlay_fade_color
@@ -116,16 +145,17 @@ impl PartialEq for SessionCutsceneHost {
             && self.active_subtitle_id == other.active_subtitle_id
             && self.active_subtitle_remaining_ms == other.active_subtitle_remaining_ms
             && self.pending_voice_paths == other.pending_voice_paths
+            && self.voices == other.voices
             && self.opened_anim_sets == other.opened_anim_sets
             && self.saved_frames == other.saved_frames
-            && self.saved_camera_optics == other.saved_camera_optics
+            && self.visuals == other.visuals
             && self.actor_records_handles == other.actor_records_handles
             && self.actor_cutscene_flags == other.actor_cutscene_flags
+            && self.entity_blocks == other.entity_blocks
+            && self.recorder.entity_block_error == other.recorder.entity_block_error
             && self.anim_id_to_key == other.anim_id_to_key
             && self.next_anim_id == other.next_anim_id
-            && self.touched_model_frames == other.touched_model_frames
             && self.dialog_participants == other.dialog_participants
-            && self.skip_frames == other.skip_frames
             && self.active_overlay_texture == other.active_overlay_texture
             && self.overlay_opaque == other.overlay_opaque
     }
@@ -137,6 +167,11 @@ impl SessionCutsceneHost {
         Self {
             recorder: CutsceneRecorder::new(),
             active_rep_name: None,
+            recording_source: None,
+            pending_global_program: None,
+            recording_error: None,
+            credits: None,
+            suspended_tracks_ms: None,
             active_camera_pose: None,
             overlay_fade_alpha: 0.0,
             overlay_fade_color: 0,
@@ -145,16 +180,16 @@ impl SessionCutsceneHost {
             active_subtitle_id: None,
             active_subtitle_remaining_ms: 0,
             pending_voice_paths: VecDeque::new(),
+            voices: voices::RecordingVoices::default(),
             opened_anim_sets: Vec::new(),
             saved_frames: Vec::new(),
-            saved_camera_optics: None,
+            visuals: visuals::RecordedVisuals::default(),
             actor_records_handles: HashMap::new(),
             actor_cutscene_flags: HashMap::new(),
+            entity_blocks: Vec::new(),
             anim_id_to_key: HashMap::new(),
             next_anim_id: 1,
-            touched_model_frames: Vec::new(),
             dialog_participants: (None, None),
-            skip_frames: 0,
             active_overlay_texture: None,
             overlay_opaque: false,
         }
@@ -165,25 +200,41 @@ impl SessionCutsceneHost {
         self.recorder.state == CUTSCENE_PLAY && !self.recorder.closed
     }
 
+    pub(crate) fn actor_plays_recording(&self, actor: ActorReferenceId) -> bool {
+        self.actor_cutscene_flags
+            .get(&actor.identity())
+            .is_some_and(|bits| bits & (ACTF_CUTSCENE_PLAY | ACTF_CUTSCENE_PLAYED) != 0)
+    }
+
+    pub(crate) fn holds_entities(&self) -> bool {
+        !self.entity_blocks.is_empty()
+    }
+
+    pub(crate) fn check_recording(&self) -> Result<(), String> {
+        match &self.recording_error {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn interrupt_recording(&mut self, error: String) -> String {
+        self.recording_error.get_or_insert(error).clone()
+    }
+
+    pub(crate) fn check_entity_block(&mut self) -> Result<(), String> {
+        match (
+            self.recorder.entity_block_error.take(),
+            self.visuals.error.take(),
+        ) {
+            (Some(block), Some(visual)) => Err(format!("{block}, {visual}")),
+            (Some(error), None) | (None, Some(error)) => Err(error),
+            (None, None) => Ok(()),
+        }
+    }
+
     /// Returns `true` when either a `.rep` cutscene or an in-mission dialog camera is active.
     pub fn is_cinematic_active(&self) -> bool {
-        self.is_playing() || self.dialog_active
-    }
-
-    /// Enqueue a resolved Czech voice WAV path, keeping at most [`MAX_PENDING_VOICE_PATHS`].
-    pub fn push_voice_path(&mut self, path: String) {
-        if path.trim().is_empty() {
-            return;
-        }
-        while self.pending_voice_paths.len() >= MAX_PENDING_VOICE_PATHS {
-            self.pending_voice_paths.pop_front();
-        }
-        self.pending_voice_paths.push_back(path);
-    }
-
-    /// Pop the next queued cutscene voice WAV path in FIFO order.
-    pub fn pop_voice_path(&mut self) -> Option<String> {
-        self.pending_voice_paths.pop_front()
+        self.is_playing() || self.dialog_active || self.credits.is_some()
     }
 
     /// Advance the active cutscene subtitle timer by `dt_ms` and clear it on expiry.
@@ -287,33 +338,10 @@ impl SessionCutsceneHost {
         self.saved_frames.push((frame, orig_pos, orig_rot, orig_on));
     }
 
-    fn save_camera_optics_once(&mut self, arena: &ModelArena, cam_key: CameraKey) {
-        if self.saved_camera_optics.is_some() {
-            return;
-        }
-        let clip_range = arena.camera_clip_range(cam_key).ok().flatten();
-        let fov = arena.camera_fov(cam_key).ok().flatten();
-        self.saved_camera_optics = Some((cam_key, clip_range, fov));
-    }
-
-    /// Restore any saved active camera `(near, far)` clip range and FOV on teardown/release.
+    /// Return the camera properties this recording still owns.
     pub fn restore_camera_optics(&mut self, arena: &mut ModelArena) {
-        if let Some((cam_key, clip_range, fov)) = self.saved_camera_optics.take() {
-            if arena.camera(cam_key).is_ok() {
-                if let Some([near, far]) = clip_range {
-                    let _ = arena.camera_set_range(cam_key, near, far);
-                }
-                if let Some(orig_fov) = fov {
-                    let _ = arena.camera_set_fov(cam_key, orig_fov);
-                }
-                let _ = arena.camera_update(cam_key);
-            }
-        }
-    }
-
-    fn mark_model_frame_touched(&mut self, frame: FrameKey) {
-        if !self.touched_model_frames.contains(&frame) {
-            self.touched_model_frames.push(frame);
+        if let Err(error) = self.visuals.release_cameras(arena) {
+            self.visuals.error.get_or_insert(error);
         }
     }
 }
@@ -375,15 +403,34 @@ pub fn compute_over_the_shoulder_dialog_pose(
 #[derive(Clone, Debug)]
 struct BoundCutsceneActor {
     actor_id: ActorId,
+    world_actor: Option<ActorReferenceId>,
     actor_type: i32,
     frame_key: Option<FrameKey>,
     frame_name: Option<String>,
 }
 
+/// Scene and recorder leases held only for the current call. A recording
+/// can stop from the script VM or the frame loop. Both must update the
+/// mission counter that the next presentation will consume.
+pub(crate) struct CutsceneOwners<'a> {
+    pub(crate) scene_key: Option<SceneKey>,
+    pub(crate) effects: &'a mut crate::session_effects::SessionEffects,
+    pub(crate) entities: Option<EntityBlockWorld<'a>>,
+    pub(crate) arena: &'a mut ModelArena,
+    pub(crate) installation: &'a Installation,
+    pub(crate) loading_anim: &'a mut bool,
+    pub(crate) pump: &'a mut HostMessagePump,
+    pub(crate) host: &'a mut SessionCutsceneHost,
+    pub(crate) mission: &'a mut crate::mission_actor_lists::MissionCounterState,
+}
+
 /// Live [`CutsceneHost`] implementation bridging [`CutsceneRecorder`] with
 /// `ModelArena`, `ActorWorld`, `Installation`, and [`SessionCutsceneHost`].
 pub struct LiveCutsceneHostAdapter<'a> {
+    mission: &'a mut crate::mission_actor_lists::MissionCounterState,
+    effects: &'a mut crate::session_effects::SessionEffects,
     scene_key: Option<SceneKey>,
+    entities: Option<EntityBlockWorld<'a>>,
     arena: &'a mut ModelArena,
     installation: &'a Installation,
     loading_anim: &'a mut bool,
@@ -396,21 +443,24 @@ pub struct LiveCutsceneHostAdapter<'a> {
 
 impl<'a> LiveCutsceneHostAdapter<'a> {
     /// Build a live cutscene adapter over the session's current actors and scene frames.
-    pub fn new(
-        scene_key: Option<SceneKey>,
-        arena: &'a mut ModelArena,
-        world: Option<&'a ActorWorld>,
-        installation: &'a Installation,
-        loading_anim: &'a mut bool,
-        pump: &'a mut HostMessagePump,
-        host: &'a mut SessionCutsceneHost,
-    ) -> Self {
+    pub(crate) fn new(owners: CutsceneOwners<'a>) -> Self {
+        let CutsceneOwners {
+            scene_key,
+            effects,
+            entities,
+            arena,
+            installation,
+            loading_anim,
+            pump,
+            host,
+            mission,
+        } = owners;
         let mut bindings = Vec::new();
         let mut by_actor_id = HashMap::new();
         let mut bound_frames: HashSet<u32> = HashSet::new();
 
         // 1. Collect all unique live mission actors from ActorWorld (Primary | Active | Static).
-        if let Some(world) = world {
+        if let Some(world) = entities.as_ref().map(|owners| &*owners.actors) {
             let mut seen_actors = HashSet::new();
             for source in [
                 ActorSource::Primary,
@@ -442,6 +492,7 @@ impl<'a> LiveCutsceneHostAdapter<'a> {
                     let idx = bindings.len();
                     bindings.push(BoundCutsceneActor {
                         actor_id,
+                        world_actor: Some(actor_ref),
                         actor_type,
                         frame_key,
                         frame_name,
@@ -486,6 +537,7 @@ impl<'a> LiveCutsceneHostAdapter<'a> {
                 let idx = bindings.len();
                 bindings.push(BoundCutsceneActor {
                     actor_id: synthetic_id,
+                    world_actor: None,
                     actor_type: ACTOR_ACTOR,
                     frame_key: Some(fk),
                     frame_name: Some(name),
@@ -496,14 +548,35 @@ impl<'a> LiveCutsceneHostAdapter<'a> {
 
         Self {
             scene_key,
+            effects,
+            entities,
             arena,
             installation,
             loading_anim,
             pump,
             host,
+            mission,
             bindings,
             by_actor_id,
             canonical_name_overrides: HashMap::new(),
+        }
+    }
+
+    /// A recorder taken out of its host may be lost on an interrupted
+    /// callback. In that case the host still owns the acquired prefix.
+    pub(crate) fn finish_playback(&mut self, recorder: &mut CutsceneRecorder) {
+        // RECUNLOAD destroys its GUID list before Close (mafia-re 2a0d9f5
+        // game/mission/C_program.cpp:3716-3719). Host skips, full replacement
+        // and disposal all converge here, including an interrupted recording.
+        self.effects.destroy_cutscene_particles();
+        if recorder.state == CUTSCENE_PLAY {
+            recorder.stop(self);
+        }
+        recorder.release_entity_block(self);
+        for _ in 0..self.host.entity_blocks.len() {
+            if let Err(error) = self.entity_block(false, true) {
+                recorder.entity_block_error.get_or_insert(error);
+            }
         }
     }
 
@@ -534,11 +607,13 @@ impl<'a> LiveCutsceneHostAdapter<'a> {
     /// name aliases so [`CutsceneRecorder::rec_load_full`] binds scene frames even
     /// when casing differs between `.rep` descriptors and `scene2.bin` frames.
     pub fn prepare_case_insensitive_aliases_for_rep(&mut self, rep_name: &str) {
+        let bytes = self.read_dta_file(rep_name).unwrap_or_default();
+        self.prepare_rep_aliases(&bytes);
+    }
+
+    pub(crate) fn prepare_rep_aliases(&mut self, bytes: &[u8]) {
         self.canonical_name_overrides.clear();
-        let Some(bytes) = self.read_dta_file(rep_name) else {
-            return;
-        };
-        for expected in extract_rep_actor_frame_names(&bytes) {
+        for expected in extract_rep_actor_frame_names(bytes) {
             if expected.is_empty() || expected.eq_ignore_ascii_case("<none>") {
                 continue;
             }
@@ -595,21 +670,20 @@ impl<'a> LiveCutsceneHostAdapter<'a> {
         None
     }
 
-    fn unbind_model_frame_slots(&mut self, frame: FrameKey) {
-        if self
-            .arena
-            .state(frame)
-            .is_ok_and(|st| st.kind == FrameKind::Model)
-            && self.arena.model(ModelKey(frame)).is_ok()
-        {
-            let model = ModelKey(frame);
-            for slot in [0u32, 1u32] {
-                let _ = self.arena.stop_original_model_animation(model, slot);
-                let _ = self
-                    .arena
-                    .set_model_animation_set_host(model, None, slot, 0.0, 0);
+    fn save_recorded_frame(&mut self, actor: ActorId, frame: FrameKey) {
+        let Some(binding) = self.binding(actor) else {
+            return;
+        };
+        match (binding.actor_type, binding.world_actor) {
+            (ACTOR_DOOR, Some(owner)) => {
+                if !self.host.visuals.doors.contains(&(owner, frame)) {
+                    self.host.visuals.doors.push((owner, frame));
+                }
             }
+            (_, Some(_)) => return,
+            (_, None) => {}
         }
+        self.host.save_frame_once(self.arena, frame);
     }
 }
 
@@ -727,6 +801,25 @@ impl CutsceneHost for LiveCutsceneHostAdapter<'_> {
         // Raw byte playback is handled by `actor_play_record_bytes`.
     }
 
+    fn play_record_key(
+        &mut self,
+        actor: ActorId,
+        recording: &CutsceneRecorder,
+        key: crate::cutscene_recorder::CutsceneRecordKey<'_>,
+    ) {
+        self.play_live_key(actor, recording, key);
+    }
+
+    fn play_record_step(
+        &mut self,
+        actor: ActorId,
+        time: u32,
+        recording: &CutsceneRecorder,
+        records: &crate::cutscene_recorder::CutsceneRecords,
+    ) {
+        self.play_live_step(actor, time, recording, records);
+    }
+
     fn actor_play_record_bytes(
         &mut self,
         actor: ActorId,
@@ -746,7 +839,7 @@ impl CutsceneHost for LiveCutsceneHostAdapter<'_> {
         // Type 0 is a minimal 8-byte header record (`S_cutscene_record`) indicating
         // no active transform/visibility payload (hidden/inactive key).
         if rec_type == 0 {
-            self.host.save_frame_once(self.arena, frame_key);
+            self.save_recorded_frame(actor, frame_key);
             let _ = self.arena.set_frame_on(frame_key, 0);
             let _ = self.arena.update_frame(frame_key);
             return;
@@ -770,14 +863,7 @@ impl CutsceneHost for LiveCutsceneHostAdapter<'_> {
             return;
         };
 
-        self.host.save_frame_once(self.arena, frame_key);
-        if self
-            .arena
-            .state(frame_key)
-            .is_ok_and(|st| st.kind == FrameKind::Model)
-        {
-            self.host.mark_model_frame_touched(frame_key);
-        }
+        self.save_recorded_frame(actor, frame_key);
 
         let _ = self.arena.set_frame_position(frame_key, pos);
         let _ = self.arena.graph.assign_rotation(frame_key, quat);
@@ -815,7 +901,32 @@ impl CutsceneHost for LiveCutsceneHostAdapter<'_> {
         -1
     }
 
-    fn set_model_pose_blend(&mut self, _actor: ActorId, _weight: f32) {}
+    fn set_model_pose_blend(&mut self, actor: ActorId, weight: f32) {
+        let Some((owner, frame)) = self
+            .binding(actor)
+            .and_then(|b| Some((b.world_actor?, b.frame_key?)))
+        else {
+            return;
+        };
+        let model = ModelKey(frame);
+        if self.arena.model(model).is_err() {
+            return;
+        }
+        match visuals::set_pose_blend(self.arena, model, weight) {
+            Ok(true) if weight == 0.0 => self.host.visuals.poses.push((owner, model)),
+            Ok(_) => {}
+            Err(error) => {
+                self.host.visuals.error.get_or_insert(error);
+            }
+        }
+    }
+
+    fn release_playback_visuals(&mut self) {
+        let actors = self.entities.as_mut().map(|world| &mut *world.actors);
+        if let Err(error) = self.host.release_visuals(self.arena, actors) {
+            self.host.visuals.error.get_or_insert(error);
+        }
+    }
 
     fn apply_active_camera(&mut self, pos: Vec3, dir: Vec3, roll: f32, fov: f32) {
         if !vec3_is_finite(pos) || !vec3_is_finite(dir) {
@@ -841,13 +952,14 @@ impl CutsceneHost for LiveCutsceneHostAdapter<'_> {
 
         if let Some(scene_key) = self.scene_key {
             if let Ok(Some(cam_key)) = self.arena.scene_active_camera(scene_key) {
-                let cam_frame = cam_key.frame();
-                self.host.save_frame_once(self.arena, cam_frame);
-                self.host.save_camera_optics_once(self.arena, cam_key);
-                let _ = self.arena.camera_set_position(cam_key, pos);
-                let _ = self.arena.camera_set_direction(cam_key, norm_dir, roll_rad);
-                let _ = self.arena.camera_set_fov(cam_key, fov_rad);
-                let _ = self.arena.camera_update(cam_key);
+                self.host
+                    .visuals
+                    .write_camera(self.arena, cam_key, |arena| {
+                        arena.camera_set_position(cam_key, pos)?;
+                        arena.camera_set_direction(cam_key, norm_dir, roll_rad)?;
+                        arena.camera_set_fov(cam_key, fov_rad)?;
+                        arena.camera_update(cam_key)
+                    });
             }
         }
     }
@@ -858,8 +970,11 @@ impl CutsceneHost for LiveCutsceneHostAdapter<'_> {
         }
         if let Some(scene_key) = self.scene_key {
             if let Ok(Some(cam_key)) = self.arena.scene_active_camera(scene_key) {
-                self.host.save_camera_optics_once(self.arena, cam_key);
-                let _ = self.arena.camera_set_range(cam_key, near, far);
+                self.host
+                    .visuals
+                    .write_camera(self.arena, cam_key, |arena| {
+                        arena.camera_set_range(cam_key, near, far)
+                    });
             }
         }
     }
@@ -882,7 +997,13 @@ impl CutsceneHost for LiveCutsceneHostAdapter<'_> {
         self.host.overlay_fade_color = color;
     }
 
-    fn global_program_run(&mut self, _name: &str) {}
+    fn global_program_run(&mut self, name: &str) {
+        self.host.pending_global_program = Some(name.to_owned());
+    }
+
+    fn global_program_pending(&self) -> bool {
+        self.host.pending_global_program.is_some()
+    }
 
     fn set_sound_frame_on(&mut self, frame_name: &str, on: bool) {
         let Some(actor_id) = self.find_actor_by_frame_name(frame_name) else {
@@ -898,9 +1019,7 @@ impl CutsceneHost for LiveCutsceneHostAdapter<'_> {
     }
 
     fn dabing_cutscene(&mut self, item: &CutsceneDabingItem) {
-        if let Some(path) = self.resolve_existing_voice_path(item.speech) {
-            self.host.push_voice_path(path);
-        }
+        self.recording_item(item);
     }
 
     fn subtitles_add_cutscene(&mut self, item: &CutsceneSubtitleItem) {
@@ -918,14 +1037,16 @@ impl CutsceneHost for LiveCutsceneHostAdapter<'_> {
 
     fn dabing_update_frames(&mut self) {}
 
-    fn dabing_stop(&mut self, _chanel: i32) {}
+    fn dabing_stop(&mut self, chanel: i32) {
+        self.stop_speech(chanel);
+    }
 
-    fn dabing_set_model(&mut self, _chanel: i32, _frame: Option<FrameId>) {}
+    fn dabing_set_model(&mut self, chanel: i32, frame: Option<FrameId>) {
+        self.set_speech_model(chanel, frame);
+    }
 
-    fn dabing_speak(&mut self, _chanel: i32, speech: u32, _with_subtitle: bool, _kind: u32) {
-        if let Some(path) = self.resolve_existing_voice_path(speech) {
-            self.host.push_voice_path(path);
-        }
+    fn dabing_speak(&mut self, chanel: i32, speech: u32, _with_subtitle: bool, _kind: u32) {
+        self.enqueue_speech(chanel, speech);
     }
 
     fn open_animation_set(&mut self, path: &str, options: u32) -> Option<AnimSetId> {
@@ -938,7 +1059,7 @@ impl CutsceneHost for LiveCutsceneHostAdapter<'_> {
             Ok(set) => open_animation_set_from_installation(
                 set,
                 &normalized,
-                options,
+                0,
                 self.installation,
                 self.loading_anim,
                 self.pump,
@@ -950,6 +1071,11 @@ impl CutsceneHost for LiveCutsceneHostAdapter<'_> {
         };
         match open_result {
             Ok(0) => {
+                // Open flags and playback options are separate in CreateAnim.
+                // mafia-re 2a0d9f5 game/mission/C_recorder.cpp:1638-1668.
+                if let Ok(set) = self.arena.animation_sets_mut().get_mut(key) {
+                    set.set_options(options);
+                }
                 let id = self.host.next_anim_id;
                 self.host.next_anim_id = self.host.next_anim_id.wrapping_add(1).max(1);
                 self.host.opened_anim_sets.push(key);
@@ -967,9 +1093,10 @@ impl CutsceneHost for LiveCutsceneHostAdapter<'_> {
         let Some(key) = self.host.anim_id_to_key.remove(&anim_set) else {
             return;
         };
-        let frames_to_unbind: Vec<FrameKey> = self.host.touched_model_frames.clone();
-        for fk in frames_to_unbind {
-            self.unbind_model_frame_slots(fk);
+        for channels in &mut self.host.visuals.humans {
+            if let Err(error) = channels.unbind(self.arena, Some(key)) {
+                self.host.visuals.error.get_or_insert(error);
+            }
         }
         if let Some(pos) = self.host.opened_anim_sets.iter().position(|&k| k == key) {
             self.host.opened_anim_sets.remove(pos);
@@ -978,7 +1105,7 @@ impl CutsceneHost for LiveCutsceneHostAdapter<'_> {
     }
 
     fn read_dta_file(&self, name: &str) -> Option<Vec<u8>> {
-        read_rep_from_installation(self.installation, name)
+        read_rep_from_installation(self.installation, name).ok()
     }
 
     fn read_tck_file(&self, name: &str) -> Option<Vec<u8>> {
@@ -1003,14 +1130,42 @@ impl CutsceneHost for LiveCutsceneHostAdapter<'_> {
     }
 
     fn get_skip_frames(&self) -> i32 {
-        self.host.skip_frames
+        self.mission.get_skip_frames()
     }
 
     fn set_skip_frames(&mut self, frames: i32) {
-        self.host.skip_frames = frames;
+        self.mission.set_skip_frames(frames);
     }
 
-    fn entity_block(&mut self, _block: bool, _reset: bool) {}
+    fn entity_block(&mut self, block: bool, hide: bool) -> Result<(), String> {
+        if !block && !self.host.holds_entities() {
+            return Ok(());
+        }
+        let owners = self
+            .entities
+            .as_mut()
+            .ok_or("EntityBlock: mission actors unavailable")?;
+        let levels = &mut self.host.entity_blocks;
+        if block {
+            let flags = &self.host.actor_cutscene_flags;
+            levels.push(VecDeque::new());
+            owners.block_recording(
+                self.arena,
+                hide,
+                |actor| {
+                    flags
+                        .get(&actor.identity())
+                        .is_some_and(|bits| bits & (ACTF_CUTSCENE_PLAY | ACTF_CUTSCENE_PLAYED) != 0)
+                },
+                levels.last_mut().expect("just pushed a recorder block"),
+            )
+        } else {
+            let held = levels.last_mut().expect("nonempty recorder blocks");
+            let result = owners.release_recording(self.arena, held);
+            levels.pop();
+            result
+        }
+    }
 
     fn subtitles_clear(&mut self) {
         self.host.active_subtitle_id = None;
@@ -1022,26 +1177,6 @@ impl CutsceneHost for LiveCutsceneHostAdapter<'_> {
     fn set_w_buffer(&mut self, _enabled: bool) {}
 
     fn parhelia_set_center(&mut self, _centered: bool) {}
-
-    fn has_movie(&self) -> bool {
-        false
-    }
-
-    fn movie_stop(&mut self) {}
-
-    fn movie_pause(&mut self) {}
-
-    fn movie_play(&mut self) {}
-
-    fn movie_get_current_pos(&self) -> u32 {
-        0
-    }
-
-    fn movie_set_current_pos(&mut self, _pos_us: u32) {}
-
-    fn movie_get_event(&mut self) -> bool {
-        false
-    }
 }
 
 /// Scan `installation.asset_paths("records")` for a matching `.rep` recording
@@ -1146,76 +1281,11 @@ pub fn auto_discover_rep_for_mission(mission: &str, installation: &Installation)
     best.map(|(_, path)| path)
 }
 
-/// 100% zero-leak teardown of [`SessionCutsceneHost`] on `session`:
-/// 1. Stops and unbinds animation slots `0..=1` on every frame touched by the cutscene.
-/// 2. Stops playback, releases all recorder animation sets, calls `recorder.destroy()`,
-///    and drains any remaining `opened_anim_sets` via `arena.animation_sets_mut().release(key)`.
-/// 3. Restores all `saved_frames` local positions, local rotations, and `is_on` flags.
-/// 4. Clears all queues, flags, and camera/fade/dialog/subtitle states.
+/// Stop the recording and release any resources left after a partial load.
+/// The VM may already have handed individual slots and the camera to a script.
 pub fn release_session_cutscene_host(session: &mut MissionLoadSession) {
-    let (scene_key, arena, world, installation, loading_anim, pump, host) =
-        session.cutscene_host_parts_mut();
-
-    // 1. Stop & unbind slots 0..=1 on every frame touched by the cutscene.
-    let mut frames_to_unbind: Vec<FrameKey> = std::mem::take(&mut host.touched_model_frames);
-    for &(fk, _, _, _) in &host.saved_frames {
-        if !frames_to_unbind.contains(&fk) {
-            frames_to_unbind.push(fk);
-        }
-    }
-    for fk in frames_to_unbind {
-        if arena.state(fk).is_ok_and(|st| st.kind == FrameKind::Model)
-            && arena.model(ModelKey(fk)).is_ok()
-        {
-            let model = ModelKey(fk);
-            for slot in [0u32, 1u32] {
-                let _ = arena.stop_original_model_animation(model, slot);
-                let _ = arena.set_model_animation_set_host(model, None, slot, 0.0, 0);
-            }
-        }
-    }
-
-    // 2. Stop playback, release recorder anims, destroy recorder, and drain any remaining anim sets.
-    let mut recorder = std::mem::take(&mut host.recorder);
-    {
-        let mut adapter = LiveCutsceneHostAdapter::new(
-            scene_key,
-            arena,
-            world,
-            installation,
-            loading_anim,
-            pump,
-            host,
-        );
-        if recorder.state == CUTSCENE_PLAY {
-            recorder.stop(&mut adapter);
-        }
-        recorder.release_anims(&mut adapter);
-    }
-    recorder.destroy();
-
-    let mut released_keys: HashSet<AnimationSetKey> = HashSet::new();
-    for key in host.opened_anim_sets.drain(..) {
-        if released_keys.insert(key) {
-            let _ = arena.animation_sets_mut().release(key);
-        }
-    }
-    host.anim_id_to_key.clear();
-
-    // 3. Restore all saved frames' local pos, local rot, and is_on flags,
-    //    plus any saved active camera clip range (near, far) and FOV.
-    for (fk, orig_pos, orig_rot, orig_on) in host.saved_frames.drain(..) {
-        if arena.frame(fk).is_ok() {
-            let _ = arena.set_frame_position(fk, orig_pos);
-            let _ = arena.graph.assign_rotation(fk, orig_rot);
-            let _ = arena.set_frame_on(fk, orig_on);
-            let _ = arena.update_frame(fk);
-        }
-    }
-    host.restore_camera_optics(arena);
-
-    // 4. Clear all queues, flags, and camera/fade/dialog states.
-    *host = SessionCutsceneHost::new();
+    session.stop_recording_speech();
+    LiveCutsceneHostAdapter::new(session.cutscene_host_parts_mut()).close_recording();
 }
 
 /// Normalize a Mafia asset path (`\` -> `/`, trimming whitespace and leading slashes).
@@ -1227,50 +1297,32 @@ pub(crate) fn normalize_asset_rel_path(name: &str) -> String {
         .to_string()
 }
 
-/// Read a `.rep` recording file from `installation`, trying `records/{name}`,
-/// `records/{name}.rep`, `{name}`, and `{name}.rep`.
+/// Script operands traditionally omit the records directory and extension.
+/// Preserve explicit paths for direct host callers. Never replace a failed
+/// read of an existing asset with a second asset of the same name.
 pub(crate) fn read_rep_from_installation(
     installation: &Installation,
     name: &str,
-) -> Option<Vec<u8>> {
+) -> Result<Vec<u8>, String> {
     let norm = normalize_asset_rel_path(name);
     if norm.is_empty() {
-        return None;
+        return Err("empty recording name".into());
     }
-    let lower = norm.to_ascii_lowercase();
-    let has_records_prefix = lower.starts_with("records/");
-    let has_rep_ext = lower.ends_with(".rep");
-
-    let mut candidates = Vec::with_capacity(4);
-    let mut push_unique = |cand: String| {
-        if !candidates
-            .iter()
-            .any(|existing: &String| existing.eq_ignore_ascii_case(&cand))
-        {
-            candidates.push(cand);
-        }
+    // mafia-re 2a0d9f5 game/mission/C_program.cpp:3672-3701. A bare
+    // operand always identifies a file under records. Do not retry a
+    // missing .rep as a different extensionless file or a root-level asset.
+    let mut path = if norm.contains('/') {
+        norm
+    } else {
+        format!("records/{norm}")
     };
-
-    if !has_records_prefix {
-        push_unique(format!("records/{norm}"));
-        if !has_rep_ext {
-            push_unique(format!("records/{norm}.rep"));
-        }
+    if !path.contains('.') {
+        path.push_str(".rep");
     }
-    push_unique(norm.clone());
-    if !has_rep_ext {
-        push_unique(format!("{norm}.rep"));
-    }
-
-    for cand in candidates {
-        if let Ok(Some(bytes)) = installation.read_optional_original_path(&cand) {
-            return Some(bytes);
-        }
-        if let Ok(Some(bytes)) = installation.read_optional(&cand) {
-            return Some(bytes);
-        }
-    }
-    None
+    installation
+        .read_optional_original_path(&path)
+        .map_err(|error| format!("open {path:?}: {error}"))?
+        .ok_or_else(|| format!("recording {path:?} not found"))
 }
 
 fn extract_rep_actor_frame_names(bytes: &[u8]) -> Vec<String> {
@@ -1487,7 +1539,7 @@ fn normalize_squat(wxyz: [f32; 4]) -> Option<SQuat> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::cutscene_recorder::{
         CAMERA_KEY_SIZE, CUTKEYF_UNKNOWN_1, CUTSCENE_END_FOV, CUTSCENE_IDLE, CUTSCENE_STOPPED,
@@ -1617,7 +1669,7 @@ mod tests {
         dst[..n].copy_from_slice(&bytes[..n]);
     }
 
-    fn build_synthetic_rep(
+    pub(crate) fn build_synthetic_rep(
         frame_name: &str,
         anim_name: Option<&str>,
         actor_pos: [f32; 3],
@@ -1856,7 +1908,7 @@ mod tests {
         );
 
         // Tick 20ms -> evaluates camera, actor transform, overlay fade, dubbing, and subtitle!
-        session.drain_and_tick_cutscene_host(20);
+        session.drain_and_tick_cutscene_host(20).unwrap();
         let ch = &session.gameplay_tick_state().cutscene_host;
         assert!(ch.is_playing());
         let cam = ch.active_camera_pose.expect("camera pose should be active");
@@ -1983,17 +2035,7 @@ mod tests {
         let mut session = open_intro_session(&fixture);
 
         {
-            let (scene_key, arena, world, installation, loading_anim, pump, host) =
-                session.cutscene_host_parts_mut();
-            let mut adapter = LiveCutsceneHostAdapter::new(
-                scene_key,
-                arena,
-                world,
-                installation,
-                loading_anim,
-                pump,
-                host,
-            );
+            let mut adapter = LiveCutsceneHostAdapter::new(session.cutscene_host_parts_mut());
             adapter.set_overlay_fade(2.75, 0x00FF_0000);
             assert_eq!(adapter.host.overlay_fade_alpha, 1.0);
             assert_eq!(adapter.host.overlay_fade_color, 0x00FF_0000);
@@ -2039,17 +2081,7 @@ mod tests {
         let mut session = open_intro_session(&fixture);
 
         {
-            let (scene_key, arena, world, installation, loading_anim, pump, host) =
-                session.cutscene_host_parts_mut();
-            let mut adapter = LiveCutsceneHostAdapter::new(
-                scene_key,
-                arena,
-                world,
-                installation,
-                loading_anim,
-                pump,
-                host,
-            );
+            let mut adapter = LiveCutsceneHostAdapter::new(session.cutscene_host_parts_mut());
             // Open an animation set directly (and attempt a missing one that must not leak).
             let id = adapter.open_animation_set("anims\\orphan.i3d", 1);
             assert!(id.is_some());

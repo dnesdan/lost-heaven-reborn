@@ -252,11 +252,14 @@ struct WantPosRequest {
     dt: f32,
 }
 
+mod lock;
+
 /// Live `G_Camera` runtime combining the exact 0xa0-byte `C_game+0x4c` state,
 /// native camera globals (`g_camera.cpp:48-179`), and `ModelArena` camera placement.
 #[derive(Clone, Debug)]
 pub struct GameCameraRuntime {
     raw: [u8; CAMERA_BYTES],
+    saved_modes: Vec<lock::SavedMode>,
     camera_key: Option<CameraKey>,
     scene_key: Option<SceneKey>,
     player_frame: Option<FrameKey>,
@@ -292,6 +295,7 @@ impl GameCameraRuntime {
     pub fn new() -> Self {
         let mut runtime = Self {
             raw: [0u8; CAMERA_BYTES],
+            saved_modes: Vec::new(),
             camera_key: None,
             scene_key: None,
             player_frame: None,
@@ -429,6 +433,7 @@ impl GameCameraRuntime {
         self.player_frame = None;
         self.car_frame = None;
         self.link_frame = None;
+        self.saved_modes.clear();
         game_camera_reset::reset(&mut self.raw, profile, &mut self.need_look_from_eyes)
     }
 

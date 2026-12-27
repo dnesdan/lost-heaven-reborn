@@ -1,12 +1,8 @@
-//! Authentic `Game.exe` throwable grenade/Molotov physics, radial explosions,
-//! burning fire pools, and rising smoke trails.
-//!
-//! Constants and behaviors match the verified original `Game.exe` sources:
-//! - `mafia-re/game/mission/game.cpp:3168-3535` (`C_game::NewExplosion`,
-//!   `C_game::NewSmokeTrail`, `C_game::NewSmallFires`, `C_game::NewFire`,
-//!   `C_game::NewGrenade`)
-//! - `mafia-re/game/actors/C_grenade.cpp:37-105` (`C_grenade::AI`)
-//! - `mafia-re/game/actors/C_crash_obj.cpp:282` (vehicle / crash-object explosion)
+//! Host projectile trajectories, burning pools and explosion presentation.
+//! Grenade fuse, blast and Molotov fire parameters follow mafia-re 2a0d9f5
+//! game/mission/game.cpp:3503-3529, verified at Game.exe RVA 0x1ac997
+//! and 0x1aca03. The host fuse expires at zero. C_grenade::AI checks
+//! for a negative time (mafia-re 2a0d9f5 game/actors/C_grenade.cpp:37-79).
 //!
 //! Pure `#![forbid(unsafe_code)]` simulation with fixed capacities, finite-value
 //! guards, deterministic PRNG, and zero heap allocations during steady-state
@@ -15,6 +11,10 @@
 #![forbid(unsafe_code)]
 
 use std::f32::consts::TAU;
+
+#[path = "grenade_explosions/flight.rs"]
+mod flight;
+pub(crate) use flight::{FlightContact, FlightSegment};
 
 /// Fixed maximum capacity of simultaneously flying/resting thrown projectiles.
 pub const MAX_THROWN_PROJECTILES: usize = 12;
@@ -34,7 +34,7 @@ pub const GRENADE_MODEL_NAME: &str = "2grenade.4ds";
 pub const MOLOTOV_FIRE_TIME_MS: u32 = 5000;
 /// `NEWGRENADE_MOLOTOV` burning pool radius in meters (`game.cpp:3527`).
 pub const MOLOTOV_FIRE_RANGE_M: f32 = 2.5;
-/// `NEWGRENADE_MOLOTOV` burn damage per second (`game.cpp:3527`).
+/// Fire strength. Live HIT_FIRE scales it by the remaining lifetime in seconds.
 pub const MOLOTOV_FIRE_DAMAGE_DPS: f32 = 50.0;
 /// Number of small scatter fires spawned on Molotov impact (`C_grenade.cpp:86`).
 pub const MOLOTOV_SMALL_FIRE_COUNT: usize = 4;
@@ -46,9 +46,9 @@ pub const GRENADE_EXPLOSION_RADIUS_M: f32 = 15.0;
 /// `NEWGRENADE_GRENADE` peak radial blast power (`game.cpp:3514`).
 pub const GRENADE_EXPLOSION_POWER: f32 = 400.0;
 
-/// Vehicle / crash-object explosion radius in meters (`C_crash_obj.cpp:282`).
+/// Delayed host wreck radius, based on mafia-re 2a0d9f5 game/actors/C_crash_obj.cpp:282.
 pub const CAR_EXPLOSION_RADIUS_M: f32 = 10.0;
-/// Vehicle / crash-object explosion power (`C_crash_obj.cpp:282`).
+/// Delayed host wreck power. Script CarExplosion uses the vehicle constants.
 pub const CAR_EXPLOSION_POWER: f32 = 50.0;
 
 /// Downward gravitational acceleration applied to thrown projectiles (m/s²).
@@ -143,6 +143,9 @@ pub struct ActiveFireZone {
     /// `false` for the main damaging `C_fire` burning pool.
     pub is_small_fire: bool,
     pub flicker_phase: f32,
+    /// C_fire's periodic HIT_FIRE for live humans. Cosmetic flames never
+    /// acquire a timer. The zone owns both the lifetime and the timer.
+    pub(crate) human_hit_timer: Option<crate::game_tail_helpers::STimer>,
 }
 
 impl ActiveFireZone {
@@ -197,6 +200,9 @@ impl ActiveExplosion {
 /// Rising smoke trail launched upward from `NewExplosion` (`C_game::NewSmokeTrail`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ExplosionSmokeTrail {
+    /// The preloaded mission slot stays busy for this trail's lifetime.
+    /// Host grenade and vehicle effects have no mission smoke actor.
+    pub(crate) source_frame: Option<crate::script_scheduler::FrameReferenceId>,
     pub pos: [f32; 3],
     pub vel: [f32; 3],
     pub age_ms: u32,
@@ -423,6 +429,26 @@ impl GrenadeExplosionsState {
     /// spawns a 650 ms fireball, a 12 m / 100 ms flash light, and `8..=13` rising
     /// smoke trails (`rnd(6) + 8`).
     pub fn trigger_explosion(&mut self, pos: [f32; 3], radius: f32, power: f32) -> ExplosionEvent {
+        let event = self.start_fireball(pos, radius, power);
+        self.flash_fireball(EXPLOSION_FLASH_RADIUS_M, EXPLOSION_FLASH_DURATION_MS);
+
+        let trail_span = (EXPLOSION_SMOKE_TRAIL_MAX - EXPLOSION_SMOKE_TRAIL_MIN + 1) as u32;
+        let trail_count = EXPLOSION_SMOKE_TRAIL_MIN + (self.next_u32() % trail_span) as usize;
+        for _ in 0..trail_count {
+            let samples = std::array::from_fn(|_| self.next_unit_f32());
+            self.spawn_blast_trail(None, event.pos, 10.0, 15.0, samples);
+        }
+        event
+    }
+
+    /// Script NewExplosion owns the option gates and effect order. Share
+    /// the host visuals without submitting a second radial damage event.
+    pub(crate) fn start_fireball(
+        &mut self,
+        pos: [f32; 3],
+        radius: f32,
+        power: f32,
+    ) -> ExplosionEvent {
         let safe_pos = if is_finite_vec3(pos) {
             pos
         } else {
@@ -447,43 +473,12 @@ impl GrenadeExplosionsState {
                 power: safe_power,
                 age_ms: 0,
                 duration_ms: EXPLOSION_FIREBALL_DURATION_MS,
-                flash_radius_m: EXPLOSION_FLASH_RADIUS_M,
-                flash_remaining_ms: EXPLOSION_FLASH_DURATION_MS,
+                flash_radius_m: 0.0,
+                flash_remaining_ms: 0,
                 is_fire: false,
             },
             MAX_ACTIVE_EXPLOSIONS,
         );
-
-        // `game.cpp:3231`: `int n = rnd(6) + 8;` -> 8..=13 rising smoke trails.
-        let trail_span = (EXPLOSION_SMOKE_TRAIL_MAX - EXPLOSION_SMOKE_TRAIL_MIN + 1) as u32;
-        let trail_count = EXPLOSION_SMOKE_TRAIL_MIN + (self.next_u32() % trail_span) as usize;
-        for _ in 0..trail_count {
-            let mut dx = self.next_signed_f32();
-            let mut dy = self.next_unit_f32() + 0.3;
-            let mut dz = self.next_signed_f32();
-            if dy < 0.4 {
-                dy += 0.4;
-            }
-            let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-4);
-            // `game.cpp:3233`: `NewSmokeTrail(pos, 10.0f, 15.0f)`
-            let speed = 10.0 + self.next_unit_f32() * 5.0;
-            dx = dx / len * speed;
-            dy = dy / len * speed;
-            dz = dz / len * speed;
-            let lifetime_ms = 1100 + (self.next_u32() % 700);
-            let scale = 0.55 + self.next_unit_f32() * 0.45;
-            push_capped(
-                &mut self.smoke_trails,
-                ExplosionSmokeTrail {
-                    pos: safe_pos,
-                    vel: [dx, dy, dz],
-                    age_ms: 0,
-                    lifetime_ms,
-                    scale,
-                },
-                MAX_EXPLOSION_SMOKE_TRAILS,
-            );
-        }
 
         ExplosionEvent {
             pos: safe_pos,
@@ -493,8 +488,49 @@ impl GrenadeExplosionsState {
         }
     }
 
-    /// Triggers a vehicle / crash-object explosion matching `C_crash_obj.cpp:282`
-    /// (`radius = 10.0 m`, `power = 50.0`).
+    pub(crate) fn flash_fireball(&mut self, range: f32, time_ms: u32) {
+        if let Some(fireball) = self.explosions.last_mut() {
+            fireball.flash_radius_m = range;
+            fireball.flash_remaining_ms = time_ms;
+        }
+    }
+
+    /// mafia-re 2a0d9f5 game/mission/game.cpp:3302-3317. Velocity uses
+    /// binary32 and four caller-supplied samples. Lifetime and scale remain
+    /// host presentation choices and never consume mission random numbers.
+    pub(crate) fn spawn_blast_trail(
+        &mut self,
+        source_frame: Option<crate::script_scheduler::FrameReferenceId>,
+        pos: [f32; 3],
+        min_speed: f32,
+        max_speed: f32,
+        [x, y, z, speed]: [f32; 4],
+    ) {
+        let dx = x * 2.0 - 1.0;
+        let mut dy = y + 0.3;
+        let dz = z * 2.0 - 1.0;
+        if dy < 0.4 {
+            dy += 0.4;
+        }
+        let len = (dx * dx + dy * dy + dz * dz).sqrt();
+        let speed = min_speed + speed * (max_speed - min_speed);
+        let lifetime_ms = 1100 + (self.next_u32() % 700);
+        let scale = 0.55 + self.next_unit_f32() * 0.45;
+        push_capped(
+            &mut self.smoke_trails,
+            ExplosionSmokeTrail {
+                source_frame,
+                pos,
+                vel: [dx / len * speed, dy / len * speed, dz / len * speed],
+                age_ms: 0,
+                lifetime_ms,
+                scale,
+            },
+            MAX_EXPLOSION_SMOKE_TRAILS,
+        );
+    }
+
+    /// Host crash fuse effect with the C_crash_obj blast parameters.
     pub fn trigger_car_explosion(&mut self, pos: [f32; 3]) -> ExplosionEvent {
         self.trigger_explosion(pos, CAR_EXPLOSION_RADIUS_M, CAR_EXPLOSION_POWER)
     }
@@ -531,6 +567,7 @@ impl GrenadeExplosionsState {
                     total_duration_ms: duration_ms,
                     is_small_fire: true,
                     flicker_phase: phase,
+                    human_hit_timer: None,
                 },
                 MAX_ACTIVE_FIRE_ZONES,
             );
@@ -548,6 +585,7 @@ impl GrenadeExplosionsState {
                 total_duration_ms: MOLOTOV_FIRE_TIME_MS,
                 is_small_fire: false,
                 flicker_phase: main_phase,
+                human_hit_timer: None,
             },
             MAX_ACTIVE_FIRE_ZONES,
         );
@@ -614,85 +652,37 @@ impl GrenadeExplosionsState {
     ) where
         F: FnMut(f32, f32) -> f32,
     {
+        let Ok(()) = self.tick_contacts_into(
+            dt_ms,
+            |segment| {
+                let [x, _, z] = segment.end();
+                Ok::<_, std::convert::Infallible>(segment.with_floor(ground_y_fn(x, z), None))
+            },
+            out_events,
+        );
+    }
+
+    pub(crate) fn tick_contacts_into<E>(
+        &mut self,
+        dt_ms: u32,
+        mut trace: impl FnMut(FlightSegment) -> Result<Option<FlightContact>, E>,
+        out_events: &mut Vec<ExplosionEvent>,
+    ) -> Result<(), E> {
         if dt_ms == 0 {
-            return;
+            return Ok(());
         }
         let dt_s = dt_ms as f32 * 0.001;
 
-        // Collect pending detonations in a stack-allocated fixed buffer (zero heap alloc!).
-        let mut pending_detonations: [(ThrowableKind, [f32; 3], f32, f32); MAX_THROWN_PROJECTILES] =
-            [(ThrowableKind::Molotov, [0.0; 3], 0.0, 0.0); MAX_THROWN_PROJECTILES];
-        let mut pending_count = 0usize;
-
-        self.projectiles.retain_mut(|proj| {
-            if !proj.at_rest {
-                proj.vel[1] += GRENADE_GRAVITY_MPS2 * dt_s;
-                proj.pos[0] += proj.vel[0] * dt_s;
-                proj.pos[1] += proj.vel[1] * dt_s;
-                proj.pos[2] += proj.vel[2] * dt_s;
-                proj.spin_angle_rad = (proj.spin_angle_rad + proj.spin_rate_rad_s * dt_s) % TAU;
-
-                // Discard projectiles falling faster than 50 m/s (`C_grenade.cpp:74`).
-                if !is_finite_vec3(proj.pos)
-                    || !is_finite_vec3(proj.vel)
-                    || -proj.vel[1] > PROJECTILE_FALL_SPEED_DISCARD_MPS
-                {
-                    return false;
-                }
-
-                let raw_ground = ground_y_fn(proj.pos[0], proj.pos[2]);
-                let ground_y = if raw_ground.is_finite() {
-                    raw_ground
-                } else {
-                    0.0
-                };
-                let floor_y = ground_y + PROJECTILE_RADIUS_M;
-
-                if proj.pos[1] <= floor_y {
-                    proj.pos[1] = floor_y;
-                    proj.bounces = proj.bounces.saturating_add(1);
-
-                    if !proj.impact_detonate {
-                        proj.vel[1] = (-proj.vel[1]).abs() * GRENADE_RESTITUTION;
-                        proj.vel[0] *= GRENADE_BOUNCE_FRICTION;
-                        proj.vel[2] *= GRENADE_BOUNCE_FRICTION;
-
-                        let horiz_sq = proj.vel[0] * proj.vel[0] + proj.vel[2] * proj.vel[2];
-                        if proj.vel[1] < 0.6 && horiz_sq < 0.4 {
-                            proj.vel = [0.0, 0.0, 0.0];
-                            proj.spin_rate_rad_s = 0.0;
-                            proj.at_rest = true;
-                        }
-                    }
-                }
-            }
-
-            let mut go_off = false;
-            if proj.timer_detonate {
-                proj.fuse_remaining_ms = proj.fuse_remaining_ms.saturating_sub(dt_ms);
-                if proj.fuse_remaining_ms == 0 {
-                    go_off = true;
-                }
-            }
-            if proj.impact_detonate && proj.bounces > 0 {
-                go_off = true;
-            }
-
-            if go_off {
-                if pending_count < MAX_THROWN_PROJECTILES {
-                    pending_detonations[pending_count] = (
-                        proj.kind,
-                        proj.pos,
-                        proj.explosion_radius,
-                        proj.explosion_power,
-                    );
-                    pending_count += 1;
-                }
-                return false;
-            }
-
-            true
-        });
+        // Stage the bounded flight results before ageing effects or publishing
+        // detonations. A failed geometry query cannot lose an earlier grenade.
+        let mut moved = [None; MAX_THROWN_PROJECTILES];
+        let first = self
+            .projectiles
+            .len()
+            .saturating_sub(MAX_THROWN_PROJECTILES);
+        for (next, &projectile) in moved.iter_mut().zip(&self.projectiles[first..]) {
+            *next = projectile.advance(dt_ms, &mut trace)?;
+        }
 
         // Advance existing fire zones, explosions, and smoke trails before spawning new ones
         // so freshly spawned effects start at full age=0 / remaining=duration this frame.
@@ -725,14 +715,23 @@ impl GrenadeExplosionsState {
             is_finite_vec3(trail.pos)
         });
 
-        // Emit detonations collected above.
-        for &(kind, pos, radius, power) in &pending_detonations[..pending_count] {
-            let event = match kind {
-                ThrowableKind::Molotov => self.trigger_molotov_fire(pos),
-                ThrowableKind::FragGrenade => self.trigger_explosion(pos, radius, power),
+        self.projectiles.clear();
+        for projectile in moved.into_iter().flatten() {
+            if !projectile.detonates() {
+                self.projectiles.push(projectile);
+                continue;
+            }
+            let event = match projectile.kind {
+                ThrowableKind::Molotov => self.trigger_molotov_fire(projectile.pos),
+                ThrowableKind::FragGrenade => self.trigger_explosion(
+                    projectile.pos,
+                    projectile.explosion_radius,
+                    projectile.explosion_power,
+                ),
             };
             out_events.push(event);
         }
+        Ok(())
     }
 
     /// Steps all throwables, fires, explosions, and smoke trails by `dt_ms`,
@@ -904,7 +903,7 @@ mod tests {
         );
         assert_eq!(radial_damage(origin, -1.0, 400.0, origin), 0.0);
 
-        // Vehicle explosion matches C_crash_obj.cpp:282 (radius 10.0, power 50.0).
+        // The delayed host crash keeps the C_crash_obj parameters.
         let mut state = GrenadeExplosionsState::new();
         let ev = state.trigger_car_explosion([5.0, 1.0, -3.0]);
         assert!(!ev.is_fire);

@@ -1,14 +1,9 @@
-//! Campaign mission runtime state machines and 20-chapter Mafia (2002) story progression.
+//! Campaign scene metadata and the remaining host-authored controllers.
 //!
-//! Pure `#![forbid(unsafe_code)]`, zero-external-dependency module providing:
-//! - [`CAMPAIGN_CHAPTERS`] / [`CampaignChapterDescriptor`] — authoritative 20-chapter Mafia (2002)
-//!   story progression table (`TUTORIAL`, Chapters 1–20, Salieri briefings, and `EXTREME`).
-//! - [`CampaignChapterState`] — universal playable chapter controller with zero-allocation `tick`,
-//!   hostile combat (gunfire / melee / explosions), Medkit healing, and Czech HUD/radar cues.
-//! - [`AutodromRaceState`] — Fairplay 3-lap circuit race (`mise06-autodrom`).
-//! - [`Mise02aTaxiState`] — Chapter 2 "Uprchlík — Taxikářská směna" (`mise02a-taxi`).
-//! - [`Mise03MorelloState`] — Chapter 3 "Molotov Party" (`mise03-morello`), including Molotov/grenade destruction.
-//! - [`Mise14ParnikState`] — Chapter 14 "Všechno nejlepší — Parník" (`mise14-parnik`).
+//! [`script_owns_chapter`] identifies scenes where only the VM can request a
+//! story transition. [`CampaignChapterState`] supplies fallback objectives for the
+//! remaining chapters. [`Mise14ParnikState`] handles the boat scene separately,
+//! and [`AutodromRaceState`] supports the standalone race.
 
 #![forbid(unsafe_code)]
 
@@ -41,35 +36,6 @@ const AUTODROM_LOOP_LOCAL: [[f32; 2]; AUTODROM_CHECKPOINTS_PER_LAP] = [
     [-5.0, 35.0],
 ];
 
-/// Total passengers required to finish Tommy's Chapter 2 taxi shift (`mise02a-taxi`).
-pub const TAXI_SHIFT_TOTAL_CUSTOMERS: usize = 5;
-/// Cash payout in US dollars awarded on each completed taxi shift dropoff.
-pub const TAXI_SHIFT_PAYOUT_USD: i32 = 100;
-/// Distance ahead (meters) for the first passenger pickup waypoint.
-pub const TAXI_SHIFT_INITIAL_PICKUP_M: f32 = 75.0;
-/// Distance ahead (meters) for a passenger's dropoff destination.
-pub const TAXI_SHIFT_DROPOFF_M: f32 = 105.0;
-/// Distance ahead (meters) for subsequent passenger pickup waypoints.
-pub const TAXI_SHIFT_NEXT_PICKUP_M: f32 = 85.0;
-/// Arrival radius (meters) for picking up a waiting passenger.
-pub const TAXI_SHIFT_PICKUP_RADIUS_M: f32 = 18.0;
-/// Arrival radius (meters) for dropping off a passenger at their destination.
-pub const TAXI_SHIFT_DROPOFF_RADIUS_M: f32 = 20.0;
-
-/// Total Morello cars to destroy in Chapter 3 "Molotov Party" (`mise03-morello`).
-pub const MORELLO_TOTAL_CARS: usize = 3;
-/// Attack reach (meters) for destroying a Morello car with bat / Molotov.
-pub const MORELLO_CAR_ATTACK_RADIUS_M: f32 = 10.0;
-/// Direct collision/ramming radius (meters) for smashing a Morello car.
-pub const MORELLO_CAR_CONTACT_RADIUS_M: f32 = 4.5;
-/// Distance back along `-start_yaw` (meters) to Salieri's bar escape zone.
-pub const MORELLO_ESCAPE_DISTANCE_M: f32 = 110.0;
-/// Arrival radius (meters) for reaching Salieri's bar escape zone.
-pub const MORELLO_ESCAPE_RADIUS_M: f32 = 22.0;
-
-/// Staggered courtyard offsets `(forward_m, right_m)` for the 3 Morello target cars.
-const MORELLO_CAR_LOCAL: [[f32; 2]; MORELLO_TOTAL_CARS] = [[16.0, -5.0], [26.0, 5.0], [36.0, -4.0]];
-
 /// Distance ahead along `start_yaw` (meters) to the councilman on the upper deck stage.
 pub const PARNIK_COUNCILMAN_DISTANCE_M: f32 = 24.0;
 /// Distance behind along `-start_yaw` (meters) to Paulie's stern escape boat.
@@ -80,42 +46,6 @@ pub const PARNIK_SPOT_RADIUS_M: f32 = 16.0;
 pub const PARNIK_ELIMINATE_RADIUS_M: f32 = 24.0;
 /// Arrival radius (meters) to board Paulie's escape boat at the stern.
 pub const PARNIK_BOAT_RADIUS_M: f32 = 10.0;
-
-struct TaxiCustomerSpec {
-    pickup_label: &'static str,
-    pickup_subtitle: &'static str,
-    dropoff_subtitle: &'static str,
-}
-
-const TAXI_SHIFT_CUSTOMERS: [TaxiCustomerSpec; TAXI_SHIFT_TOTAL_CUSTOMERS] = [
-    TaxiCustomerSpec {
-        pickup_label: "Kněz u kostela",
-        pickup_subtitle: "Dispečer: U kostela čeká kněz, vyzvedni ho včas.",
-        dropoff_subtitle:
-            "Kněz: Dobrý den, synu. Zavezte mě prosím ke kostelu v Oakwoodu, ale opatrně.",
-    },
-    TaxiCustomerSpec {
-        pickup_label: "Úředník z Central Islandu",
-        pickup_subtitle: "Dispečer: Na Central Islandu mává úředník, spěchá do banky.",
-        dropoff_subtitle: "Úředník: Šlápněte na to, pane taxikáři — za chvíli mi začíná schůzka!",
-    },
-    TaxiCustomerSpec {
-        pickup_label: "Dáma z New Arku",
-        pickup_subtitle: "Dispečer: V New Arku u nemocnice čeká dáma na odvoz.",
-        dropoff_subtitle: "Dáma: Prosím do Little Italy, ale jeďte slušně, žádnou divokou jízdu.",
-    },
-    TaxiCustomerSpec {
-        pickup_label: "Dělník z Works Quarter",
-        pickup_subtitle: "Dispečer: Ve Works Quarter u přístavu čeká dělník po směně.",
-        dropoff_subtitle:
-            "Dělník: Hoď mě k baru v China Townu, chlape, mám toho dneska až nad hlavu.",
-    },
-    TaxiCustomerSpec {
-        pickup_label: "Hudebník z divadla",
-        pickup_subtitle: "Dispečer: Poslední jízda směny — jazzový hudebník před divadlem.",
-        dropoff_subtitle: "Hudebník: Rychle do klubu v Hobokenu, kapela už ladí nástroje!",
-    },
-];
 
 fn finite_or_zero(value: f32) -> f32 {
     if value.is_finite() {
@@ -155,7 +85,7 @@ fn interpolate_loop_xz(
     [a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac]
 }
 
-/// Live runtime state machine for the Fairplay 3-lap Autodrom race (`mise06-autodrom`).
+/// Host race simulation used by the standalone Autodrom mode.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AutodromRaceState {
     pub active: bool,
@@ -176,12 +106,16 @@ pub struct AutodromRaceState {
 }
 
 impl AutodromRaceState {
+    pub(crate) fn is_circuit_mission(mission_name: &str) -> bool {
+        mission_name.eq_ignore_ascii_case("mise06-autodrom")
+    }
+
     /// Construct initial Autodrom race state for `mission_name`.
     ///
     /// Activates only when `mission_name` matches `"mise06-autodrom"` case-insensitively;
     /// otherwise returns an inactive default state.
     pub fn for_mission(mission_name: &str, start_pos: [f32; 3], start_yaw: f32) -> Self {
-        if !mission_name.eq_ignore_ascii_case("mise06-autodrom") {
+        if !Self::is_circuit_mission(mission_name) {
             return Self::default();
         }
         let start_x = finite_or_zero(start_pos[0]);
@@ -347,7 +281,7 @@ impl AutodromRaceState {
         self.last_banner.as_deref()
     }
 
-    /// Authentic Czech Fairplay race commentary / dialogue subtitle for the current lap or finish.
+    /// Host commentary for the current lap or finish.
     pub fn subtitle_text(&self) -> Option<&'static str> {
         if !self.active {
             return None;
@@ -382,556 +316,6 @@ impl AutodromRaceState {
     }
 }
 
-/// Active phase of Chapter 2's taxi shift (`mise02a-taxi`).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum TaxiShiftPhase {
-    #[default]
-    Pickup,
-    Dropoff,
-    ShiftComplete,
-}
-
-/// Live runtime state machine for Chapter 2 "Uprchlík — Taxikářská směna" (`mise02a-taxi`).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Mise02aTaxiState {
-    pub active: bool,
-    pub phase: TaxiShiftPhase,
-    pub customer_index: usize,
-    pub customers_completed: u32,
-    pub earnings_usd: i32,
-    pub waypoint_xz: [f32; 2],
-    pub distance_to_waypoint_m: f32,
-    pub elapsed_ms: u32,
-    pub toast: Option<(String, u32)>,
-}
-
-impl Mise02aTaxiState {
-    /// Construct initial Chapter 2 taxi shift state for `mission_name`.
-    ///
-    /// Activates only when `mission_name` matches `"mise02a-taxi"` case-insensitively,
-    /// spawning the first passenger pickup waypoint ~75 m ahead along `start_yaw`.
-    pub fn for_mission(mission_name: &str, start_pos: [f32; 3], start_yaw: f32) -> Self {
-        if !mission_name.eq_ignore_ascii_case("mise02a-taxi") {
-            return Self::default();
-        }
-        let start_xz = [finite_or_zero(start_pos[0]), finite_or_zero(start_pos[2])];
-        let yaw = finite_or_zero(start_yaw);
-        let waypoint_xz = project_waypoint_xz(start_xz, yaw, TAXI_SHIFT_INITIAL_PICKUP_M);
-        let distance_to_waypoint_m = dist_xz(start_xz, waypoint_xz);
-
-        Self {
-            active: true,
-            phase: TaxiShiftPhase::Pickup,
-            customer_index: 0,
-            customers_completed: 0,
-            earnings_usd: 0,
-            waypoint_xz,
-            distance_to_waypoint_m,
-            elapsed_ms: 0,
-            toast: None,
-        }
-    }
-
-    /// Advance the Chapter 2 taxi shift by `dt_ms`.
-    ///
-    /// Returns the cash delta (`+$100`) earned on a passenger dropoff during this tick,
-    /// or `0` otherwise.
-    pub fn tick(&mut self, dt_ms: u32, player_pos: [f32; 3], player_yaw: f32, in_car: bool) -> i32 {
-        if !self.active {
-            return 0;
-        }
-
-        if let Some((_, remaining)) = &mut self.toast {
-            *remaining = remaining.saturating_sub(dt_ms);
-            if *remaining == 0 {
-                self.toast = None;
-            }
-        }
-
-        self.elapsed_ms = self.elapsed_ms.saturating_add(dt_ms);
-
-        if self.phase == TaxiShiftPhase::ShiftComplete {
-            self.distance_to_waypoint_m = 0.0;
-            return 0;
-        }
-
-        if !player_pos[0].is_finite() || !player_pos[2].is_finite() {
-            return 0;
-        }
-        let player_xz = [player_pos[0], player_pos[2]];
-        let yaw = finite_or_zero(player_yaw);
-        self.distance_to_waypoint_m = dist_xz(player_xz, self.waypoint_xz);
-
-        if !in_car {
-            return 0;
-        }
-
-        match self.phase {
-            TaxiShiftPhase::Pickup => {
-                if self.distance_to_waypoint_m <= TAXI_SHIFT_PICKUP_RADIUS_M {
-                    let dropoff_yaw = yaw + 0.30 * (self.customer_index as f32);
-                    self.waypoint_xz =
-                        project_waypoint_xz(player_xz, dropoff_yaw, TAXI_SHIFT_DROPOFF_M);
-                    self.distance_to_waypoint_m = dist_xz(player_xz, self.waypoint_xz);
-                    self.phase = TaxiShiftPhase::Dropoff;
-                    self.toast = Some((
-                        format!(
-                            "Zákazník nastoupil ({}/{})! Odvez ho k cíli.",
-                            self.customer_index.min(TAXI_SHIFT_TOTAL_CUSTOMERS - 1) + 1,
-                            TAXI_SHIFT_TOTAL_CUSTOMERS
-                        ),
-                        2800,
-                    ));
-                }
-                0
-            }
-            TaxiShiftPhase::Dropoff => {
-                if self.distance_to_waypoint_m <= TAXI_SHIFT_DROPOFF_RADIUS_M {
-                    self.earnings_usd = self.earnings_usd.saturating_add(TAXI_SHIFT_PAYOUT_USD);
-                    self.customers_completed = self.customers_completed.saturating_add(1);
-
-                    if (self.customers_completed as usize) >= TAXI_SHIFT_TOTAL_CUSTOMERS {
-                        self.phase = TaxiShiftPhase::ShiftComplete;
-                        self.distance_to_waypoint_m = 0.0;
-                        self.toast = Some((
-                            format!(
-                                "Směna dokončena! (+${}, celkem ${})",
-                                TAXI_SHIFT_PAYOUT_USD, self.earnings_usd
-                            ),
-                            3500,
-                        ));
-                    } else {
-                        self.customer_index =
-                            (self.customer_index + 1).min(TAXI_SHIFT_TOTAL_CUSTOMERS - 1);
-                        let next_pickup_yaw = yaw - 0.25 * (self.customer_index as f32);
-                        self.waypoint_xz = project_waypoint_xz(
-                            player_xz,
-                            next_pickup_yaw,
-                            TAXI_SHIFT_NEXT_PICKUP_M,
-                        );
-                        self.distance_to_waypoint_m = dist_xz(player_xz, self.waypoint_xz);
-                        self.phase = TaxiShiftPhase::Pickup;
-                        self.toast = Some((
-                            format!(
-                                "Jízdné vyplaceno (+${})! Další zákazník čeká.",
-                                TAXI_SHIFT_PAYOUT_USD
-                            ),
-                            2800,
-                        ));
-                    }
-                    return TAXI_SHIFT_PAYOUT_USD;
-                }
-                0
-            }
-            TaxiShiftPhase::ShiftComplete => 0,
-        }
-    }
-
-    /// Czech HUD objective text for the active taxi shift.
-    pub fn objective_text(&self) -> Option<String> {
-        if !self.active {
-            return None;
-        }
-        let idx = self.customer_index.min(TAXI_SHIFT_TOTAL_CUSTOMERS - 1);
-        match self.phase {
-            TaxiShiftPhase::Pickup => Some(format!(
-                "Taxikářská směna ({}/{}): Vyzvedni zákazníka — {}",
-                idx + 1,
-                TAXI_SHIFT_TOTAL_CUSTOMERS,
-                TAXI_SHIFT_CUSTOMERS[idx].pickup_label
-            )),
-            TaxiShiftPhase::Dropoff => Some(format!(
-                "Taxikářská směna ({}/{}): Odvez zákazníka k cíli",
-                idx + 1,
-                TAXI_SHIFT_TOTAL_CUSTOMERS
-            )),
-            TaxiShiftPhase::ShiftComplete => Some(format!(
-                "Směna dokončena! (${} vyděláno)",
-                self.earnings_usd
-            )),
-        }
-    }
-
-    /// Authentic Czech customer / dispatcher subtitle for each of the 5 Lost Heaven passengers.
-    pub fn subtitle_text(&self) -> Option<&'static str> {
-        if !self.active {
-            return None;
-        }
-        let idx = self.customer_index.min(TAXI_SHIFT_TOTAL_CUSTOMERS - 1);
-        Some(match self.phase {
-            TaxiShiftPhase::Pickup => TAXI_SHIFT_CUSTOMERS[idx].pickup_subtitle,
-            TaxiShiftPhase::Dropoff => TAXI_SHIFT_CUSTOMERS[idx].dropoff_subtitle,
-            TaxiShiftPhase::ShiftComplete => {
-                "Tommy: Pět zákazníků odvezeno, směna hotová. Dám si chvilku pauzu na kávu."
-            }
-        })
-    }
-
-    /// Center-screen Czech mission completion banner when all 5 customers have been delivered.
-    pub fn mission_banner(&self) -> Option<&'static str> {
-        (self.active && self.phase == TaxiShiftPhase::ShiftComplete).then_some("SMĚNA DOKONČENA!")
-    }
-
-    /// Active Czech toast notification while its timer is non-zero.
-    pub fn active_toast(&self) -> Option<&str> {
-        if !self.active {
-            return None;
-        }
-        self.toast
-            .as_ref()
-            .and_then(|(msg, remaining)| (*remaining > 0).then_some(msg.as_str()))
-    }
-
-    /// World-space `[x, z]` coordinates of the active pickup or dropoff waypoint.
-    pub fn waypoint_xz(&self) -> Option<[f32; 2]> {
-        if !self.active || self.phase == TaxiShiftPhase::ShiftComplete {
-            return None;
-        }
-        Some(self.waypoint_xz)
-    }
-}
-
-fn morello_guard_patrol_xz(car_xz: &[[f32; 2]; MORELLO_TOTAL_CARS], elapsed_ms: u32) -> [f32; 2] {
-    let first = [finite_or_zero(car_xz[0][0]), finite_or_zero(car_xz[0][1])];
-    let last = [
-        finite_or_zero(car_xz[MORELLO_TOTAL_CARS - 1][0]),
-        finite_or_zero(car_xz[MORELLO_TOTAL_CARS - 1][1]),
-    ];
-    let center = [(first[0] + last[0]) * 0.5, (first[1] + last[1]) * 0.5];
-    let dx = last[0] - first[0];
-    let dz = last[1] - first[1];
-    let len = dx.hypot(dz);
-    let (dir_x, dir_z) = if len > 1e-3 && len.is_finite() {
-        (dx / len, dz / len)
-    } else {
-        (0.0, 1.0)
-    };
-    let (norm_x, norm_z) = (-dir_z, dir_x);
-    let patrol_offset = ((elapsed_ms as f32) * 0.0008).sin() * 6.0;
-    let lateral_offset = 5.5;
-    [
-        center[0] + dir_x * patrol_offset + norm_x * lateral_offset,
-        center[1] + dir_z * patrol_offset + norm_z * lateral_offset,
-    ]
-}
-
-/// Active phase of Chapter 3 "Molotov Party" (`mise03-morello`).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum MorelloPhase {
-    #[default]
-    SmashCars,
-    EscapeToSalieri,
-    MissionComplete,
-}
-
-/// Live runtime state machine for Chapter 3 "Molotov Party" (`mise03-morello`).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Mise03MorelloState {
-    pub active: bool,
-    pub phase: MorelloPhase,
-    pub car_xz: [[f32; 2]; MORELLO_TOTAL_CARS],
-    pub car_destroyed: [bool; MORELLO_TOTAL_CARS],
-    pub cars_destroyed_count: usize,
-    pub escape_xz: [f32; 2],
-    pub guard_xz: [f32; 2],
-    pub distance_to_target_m: f32,
-    pub elapsed_ms: u32,
-    pub toast: Option<(String, u32)>,
-}
-
-impl Mise03MorelloState {
-    /// Construct initial Chapter 3 "Molotov Party" state for `mission_name`.
-    ///
-    /// Activates only when `mission_name` matches `"mise03-morello"` case-insensitively,
-    /// placing 3 Morello target cars ahead in the courtyard (`16 m`, `26 m`, `36 m` staggered
-    /// offsets along `start_yaw`), a patrolling Morello guard nearby, and Salieri's bar escape
-    /// point `110 m` back along `-start_yaw`.
-    pub fn for_mission(mission_name: &str, start_pos: [f32; 3], start_yaw: f32) -> Self {
-        if !mission_name.eq_ignore_ascii_case("mise03-morello") {
-            return Self::default();
-        }
-        let start_xz = [finite_or_zero(start_pos[0]), finite_or_zero(start_pos[2])];
-        let yaw = finite_or_zero(start_yaw);
-        let (sin_y, cos_y) = yaw.sin_cos();
-        let fwd = [sin_y, cos_y];
-        let right = [cos_y, -sin_y];
-
-        let mut car_xz = [[0.0_f32; 2]; MORELLO_TOTAL_CARS];
-        for (slot, [fwd_m, right_m]) in car_xz.iter_mut().zip(MORELLO_CAR_LOCAL) {
-            *slot = [
-                start_xz[0] + fwd[0] * fwd_m + right[0] * right_m,
-                start_xz[1] + fwd[1] * fwd_m + right[1] * right_m,
-            ];
-        }
-
-        let escape_xz = project_waypoint_xz(start_xz, yaw, -MORELLO_ESCAPE_DISTANCE_M);
-        let guard_xz = morello_guard_patrol_xz(&car_xz, 0);
-        let distance_to_target_m = dist_xz(start_xz, car_xz[0]);
-
-        Self {
-            active: true,
-            phase: MorelloPhase::SmashCars,
-            car_xz,
-            car_destroyed: [false; MORELLO_TOTAL_CARS],
-            cars_destroyed_count: 0,
-            escape_xz,
-            guard_xz,
-            distance_to_target_m,
-            elapsed_ms: 0,
-            toast: None,
-        }
-    }
-
-    /// Advance Chapter 3 "Molotov Party" by `dt_ms`.
-    pub fn tick(&mut self, dt_ms: u32, player_pos: [f32; 3], attack_triggered: bool, in_car: bool) {
-        if !self.active {
-            return;
-        }
-        let _ = in_car;
-
-        if let Some((_, remaining)) = &mut self.toast {
-            *remaining = remaining.saturating_sub(dt_ms);
-            if *remaining == 0 {
-                self.toast = None;
-            }
-        }
-
-        self.elapsed_ms = self.elapsed_ms.saturating_add(dt_ms);
-        self.guard_xz = morello_guard_patrol_xz(&self.car_xz, self.elapsed_ms);
-
-        if self.phase == MorelloPhase::MissionComplete {
-            self.distance_to_target_m = 0.0;
-            return;
-        }
-
-        if !player_pos[0].is_finite() || !player_pos[2].is_finite() {
-            return;
-        }
-        let player_xz = [player_pos[0], player_pos[2]];
-
-        match self.phase {
-            MorelloPhase::SmashCars => {
-                let mut nearest: Option<(usize, f32)> = None;
-                for (i, (&car, &destroyed)) in self
-                    .car_xz
-                    .iter()
-                    .zip(self.car_destroyed.iter())
-                    .enumerate()
-                {
-                    if destroyed {
-                        continue;
-                    }
-                    let d = dist_xz(player_xz, car);
-                    if nearest.is_none_or(|(_, best_d)| d < best_d) {
-                        nearest = Some((i, d));
-                    }
-                }
-
-                let Some((idx, nearest_dist)) = nearest else {
-                    self.cars_destroyed_count = MORELLO_TOTAL_CARS;
-                    self.phase = MorelloPhase::EscapeToSalieri;
-                    self.distance_to_target_m = dist_xz(player_xz, self.escape_xz);
-                    self.toast = Some((
-                        "Všechna auta hoří! Utíkej k Salieriho baru!".to_string(),
-                        3200,
-                    ));
-                    return;
-                };
-
-                self.distance_to_target_m = nearest_dist;
-
-                let hit_by_attack = attack_triggered && nearest_dist <= MORELLO_CAR_ATTACK_RADIUS_M;
-                let hit_by_contact = nearest_dist <= MORELLO_CAR_CONTACT_RADIUS_M;
-                if hit_by_attack || hit_by_contact {
-                    self.car_destroyed[idx] = true;
-                    self.cars_destroyed_count = self.car_destroyed.iter().filter(|&&d| d).count();
-
-                    if self.cars_destroyed_count >= MORELLO_TOTAL_CARS {
-                        self.phase = MorelloPhase::EscapeToSalieri;
-                        self.distance_to_target_m = dist_xz(player_xz, self.escape_xz);
-                        self.toast = Some((
-                            "Všechna auta hoří! Utíkej k Salieriho baru!".to_string(),
-                            3200,
-                        ));
-                    } else {
-                        self.toast = Some((
-                            format!(
-                                "Morellovo auto zničeno ({}/{})!",
-                                self.cars_destroyed_count, MORELLO_TOTAL_CARS
-                            ),
-                            2800,
-                        ));
-                        let next_dist = self
-                            .car_xz
-                            .iter()
-                            .zip(self.car_destroyed.iter())
-                            .filter(|&(_, &destroyed)| !destroyed)
-                            .map(|(&car, _)| dist_xz(player_xz, car))
-                            .fold(f32::INFINITY, f32::min);
-                        if next_dist.is_finite() {
-                            self.distance_to_target_m = next_dist;
-                        }
-                    }
-                }
-            }
-            MorelloPhase::EscapeToSalieri => {
-                self.distance_to_target_m = dist_xz(player_xz, self.escape_xz);
-                if self.distance_to_target_m <= MORELLO_ESCAPE_RADIUS_M {
-                    self.phase = MorelloPhase::MissionComplete;
-                    self.distance_to_target_m = 0.0;
-                    self.toast = Some((
-                        "Dojel jsi zpět k Salieriho baru! Mise splněna!".to_string(),
-                        3500,
-                    ));
-                }
-            }
-            MorelloPhase::MissionComplete => {}
-        }
-    }
-
-    /// Czech HUD objective text for Chapter 3 "Molotov Party".
-    pub fn objective_text(&self) -> Option<String> {
-        if !self.active {
-            return None;
-        }
-        match self.phase {
-            MorelloPhase::SmashCars => Some(format!(
-                "Molotov Party: Znič Morellova auta na dvoře ({}/{})",
-                self.cars_destroyed_count.min(MORELLO_TOTAL_CARS),
-                MORELLO_TOTAL_CARS
-            )),
-            MorelloPhase::EscapeToSalieri => {
-                Some("Molotov Party: Utíkej zpět k Salieriho baru!".to_string())
-            }
-            MorelloPhase::MissionComplete => {
-                Some("Molotov Party dokončena — Morellova auta jsou v plamenech!".to_string())
-            }
-        }
-    }
-
-    /// Authentic Czech dialogue subtitle for Chapter 3 "Molotov Party".
-    pub fn subtitle_text(&self) -> Option<&'static str> {
-        if !self.active {
-            return None;
-        }
-        Some(match self.phase {
-            MorelloPhase::SmashCars => match self.cars_destroyed_count {
-                0 => "Paulie: Tady máš pálku a Molotovy, Tommy — rozmlať Morellovi všechny tři káry na dvoře!",
-                1 => "Paulie: Pěkná práce! Jedna kára hoří, teď se pusť do zbývajících dvou!",
-                _ => "Paulie: Už jen poslední auto! Hoď tam Molotov a mizíme!",
-            },
-            MorelloPhase::EscapeToSalieri => {
-                "Paulie: Výborně, dvůr je v plamenech! Šlápni na plyn a jedeme zpátky k Salieriho baru!"
-            }
-            MorelloPhase::MissionComplete => {
-                "Don Salieri: Dobrá práce, hoši. Morello si teď dobře rozmyslí, komu bude vyhrožovat."
-            }
-        })
-    }
-
-    /// Center-screen Czech mission completion banner when Tommy escapes back to Salieri's bar.
-    pub fn mission_banner(&self) -> Option<&'static str> {
-        (self.active && self.phase == MorelloPhase::MissionComplete)
-            .then_some("MISE SPLNĚNA — MOLOTOV PARTY!")
-    }
-
-    /// Active Czech toast notification while its timer is non-zero.
-    pub fn active_toast(&self) -> Option<&str> {
-        if !self.active {
-            return None;
-        }
-        self.toast
-            .as_ref()
-            .and_then(|(msg, remaining)| (*remaining > 0).then_some(msg.as_str()))
-    }
-
-    /// World-space `[x, z]` coordinates of all remaining intact Morello cars during `SmashCars`.
-    pub fn remaining_car_targets(&self) -> Vec<[f32; 2]> {
-        if !self.active || self.phase != MorelloPhase::SmashCars {
-            return Vec::new();
-        }
-        self.car_xz
-            .iter()
-            .zip(self.car_destroyed.iter())
-            .filter(|&(_, &destroyed)| !destroyed)
-            .map(|(&pos, _)| pos)
-            .collect()
-    }
-
-    /// World-space `[x, z]` coordinates of Salieri's bar escape point during `EscapeToSalieri`.
-    pub fn escape_target_xz(&self) -> Option<[f32; 2]> {
-        (self.active && self.phase == MorelloPhase::EscapeToSalieri).then_some(self.escape_xz)
-    }
-
-    /// Apply a Molotov Cocktail fire zone or Frag Grenade blast at `pos` with `radius` and `damage`.
-    ///
-    /// Burns and destroys any intact Morello courtyard cars within `radius`, returning the number
-    /// of cars destroyed by this call and advancing `SmashCars -> EscapeToSalieri` once all 3
-    /// cars are destroyed.
-    pub fn apply_explosion_or_fire(&mut self, pos: [f32; 3], radius: f32, damage: f32) -> usize {
-        if !self.active || self.phase != MorelloPhase::SmashCars {
-            return 0;
-        }
-        if !pos[0].is_finite()
-            || !pos[2].is_finite()
-            || !radius.is_finite()
-            || !damage.is_finite()
-            || radius <= 0.0
-            || damage <= 0.0
-        {
-            return 0;
-        }
-
-        let blast_xz = [pos[0], pos[2]];
-        let mut destroyed_now = 0usize;
-
-        for (car_pos, destroyed) in self.car_xz.iter().zip(self.car_destroyed.iter_mut()) {
-            if *destroyed {
-                continue;
-            }
-            if dist_xz(blast_xz, *car_pos) <= radius {
-                *destroyed = true;
-                destroyed_now += 1;
-            }
-        }
-
-        if destroyed_now == 0 {
-            return 0;
-        }
-
-        self.cars_destroyed_count = self.car_destroyed.iter().filter(|&&d| d).count();
-
-        if self.cars_destroyed_count >= MORELLO_TOTAL_CARS {
-            self.phase = MorelloPhase::EscapeToSalieri;
-            self.distance_to_target_m = dist_xz(blast_xz, self.escape_xz);
-            self.toast = Some((
-                "Všechna auta hoří! Utíkej k Salieriho baru!".to_string(),
-                3200,
-            ));
-        } else {
-            self.toast = Some((
-                format!(
-                    "Morellovo auto v plamenech ({}/{})!",
-                    self.cars_destroyed_count, MORELLO_TOTAL_CARS
-                ),
-                2800,
-            ));
-            let next_dist = self
-                .car_xz
-                .iter()
-                .zip(self.car_destroyed.iter())
-                .filter(|&(_, &destroyed)| !destroyed)
-                .map(|(&car, _)| dist_xz(blast_xz, car))
-                .fold(f32::INFINITY, f32::min);
-            if next_dist.is_finite() {
-                self.distance_to_target_m = next_dist;
-            }
-        }
-
-        destroyed_now
-    }
-}
-
 /// Active phase of Chapter 14 "Všechno nejlepší — Parník" (`mise14-parnik`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ParnikPhase {
@@ -942,7 +326,7 @@ pub enum ParnikPhase {
     MissionComplete,
 }
 
-/// Live runtime state machine for Chapter 14 "Všechno nejlepší — Parník" (`mise14-parnik`).
+/// Dedicated host controller for the boat scene (`mise14-parnik`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Mise14ParnikState {
     pub active: bool,
@@ -1056,7 +440,7 @@ impl Mise14ParnikState {
         })
     }
 
-    /// Authentic Czech dialogue subtitle for Chapter 14 "Všechno nejlepší — Parník".
+    /// Host dialogue for the current boat objective.
     pub fn subtitle_text(&self) -> Option<&'static str> {
         if !self.active {
             return None;
@@ -1116,46 +500,65 @@ pub const CHAPTER_OBJECTIVE_RADIUS_M: f32 = 8.0;
 pub const CHAPTER_EXIT_RADIUS_M: f32 = 8.5;
 /// Interaction radius (meters) for picking up a Medkit station.
 pub const CHAPTER_MEDKIT_RADIUS_M: f32 = 3.5;
-/// Health restored by a single Mafia 1 wall Medkit station.
+/// Health restored by a host medkit station.
 pub const CHAPTER_MEDKIT_HEAL_AMOUNT: f32 = 50.0;
 /// Default hit points for chapter hostiles.
 pub const CHAPTER_ENEMY_BASE_HP: f32 = 100.0;
 /// Default display duration (milliseconds) for chapter status toasts.
 const CHAPTER_TOAST_DURATION_MS: u32 = 3000;
 
-/// Authoritative descriptor for a Mafia (2002) story campaign chapter, briefing, tutorial, or
-/// Freeride Extreme scene.
-///
-/// `scene_id` and `next_scene_id` match the exact retail casing from `a1.dta` / `VERIFIED_SCENES`.
-/// `target_offset_xz` is a spawn-local `[right_m, forward_m]` offset rotated by `start_yaw`
-/// (equivalent to `[dx, dz]` when `start_yaw == 0.0`) so waypoints always stay inside the real
-/// loaded interior or level bounds.
+/// Scene catalogue entry. The objective, dialogue and encounter fields belong
+/// to the host fallback and are empty for scenes run by the script VM.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CampaignChapterDescriptor {
     /// `0` for Tutorial, `1..=20` for story chapters, `99` for Freeride Extreme.
     pub chapter_number: u8,
-    /// Exact scene identifier matching `a1.dta` / `VERIFIED_SCENES`.
+    /// Scene identifier in the menu's casing.
     pub scene_id: &'static str,
-    /// Authentic Czech chapter title.
     pub czech_title: &'static str,
-    /// Authentic Czech primary objective instruction.
     pub czech_objective: &'static str,
-    /// Authentic Czech intro dialogue subtitle.
     pub czech_intro_subtitle: &'static str,
-    /// Authentic Czech completion dialogue subtitle.
     pub czech_complete_subtitle: &'static str,
-    /// Next story scene in retail Mafia progression order (`None` at end / Freeride Extreme).
+    /// A unique static `CHANGE_MISSION` destination for VM scenes, or the host's
+    /// fallback link. Branching scripts have no single destination.
     pub next_scene_id: Option<&'static str>,
     /// Spawn-local `[right_m, forward_m]` objective offset relative to player spawn.
     pub target_offset_xz: [f32; 2],
-    /// Number of hostile NPCs spawned around the objective (`0..=8`).
     pub enemy_count: u8,
-    /// Whether this chapter includes a one-use wall Medkit station.
     pub has_medkit: bool,
 }
 
-/// Complete 20-chapter Mafia (2002) retail story progression table, including Tutorial,
-/// all 20 story chapters, Salieri bar briefings, city transitions, and Freeride Extreme.
+impl CampaignChapterDescriptor {
+    fn script_owned(&self) -> bool {
+        matches!(self.chapter_number, 1..=3 | 6 | 8 | 20)
+    }
+
+    fn dedicated(&self) -> bool {
+        self.script_owned() || self.scene_id == "mise14-parnik"
+    }
+}
+
+const fn script_scene(
+    chapter_number: u8,
+    scene_id: &'static str,
+    czech_title: &'static str,
+    next_scene_id: Option<&'static str>,
+) -> CampaignChapterDescriptor {
+    CampaignChapterDescriptor {
+        chapter_number,
+        scene_id,
+        czech_title,
+        next_scene_id,
+        czech_objective: "",
+        czech_intro_subtitle: "",
+        czech_complete_subtitle: "",
+        target_offset_xz: [0.0; 2],
+        enemy_count: 0,
+        has_medkit: false,
+    }
+}
+
+/// Scene catalogue for the story, Tutorial and Freeride Extreme.
 pub const CAMPAIGN_CHAPTERS: &[CampaignChapterDescriptor] = &[
     // ── Tutorial ─────────────────────────────────────────────────────────────
     CampaignChapterDescriptor {
@@ -1171,92 +574,15 @@ pub const CAMPAIGN_CHAPTERS: &[CampaignChapterDescriptor] = &[
         has_medkit: true,
     },
     // ── Chapter 1: Nabídka, která se neodmítá ────────────────────────────────
-    CampaignChapterDescriptor {
-        chapter_number: 1,
-        scene_id: "MISE01",
-        czech_title: "Nabídka, která se neodmítá",
-        czech_objective: "Setřes Morellovy pronásledovatele a dovez Paulieho se Samem k Salieriho baru",
-        czech_intro_subtitle: "Paulie: Šlápni na to, taxikáři! Jestli nám neujedou, jsme všichni mrtví!",
-        czech_complete_subtitle: "Sam: Dobrá práce, chlapče. Tady máš odměnu od pana Salieriho — a kdybys potřeboval práci, víš kde nás najdeš.",
-        next_scene_id: Some("mise02a-taxi"),
-        target_offset_xz: [0.0, 30.0],
-        enemy_count: 0,
-        has_medkit: false,
-    },
+    script_scene(1, "MISE01", "Nabídka, která se neodmítá", Some("mise02a-taxi")),
     // ── Chapter 2: Uprchlík ──────────────────────────────────────────────────
-    CampaignChapterDescriptor {
-        chapter_number: 2,
-        scene_id: "mise02a-taxi",
-        czech_title: "Uprchlík — Taxikář",
-        czech_objective: "Odvez pět zákazníků během taxikářské směny po Lost Heaven",
-        czech_intro_subtitle: "Tommy: Obyčejná směna za volantem taxíku. Pár jízd po městě a pak konečně pauza na kávu.",
-        czech_complete_subtitle: "Tommy: Směna je u konce, jenže u mého taxíku už stojí Morellovi rváči...",
-        next_scene_id: Some("mise03-morello"),
-        target_offset_xz: [0.0, 35.0],
-        enemy_count: 0,
-        has_medkit: false,
-    },
-    CampaignChapterDescriptor {
-        chapter_number: 2,
-        scene_id: "mise02-ulicka",
-        czech_title: "Uprchlík — Ulička",
-        czech_objective: "Probojuj se temnými uličkami Malé Itálie a uteč Morellovým rváčům",
-        czech_intro_subtitle: "Tommy: Rozbili mi taxík! Musím utéct přes dvorky až k Salieriho baru!",
-        czech_complete_subtitle: "Tommy: Tak tak jsem jim utekl. Salieriho bar je hned za rohem.",
-        next_scene_id: Some("MISE02-SALIERY"),
-        target_offset_xz: [0.0, 18.0],
-        enemy_count: 2,
-        has_medkit: true,
-    },
-    CampaignChapterDescriptor {
-        chapter_number: 2,
-        scene_id: "MISE02-SALIERY",
-        czech_title: "Uprchlík — Salieriho bar",
-        czech_objective: "Promluv si s Donem Salierim a přijmi místo v rodině",
-        czech_intro_subtitle: "Don Salieri: Morellovi lidé tě chtěli zabít. Pokud chceš mou ochranu, budeš pracovat pro mě.",
-        czech_complete_subtitle: "Don Salieri: Vítej v rodině, Tommy. Paulie ti ukáže, jak to u nás chodí.",
-        next_scene_id: Some("mise03-morello"),
-        target_offset_xz: [0.0, 12.0],
-        enemy_count: 0,
-        has_medkit: false,
-    },
+    script_scene(2, "mise02a-taxi", "Uprchlík — Taxikář", Some("mise02-ulicka")),
+    script_scene(2, "mise02-ulicka", "Uprchlík — Ulička", Some("MISE02-SALIERY")),
+    script_scene(2, "MISE02-SALIERY", "Uprchlík — Salieriho bar", Some("MISE03-SALIERY")),
     // ── Chapter 3: Molotov Party ─────────────────────────────────────────────
-    CampaignChapterDescriptor {
-        chapter_number: 3,
-        scene_id: "MISE03-SALIERY",
-        czech_title: "Molotov Party — Salieriho bar",
-        czech_objective: "Vyzvedni si u Vincenza baseballovou pálku a Molotovovy koktejly",
-        czech_intro_subtitle: "Paulie: Dneska v noci navštívíme Morellův bar. Zastav se u Vincenza pro výbavu a u Ralpha pro auto.",
-        czech_complete_subtitle: "Paulie: Všechno máme, jedeme na Morellův dvůr!",
-        next_scene_id: Some("mise03-morello"),
-        target_offset_xz: [0.0, 12.0],
-        enemy_count: 0,
-        has_medkit: false,
-    },
-    CampaignChapterDescriptor {
-        chapter_number: 3,
-        scene_id: "mise03-morello",
-        czech_title: "Molotov Party",
-        czech_objective: "Znič všechny tři Morellovy vozy na dvoře a uteč zpět k Salieriho baru",
-        czech_intro_subtitle: "Paulie: Tady máš pálku a Molotovy, Tommy — rozmlať Morellovi všechny tři káry na dvoře!",
-        czech_complete_subtitle: "Don Salieri: Dobrá práce, hoši. Morello si teď dobře rozmyslí, komu bude vyhrožovat.",
-        next_scene_id: Some("MISE04-MOTOREST"),
-        target_offset_xz: [0.0, 26.0],
-        enemy_count: 1,
-        has_medkit: false,
-    },
-    CampaignChapterDescriptor {
-        chapter_number: 3,
-        scene_id: "MISE03-SALIERYKONEC",
-        czech_title: "Molotov Party — Návrat",
-        czech_objective: "Podej hlášení Donu Salierimu po návratu z Morellova dvora",
-        czech_intro_subtitle: "Don Salieri: Slyšel jsem, že u Morella bylo pěkně horko. Dobře jste to zvládli.",
-        czech_complete_subtitle: "Don Salieri: Odpočiň si, Tommy. Zítra tě čeká běžná rutina s Pauliem a Samem.",
-        next_scene_id: Some("MISE04-MOTOREST"),
-        target_offset_xz: [0.0, 12.0],
-        enemy_count: 0,
-        has_medkit: false,
-    },
+    script_scene(3, "MISE03-SALIERY", "Molotov Party — Salieriho bar", Some("mise03-morello")),
+    script_scene(3, "mise03-morello", "Molotov Party", Some("MISE03-SALIERYKONEC")),
+    script_scene(3, "MISE03-SALIERYKONEC", "Molotov Party — Návrat", Some("MISE04-SALIERY")),
     // ── Chapter 4: Běžná rutina ──────────────────────────────────────────────
     CampaignChapterDescriptor {
         chapter_number: 4,
@@ -1332,54 +658,10 @@ pub const CAMPAIGN_CHAPTERS: &[CampaignChapterDescriptor] = &[
         has_medkit: false,
     },
     // ── Chapter 6: Fairplay — Závod ──────────────────────────────────────────
-    CampaignChapterDescriptor {
-        chapter_number: 6,
-        scene_id: "MISE06-SALIERY",
-        czech_title: "Fairplay — Závod (Bar)",
-        czech_objective: "Okamžitě vyraz na autodrom — náš jezdec je zraněný a musíš ho zastoupit",
-        czech_intro_subtitle: "Frank: Našeho jezdce někdo napadl! Tommy, jen ty umíš řídit dost rychle na to, abys vyhrál!",
-        czech_complete_subtitle: "Don Salieri: Všechny naše peníze jsou vsazené na tebe. Nezkaz to!",
-        next_scene_id: Some("mise06-autodrom"),
-        target_offset_xz: [0.0, 12.0],
-        enemy_count: 0,
-        has_medkit: false,
-    },
-    CampaignChapterDescriptor {
-        chapter_number: 6,
-        scene_id: "mise06-mesto",
-        czech_title: "Fairplay — Cesta na autodrom",
-        czech_objective: "Dojeď co nejrychleji na závodní okruh Lost Heaven",
-        czech_intro_subtitle: "Frank: Start je za pár minut, šlápni na plyn!",
-        czech_complete_subtitle: "Frank: Jsme na místě — sedni do kokpitu a ukaž jim, jak se jezdí!",
-        next_scene_id: Some("mise06-autodrom"),
-        target_offset_xz: [0.0, 22.0],
-        enemy_count: 0,
-        has_medkit: false,
-    },
-    CampaignChapterDescriptor {
-        chapter_number: 6,
-        scene_id: "mise06-autodrom",
-        czech_title: "Fairplay — Závod",
-        czech_objective: "Vyhraj tříkolový závod na autodromu v Lost Heaven",
-        czech_intro_subtitle: "Komentátor: Závod na autodromu v Lost Heaven odstartoval — drž se v zatáčkách!",
-        czech_complete_subtitle: "Ralph: Dokázal jsi to, Tommy! Celý autodrom šílí, Don Salieri bude nadšený!",
-        next_scene_id: Some("MISE07-SARA"),
-        target_offset_xz: [0.0, 40.0],
-        enemy_count: 0,
-        has_medkit: false,
-    },
-    CampaignChapterDescriptor {
-        chapter_number: 6,
-        scene_id: "mise06-oslava",
-        czech_title: "Fairplay — Oslava",
-        czech_objective: "Oslav vítězství v závodě s rodinou v Salieriho baru",
-        czech_intro_subtitle: "Paulie: Na vítěze závodu! Dneska pije celý bar na tvůj účet, Tommy!",
-        czech_complete_subtitle: "Don Salieri: Dnes jsi rodině vydělal jmění. Odpočiň si, zítra začíná další práce.",
-        next_scene_id: Some("MISE07-SARA"),
-        target_offset_xz: [0.0, 12.0],
-        enemy_count: 0,
-        has_medkit: false,
-    },
+    script_scene(6, "MISE06-SALIERY", "Fairplay — Závod (Bar)", Some("mise06-mesto")),
+    script_scene(6, "mise06-mesto", "Fairplay — Cesta na autodrom", None),
+    script_scene(6, "mise06-autodrom", "Fairplay — Závod", Some("mise06-oslava")),
+    script_scene(6, "mise06-oslava", "Fairplay — Oslava", Some("mise06-mesto")),
     // ── Chapter 7: Sára & Radši si zvykej ────────────────────────────────────
     CampaignChapterDescriptor {
         chapter_number: 7,
@@ -1430,42 +712,9 @@ pub const CAMPAIGN_CHAPTERS: &[CampaignChapterDescriptor] = &[
         has_medkit: true,
     },
     // ── Chapter 8: Kněz ──────────────────────────────────────────────────────
-    CampaignChapterDescriptor {
-        chapter_number: 8,
-        scene_id: "mise08-mesto",
-        czech_title: "Kněz — Město",
-        czech_objective: "Dojeď k hotelu Corleone v centru Lost Heaven",
-        czech_intro_subtitle: "Frank: Ředitel hotelu Corleone donáší Morellovi. Vyřiď ho a vyhoď do vzduchu jeho kancelář.",
-        czech_complete_subtitle: "Tommy: Hotel Corleone je přede mnou. Musím jednat rychle a čistě.",
-        next_scene_id: Some("mise08-hotel"),
-        target_offset_xz: [0.0, 22.0],
-        enemy_count: 0,
-        has_medkit: false,
-    },
-    CampaignChapterDescriptor {
-        chapter_number: 8,
-        scene_id: "mise08-hotel",
-        czech_title: "Kněz — Hotel Corleone",
-        czech_objective: "Najdi ředitele hotelu Corleone, zlikviduj ochranku a uteč přes střechy",
-        czech_intro_subtitle: "Tommy: Ředitel bývá v restauraci nebo v horním patře. Musím si proklestit cestu přes stráže.",
-        czech_complete_subtitle: "Tommy: Kancelář vyletěla do povětří! Přes střechy se dostanu až ke kostelu!",
-        next_scene_id: Some("mise08-kostel"),
-        target_offset_xz: [0.0, 14.0],
-        enemy_count: 4,
-        has_medkit: true,
-    },
-    CampaignChapterDescriptor {
-        chapter_number: 8,
-        scene_id: "mise08-kostel",
-        czech_title: "Kněz — Kostel",
-        czech_objective: "Obraň se v kostele před Morellovými zabijáky a unikni z pohřbu",
-        czech_intro_subtitle: "Tommy: Zatraceně, vlezl jsem přímo na pohřeb toho chlápka z Čínské čtvrti — a poznali mě!",
-        czech_complete_subtitle: "Kněz: Běž pryč, synu, ať tu neteče další krev. Modlím se za tvou duši.",
-        next_scene_id: Some("mise09-krajina"),
-        target_offset_xz: [0.0, 14.0],
-        enemy_count: 4,
-        has_medkit: true,
-    },
+    script_scene(8, "mise08-mesto", "Kněz — Město", None),
+    script_scene(8, "mise08-hotel", "Kněz — Hotel Corleone", Some("mise08-kostel")),
+    script_scene(8, "mise08-kostel", "Kněz — Kostel", Some("mise08-mesto")),
     // ── Chapter 9: Výlet do přírody ──────────────────────────────────────────
     CampaignChapterDescriptor {
         chapter_number: 9,
@@ -1910,42 +1159,9 @@ pub const CAMPAIGN_CHAPTERS: &[CampaignChapterDescriptor] = &[
         has_medkit: true,
     },
     // ── Chapter 20: Smrt umění ───────────────────────────────────────────────
-    CampaignChapterDescriptor {
-        chapter_number: 20,
-        scene_id: "MISE20-PAULI",
-        czech_title: "Smrt umění — Paulieho byt",
-        czech_objective: "Zkontroluj Paulieho byt a zjisti, co se stalo po loupeži",
-        czech_intro_subtitle: "Tommy: Paulie... ne! Někdo ho zabil a peníze jsou pryč! Zvoní telefon — to je Sam!",
-        czech_complete_subtitle: "Sam: Tommy, Salieri o té bance ví! Přijď okamžitě do městské galerie, musíme se domluvit!",
-        next_scene_id: Some("MISE20-GALERY"),
-        target_offset_xz: [0.0, 12.0],
-        enemy_count: 0,
-        has_medkit: false,
-    },
-    CampaignChapterDescriptor {
-        chapter_number: 20,
-        scene_id: "MISE20-MESTO",
-        czech_title: "Smrt umění — Město",
-        czech_objective: "Vyzvedni si arzenál u Žlutého Petea a dojeď do městské galerie",
-        czech_intro_subtitle: "Tommy: Něco mi říká, že v galerii na mě nečeká přátelské setkání. Radši se pořádně vyzbrojím.",
-        czech_complete_subtitle: "Tommy: Městská galerie. Tady se rozhodne o všem.",
-        next_scene_id: Some("MISE20-GALERY"),
-        target_offset_xz: [0.0, 22.0],
-        enemy_count: 0,
-        has_medkit: false,
-    },
-    CampaignChapterDescriptor {
-        chapter_number: 20,
-        scene_id: "MISE20-GALERY",
-        czech_title: "Smrt umění — Galerie",
-        czech_objective: "Probojuj se městskou galerií, zneškodni Samovy zabijáky a vyřiď Sama",
-        czech_intro_subtitle: "Sam: Je mi to líto, Tommy, ale přátelství v tomhle byznysu nic neznamená. Kluci, postarejte se o něj!",
-        czech_complete_subtitle: "Tommy: Sam je mrtvý... Rodina Salieri mě nikdy nenechá na pokoji. Musím za detektivem Normanem.",
-        next_scene_id: Some("fmv konec"),
-        target_offset_xz: [0.0, 16.0],
-        enemy_count: 6,
-        has_medkit: true,
-    },
+    script_scene(20, "MISE20-PAULI", "Smrt umění — Paulieho byt", Some("MISE20-MESTO")),
+    script_scene(20, "MISE20-MESTO", "Smrt umění — Město", Some("MISE20-GALERY")),
+    script_scene(20, "MISE20-GALERY", "Smrt umění — Galerie", Some("fmv konec")),
     // ── Freeride Extreme ─────────────────────────────────────────────────────
     CampaignChapterDescriptor {
         chapter_number: 99,
@@ -1961,19 +1177,18 @@ pub const CAMPAIGN_CHAPTERS: &[CampaignChapterDescriptor] = &[
     },
 ];
 
-/// Returns `true` when `mission_name` is handled by a dedicated mission state machine
-/// (`MISE01`, `mise02a-taxi`, `mise03-morello`, `mise06-autodrom`, `mise14-parnik`) rather than
-/// the universal [`CampaignChapterState`] controller.
-pub fn is_dedicated_campaign_mission(mission_name: &str) -> bool {
-    let trimmed = mission_name.trim();
-    trimmed.eq_ignore_ascii_case("MISE01")
-        || trimmed.eq_ignore_ascii_case("mise02a-taxi")
-        || trimmed.eq_ignore_ascii_case("mise03-morello")
-        || trimmed.eq_ignore_ascii_case("mise06-autodrom")
-        || trimmed.eq_ignore_ascii_case("mise14-parnik")
+/// Whether the loaded mission programs own this scene's story progression.
+pub fn script_owns_chapter(mission_name: &str) -> bool {
+    chapter_descriptor_for_mission(mission_name)
+        .is_some_and(CampaignChapterDescriptor::script_owned)
 }
 
-/// Look up the authoritative [`CampaignChapterDescriptor`] for `mission_name` (case-insensitive).
+/// Scenes excluded from the generic host controller, including the dedicated boat scene.
+pub fn is_dedicated_campaign_mission(mission_name: &str) -> bool {
+    chapter_descriptor_for_mission(mission_name).is_some_and(CampaignChapterDescriptor::dedicated)
+}
+
+/// Look up a campaign scene by name, ignoring ASCII case and surrounding whitespace.
 pub fn chapter_descriptor_for_mission(
     mission_name: &str,
 ) -> Option<&'static CampaignChapterDescriptor> {
@@ -1986,7 +1201,8 @@ pub fn chapter_descriptor_for_mission(
         .find(|desc| desc.scene_id.eq_ignore_ascii_case(trimmed))
 }
 
-/// Return the next story scene ID in retail Mafia (2002) campaign order for `mission_name`.
+/// Look up the catalogue link. In a VM scene only `CHANGE_MISSION` can
+/// authorize a transition, even when this lookup has a single destination.
 pub fn next_campaign_scene(mission_name: &str) -> Option<&'static str> {
     chapter_descriptor_for_mission(mission_name).and_then(|desc| desc.next_scene_id)
 }
@@ -2011,7 +1227,7 @@ pub const EXTREME_CHALLENGE_COUNT: usize = 19;
 /// Banner display duration (milliseconds) for Freeride Extreme challenge announcements and unlocks.
 const EXTREME_BANNER_DURATION_MS: u32 = 4000;
 
-/// All 19 authentic retail Lost Heaven Freeride Extreme (`EXTREME`) sub-mission challenges.
+/// Challenge types used by the host Freeride Extreme rotation.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ExtremeChallengeKind {
     #[default]
@@ -2526,7 +1742,7 @@ impl ExtremeRotationState {
     }
 }
 
-/// Active phase of a universal playable chapter ([`CampaignChapterState`]).
+/// Active phase of a host-controlled chapter ([`CampaignChapterState`]).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ChapterPhase {
     #[default]
@@ -2547,10 +1763,8 @@ pub struct ChapterEnemy {
     pub patrol_phase: f32,
 }
 
-/// Universal playable chapter controller for all Mafia (2002) story chapters, Salieri briefings,
-/// Tutorial, and Freeride Extreme scenes not handled by dedicated mission state machines.
-///
-/// Guarantees zero heap allocations during [`CampaignChapterState::tick`].
+/// Host fallback for campaign scenes, Tutorial and Freeride Extreme.
+/// Script-owned chapters and the dedicated boat controller leave this inactive.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CampaignChapterState {
     pub active: bool,
@@ -2604,22 +1818,18 @@ fn populate_chapter_enemies(
 }
 
 impl CampaignChapterState {
-    /// Construct initial universal playable chapter state for `mission_name`.
-    ///
-    /// Returns an inactive default state for dedicated missions (`MISE01`, `mise02a-taxi`,
-    /// `mise03-morello`, `mise06-autodrom`, `mise14-parnik`) and for non-campaign scenes.
+    /// Initialize only scenes that still use the host fallback.
     pub fn for_mission(mission_name: &str, start_pos: [f32; 3], start_yaw: f32) -> Self {
-        if is_dedicated_campaign_mission(mission_name) {
-            return Self::default();
-        }
         let Some(desc) = chapter_descriptor_for_mission(mission_name) else {
             return Self::default();
         };
+        if desc.dedicated() {
+            return Self::default();
+        }
 
         let spawn_xz = [finite_or_zero(start_pos[0]), finite_or_zero(start_pos[2])];
         let yaw = finite_or_zero(start_yaw);
-        // Anchoring exit at the player's validated spawn ensures extraction is always reachable
-        // inside any interior or courtyard without clipping through walls.
+        // The host uses the initial player position as its extraction point.
         let exit_xz = spawn_xz;
 
         if desc.scene_id.eq_ignore_ascii_case("EXTREME") {
@@ -2723,7 +1933,7 @@ impl CampaignChapterState {
         self.distance_to_target_m = dist_xz(player_xz, beacon_xz);
     }
 
-    /// Advance the universal playable chapter by `dt_ms`.
+    /// Advance the host fallback by `dt_ms`.
     ///
     /// Performs zero heap allocations.
     pub fn tick(&mut self, dt_ms: u32, player_pos: [f32; 3]) {
@@ -3149,12 +2359,12 @@ impl CampaignChapterState {
         }
     }
 
-    /// Authoritative descriptor for this active chapter.
+    /// Descriptor for the active host scene.
     pub fn descriptor(&self) -> Option<&'static CampaignChapterDescriptor> {
         self.active.then_some(self.descriptor).flatten()
     }
 
-    /// Next scene ID in Mafia (2002) story progression order (`None` at end / Freeride Extreme).
+    /// Destination after the host objective completes, if any.
     pub fn next_scene_id(&self) -> Option<&'static str> {
         self.descriptor().and_then(|d| d.next_scene_id)
     }
@@ -3221,7 +2431,7 @@ impl CampaignChapterState {
         })
     }
 
-    /// Authentic Czech dialogue subtitle for the current chapter phase.
+    /// Host dialogue for the current chapter phase.
     pub fn subtitle_text(&self) -> Option<&'static str> {
         let desc = self.descriptor()?;
         if self.extreme.active {
@@ -3296,30 +2506,6 @@ mod tests {
         race.tick(1000, [10.0, 0.0, 20.0], 100.0);
         assert!(!race.active);
         assert_eq!(race.race_elapsed_ms, 0);
-
-        let mut taxi = Mise02aTaxiState::for_mission("freeride", [10.0, 0.0, 20.0], 0.5);
-        assert!(!taxi.active);
-        assert_eq!(taxi.objective_text(), None);
-        assert_eq!(taxi.subtitle_text(), None);
-        assert_eq!(taxi.mission_banner(), None);
-        assert_eq!(taxi.active_toast(), None);
-        assert_eq!(taxi.waypoint_xz(), None);
-        let cash = taxi.tick(1000, [10.0, 0.0, 20.0], 0.5, true);
-        assert_eq!(cash, 0);
-        assert!(!taxi.active);
-        assert_eq!(taxi.elapsed_ms, 0);
-
-        let mut morello = Mise03MorelloState::for_mission("mise04-hotel", [10.0, 0.0, 20.0], 0.5);
-        assert!(!morello.active);
-        assert_eq!(morello.objective_text(), None);
-        assert_eq!(morello.subtitle_text(), None);
-        assert_eq!(morello.mission_banner(), None);
-        assert_eq!(morello.active_toast(), None);
-        assert!(morello.remaining_car_targets().is_empty());
-        assert_eq!(morello.escape_target_xz(), None);
-        morello.tick(1000, [10.0, 0.0, 20.0], true, false);
-        assert!(!morello.active);
-        assert_eq!(morello.elapsed_ms, 0);
 
         let mut parnik = Mise14ParnikState::for_mission("mise15-pristav", [10.0, 0.0, 20.0], 0.5);
         assert!(!parnik.active);
@@ -3441,82 +2627,6 @@ mod tests {
     }
 
     #[test]
-    fn mise02a_taxi_full_five_passenger_shift_completion() {
-        let mut taxi = Mise02aTaxiState::for_mission("MISE02A-TAXI", [0.0, 0.0, 0.0], 0.0);
-        assert!(taxi.active);
-        assert_eq!(taxi.phase, TaxiShiftPhase::Pickup);
-        assert_eq!(taxi.customer_index, 0);
-        assert_eq!(taxi.customers_completed, 0);
-        assert_eq!(taxi.earnings_usd, 0);
-        assert!((taxi.distance_to_waypoint_m - 75.0).abs() < 1e-3);
-        assert_eq!(
-            taxi.objective_text().as_deref(),
-            Some("Taxikářská směna (1/5): Vyzvedni zákazníka — Kněz u kostela")
-        );
-
-        let mut total_cash_delta = 0;
-        let mut seen_subtitles = Vec::new();
-
-        for idx in 0..TAXI_SHIFT_TOTAL_CUSTOMERS {
-            assert_eq!(taxi.phase, TaxiShiftPhase::Pickup);
-            assert_eq!(taxi.customer_index, idx);
-            let pickup_sub = taxi.subtitle_text().expect("pickup subtitle");
-            seen_subtitles.push(pickup_sub);
-
-            let pickup_wp = taxi.waypoint_xz().expect("pickup waypoint");
-
-            // Arriving on foot must NOT pick up the customer.
-            let cash_foot = taxi.tick(100, [pickup_wp[0], 0.0, pickup_wp[1]], 0.0, false);
-            assert_eq!(cash_foot, 0);
-            assert_eq!(taxi.phase, TaxiShiftPhase::Pickup);
-
-            // Arriving in car within 18m picks up the customer.
-            let cash_pick = taxi.tick(100, [pickup_wp[0], 0.0, pickup_wp[1] - 10.0], 0.0, true);
-            assert_eq!(cash_pick, 0);
-            assert_eq!(taxi.phase, TaxiShiftPhase::Dropoff);
-            assert!(taxi
-                .objective_text()
-                .unwrap()
-                .contains("Odvez zákazníka k cíli"));
-            assert!(taxi.active_toast().is_some());
-
-            let dropoff_sub = taxi.subtitle_text().expect("dropoff subtitle");
-            assert_ne!(pickup_sub, dropoff_sub);
-            seen_subtitles.push(dropoff_sub);
-
-            let dropoff_wp = taxi.waypoint_xz().expect("dropoff waypoint");
-            let cash_drop = taxi.tick(100, [dropoff_wp[0], 0.0, dropoff_wp[1] - 12.0], 0.0, true);
-            assert_eq!(cash_drop, 100);
-            total_cash_delta += cash_drop;
-            assert_eq!(taxi.customers_completed, (idx + 1) as u32);
-        }
-
-        assert_eq!(total_cash_delta, 500);
-        assert_eq!(taxi.earnings_usd, 500);
-        assert_eq!(taxi.phase, TaxiShiftPhase::ShiftComplete);
-        assert_eq!(
-            taxi.objective_text().as_deref(),
-            Some("Směna dokončena! ($500 vyděláno)")
-        );
-        assert_eq!(taxi.mission_banner(), Some("SMĚNA DOKONČENA!"));
-        assert_eq!(taxi.waypoint_xz(), None);
-        assert!(taxi.subtitle_text().unwrap().contains("Tommy"));
-        // All 10 pickup/dropoff subtitles are distinct across the 5 passengers.
-        let unique_count = {
-            let mut sorted = seen_subtitles.clone();
-            sorted.sort_unstable();
-            sorted.dedup();
-            sorted.len()
-        };
-        assert_eq!(unique_count, 10);
-
-        // Toast expires after enough time and no extra cash is awarded post-completion.
-        let extra = taxi.tick(5000, [0.0, 0.0, 0.0], 0.0, true);
-        assert_eq!(extra, 0);
-        assert_eq!(taxi.active_toast(), None);
-    }
-
-    #[test]
     fn nan_and_inf_inputs_stay_finite_and_safe() {
         let mut race = AutodromRaceState::for_mission(
             "mise06-autodrom",
@@ -3540,40 +2650,6 @@ mod tests {
             assert!(rival[0].is_finite() && rival[1].is_finite());
         }
 
-        let mut taxi = Mise02aTaxiState::for_mission(
-            "mise02a-taxi",
-            [f32::INFINITY, f32::NAN, f32::NEG_INFINITY],
-            f32::INFINITY,
-        );
-        assert!(taxi.active);
-        assert!(taxi.waypoint_xz[0].is_finite() && taxi.waypoint_xz[1].is_finite());
-        assert!(taxi.distance_to_waypoint_m.is_finite());
-
-        let cash = taxi.tick(500, [f32::NAN, 0.0, f32::INFINITY], f32::NAN, true);
-        assert_eq!(cash, 0);
-        assert_eq!(taxi.phase, TaxiShiftPhase::Pickup);
-        assert!(taxi.waypoint_xz[0].is_finite() && taxi.waypoint_xz[1].is_finite());
-        assert!(taxi.distance_to_waypoint_m.is_finite());
-
-        let mut morello = Mise03MorelloState::for_mission(
-            "mise03-morello",
-            [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
-            f32::NAN,
-        );
-        assert!(morello.active);
-        assert!(morello.distance_to_target_m.is_finite());
-        assert!(morello.escape_xz[0].is_finite() && morello.escape_xz[1].is_finite());
-        assert!(morello.guard_xz[0].is_finite() && morello.guard_xz[1].is_finite());
-        for car in &morello.car_xz {
-            assert!(car[0].is_finite() && car[1].is_finite());
-        }
-
-        morello.tick(500, [f32::NAN, 0.0, f32::INFINITY], true, true);
-        assert_eq!(morello.phase, MorelloPhase::SmashCars);
-        assert_eq!(morello.cars_destroyed_count, 0);
-        assert!(morello.distance_to_target_m.is_finite());
-        assert!(morello.guard_xz[0].is_finite() && morello.guard_xz[1].is_finite());
-
         let mut parnik = Mise14ParnikState::for_mission(
             "mise14-parnik",
             [f32::INFINITY, f32::NAN, f32::NEG_INFINITY],
@@ -3589,102 +2665,6 @@ mod tests {
         assert!(parnik.distance_to_target_m.is_finite());
         assert!(parnik.councilman_xz[0].is_finite() && parnik.councilman_xz[1].is_finite());
         assert!(parnik.boat_xz[0].is_finite() && parnik.boat_xz[1].is_finite());
-    }
-
-    #[test]
-    fn mise03_morello_full_playthrough_and_guard_patrol() {
-        let mut morello = Mise03MorelloState::for_mission("MISE03-MORELLO", [0.0, 0.0, 0.0], 0.0);
-        assert!(morello.active);
-        assert_eq!(morello.phase, MorelloPhase::SmashCars);
-        assert_eq!(morello.cars_destroyed_count, 0);
-        assert_eq!(morello.car_destroyed, [false; MORELLO_TOTAL_CARS]);
-        assert_eq!(morello.remaining_car_targets().len(), MORELLO_TOTAL_CARS);
-        assert_eq!(morello.escape_target_xz(), None);
-        assert_eq!(morello.mission_banner(), None);
-        assert_eq!(morello.active_toast(), None);
-
-        // Verify staggered car placement along +Z (start_yaw = 0): 16 m, 26 m, 36 m ahead,
-        // and Salieri escape 110 m behind at (0, -110).
-        assert!((morello.car_xz[0][1] - 16.0).abs() < 1e-3);
-        assert!((morello.car_xz[1][1] - 26.0).abs() < 1e-3);
-        assert!((morello.car_xz[2][1] - 36.0).abs() < 1e-3);
-        assert!((morello.escape_xz[0]).abs() < 1e-3);
-        assert!((morello.escape_xz[1] + 110.0).abs() < 1e-3);
-
-        let initial_guard = morello.guard_xz;
-        let sub0 = morello.subtitle_text().expect("smash subtitle 0");
-        assert!(morello.objective_text().unwrap().contains("(0/3)"));
-
-        // Attacking from far away (> 10 m) must NOT destroy a car, while guard patrols gently.
-        morello.tick(500, [0.0, 0.0, 0.0], true, false);
-        assert_eq!(morello.cars_destroyed_count, 0);
-        assert_ne!(morello.guard_xz, initial_guard);
-        assert!(dist_xz(initial_guard, morello.guard_xz) < 6.5);
-
-        // Destroy car 0 via attack within 10 m (at 8 m away).
-        let car0 = morello.car_xz[0];
-        morello.tick(200, [car0[0], 0.0, car0[1] - 8.0], true, false);
-        assert!(morello.car_destroyed[0]);
-        assert_eq!(morello.cars_destroyed_count, 1);
-        assert_eq!(morello.phase, MorelloPhase::SmashCars);
-        assert_eq!(
-            morello.active_toast(),
-            Some("Morellovo auto zničeno (1/3)!")
-        );
-        assert_eq!(morello.remaining_car_targets().len(), 2);
-        let sub1 = morello.subtitle_text().expect("smash subtitle 1");
-        assert_ne!(sub0, sub1);
-
-        // Destroy car 1 by walking/driving right into it within 4.5 m (no attack button).
-        let car1 = morello.car_xz[1];
-        morello.tick(200, [car1[0] + 3.0, 0.0, car1[1]], false, true);
-        assert!(morello.car_destroyed[1]);
-        assert_eq!(morello.cars_destroyed_count, 2);
-        assert_eq!(morello.phase, MorelloPhase::SmashCars);
-        assert_eq!(
-            morello.active_toast(),
-            Some("Morellovo auto zničeno (2/3)!")
-        );
-        assert_eq!(morello.remaining_car_targets().len(), 1);
-        let sub2 = morello.subtitle_text().expect("smash subtitle 2");
-        assert_ne!(sub1, sub2);
-
-        // Destroy car 2 via attack -> transitions to EscapeToSalieri.
-        let car2 = morello.car_xz[2];
-        morello.tick(200, [car2[0], 0.0, car2[1] - 9.0], true, false);
-        assert!(morello.car_destroyed[2]);
-        assert_eq!(morello.cars_destroyed_count, 3);
-        assert_eq!(morello.phase, MorelloPhase::EscapeToSalieri);
-        assert_eq!(
-            morello.active_toast(),
-            Some("Všechna auta hoří! Utíkej k Salieriho baru!")
-        );
-        assert!(morello.remaining_car_targets().is_empty());
-        assert_eq!(morello.escape_target_xz(), Some(morello.escape_xz));
-        assert!(morello.objective_text().unwrap().contains("Salieriho baru"));
-        assert!(morello.subtitle_text().unwrap().contains("Salieriho baru"));
-
-        // Still 30 m away from Salieri's bar -> stays in EscapeToSalieri.
-        let esc = morello.escape_xz;
-        morello.tick(500, [esc[0], 0.0, esc[1] + 30.0], false, true);
-        assert_eq!(morello.phase, MorelloPhase::EscapeToSalieri);
-        assert!((morello.distance_to_target_m - 30.0).abs() < 1e-3);
-
-        // Arrive within 22 m of Salieri's bar -> MissionComplete!
-        morello.tick(500, [esc[0], 0.0, esc[1] + 15.0], false, true);
-        assert_eq!(morello.phase, MorelloPhase::MissionComplete);
-        assert_eq!(morello.distance_to_target_m, 0.0);
-        assert_eq!(
-            morello.mission_banner(),
-            Some("MISE SPLNĚNA — MOLOTOV PARTY!")
-        );
-        assert_eq!(morello.escape_target_xz(), None);
-        assert!(morello.subtitle_text().unwrap().contains("Don Salieri"));
-
-        // Toast decays cleanly after sufficient time.
-        morello.tick(5000, [esc[0], 0.0, esc[1]], false, true);
-        assert_eq!(morello.active_toast(), None);
-        assert_eq!(morello.phase, MorelloPhase::MissionComplete);
     }
 
     #[test]
@@ -3765,176 +2745,180 @@ mod tests {
     }
 
     #[test]
-    fn full_20_chapter_progression_chain_matches_retail_mafia_order() {
-        let expected_chain: &[(u8, &str)] = &[
-            (0, "TUTORIAL"),
-            (1, "MISE01"),
-            (2, "mise02a-taxi"),
-            (3, "mise03-morello"),
-            (4, "MISE04-MOTOREST"),
-            (5, "mise05-mesto"),
-            (6, "mise06-autodrom"),
-            (7, "MISE07-SARA"),
-            (7, "MISE07B-CHULIGANI"),
-            (8, "mise08-hotel"),
-            (8, "mise08-kostel"),
-            (9, "mise09-krajina"),
-            (10, "MISE10-LETISTE"),
-            (11, "MISE11-VILA"),
-            (12, "mise12-garage"),
-            (13, "MISE13-RESTAURACE"),
-            (14, "mise14-parnik"),
-            (15, "MISE15-PRISTAV"),
-            (16, "MISE16-LETISTE"),
-            (17, "mise17-vezeni"),
-            (18, "mise18-pristav"),
-            (19, "mise19-banka"),
-            (20, "MISE20-GALERY"),
-        ];
-
-        let mut current = "TUTORIAL";
-        let mut visited: Vec<&str> = Vec::new();
-        for &(expected_ch, expected_id) in expected_chain {
-            assert_eq!(current, expected_id);
-            let desc = chapter_descriptor_for_mission(current)
-                .unwrap_or_else(|| panic!("missing descriptor for {current}"));
-            assert_eq!(desc.chapter_number, expected_ch);
-            assert_eq!(desc.scene_id, expected_id);
-            assert!(!desc.czech_title.is_empty());
-            assert!(!desc.czech_objective.is_empty());
-            assert!(!desc.czech_intro_subtitle.is_empty());
-            assert!(!desc.czech_complete_subtitle.is_empty());
-            visited.push(desc.scene_id);
-            current = next_campaign_scene(current)
-                .unwrap_or_else(|| panic!("expected next_scene_id for {expected_id}"));
+    fn vm_scene_links_follow_direct_change_mission_targets() {
+        for (chapter, scene, target) in [
+            (1, "MISE01", "mise02a-taxi"),
+            (2, "mise02a-taxi", "mise02-ulicka"),
+            (2, "mise02-ulicka", "MISE02-SALIERY"),
+            (2, "MISE02-SALIERY", "MISE03-SALIERY"),
+            (3, "MISE03-SALIERY", "mise03-morello"),
+            (3, "mise03-morello", "MISE03-SALIERYKONEC"),
+            (3, "MISE03-SALIERYKONEC", "MISE04-SALIERY"),
+            (6, "MISE06-SALIERY", "mise06-mesto"),
+            (6, "mise06-autodrom", "mise06-oslava"),
+            (6, "mise06-oslava", "mise06-mesto"),
+            (8, "mise08-hotel", "mise08-kostel"),
+            (8, "mise08-kostel", "mise08-mesto"),
+            (20, "MISE20-PAULI", "MISE20-MESTO"),
+            (20, "MISE20-MESTO", "MISE20-GALERY"),
+            (20, "MISE20-GALERY", "fmv konec"),
+        ] {
+            let desc = chapter_descriptor_for_mission(scene).expect(scene);
+            assert_eq!(desc.chapter_number, chapter, "{scene}");
+            assert!(script_owns_chapter(scene), "{scene}");
+            assert_eq!(next_campaign_scene(scene), Some(target), "{scene}");
         }
-
-        // Chapter 20 leads into the ending FMV, which ends the story chain.
-        assert_eq!(current, "fmv konec");
-        assert_eq!(next_campaign_scene("fmv konec"), None);
-        assert_eq!(visited.len(), expected_chain.len());
-
-        // Case-insensitive lookup and whitespace trimming work cleanly.
         assert_eq!(next_campaign_scene("  mise20-galery "), Some("fmv konec"));
-        assert_eq!(next_campaign_scene("tutorial"), Some("MISE01"));
-        assert_eq!(chapter_descriptor_for_mission("00menu"), None);
-        assert_eq!(chapter_descriptor_for_mission(""), None);
+        assert_eq!(next_campaign_scene("fmv konec"), None);
     }
 
     #[test]
-    fn briefings_city_transitions_and_extreme_are_well_formed_and_unique() {
-        let mut seen = std::collections::HashSet::new();
-        for desc in CAMPAIGN_CHAPTERS {
-            let key = desc.scene_id.to_ascii_lowercase();
-            assert!(
-                seen.insert(key),
-                "duplicate scene_id in CAMPAIGN_CHAPTERS: {}",
-                desc.scene_id
-            );
-            assert!(
-                (desc.enemy_count as usize) <= CAMPAIGN_MAX_ENEMIES,
-                "enemy_count exceeds CAMPAIGN_MAX_ENEMIES for {}",
-                desc.scene_id
-            );
-            assert!(
-                desc.target_offset_xz[0].is_finite() && desc.target_offset_xz[1].is_finite(),
-                "non-finite target_offset_xz for {}",
-                desc.scene_id
-            );
-            let dist = desc.target_offset_xz[0].hypot(desc.target_offset_xz[1]);
-            assert!(
-                dist > CHAPTER_OBJECTIVE_RADIUS_M && dist <= 50.0,
-                "target_offset_xz distance {dist} out of reachable bounds for {}",
-                desc.scene_id
-            );
-            if let Some(next_id) = desc.next_scene_id {
-                assert!(
-                    next_id == "fmv konec" || chapter_descriptor_for_mission(next_id).is_some(),
-                    "broken next_scene_id '{next_id}' from {}",
-                    desc.scene_id
-                );
-            }
+    fn branching_city_scenes_leave_the_destination_to_the_vm() {
+        // Chapter 6 can enter the race or continue to chapter 7. Chapter 8
+        // can enter the hotel or continue to the third intermezzo.
+        for (chapter, scene) in [(6, "mise06-mesto"), (8, "mise08-mesto")] {
+            let desc = chapter_descriptor_for_mission(scene).expect(scene);
+            assert_eq!(desc.chapter_number, chapter);
+            assert!(script_owns_chapter(scene));
+            assert_eq!(desc.next_scene_id, None, "{scene}");
+            assert_eq!(next_campaign_scene(scene), None, "{scene}");
         }
+    }
 
-        // Verify Freeride Extreme descriptor.
+    #[test]
+    fn host_scene_links_preserve_the_fallback_routes() {
+        for (chapter, scene, target) in [
+            (0, "TUTORIAL", "MISE01"),
+            (4, "MISE04-SALIERY", "mise04-mesto"),
+            (4, "mise04-mesto", "MISE04-MOTOREST"),
+            (4, "mise04-krajina", "MISE04-MOTOREST"),
+            (4, "MISE04-MOTOREST", "mise05-mesto"),
+            (5, "MISE05-SALIERY", "mise05-mesto"),
+            (5, "mise05-mesto", "mise06-autodrom"),
+            (7, "MISE07-SALIERY", "MISE07-SARA"),
+            (7, "MISE07-SARA", "MISE07B-CHULIGANI"),
+            (7, "MISE07B-SALIERY", "MISE07B-CHULIGANI"),
+            (7, "MISE07B-CHULIGANI", "mise08-hotel"),
+            (9, "MISE09-SALIERY", "mise09-krajina"),
+            (9, "MISE09-MESTO", "mise09-krajina"),
+            (9, "mise09-krajina", "MISE10-LETISTE"),
+            (9, "MISE09-PREJIMKA", "MISE10-LETISTE"),
+            (10, "MISE10-SALIERY", "MISE10-LETISTE"),
+            (10, "MISE10-MESTO", "MISE10-LETISTE"),
+            (10, "MISE10-LETISTE", "MISE11-VILA"),
+            (11, "MISE11-SALIERY", "MISE11-VILA"),
+            (11, "mise11-mesto", "MISE11-VILA"),
+            (11, "MISE11-VILA", "mise12-garage"),
+            (12, "MISE12-SALIERY", "mise12-garage"),
+            (12, "MISE12-MESTO", "mise12-garage"),
+            (12, "mise12-garage", "MISE13-RESTAURACE"),
+            (13, "mise13-mesto", "MISE13-RESTAURACE"),
+            (13, "MISE13-RESTAURACE", "mise14-parnik"),
+            (13, "MISE13-MESTO2", "MISE13-ZRADCE"),
+            (13, "MISE13-ZRADCE", "mise14-parnik"),
+            (14, "MISE14-SALIERY", "mise14-parnik"),
+            (14, "mise14-mesto", "mise14-parnik"),
+            (14, "mise14-parnik", "MISE15-PRISTAV"),
+            (15, "mise15-saliery", "MISE15-PRISTAV"),
+            (15, "mise15-mesto", "MISE15-PRISTAV"),
+            (15, "MISE15-PRISTAV", "MISE16-LETISTE"),
+            (16, "MISE16-SALIERY", "MISE16-LETISTE"),
+            (16, "mise16-mesto", "MISE16-LETISTE"),
+            (16, "mise16-krajina", "MISE16-LETISTE"),
+            (16, "MISE16-LETISTE", "mise17-vezeni"),
+            (17, "mise17-saliery", "mise17-vezeni"),
+            (17, "mise17-mesto", "mise17-vezeni"),
+            (17, "mise17-vezeni", "mise18-pristav"),
+            (18, "MISE18-SALIERY", "mise18-pristav"),
+            (18, "mise18-mesto", "mise18-pristav"),
+            (18, "mise18-pristav", "mise19-banka"),
+            (19, "MISE19-PAULI", "mise19-banka"),
+            (19, "mise19-mesto", "mise19-banka"),
+            (19, "mise19-banka", "MISE20-GALERY"),
+        ] {
+            let desc = chapter_descriptor_for_mission(scene).expect(scene);
+            assert_eq!(desc.chapter_number, chapter, "{scene}");
+            assert!(!script_owns_chapter(scene), "{scene}");
+            assert_eq!(next_campaign_scene(scene), Some(target), "{scene}");
+        }
         let extreme = chapter_descriptor_for_mission("EXTREME").expect("EXTREME descriptor");
         assert_eq!(extreme.chapter_number, 99);
         assert_eq!(extreme.next_scene_id, None);
         assert!(extreme.enemy_count > 0);
         assert!(extreme.has_medkit);
+        assert_eq!(next_campaign_scene("tutorial"), Some("MISE01"));
+    }
 
-        // Verify all Salieri bar briefings & city transitions map cleanly to their story scene.
-        let expected_links: &[(&str, &str)] = &[
-            ("mise02-ulicka", "MISE02-SALIERY"),
-            ("MISE02-SALIERY", "mise03-morello"),
-            ("MISE03-SALIERY", "mise03-morello"),
-            ("MISE03-SALIERYKONEC", "MISE04-MOTOREST"),
-            ("MISE04-SALIERY", "mise04-mesto"),
-            ("mise04-mesto", "MISE04-MOTOREST"),
-            ("mise04-krajina", "MISE04-MOTOREST"),
-            ("MISE05-SALIERY", "mise05-mesto"),
-            ("MISE06-SALIERY", "mise06-autodrom"),
-            ("mise06-mesto", "mise06-autodrom"),
-            ("mise06-oslava", "MISE07-SARA"),
-            ("MISE07-SALIERY", "MISE07-SARA"),
-            ("MISE07B-SALIERY", "MISE07B-CHULIGANI"),
-            ("mise08-mesto", "mise08-hotel"),
-            ("MISE09-SALIERY", "mise09-krajina"),
-            ("MISE09-MESTO", "mise09-krajina"),
-            ("MISE09-PREJIMKA", "MISE10-LETISTE"),
-            ("MISE10-SALIERY", "MISE10-LETISTE"),
-            ("MISE10-MESTO", "MISE10-LETISTE"),
-            ("MISE11-SALIERY", "MISE11-VILA"),
-            ("mise11-mesto", "MISE11-VILA"),
-            ("MISE12-SALIERY", "mise12-garage"),
-            ("MISE12-MESTO", "mise12-garage"),
-            ("mise13-mesto", "MISE13-RESTAURACE"),
-            ("MISE13-MESTO2", "MISE13-ZRADCE"),
-            ("MISE13-ZRADCE", "mise14-parnik"),
-            ("MISE14-SALIERY", "mise14-parnik"),
-            ("mise14-mesto", "mise14-parnik"),
-            ("mise15-saliery", "MISE15-PRISTAV"),
-            ("mise15-mesto", "MISE15-PRISTAV"),
-            ("MISE16-SALIERY", "MISE16-LETISTE"),
-            ("mise16-mesto", "MISE16-LETISTE"),
-            ("mise16-krajina", "MISE16-LETISTE"),
-            ("mise17-saliery", "mise17-vezeni"),
-            ("mise17-mesto", "mise17-vezeni"),
-            ("MISE18-SALIERY", "mise18-pristav"),
-            ("mise18-mesto", "mise18-pristav"),
-            ("MISE19-PAULI", "mise19-banka"),
-            ("mise19-mesto", "mise19-banka"),
-            ("MISE20-PAULI", "MISE20-GALERY"),
-            ("MISE20-MESTO", "MISE20-GALERY"),
-        ];
-        for &(scene, expected_next) in expected_links {
-            assert_eq!(
-                next_campaign_scene(scene),
-                Some(expected_next),
-                "unexpected next_scene_id for {scene}"
+    #[test]
+    fn campaign_scenes_are_unique_and_only_host_scenes_define_encounters() {
+        let mut seen = std::collections::HashSet::new();
+        for desc in CAMPAIGN_CHAPTERS {
+            let scene = desc.scene_id;
+            assert!(
+                seen.insert(scene.to_ascii_lowercase()),
+                "duplicate scene {scene}"
+            );
+            assert!(!desc.czech_title.is_empty(), "{scene}");
+            if let Some(next) = desc.next_scene_id {
+                assert!(
+                    next == "fmv konec" || chapter_descriptor_for_mission(next).is_some(),
+                    "broken link from {scene} to {next}"
+                );
+            }
+            if script_owns_chapter(scene) {
+                assert!(desc.czech_objective.is_empty(), "{scene}");
+                assert!(desc.czech_intro_subtitle.is_empty(), "{scene}");
+                assert!(desc.czech_complete_subtitle.is_empty(), "{scene}");
+                assert_eq!(desc.target_offset_xz, [0.0; 2], "{scene}");
+                assert_eq!(desc.enemy_count, 0, "{scene}");
+                assert!(!desc.has_medkit, "{scene}");
+                continue;
+            }
+
+            assert!(!desc.czech_objective.is_empty(), "{scene}");
+            assert!(!desc.czech_intro_subtitle.is_empty(), "{scene}");
+            assert!(!desc.czech_complete_subtitle.is_empty(), "{scene}");
+            assert!(desc.enemy_count as usize <= CAMPAIGN_MAX_ENEMIES, "{scene}");
+            let [x, z] = desc.target_offset_xz;
+            assert!(x.is_finite() && z.is_finite(), "{scene}");
+            let dist = x.hypot(z);
+            assert!(
+                dist > CHAPTER_OBJECTIVE_RADIUS_M && dist <= 50.0,
+                "unexpected host objective distance {dist} for {scene}"
             );
         }
     }
 
     #[test]
-    fn campaign_chapter_state_skips_dedicated_missions_and_non_campaign_scenes() {
-        for dedicated in [
-            "MISE01",
-            "mise02a-taxi",
-            "mise03-morello",
-            "mise06-autodrom",
-            "mise14-parnik",
-            "freeride",
-            "00menu",
-            "fmv konec",
-        ] {
-            let state = CampaignChapterState::for_mission(dedicated, [0.0, 0.0, 0.0], 0.0);
-            assert!(
-                !state.active,
-                "CampaignChapterState should stay inactive for {dedicated}"
-            );
+    fn vm_chapters_cannot_advance_or_show_objectives_through_the_host() {
+        let spawn = [10.0, 0.0, 20.0];
+        for desc in CAMPAIGN_CHAPTERS {
+            let scene = desc.scene_id;
+            let name = format!("  {} ", scene.to_ascii_uppercase());
+            let scripted = [1, 2, 3, 6, 8, 20].contains(&desc.chapter_number);
+            let dedicated = scripted || scene == "mise14-parnik";
+            assert_eq!(script_owns_chapter(&name), scripted, "{scene}");
+            assert_eq!(is_dedicated_campaign_mission(&name), dedicated, "{scene}");
+
+            let mut state = CampaignChapterState::for_mission(&name, spawn, 0.0);
+            if !dedicated {
+                assert!(state.active, "{scene}");
+                assert_eq!(state.descriptor(), Some(desc), "{scene}");
+                assert_eq!(state.next_scene_id(), desc.next_scene_id, "{scene}");
+                continue;
+            }
+
+            assert!(!state.active, "{scene}");
+            state.tick(1000, spawn);
+            assert_eq!(state.apply_player_attack(spawn, 100.0, 200.0), 0);
+            assert_eq!(state.apply_explosion_damage(spawn, 100.0, 300.0), 0);
+            assert!(!state.try_use_medkit(spawn));
+            state.tick(1000, spawn);
+            assert_eq!(state, CampaignChapterState::default(), "{scene}");
             assert_eq!(state.objective_text(), None);
             assert_eq!(state.subtitle_text(), None);
+            assert_eq!(state.mission_banner(), None);
+            assert_eq!(state.active_toast(), None);
             assert_eq!(state.target_blip(), None);
             assert_eq!(state.medkit_blip(), None);
             assert!(state.enemy_blips().is_empty());
@@ -3943,21 +2927,39 @@ mod tests {
     }
 
     #[test]
+    fn unlisted_scenes_do_not_acquire_a_campaign_controller() {
+        for scene in [
+            "",
+            "freeride",
+            "00menu",
+            "fmv konec",
+            "mise03-unknown",
+            "mise20",
+        ] {
+            assert_eq!(chapter_descriptor_for_mission(scene), None);
+            assert!(!script_owns_chapter(scene));
+            assert!(!is_dedicated_campaign_mission(scene));
+            let state = CampaignChapterState::for_mission(scene, [0.0; 3], 0.0);
+            assert_eq!(state, CampaignChapterState::default(), "{scene}");
+        }
+    }
+
+    #[test]
     fn campaign_chapter_state_full_combat_medkit_and_completion_flow() {
-        let mut ch = CampaignChapterState::for_mission("MISE20-GALERY", [10.0, 0.0, 20.0], 0.0);
+        let mut ch = CampaignChapterState::for_mission("MISE15-PRISTAV", [10.0, 0.0, 20.0], 0.0);
         assert!(ch.active);
         assert_eq!(ch.phase, ChapterPhase::ActiveObjective);
         assert_eq!(ch.enemy_count, 6);
         assert_eq!(ch.alive_enemy_count(), 6);
         assert_eq!(ch.enemy_blips().len(), 6);
-        assert_eq!(ch.next_scene_id(), Some("fmv konec"));
+        assert_eq!(ch.next_scene_id(), Some("MISE16-LETISTE"));
         assert_eq!(ch.mission_banner(), None);
         assert_eq!(ch.target_blip(), Some(ch.target_xz));
-        assert!(ch.objective_text().unwrap().contains("Smrt umění"));
-        assert!(ch.subtitle_text().unwrap().contains("Sam:"));
+        assert!(ch.objective_text().unwrap().contains("Bastard se štěstím"));
+        assert!(ch.subtitle_text().unwrap().contains("Tommy:"));
 
         // Medkit station heals once when within range and rejects distant or repeated use.
-        let medkit = ch.medkit_blip().expect("MISE20-GALERY has a medkit");
+        let medkit = ch.medkit_blip().expect("MISE15-PRISTAV has a medkit");
         assert!(!ch.try_use_medkit([10.0, 0.0, 20.0]));
         assert!(ch.try_use_medkit([medkit[0] + 1.0, 0.0, medkit[1]]));
         assert!(ch.medkit_used);
@@ -4009,8 +3011,11 @@ mod tests {
         assert_eq!(ch.distance_to_target_m, 0.0);
         assert_eq!(ch.mission_banner(), Some("KAPITOLA DOKONČENA!"));
         assert_eq!(ch.target_blip(), None);
-        assert_eq!(ch.next_scene_id(), Some("fmv konec"));
-        assert!(ch.subtitle_text().unwrap().contains("Normanem"));
+        assert_eq!(ch.next_scene_id(), Some("MISE16-LETISTE"));
+        assert!(ch
+            .subtitle_text()
+            .unwrap()
+            .contains("Sergio Morello je vyřízený"));
 
         // Toast decays cleanly on subsequent ticks.
         ch.tick(5000, [exit[0], 0.0, exit[1]]);
@@ -4037,71 +3042,6 @@ mod tests {
         bar.tick(200, [exit[0], 0.0, exit[1]]);
         assert_eq!(bar.phase, ChapterPhase::Complete);
         assert_eq!(bar.mission_banner(), Some("KAPITOLA DOKONČENA!"));
-    }
-
-    #[test]
-    fn mise03_morello_molotov_and_grenade_destruction() {
-        let mut morello = Mise03MorelloState::for_mission("mise03-morello", [0.0, 0.0, 0.0], 0.0);
-        assert!(morello.active);
-        assert_eq!(morello.phase, MorelloPhase::SmashCars);
-
-        // Invalid / non-finite / far-away throws destroy 0 cars.
-        assert_eq!(
-            morello.apply_explosion_or_fire([f32::NAN, 0.0, 0.0], 8.0, 100.0),
-            0
-        );
-        assert_eq!(
-            morello.apply_explosion_or_fire([0.0, 0.0, 0.0], 0.0, 100.0),
-            0
-        );
-        assert_eq!(
-            morello.apply_explosion_or_fire([0.0, 0.0, 0.0], 6.0, 0.0),
-            0
-        );
-        assert_eq!(
-            morello.apply_explosion_or_fire([100.0, 0.0, 100.0], 8.0, 100.0),
-            0
-        );
-        assert_eq!(morello.cars_destroyed_count, 0);
-
-        // Throw a Molotov at car 0 -> destroys 1 car, stays in SmashCars.
-        let car0 = morello.car_xz[0];
-        let destroyed_first = morello.apply_explosion_or_fire([car0[0], 0.0, car0[1]], 6.0, 80.0);
-        assert_eq!(destroyed_first, 1);
-        assert!(morello.car_destroyed[0]);
-        assert_eq!(morello.cars_destroyed_count, 1);
-        assert_eq!(morello.phase, MorelloPhase::SmashCars);
-        assert_eq!(
-            morello.active_toast(),
-            Some("Morellovo auto v plamenech (1/3)!")
-        );
-
-        // Throwing again on already-destroyed car 0 returns 0.
-        assert_eq!(
-            morello.apply_explosion_or_fire([car0[0], 0.0, car0[1]], 5.0, 80.0),
-            0
-        );
-
-        // Throw a Frag Grenade between car 1 and car 2 with wide radius -> destroys both remaining
-        // cars in one blast and advances SmashCars -> EscapeToSalieri!
-        let mid_12 = [
-            (morello.car_xz[1][0] + morello.car_xz[2][0]) * 0.5,
-            0.0,
-            (morello.car_xz[1][1] + morello.car_xz[2][1]) * 0.5,
-        ];
-        let destroyed_rest = morello.apply_explosion_or_fire(mid_12, 12.0, 150.0);
-        assert_eq!(destroyed_rest, 2);
-        assert_eq!(morello.cars_destroyed_count, 3);
-        assert!(morello.car_destroyed.iter().all(|&d| d));
-        assert_eq!(morello.phase, MorelloPhase::EscapeToSalieri);
-        assert_eq!(
-            morello.active_toast(),
-            Some("Všechna auta hoří! Utíkej k Salieriho baru!")
-        );
-        assert_eq!(morello.escape_target_xz(), Some(morello.escape_xz));
-
-        // Further explosions during EscapeToSalieri return 0.
-        assert_eq!(morello.apply_explosion_or_fire(mid_12, 20.0, 200.0), 0);
     }
 
     #[test]

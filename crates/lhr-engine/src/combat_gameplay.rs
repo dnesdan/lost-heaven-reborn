@@ -796,6 +796,16 @@ impl CombatState {
             .and_then(|(msg, remaining_ms)| (*remaining_ms > 0).then_some(msg.as_str()))
     }
 
+    /// Feedback remains live while a results panel freezes the simulation.
+    pub(crate) fn tick_status_toast(&mut self, dt_ms: u32) {
+        if let Some((_, remaining)) = &mut self.status_toast {
+            *remaining = remaining.saturating_sub(dt_ms);
+            if *remaining == 0 {
+                self.status_toast = None;
+            }
+        }
+    }
+
     /// Display a Czech combat status toast for `duration_ms` milliseconds.
     pub fn set_toast(&mut self, msg: impl Into<String>, duration_ms: u32) {
         if duration_ms == 0 {
@@ -939,6 +949,39 @@ impl CombatState {
         best.map(|(idx, _)| idx)
     }
 
+    // A round provisionally stopped by a moving object may reach this
+    // target after AI. Resolve only the hit, never the firing step twice.
+    pub(crate) fn resolve_weapon_hit(
+        &mut self,
+        player_xz: [f32; 2],
+        player_yaw: f32,
+        active_slot: usize,
+        targets: &mut [CombatTarget],
+        output: &mut CombatTickOutput,
+    ) {
+        let (damage, max_range_m) = match active_slot {
+            SLOT_THOMPSON_1928 => (THOMPSON_DAMAGE, WEAPON_MAX_RANGE_M),
+            SLOT_PUMP_SHOTGUN => (SHOTGUN_DAMAGE, SHOTGUN_MAX_RANGE_M),
+            SLOT_BASEBALL_BAT => (BAT_DAMAGE, BAT_MELEE_RANGE_M),
+            _ => (COLT_DAMAGE, WEAPON_MAX_RANGE_M),
+        };
+        let Some(hit_idx) = Self::ray_hit_test_xz(player_xz, player_yaw, max_range_m, targets)
+        else {
+            return;
+        };
+        let target = &mut targets[hit_idx];
+        target.health = target.health.saturating_sub(damage).max(0);
+        self.hits_landed = self.hits_landed.saturating_add(1);
+        output.hit_target_id = Some(target.id);
+        if target.health == 0 {
+            self.enemies_defeated = self.enemies_defeated.saturating_add(1);
+            output.enemy_defeated = true;
+            self.set_toast("NEPŘÍTEL ZNEŠKODNĚN", 2000);
+        } else {
+            self.set_toast("ZÁSAH!", 1200);
+        }
+    }
+
     /// Advance combat timers, manual reload, weapon firing + hitscan, and
     /// hostile Morello pursuer bursts for one frame tick.
     #[allow(clippy::too_many_arguments)]
@@ -976,12 +1019,7 @@ impl CombatState {
             self.recoil_pitch_rad = 0.0;
         }
 
-        if let Some((_, remaining)) = &mut self.status_toast {
-            *remaining = remaining.saturating_sub(dt_ms);
-            if *remaining == 0 {
-                self.status_toast = None;
-            }
-        }
+        self.tick_status_toast(dt_ms);
 
         // Advance active reload timer.
         if self.reload_remaining_ms > 0 {
@@ -1022,31 +1060,13 @@ impl CombatState {
                     output.throwable_thrown = Some(throw_kind);
                 } else {
                     let melee = is_melee_slot(active_slot);
-                    let (cooldown_ms, recoil_kick, damage, max_range_m) = match active_slot {
-                        SLOT_THOMPSON_1928 => (
-                            THOMPSON_FIRE_COOLDOWN_MS,
-                            THOMPSON_RECOIL_PITCH_RAD,
-                            THOMPSON_DAMAGE,
-                            WEAPON_MAX_RANGE_M,
-                        ),
-                        SLOT_PUMP_SHOTGUN => (
-                            SHOTGUN_FIRE_COOLDOWN_MS,
-                            SHOTGUN_RECOIL_PITCH_RAD,
-                            SHOTGUN_DAMAGE,
-                            SHOTGUN_MAX_RANGE_M,
-                        ),
-                        SLOT_BASEBALL_BAT => (
-                            BAT_SWING_COOLDOWN_MS,
-                            BAT_RECOIL_PITCH_RAD,
-                            BAT_DAMAGE,
-                            BAT_MELEE_RANGE_M,
-                        ),
-                        _ => (
-                            COLT_FIRE_COOLDOWN_MS,
-                            COLT_RECOIL_PITCH_RAD,
-                            COLT_DAMAGE,
-                            WEAPON_MAX_RANGE_M,
-                        ),
+                    let (cooldown_ms, recoil_kick) = match active_slot {
+                        SLOT_THOMPSON_1928 => {
+                            (THOMPSON_FIRE_COOLDOWN_MS, THOMPSON_RECOIL_PITCH_RAD)
+                        }
+                        SLOT_PUMP_SHOTGUN => (SHOTGUN_FIRE_COOLDOWN_MS, SHOTGUN_RECOIL_PITCH_RAD),
+                        SLOT_BASEBALL_BAT => (BAT_SWING_COOLDOWN_MS, BAT_RECOIL_PITCH_RAD),
+                        _ => (COLT_FIRE_COOLDOWN_MS, COLT_RECOIL_PITCH_RAD),
                     };
 
                     if melee {
@@ -1060,21 +1080,13 @@ impl CombatState {
                     self.recoil_pitch_rad = (self.recoil_pitch_rad + recoil_kick).clamp(0.0, 0.35);
                     self.fire_cooldown_ms = cooldown_ms;
 
-                    if let Some(hit_idx) =
-                        Self::ray_hit_test_xz(player_xz, player_yaw, max_range_m, targets)
-                    {
-                        let target = &mut targets[hit_idx];
-                        target.health = target.health.saturating_sub(damage).max(0);
-                        self.hits_landed = self.hits_landed.saturating_add(1);
-                        output.hit_target_id = Some(target.id);
-                        if target.health == 0 {
-                            self.enemies_defeated = self.enemies_defeated.saturating_add(1);
-                            output.enemy_defeated = true;
-                            self.set_toast("NEPŘÍTEL ZNEŠKODNĚN", 2000);
-                        } else {
-                            self.set_toast("ZÁSAH!", 1200);
-                        }
-                    }
+                    self.resolve_weapon_hit(
+                        player_xz,
+                        player_yaw,
+                        active_slot,
+                        targets,
+                        &mut output,
+                    );
                 }
             }
 

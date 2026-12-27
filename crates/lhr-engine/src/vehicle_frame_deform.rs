@@ -211,7 +211,9 @@ impl<B: VehicleComponentTailBackend + VehicleSourceParametersBackend> VehicleSet
         target: &mut VehicleSetupEnumeration<'_>,
     ) -> Result<(), VehicleInitUnavailable<Self::Error>> {
         self.enumerate_frames(model, pattern, mask, |b, f| {
-            target.visit(b, f).map_err(VehicleInitUnavailable::Effect)
+            b.collect_init_frame(crate::car_actor::CarInitTemporaryKind::SetupFrames, |b| {
+                target.visit(b, f).map_err(VehicleInitUnavailable::Effect)
+            })
         })
         .map(|_| ())
     }

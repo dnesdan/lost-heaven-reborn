@@ -26,6 +26,8 @@ mod car_inspection_resources;
 pub use car_inspection_resources::{CpuInspectionGroup, CpuInspectionMesh};
 #[path = "car_inspection_texture.rs"]
 mod car_inspection_texture;
+#[path = "detector_geometry.rs"]
+mod detector_geometry;
 #[path = "loaded_glass.rs"]
 mod glass;
 #[path = "loaded_lensflare.rs"]
@@ -971,6 +973,14 @@ impl LoadedVisualResources {
     }
     pub fn objects(&self) -> &ObjectResources {
         &self.objects
+    }
+    /// Apply SetTransparency to the live mesh and its LOD dirty bits.
+    pub(crate) fn set_object_transparency(
+        &mut self,
+        key: ObjectResourceKey,
+        alpha: f32,
+    ) -> std::result::Result<(), crate::i3d_object::ObjectLodError> {
+        self.objects.set_object_transparency(key, alpha)
     }
     pub fn has_incomplete_admission(&self) -> bool {
         self.incomplete

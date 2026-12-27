@@ -316,17 +316,20 @@ fn fire_warning_rounds_up_and_avoids_police_story_and_objective() {
     let before = rendered(&tel, None);
     tel.vehicle_fire_warning_ms = Some(2500);
     assert_ne!(before, rendered(&tel, None));
+    let assets = synthetic_hud_assets();
     for &(w, h) in VIEWPORTS {
         let layout = HudLayout::for_telemetry(w, h, &tel);
-        let warning = warning_band(w, h, &layout, &tel);
-        let objective = objective_card_geometry(w, h, &layout, &tel).unwrap();
         let mission = mission_banner_geometry(w, h, &layout, &tel).unwrap();
-        assert!(warning.y >= mission.y + mission.h);
-        assert!(
-            warning.x >= layout.radar_cx + layout.radar_outer_r
-                || warning.y >= layout.radar_cy + layout.radar_outer_r
-        );
-        assert!(warning.x + warning.w <= objective.x || warning.y >= objective.y + objective.h);
-        assert!(warning.y + 34.0 * warning.sc <= h as f32);
+        for font in [None, hud_font(Some(&assets))] {
+            let warning = warning_band(w, h, &layout, &tel, font);
+            let objective = objectives::card_geometry(w, h, &layout, &tel, font).unwrap();
+            assert!(warning.y >= mission.y + mission.h);
+            assert!(
+                warning.x >= layout.radar_cx + layout.radar_outer_r
+                    || warning.y >= layout.radar_cy + layout.radar_outer_r
+            );
+            assert!(warning.x + warning.w <= objective.x || warning.y >= objective.y + objective.h);
+            assert!(warning.y + 34.0 * warning.sc <= h as f32);
+        }
     }
 }

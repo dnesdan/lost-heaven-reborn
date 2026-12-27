@@ -10,7 +10,11 @@ use crate::frame_lookup::{
     FrameLookupBackend, FrameLookupError, FrameView, ModelFrameLookup, SceneRoots,
 };
 use crate::frame_transform::FrameKey;
+use crate::game_definition_tables::GameDefinitionTables;
 use crate::game_loadsave_lifecycle::{FreerideProfile, FreerideState};
+use crate::inventory_system::ItemDef;
+use crate::mission_load_session::garage::GarageOwners;
+use crate::mission_load_session::script_menu::ScriptMenuSession;
 use crate::model_loading::ModelArena;
 use crate::original_program::{
     CProgram, LookupRuntimeBackend, RuntimeBackend, RuntimeError, RuntimeLookupWorld, RuntimeStage,
@@ -52,25 +56,68 @@ pub trait MissionProgramDiagnostic {
 /// Validation is lazy: an instruction that does not read Scene needs no Scene.
 pub struct MissionProgramWorldContext<'a, B, D> {
     arena: &'a mut ModelArena,
+    actor_factory: Option<&'a mut super::ContentMemory>,
     scene: &'a mut FrameReferenceId,
     effects: &'a mut B,
     diagnostic: &'a mut D,
     locales: ProgramWorldLocales,
     vehicle_sectors: Option<&'a mut VehicleSectorStatics>,
     freeride_traffic: Option<FreerideTraffic<'a>>,
+    inventory_definitions: Option<InventoryDefinitions<'a>>,
+}
+
+/// One lazy projection per program pass. Only the immutable item table is
+/// shared. Each instruction borrows the target actor's current slots afresh.
+struct InventoryDefinitions<'a> {
+    tables: &'a GameDefinitionTables,
+    items: std::cell::OnceCell<Option<Vec<ItemDef>>>,
+}
+impl GameDefinitionTables {
+    pub(crate) fn script_inventory_items(&self) -> Option<Vec<ItemDef>> {
+        let count = self.item_count();
+        if count == 0 || self.interrupted() {
+            return None;
+        }
+        (0..count)
+            .map(|index| self.item_def(index).as_ref().map(ItemDef::from))
+            .collect()
+    }
+}
+impl crate::script_lookup::ScriptItemDefinitions for InventoryDefinitions<'_> {
+    fn items(&self) -> Option<&[ItemDef]> {
+        self.items
+            .get_or_init(|| self.tables.script_inventory_items())
+            .as_deref()
+    }
 }
 struct FreerideTraffic<'a> {
-    profile: Option<&'a FreerideProfile>,
+    progress: ScriptProgress<'a>,
     selection: &'a FreerideState,
-    steal_cars: &'a mut u32,
     ratios: &'a mut TrafficGeneratorRatios,
+}
+// A standalone traffic caller may supply its own read-only profile. In a
+// session both opcodes borrow the same mutable progress and profile.
+enum ScriptProgress<'a> {
+    Traffic {
+        profile: Option<&'a FreerideProfile>,
+        steal_cars: &'a mut u32,
+    },
+    Session(GarageOwners<'a>),
 }
 impl FreerideTraffic<'_> {
     fn reborrow(&mut self) -> FreerideTraffic<'_> {
         FreerideTraffic {
-            profile: self.profile,
+            progress: match &mut self.progress {
+                ScriptProgress::Traffic {
+                    profile,
+                    steal_cars,
+                } => ScriptProgress::Traffic {
+                    profile: *profile,
+                    steal_cars,
+                },
+                ScriptProgress::Session(garage) => ScriptProgress::Session(garage.reborrow()),
+            },
             selection: self.selection,
-            steal_cars: self.steal_cars,
             ratios: self.ratios,
         }
     }
@@ -85,13 +132,29 @@ impl<'a, B: RuntimeBackend, D: MissionProgramDiagnostic> MissionProgramWorldCont
     ) -> Self {
         Self {
             arena,
+            actor_factory: None,
             scene,
             effects,
             diagnostic,
             locales,
             vehicle_sectors: None,
             freeride_traffic: None,
+            inventory_definitions: None,
         }
+    }
+    pub(crate) fn with_actor_factory(
+        mut self,
+        factory: Option<&'a mut super::ContentMemory>,
+    ) -> Self {
+        self.actor_factory = factory;
+        self
+    }
+    pub fn with_inventory_definitions(mut self, tables: &'a GameDefinitionTables) -> Self {
+        self.inventory_definitions = Some(InventoryDefinitions {
+            tables,
+            items: std::cell::OnceCell::new(),
+        });
+        self
     }
     pub fn with_vehicle_sectors(mut self, sectors: &'a mut VehicleSectorStatics) -> Self {
         self.vehicle_sectors = Some(sectors);
@@ -108,15 +171,47 @@ impl<'a, B: RuntimeBackend, D: MissionProgramDiagnostic> MissionProgramWorldCont
         ratios: &'a mut TrafficGeneratorRatios,
     ) -> Self {
         self.freeride_traffic = Some(FreerideTraffic {
-            profile,
+            progress: ScriptProgress::Traffic {
+                profile,
+                steal_cars,
+            },
             selection,
-            steal_cars,
+            ratios,
+        });
+        self
+    }
+    pub(crate) fn with_session_progress(
+        mut self,
+        garage: GarageOwners<'a>,
+        selection: &'a FreerideState,
+        ratios: &'a mut TrafficGeneratorRatios,
+    ) -> Self {
+        self.freeride_traffic = Some(FreerideTraffic {
+            progress: ScriptProgress::Session(garage),
+            selection,
             ratios,
         });
         self
     }
     pub fn scene_mut(&mut self) -> &mut FrameReferenceId {
         self.scene
+    }
+    pub(crate) fn script_menu_blocks_actor(&self, actor: ActorReferenceId) -> bool {
+        matches!(self.freeride_traffic.as_ref().map(|t| &t.progress),
+            Some(ScriptProgress::Session(owners)) if owners.menus.blocks_actor(actor))
+    }
+    /// Read the live C_game list again after each actor or nested callback.
+    pub(crate) fn active_script_actor(&self, index: usize) -> Option<ActorReferenceId> {
+        match &self.freeride_traffic.as_ref()?.progress {
+            ScriptProgress::Session(owners) => owners.lists.active_actors().get(index).copied(),
+            ScriptProgress::Traffic { .. } => None,
+        }
+    }
+    fn script_menu(&mut self) -> Option<&mut ScriptMenuSession> {
+        match &mut self.freeride_traffic.as_mut()?.progress {
+            ScriptProgress::Session(owners) => Some(owners.menus),
+            ScriptProgress::Traffic { .. } => None,
+        }
     }
     pub fn effects_mut(&mut self) -> &mut B {
         self.effects
@@ -129,8 +224,11 @@ impl<'a, B: RuntimeBackend, D: MissionProgramDiagnostic> MissionProgramWorldCont
         world: &mut ActorWorld,
         budget: &mut DispatchBudget,
     ) -> Result<(), RuntimeError> {
-        let (effects, mut live) = self.split_world(world);
-        program.call_owned_subroutine(budget, &mut LookupRuntimeBackend::new(effects, &mut live))
+        let (effects, mut live, factory) = self.split_world(world);
+        program.call_owned_subroutine(
+            budget,
+            &mut LookupRuntimeBackend::new(effects, &mut live).with_actor_factory(factory),
+        )
     }
     pub fn call_process(
         &mut self,
@@ -139,11 +237,11 @@ impl<'a, B: RuntimeBackend, D: MissionProgramDiagnostic> MissionProgramWorldCont
         delta: i32,
         budget: &mut DispatchBudget,
     ) -> Result<(), RuntimeError> {
-        let (effects, mut live) = self.split_world(world);
+        let (effects, mut live, factory) = self.split_world(world);
         program.call_owned_process(
             delta,
             budget,
-            &mut LookupRuntimeBackend::new(effects, &mut live),
+            &mut LookupRuntimeBackend::new(effects, &mut live).with_actor_factory(factory),
         )
     }
     /// Compile every Ready entity actor's embedded program that has source
@@ -187,9 +285,7 @@ impl<'a, B: RuntimeBackend, D: MissionProgramDiagnostic> MissionProgramWorldCont
     /// (C_detector.cpp:433ce0-433d00). Like the entity pass, the caller must
     /// run under a Pc24PrecisionState scope so transcendental boundary
     /// admissions can record responsibility. Ready runtimes are left untouched
-    /// and uncounted. The GameInit body beyond the Init prefix,
-    /// GameDone and the collision/use-object owners stay DEFERRED; the tick
-    /// itself runs through [`Self::tick_detector_programs`].
+    /// and uncounted. The tick runs through [`Self::tick_detector_programs`].
     pub fn init_detector_programs(
         &mut self,
         world: &mut ActorWorld,
@@ -231,10 +327,16 @@ impl<'a, B: RuntimeBackend, D: MissionProgramDiagnostic> MissionProgramWorldCont
         let actors: Vec<ActorReferenceId> = world.owned_actor_references().collect();
         let mut stepped = 0usize;
         for actor in actors {
+            if self.script_menu_blocks_actor(actor) {
+                continue;
+            }
             if world.phase(actor) != Ok(ActorPhase::Ready) {
                 continue;
             }
-            if world.entity(actor).is_err() {
+            let Ok(entity) = world.entity(actor) else {
+                continue;
+            };
+            if entity.is_ai_blocked() {
                 continue;
             }
             world
@@ -253,9 +355,8 @@ impl<'a, B: RuntimeBackend, D: MissionProgramDiagnostic> MissionProgramWorldCont
     /// entity pass; non-Ready and non-detector actors do not tick.
     /// Detector-vtable programs run the C_detector::Process dispatch (GAME
     /// RVA 0x33d10) inside CallProcess: PROGRAM_STORAGE parks, INRANGE scans
-    /// the live active actors, and the WAITFORUSE/WAITFORHIT/CREATEDYNCOLL/
-    /// ERASEDYNCOLL arms latch before their unavailable collision/use-object
-    /// owners refuse loudly. Program owners are assigned at actor Init;
+    /// the live active actors, and the session lends its collision and use
+    /// owners to the wait commands. Program owners are assigned at actor Init;
     /// ownerless programs refuse inside dispatch like any worldless execution.
     /// This is the AI tick transport, not a Game tick: no game clock, camera,
     /// input or objectives run here.
@@ -268,15 +369,20 @@ impl<'a, B: RuntimeBackend, D: MissionProgramDiagnostic> MissionProgramWorldCont
         let actors: Vec<ActorReferenceId> = world.owned_actor_references().collect();
         let mut stepped = 0usize;
         for actor in actors {
+            if self.script_menu_blocks_actor(actor) {
+                continue;
+            }
             if world.phase(actor) != Ok(ActorPhase::Ready) {
                 continue;
             }
-            if world.detector(actor).is_err() {
+            // A parked WAITFORHIT owns its registration until Hit. Keep
+            // dispatching PROGRAM_STORAGE and reporting detached programs.
+            if world.detector(actor).is_err() || world.detector_hit_parked(actor) {
                 continue;
             }
             world
                 .with_program_dispatch_lease(actor, ActorProgramKind::Detector, |world, program| {
-                    self.call_process(program, world, delta, budget)
+                    self.tick_detector_actor(actor, program, world, delta, budget)
                 })
                 .map_err(|_| DetectorTickError::Actor(actor))?
                 .map_err(DetectorTickError::Runtime)?;
@@ -284,10 +390,76 @@ impl<'a, B: RuntimeBackend, D: MissionProgramDiagnostic> MissionProgramWorldCont
         }
         Ok(stepped)
     }
+    // C_actor::Tick calls Update on the same actor after AI, even if AI
+    // just armed dynamic collisions (mafia-re 2a0d9f5 game/actors/C_actor.cpp:1093-1108).
+    pub(crate) fn tick_detector_actor(
+        &mut self,
+        actor: ActorReferenceId,
+        program: &mut CProgram,
+        world: &mut ActorWorld,
+        delta: i32,
+        budget: &mut DispatchBudget,
+    ) -> Result<(), RuntimeError> {
+        // AI checks the PC on entry only. Falling off the last command
+        // leaves the detector receptive to events until its next AI call.
+        // Fresh programs have no saved code, so ClearAfterEnd parks the owner.
+        // mafia-re 2a0d9f5 game/actors/C_detector.cpp:163-168,
+        // game/mission/C_program.cpp:2768-2795.
+        if program.runtime().is_some_and(|runtime| {
+            runtime.stage == RuntimeStage::Ready
+                && runtime.fields.program_counter() as usize >= runtime.instructions.active().len()
+        }) {
+            if let Some(owner) = program.owner() {
+                program.with_detector_update(|| {
+                    world
+                        .set_actor_act_state(
+                            owner,
+                            crate::actor_world::ACTSTATE_NONE,
+                            self.effects.game_act_state_changed(),
+                        )
+                        .map(|_| ())
+                        .map_err(|error| RuntimeError::Effect(format!("detector end: {error:?}")))
+                })?;
+            }
+        } else {
+            self.call_process(program, world, delta, budget)?;
+        }
+        self.finish_detector_update(actor, program, world)
+    }
+
+    pub(crate) fn finish_detector_update(
+        &mut self,
+        actor: ActorReferenceId,
+        program: &mut CProgram,
+        world: &mut ActorWorld,
+    ) -> Result<(), RuntimeError> {
+        if program.script_menu_ticket().is_some() {
+            return Ok(());
+        }
+        if world
+            .detector(actor)
+            .is_ok_and(|d| d.dyn_colls && d.collision_count() != 0)
+        {
+            program.with_detector_update(|| {
+                let game = self
+                    .effects
+                    .game_collision()
+                    .ok_or(RuntimeError::Lookup(LookupError::UnsupportedWorldBackend))?;
+                world
+                    .detector_update(self.arena, game, actor)
+                    .map_err(RuntimeError::Effect)
+            })?;
+        }
+        Ok(())
+    }
     fn split_world<'b>(
         &'b mut self,
         world: &'b mut ActorWorld,
-    ) -> (&'b mut B, MissionLookupWorld<'b, D>) {
+    ) -> (
+        &'b mut B,
+        MissionLookupWorld<'b, D>,
+        Option<&'b mut super::ContentMemory>,
+    ) {
         (
             &mut *self.effects,
             MissionLookupWorld {
@@ -296,12 +468,14 @@ impl<'a, B: RuntimeBackend, D: MissionProgramDiagnostic> MissionProgramWorldCont
                 scene: &mut *self.scene,
                 diagnostic: &mut *self.diagnostic,
                 locales: self.locales,
+                inventory_definitions: self.inventory_definitions.as_ref(),
                 vehicle_sectors: self.vehicle_sectors.as_deref_mut(),
                 freeride_traffic: self
                     .freeride_traffic
                     .as_mut()
                     .map(FreerideTraffic::reborrow),
             },
+            self.actor_factory.as_deref_mut(),
         )
     }
 }
@@ -331,6 +505,7 @@ pub trait GameGlobalProgramWorldRunner<B: RuntimeBackend, D: MissionProgramDiagn
 
 struct MissionLookupWorld<'a, D> {
     world: &'a mut ActorWorld,
+    inventory_definitions: Option<&'a InventoryDefinitions<'a>>,
     arena: &'a mut ModelArena,
     scene: &'a mut FrameReferenceId,
     diagnostic: &'a mut D,
@@ -339,6 +514,15 @@ struct MissionLookupWorld<'a, D> {
     freeride_traffic: Option<FreerideTraffic<'a>>,
 }
 impl<D> MissionLookupWorld<'_, D> {
+    // Both the manager and the detector borrow the same C_game lists.
+    // ActorSource::Active is C_mission's separate, kept-active membership.
+    fn game_active_actors(&self) -> Result<&[ActorReferenceId], LookupError> {
+        match self.freeride_traffic.as_ref().map(|t| &t.progress) {
+            Some(ScriptProgress::Session(owners)) => Ok(owners.lists.active_actors()),
+            _ => Err(LookupError::UnsupportedWorldBackend),
+        }
+    }
+
     fn active_scene(&self) -> Result<&SceneFrameOwner, LookupError> {
         let reference = *self.scene;
         let key = FrameKey(reference.identity());
@@ -432,19 +616,36 @@ impl<D> LookupWorldBackend for MissionLookupWorld<'_, D> {
             .map(|_| ())
             .map_err(|error| LookupError::Backend(format!("{error:?}")))
     }
-    fn human_add_weapon(
+    fn is_human(&self, actor: ActorReferenceId) -> Result<bool, LookupError> {
+        use crate::human_actor::{ACTOR_ENTITY, ACTOR_PLAYER};
+        self.world
+            .actor_type_word(actor)
+            .map(|kind| matches!(kind, ACTOR_PLAYER | ACTOR_ENTITY))
+            .map_err(|error| match error {
+                crate::actor_world::ActorWorldError::StaleActor(id) => LookupError::StaleActor(id),
+                other => LookupError::Backend(format!("{other:?}")),
+            })
+    }
+    fn human_inventory(
         &mut self,
         actor: ActorReferenceId,
-        id: u16,
-        loaded: i32,
-        spare: i32,
-    ) -> Result<(), LookupError> {
-        match self.world.human_add_weapon(actor, id, loaded, spare) {
-            // The native type gate breaks silently; only real host defects
-            // (stale actors and below) propagate.
-            Err(crate::actor_world::ActorWorldError::NotHuman) => Ok(()),
-            result => result.map_err(|error| LookupError::Backend(format!("{error:?}"))),
-        }
+    ) -> Result<Option<crate::script_lookup::ScriptHumanInventory<'_>>, LookupError> {
+        let human = self
+            .world
+            .script_inventory_owner(actor)
+            .map_err(|error| match error {
+                crate::actor_world::ActorWorldError::StaleActor(id) => LookupError::StaleActor(id),
+                other => LookupError::Backend(format!("{other:?}")),
+            })?;
+        Ok(
+            human.map(|human| crate::script_lookup::ScriptHumanInventory {
+                holster_requires_carry_drop: human.holster_requires_carry_drop(),
+                inventory: human.inventory_mut(),
+                definitions: self
+                    .inventory_definitions
+                    .map(|table| table as &dyn crate::script_lookup::ScriptItemDefinitions),
+            }),
+        )
     }
     fn detector_signal(&self, actor: ActorReferenceId) -> Result<Option<bool>, LookupError> {
         match self.world.detector_signal(actor) {
@@ -475,10 +676,11 @@ impl<D> LookupWorldBackend for MissionLookupWorld<'_, D> {
             .detector_human_types(actor)
             .map_err(|error| LookupError::Backend(format!("{error:?}")))
     }
-    fn active_actors(&self) -> Result<&[Option<ActorReferenceId>], LookupError> {
-        // The native C_detector::Process scan vector
-        // (`act_mission->game->active_actors`, C_detector.cpp:212).
-        Ok(self.world.source(ActorSource::Active))
+    fn active_actor_count(&self) -> Result<usize, LookupError> {
+        Ok(self.game_active_actors()?.len())
+    }
+    fn active_actor_at(&self, index: usize) -> Result<Option<ActorReferenceId>, LookupError> {
+        Ok(self.game_active_actors()?.get(index).copied())
     }
     fn detector_inrange_candidate(
         &self,
@@ -505,24 +707,58 @@ impl<D> LookupWorldBackend for MissionLookupWorld<'_, D> {
             .set_detector_collision_flags(actor, flags)
             .map_err(|error| LookupError::Backend(format!("{error:?}")))
     }
-    // Host empty-registry driver for C_detector::EraseColls (mafia-re
-    // game/actors/C_detector.cpp:146-166, GAME 0x433ae0): the live world
-    // holds no colls/matrices/num storage yet, so the native loop over
-    // num_colls == 0 is a no-op and the null-array deletes are safe. Validate
-    // the live detector owner, then succeed vacuously without inventing a
-    // registry. CreateColls (STUB GAME 0x4330b0) and CreateUO (STUB GAME
-    // 0x433b80) keep the trait default refusal, so WAITFORHIT, CREATEDYNCOLL
-    // and WAITFORUSE still stop loudly there; ERASEDYNCOLL now advances.
-    fn detector_erase_colls(&mut self, actor: ActorReferenceId) -> Result<(), LookupError> {
+    fn detector_erase_colls(
+        &mut self,
+        actor: ActorReferenceId,
+        game: Option<&mut crate::game_collision::GameCollision>,
+    ) -> Result<(), LookupError> {
         self.world
-            .detector_collision_flags(actor)
-            .map(|_| ())
-            .map_err(|error| LookupError::Backend(format!("{error:?}")))
+            .detector_erase_colls(actor, game)
+            .map_err(LookupError::Backend)
     }
-    // detector_create_colls and detector_create_use_object keep the trait
-    // default refusal (UnsupportedWorldBackend): the dynamic-collision
-    // registry and the using-object registry have no owner yet, so the
-    // WAITFORHIT, CREATEDYNCOLL and WAITFORUSE arms stop loudly there.
+    fn detector_create_colls(
+        &mut self,
+        actor: ActorReferenceId,
+        dynamic: bool,
+        game: Option<&mut crate::game_collision::GameCollision>,
+    ) -> Result<(), LookupError> {
+        self.world
+            .detector_create_colls(
+                self.arena,
+                game.ok_or(LookupError::UnsupportedWorldBackend)?,
+                actor,
+                dynamic,
+            )
+            .map_err(LookupError::Backend)
+    }
+    fn has_event_program_type(&self, actor: ActorReferenceId) -> Result<bool, LookupError> {
+        use crate::actor_world::ActorVtable;
+        let actor = self
+            .world
+            .state(actor)
+            .map_err(|e| LookupError::Backend(format!("{e:?}")))?;
+        Ok(matches!(
+            actor.vtable,
+            ActorVtable::Detector | ActorVtable::Entity
+        ))
+    }
+    fn force_human_fall(&mut self, actor: ActorReferenceId) -> Result<(), LookupError> {
+        use crate::actor_world::ActorVtable;
+        let kind = self
+            .world
+            .state(actor)
+            .map_err(|e| LookupError::Backend(format!("{e:?}")))?
+            .vtable;
+        if matches!(kind, ActorVtable::Player | ActorVtable::Entity) {
+            // mafia-re 2a0d9f5 game/mission/C_program.cpp:6031-6037.
+            self.world
+                .human_mut(actor)
+                .map_err(|e| LookupError::Backend(format!("{e:?}")))?
+                .runtime
+                .fall += 0.1_f32;
+        }
+        Ok(())
+    }
     fn set_program_event(
         &mut self,
         actor: ActorReferenceId,
@@ -538,6 +774,15 @@ impl<D> LookupWorldBackend for MissionLookupWorld<'_, D> {
             .actor_dead(actor)
             .map_err(|error| LookupError::Backend(format!("{error:?}")))
     }
+    fn frame_world_direction(&mut self, frame: FrameReferenceId) -> Result<[f32; 3], LookupError> {
+        let key = FrameKey(frame.identity());
+        if self.arena.lookup_reference(key) != frame {
+            return Err(crate::frame_lookup::FrameLookupError::StaleFrame(frame).into());
+        }
+        self.arena.frame_world_direction(key).map_err(|error| {
+            LookupError::Backend(format!("program frame world direction: {error:?}"))
+        })
+    }
     fn frame_world_position(&mut self, frame: FrameReferenceId) -> Result<[f32; 3], LookupError> {
         let key = FrameKey(frame.identity());
         if self.arena.lookup_reference(key) != frame {
@@ -551,13 +796,8 @@ impl<D> LookupWorldBackend for MissionLookupWorld<'_, D> {
             .try_transform_point([0.0; 3])
             .map_err(|error| LookupError::Backend(format!("program frame world pos: {error:?}")))
     }
-    // Original CMD_FRM_SETON frame switch (mafia-re
-    // game/mission/C_program.cpp:3134): the core arena on/off store over
-    // the live frame. Sound frames take the deferred device switch with
-    // no arena store, matching the native break; every other kind stores
-    // through the evidenced SetOn owner. Chase-camera, placement,
-    // projector and shadow side effects stay deferred (reported, never
-    // applied), mirroring the outcome contract.
+    // mafia-re 2a0d9f5 game/mission/C_program.cpp:3334-3387. Sound takes
+    // the two-argument device switch and exits before game-side effects.
     fn set_frame_on(
         &mut self,
         frame: FrameReferenceId,
@@ -573,14 +813,20 @@ impl<D> LookupWorldBackend for MissionLookupWorld<'_, D> {
             .map(|state| state.kind)
             .map_err(|error| LookupError::Backend(format!("program frame switch: {error:?}")))?;
         if kind == crate::frame_transform::FrameKind::Sound {
+            self.arena
+                .set_script_sound_playback(key, on)
+                .map_err(|why| LookupError::Backend(format!("FRM_SETON: {why}")))?;
             return Ok(crate::script_lookup::FrameSetOnOutcome {
-                core_applied: false,
-                device_effects_deferred: true,
+                core_applied: true,
+                device_effects_deferred: false,
             });
         }
-        self.arena
-            .set_frame_on(key, u32::from(on))
-            .map_err(|error| LookupError::Backend(format!("program frame switch: {error:?}")))?;
+        if kind == crate::frame_transform::FrameKind::Light {
+            self.arena.set_light_on(key, on)
+        } else {
+            self.arena.set_frame_on(key, u32::from(on))
+        }
+        .map_err(|error| LookupError::Backend(format!("program frame switch: {error:?}")))?;
         Ok(crate::script_lookup::FrameSetOnOutcome {
             core_applied: true,
             device_effects_deferred: true,
@@ -593,6 +839,35 @@ impl<D> LookupWorldBackend for MissionLookupWorld<'_, D> {
         self.world
             .human_car(actor)
             .map_err(|error| LookupError::Backend(format!("{error:?}")))
+    }
+    fn stealing_car(
+        &self,
+        player: ActorReferenceId,
+    ) -> Result<Option<ActorReferenceId>, LookupError> {
+        self.world
+            .human(player)
+            .map(|human| human.runtime.stealing_car)
+            .map_err(|error| match error {
+                crate::actor_world::ActorWorldError::StaleActor(id) => LookupError::StaleActor(id),
+                other => LookupError::Backend(format!("IFPLAYERSTEALCAR: {other:?}")),
+            })
+    }
+    fn entity_comparison_owner(
+        &self,
+        actor: ActorReferenceId,
+    ) -> Result<Option<ActorReferenceId>, LookupError> {
+        // Game.exe RVA 0x120456. The car is suppressed while the signed
+        // car_action_time is nonnegative. Offsets relative to the human:
+        // mafia-re 2a0d9f5 game/actors/C_human.h:744,764.
+        let error = |e| LookupError::Backend(format!("COMPAREOWNERWITH: {e:?}"));
+        let human = self.world.human(actor).map_err(error)?;
+        let Some(car) = human.car() else {
+            return Ok(None);
+        };
+        let car_type = self.world.actor_type_word(car).map_err(error)?;
+        let entering =
+            car_type == crate::human_actor::ACTOR_CAR && human.runtime.car_action_time >= 0;
+        Ok((!entering).then_some(car))
     }
     fn human_property(
         &self,
@@ -628,6 +903,29 @@ impl<D> LookupWorldBackend for MissionLookupWorld<'_, D> {
             .car_speed(actor)
             .map_err(|error| LookupError::Backend(format!("{error:?}")))
     }
+    fn car_energy(&mut self, actor: ActorReferenceId) -> Result<Option<f32>, LookupError> {
+        let error = |e| match e {
+            crate::actor_world::ActorWorldError::StaleActor(id) => LookupError::StaleActor(id),
+            other => LookupError::Backend(format!("GETCARDAMAGE: {other:?}")),
+        };
+        if self.world.actor_type_word(actor).map_err(error)? != crate::human_actor::ACTOR_CAR {
+            return Ok(None);
+        }
+        let dead = self.world.actor_dead(actor).map_err(error)?;
+        let (car, services) = self.world.car_and_services_mut(actor).map_err(error)?;
+        car.show_car_energy(services, dead)
+            .map(Some)
+            .map_err(LookupError::Backend)
+    }
+    fn is_car(&self, actor: ActorReferenceId) -> Result<bool, LookupError> {
+        self.world
+            .actor_type_word(actor)
+            .map(|kind| kind == crate::human_actor::ACTOR_CAR)
+            .map_err(|error| match error {
+                crate::actor_world::ActorWorldError::StaleActor(id) => LookupError::StaleActor(id),
+                other => LookupError::Backend(format!("{other:?}")),
+            })
+    }
     fn is_car_usable(&self, actor: ActorReferenceId) -> Result<Option<bool>, LookupError> {
         self.world
             .is_car_usable(actor)
@@ -647,11 +945,6 @@ impl<D> LookupWorldBackend for MissionLookupWorld<'_, D> {
             .force_stop_car(actor)
             .map_err(|error| LookupError::Backend(format!("{error:?}")))
     }
-    fn set_player_controls_locked(&mut self, locked: bool) -> Result<(), LookupError> {
-        self.world
-            .set_player_controls_locked(locked)
-            .map_err(|error| LookupError::Backend(format!("{error:?}")))
-    }
     fn set_door_locked(
         &mut self,
         actor: ActorReferenceId,
@@ -661,34 +954,6 @@ impl<D> LookupWorldBackend for MissionLookupWorld<'_, D> {
             Ok(()) | Err(crate::actor_world::ActorWorldError::NotDoor) => Ok(()),
             Err(error) => Err(LookupError::Backend(format!("{error:?}"))),
         }
-    }
-    fn set_door_enable_using(
-        &mut self,
-        actor: ActorReferenceId,
-        enabled: bool,
-    ) -> Result<(), LookupError> {
-        match self.world.set_door_enable_using(actor, enabled) {
-            Ok(()) | Err(crate::actor_world::ActorWorldError::NotDoor) => Ok(()),
-            Err(error) => Err(LookupError::Backend(format!("{error:?}"))),
-        }
-    }
-    fn human_is_weapon(
-        &self,
-        actor: ActorReferenceId,
-        weapon_id: u16,
-    ) -> Result<Option<bool>, LookupError> {
-        self.world
-            .human_is_weapon(actor, weapon_id)
-            .map_err(|error| LookupError::Backend(format!("{error:?}")))
-    }
-    fn human_can_add_weapon(
-        &self,
-        actor: ActorReferenceId,
-        weapon_id: u16,
-    ) -> Result<Option<bool>, LookupError> {
-        self.world
-            .human_can_add_weapon(actor, weapon_id)
-            .map_err(|error| LookupError::Backend(format!("{error:?}")))
     }
     fn set_actor_placement(
         &mut self,
@@ -732,61 +997,147 @@ impl<D> LookupWorldBackend for MissionLookupWorld<'_, D> {
         child: FrameReferenceId,
         parent: Option<FrameReferenceId>,
     ) -> Result<(), LookupError> {
-        let child_key = FrameKey(child.identity());
-        if self.arena.lookup_reference(child_key) != child {
-            return Ok(());
-        }
+        // mafia-re 2a0d9f5 game/mission/C_program.cpp:3438-3451.
+        // LinkTo keeps the world matrix. Only the no-parent form then
+        // assigns a sector by world position. The graph rejects cycles.
+        let frame_error = |why| LookupError::Backend(format!("FRM_LINKTO: {why}"));
+        let link_error = |error| LookupError::Backend(format!("FRM_LINKTO: {error:?}"));
+        let child_key =
+            crate::actor_world::live_frame_key(self.arena, child).map_err(frame_error)?;
         let parent_key = match parent {
-            Some(p) => {
-                let key = FrameKey(p.identity());
-                if self.arena.lookup_reference(key) != p {
-                    return Ok(());
-                }
-                Some(key)
-            }
-            None => {
-                let Ok(scene) = self.active_scene() else {
-                    return Ok(());
-                };
-                let Some(primary_sector) = scene.sectors.first() else {
-                    return Ok(());
-                };
-                Some(primary_sector.frame())
-            }
+            Some(p) => crate::actor_world::live_frame_key(self.arena, p).map_err(frame_error)?,
+            None => self
+                .arena
+                .scene_primary_sector(self.active_scene()?.key)
+                .map_err(link_error)?
+                .frame(),
         };
-        let _ = self.arena.link_frame_to_safe(child_key, parent_key);
+        self.arena
+            .link_frame(
+                child_key,
+                Some(parent_key),
+                crate::frame_transform::I3DLINK_UPDMATRIX,
+            )
+            .map_err(link_error)?;
+        if parent.is_none() {
+            let scene = self.active_scene()?.key;
+            self.arena
+                .scene_set_frame_sector(scene, child_key)
+                .map_err(link_error)?;
+        }
         Ok(())
     }
     fn stop_model_anim(&mut self, frame: FrameReferenceId) -> Result<(), LookupError> {
-        let key = FrameKey(frame.identity());
-        if self.arena.lookup_reference(key) != frame {
-            return Ok(());
-        }
+        let key = crate::actor_world::live_frame_key(self.arena, frame)
+            .map_err(|why| LookupError::Backend(format!("MODEL_STOPANIM: {why}")))?;
         if self
             .arena
             .state(key)
-            .is_ok_and(|state| state.kind == crate::frame_transform::FrameKind::Model)
+            .map_err(|error| LookupError::Backend(format!("MODEL_STOPANIM: {error:?}")))?
+            .kind
+            == crate::frame_transform::FrameKind::Model
         {
-            let _ = self
-                .arena
-                .stop_original_model_animation(crate::model_loading::ModelKey(key), 0);
+            self.arena
+                .stop_original_model_animation(crate::model_loading::ModelKey(key), 0)
+                .map_err(|error| LookupError::Backend(format!("MODEL_STOPANIM: {error:?}")))?;
         }
         Ok(())
     }
 }
 impl<D: MissionProgramDiagnostic> RuntimeLookupWorld for MissionLookupWorld<'_, D> {
+    fn show_mission_failure(&mut self, text_id: i32) -> Result<(), String> {
+        let Some(ScriptProgress::Session(owners)) =
+            self.freeride_traffic.as_mut().map(|t| &mut t.progress)
+        else {
+            return Err("mission failure menu owner unavailable".into());
+        };
+        owners.menus.game_failed(text_id)
+    }
+
+    fn script_gun_shop(
+        &mut self,
+        call: &crate::original_program::ScriptGunShopCall,
+    ) -> Result<crate::original_program::GunShopStatus, RuntimeError> {
+        let Some(ScriptProgress::Session(owners)) =
+            self.freeride_traffic.as_mut().map(|t| &mut t.progress)
+        else {
+            return Err(RuntimeError::Domain("mission gun shop owner unavailable"));
+        };
+        owners.menus.gun_shop(
+            self.world,
+            self.inventory_definitions
+                .map(|defs| defs as &dyn crate::script_lookup::ScriptItemDefinitions),
+            call,
+        )
+    }
+
+    fn script_garage(
+        &mut self,
+        command: crate::original_program::ScriptGarageCommand,
+    ) -> Result<crate::original_program::ScriptGarageResult, RuntimeError> {
+        let Some(ScriptProgress::Session(garage)) =
+            self.freeride_traffic.as_mut().map(|t| &mut t.progress)
+        else {
+            return Err(RuntimeError::Domain("mission garage owner unavailable"));
+        };
+        garage.execute(self.world, self.arena, *self.scene, command)
+    }
+
+    fn scene_object_owners(
+        &mut self,
+    ) -> Result<crate::original_program::ScriptObjectWorld<'_>, String> {
+        let lists = match self
+            .freeride_traffic
+            .as_mut()
+            .map(|traffic| &mut traffic.progress)
+        {
+            Some(ScriptProgress::Session(garage)) => Some(&mut *garage.lists),
+            _ => None,
+        };
+        Ok(crate::original_program::ScriptObjectWorld {
+            view: crate::original_program::ScriptPresentationWorld {
+                actors: self.world,
+                arena: self.arena,
+                scene: *self.scene,
+            },
+            lists,
+            factory: None,
+        })
+    }
+
+    fn presentation_owners(
+        &mut self,
+    ) -> Result<crate::original_program::ScriptPresentationWorld<'_>, String> {
+        Ok(crate::original_program::ScriptPresentationWorld {
+            actors: self.world,
+            arena: self.arena,
+            scene: *self.scene,
+        })
+    }
+
+    fn mission_actor_owners(&mut self) -> Result<(&mut ActorWorld, &mut ModelArena), String> {
+        Ok((self.world, self.arena))
+    }
     fn freeride_traffic_setup(&mut self) -> Result<(), RuntimeError> {
         let traffic = self.freeride_traffic.as_mut().ok_or(RuntimeError::Domain(
             "freeride traffic setup owner unavailable",
         ))?;
-        let profile = traffic
-            .profile
-            .ok_or(RuntimeError::Domain("freeride traffic profile unavailable"))?;
+        let (profile, steal_cars) = match &mut traffic.progress {
+            ScriptProgress::Traffic {
+                profile,
+                steal_cars,
+            } => (*profile, &mut **steal_cars),
+            ScriptProgress::Session(garage) => {
+                (garage.profile.as_deref(), &mut garage.progress.steal_cars)
+            }
+        };
+        let profile =
+            profile.ok_or(RuntimeError::Domain("freeride traffic profile unavailable"))?;
         profile.freeride_setup_from_script(
             traffic.selection,
             self.world.traffic_tuning_mut(),
             traffic.ratios,
-            traffic.steal_cars,
+            steal_cars,
         );
         Ok(())
     }
@@ -843,6 +1194,10 @@ impl MissionContentOwner {
     /// Run one already-initialized source-owned program by index against the
     /// live world through the caller's context. Program owners ride the
     /// existing Init-time assignment; scheduling state stays with the caller.
+    pub(crate) fn program_mut(&mut self, index: usize) -> Option<&mut CProgram> {
+        self.programs.get_mut(index)
+    }
+
     pub fn process_program_in_world<B: RuntimeBackend, D: MissionProgramDiagnostic>(
         &mut self,
         index: usize,
@@ -859,8 +1214,14 @@ impl MissionContentOwner {
             .programs
             .get_mut(index)
             .ok_or(MissionGlobalProgramError::MissingCurrentProgram(index))?;
-        context
-            .call_process(program, &mut self.actors.world, delta, budget)
+        let (effects, mut live, _) = context.split_world(&mut self.actors.world);
+        program
+            .call_owned_process(
+                delta,
+                budget,
+                &mut LookupRuntimeBackend::new(effects, &mut live)
+                    .with_actor_factory(Some(&mut self.memory)),
+            )
             .map_err(MissionGlobalProgramError::Runtime)
     }
     pub fn global_program_run_in_world<B, D, G>(
@@ -875,11 +1236,33 @@ impl MissionContentOwner {
         D: MissionProgramDiagnostic,
         G: GameGlobalProgramWorldRunner<B, D>,
     {
-        let outcome = self.select_global_program(name, game, budget, context)?;
-        let NamedGlobalProgramOutcome::MissionHandled { mut index } = outcome else {
-            return Ok(outcome);
+        let resume = context
+            .script_menu()
+            .map(|menus| menus.resume_global(name))
+            .transpose()?
+            .flatten();
+        let (mut index, mut callers) = if let Some(resume) = resume {
+            self.available()
+                .map_err(NamedGlobalProgramError::SourceUnavailable)?;
+            // Like a global return, match by invocation identity if the
+            // collection changed order while the menu owned control.
+            let waiting = |p: &CProgram| p.script_menu_ticket() == Some(&resume.ticket);
+            let index = if self.programs.get(resume.index).is_some_and(waiting) {
+                resume.index
+            } else {
+                self.programs
+                    .iter()
+                    .position(waiting)
+                    .ok_or(NamedGlobalProgramError::SuspendedCallerUnavailable)?
+            };
+            (index, resume.callers)
+        } else {
+            let outcome = self.select_global_program(name, game, budget, context)?;
+            let NamedGlobalProgramOutcome::MissionHandled { index } = outcome else {
+                return Ok(outcome);
+            };
+            (index, Vec::new())
         };
-        let mut callers = Vec::new();
         let mut returning = None;
         loop {
             let program = self
@@ -887,15 +1270,24 @@ impl MissionContentOwner {
                 .get_mut(index)
                 .ok_or(NamedGlobalProgramError::MissingCurrentProgram(index))?;
             let call = {
-                let (effects, mut live) = context.split_world(&mut self.actors.world);
+                let (effects, mut live, _) = context.split_world(&mut self.actors.world);
                 program
                     .run_mission_subroutine(
                         returning.take(),
                         budget,
-                        &mut LookupRuntimeBackend::new(effects, &mut live),
+                        &mut LookupRuntimeBackend::new(effects, &mut live)
+                            .with_actor_factory(Some(&mut self.memory)),
                     )
                     .map_err(|error| NamedGlobalProgramError::Runtime { index, error })?
             };
+            if let Some(ticket) = program.script_menu_ticket() {
+                let root = callers.first().map_or(index, |(caller, _)| *caller);
+                context
+                    .script_menu()
+                    .ok_or(NamedGlobalProgramError::SuspendedCallerUnavailable)?
+                    .suspend_global(name, index, callers, ticket, budget.remaining())?;
+                return Ok(NamedGlobalProgramOutcome::MissionHandled { index: root });
+            }
             if let Some(call) = call {
                 callers.push((index, call.caller));
                 if let NamedGlobalProgramOutcome::MissionHandled { index: callee } =

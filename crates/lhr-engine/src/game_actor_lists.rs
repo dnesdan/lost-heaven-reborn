@@ -86,6 +86,7 @@ pub struct GameActorLists {
     pub inactive_actors: Vec<ActorReferenceId>,
     pub dead_humans: Vec<ActorReferenceId>,
     act_state_changed: bool,
+    mission_actors_initialized: bool,
 }
 
 impl GameActorLists {
@@ -99,6 +100,16 @@ impl GameActorLists {
         self.inactive_actors.clear();
         self.dead_humans.clear();
         self.act_state_changed = false;
+        self.mission_actors_initialized = false;
+    }
+
+    /// A host can enter gameplay directly after Open. An initialized list
+    /// stays authoritative even if ChangeActState has removed its last actor.
+    pub(crate) fn needs_mission_init(&self) -> bool {
+        !self.mission_actors_initialized
+            && self.active_actors.is_empty()
+            && self.inactive_actors.is_empty()
+            && self.dead_humans.is_empty()
     }
 
     /// Marks `act_state_changed = true`, as `C_actor::SetActState` does.
@@ -122,6 +133,7 @@ impl GameActorLists {
         for &actor in mission_actors.iter().rev() {
             self.active_actors.push(actor);
         }
+        self.mission_actors_initialized = true;
     }
 
     /// Full `InitStep::ActorLists` body (`game.cpp:589-595`): rebuilds the

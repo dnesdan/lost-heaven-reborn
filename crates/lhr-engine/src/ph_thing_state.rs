@@ -30,9 +30,8 @@
 //!
 //! The state is built from the actor's untouched allocation bytes (the
 //! storage adapter below reads the members this module models at their PC
-//! offsets, once), then the constructor's stores. Members no ported function
-//! reads or writes (`test_all_points`, `contact_mask`, `contact_dist`,
-//! `hit_point`, `surr_acts`' contents) are not represented.
+//! offsets, once), then the constructor's stores. The live actor world
+//! resolves the scoped references in each body's surrounding actors.
 #![forbid(unsafe_code)]
 
 use crate::game_collision::{DynamicCollisionKey, DynamicCollisionObject};
@@ -102,13 +101,23 @@ pub enum SphereRadiusArm {
     Sqrt,
 }
 
+/// A live contact in C_PhThing::surr_acts, shared by scene and temporary
+/// boxes (mafia-re 2a0d9f5 game/actors/C_PhThings.h:222).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SurroundingActor {
+    pub(crate) actor: crate::script_scheduler::ActorReferenceId,
+    pub(crate) position: [f32; 3],
+    pub(crate) remaining_ms: i32,
+}
+
 /// The physical thing's members (mafia-re c894500
 /// game/actors/C_PhThings.h:123-222 names and offsets).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PhThingState {
     /// +0x70, `PHTHING_*`; 0 from the constructor.
     pub thing_type: u32,
-    /// +0x75.
+    /// +0x74 and +0x75.
+    pub test_all_points: u8,
     pub wake_resets_rest: u8,
     /// +0x76 and +0x78.
     pub has_center_offset: u8,
@@ -147,14 +156,18 @@ pub struct PhThingState {
     pub rolling_friction: f32,
     /// +0x268.
     pub box_points: [[f32; 3]; PHTHING_BOX_POINTS],
-    /// +0x314, +0x318.
+    /// +0x310, +0x314, +0x318, +0x324.
+    pub contact_mask: u16,
     pub spring_force: f32,
     pub contact_pos: [f32; 3],
+    pub contact_dist: f32,
     /// +0x32c .. +0x338.
     pub rest_time: f32,
     pub rest_limit: f32,
     pub time_scale: f32,
     pub sound: PhThingSound,
+    /// +0x33c.
+    pub hit_point: [f32; 3],
     /// +0x348, +0x34c: indices, -1 for none.
     pub hit_sound: i32,
     pub material: i32,
@@ -164,6 +177,7 @@ pub struct PhThingState {
     pub hit_impulse: f32,
     pub hit_sound_time: u32,
     pub hit_sound_restart: u8,
+    pub(crate) surrounding: Vec<SurroundingActor>,
 }
 
 /// Reads of the untouched allocation (the storage adapter).
@@ -286,6 +300,7 @@ impl PhThingState {
         };
         Self {
             thing_type: 0,
+            test_all_points: allocation[0x74],
             wake_resets_rest: allocation[0x75],
             has_center_offset: 0,
             center_offset: [0.0; 3],
@@ -316,12 +331,15 @@ impl PhThingState {
             radius: 0.0,
             rolling_friction: a.float(0x264),
             box_points: std::array::from_fn(|i| a.vector(0x268 + 12 * i)),
+            contact_mask: a.half(0x310),
             spring_force: a.float(0x314),
             contact_pos: a.vector(0x318),
+            contact_dist: a.float(0x324),
             rest_time: a.float(0x32c),
             rest_limit: a.float(0x330),
             time_scale: a.float(0x334),
             sound,
+            hit_point: a.vector(0x33c),
             hit_sound: -1,
             material: -1,
             contact_materials: std::array::from_fn(|i| a.half(0x350 + 2 * i)),
@@ -329,6 +347,7 @@ impl PhThingState {
             hit_impulse: a.float(0x370),
             hit_sound_time: a.word(0x374),
             hit_sound_restart: 1,
+            surrounding: Vec::new(),
         }
     }
 
@@ -339,6 +358,14 @@ impl PhThingState {
     /// the third row (the actor's `dir`). A matrix outside the inverse's
     /// host domain refuses before any store.
     pub fn take_world_matrix(&mut self, world: SMatrix) -> Result<[f32; 3], String> {
+        self.refresh_box_matrices(world)?;
+        let row = |i: usize| -> [f32; 3] { world.elements[4 * i..4 * i + 3].try_into().unwrap() };
+        self.dir_x = row(0);
+        self.dir_y = row(1);
+        Ok(row(2))
+    }
+
+    pub(crate) fn refresh_box_matrices(&mut self, world: SMatrix) -> Result<(), String> {
         let (inverse, _) = world
             .inverse()
             .map_err(|_| "C_PhThing matrix Invert outside the host numeric domain".to_string())?;
@@ -348,10 +375,7 @@ impl PhThingState {
         self.rot_matrix.elements[12..15].fill(0.0);
         self.inv_rot_matrix = inverse;
         self.inv_rot_matrix.elements[12..15].fill(0.0);
-        let row = |i: usize| -> [f32; 3] { world.elements[4 * i..4 * i + 3].try_into().unwrap() };
-        self.dir_x = row(0);
-        self.dir_y = row(1);
-        Ok(row(2))
+        Ok(())
     }
 
     /// GAME 0x45ed30 `C_PhThing::InitWheel`, in binary order: weight,

@@ -44,12 +44,14 @@ impl<B: CarGameInitResourceBackend> GameInit<'_, B> {
         if self.read(vehicle + 0xc68)? & 0x1000 != 0 {
             self.resource_position_light(index, 12, kind, requests)?;
         } else {
-            // Original 4d9d18/4da533 disables record+8 here, including when
-            // the preceding branch enabled it; it does not select record+12.
+            // PC Game 0x4d9d18/0x4da533 disables +8 again. MAIN alone
+            // branches from 0x4db884 to 0x4dc0f3 and disables +12, leaving
+            // the projected visual in place even during a recording.
             let record = self.resource_light_record(index)?;
-            let light = self.read(record + 8)?;
-            if light != 0 && !self.resource_shared_light_on(index)? {
-                self.resource_virtual(light, 0x24, &[0])?;
+            if self.read(record + 8)? != 0 && !self.resource_shared_light_on(index)? {
+                let record = self.resource_light_record(index)?;
+                let target = self.read(record + if kind == 7 { 12 } else { 8 })?;
+                self.resource_virtual(target, 0x24, &[0])?;
             }
         }
         Ok(())
@@ -96,6 +98,17 @@ impl<B: CarGameInitResourceBackend> GameInit<'_, B> {
             let flags = self.read(target + 0xac)?;
             self.put(target + 0xac, (flags & 0xffff_fedf) | 0x4000_0000)?;
         }
+        // The shared MAIN light takes its position from the shared frame
+        // but uses the car's model_dir directly (PC Game 0x4db7da).
+        if kind == 7 && target_offset == 12 && (self.read(record + 0x14)? as i32) < 0 {
+            let direction = self.car + 0x70 + 0xc3c;
+            let words = [
+                self.read(direction)?,
+                self.read(direction + 4)?,
+                self.read(direction + 8)?,
+            ];
+            return self.resource_enable_projector(index, target_offset, words);
+        }
         let source = self.resource_light_source(index, false)?;
         self.resource_light_world(source)?;
         let mut direction = [0.; 3];
@@ -137,12 +150,17 @@ impl<B: CarGameInitResourceBackend> GameInit<'_, B> {
                 direction[axis] = if direction[axis] < 0. { -1. } else { 1. };
             }
         }
+        self.resource_enable_projector(index, target_offset, direction.map(f32::to_bits))
+    }
+    fn resource_enable_projector(
+        &mut self,
+        index: u32,
+        target_offset: u32,
+        direction: [u32; 3],
+    ) -> Out<B, ()> {
         let record = self.resource_light_record(index)?;
         let frame = self.read(record + target_offset)?;
-        self.effect(CarGameInitEffect::SetFrameDirection {
-            frame,
-            direction: direction.map(f32::to_bits),
-        })?;
+        self.effect(CarGameInitEffect::SetFrameDirection { frame, direction })?;
         let record = self.resource_light_record(index)?;
         let frame = self.read(record + target_offset)?;
         self.resource_virtual(frame, 0x24, &[1])?;

@@ -26,6 +26,9 @@ use crate::frame_transform::FrameKey;
 use crate::game_collision::{GameCollision, NoDynamicCollisionResolver, SessionLineHitTarget};
 use crate::script_scheduler::ActorReferenceId;
 
+#[path = "session_collision_response/on_foot.rs"]
+mod on_foot;
+
 /// Default player horizontal collision radius in meters.
 pub const PLAYER_COLLISION_RADIUS_M: f32 = 0.42;
 /// Maximum upward step Tommy may climb in a single horizontal move (meters).
@@ -205,6 +208,15 @@ fn raycast_static_hit(
     origin: [f32; 3],
     delta: [f32; 3],
 ) -> Option<StaticRayHit> {
+    raycast_static_filtered(collision, origin, delta, 0)
+}
+
+fn raycast_static_filtered(
+    collision: &GameCollision,
+    origin: [f32; 3],
+    delta: [f32; 3],
+    reject_mask: u32,
+) -> Option<StaticRayHit> {
     collision.level()?;
     let origin = flush_vec3(origin);
     let delta = flush_vec3(delta);
@@ -217,7 +229,7 @@ fn raycast_static_hit(
         origin,
         delta,
         selector: -1,
-        reject_mask: 0,
+        reject_mask,
     };
     let mut outputs = CollisionLineOutputs {
         point: Some([0.0; 3]),
@@ -368,7 +380,9 @@ fn sweep_on_foot_segment(
     start: [f32; 3],
     disp_xz: [f32; 2],
     radius_m: f32,
+    reject_mask: u32,
 ) -> Option<WallSweepHit> {
+    let cast = |origin, delta| raycast_static_filtered(collision, origin, delta, reject_mask);
     let disp_len = (disp_xz[0] * disp_xz[0] + disp_xz[1] * disp_xz[1]).sqrt();
     if !disp_len.is_finite() || disp_len < 1e-5 {
         return None;
@@ -388,8 +402,7 @@ fn sweep_on_foot_segment(
         let ray_y = flush_pc24(start[1] + height);
 
         // 1. Center forward sweep.
-        if let Some(hit) = raycast_static_hit(
-            collision,
+        if let Some(hit) = cast(
             [start[0], ray_y, start[2]],
             [
                 move_dir[0] * center_ray_len,
@@ -411,11 +424,7 @@ fn sweep_on_foot_segment(
         for &side in &[-1.0_f32, 1.0_f32] {
             let lat_dx = right[0] * (side * radius_with_skin);
             let lat_dz = right[1] * (side * radius_with_skin);
-            let lateral_hit = raycast_static_hit(
-                collision,
-                [start[0], ray_y, start[2]],
-                [lat_dx, 0.0, lat_dz],
-            );
+            let lateral_hit = cast([start[0], ray_y, start[2]], [lat_dx, 0.0, lat_dz]);
             let shoulder_blocked = if let Some(hit) = lateral_hit {
                 consider_circle_wall_hit(
                     &mut best,
@@ -433,8 +442,7 @@ fn sweep_on_foot_segment(
             if !shoulder_blocked {
                 let sh_x = start[0] + right[0] * (side * shoulder);
                 let sh_z = start[2] + right[1] * (side * shoulder);
-                if let Some(hit) = raycast_static_hit(
-                    collision,
+                if let Some(hit) = cast(
                     [sh_x, ray_y, sh_z],
                     [
                         move_dir[0] * shoulder_ray_len,
@@ -459,11 +467,7 @@ fn sweep_on_foot_segment(
                 disp_xz[0] + move_dir[0] * radius_with_skin + right[0] * (side * radius_with_skin);
             let whisk_dz =
                 disp_xz[1] + move_dir[1] * radius_with_skin + right[1] * (side * radius_with_skin);
-            if let Some(hit) = raycast_static_hit(
-                collision,
-                [start[0], ray_y, start[2]],
-                [whisk_dx, 0.0, whisk_dz],
-            ) {
+            if let Some(hit) = cast([start[0], ray_y, start[2]], [whisk_dx, 0.0, whisk_dz]) {
                 consider_circle_wall_hit(
                     &mut best,
                     start_xz,
@@ -506,6 +510,20 @@ pub fn resolve_on_foot_move(
     desired_pos: [f32; 3],
     radius_m: f32,
 ) -> OnFootCollisionResolution {
+    resolve_human_move(collision, cur_pos, desired_pos, radius_m, true)
+}
+
+fn resolve_human_move(
+    collision: &GameCollision,
+    cur_pos: [f32; 3],
+    desired_pos: [f32; 3],
+    radius_m: f32,
+    is_player: bool,
+) -> OnFootCollisionResolution {
+    // mafia-re 2a0d9f5 game/actors/C_human.cpp:5324-5328. Apply the
+    // horizontal movement filter to every probe, including the slide.
+    // The host sweeps still have their own geometry and ground sampling.
+    let reject_mask = crate::human_move_coll::test_move_coll_flags2(is_player);
     let cur = flush_vec3(cur_pos);
     let desired = flush_vec3(desired_pos);
     let radius = if radius_m.is_finite() && radius_m >= 0.05 {
@@ -538,7 +556,7 @@ pub fn resolve_on_foot_move(
     let mut wall_normal = None;
 
     let (contact_xz, cand_xz) =
-        if let Some(hit) = sweep_on_foot_segment(collision, cur, disp_xz, radius) {
+        if let Some(hit) = sweep_on_foot_segment(collision, cur, disp_xz, radius, reject_mask) {
             hit_wall = true;
             wall_normal = Some(hit.normal_3d);
 
@@ -556,7 +574,7 @@ pub fn resolve_on_foot_move(
             if slide_len > 1e-4 {
                 let contact_pos = [contact[0], cur[1], contact[1]];
                 let final_xz = if let Some(slide_hit) =
-                    sweep_on_foot_segment(collision, contact_pos, slide, radius)
+                    sweep_on_foot_segment(collision, contact_pos, slide, radius, reject_mask)
                 {
                     let slide_dir = [slide[0] / slide_len, slide[1] / slide_len];
                     [
@@ -1023,6 +1041,25 @@ impl From<&ActiveTrafficCarState> for MovingCar {
             speed_mps: car.speed_mps,
         }
     }
+}
+
+/// Path-following racers keep their wheels on the circuit. They use the
+/// same hulls, identity exclusions and relative impulse as a free driver,
+/// but shorten their move along the path instead of applying a world push.
+pub(super) fn racing_car_contact(mover: MovingCar, cars: &[MovingCar]) -> Option<VehicleContact> {
+    let fwd = normalize2([mover.dir[0], mover.dir[2]])?;
+    resolve_traffic_car_collisions(
+        mover.pos,
+        fwd,
+        [fwd[1], -fwd[0]],
+        mover.speed_mps,
+        VEHICLE_DEFAULT_HALF_WIDTH_M,
+        VEHICLE_DEFAULT_HALF_LENGTH_M,
+        cars.iter().copied(),
+        mover.car_actor,
+        Some(mover.frame),
+    )
+    .map(|hit| hit.contact)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1601,8 +1638,21 @@ impl MissionLoadSession {
         )
     }
 
-    /// Resolve the player's driven vehicle movement against this session's
-    /// static level, live traffic, racers, parked wrecks and roadblocks.
+    pub(crate) fn resolve_session_npc_move(
+        &self,
+        cur_pos: [f32; 3],
+        desired_pos: [f32; 3],
+    ) -> OnFootCollisionResolution {
+        resolve_human_move(
+            &self.collision,
+            cur_pos,
+            desired_pos,
+            PLAYER_COLLISION_RADIUS_M,
+            false,
+        )
+    }
+
+    /// Resolve a driver against the other live vehicles and static level.
     pub(crate) fn resolve_session_vehicle_move(
         &mut self,
         cur_pos: [f32; 3],
@@ -1612,6 +1662,7 @@ impl MissionLoadSession {
         car_actor: ActorReferenceId,
         car_frame: FrameKey,
     ) -> VehicleCollisionResolution {
+        let controlled = self.controlled_collision_cars();
         // Dedicated cruisers have no traffic actor. Read the actual world
         // transform of each model, even after it has become a wreck.
         let roadblocks: Vec<_> = self
@@ -1644,6 +1695,12 @@ impl MissionLoadSession {
                 .chain(self.parked_collision_cars())
                 .chain(roadblocks.iter().copied())
                 .filter(|car| {
+                    !controlled
+                        .iter()
+                        .any(|live| live.frame == car.frame || live.car_actor == car.car_actor)
+                })
+                .chain(controlled.iter().copied())
+                .filter(|car| {
                     self.arena.frame(car.frame).is_ok()
                         && self.arena.graph.frame_is_on(car.frame).unwrap_or(false)
                 }),
@@ -1652,6 +1709,11 @@ impl MissionLoadSession {
         )
     }
 }
+
+#[cfg(test)]
+pub(super) use tests::{
+    ceiling_at, filtered_wall, high_ledge, low_wall, quarter_grade, wall_at_five,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1731,6 +1793,10 @@ mod tests {
     /// world from arbitrary triangles (automatically sorting each triangle's
     /// vertices and cell references in ascending-X order for `LineInTreeLevel`).
     fn build_test_collision(raw_tris: &[TestTri]) -> GameCollision {
+        build_flagged_collision(raw_tris, 0)
+    }
+
+    fn build_flagged_collision(raw_tris: &[TestTri], properties: u32) -> GameCollision {
         let mut tris: Vec<TestTri> = raw_tris
             .iter()
             .map(|t| {
@@ -1790,7 +1856,7 @@ mod tests {
             ];
             let p0 = tri.verts[0];
             let d = -(stored_n[0] * p0[0] + stored_n[1] * p0[1] + stored_n[2] * p0[2]);
-            push_u32(&mut data, 0); // properties (GrantCoherence classifies)
+            push_u32(&mut data, properties);
             push_u32(&mut data, (u32::from(KLZ_LEVEL_VERTICES) << 16) | v_base);
             push_u32(&mut data, v_base + 1);
             push_u32(&mut data, v_base + 2);
@@ -1920,18 +1986,77 @@ mod tests {
         assert!((car.pos[2] - 3.0).abs() < 1e-4);
     }
 
-    pub(in crate::mission_load_session) fn wall_at_five() -> GameCollision {
-        let mut tris = Vec::new();
-        tris.extend_from_slice(&flat_ground_tris(0.0));
-        // Vertical wall at z = 5.0 facing -Z (outward normal = [0, 0, -1]).
-        tris.extend_from_slice(&make_quad_tris(
+    pub(in crate::mission_load_session) fn ceiling_at(y: f32) -> GameCollision {
+        build_test_collision(&make_quad_tris(
+            [-10.0, y, -10.0],
+            [10.0, y, -10.0],
+            [10.0, y, 10.0],
+            [-10.0, y, 10.0],
+            [0.0, -1.0, 0.0],
+        ))
+    }
+
+    pub(in crate::mission_load_session) fn filtered_wall(properties: u32) -> GameCollision {
+        build_flagged_collision(&wall_triangles(), properties)
+    }
+
+    fn wall_triangles() -> [TestTri; 2] {
+        make_quad_tris(
             [-10.0, 0.0, 5.0],
             [-10.0, 4.0, 5.0],
             [10.0, 4.0, 5.0],
             [10.0, 0.0, 5.0],
             [0.0, 0.0, -1.0],
+        )
+    }
+
+    pub(in crate::mission_load_session) fn low_wall(z: f32, top: f32) -> GameCollision {
+        build_test_collision(&make_quad_tris(
+            [-1.0, 0.0, z],
+            [-1.0, top, z],
+            [1.0, top, z],
+            [1.0, 0.0, z],
+            [0.0, 0.0, -1.0],
+        ))
+    }
+
+    pub(in crate::mission_load_session) fn wall_at_five() -> GameCollision {
+        let mut tris = Vec::new();
+        tris.extend_from_slice(&flat_ground_tris(0.0));
+        tris.extend_from_slice(&wall_triangles());
+        build_test_collision(&tris)
+    }
+
+    pub(in crate::mission_load_session) fn high_ledge() -> GameCollision {
+        let mut tris = flat_ground_tris(0.0).to_vec();
+        tris.extend(make_quad_tris(
+            [-8., 0.85, 1.5],
+            [-8., 0.85, 12.],
+            [8., 0.85, 12.],
+            [8., 0.85, 1.5],
+            [0., 1., 0.],
         ));
         build_test_collision(&tris)
+    }
+
+    #[test]
+    fn horizontal_sweeps_distinguish_player_npc_and_vehicle_geometry() {
+        use crate::collision_queries::{COLF2_PLAYER_ONLY, COLF2_VEHICLE_ONLY};
+        let from = [0.0, 0.0, 2.0];
+        let to = [0.0, 0.0, 6.0];
+        for (flags, player_wall, npc_wall) in [
+            (0, true, true),
+            (COLF2_PLAYER_ONLY, true, false),
+            (COLF2_VEHICLE_ONLY, false, false),
+        ] {
+            let level = filtered_wall(flags);
+            for (is_player, blocked) in [(true, player_wall), (false, npc_wall)] {
+                let result =
+                    resolve_human_move(&level, from, to, PLAYER_COLLISION_RADIUS_M, is_player);
+                assert_eq!(result.hit_wall, blocked, "{flags:x}, {is_player}");
+                assert_eq!(result.pos == to, !blocked);
+            }
+        }
     }
 
     #[test]
@@ -2099,15 +2224,19 @@ mod tests {
         assert!((slope_res.adjusted_speed_mps - 10.0).abs() < 1e-4);
     }
 
-    #[test]
-    fn fast_steps_follow_a_continuous_grade_but_stop_on_a_sharp_rise() {
-        let grade = build_test_collision(&make_quad_tris(
+    pub(in crate::mission_load_session) fn quarter_grade() -> GameCollision {
+        build_test_collision(&make_quad_tris(
             [-8.0, -0.5, -2.0],
             [-8.0, 3.0, 12.0],
             [8.0, 3.0, 12.0],
             [8.0, -0.5, -2.0],
             [0.0, 1.0, -0.25],
-        ));
+        ))
+    }
+
+    #[test]
+    fn fast_steps_follow_a_continuous_grade_but_stop_on_a_sharp_rise() {
+        let grade = quarter_grade();
         let drive = |collision: &GameCollision, speed: f32, dt: f32| {
             resolve_vehicle_move(
                 collision,

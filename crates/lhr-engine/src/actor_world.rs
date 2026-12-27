@@ -29,7 +29,7 @@ use crate::entity_actor::{EntityProcessState, EntityResourceSlot, EntitySeed, En
 use crate::frame_lookup::{FrameLookupBackend, SceneRoots};
 use crate::game_definition_tables::GameDefinitionTables;
 use crate::human_actor::{
-    ActorDataReader, HumanDataError, HumanInventoryItem, HumanResourceSlot, HumanSeed, HumanState,
+    ActorDataReader, HumanDataError, HumanResourceSlot, HumanSeed, HumanState,
 };
 use crate::original_program::{
     CProgram, OwnerFrameName, ProgramBackend, ProgramContext, ProgramError, ProgramReader,
@@ -49,8 +49,13 @@ use crate::traffic_generator::{
     TrafficAllocationId, TrafficBackingKind, TrafficGeneratorSeed, TrafficGeneratorState,
 };
 
+#[path = "actor_world/detector_hit.rs"]
+mod detector_hit;
+#[path = "actor_world/detector_use.rs"]
+mod detector_use;
 #[path = "actor_world_traffic.rs"]
 mod traffic;
+pub(crate) use detector_hit::DetectorHit;
 
 #[cfg(test)]
 #[path = "car_material_publication_tests.rs"]
@@ -281,6 +286,24 @@ impl BaseActorState {
     /// guarded `SetActState`.
     pub fn store_act_state(&mut self, state: u32) {
         self.state_1c = state;
+    }
+    // Shared by ActorWorld::set_actor_act_state and callbacks that already
+    // hold separate borrows of an actor's base and its embedded program.
+    fn set_act_state(
+        &mut self,
+        state: u32,
+        game_act_state_changed: Option<&mut bool>,
+    ) -> Result<bool, ActorWorldError> {
+        if !set_act_state_applies(self.act_state(), state) {
+            return Ok(false);
+        }
+        let changed = game_act_state_changed.ok_or(ActorWorldError::Effect {
+            stage: "SetActState",
+            detail: "C_game act_state_changed owner unavailable".into(),
+        })?;
+        *changed = true;
+        self.store_act_state(state);
+        Ok(true)
     }
     /// GAME 0x4091d0 (RVA 0x91d0) C_actor::Release (mafia-re 113b5b6
     /// game/actors/C_actor.h:196-203): decrement the 0x0c reference count
@@ -1077,6 +1100,10 @@ pub enum ActorVtable {
     TrafficCar,
     Pumper,
     BoxNew,
+    /// Script-created C_public_physics, distinct from a scene C_box_new.
+    PublicPhysics,
+    /// Physical weapon in flight (mafia-re 2a0d9f5 game/actors/C_drop_in_weapon.h:7-12).
+    DropInWeapon,
     Human,
     Player,
     Entity,
@@ -1118,6 +1145,8 @@ struct OwnedActor {
     traffic_car: Option<TrafficCarState>,
     pumper: Option<PumperState>,
     box_new: Option<BoxNewState>,
+    // Both temporary box classes use the same live C_PhThing body.
+    public_physics: Option<Box<ph_thing_game_init::PublicPhysics>>,
     human: Option<HumanState>,
     player: Option<PlayerState>,
     entity: Option<EntityState>,
@@ -1153,11 +1182,14 @@ pub use bridge_game_init::{
     bridge_hermite_point, bridge_parnik_dir_normalize, bridge_sound_midpoint,
     bridge_vector_magnitude, BridgeCensus, BridgeCensusEntry, BridgeGameInitReport,
 };
+pub(crate) use door_game_init::{door_sphere_radius, DoorMotionHost};
 pub use door_game_init::{DoorCensusEntry, DoorGameInitCall, DoorGameInitOwners, DoorGameInitPath};
+pub(crate) use game_init::live_frame_key;
 pub use game_init::{
     debustize_frame, get_frame_actor, no_shadow_frame, set_frame_actor, SavedFramePlacement,
     ACTOR_ACTOR, ACTOR_ACTOR_SHOT, ACTOR_CAR,
 };
+pub(crate) use ph_thing_game_init::TemporaryBoxKind;
 pub use ph_thing_game_init::{BoxNewCensus, BoxNewGameInitReport, PhThingSoundCreator};
 pub use pumper_game_init::{
     predict_anim_t0_channels, predict_pumper_pump_time, PumperAnimPrediction, PumperCensusEntry,
@@ -1165,8 +1197,8 @@ pub use pumper_game_init::{
     PUMPER_CIGARETTE_MODELS, PUMPER_TRACKS,
 };
 pub(crate) use pumper_game_init::{
-    pumper_dir_normalize, pumper_home_node, scene_cigarette_names, PUMPER_CIGARETTE_SPECS,
-    PUMPER_ENUMF_ALL,
+    pumper_dir_normalize, pumper_home_node, scene_cigarette_names, ActorCollisionResolver,
+    PUMPER_CIGARETTE_SPECS, PUMPER_ENUMF_ALL,
 };
 pub(crate) use traffic_game_init::{
     created_model_type, inspect_pedestrian_model, TRY_DO_RICI_GAME_INIT,
@@ -1198,8 +1230,7 @@ pub struct DetectorSeed {
 /// world.
 /// C_detector::GameInit (GAME 0x432a00) runs whole as
 /// `ActorWorld::detector_game_init` (actor_game_init.rs).
-/// DEFERRED (no credit, untouched here): GameDone and the
-/// CreateColls/EraseColls/CreateUO collision and using-object owners.
+/// Collision registration and Hit live in `actor_world/detector_hit.rs`.
 #[derive(Debug)]
 pub struct DetectorState {
     program: Option<CProgram>,
@@ -1224,19 +1255,18 @@ pub struct DetectorState {
     /// DETECTOR_CREATEDYNCOLL latch at +0xdf (mafia-re c894500
     /// game/actors/C_detector.h:82-84): dynamic collisions following the frame
     /// (Update) until ERASEDYNCOLL. Starts as the seed's byte; cleared by
-    /// `C_detector::GameInit`. The collision arrays it gates stay with the
-    /// future collision owner.
+    /// `C_detector::GameInit`.
     pub dyn_colls: bool,
     /// `wait_for_use` (+0xdd, mafia-re c894500 game/actors/C_detector.h:98:
     /// set by CreateUO until UseDetector; the name is mafia-re's). Taken
-    /// from the seed byte at construction (no ported writer sets it);
-    /// cleared by GameInit (GAME 0x432a45).
+    /// from the seed byte at construction, cleared by GameInit (GAME 0x432a45).
     pub wait_for_use: bool,
-    /// The collision arrays CreateColls makes (+0x118 `colls`, +0x11c
-    /// `coll_matrices`, +0x120 `coll_inv_matrices`, +0x124 `num_colls`;
-    /// mafia-re's names). CreateColls (GAME 0x4330b0) has no owner here, so
-    /// these stay the seed's opaque words until GameInit nulls them.
+    /// CreateUO captures the position and sector at the instruction.
+    pub(crate) using_object: Option<crate::using_object::UsingObjectRecord>,
+    /// Opaque construction seed until GameInit. Live registrations and
+    /// both matrices are owned together in `hit_collisions`.
     pub collisions: DetectorCollisionWords,
+    hit_collisions: detector_hit::DetectorCollisions,
     pub bytes_d8_ef: [u8; 24],
     pub word_f0: u32,
     pub word_f4: u32,
@@ -1292,6 +1322,7 @@ impl DetectorState {
     pub(crate) fn apply_game_init(&mut self) {
         self.signal = false;
         self.wait_for_use = false;
+        self.using_object = None;
         self.wait_for_hit = false;
         self.dyn_colls = false;
         self.collisions = DetectorCollisionWords::default();
@@ -1307,7 +1338,12 @@ impl DetectorState {
             signal: self.signal,
             wait_for_use: self.wait_for_use,
             wait_for_hit: self.wait_for_hit,
-            action: self.words_108_114[1] as i32,
+            action: self
+                .using_object
+                .as_ref()
+                .map_or(self.words_108_114[1] as i32, |object| {
+                    object.item.ammo_loaded
+                }),
         }
     }
     /// Applies a loaded [`DetectorSaveRecord`] back onto `DetectorState`
@@ -1317,6 +1353,7 @@ impl DetectorState {
         self.signal = record.signal;
         self.wait_for_use = record.wait_for_use;
         self.wait_for_hit = record.wait_for_hit;
+        self.using_object = None;
         self.words_108_114[1] = record.action as u32;
     }
 }
@@ -1765,6 +1802,11 @@ pub struct ActorWorldIdentity(u64);
 #[derive(Debug)]
 pub struct ActorWorld {
     identity: ActorWorldIdentity,
+    /// World-owned non-actor collision objects. GameInitLists keeps their order.
+    pub(crate) placed_boxes: std::collections::HashMap<
+        crate::game_housekeeping::BoxPlacementRef,
+        crate::game_housekeeping::LiveBoxPlacement,
+    >,
     actors: Vec<OwnedActor>,
     static_actors: ActorCollection,
     primary: ActorCollection,
@@ -1823,6 +1865,7 @@ impl ActorWorld {
     ) -> Result<Self, ActorWorldError> {
         Ok(Self {
             identity: ActorWorldIdentity(crate::frame_lookup::incarnation()),
+            placed_boxes: Default::default(),
             actors: Vec::new(),
             static_actors: ActorCollection::new(static_backing)?,
             primary: ActorCollection::new(primary_backing)?,
@@ -1947,6 +1990,7 @@ impl ActorWorld {
         let i = self.index(actor)?;
         if self.actors[i].detector.is_some()
             || self.actors[i].railway.is_some()
+            || self.actors[i].public_physics.is_some()
             || self.actors[i].human.is_some()
             || self.actors[i].car.is_some()
             || self.actors[i].traffic.is_some()
@@ -2177,6 +2221,7 @@ impl ActorWorld {
             traffic_car: None,
             pumper: None,
             box_new: None,
+            public_physics: None,
             human: None,
             player: None,
             entity: None,
@@ -2473,6 +2518,44 @@ impl ActorWorld {
             .car
             .as_mut()
             .ok_or(ActorWorldError::UnsupportedVtable)
+    }
+    /// Visit each active car and the shared vehicle services in one pass.
+    /// Neither the actor list nor another car can be borrowed by the visitor.
+    pub(crate) fn try_for_each_active_car(
+        &mut self,
+        mut visit: impl FnMut(
+            ActorReferenceId,
+            &BaseActorState,
+            &mut CarActorState,
+            &mut CarActorServices,
+        ) -> Result<(), String>,
+    ) -> Result<(), String> {
+        for owner in &mut self.actors {
+            let Some(car) = &mut owner.car else { continue };
+            if owner.phase == ActorPhase::Dead
+                || owner.state.act_state() != ACTSTATE_ACTIVE
+                || !car.game_init_entered()
+            {
+                continue;
+            }
+            let services = self
+                .car_services
+                .as_mut()
+                .ok_or("car resources unavailable")?;
+            visit(owner.lifetime.reference(), &owner.state, car, services)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn car_and_services(
+        &self,
+        actor: ActorReferenceId,
+    ) -> Result<(&CarActorState, &CarActorServices), ActorWorldError> {
+        let car = self.car(actor)?;
+        let services = self
+            .car_services
+            .as_ref()
+            .ok_or(ActorWorldError::InvalidBacking)?;
+        Ok((car, services))
     }
     pub(crate) fn car_and_services_mut(
         &mut self,
@@ -2778,9 +2861,11 @@ impl ActorWorld {
             // C_detector::GameInit (GAME 0x432a00) clears them.
             signal: seed.bytes_d8_ef[0xdc - 0xd8] != 0,
             wait_for_use: seed.bytes_d8_ef[0xdd - 0xd8] != 0,
+            using_object: None,
             wait_for_hit: seed.bytes_d8_ef[0xde - 0xd8] != 0,
             dyn_colls: seed.bytes_d8_ef[0xdf - 0xd8] != 0,
             collisions: DetectorCollisionWords::from_seed(seed.bytes_118_127),
+            hit_collisions: Default::default(),
             bytes_d8_ef: seed.bytes_d8_ef,
             word_f0: 0,
             word_f4: seed.word_f4,
@@ -2833,9 +2918,6 @@ impl ActorWorld {
     /// byte is untouched, matching the single-byte native store. Requires a
     /// Ready actor so construction/loading reentry stays rejected; the native
     /// body itself performs no phase check.
-    /// DEFERRED (no credit): the GameInit body beyond the C_program::Init
-    /// prefix, GameDone, and the CreateColls/EraseColls/CreateUO collision
-    /// owners.
     pub fn set_detector_signal(
         &mut self,
         actor: ActorReferenceId,
@@ -3173,28 +3255,6 @@ impl ActorWorld {
             .as_mut()
             .ok_or(ActorWorldError::NotDoor)?
             .set_locked(locked);
-        Ok(())
-    }
-    /// Script `DOOR_ENABLEUS` (`41`, `C_program.cpp:3648`): directly mutates
-    /// `DOORF_NO_USE` in `DoorState::flags` on the target `ActorVtable::Door`.
-    pub fn set_door_enable_using(
-        &mut self,
-        actor: ActorReferenceId,
-        enabled: bool,
-    ) -> Result<(), ActorWorldError> {
-        let i = self.index(actor)?;
-        if self.actors[i].state.vtable != ActorVtable::Door {
-            return Err(ActorWorldError::NotDoor);
-        }
-        let door = self.actors[i]
-            .door
-            .as_mut()
-            .ok_or(ActorWorldError::NotDoor)?;
-        if enabled {
-            door.flags &= !crate::door_actor::DOORF_NO_USE;
-        } else {
-            door.flags |= crate::door_actor::DOORF_NO_USE;
-        }
         Ok(())
     }
     /// Test staging of any actor's base words (type, flags, frame), also
@@ -4813,6 +4873,36 @@ impl ActorWorld {
             .as_mut()
             .ok_or(ActorWorldError::NotHuman)
     }
+    /// InsertNew can change both the receiving inventory and the source
+    /// magazine. Resolve both incarnations before exposing either owner.
+    pub(crate) fn human_pair_mut(
+        &mut self,
+        first: ActorReferenceId,
+        second: ActorReferenceId,
+    ) -> Result<(&mut HumanState, &mut HumanState), ActorWorldError> {
+        let indices = [self.index(first)?, self.index(second)?];
+        let [a, b] = self
+            .actors
+            .get_disjoint_mut(indices)
+            .map_err(|_| ActorWorldError::DuplicateIdentity)?;
+        Ok((
+            a.human.as_mut().ok_or(ActorWorldError::NotHuman)?,
+            b.human.as_mut().ok_or(ActorWorldError::NotHuman)?,
+        ))
+    }
+    /// An actor-targeted animation track reads and writes C_actor's pose
+    /// while advancing the same actor's embedded human animation machine.
+    pub(crate) fn human_animation_owners(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<(&mut BaseActorState, &mut HumanState), ActorWorldError> {
+        let index = self.index(actor)?;
+        let entry = &mut self.actors[index];
+        Ok((
+            &mut entry.state,
+            entry.human.as_mut().ok_or(ActorWorldError::NotHuman)?,
+        ))
+    }
     pub fn player(&self, actor: ActorReferenceId) -> Result<&PlayerState, ActorWorldError> {
         self.actors[self.index(actor)?]
             .player
@@ -4972,9 +5062,7 @@ impl ActorWorld {
     /// for the C_detector::GameInit (mafia-re 113b5b6
     /// game/actors/C_detector.cpp:44-58, GAME 0x432a00) C_program::Init prefix
     /// (GAME 0x461580) and for the C_detector::Process tick dispatch (GAME
-    /// 0x433d10, C_detector.cpp:189-271); the GameInit body beyond that
-    /// prefix, GameDone and the CreateColls/EraseColls/CreateUO collision
-    /// owners stay DEFERRED.
+    /// 0x433d10, C_detector.cpp:189-271).
     pub fn take_detector_program(
         &mut self,
         actor: ActorReferenceId,
@@ -5031,111 +5119,28 @@ impl ActorWorld {
         state: u32,
         game_act_state_changed: Option<&mut bool>,
     ) -> Result<bool, ActorWorldError> {
-        let i = self.index(actor)?;
-        if !set_act_state_applies(self.actors[i].state.state_1c, state) {
-            return Ok(false);
-        }
-        let changed = game_act_state_changed.ok_or(ActorWorldError::Effect {
-            stage: "SetActState",
-            detail: "C_game act_state_changed owner unavailable".into(),
-        })?;
-        *changed = true;
-        self.actors[i].state.state_1c = state;
-        Ok(true)
+        self.state_mut_inner(actor)?
+            .set_act_state(state, game_act_state_changed)
     }
-    /// Original C_program CMD_HUMAN_ADDWEAPON tail: resolve an ENTITY/PLAYER
-    /// human and push the weapon record. Slot-placement and capacity rules,
-    /// ChangeWeaponModel and WeaponChoose stay open; no shipped MISE01 line
-    /// reads these records back.
-    pub fn human_add_weapon(
+    /// C_program's ENTITY/PLAYER inventory gate. A valid actor of another
+    /// kind is skipped, a stale identity or missing human owner is an error.
+    /// mafia-re 2a0d9f5 game/mission/C_program.cpp:3915-4046.
+    pub(crate) fn script_inventory_owner(
         &mut self,
         actor: ActorReferenceId,
-        id: u16,
-        loaded: i32,
-        spare: i32,
-    ) -> Result<(), ActorWorldError> {
+    ) -> Result<Option<&mut HumanState>, ActorWorldError> {
         let i = self.index(actor)?;
         if !matches!(
             self.actors[i].state.vtable,
             ActorVtable::Entity | ActorVtable::Player
         ) {
-            return Err(ActorWorldError::NotHuman);
+            return Ok(None);
         }
         self.actors[i]
             .human
             .as_mut()
-            .ok_or(ActorWorldError::NotHuman)?
-            .inventory
-            .push_weapon(HumanInventoryItem::from_weapon_parts(id, loaded, spare));
-        Ok(())
-    }
-    /// Script `HUMAN_ISWEAPON` (`62`, `C_program.cpp:4029`): returns `Some(true)`
-    /// when the human carries `weapon_id` in right hand, big weapon, pockets, or
-    /// script-added items; `None` for non-humans.
-    pub fn human_is_weapon(
-        &self,
-        actor: ActorReferenceId,
-        weapon_id: u16,
-    ) -> Result<Option<bool>, ActorWorldError> {
-        let i = self.index(actor)?;
-        if !matches!(
-            self.actors[i].state.vtable,
-            ActorVtable::Entity | ActorVtable::Player
-        ) {
-            return Ok(None);
-        }
-        let Some(human) = self.actors[i].human.as_ref() else {
-            return Ok(None);
-        };
-        if weapon_id == 0 {
-            return Ok(Some(false));
-        }
-        let inv = human.inventory();
-        let found = inv.right_hand().item_id() == weapon_id
-            || inv.big_weapon().item_id() == weapon_id
-            || inv.pockets().iter().any(|slot| slot.item_id() == weapon_id)
-            || inv.items().iter().any(|item| item.item_id() == weapon_id);
-        Ok(Some(found))
-    }
-    /// Script `HUMAN_CANADDWEAPON` (`60`, `C_program.cpp:3936`): returns
-    /// `Some(true)` when the human already carries `weapon_id` (ammo stacking)
-    /// or has capacity across inventory slots; `None` for non-humans.
-    pub fn human_can_add_weapon(
-        &self,
-        actor: ActorReferenceId,
-        weapon_id: u16,
-    ) -> Result<Option<bool>, ActorWorldError> {
-        let i = self.index(actor)?;
-        if !matches!(
-            self.actors[i].state.vtable,
-            ActorVtable::Entity | ActorVtable::Player
-        ) {
-            return Ok(None);
-        }
-        let Some(human) = self.actors[i].human.as_ref() else {
-            return Ok(None);
-        };
-        if weapon_id == 0 {
-            return Ok(Some(false));
-        }
-        let inv = human.inventory();
-        let already_has = inv.right_hand().item_id() == weapon_id
-            || inv.big_weapon().item_id() == weapon_id
-            || inv.pockets().iter().any(|slot| slot.item_id() == weapon_id)
-            || inv.items().iter().any(|item| item.item_id() == weapon_id);
-        if already_has {
-            return Ok(Some(true));
-        }
-        let occupied_slots = usize::from(inv.right_hand().item_id() != 0)
-            + usize::from(inv.big_weapon().item_id() != 0)
-            + inv
-                .pockets()
-                .iter()
-                .filter(|slot| slot.item_id() != 0)
-                .count();
-        let used = occupied_slots.max(inv.items().len());
-        let max_slots = if inv.can_have_big_weapon() { 8 } else { 7 };
-        Ok(Some(used < max_slots))
+            .map(Some)
+            .ok_or(ActorWorldError::NotHuman)
     }
     /// Original C_actor::GetDead read (mafia-re game/actors/C_actor.h:359 at
     /// 0x5e, GetDead GAME 0x47afc0) for GETACTORSDIST. Stale actors propagate.
@@ -5317,11 +5322,9 @@ impl ActorWorld {
             .set_car(car);
         Ok(())
     }
-    /// Original C_Vehicle::GetSpeed read (mafia-re game/vehicles/C_Vehicle.h:266
-    /// GAME 0x47b0f0, speed at 0x59c m/s) for CAR_GETSPEED. Returns None for a
-    /// resolved non-car (native type gate, caller leaves the float bank
-    /// untouched); Some carries m/s. Stale actors propagate. The dynamics
-    /// producer (SetVelocity) stays open; the latch starts at 0.0.
+    /// CAR_GETSPEED reads velocity magnitude in m/s (mafia-re 2a0d9f5
+    /// game/vehicles/C_Vehicle.h:1233-1242, game/mission/C_program.cpp:5418-5425).
+    /// The host integrator retains its signed longitudinal speed.
     pub fn car_speed(&self, actor: ActorReferenceId) -> Result<Option<f32>, ActorWorldError> {
         let i = self.index(actor)?;
         if !matches!(
@@ -5334,7 +5337,7 @@ impl ActorWorld {
             .car
             .as_ref()
             .ok_or(ActorWorldError::UnsupportedVtable)?;
-        Ok(Some(car.script_speed_mps()))
+        Ok(Some(car.script_speed_mps().abs()))
     }
     /// Test/host setter for the car speed latch.
     pub fn set_car_speed(
@@ -5356,23 +5359,28 @@ impl ActorWorld {
             .set_script_speed_mps(speed_mps);
         Ok(())
     }
-    /// Original C_car::IsCarUsable read (mafia-re game/vehicles/C_car.h:160,
-    /// GAME 0x429850 STUB returning false; C_program.cpp:4954 stores it to a
-    /// float). Returns None for a resolved non-car (native type gate);
-    /// Some carries the predicate (always false until the stub is replaced).
-    /// Partial: the full usable predicate stays DEFERRED. Stale propagates.
+    /// ISCARUSABLE applies the CAR type gate before reading the live vehicle.
+    /// mafia-re 2a0d9f5 game/mission/C_program.cpp:5374-5380 and
+    /// game/vehicles/C_car.cpp:4133-4181 (GAME 0x429850).
     pub fn is_car_usable(&self, actor: ActorReferenceId) -> Result<Option<bool>, ActorWorldError> {
-        let i = self.index(actor)?;
-        if !matches!(
-            self.actors[i].state.vtable,
-            ActorVtable::Car | ActorVtable::CarEx
-        ) {
+        let owner = &self.actors[self.index(actor)?];
+        if owner.state.actor_type() != ACTOR_CAR {
             return Ok(None);
         }
-        if self.actors[i].car.is_none() {
-            return Err(ActorWorldError::UnsupportedVtable);
-        }
-        Ok(Some(false))
+        let car = owner
+            .car
+            .as_ref()
+            .ok_or(ActorWorldError::UnsupportedVtable)?;
+        let services = self
+            .car_services
+            .as_ref()
+            .ok_or(ActorWorldError::InvalidBacking)?;
+        car.script_car_usable(services, || owner.state.get_dead())
+            .map(Some)
+            .map_err(|detail| ActorWorldError::Effect {
+                stage: "IsCarUsable",
+                detail,
+            })
     }
     /// Original C_car::SetBreakMotor store (mafia-re game/vehicles/C_car.h:193
     /// GAME 0x47b3e0, break_motor at 0x210d; C_program.cpp:5002). Returns
@@ -5452,8 +5460,28 @@ impl ActorWorld {
         event_id: i32,
         game_act_state_changed: Option<&mut bool>,
     ) -> Result<bool, ActorWorldError> {
+        self.program_set_event_with_caller(actor, event_id, game_act_state_changed, None)
+    }
+
+    pub(crate) fn program_set_event_with_caller(
+        &mut self,
+        actor: ActorReferenceId,
+        event_id: i32,
+        game_act_state_changed: Option<&mut bool>,
+        suspended: Option<crate::original_program::SessionCommand>,
+    ) -> Result<bool, ActorWorldError> {
         let i = self.index(actor)?;
         self.guard_program_dispatch(actor)?;
+        if let Some(call) = suspended {
+            if call.issuer() != actor
+                || !matches!(
+                    self.program_register_source(actor)?,
+                    crate::original_program::ScriptRegisterSource::Stored(_)
+                )
+            {
+                return Err(ActorWorldError::Busy(actor));
+            }
+        }
         let is_entity = self.actors[i].entity.is_some();
         let is_detector = self.actors[i].detector.is_some();
         if !is_entity && !is_detector {
@@ -5469,20 +5497,21 @@ impl ActorWorld {
         }
         let outcome = {
             let entry = &mut self.actors[i];
-            let program = if let Some(entity) = &mut entry.entity {
-                match &mut entity.program {
-                    Some(p) => p,
-                    None => return Ok(true),
-                }
+            let result = if let Some(entity) = &mut entry.entity {
+                let (program, process) = entity.program_and_process_mut();
+                let Some(program) = program else {
+                    return Ok(true);
+                };
+                program.set_actor_event(event_id, Some(process), suspended)
             } else if let Some(detector) = &mut entry.detector {
                 match &mut detector.program {
-                    Some(p) => p,
+                    Some(p) => p.set_actor_event(event_id, None, suspended),
                     None => return Ok(true),
                 }
             } else {
                 return Ok(true);
             };
-            program.try_set_event(event_id).map_err(|detail| {
+            result.map_err(|detail| {
                 ActorWorldError::Program(crate::original_program::ProgramError::Effect {
                     stage: "set_event",
                     detail,
@@ -6420,6 +6449,7 @@ impl ActorWorld {
             || self.actors[i].traffic_car.is_some()
             || self.actors[i].pumper.is_some()
             || self.actors[i].box_new.is_some()
+            || self.actors[i].public_physics.is_some()
             || self.actors[i].human.is_some()
             || self.actors[i].player.is_some()
             || self.actors[i].entity.is_some()
@@ -6688,8 +6718,8 @@ impl ActorWorld {
         ) {
             return Err(ActorWorldError::Busy(actor));
         }
-        if self.actors[i].detector.is_none() {
-            return Err(ActorWorldError::NotDetector);
+        if self.detector(actor)?.collision_count() != 0 {
+            return Err(ActorWorldError::Busy(actor));
         }
         self.actors[i].phase = ActorPhase::Destroying;
         self.actors[i].state.vtable = ActorVtable::Detector;
@@ -6745,6 +6775,9 @@ impl ActorWorld {
             return Err(ActorWorldError::NotDetector);
         }
         let count = self.actors[i].state.references.wrapping_sub(1);
+        if count == 0 && self.detector(actor)?.collision_count() != 0 {
+            return Err(ActorWorldError::Busy(actor));
+        }
         self.actors[i].state.references = count;
         if count == 0 {
             self.delete_detector(actor, 1, frames, backend)?;
@@ -12234,14 +12267,14 @@ mod human_owner_tests {
         assert_eq!(w.car_speed(car), Ok(Some(0.0)));
     }
     #[test]
-    fn is_car_usable_none_for_non_car_and_stub_false_for_car() {
-        // GAME 0x429850 STUB C_car::IsCarUsable always returns false.
+    fn is_car_usable_gates_non_cars_and_rejects_an_unpowered_car() {
         let mut w = world();
         let mut heap = Heap::default();
         w.configure_car_resources(0x1234).unwrap();
         let pedestrian = w.create_actor(27, &mut heap).unwrap().unwrap();
         let car = w.create_actor(4, &mut heap).unwrap().unwrap();
         assert_eq!(w.is_car_usable(pedestrian), Ok(None));
+        w.car_mut(car).unwrap().set_test_motor_energy(0.0);
         assert_eq!(w.is_car_usable(car), Ok(Some(false)));
     }
     #[test]
@@ -12387,6 +12420,7 @@ mod human_owner_tests {
     #[test]
     fn act_state_and_weapon_write_through_authoritative_owners() {
         let mut w = world();
+        w.configure_car_resources(0x1234).unwrap();
         let mut heap = Heap::default();
         let entity = w.create_actor(27, &mut heap).unwrap().unwrap();
         let mut changed = false;
@@ -12394,15 +12428,44 @@ mod human_owner_tests {
             .unwrap();
         assert_eq!(w.state(entity).unwrap().state_1c, 1);
         assert!(changed);
-        w.human_add_weapon(entity, 9, 7, 100).unwrap();
-        let items = w.human(entity).unwrap().inventory().items();
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].representation_bits(), &[9, 7, 100, 0]);
-        w.human_add_weapon(entity, 10, 1, 2).unwrap();
-        assert_eq!(w.human(entity).unwrap().inventory().items().len(), 2);
+        use crate::inventory_system::{GameItem, ItemDef, ITEMF_WEAPON};
+        let defs = [ItemDef {
+            flags: ITEMF_WEAPON,
+            ..ItemDef::default()
+        }; 11];
+        let inventory = w
+            .script_inventory_owner(entity)
+            .unwrap()
+            .unwrap()
+            .inventory_mut();
+        assert!(inventory
+            .system_mut()
+            .insert(&mut GameItem::new(9, 7, 100), false, &defs));
+        assert!(inventory
+            .system_mut()
+            .insert(&mut GameItem::new(10, 1, 2), false, &defs));
+        let inventory = w.human(entity).unwrap().inventory();
+        assert_eq!(inventory.right_hand().representation_bits(), [9, 7, 100, 0]);
+        assert_eq!(inventory.pockets()[0], GameItem::new(10, 1, 2));
+        assert!(inventory.items().is_empty());
         let player = w.create_actor(2, &mut heap).unwrap().unwrap();
-        w.human_add_weapon(player, 5, 0, 0).unwrap();
-        assert_eq!(w.human(player).unwrap().inventory().items().len(), 1);
+        let inventory = w
+            .script_inventory_owner(player)
+            .unwrap()
+            .unwrap()
+            .inventory_mut();
+        assert!(inventory
+            .system_mut()
+            .insert(&mut GameItem::new(5, 0, 0), false, &defs));
+        assert_eq!(w.human(player).unwrap().inventory().right_hand().id, 5);
+        assert_eq!(w.human(entity).unwrap().inventory().right_hand().id, 9);
+        let car = w.create_actor(4, &mut heap).unwrap().unwrap();
+        assert!(w.script_inventory_owner(car).unwrap().is_none());
+        let stale = ActorReferenceId::from_existing(entity.identity());
+        assert!(matches!(
+            w.script_inventory_owner(stale),
+            Err(ActorWorldError::StaleActor(id)) if id == stale
+        ));
         assert_eq!(
             w.entity_process_state(ActorReferenceId::from_existing(999)),
             Err(ActorWorldError::StaleActor(

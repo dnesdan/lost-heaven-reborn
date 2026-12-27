@@ -10,10 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{
-    GameInitProgramDiagnostic, MissionLoadPhase, MissionLoadSession, SessionGameDiffPrograms,
-    GAME_INIT_DISPATCH_BUDGET, GAME_INIT_PROGRAM_LOCALES,
-};
+use super::{MissionLoadPhase, MissionLoadSession};
 use crate::actor_world::{debustize_frame, no_shadow_frame};
 use crate::cheat_detector::TimeTransparentHost;
 use crate::driver_scene::DriverSceneOwner;
@@ -39,10 +36,12 @@ use crate::model_loading::ModelArena;
 use crate::rmorf::{RmorfVisualBackend, RmorfVisualHandle};
 use crate::scene_ownership::SceneKey;
 use crate::scene_resources::SceneResources;
-use crate::script_scheduler::{DispatchBudget, FrameReferenceId};
+use crate::script_scheduler::FrameReferenceId;
 
 const ENUMF_ALL: u32 = 0xffff;
-const INIT_SKIP_FRAMES: i32 = 2;
+// Game.exe REA ev_30921810c9, RVAs 0x1a36fc-0x1a36fe. SetSkipFrames
+// stores the argument unchanged (mafia-re 2a0d9f5 game/mission/Mission.h:279-282).
+const INIT_SKIP_FRAMES: i32 = 10;
 const UNPRESENTED_INIT_ERROR: &str = "GM_LoadProgress::Present (GAME 0x5e3d40) needs host presentation, which the unpresented Init has not";
 
 /// Show one `_show_progress_` checkpoint over borrowed session menu owners.
@@ -1262,6 +1261,7 @@ impl MissionLoadSession {
             indicators.apply_player_hud(energy_fraction);
         }
         self.camera_runtime.set_mode_changed();
+        self.garage_game_init()?;
         self.show_progress_for_init(0.9, present)
     }
 
@@ -1278,24 +1278,14 @@ impl MissionLoadSession {
         present: &mut dyn FnMut(LoadingScreenFrame<'_>) -> Result<(), String>,
     ) -> Result<(), String> {
         self.game_init_admission()?;
-        // Run optional `GameInitEnd` over mission-global programs if initialized.
-        // Gracefully tolerate absent label or deferred opcodes without failing Init.
         if self.phase == MissionLoadPhase::PrefixComplete
             && self.loader.is_some()
             && self.game_init_programs.initialized
         {
-            if let Ok(mut budget) = DispatchBudget::new(GAME_INIT_DISPATCH_BUDGET) {
-                let _outcome = self.run_owned_global_program_in_world(
-                    b"GameInitEnd",
-                    &mut SessionGameDiffPrograms,
-                    &mut budget,
-                    &mut GameInitProgramDiagnostic,
-                    GAME_INIT_PROGRAM_LOCALES,
-                );
-                self.game_init_programs.budget_remaining = Some(budget.remaining());
-            }
+            self.request_game_init_end()?;
+        } else {
+            self.finish_game_init_programs();
         }
-        self.mission_counters.set_skip_frames(INIT_SKIP_FRAMES);
         self.show_progress_for_init(1.0, present)?;
         self.discard_loading_menus()?;
         self.load_save_progress.progress = None;
@@ -1307,6 +1297,18 @@ impl MissionLoadSession {
             self.open_muted = false;
         }
         Ok(())
+    }
+
+    // After GameInitEnd returns, apply pending changes to the existing lists
+    // before SetSkipFrames. A host that skipped ActorLists still needs the
+    // dirty flag when it builds them at first tick.
+    // mafia-re 2a0d9f5 game/mission/game.cpp:962-965 and Game.exe REA
+    // ev_30921810c9, RVAs 0x1a36dd-0x1a36fe.
+    pub(super) fn finish_game_init_programs(&mut self) {
+        if !self.actor_lists.needs_mission_init() {
+            super::mission_script_tick::synchronize_actor_lists(self);
+        }
+        self.mission_counters.set_skip_frames(INIT_SKIP_FRAMES);
     }
 
     /// Zero-leak host teardown for `TrackResources`, `Rmorf`, and
@@ -1723,7 +1725,7 @@ mod tests {
         assert!(session.camera_runtime.mode_changed());
 
         session.buffers_and_programs_for_init().unwrap();
-        assert_eq!(session.skip_frames_for_tick(), INIT_SKIP_FRAMES);
+        assert_eq!(session.skip_frames_for_tick(), 10);
         assert_eq!(session.open_restored(), Some(0.65));
         assert!(!session.open_muted());
         assert!((session.audio.master_gain().unwrap() - 0.65).abs() < 1e-6);

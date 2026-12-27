@@ -42,11 +42,49 @@ pub struct FrameAnim {
     pub guard_hi: u32,
 }
 
+/// Borrow the post-Open track. String notes use aligned pointer slots, never
+/// numeric note IDs. Those pointers stay inside the resource boundary.
+pub(crate) struct NoteKeys<'a> {
+    pub times: &'a [u16],
+    pub numbers: Option<&'a [u16]>,
+}
+
 impl FrameAnim {
     /// Low 32-bit channel flags dword (`ANIMF_POS`, `ANIMF_ROT`, `ANIMF_SCALE`,
     /// `ANIMF_NOTE`, `ANIMF_NOTE_STRING`) at word 0 of `keys_words`.
     pub fn flags(&self) -> u32 {
         flags_of(&self.keys_words).unwrap_or(0)
+    }
+
+    /// mafia-re 2a0d9f5 ls3df/I3D/anim/I3d_interpolator.cpp:523-552,305-334.
+    /// Numeric notes follow their times directly, including even counts.
+    pub(crate) fn note_keys(&self) -> Option<NoteKeys<'_>> {
+        let keys = &self.keys_words;
+        let flags = self.flags();
+        if flags & (ANIMF_NOTE | ANIMF_NOTE_STRING) == 0 {
+            return None;
+        }
+        let mut pos = 2;
+        for (flag, size) in [
+            (ANIMF_ROT, ANIM_ROT_KEY_WORDS),
+            (ANIMF_POS, ANIM_VECTOR_KEY_WORDS),
+            (ANIMF_SCALE, ANIM_VECTOR_KEY_WORDS),
+        ] {
+            if flags & flag != 0 {
+                pos = skip_counted_track(pos, keys, size)?;
+            }
+        }
+        let n = usize::from(*keys.get(pos)?);
+        let values = pos + 1 + n;
+        let times = keys.get(pos + 1..values)?;
+        let numbers = if flags & ANIMF_NOTE_STRING != 0 {
+            let aligned = values + usize::from(n.is_multiple_of(2));
+            keys.get(aligned..aligned + 2 * n)?;
+            None
+        } else {
+            Some(keys.get(values..values + n)?)
+        };
+        Some(NoteKeys { times, numbers })
     }
 
     /// Native rotation track `(times_u16, wxyz_values)` decoded directly from

@@ -981,6 +981,18 @@ impl MissionCounterState {
         self.skip_frames
     }
 
+    /// Working name for the inline presentation check. The scene and its
+    /// scripts still run on a hidden frame. Only the presentation consumes
+    /// a positive count (mafia-re 2a0d9f5 game/mission/Mission.h:309-319,
+    /// game/Main.cpp:601-604, GameLoopSingle GAME RVA 0x1be750).
+    pub fn present_frame(&mut self) -> bool {
+        if self.skip_frames <= 0 {
+            return true;
+        }
+        self.skip_frames -= 1;
+        false
+    }
+
     /// Working name (no outline RVA; inline, mafia-re
     /// `game/mission/Mission.h:290-294`, `C_mission::ResetMissionNumbers`):
     /// clears both the pending and the current mission number. `main` runs
@@ -1017,11 +1029,8 @@ impl MissionCounterState {
         self.next_mission_number != 0
     }
 
-    /// Working name (no outline RVA; flag read, mafia-re
-    /// `game/mission/Mission.h:145-148`, `skip_frames` at +0x78): whether any
-    /// skip-frames remain. `Open` clears the count (`Mission.cpp:628`) and
-    /// `Tick` counts it down (`Mission.cpp:553`); the nonzero test is inline
-    /// with no dedicated getter, so no Game.exe function entry is claimed.
+    /// Raw nonzero status. Presentation only decrements positive counts.
+    /// See [`Self::present_frame`].
     pub fn has_skip_frames(&self) -> bool {
         self.skip_frames != 0
     }
@@ -2013,6 +2022,21 @@ mod tests {
         assert_eq!(state.get_mission_number(), 5);
         state.reset_mission_numbers();
         assert!(!state.has_pending_mission_number());
+    }
+
+    #[test]
+    fn presentation_consumes_positive_frames_once_and_preserves_a_negative_count() {
+        let mut state = MissionCounterState::default();
+        state.set_skip_frames(10);
+        for remaining in (0..10).rev() {
+            assert!(!state.present_frame());
+            assert_eq!(state.get_skip_frames(), remaining);
+        }
+        assert!(state.present_frame());
+        assert_eq!(state.get_skip_frames(), 0);
+        state.set_skip_frames(i32::MIN);
+        assert!(state.present_frame());
+        assert_eq!(state.get_skip_frames(), i32::MIN);
     }
 
     #[test]
