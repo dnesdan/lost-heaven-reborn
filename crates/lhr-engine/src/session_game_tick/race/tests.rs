@@ -75,6 +75,7 @@ fn with_grid(count: usize, check: impl FnOnce(&mut MissionLoadSession, BoundActo
                 frame: None,
             })
             .collect(),
+        rival_dynamics: vec![crate::race_course::RaceRival::default(); count],
         player_slot,
         first_car: 0,
         script,

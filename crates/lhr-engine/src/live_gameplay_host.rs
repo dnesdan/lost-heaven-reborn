@@ -2123,6 +2123,8 @@ pub struct InteractiveInputTracker {
     pending_use_medkit: bool,
     pending_retry: bool,
     pending_manual_shift_delta: i8,
+    pending_siren_toggle: bool,
+    pending_turn_signal_delta: i8,
     pending_screenshot: bool,
     pending_mouse_yaw_delta: f32,
     pending_mouse_pitch_delta: f32,
@@ -2185,6 +2187,9 @@ impl InteractiveInputTracker {
                 KeyCode::KeyZ => self.pending_toggle_sniper_scope = true,
                 KeyCode::KeyN => self.pending_radio_delta = 1,
                 KeyCode::KeyB => self.pending_radio_delta = -1,
+                KeyCode::KeyK => self.pending_siren_toggle = true,
+                KeyCode::Comma => self.pending_turn_signal_delta = -1,
+                KeyCode::Period => self.pending_turn_signal_delta = 1,
                 KeyCode::KeyF => self.pending_fire_weapon = true,
                 KeyCode::KeyG => self.pending_use_medkit = true,
                 KeyCode::KeyX | KeyCode::PageUp => {
@@ -2291,6 +2296,8 @@ impl InteractiveInputTracker {
         self.pending_use_medkit = false;
         self.pending_retry = false;
         self.pending_manual_shift_delta = 0;
+        self.pending_siren_toggle = false;
+        self.pending_turn_signal_delta = 0;
         self.pending_screenshot = false;
         self.pending_mouse_yaw_delta = 0.0;
         self.pending_mouse_pitch_delta = 0.0;
@@ -2339,6 +2346,9 @@ impl InteractiveInputTracker {
         let use_medkit_pressed = std::mem::take(&mut self.pending_use_medkit);
         let retry_game_over = std::mem::take(&mut self.pending_retry);
         let manual_shift_delta = std::mem::take(&mut self.pending_manual_shift_delta).clamp(-1, 1);
+        let siren_toggle_pressed = std::mem::take(&mut self.pending_siren_toggle);
+        let turn_signal_delta = std::mem::take(&mut self.pending_turn_signal_delta).clamp(-1, 1);
+        let melee_block_held = self.held.contains(&KeyCode::KeyB) || self.right_mouse_held;
 
         let sensitivity =
             if options.mouse_sensitivity.is_finite() && options.mouse_sensitivity > 0.0 {
@@ -2390,6 +2400,9 @@ impl InteractiveInputTracker {
             retry_game_over,
             manual_transmission: options.manual_transmission,
             manual_shift_delta,
+            siren_toggle_pressed,
+            turn_signal_delta,
+            melee_block_held,
             look_yaw_delta: yaw_dir * CAMERA_ORBIT_YAW_STEP_RAD + mouse_yaw_delta,
             look_pitch_delta: pitch_dir * CAMERA_ORBIT_PITCH_STEP_RAD + mouse_pitch_delta,
         }
@@ -3489,7 +3502,18 @@ fn build_live_hud_telemetry(
     );
     hud.is_night_mission = is_night_mission(mission_label);
     hud.speed_limiter_on = tick_state.speed_limiter_enabled;
-    hud.rain_intensity = tick_state.weather_particles.rain_intensity;
+    let camera_under_roof =
+        session_world_fx::is_camera_under_roof(session.collision(), summary.camera_pos);
+    hud.rain_intensity = if camera_under_roof {
+        0.0
+    } else {
+        tick_state.weather_particles.rain_intensity
+    };
+    if tick_state.freeride_economy.active {
+        if let Some(detailed) = tick_state.freeride_economy.objective_text_detailed() {
+            hud.objective_text = Some(detailed);
+        }
+    }
     hud.exhaust_smoke_alpha = tick_state.weather_particles.exhaust_smoke_alpha;
     hud.particle_tick = tick_state.weather_particles.tick_counter;
     hud.crosshair_spread = tick_state.crosshair_spread();
@@ -6410,7 +6434,8 @@ impl LiveGameplaySessionController {
                     FIXED_TICK_MS
                 } else {
                     let radio_delta = self.input.take_radio_delta();
-                    if radio_delta != 0 {
+                    let in_car_for_radio = self.session.gameplay_tick_state().in_car.is_some();
+                    if radio_delta > 0 || (radio_delta < 0 && in_car_for_radio) {
                         let (track_path, track_title) = mafia_music::cycle_city_radio_track(
                             self.active_radio_track.as_deref(),
                             isize::from(radio_delta),
@@ -6562,6 +6587,9 @@ impl LiveGameplaySessionController {
             preview_seconds,
         )
         .map_err(|error| format!("World FX and dynamic lights update failed: {error}"))?;
+        self.session
+            .gameplay_tick_state_mut()
+            .set_detected_water_plane_y(snapshot.detected_water_plane_y);
         self.renderer
             .set_planar_reflection(resolve_planar_reflection_config(
                 &self.options,
@@ -10689,5 +10717,54 @@ mod tests {
         assert!(load_cutscene_overlay_texture(&installation, &mut cache, "missing.tga").is_none());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m61c_input_bindings_siren_melee_block_and_turn_signals() {
+        let mut tracker = InteractiveInputTracker::default();
+
+        // KeyK edge-triggers police siren toggle for one tick only.
+        assert!(!tracker.on_key(KeyCode::KeyK, ElementState::Pressed, false, false));
+        let t1 = tracker.take_tick_input();
+        assert!(t1.siren_toggle_pressed);
+        assert_eq!(t1.turn_signal_delta, 0);
+        assert!(!t1.melee_block_held);
+        let t2 = tracker.take_tick_input();
+        assert!(!t2.siren_toggle_pressed);
+        assert!(!tracker.on_key(KeyCode::KeyK, ElementState::Released, false, false));
+
+        // KeyB holds melee_block_held until released.
+        assert!(!tracker.on_key(KeyCode::KeyB, ElementState::Pressed, false, false));
+        assert!(tracker.take_tick_input().melee_block_held);
+        assert!(tracker.take_tick_input().melee_block_held);
+        assert!(!tracker.on_key(KeyCode::KeyB, ElementState::Released, false, false));
+        assert!(!tracker.take_tick_input().melee_block_held);
+
+        // Right mouse button also holds melee_block_held until released.
+        tracker.on_mouse_button(MouseButton::Right, ElementState::Pressed);
+        assert!(tracker.take_tick_input().melee_block_held);
+        tracker.on_mouse_button(MouseButton::Right, ElementState::Released);
+        assert!(!tracker.take_tick_input().melee_block_held);
+
+        // KeyComma (-1 left) and KeyPeriod (+1 right) edge-trigger manual turn signals.
+        assert!(!tracker.on_key(KeyCode::Comma, ElementState::Pressed, false, false));
+        assert_eq!(tracker.take_tick_input().turn_signal_delta, -1);
+        assert_eq!(tracker.take_tick_input().turn_signal_delta, 0);
+        assert!(!tracker.on_key(KeyCode::Comma, ElementState::Released, false, false));
+
+        assert!(!tracker.on_key(KeyCode::Period, ElementState::Pressed, false, false));
+        assert_eq!(tracker.take_tick_input().turn_signal_delta, 1);
+        assert_eq!(tracker.take_tick_input().turn_signal_delta, 0);
+        assert!(!tracker.on_key(KeyCode::Period, ElementState::Released, false, false));
+
+        // Focus loss clears held block and pending edge triggers.
+        assert!(!tracker.on_key(KeyCode::KeyK, ElementState::Pressed, false, false));
+        assert!(!tracker.on_key(KeyCode::Comma, ElementState::Pressed, false, false));
+        assert!(!tracker.on_key(KeyCode::KeyB, ElementState::Pressed, false, false));
+        tracker.on_focus_lost();
+        let after_blur = tracker.take_tick_input();
+        assert!(!after_blur.siren_toggle_pressed);
+        assert_eq!(after_blur.turn_signal_delta, 0);
+        assert!(!after_blur.melee_block_held);
     }
 }

@@ -21,6 +21,7 @@ use crate::vehicle_small_accessors::car_set_dynamic_colls_off;
 mod entry;
 #[path = "script_vehicle_lights.rs"]
 mod lights;
+pub(super) use lights::apply as apply_script_car_light;
 #[path = "script_vehicle_placement.rs"]
 mod placement;
 #[path = "script_vehicle_visibility.rs"]

@@ -52,9 +52,9 @@ use crate::session_hud_overlay::PoliceAlertKind;
 use crate::session_vehicle_audio_bridge::speech::{Speaker, SpeechOwner, SpeechPlayback};
 use crate::session_vehicle_audio_bridge::{
     chassis_direction_and_roll, collect_car_wheel_frames, release_gameplay_audio_bridge,
-    step_vehicle_drive_with_input, sync_gameplay_audio, wheel_local_rotation_quat, AudioCueInput,
-    GameplayAudioBridge, VehicleDriveInput, VehicleDriveParams, VehicleDriveState,
-    VehicleDriveStepOutput,
+    step_vehicle_drive_6dof, sync_gameplay_audio, wheel_local_rotation_quat, AudioCueInput,
+    GameplayAudioBridge, VehicleDrive6DofInput, VehicleDriveInput, VehicleDriveParams,
+    VehicleDriveState, VehicleDriveStepOutput,
 };
 use crate::visual_resources::MeshLevelKey;
 use crate::weapon_models;
@@ -79,6 +79,8 @@ pub(super) mod human_damage;
 mod human_target;
 #[path = "session_game_tick/navigation.rs"]
 mod navigation;
+#[path = "session_game_tick/on_foot.rs"]
+mod on_foot;
 #[path = "session_game_tick/player_inventory.rs"]
 mod player_inventory;
 #[path = "session_game_tick/pursuit.rs"]
@@ -721,6 +723,11 @@ impl LiveWeaponInventory {
     }
 }
 
+/// Maximum number of persistent 3D world decals (skidmarks, bullet holes, blood pools).
+pub const MAX_WORLD_DECALS: usize = 160;
+/// Smooth animated car boarding/exiting door transition duration (ms).
+const CAR_ENTRY_TRANSITION_DURATION_MS: u32 = 220;
+
 /// 3D skinned visual binding for one active [`crate::combat_gameplay::HostileCombatant`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct HostileVisualBinding {
@@ -739,6 +746,16 @@ pub struct HostileVisualBinding {
     pub last_shots_fired: u32,
     pub last_pos: [f32; 3],
     pub weapon_drop_spawned: bool,
+    /// Equipped retail `GAMEITEM_*` ID dropped when this hostile is defeated.
+    pub weapon_item_id: Option<u16>,
+    /// Selected directional `ORIGINAL_ANIMATION_CATALOG` death clip code from `death_anim_id_for_hit`.
+    pub death_anim_code: Option<u32>,
+    /// Most recent vertical hit zone recorded on this hostile (for directional death selection).
+    pub last_hit_zone: crate::combat_gameplay::HitZone,
+    /// Whether the fatal/last strike came from in front of the hostile.
+    pub last_hit_from_front: bool,
+    /// Last known crouching posture of this hostile combatant.
+    pub last_crouching: bool,
 }
 
 /// Active vehicle lockpicking progress (`INDF_THIEF` / `KradeniAuta01.i3d`).
@@ -756,9 +773,40 @@ pub struct LockpickState {
 pub struct DroppedWeaponPickup {
     pub pos: [f32; 3],
     pub weapon_slot: usize,
+    pub weapon_item_id: Option<u16>,
     pub ammo: u16,
     pub model_frame: Option<FrameKey>,
     pub phase: f32,
+}
+
+/// Smooth ~220 ms car boarding/exiting visual door transition state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CarEntryPhase {
+    Entering,
+    Exiting,
+}
+
+/// Active smooth boarding/exiting transition swinging a vehicle door frame over ~220 ms.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CarEntryTransition {
+    pub phase: CarEntryPhase,
+    pub car_frame: FrameKey,
+    pub door_frame: Option<(FrameKey, SQuat)>,
+    pub exit_right_side: bool,
+    pub elapsed_ms: u32,
+    pub duration_ms: u32,
+}
+
+/// Traffic driver cleanly ejected outside the door during carjacking, fleeing in panic
+/// and restored cleanly to original parent/transform on teardown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CarjackedDriverState {
+    pub frame: FrameKey,
+    pub orig_local_pos: [f32; 3],
+    pub orig_local_dir: [f32; 3],
+    pub pos: [f32; 3],
+    pub flee_dir: [f32; 2],
+    pub panic_remaining_ms: u32,
 }
 
 /// Host-driven smooth swing animation state for an interacted `C_door` actor,
@@ -812,6 +860,12 @@ pub struct GameplayInputState {
     pub manual_transmission: bool,
     /// One-shot manual gear shift request (`+1` upshift, `-1` downshift, `0` hold).
     pub manual_shift_delta: i8,
+    /// Toggle player-controlled police cruiser siren (`KeyK`).
+    pub siren_toggle_pressed: bool,
+    /// Toggle manual vehicle turn signals (`-1` left / `,`, `+1` right / `.`, `0` hold).
+    pub turn_signal_delta: i8,
+    /// Hold melee guard/block stance while unarmed or carrying a melee weapon (`KeyB` / RMB).
+    pub melee_block_held: bool,
     pub look_yaw_delta: f32,
     pub look_pitch_delta: f32,
 }
@@ -990,6 +1044,26 @@ pub struct GameplaySessionState {
     pub pursuer_pos: Option<[f32; 3]>,
     /// World-space position of an explosion triggered on the most recent tick (for 3D audio).
     pub recent_explosion_pos: Option<[f32; 3]>,
+    /// Persistent 3D world-space ground decals (tire skidmarks, bullet holes, blood pools),
+    /// FIFO-capped at [`MAX_WORLD_DECALS`] (`160`) and aged/pruned each tick.
+    pub world_decals: Vec<crate::session_world_fx::PersistentWorldDecal>,
+    /// Detected horizontal water plane elevation `Y` (meters) from scene water geometry.
+    pub detected_water_plane_y: Option<f32>,
+    /// Active smooth `Do_Jump` waist-high ledge vault arc on foot.
+    pub ledge_vault: Option<on_foot::LedgeVaultState>,
+    /// Active ~220 ms smooth car boarding/exiting visual door transition.
+    pub car_entry_transition: Option<CarEntryTransition>,
+    /// Traffic drivers cleanly ejected outside car doors during carjacking.
+    pub carjacked_drivers: Vec<CarjackedDriverState>,
+    /// Player-toggled police cruiser siren state (`KeyK`).
+    pub player_police_siren_active: bool,
+    /// Player manual turn-signal indicator state (`-1` left, `0` off, `+1` right).
+    pub player_turn_signal: i8,
+    /// Directional `ORIGINAL_ANIMATION_CATALOG` death clip code selected for Tommy on death.
+    pub player_death_anim_code: Option<u32>,
+    /// Original facing directions of `C_pumper` gas attendants oriented toward Tommy's car,
+    /// restored cleanly on teardown.
+    saved_pumper_dirs: Vec<(FrameKey, [f32; 3])>,
     pub initialized_from_scene: bool,
 }
 
@@ -1136,6 +1210,15 @@ impl PartialEq for GameplaySessionState {
             nearest_tram_pos,
             pursuer_pos,
             recent_explosion_pos,
+            world_decals,
+            detected_water_plane_y,
+            ledge_vault,
+            car_entry_transition,
+            carjacked_drivers,
+            player_police_siren_active,
+            player_turn_signal,
+            player_death_anim_code,
+            saved_pumper_dirs,
             initialized_from_scene,
         } = self;
 
@@ -1255,6 +1338,15 @@ impl PartialEq for GameplaySessionState {
             && *nearest_tram_pos == other.nearest_tram_pos
             && *pursuer_pos == other.pursuer_pos
             && *recent_explosion_pos == other.recent_explosion_pos
+            && *world_decals == other.world_decals
+            && *detected_water_plane_y == other.detected_water_plane_y
+            && *ledge_vault == other.ledge_vault
+            && *car_entry_transition == other.car_entry_transition
+            && *carjacked_drivers == other.carjacked_drivers
+            && *player_police_siren_active == other.player_police_siren_active
+            && *player_turn_signal == other.player_turn_signal
+            && *player_death_anim_code == other.player_death_anim_code
+            && *saved_pumper_dirs == other.saved_pumper_dirs
             && *initialized_from_scene == other.initialized_from_scene
     }
 }
@@ -1378,6 +1470,15 @@ impl Default for GameplaySessionState {
             nearest_tram_pos: None,
             pursuer_pos: None,
             recent_explosion_pos: None,
+            world_decals: Vec::new(),
+            detected_water_plane_y: None,
+            ledge_vault: None,
+            car_entry_transition: None,
+            carjacked_drivers: Vec::new(),
+            player_police_siren_active: false,
+            player_turn_signal: 0,
+            player_death_anim_code: None,
+            saved_pumper_dirs: Vec::new(),
             initialized_from_scene: false,
         }
     }
@@ -1473,6 +1574,26 @@ impl GameplaySessionState {
         );
         self.weather_particles =
             crate::weather_particles::WeatherParticleState::for_mission(mission_name);
+    }
+
+    /// Record a persistent 3D world-space decal (tire skidmark, bullet hole, ground blood pool),
+    /// enforcing the FIFO cap of [`MAX_WORLD_DECALS`] (`160`).
+    pub fn push_world_decal(&mut self, decal: crate::session_world_fx::PersistentWorldDecal) {
+        if self.world_decals.len() >= MAX_WORLD_DECALS {
+            self.world_decals.remove(0);
+        }
+        self.world_decals.push(decal);
+    }
+
+    /// Advance lifetimes and prune expired persistent 3D world decals.
+    pub fn tick_world_decals(&mut self, dt_ms: u32) {
+        if dt_ms == 0 || self.world_decals.is_empty() {
+            return;
+        }
+        for decal in &mut self.world_decals {
+            decal.age_ms = decal.age_ms.saturating_add(dt_ms);
+        }
+        self.world_decals.retain(|d| d.age_ms < d.max_age_ms);
     }
 
     /// Record a `CombatTarget`'s real 3D feet world Y coordinate (for stairs, balconies, slopes).
@@ -2969,6 +3090,7 @@ impl MissionLoadSession {
         self.gameplay_tick.car_gear = 1;
         self.gameplay_tick.car_rpm = 0.15;
         self.gameplay_tick.vehicle_drive = VehicleDriveState::default();
+        self.gameplay_tick.vehicle_drive.current_y = grid_y;
         let _ = self.apply_saved_player_pose(grid_pos, grid_yaw);
     }
 
@@ -4436,6 +4558,10 @@ impl MissionLoadSession {
         self.restore_vehicle_deform_backups();
         self.restore_punctured_wheels();
         self.restore_shattered_glass_frames();
+        self.restore_car_entry_transition();
+        self.restore_carjacked_drivers();
+        self.gameplay_tick.world_decals.clear();
+        self.gameplay_tick.ledge_vault = None;
         self.gameplay_tick.grenade_explosions.clear();
         self.reset_lip_sync_state();
         self.gameplay_tick.hostile_ai.clear();
@@ -4909,6 +5035,13 @@ impl MissionLoadSession {
         }
         self.gameplay_tick.police_roadblock_pos = Some(center);
         self.gameplay_tick.police.set_roadblock_active(true);
+        // Deploy an armed `C_irenka` roadblock spike strip directly across the approach lane.
+        let strip_pos = [
+            flush_pc24(center[0] - sin_y * 2.0),
+            center[1],
+            flush_pc24(center[2] - cos_y * 2.0),
+        ];
+        self.gameplay_tick.police.deploy_spike_strip(strip_pos);
 
         // Register 2 armed police officers flanking the roadblock cruisers.
         let officer_offsets: [(f32, f32); 2] = [(-3.8, 2.0), (3.8, 2.0)];
@@ -5310,6 +5443,7 @@ impl MissionLoadSession {
         self.release_patrol_cars();
         self.release_roadblock_models();
         self.gameplay_tick.police.set_roadblock_active(false);
+        self.gameplay_tick.police.clear_spike_strip();
         self.gameplay_tick.audio_bridge.set_siren(false);
     }
 
@@ -5914,6 +6048,9 @@ impl MissionLoadSession {
         }
         if self.gameplay_tick.combat.game_over {
             if input.retry_game_over {
+                self.restore_car_entry_transition();
+                self.restore_carjacked_drivers();
+                self.restore_pumper_dirs();
                 self.release_garage_spawned_car();
                 self.release_police_roadblocks();
                 self.release_hostile_visuals();
@@ -5999,6 +6136,11 @@ impl MissionLoadSession {
                 self.gameplay_tick.nearest_tram_pos = None;
                 self.gameplay_tick.pursuer_pos = None;
                 self.gameplay_tick.recent_explosion_pos = None;
+                self.gameplay_tick.world_decals.clear();
+                self.gameplay_tick.ledge_vault = None;
+                self.gameplay_tick.player_police_siren_active = false;
+                self.gameplay_tick.player_turn_signal = 0;
+                self.gameplay_tick.player_death_anim_code = None;
                 self.restore_player_lives(100, 100);
                 self.gameplay_tick.weapons = LiveWeaponInventory::default();
                 self.gameplay_tick.police.reset();
@@ -6110,6 +6252,9 @@ impl MissionLoadSession {
                 effective_input.use_medkit_pressed = false;
                 effective_input.cycle_weapon_delta = 0;
                 effective_input.toggle_sniper_scope_pressed = false;
+                effective_input.siren_toggle_pressed = false;
+                effective_input.turn_signal_delta = 0;
+                effective_input.melee_block_held = false;
             }
         }
 
@@ -6150,6 +6295,9 @@ impl MissionLoadSession {
             let want_lights = !self.headlights_active();
             self.gameplay_tick.city_tick.headlights_override = Some((car, want_lights));
         }
+
+        // Sync raised `C_bridge` zones so ambient city traffic yields before open drawbridges.
+        self.sync_raised_bridge_zones();
 
         // Living city AI tick (traffic cars, pedestrians, railways, drawbridges)
         // manages its own PC24 precision scope.
@@ -6310,12 +6458,27 @@ impl MissionLoadSession {
         let car_speed_kmh = self.gameplay_tick.car_speed_mps.abs() * 3.6;
 
         let player_yaw = self.gameplay_tick.player_yaw;
-        let _freeride_out = self.gameplay_tick.freeride_economy.tick_taxi_only(
-            clamped_ms,
-            [core.player_pos[0], core.player_pos[2]],
-            player_yaw,
-            in_car,
-        );
+        let in_taxi = in_car && self.is_driven_car_taxi();
+        let taxi_ev = self
+            .gameplay_tick
+            .freeride_economy
+            .tick_taxi_loop_authentic(
+                clamped_ms,
+                core.player_pos,
+                player_yaw,
+                in_taxi,
+                car_speed_kmh,
+            );
+        if let Some(hint) = taxi_ev.hint {
+            if self.gameplay_tick.city_service_prompt.is_none()
+                && !self.gameplay_tick.combat.game_over
+                && (in_taxi
+                    || (in_car
+                        && self.gameplay_tick.freeride_economy.distance_to_waypoint_m <= 28.0))
+            {
+                self.gameplay_tick.city_service_prompt = Some(hint.to_string());
+            }
+        }
 
         // Keep combat targets synced with newly ticked pedestrians.
         self.sync_combat_targets();
@@ -6436,6 +6599,7 @@ impl MissionLoadSession {
             self.gameplay_tick.crash_shake_intensity.max(0.65);
         let mut city_state = std::mem::take(&mut self.gameplay_tick.city_tick);
         city_tick::apply_ambient_impact(self, &mut city_state, ev.pos, ev.radius.max(2.5), 12.0);
+        city_state.trigger_pedestrian_panic(ev.pos, (ev.radius * 2.5).max(35.0));
         self.gameplay_tick.city_tick = city_state;
         dist_xz_finite([player_pos[0], player_pos[2]], [ev.pos[0], ev.pos[2]])
             .is_some_and(|d| d <= 60.0)
@@ -6490,6 +6654,9 @@ impl MissionLoadSession {
             .gameplay_tick
             .crosshair_hit_flash_ms
             .saturating_sub(dt_ms);
+        self.gameplay_tick.tick_world_decals(dt_ms);
+        self.tick_car_entry_transition(dt_ms);
+        self.tick_carjacked_drivers(dt_ms, dt_sec);
 
         if self.gameplay_tick.championship_results_open() {
             self.gameplay_tick.combat.tick_status_toast(dt_ms);
@@ -6552,6 +6719,61 @@ impl MissionLoadSession {
         // Handle authentic Mafia 1 speed limiter toggle (`F5`).
         if input.toggle_speed_limiter && self.player_controlled_car().is_some() {
             self.set_player_speed_limiter(!self.player_speed_limiter());
+        }
+
+        // Handle player-controlled police cruiser siren toggle (`KeyK`) and
+        // manual vehicle turn signals (`KeyComma` / `KeyPeriod`).
+        if let Some(car_actor) = self.player_controlled_car() {
+            if input.siren_toggle_pressed && self.is_driven_car_police(car_actor) {
+                self.gameplay_tick.player_police_siren_active =
+                    !self.gameplay_tick.player_police_siren_active;
+                let msg = if self.gameplay_tick.player_police_siren_active {
+                    "SIRÉNA ZAPNUTA"
+                } else {
+                    "SIRÉNA VYPNUTA"
+                };
+                self.gameplay_tick.combat.set_toast(msg, 1800);
+            }
+            if input.turn_signal_delta != 0 {
+                let req = input.turn_signal_delta.signum();
+                let next = if self.gameplay_tick.player_turn_signal == req {
+                    0
+                } else {
+                    req
+                };
+                self.gameplay_tick.player_turn_signal = next;
+                let msg = match next {
+                    -1 => "Levý blinkr",
+                    1 => "Pravý blinkr",
+                    _ => "Blinkry vypnuty",
+                };
+                self.gameplay_tick.combat.set_toast(msg, 1200);
+                if self.vehicle_main_lights(car_actor).is_some() {
+                    if let Some(loader) = self.loader.as_mut() {
+                        let cmd = match next {
+                            -1 => crate::original_program::ScriptCarLight::Left(
+                                crate::original_program::ScriptLightMode::On,
+                            ),
+                            1 => crate::original_program::ScriptCarLight::Right(
+                                crate::original_program::ScriptLightMode::On,
+                            ),
+                            _ => crate::original_program::ScriptCarLight::IndicatorsOff {
+                                automatic: true,
+                            },
+                        };
+                        let _ = script_vehicle::apply_script_car_light(
+                            &mut loader.content.actors.world,
+                            &mut self.game_inline,
+                            &mut self.gameplay_tick,
+                            car_actor,
+                            cmd,
+                        );
+                    }
+                }
+            }
+        } else {
+            self.gameplay_tick.player_police_siren_active = false;
+            self.gameplay_tick.player_turn_signal = 0;
         }
 
         // Handle camera mode cycling and free-look orbit deltas before movement
@@ -6647,9 +6869,101 @@ impl MissionLoadSession {
         }
 
         let in_car_now = self.gameplay_tick.in_car.is_some();
+        // Water drowning check (`MAT_WATER_DEATH` or submerging below `detected_water_plane_y`).
+        if !self.gameplay_tick.combat.game_over
+            && on_foot::check_water_drowning(
+                &self.collision,
+                player_pos,
+                self.gameplay_tick.detected_water_plane_y,
+                in_car_now,
+            )
+        {
+            self.trigger_water_drowning(in_car_now);
+        }
+
+        // Check crossing a deployed Tier 3 police roadblock `C_irenka` spike strip.
+        if in_car_now
+            && !self.gameplay_tick.combat.game_over
+            && self
+                .gameplay_tick
+                .police
+                .check_spike_strip_puncture(player_pos, self.gameplay_tick.car_speed_mps)
+        {
+            if let Some(car_actor) = self.gameplay_tick.in_car {
+                if let Some(car_frame) = self.resolve_live_actor_frame(car_actor) {
+                    self.puncture_vehicle_wheel(car_frame, 0);
+                    self.puncture_vehicle_wheel(car_frame, 1);
+                }
+            }
+            self.gameplay_tick.crash_shake_ms = self.gameplay_tick.crash_shake_ms.max(240);
+            self.gameplay_tick.crash_shake_intensity =
+                self.gameplay_tick.crash_shake_intensity.max(0.55);
+            self.gameplay_tick
+                .combat
+                .set_toast("PŘEJETÍ HŘEBÍKOVÉHO PÁSU — PRORAŽENÉ PNEUMATIKY!", 3200);
+        }
+
+        // Check moving-vehicle pedestrian strike (hit-and-run detection + blood decal + panic).
+        let mut hit_pedestrian_this_tick = false;
+        if in_car_now
+            && !self.gameplay_tick.combat.game_over
+            && self.gameplay_tick.car_speed_mps.abs() > 2.2
+        {
+            let struck: Vec<(u32, [f32; 3])> = self
+                .gameplay_tick
+                .city_tick
+                .pedestrians
+                .iter()
+                .filter(|ped| !ped.defeated && (ped.pos[1] - player_pos[1]).abs() <= 2.0)
+                .filter(|ped| {
+                    dist_xz_finite([player_pos[0], player_pos[2]], [ped.pos[0], ped.pos[2]])
+                        .is_some_and(|d| d <= 2.05)
+                })
+                .map(|ped| (ped.frame.0, ped.pos))
+                .collect();
+            if !struck.is_empty() {
+                hit_pedestrian_this_tick = true;
+                let mut city_state = std::mem::take(&mut self.gameplay_tick.city_tick);
+                for &(ped_frame_id, ped_pos) in &struck {
+                    city_tick::trigger_pedestrian_combat_reaction(
+                        self,
+                        &mut city_state,
+                        ped_frame_id,
+                        true,
+                    );
+                    city_state.trigger_pedestrian_panic(ped_pos, 22.0);
+                }
+                self.gameplay_tick.city_tick = city_state;
+                for &(_, ped_pos) in &struck {
+                    let blood_y = self.query_ground_height(ped_pos);
+                    self.gameplay_tick.push_world_decal(
+                        crate::session_world_fx::PersistentWorldDecal {
+                            pos: [ped_pos[0], blood_y, ped_pos[2]],
+                            yaw: self.gameplay_tick.player_yaw,
+                            width: 0.78,
+                            length: 0.92,
+                            color: [0.42, 0.03, 0.03, 0.85],
+                            age_ms: 0,
+                            max_age_ms: 25_000,
+                        },
+                    );
+                }
+            }
+        }
+
         // Classify the actual collision before its damage can disable the unit.
         let rammed_police = in_car_now && self.rammed_police(car_collision_res);
         if in_car_now {
+            if let Some(res) = car_collision_res {
+                if let Some(contact) = res.vehicle_contact {
+                    self.apply_player_rival_ram(
+                        contact.frame,
+                        contact.point,
+                        res.impact_normal_xz,
+                        contact.speed_loss_mps,
+                    );
+                }
+            }
             let prev_speed = finite_or_zero(self.gameplay_tick.prev_car_speed_mps).abs();
             let cur_speed = finite_or_zero(self.gameplay_tick.car_speed_mps).abs();
             let speed_drop = (prev_speed - cur_speed).max(0.0);
@@ -6672,6 +6986,9 @@ impl MissionLoadSession {
                 if damage >= 10.0 {
                     self.gameplay_tick.combat.set_toast("NÁRAZ!", 1200);
                 }
+                self.gameplay_tick
+                    .city_tick
+                    .trigger_pedestrian_panic(player_pos, 20.0);
                 if let Some(car_actor) = self.gameplay_tick.in_car {
                     if let Some(car_frame) = self.resolve_live_actor_frame(car_actor) {
                         self.handle_car_crash_m42(car_frame, speed_drop, car_collision_res);
@@ -6720,23 +7037,30 @@ impl MissionLoadSession {
                 })?;
             }
         }
-        self.gameplay_tick.weather_particles.tick(
-            dt_ms,
-            in_car_now,
-            speed_kmh,
-            self.gameplay_tick.rain_effects_enabled,
-        );
+        let roof_probe_pos = [
+            flush_pc24(player_pos[0]),
+            flush_pc24(player_pos[1] + 1.5),
+            flush_pc24(player_pos[2]),
+        ];
+        let under_roof =
+            crate::session_world_fx::is_camera_under_roof(&self.collision, roof_probe_pos);
+        let rain_visible_now = self.gameplay_tick.rain_effects_enabled && !under_roof;
+        self.gameplay_tick
+            .weather_particles
+            .tick(dt_ms, in_car_now, speed_kmh, rain_visible_now);
         let script_weather = self.gameplay_tick.mission_scripts.script_weather;
         if script_weather.active {
             self.gameplay_tick.weather_particles.rain_scene = script_weather.on;
             if let Some(override_rain) = script_weather.rain_intensity_override {
-                self.gameplay_tick.weather_particles.rain_intensity =
-                    if self.gameplay_tick.rain_effects_enabled {
-                        override_rain.clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
+                self.gameplay_tick.weather_particles.rain_intensity = if rain_visible_now {
+                    override_rain.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
             }
+        }
+        if under_roof {
+            self.gameplay_tick.weather_particles.rain_intensity = 0.0;
         }
         self.gameplay_tick
             .mission_scripts
@@ -6780,6 +7104,12 @@ impl MissionLoadSession {
             return self.hold_race_results(active_camera, primary_sector, dt_sec);
         }
         let in_vehicle = in_car_now || self.gameplay_tick.in_tram.is_some();
+        let unarmed_or_melee = !in_vehicle
+            && (self.gameplay_tick.weapons.holstered
+                || crate::combat_gameplay::is_melee_slot(self.gameplay_tick.weapons.active_slot));
+        self.gameplay_tick
+            .combat
+            .set_melee_blocking(input.melee_block_held, unarmed_or_melee);
         let player_inventory::WeaponInput {
             fire_requested,
             reload_requested,
@@ -7021,6 +7351,11 @@ impl MissionLoadSession {
                 }
             }
         }
+        if combat_out.shot_fired {
+            self.gameplay_tick
+                .city_tick
+                .trigger_pedestrian_panic(player_pos, 32.0);
+        }
         let attack_triggered = combat_out.shot_fired || combat_out.melee_swung || punch_swung;
         if combat_out.melee_swung || punch_swung {
             let mut dynamic_hit = false;
@@ -7172,42 +7507,67 @@ impl MissionLoadSession {
             }
         }
 
-        // Tick hostile return-fire AI: spawn incoming enemy tracers and apply player hit damage.
+        // Tick tactical hostile return-fire AI (`step_hostiles_tactical` with crouching,
+        // magazine reloads, flanking, and real `TestLineV` LOS gating BEFORE firing).
         let police_may_fire = police_response == pursuit::PoliceResponse::Automatic
             && self.gameplay_tick.police.tier() == crate::police_pursuit::PoliceTier::Shootout;
         let visuals = &self.gameplay_tick.hostile_visuals;
-        // The AI rolls accuracy and starts its HUD splash before the host
-        // can test the actual segment. Keep any older splash decaying when
-        // every would-be hit is stopped by cover.
         let ai = &self.gameplay_tick.hostile_ai;
         let previous_splash = (
             ai.blood_splash_ms.saturating_sub(dt_ms),
             ai.blood_splash_screen_xy,
         );
-        let hostile_events = self.gameplay_tick.hostile_ai.tick_filtered(
-            dt_ms,
-            player_pos,
-            !self.gameplay_tick.combat.game_over,
-            |shooter| {
-                !pursuit::is_police_officer(shooter.id)
-                    || (police_may_fire
-                        && pursuit::officer_present(&self.arena, visuals, shooter.id)
-                        && pursuit::visible(&self.collision, shooter.pos, player_pos))
-            },
-        );
+        // Snapshot positions of any police officers not currently permitted to open fire
+        // (e.g. Tier 2 Arrest officers or officers without a visible 3D model) so tactical
+        // LOS gating keeps them non-lethal until Tier 3 Shootout.
+        let blocked_police_xz: Vec<[f32; 2]> = ai
+            .shooters()
+            .iter()
+            .filter(|s| {
+                pursuit::is_police_officer(s.id)
+                    && (!police_may_fire || !pursuit::officer_present(&self.arena, visuals, s.id))
+            })
+            .map(|s| [s.pos[0], s.pos[2]])
+            .collect();
+        let player_crouching = self.gameplay_tick.crouching;
+        let hostile_events = if self.gameplay_tick.combat.game_over {
+            self.gameplay_tick.hostile_ai.blood_splash_ms = self
+                .gameplay_tick
+                .hostile_ai
+                .blood_splash_ms
+                .saturating_sub(dt_ms);
+            Vec::new()
+        } else {
+            let collision = &self.collision;
+            self.gameplay_tick.hostile_ai.step_hostiles_tactical(
+                dt_ms,
+                player_pos,
+                player_crouching,
+                |muzzle, target| {
+                    if blocked_police_xz.iter().any(|&xz| {
+                        (muzzle[0] - xz[0]).abs() < 0.05 && (muzzle[2] - xz[1]).abs() < 0.05
+                    }) {
+                        return false;
+                    }
+                    raycast_static_fraction_in_collision(
+                        collision,
+                        muzzle,
+                        target,
+                        crate::collision_queries::COLF2_SEE_THROUGH,
+                    )
+                    .is_none_or(|f| f >= 0.99)
+                },
+            )
+        };
         let mut cover_cars = None;
         let mut player_hit = false;
         for ev in hostile_events {
-            let shooter_muzzle = [
-                flush_pc24(ev.shooter_pos[0]),
-                flush_pc24(ev.shooter_pos[1] + 1.35),
-                flush_pc24(ev.shooter_pos[2]),
-            ];
-            let target_torso = [
-                flush_pc24(ev.target_pos[0]),
-                flush_pc24(ev.target_pos[1] + 1.35),
-                flush_pc24(ev.target_pos[2]),
-            ];
+            // `step_hostiles_tactical` already supplies real muzzle and crouch-adjusted aim Y.
+            let shooter_muzzle = flush_vec3(ev.shooter_pos);
+            let target_torso = flush_vec3(ev.target_pos);
+            self.gameplay_tick
+                .city_tick
+                .trigger_pedestrian_panic(shooter_muzzle, 28.0);
             let cars = cover_cars.get_or_insert_with(|| self.live_vehicle_frames());
             let cover = self.checked_shot_obstruction(cars, shooter_muzzle, target_torso)?;
             let end = cover.map_or(target_torso, |hit| hit.point);
@@ -7238,6 +7598,33 @@ impl MissionLoadSession {
                     self.gameplay_tick.combat.blood_splash_ms.max(360);
                 self.gameplay_tick.combat.damage_flash_ms =
                     self.gameplay_tick.combat.damage_flash_ms.max(220);
+                let blood_y = self.query_ground_height(player_pos);
+                self.gameplay_tick.push_world_decal(
+                    crate::session_world_fx::PersistentWorldDecal {
+                        pos: [player_pos[0], blood_y, player_pos[2]],
+                        yaw: self.gameplay_tick.player_yaw,
+                        width: 0.48,
+                        length: 0.56,
+                        color: [0.42, 0.03, 0.03, 0.80],
+                        age_ms: 0,
+                        max_age_ms: 20_000,
+                    },
+                );
+                if self.gameplay_tick.combat.game_over {
+                    let facing = direction_from_yaw(self.gameplay_tick.player_yaw);
+                    let to_shooter = [
+                        shooter_muzzle[0] - player_pos[0],
+                        0.0,
+                        shooter_muzzle[2] - player_pos[2],
+                    ];
+                    let from_front = facing[0] * to_shooter[0] + facing[2] * to_shooter[2] >= 0.0;
+                    self.gameplay_tick.player_death_anim_code =
+                        Some(crate::human_anim_blender::death_anim_id_for_hit(
+                            crate::combat_gameplay::HitZone::Body,
+                            self.gameplay_tick.crouching,
+                            from_front,
+                        ));
+                }
                 if self.gameplay_tick.lockpick.is_some() {
                     self.cancel_lockpick();
                 }
@@ -7256,33 +7643,61 @@ impl MissionLoadSession {
             self.cancel_lockpick();
         }
 
-        // Contact from an occupied cruiser affects evasion. Arrest requires
-        // a living officer with a clear line of approach on the same level.
+        // Contact from an occupied cruiser affects evasion. Witnessed speeding/red-light
+        // tickets use `step_with_witness` with real nearest police cruiser/officer distance;
+        // hit-and-run pedestrian strikes escalate immediately to Tier 2 Arrest.
         let killed_officer =
             self.gameplay_tick.police_officer_count() < police_officers_alive_before;
         let nearest_officer_dist_m = self.nearest_police_officer(player_pos);
         let patrol_distance_m = self.nearest_patrol_car(player_pos);
-        let police_ev = police_response.tick(
-            &mut self.gameplay_tick.police,
-            crate::police_pursuit::PolicePursuitInput {
+        let ambient_cruiser_dist_m = self.nearest_ambient_police_cruiser(player_pos);
+        let nearest_witness_dist_m = nearest_officer_dist_m
+            .into_iter()
+            .chain(patrol_distance_m)
+            .chain(ambient_cruiser_dist_m)
+            .reduce(f32::min)
+            .unwrap_or(f32::INFINITY);
+        let effective_police_speed_kmh = if in_car_now {
+            speed_kmh
+        } else {
+            self.game_inline.player_speed().abs() * 3.6
+        };
+        let use_witness_step = police_response == pursuit::PoliceResponse::Automatic
+            && !self.gameplay_tick.combat.game_over
+            && !explosion_near
+            && !killed_officer
+            && !rammed_police
+            && (self.gameplay_tick.police.tier() == crate::police_pursuit::PoliceTier::Clear
+                || hit_pedestrian_this_tick);
+        let police_ev = if use_witness_step {
+            self.gameplay_tick.police.step_with_witness(
                 dt_ms,
-                enabled: !self.gameplay_tick.combat.game_over,
-                in_car: in_car_now,
-                speed_kmh: if in_car_now {
-                    speed_kmh
-                } else {
-                    self.game_inline.player_speed().abs() * 3.6
+                effective_police_speed_kmh,
+                crate::police_pursuit::SPEEDING_THRESHOLD_KMH,
+                nearest_witness_dist_m,
+                combat_out.shot_fired,
+                hit_pedestrian_this_tick,
+                false,
+            )
+        } else {
+            police_response.tick(
+                &mut self.gameplay_tick.police,
+                crate::police_pursuit::PolicePursuitInput {
+                    dt_ms,
+                    enabled: !self.gameplay_tick.combat.game_over,
+                    in_car: in_car_now,
+                    speed_kmh: effective_police_speed_kmh,
+                    player_pos,
+                    fired_weapon: combat_out.shot_fired,
+                    explosion_near,
+                    rammed_police,
+                    killed_officer,
+                    nearest_officer_dist_m,
+                    cash_usd: self.gameplay_tick.freeride_economy.cash_usd,
                 },
-                player_pos,
-                fired_weapon: combat_out.shot_fired,
-                explosion_near,
-                rammed_police,
-                killed_officer,
-                nearest_officer_dist_m,
-                cash_usd: self.gameplay_tick.freeride_economy.cash_usd,
-            },
-            patrol_distance_m,
-        );
+                patrol_distance_m,
+            )
+        };
         if police_ev.fine_paid {
             self.gameplay_tick
                 .freeride_economy
@@ -7320,36 +7735,47 @@ impl MissionLoadSession {
         // Rotate and auto-collect dropped 3D weapon pickups on walk-over.
         self.tick_dropped_weapons(player_pos, dt_sec);
 
+        // Tick nearby `C_pumper` gas station attendants so they orient toward Tommy's car.
+        self.tick_pumper_attendants(player_pos);
+
         // Gas station refueling (`C_pumper` + retail Lost Heaven gas stations).
-        if in_car_now
-            && speed_kmh < 6.0
-            && self.gameplay_tick.combat.car_fuel < 0.99
-            && !self.gameplay_tick.combat.game_over
-        {
+        if in_car_now && speed_kmh < 6.0 && !self.gameplay_tick.combat.game_over {
             let extra_pumps = self.collect_live_pumper_positions();
             if let Some(prox) = crate::city_services::nearest_gas_station(player_pos, &extra_pumps)
             {
-                if input.use_medkit_pressed {
-                    let outcome = crate::city_services::try_refuel_vehicle(
-                        &mut self.gameplay_tick.combat.car_fuel,
-                        &mut self.gameplay_tick.freeride_economy.cash_usd,
-                        self.gameplay_tick.freeride_economy.active,
-                    );
-                    self.gameplay_tick
-                        .freeride_economy
-                        .set_toast(outcome.toast, 2800);
-                    if outcome.refueled {
-                        if let (Some(actor), Some(loader)) =
-                            (self.gameplay_tick.in_car, self.loader.as_mut())
-                        {
-                            if let Ok((car, _)) =
-                                loader.content.actors.world.car_and_services_mut(actor)
+                if self.gameplay_tick.combat.car_fuel < 0.99 {
+                    if input.use_medkit_pressed {
+                        let outcome = crate::city_services::try_refuel_vehicle(
+                            &mut self.gameplay_tick.combat.car_fuel,
+                            &mut self.gameplay_tick.freeride_economy.cash_usd,
+                            self.gameplay_tick.freeride_economy.active,
+                        );
+                        self.gameplay_tick
+                            .freeride_economy
+                            .set_toast(outcome.toast, 2800);
+                        if outcome.refueled {
+                            if let (Some(actor), Some(loader)) =
+                                (self.gameplay_tick.in_car, self.loader.as_mut())
                             {
-                                if car.game_init_entered() {
-                                    let _ =
-                                        car.publish_host_fuel(self.gameplay_tick.combat.car_fuel);
+                                if let Ok((car, _)) =
+                                    loader.content.actors.world.car_and_services_mut(actor)
+                                {
+                                    if car.game_init_entered() {
+                                        let _ = car
+                                            .publish_host_fuel(self.gameplay_tick.combat.car_fuel);
+                                    }
                                 }
                             }
+                        } else {
+                            let price_tag = if self.gameplay_tick.freeride_economy.active {
+                                format!("${}", crate::city_services::GAS_REFUEL_COST_USD)
+                            } else {
+                                "ZDARMA".to_string()
+                            };
+                            self.gameplay_tick.city_service_prompt = Some(format!(
+                                "[G] Natankovat plnou nádrž ({price_tag}) — {}",
+                                prox.name
+                            ));
                         }
                     } else {
                         let price_tag = if self.gameplay_tick.freeride_economy.active {
@@ -7362,18 +7788,23 @@ impl MissionLoadSession {
                             prox.name
                         ));
                     }
-                } else {
-                    let price_tag = if self.gameplay_tick.freeride_economy.active {
-                        format!("${}", crate::city_services::GAS_REFUEL_COST_USD)
-                    } else {
-                        "ZDARMA".to_string()
-                    };
+                } else if !extra_pumps.is_empty() {
                     self.gameplay_tick.city_service_prompt = Some(format!(
-                        "[G] Natankovat plnou nádrž ({price_tag}) — {}",
+                        "Obsluha čerpací stanice: Nádrž je plná ({})",
                         prox.name
                     ));
                 }
             }
+        }
+        // Lucas Bertone's Workshop interaction (`G`) under Giuliano Bridge.
+        if !self.gameplay_tick.combat.game_over
+            && crate::city_services::is_near_lucas_bertone(player_pos)
+            && input.use_medkit_pressed
+        {
+            let hint = crate::city_services::lucas_bertone_service_hint(
+                self.gameplay_tick.salieri_garage.stored_cars.len(),
+            );
+            self.gameplay_tick.combat.set_toast(hint, 3600);
         }
         if self.gameplay_tick.city_service_prompt.is_none() && !self.gameplay_tick.combat.game_over
         {
@@ -7651,15 +8082,9 @@ impl MissionLoadSession {
             .find(|s| s.id == shooter_id)
             .copied()?;
 
-        let dist = dist_xz_finite(
-            [player_pos[0], player_pos[2]],
-            [shooter.pos[0], shooter.pos[2]],
-        )
-        .unwrap_or(f32::INFINITY);
         // A firearm already tested the exact muzzle-to-torso segment.
-        // Keep the older body-height visibility check for melee only.
+        // Melee hits (even under 2.5 m) ALWAYS enforce static LOS to prevent wall-clip punching.
         let visible = out.shot_fired
-            || dist <= 2.5
             || self.has_static_line_of_sight(player_pos, [shooter.pos[0], shooter.pos[2]]);
         if !visible {
             if let Some(t) = self
@@ -9149,6 +9574,13 @@ impl MissionLoadSession {
     }
 
     fn resolve_player_anim_set(&mut self, key: HumanAnimKey) -> Option<AnimationSetKey> {
+        if key.loco == HumanLocomotionKind::Death {
+            if let Some(death_code) = self.gameplay_tick.player_death_anim_code {
+                if let Some(set) = self.resolve_player_anim_code(death_code) {
+                    return Some(set);
+                }
+            }
+        }
         let (primary, fallback) = catalog_codes_for(key);
         if let Some(set) = self.resolve_player_anim_code(primary) {
             return Some(set);
@@ -9195,6 +9627,9 @@ impl MissionLoadSession {
         }
         if self.gameplay_tick.combat.is_melee_swinging() {
             return HumanAnimKey::new(HumanWeaponStance::Unarmed, HumanLocomotionKind::MeleeSwing);
+        }
+        if self.gameplay_tick.combat.melee_blocking {
+            return HumanAnimKey::new(HumanWeaponStance::Unarmed, HumanLocomotionKind::MeleeBlock);
         }
         // mafia-re 2a0d9f5 game/actors/C_human.cpp:5419-5427,5441-5462,
         // 8579-8614. The carry overrides are on the ordinary walking clips.
@@ -9338,9 +9773,9 @@ impl MissionLoadSession {
             return Ok(false);
         };
 
-        // Priority 1a: Exit current car.
+        // Priority 1a: Exit current car (with left-door TestLineV obstruction fallback
+        // to the right/passenger side and ~220 ms animated door swing).
         if let Some(car_actor) = self.gameplay_tick.in_car {
-            // Exit the car: place Tommy 2.0m to the left of the car at ground height.
             let car_frame = self.resolve_live_actor_frame(car_actor);
             let (car_pos, car_dir) = if let Some(cframe) = car_frame {
                 let pos = self
@@ -9360,11 +9795,7 @@ impl MissionLoadSession {
             };
 
             let horiz_dir = sanitize_direction([car_dir[0], 0.0, car_dir[2]]);
-            let left = sanitize_direction([-horiz_dir[2], 0.0, horiz_dir[0]]);
-            let exit_x = flush_pc24(car_pos[0] + left[0] * CAR_EXIT_LEFT_OFFSET_M);
-            let exit_z = flush_pc24(car_pos[2] + left[2] * CAR_EXIT_LEFT_OFFSET_M);
-            let exit_y = self.query_ground_height([exit_x, car_pos[1], exit_z]);
-            let exit_pos = [exit_x, exit_y, exit_z];
+            let (exit_pos, exit_right_side) = self.resolve_car_exit_position(car_pos, horiz_dir);
 
             let restore_parent = self
                 .gameplay_tick
@@ -9405,7 +9836,12 @@ impl MissionLoadSession {
             self.restore_saved_brake_lights();
             self.gameplay_tick.punctured_wheel_spark_positions.clear();
             self.gameplay_tick.in_car = None;
+            self.gameplay_tick.player_police_siren_active = false;
+            self.gameplay_tick.player_turn_signal = 0;
             self.sync_driven_vehicle();
+            if let Some(cframe) = car_frame {
+                self.begin_car_entry_transition(CarEntryPhase::Exiting, cframe, exit_right_side);
+            }
             self.gameplay_tick.player_yaw = yaw_from_direction(horiz_dir);
             self.gameplay_tick.car_speed_mps = 0.0;
             self.gameplay_tick.prev_car_speed_mps = 0.0;
@@ -9515,7 +9951,15 @@ impl MissionLoadSession {
         if !self.gameplay_tick.race_allows_car(car_actor) {
             return Err("a rival occupies this racer".into());
         }
+        // Carjacking: if boarding an occupied active traffic car, eject the traffic
+        // driver cleanly outside the door with panic reaction and police witness alert.
+        self.eject_carjacked_traffic_driver(car_actor, car_frame);
+        self.begin_car_entry_transition(CarEntryPhase::Entering, car_frame, false);
+        self.gameplay_tick.ledge_vault = None;
         if self.board_live_driver(player_actor, car_actor)? {
+            if let Ok(car_pos) = self.arena.frame_world_position(car_frame) {
+                self.gameplay_tick.vehicle_drive.current_y = flush_pc24(car_pos[1]);
+            }
             return Ok(());
         }
         self.gameplay_tick
@@ -9599,6 +10043,9 @@ impl MissionLoadSession {
         self.gameplay_tick.car_gear = 1;
         self.gameplay_tick.car_rpm = 0.15;
         self.gameplay_tick.vehicle_drive = VehicleDriveState::default();
+        if let Ok(car_pos) = self.arena.frame_world_position(car_frame) {
+            self.gameplay_tick.vehicle_drive.current_y = flush_pc24(car_pos[1]);
+        }
 
         let mut settings = GameplayCameraSettings;
         let _ = self
@@ -10145,6 +10592,7 @@ impl MissionLoadSession {
         primary_sector: Option<FrameKey>,
         pos: [f32; 3],
         weapon_slot: usize,
+        weapon_item_id: Option<u16>,
         ammo: u16,
     ) {
         // Enforce fixed cap (16) by cleanly releasing the oldest pickup first.
@@ -10227,6 +10675,7 @@ impl MissionLoadSession {
             .push(DroppedWeaponPickup {
                 pos: drop_pos,
                 weapon_slot,
+                weapon_item_id,
                 ammo,
                 model_frame,
                 phase: 0.0,
@@ -10251,11 +10700,18 @@ impl MissionLoadSession {
                 let _ = self.arena.release(wf);
             }
         }
+        if let Some(item_id) = pickup.weapon_item_id {
+            self.gameplay_tick.weapons.unlocked_weapons_mask |=
+                crate::combat_gameplay::weapon_unlock_bit(item_id);
+        }
         let slot_idx = pickup
             .weapon_slot
             .min(self.gameplay_tick.weapons.slots.len() - 1);
         let slot = &mut self.gameplay_tick.weapons.slots[slot_idx];
-        let label = slot.label;
+        let label = pickup
+            .weapon_item_id
+            .and_then(crate::combat_gameplay::mafia_weapon_spec)
+            .map_or(slot.label, |spec| spec.hud_label);
         if slot.is_throwable {
             slot.loaded = slot.loaded.saturating_add(pickup.ammo);
         } else if !crate::combat_gameplay::is_melee_slot(slot_idx) {
@@ -10553,9 +11009,23 @@ impl MissionLoadSession {
         let Ok(model_frames) = self.arena.model(model).map(|m| m.frames.clone()) else {
             return Ok(());
         };
-        let Some((key, set_key)) = self
-            .gameplay_human_clip(actor, frame, key)?
+        let death_override = if key.loco == HumanLocomotionKind::Death {
+            self.gameplay_tick
+                .hostile_visuals
+                .get(binding_idx)
+                .and_then(|b| b.death_anim_code)
+                .and_then(|code| self.resolve_player_anim_code(code))
+        } else {
+            None
+        };
+        let Some((key, set_key)) = death_override
             .map(|set| (key, set))
+            .or_else(|| {
+                self.gameplay_human_clip(actor, frame, key)
+                    .ok()
+                    .flatten()
+                    .map(|set| (key, set))
+            })
             .or_else(|| {
                 self.running_human_clip(
                     model,
@@ -10629,18 +11099,49 @@ impl MissionLoadSession {
         player_pos: [f32; 3],
         dt_ms: u32,
     ) -> Result<(), String> {
+        #[derive(Clone, Copy)]
+        struct HostileSyncSnapshot {
+            id: u32,
+            pos: [f32; 3],
+            health: i32,
+            alerted: bool,
+            shots_fired: u32,
+            crouching: bool,
+            weapon_damage: u8,
+            max_mag_ammo: u8,
+        }
+
         // Snapshot current hostile combatants so we can bind/update without borrow conflicts.
-        let shooters: Vec<(u32, [f32; 3], i32, bool, u32)> = self
+        let shooters: Vec<HostileSyncSnapshot> = self
             .gameplay_tick
             .hostile_ai
             .shooters()
             .iter()
             .filter(|c| c.health > 0)
-            .map(|c| (c.id, c.pos, c.health, c.alerted, c.shots_fired))
+            .map(|c| HostileSyncSnapshot {
+                id: c.id,
+                pos: c.pos,
+                health: c.health,
+                alerted: c.alerted,
+                shots_fired: c.shots_fired,
+                crouching: c.crouching,
+                weapon_damage: c.weapon_damage,
+                max_mag_ammo: c.max_mag_ammo,
+            })
             .collect();
 
         // Lazily bind any newly registered hostile combatant (capped at MAX_HOSTILE_SHOOTERS = 16).
-        for &(id, pos, health, _, shots_fired) in &shooters {
+        for &HostileSyncSnapshot {
+            id,
+            pos,
+            health,
+            shots_fired,
+            crouching,
+            weapon_damage,
+            max_mag_ammo,
+            ..
+        } in &shooters
+        {
             if self
                 .gameplay_tick
                 .hostile_visuals
@@ -10660,6 +11161,12 @@ impl MissionLoadSession {
                 .then(|| self.claim_scene_hostile_actor(player_actor, player_frame, primary_sector))
                 .flatten()
             {
+                let weapon_item_id = self.resolve_hostile_equipped_weapon_id(
+                    id,
+                    Some(actor),
+                    weapon_damage,
+                    max_mag_ammo,
+                );
                 let frame = saved_frame.frame;
                 let local_pos = self.world_pos_to_frame_local(frame, world_pos);
                 let _ = self.arena.set_frame_position(frame, local_pos);
@@ -10681,10 +11188,17 @@ impl MissionLoadSession {
                         last_shots_fired: shots_fired,
                         last_pos: world_pos,
                         weapon_drop_spawned: false,
+                        weapon_item_id: Some(weapon_item_id),
+                        death_anim_code: None,
+                        last_hit_zone: crate::combat_gameplay::HitZone::Body,
+                        last_hit_from_front: true,
+                        last_crouching: crouching,
                     });
             } else if let Some(model) =
                 self.spawn_owned_hostile_model(id, primary_sector, world_pos)
             {
+                let weapon_item_id =
+                    self.resolve_hostile_equipped_weapon_id(id, None, weapon_damage, max_mag_ammo);
                 self.gameplay_tick
                     .hostile_visuals
                     .push(HostileVisualBinding {
@@ -10702,12 +11216,21 @@ impl MissionLoadSession {
                         last_shots_fired: shots_fired,
                         last_pos: world_pos,
                         weapon_drop_spawned: false,
+                        weapon_item_id: Some(weapon_item_id),
+                        death_anim_code: None,
+                        last_hit_zone: crate::combat_gameplay::HitZone::Body,
+                        last_hit_from_front: true,
+                        last_crouching: crouching,
                     });
             }
         }
 
         // Sync transforms, combat reaction timers, dropped weapon spawns, and 2-channel animations.
-        let mut drops_to_spawn: Vec<([f32; 3], usize, u16)> = Vec::new();
+        let mut drops_to_spawn: Vec<([f32; 3], usize, Option<u16>, u16)> = Vec::new();
+        let last_shot_zone = self
+            .gameplay_tick
+            .last_shot_hit_zone
+            .unwrap_or(crate::combat_gameplay::HitZone::Body);
         let binding_len = self.gameplay_tick.hostile_visuals.len();
         for idx in 0..binding_len {
             let (hostile_id, frame, was_defeated) = {
@@ -10717,22 +11240,37 @@ impl MissionLoadSession {
             if self.arena.frame(frame).is_err() {
                 continue;
             }
+            let frame_dir = self
+                .arena
+                .frame_world_direction(frame)
+                .unwrap_or([0.0, 0.0, 1.0]);
 
-            if let Some(&(_, pos, health, alerted, shots_fired)) =
-                shooters.iter().find(|&&(id, _, _, _, _)| id == hostile_id)
+            if let Some(&HostileSyncSnapshot {
+                pos,
+                health,
+                alerted,
+                shots_fired,
+                crouching,
+                ..
+            }) = shooters.iter().find(|s| s.id == hostile_id)
             {
                 let ground_y = self.query_ground_height(pos);
                 let world_pos = [flush_pc24(pos[0]), ground_y, flush_pc24(pos[2])];
+                let to_player_x = player_pos[0] - world_pos[0];
+                let to_player_z = player_pos[2] - world_pos[2];
+                let hit_from_front = frame_dir[0] * to_player_x + frame_dir[2] * to_player_z >= 0.0;
                 let (anim_key, instant, run_direction) = {
                     let b = &mut self.gameplay_tick.hostile_visuals[idx];
                     if was_defeated {
                         b.weapon_drop_spawned = false;
+                        b.death_anim_code = None;
                         b.last_shots_fired = shots_fired;
                         b.last_health = health;
                         b.hit_anim_ms = 0;
                         b.fire_anim_ms = 0;
                     }
                     b.defeated = false;
+                    b.last_crouching = crouching;
                     b.hit_anim_ms = b.hit_anim_ms.saturating_sub(dt_ms);
                     b.fire_anim_ms = b.fire_anim_ms.saturating_sub(dt_ms);
                     if shots_fired > b.last_shots_fired {
@@ -10743,6 +11281,8 @@ impl MissionLoadSession {
                     }
                     if health < b.last_health {
                         b.hit_anim_ms = HOSTILE_HIT_ANIM_DURATION_MS;
+                        b.last_hit_zone = last_shot_zone;
+                        b.last_hit_from_front = hit_from_front;
                     }
                     b.last_health = health;
                     let motion = [
@@ -10757,20 +11297,33 @@ impl MissionLoadSession {
                     b.last_pos = world_pos;
 
                     let key = if b.hit_anim_ms > 0 {
-                        HumanAnimKey::new(
+                        HumanAnimKey::new_crouched(
                             HumanWeaponStance::Pistol,
                             HumanLocomotionKind::HitReaction,
+                            crouching,
                         )
                     } else if b.fire_anim_ms > 0 {
-                        HumanAnimKey::new(HumanWeaponStance::Pistol, HumanLocomotionKind::Firing)
+                        HumanAnimKey::new_crouched(
+                            HumanWeaponStance::Pistol,
+                            HumanLocomotionKind::Firing,
+                            crouching,
+                        )
                     } else if run_direction.is_some() {
                         HumanAnimKey::new(HumanWeaponStance::Unarmed, HumanLocomotionKind::Run)
                     } else if pursuit::is_patrol_officer(hostile_id) && !alerted {
                         HumanAnimKey::new(HumanWeaponStance::Unarmed, HumanLocomotionKind::Idle)
                     } else if alerted {
-                        HumanAnimKey::new(HumanWeaponStance::Pistol, HumanLocomotionKind::AlertAim)
+                        HumanAnimKey::new_crouched(
+                            HumanWeaponStance::Pistol,
+                            HumanLocomotionKind::AlertAim,
+                            crouching,
+                        )
                     } else {
-                        HumanAnimKey::new(HumanWeaponStance::Pistol, HumanLocomotionKind::Idle)
+                        HumanAnimKey::new_crouched(
+                            HumanWeaponStance::Pistol,
+                            HumanLocomotionKind::Idle,
+                            crouching,
+                        )
                     };
                     (key, was_defeated, run_direction)
                 };
@@ -10791,21 +11344,47 @@ impl MissionLoadSession {
                 let _ = self.arena.update_frame(frame);
                 self.apply_hostile_blended_animation(idx, anim_key, dt_ms, instant)?;
             } else {
-                // Hostile has been defeated: play one-shot Death collapse and spawn dropped weapon once.
+                // Hostile has been defeated: select authentic directional Death clip via
+                // `death_anim_id_for_hit` and drop the hostile's actual equipped `weapon_item_id`.
                 let just_defeated = {
                     let b = &mut self.gameplay_tick.hostile_visuals[idx];
                     b.defeated = true;
                     b.fire_anim_ms = 0;
                     b.hit_anim_ms = 0;
+                    if !was_defeated || b.death_anim_code.is_none() {
+                        let to_player_x = player_pos[0] - b.last_pos[0];
+                        let to_player_z = player_pos[2] - b.last_pos[2];
+                        let from_front =
+                            frame_dir[0] * to_player_x + frame_dir[2] * to_player_z >= 0.0;
+                        b.last_hit_zone = last_shot_zone;
+                        b.last_hit_from_front = from_front;
+                        b.death_anim_code = Some(crate::human_anim_blender::death_anim_id_for_hit(
+                            b.last_hit_zone,
+                            b.last_crouching,
+                            b.last_hit_from_front,
+                        ));
+                    }
                     if !b.weapon_drop_spawned {
                         b.weapon_drop_spawned = true;
-                        let drop_slot = (hostile_id as usize) % 3;
-                        let drop_ammo: u16 = match drop_slot {
-                            0 => 14, // Colt 1911
-                            1 => 30, // Thompson 1928
-                            _ => 8,  // Pump Shotgun
+                        let item_id = b
+                            .weapon_item_id
+                            .unwrap_or(crate::combat_gameplay::GAMEITEM_COLT_1911);
+                        let spec = crate::combat_gameplay::weapon_spec_for_item_id(item_id);
+                        let drop_slot = spec.slot_index;
+                        let drop_ammo: u16 = match spec.kind {
+                            crate::combat_gameplay::MafiaWeaponKind::Pistol => {
+                                (spec.mag_size.max(7) * 2).min(u32::from(u16::MAX)) as u16
+                            }
+                            crate::combat_gameplay::MafiaWeaponKind::Smg => {
+                                spec.mag_size.clamp(20, 30) as u16
+                            }
+                            crate::combat_gameplay::MafiaWeaponKind::Shotgun
+                            | crate::combat_gameplay::MafiaWeaponKind::Rifle => {
+                                spec.mag_size.max(5).min(u32::from(u16::MAX)) as u16
+                            }
+                            _ => 1,
                         };
-                        drops_to_spawn.push((b.last_pos, drop_slot, drop_ammo));
+                        drops_to_spawn.push((b.last_pos, drop_slot, Some(item_id), drop_ammo));
                     }
                     !was_defeated
                 };
@@ -10815,8 +11394,8 @@ impl MissionLoadSession {
             }
         }
 
-        for (drop_pos, slot, ammo) in drops_to_spawn {
-            self.spawn_dropped_weapon(primary_sector, drop_pos, slot, ammo);
+        for (drop_pos, slot, weapon_item_id, ammo) in drops_to_spawn {
+            self.spawn_dropped_weapon(primary_sector, drop_pos, slot, weapon_item_id, ammo);
         }
         Ok(())
     }
@@ -11239,6 +11818,45 @@ impl MissionLoadSession {
             .frame_world_position(pframe)
             .map_err(|error| format!("on-foot GetWorldPos: {error:?}"))?;
 
+        // Continue active smooth `Do_Jump` waist-high ledge vault arc before regular walk.
+        if let Some(mut vault) = self.gameplay_tick.ledge_vault {
+            let (vault_pos, finished) = vault.step(dt_ms);
+            self.gameplay_tick.ledge_vault = if finished { None } else { Some(vault) };
+            self.gameplay_tick.crouching = false;
+            self.gameplay_tick.airborne = false;
+            self.gameplay_tick.vertical_vel_mps = 0.0;
+            self.gameplay_tick.player_moving = !finished;
+            let facing = direction_from_yaw(self.gameplay_tick.player_yaw);
+            self.arena
+                .set_frame_position(pframe, vault_pos)
+                .map_err(|error| format!("ledge vault SetPos: {error:?}"))?;
+            self.arena
+                .set_frame_direction(pframe, facing, 0.0)
+                .map_err(|error| format!("ledge vault SetDir: {error:?}"))?;
+            self.arena
+                .update_frame(pframe)
+                .map_err(|error| format!("ledge vault Update: {error:?}"))?;
+            if let (Some(actor), Some(loader)) = (player_actor, self.loader.as_mut()) {
+                if let Ok(base) = loader.content.actors.world.state_mut_inner(actor) {
+                    base.set_pos(vault_pos);
+                    base.set_dir(facing);
+                }
+            }
+            self.game_inline.set_player_pos(vault_pos);
+            self.game_inline.set_player_speed(FOOT_WALK_SPEED_MPS);
+            let jump_key = HumanAnimKey::new(HumanWeaponStance::Unarmed, HumanLocomotionKind::Jump);
+            *player_anim_ticked =
+                self.apply_player_blended_animation(pframe, jump_key, dt_ms, 0.0, false)?;
+            if let (Some(actor), Some(loader)) = (player_actor, self.loader.as_mut()) {
+                loader.content.actors.world.sync_on_foot_collisions(
+                    &mut self.arena,
+                    &mut self.collision,
+                    actor,
+                )?;
+            }
+            return Ok(vault_pos);
+        }
+
         // mafia-re 2a0d9f5 game/actors/C_human.cpp:6133-6139,7691-7695.
         let carrying = self.player_carry_action().is_some();
         if carrying || self.gameplay_tick.lockpick.is_some() {
@@ -11248,6 +11866,49 @@ impl MissionLoadSession {
             && self.gameplay_tick.in_car.is_none()
             && self.gameplay_tick.in_tram.is_none()
         {
+            if let Some(vault_target) = on_foot::detect_ledge_vault_target(
+                &self.collision,
+                cur_pos,
+                self.gameplay_tick.player_yaw,
+            ) {
+                let mut vault = on_foot::LedgeVaultState::new(cur_pos, vault_target);
+                let (vault_pos, finished) = vault.step(dt_ms);
+                self.gameplay_tick.ledge_vault = if finished { None } else { Some(vault) };
+                self.gameplay_tick.crouching = false;
+                self.gameplay_tick.airborne = false;
+                self.gameplay_tick.vertical_vel_mps = 0.0;
+                self.gameplay_tick.player_moving = true;
+                let facing = direction_from_yaw(self.gameplay_tick.player_yaw);
+                self.arena
+                    .set_frame_position(pframe, vault_pos)
+                    .map_err(|error| format!("ledge vault start SetPos: {error:?}"))?;
+                self.arena
+                    .set_frame_direction(pframe, facing, 0.0)
+                    .map_err(|error| format!("ledge vault start SetDir: {error:?}"))?;
+                self.arena
+                    .update_frame(pframe)
+                    .map_err(|error| format!("ledge vault start Update: {error:?}"))?;
+                if let (Some(actor), Some(loader)) = (player_actor, self.loader.as_mut()) {
+                    if let Ok(base) = loader.content.actors.world.state_mut_inner(actor) {
+                        base.set_pos(vault_pos);
+                        base.set_dir(facing);
+                    }
+                }
+                self.game_inline.set_player_pos(vault_pos);
+                self.game_inline.set_player_speed(FOOT_WALK_SPEED_MPS);
+                let jump_key =
+                    HumanAnimKey::new(HumanWeaponStance::Unarmed, HumanLocomotionKind::Jump);
+                *player_anim_ticked =
+                    self.apply_player_blended_animation(pframe, jump_key, dt_ms, 0.0, true)?;
+                if let (Some(actor), Some(loader)) = (player_actor, self.loader.as_mut()) {
+                    loader.content.actors.world.sync_on_foot_collisions(
+                        &mut self.arena,
+                        &mut self.collision,
+                        actor,
+                    )?;
+                }
+                return Ok(vault_pos);
+            }
             self.gameplay_tick.vertical_vel_mps = JUMP_INITIAL_VEL_MPS;
             self.gameplay_tick.airborne = true;
             self.gameplay_tick.crouching = false;
@@ -11567,7 +12228,50 @@ impl MissionLoadSession {
                 .set_toast("Došlo palivo! Natankuj u čerpací stanice [G].", 3000);
             self.gameplay_tick.fuel_empty_toast_cooldown_ms = 3500;
         }
-        let drive = step_vehicle_drive_with_input(
+        // Flip recovery: when rolled onto its roof, allow pressing `R` or `F` to right
+        // the vehicle cleanly, otherwise surface the Czech flip recovery prompt.
+        if self.gameplay_tick.vehicle_drive.flipped {
+            if input.reload_weapon || input.retry_game_over || input.fire_weapon {
+                self.gameplay_tick.vehicle_drive.right_flipped_vehicle();
+                self.gameplay_tick
+                    .combat
+                    .set_toast("Vozidlo postaveno zpět na kola.", 1800);
+            } else if self.gameplay_tick.combat.active_toast().is_none() {
+                self.gameplay_tick.combat.set_toast(
+                    "Vozidlo převráceno — stiskni [R] pro postavení na kola.",
+                    1600,
+                );
+            }
+        }
+
+        // Sample terrain slope, surface grip (material + wet rain multiplier), and ground height
+        // for full 6-DOF vehicle physics (`step_vehicle_drive_6dof`).
+        let (pre_fwd_x, pre_fwd_z) = self.gameplay_tick.player_yaw.sin_cos();
+        let pre_front_y = self.query_ground_height([
+            cur_pos[0] + pre_fwd_x * CAR_SLOPE_HALF_SPAN_M,
+            cur_pos[1],
+            cur_pos[2] + pre_fwd_z * CAR_SLOPE_HALF_SPAN_M,
+        ]);
+        let pre_rear_y = self.query_ground_height([
+            cur_pos[0] - pre_fwd_x * CAR_SLOPE_HALF_SPAN_M,
+            cur_pos[1],
+            cur_pos[2] - pre_fwd_z * CAR_SLOPE_HALF_SPAN_M,
+        ]);
+        let slope_sin =
+            ((pre_front_y - pre_rear_y) / (CAR_SLOPE_HALF_SPAN_M * 2.0)).clamp(-0.65, 0.65);
+        let ground_sample = on_foot::query_ground_hit_y_and_material(&self.collision, cur_pos);
+        let ground_y_opt = ground_sample.map(|(y, _)| y);
+        let surface_grip = on_foot::surface_grip_for_material(
+            ground_sample.and_then(|(_, m)| m),
+            self.gameplay_tick.weather_particles.rain_intensity,
+        );
+        if !self.gameplay_tick.vehicle_drive.airborne
+            && self.gameplay_tick.vehicle_drive.vertical_vel_mps.abs() < 1e-4
+        {
+            self.gameplay_tick.vehicle_drive.current_y = flush_pc24(cur_pos[1]);
+        }
+
+        let drive = step_vehicle_drive_6dof(
             &mut self.gameplay_tick.vehicle_drive,
             &params,
             VehicleDriveInput {
@@ -11579,8 +12283,38 @@ impl MissionLoadSession {
                 manual_shift_delta: input.manual_shift_delta,
                 fuel_empty,
             },
+            VehicleDrive6DofInput {
+                slope_sin,
+                surface_grip,
+                ground_y: ground_y_opt,
+                external_vel_impulse_xz: [0.0, 0.0],
+                external_yaw_impulse: 0.0,
+                heading_yaw_rad: self.gameplay_tick.player_yaw,
+            },
             dt_sec,
         );
+        if drive.flipped && self.gameplay_tick.combat.active_toast().is_none() {
+            self.gameplay_tick.combat.set_toast(
+                "Vozidlo převráceno — stiskni [R] pro postavení na kola.",
+                1600,
+            );
+        }
+        // Apply heavy suspension touchdown impact (> 5.5 m/s) as crash damage + camera shake.
+        if drive.landing_impact_mps > 5.5 && !self.gameplay_tick.player_vehicle_disabled() {
+            let landing_dmg = ((drive.landing_impact_mps - 5.5) * 3.5).clamp(4.0, 28.0);
+            self.gameplay_tick
+                .combat
+                .apply_car_damage(landing_dmg, crate::combat_gameplay::CombatVehicle::Live);
+            self.gameplay_tick.crash_shake_ms = self.gameplay_tick.crash_shake_ms.max(280);
+            self.gameplay_tick.crash_shake_intensity = self
+                .gameplay_tick
+                .crash_shake_intensity
+                .max((drive.landing_impact_mps / 12.0).clamp(0.25, 1.0));
+            self.gameplay_tick.crash_audio_intensity = self
+                .gameplay_tick
+                .crash_audio_intensity
+                .max((drive.landing_impact_mps / 12.0).clamp(0.25, 1.0));
+        }
         let mut speed = if championship_hold_grid {
             self.gameplay_tick.vehicle_drive.speed_mps = 0.0;
             0.0
@@ -11614,10 +12348,14 @@ impl MissionLoadSession {
             wrap_angle(self.gameplay_tick.player_yaw + drive.yaw_rate_rad_s * dt_sec);
 
         let (fwd_x, fwd_z) = self.gameplay_tick.player_yaw.sin_cos();
+        let vel_xz = self
+            .gameplay_tick
+            .vehicle_drive
+            .world_velocity_xz(self.gameplay_tick.player_yaw);
         let desired_pos = [
-            flush_pc24(cur_pos[0] + fwd_x * speed * dt_sec),
+            flush_pc24(cur_pos[0] + vel_xz[0] * dt_sec),
             cur_pos[1],
-            flush_pc24(cur_pos[2] + fwd_z * speed * dt_sec),
+            flush_pc24(cur_pos[2] + vel_xz[1] * dt_sec),
         ];
         let coll = self.resolve_session_vehicle_move(
             cur_pos,
@@ -11627,9 +12365,59 @@ impl MissionLoadSession {
             car_actor,
             car_frame,
         );
-        let (next_x, center_y, next_z) = (coll.pos[0], coll.pos[1], coll.pos[2]);
-        let speed = flush_pc24(coll.adjusted_speed_mps);
+        let (mut next_x, mut center_y, mut next_z) = (coll.pos[0], coll.pos[1], coll.pos[2]);
+        if drive.airborne && drive.current_y.is_finite() {
+            center_y = flush_pc24(drive.current_y.max(center_y));
+        }
+        let mut speed = flush_pc24(coll.adjusted_speed_mps);
         self.gameplay_tick.vehicle_drive.speed_mps = speed;
+
+        // Resolve against live dynamic `C_railway` tram wagons & raised `C_bridge` leaves/barriers.
+        let dynamic_obstacles = self.collect_dynamic_obstacle_obbs();
+        if !dynamic_obstacles.is_empty() {
+            let (dyn_pos, dyn_impulse) =
+                super::collision_response::resolve_vehicle_against_dynamic_obstacles(
+                    cur_pos,
+                    [next_x, center_y, next_z],
+                    self.gameplay_tick.player_yaw,
+                    [
+                        super::collision_response::VEHICLE_DEFAULT_HALF_WIDTH_M,
+                        0.9,
+                        super::collision_response::VEHICLE_DEFAULT_HALF_LENGTH_M,
+                    ],
+                    speed,
+                    params.mass_kg,
+                    &dynamic_obstacles,
+                );
+            if let Some(imp) = dyn_impulse {
+                self.gameplay_tick.vehicle_drive.apply_external_impulse(
+                    imp.mover_vel_delta_xz,
+                    imp.mover_yaw_delta,
+                    self.gameplay_tick.player_yaw,
+                );
+                next_x = dyn_pos[0];
+                next_z = dyn_pos[2];
+                speed = flush_pc24(self.gameplay_tick.vehicle_drive.speed_mps);
+                if imp.closing_speed_mps > 3.5 && !self.gameplay_tick.player_vehicle_disabled() {
+                    let dmg = (imp.closing_speed_mps * 3.0).clamp(4.0, 28.0);
+                    self.gameplay_tick
+                        .combat
+                        .apply_car_damage(dmg, crate::combat_gameplay::CombatVehicle::Live);
+                    self.gameplay_tick.crash_shake_ms = self.gameplay_tick.crash_shake_ms.max(280);
+                    self.gameplay_tick.crash_shake_intensity = self
+                        .gameplay_tick
+                        .crash_shake_intensity
+                        .max((imp.closing_speed_mps / 12.0).clamp(0.25, 1.0));
+                    self.gameplay_tick.crash_audio_intensity = self
+                        .gameplay_tick
+                        .crash_audio_intensity
+                        .max((imp.closing_speed_mps / 12.0).clamp(0.25, 1.0));
+                    self.gameplay_tick
+                        .city_tick
+                        .trigger_pedestrian_panic([next_x, center_y, next_z], 20.0);
+                }
+            }
+        }
 
         // Ground height raycast at front/rear samples for slope pitch.
         let front_y = self.query_ground_height([
@@ -11659,17 +12447,46 @@ impl MissionLoadSession {
             drive.body_pitch_rad + droop_pitch,
             drive.body_roll_rad + droop_roll,
         );
+        let total_roll = flush_pc24((body_roll + drive.rollover_angle_rad).clamp(-PI, PI));
         let next_pos = [next_x, center_y, next_z];
 
         self.arena
             .set_frame_position(car_frame, next_pos)
             .map_err(|error| format!("car SetPos: {error:?}"))?;
         self.arena
-            .set_frame_direction(car_frame, car_dir, flush_pc24(body_roll))
+            .set_frame_direction(car_frame, car_dir, total_roll)
             .map_err(|error| format!("car SetDir: {error:?}"))?;
         self.arena
             .update_frame(car_frame)
             .map_err(|error| format!("car Update: {error:?}"))?;
+
+        // Emit persistent 3D rear-tire skidmarks when skidding/drifting on the road.
+        if drive.skid_intensity > 0.35
+            && !drive.airborne
+            && speed.abs() > 1.5
+            && self.gameplay_tick.tick_count.is_multiple_of(2)
+        {
+            let right_x = fwd_z;
+            let right_z = -fwd_x;
+            let alpha = (0.35 + drive.skid_intensity * 0.42).clamp(0.35, 0.80);
+            let strip_len = (speed.abs() * dt_sec * 2.4).clamp(0.45, 1.85);
+            for side in [-0.74_f32, 0.74_f32] {
+                let wx = flush_pc24(next_x + right_x * side - fwd_x * 1.25);
+                let wz = flush_pc24(next_z + right_z * side - fwd_z * 1.25);
+                let wy = self.query_ground_height([wx, center_y, wz]);
+                self.gameplay_tick.push_world_decal(
+                    crate::session_world_fx::PersistentWorldDecal {
+                        pos: [wx, wy, wz],
+                        yaw: self.gameplay_tick.player_yaw,
+                        width: 0.24,
+                        length: strip_len,
+                        color: [0.06, 0.06, 0.06, alpha],
+                        age_ms: 0,
+                        max_age_ms: 14_000,
+                    },
+                );
+            }
+        }
 
         // Spin & steer all four wheel frames (`WHL0`/`WHR0` front, `WHL1`/`WHR1` rear),
         // applying local +Y droop tuck, sinusoidal camber wobble, and rim-spark contact
@@ -12824,6 +13641,15 @@ impl MissionLoadSession {
         let _ = self.arena.update_frame(wheel);
     }
 
+    /// Puncture a specific wheel slot (`0=FL, 1=FR, 2=RL, 3=RR`) on `car_frame`,
+    /// recording the puncture state and applying visual tire droop tuck.
+    pub(crate) fn puncture_vehicle_wheel(&mut self, car_frame: FrameKey, slot: usize) {
+        if slot < 4 {
+            self.gameplay_tick.set_wheel_punctured(car_frame, slot);
+            self.tuck_punctured_wheel_slot_under_car(car_frame, slot);
+        }
+    }
+
     fn tuck_punctured_wheel_slot_under_car(&mut self, car_frame: FrameKey, slot: usize) {
         let wheels = collect_car_wheel_frames(&self.arena, car_frame);
         let candidates: Vec<(FrameKey, bool)> = wheels
@@ -13448,6 +14274,9 @@ impl MissionLoadSession {
         // BEFORE releasing gameplay animation caches so zero_leaks=true holds.
         crate::session_cutscene_host::release_session_cutscene_host(self);
 
+        self.restore_car_entry_transition();
+        self.restore_carjacked_drivers();
+        self.restore_pumper_dirs();
         self.detach_carcyclopedia_car_model();
         self.release_garage_spawned_car();
         self.detach_equipped_weapon_mesh()?;
@@ -13756,6 +14585,608 @@ impl MissionLoadSession {
             }
         }
         out
+    }
+
+    /// Gently orient nearby `C_pumper` gas station attendants toward Tommy when he
+    /// pulls into a Lost Heaven gas station, saving original directions for zero-leak teardown.
+    fn tick_pumper_attendants(&mut self, player_pos: [f32; 3]) {
+        let mut pumpers: Vec<(FrameKey, [f32; 3])> = Vec::new();
+        if let Some(loader) = self.loader.as_ref() {
+            let world = &loader.content.actors.world;
+            for source in [ActorSource::Primary, ActorSource::Static] {
+                for slot in world.source(source) {
+                    let Some(actor) = *slot else {
+                        continue;
+                    };
+                    let Ok(st) = world.state(actor) else {
+                        continue;
+                    };
+                    if st.vtable != ActorVtable::Pumper {
+                        continue;
+                    }
+                    if let Some(frame) = self.resolve_live_actor_frame(actor) {
+                        if let Some(pos) = self.frame_world_or_local_pos(frame) {
+                            if dist_xz_finite([player_pos[0], player_pos[2]], [pos[0], pos[2]])
+                                .is_some_and(|d| d <= 14.0 && d > 0.25)
+                            {
+                                pumpers.push((frame, pos));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (frame, pos) in pumpers {
+            if !self
+                .gameplay_tick
+                .saved_pumper_dirs
+                .iter()
+                .any(|&(f, _)| f == frame)
+            {
+                if let Ok(orig_dir) = self.arena.frame_world_direction(frame) {
+                    self.gameplay_tick.saved_pumper_dirs.push((frame, orig_dir));
+                }
+            }
+            let dir = sanitize_direction([player_pos[0] - pos[0], 0.0, player_pos[2] - pos[2]]);
+            let _ = self.arena.set_frame_direction(frame, dir, 0.0);
+            let _ = self.arena.update_frame(frame);
+        }
+    }
+
+    fn restore_pumper_dirs(&mut self) {
+        for (frame, orig_dir) in self.gameplay_tick.saved_pumper_dirs.drain(..) {
+            if self.arena.frame(frame).is_ok() {
+                let _ = self
+                    .arena
+                    .set_frame_direction(frame, sanitize_direction(orig_dir), 0.0);
+                let _ = self.arena.update_frame(frame);
+            }
+        }
+    }
+
+    /// Resolve a car exit position checking left-door obstruction via `TestLineV`
+    /// and falling back to the right/passenger side if the left door is blocked by a wall.
+    pub(super) fn resolve_car_exit_position(
+        &self,
+        car_pos: [f32; 3],
+        horiz_dir: [f32; 3],
+    ) -> ([f32; 3], bool) {
+        let left = sanitize_direction([-horiz_dir[2], 0.0, horiz_dir[0]]);
+        let right = [-left[0], 0.0, -left[2]];
+        let origin = [
+            flush_pc24(car_pos[0]),
+            flush_pc24(car_pos[1] + 0.9),
+            flush_pc24(car_pos[2]),
+        ];
+        let left_x = flush_pc24(car_pos[0] + left[0] * CAR_EXIT_LEFT_OFFSET_M);
+        let left_z = flush_pc24(car_pos[2] + left[2] * CAR_EXIT_LEFT_OFFSET_M);
+        let left_hit = self.raycast_static_fraction(origin, [left_x, origin[1], left_z]);
+        let right_x = flush_pc24(car_pos[0] + right[0] * CAR_EXIT_LEFT_OFFSET_M);
+        let right_z = flush_pc24(car_pos[2] + right[2] * CAR_EXIT_LEFT_OFFSET_M);
+
+        let (chosen_x, chosen_z, use_right) = if left_hit.is_none() {
+            (left_x, left_z, false)
+        } else {
+            let right_hit = self.raycast_static_fraction(origin, [right_x, origin[1], right_z]);
+            if right_hit.is_none() || right_hit.unwrap_or(0.0) > left_hit.unwrap_or(0.0) {
+                (right_x, right_z, true)
+            } else {
+                let safe_frac = (left_hit.unwrap_or(0.5) - 0.15).clamp(0.25, 0.95);
+                (
+                    flush_pc24(car_pos[0] + left[0] * CAR_EXIT_LEFT_OFFSET_M * safe_frac),
+                    flush_pc24(car_pos[2] + left[2] * CAR_EXIT_LEFT_OFFSET_M * safe_frac),
+                    false,
+                )
+            }
+        };
+        let exit_y = self.query_ground_height([chosen_x, car_pos[1], chosen_z]);
+        ([chosen_x, exit_y, chosen_z], use_right)
+    }
+
+    fn find_car_door_frame(&self, car_frame: FrameKey, right_side: bool) -> Option<FrameKey> {
+        let mut stack = vec![car_frame];
+        let mut visited = 0usize;
+        let mut fallback = None;
+        while let Some(key) = stack.pop() {
+            if visited >= MAX_LOOKUP_VISITS {
+                break;
+            }
+            visited += 1;
+            if key != car_frame {
+                let name = trim_nul_and_local_name(actor_frame_name(&self.arena, key));
+                let is_door =
+                    bytes_contain_ascii_ci(name, b"DOOR") || bytes_contain_ascii_ci(name, b"DVERE");
+                if is_door {
+                    let matches_side = if right_side {
+                        bytes_contain_ascii_ci(name, b"_R")
+                            || bytes_contain_ascii_ci(name, b"FR")
+                            || bytes_contain_ascii_ci(name, b"DOOR1")
+                            || bytes_contain_ascii_ci(name, b"RDOOR")
+                    } else {
+                        bytes_contain_ascii_ci(name, b"_L")
+                            || bytes_contain_ascii_ci(name, b"FL")
+                            || bytes_contain_ascii_ci(name, b"DOOR0")
+                            || bytes_contain_ascii_ci(name, b"LDOOR")
+                    };
+                    if matches_side {
+                        return Some(key);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(key);
+                    }
+                }
+            }
+            if let Ok(links) = self.arena.links(key) {
+                let mut child = links.child;
+                while let Some(c) = child {
+                    stack.push(c);
+                    child = self.arena.links(c).ok().and_then(|l| l.next);
+                }
+            }
+        }
+        fallback
+    }
+
+    fn begin_car_entry_transition(
+        &mut self,
+        phase: CarEntryPhase,
+        car_frame: FrameKey,
+        exit_right_side: bool,
+    ) {
+        self.restore_car_entry_transition();
+        let door_frame = self
+            .find_car_door_frame(car_frame, exit_right_side)
+            .and_then(|df| {
+                let rot = self.arena.graph.frame_rotation(df).ok()?;
+                Some((df, rot))
+            });
+        self.gameplay_tick.car_entry_transition = Some(CarEntryTransition {
+            phase,
+            car_frame,
+            door_frame,
+            exit_right_side,
+            elapsed_ms: 0,
+            duration_ms: CAR_ENTRY_TRANSITION_DURATION_MS,
+        });
+    }
+
+    fn tick_car_entry_transition(&mut self, dt_ms: u32) {
+        let Some(mut trans) = self.gameplay_tick.car_entry_transition else {
+            return;
+        };
+        trans.elapsed_ms = trans.elapsed_ms.saturating_add(dt_ms);
+        let finished = trans.elapsed_ms >= trans.duration_ms;
+        if let Some((door_frame, orig_rot)) = trans.door_frame {
+            if self.arena.frame(door_frame).is_ok() {
+                if finished {
+                    let _ = self.arena.graph.assign_rotation(door_frame, orig_rot);
+                } else {
+                    let t =
+                        (trans.elapsed_ms as f32 / trans.duration_ms.max(1) as f32).clamp(0.0, 1.0);
+                    let swing_rad = (t * PI).sin() * 0.96;
+                    let axis = if trans.exit_right_side {
+                        [0.0, -1.0, 0.0]
+                    } else {
+                        [0.0, 1.0, 0.0]
+                    };
+                    if let Ok(turn) = SQuat::try_make_axis_angle_reduced(axis, swing_rad) {
+                        let _ = self
+                            .arena
+                            .graph
+                            .assign_rotation(door_frame, orig_rot.compose(turn));
+                    }
+                }
+                let _ = self.arena.update_frame(door_frame);
+            }
+        }
+        self.gameplay_tick.car_entry_transition = if finished { None } else { Some(trans) };
+    }
+
+    fn restore_car_entry_transition(&mut self) {
+        if let Some(trans) = self.gameplay_tick.car_entry_transition.take() {
+            if let Some((door_frame, orig_rot)) = trans.door_frame {
+                if self.arena.frame(door_frame).is_ok() {
+                    let _ = self.arena.graph.assign_rotation(door_frame, orig_rot);
+                    let _ = self.arena.update_frame(door_frame);
+                }
+            }
+        }
+    }
+
+    /// Eject the traffic driver cleanly outside the door when carjacking an occupied
+    /// traffic car, triggering panic fleeing and alerting any nearby police witness.
+    fn eject_carjacked_traffic_driver(&mut self, car_actor: ActorReferenceId, car_frame: FrameKey) {
+        let pool_index = self
+            .gameplay_tick
+            .city_tick
+            .traffic_cars
+            .iter()
+            .find(|car| car.frame == car_frame || car.car_actor == Some(car_actor))
+            .map(|car| car.pool_index);
+        let Some(pool_index) = pool_index else {
+            return;
+        };
+        let car_pos = self
+            .arena
+            .frame_world_position(car_frame)
+            .unwrap_or_else(|_| self.game_inline.player_pos());
+        let car_dir = self
+            .arena
+            .frame_world_direction(car_frame)
+            .unwrap_or([0.0, 0.0, 1.0]);
+        let horiz_dir = sanitize_direction([car_dir[0], 0.0, car_dir[2]]);
+        let left = sanitize_direction([-horiz_dir[2], 0.0, horiz_dir[0]]);
+        let driver_model = self
+            .traffic_car_statics
+            .v_elems_external
+            .get(pool_index)
+            .and_then(|elem| {
+                if elem.driver_out {
+                    return None;
+                }
+                let df = elem.driver_model?;
+                (self.arena.frame(df).is_ok() && self.arena.graph.frame_is_on(df).unwrap_or(false))
+                    .then_some(df)
+            });
+        let Some(driver_frame) = driver_model else {
+            return;
+        };
+        if let Some(elem) = self
+            .traffic_car_statics
+            .v_elems_external
+            .get_mut(pool_index)
+        {
+            elem.driver_out = true;
+        }
+
+        if !self
+            .gameplay_tick
+            .carjacked_drivers
+            .iter()
+            .any(|d| d.frame == driver_frame)
+        {
+            let orig_local_pos = self
+                .arena
+                .frame_local_position(driver_frame)
+                .unwrap_or([0.0; 3]);
+            let orig_local_dir = self
+                .arena
+                .frame_world_direction(driver_frame)
+                .unwrap_or([0.0, 0.0, 1.0]);
+            city_tick::save_frame_state_once(
+                &self.arena,
+                &mut self.gameplay_tick.city_tick.saved_frames,
+                driver_frame,
+            );
+            let primary_sector = self
+                .scene()
+                .ok()
+                .flatten()
+                .and_then(|s| self.arena.scene_primary_sector(s).ok())
+                .map(|sector| sector.frame());
+            let eject_x = flush_pc24(car_pos[0] + left[0] * 2.25);
+            let eject_z = flush_pc24(car_pos[2] + left[2] * 2.25);
+            let eject_y = self.query_ground_height([eject_x, car_pos[1], eject_z]);
+            let eject_pos = [eject_x, eject_y, eject_z];
+            let _ = self.arena.link_frame(driver_frame, primary_sector, 0);
+            let _ = self.arena.set_frame_position(driver_frame, eject_pos);
+            let _ = self.arena.set_frame_direction(driver_frame, left, 0.0);
+            let _ = self.arena.set_frame_on(driver_frame, 1);
+            let _ = self.arena.update_frame(driver_frame);
+            self.gameplay_tick
+                .carjacked_drivers
+                .push(CarjackedDriverState {
+                    frame: driver_frame,
+                    orig_local_pos,
+                    orig_local_dir,
+                    pos: eject_pos,
+                    flee_dir: [left[0], left[2]],
+                    panic_remaining_ms: crate::session_city_tick::PED_PANIC_DURATION_MS,
+                });
+        }
+
+        self.gameplay_tick
+            .city_tick
+            .trigger_pedestrian_panic(car_pos, 18.0);
+        self.gameplay_tick
+            .combat
+            .set_toast("Vytáhl jsi řidiče z auta!", 2400);
+
+        // Alert nearby police witness if a cruiser or officer is within witness range (<= 70 m).
+        if self.police_enabled() && !self.gameplay_tick.combat.game_over {
+            let officer_dist = self.nearest_police_officer(car_pos);
+            let cruiser_dist = self.nearest_ambient_police_cruiser(car_pos);
+            let witness_dist = officer_dist
+                .into_iter()
+                .chain(cruiser_dist)
+                .reduce(f32::min);
+            if witness_dist.is_some_and(|d| d <= crate::police_pursuit::POLICE_WITNESS_RANGE_M) {
+                let _ = self.gameplay_tick.police.request_script_arrest(car_pos);
+                self.gameplay_tick
+                    .freeride_economy
+                    .set_toast("POLICIE — KRÁDEŽ AUTA!", 2800);
+            }
+        }
+    }
+
+    fn tick_carjacked_drivers(&mut self, dt_ms: u32, dt_sec: f32) {
+        if self.gameplay_tick.carjacked_drivers.is_empty() {
+            return;
+        }
+        let step_dist = crate::session_city_tick::PED_PANIC_RUN_SPEED_MPS * dt_sec;
+        for i in 0..self.gameplay_tick.carjacked_drivers.len() {
+            let (frame, pos, flee_dir, rem) = {
+                let d = &mut self.gameplay_tick.carjacked_drivers[i];
+                d.panic_remaining_ms = d.panic_remaining_ms.saturating_sub(dt_ms);
+                (d.frame, d.pos, d.flee_dir, d.panic_remaining_ms)
+            };
+            if rem == 0 || self.arena.frame(frame).is_err() {
+                continue;
+            }
+            let desired = [
+                flush_pc24(pos[0] + flee_dir[0] * step_dist),
+                pos[1],
+                flush_pc24(pos[2] + flee_dir[1] * step_dist),
+            ];
+            let next_pos = self.resolve_session_npc_move(pos, desired).pos;
+            self.gameplay_tick.carjacked_drivers[i].pos = next_pos;
+            let local_pos = self.world_pos_to_frame_local(frame, next_pos);
+            let _ = self.arena.set_frame_position(frame, local_pos);
+            let _ = self.arena.set_frame_direction(
+                frame,
+                sanitize_direction([flee_dir[0], 0.0, flee_dir[1]]),
+                0.0,
+            );
+            let _ = self.arena.update_frame(frame);
+        }
+    }
+
+    fn restore_carjacked_drivers(&mut self) {
+        for driver in self.gameplay_tick.carjacked_drivers.drain(..) {
+            if self.arena.frame(driver.frame).is_ok() {
+                let _ = self
+                    .arena
+                    .set_frame_position(driver.frame, driver.orig_local_pos);
+                let _ = self.arena.set_frame_direction(
+                    driver.frame,
+                    sanitize_direction(driver.orig_local_dir),
+                    0.0,
+                );
+                let _ = self.arena.update_frame(driver.frame);
+            }
+        }
+    }
+
+    /// Resolve a hostile combatant's actual equipped retail `GAMEITEM_*` weapon ID
+    /// (from its live `ActorWorld` human hand item when borrowed, or its weapon profile).
+    fn resolve_hostile_equipped_weapon_id(
+        &self,
+        hostile_id: u32,
+        actor: Option<ActorReferenceId>,
+        weapon_damage: u8,
+        max_mag_ammo: u8,
+    ) -> u16 {
+        if let (Some(actor), Some(loader)) = (actor, self.loader.as_ref()) {
+            if let Ok(human) = loader.content.actors.world.human(actor) {
+                let hand_id = human.inventory().right_hand().id;
+                if hand_id != 0 && crate::combat_gameplay::mafia_weapon_spec(hand_id).is_some() {
+                    return hand_id;
+                }
+            }
+        }
+        if pursuit::is_police_officer(hostile_id) {
+            return if hostile_id == crate::police_pursuit::POLICE_HOSTILE_ID_BASE + 1 {
+                crate::combat_gameplay::GAMEITEM_PUMP_SHOTGUN
+            } else {
+                crate::combat_gameplay::GAMEITEM_COLT_DETECTIVE
+            };
+        }
+        if max_mag_ammo >= 20 {
+            crate::combat_gameplay::GAMEITEM_THOMPSON_1928
+        } else if weapon_damage >= 20 {
+            crate::combat_gameplay::GAMEITEM_PUMP_SHOTGUN
+        } else {
+            crate::combat_gameplay::GAMEITEM_COLT_1911
+        }
+    }
+
+    /// Returns `true` when Tommy's currently driven vehicle is a Lost Heaven taxi cab
+    /// (matched by car model name or scene frame name).
+    pub(crate) fn is_driven_car_taxi(&self) -> bool {
+        let Some(car_actor) = self.gameplay_tick.in_car else {
+            return false;
+        };
+        let is_taxi_name = |raw: &[u8]| {
+            bytes_contain_ascii_ci(raw, b"TAXI")
+                || bytes_contain_ascii_ci(raw, b"YELLOW")
+                || bytes_contain_ascii_ci(raw, b"CAB")
+                || bytes_contain_ascii_ci(raw, b"BLACKHA")
+                || bytes_contain_ascii_ci(raw, b"SHUBERT")
+        };
+        if let Some(loader) = self.loader.as_ref() {
+            if let Ok(car) = loader.content.actors.world.car(car_actor) {
+                if car.model_name().is_some_and(is_taxi_name) {
+                    return true;
+                }
+            }
+        }
+        if let Some(car_frame) = self.resolve_live_actor_frame(car_actor) {
+            if self
+                .arena
+                .model_file_name_or_empty(ModelKey(car_frame))
+                .is_ok_and(is_taxi_name)
+                || is_taxi_name(actor_frame_name(&self.arena, car_frame))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Collect live dynamic 3D OBB obstacles for active `C_railway` tram wagons
+    /// and raised `C_bridge` leaves/barriers for 6-DOF vehicle collision resolution.
+    pub(super) fn collect_dynamic_obstacle_obbs(
+        &mut self,
+    ) -> Vec<super::collision_response::DynamicObstacleObb> {
+        let mut tram_entries: Vec<(FrameKey, u32)> = Vec::new();
+        let mut bridge_entries: Vec<(FrameKey, u32)> = Vec::new();
+        if let Some(loader) = self.loader.as_ref() {
+            let world = &loader.content.actors.world;
+            let globals = world.bridge_globals();
+            for source in [ActorSource::Primary, ActorSource::Static] {
+                for slot in world.source(source) {
+                    let Some(actor) = *slot else {
+                        continue;
+                    };
+                    let Ok(st) = world.state(actor) else {
+                        continue;
+                    };
+                    match st.vtable {
+                        ActorVtable::Railway => {
+                            let mut frames = Vec::new();
+                            if let Some(f) = self.resolve_live_actor_frame(actor) {
+                                frames.push(f);
+                            }
+                            if let Ok(rail) = world.railway(actor) {
+                                if let Some(rt) = rail.runtime() {
+                                    for wf in rt.wagon_frames.iter().flatten() {
+                                        if !frames.contains(wf) {
+                                            frames.push(*wf);
+                                        }
+                                    }
+                                }
+                            }
+                            for (w_idx, frame) in frames.into_iter().enumerate() {
+                                tram_entries
+                                    .push((frame, actor.identity().wrapping_add(w_idx as u32)));
+                            }
+                        }
+                        ActorVtable::Bridge => {
+                            let Ok(bridge) = world.bridge(actor) else {
+                                continue;
+                            };
+                            let is_raised = bridge.state != crate::bridge_actor::BRIDGE_DOWN
+                                || bridge.angle.abs() > 0.02
+                                || (bridge.index < globals.bridge_is_up.len()
+                                    && (globals.bridge_is_up[bridge.index] != 0
+                                        || globals.bridge_need_up[bridge.index] != 0));
+                            if !is_raised {
+                                continue;
+                            }
+                            let mut leaf_frames = Vec::new();
+                            if let Some(f) = self.resolve_live_actor_frame(actor) {
+                                leaf_frames.push(f);
+                            }
+                            if let Some(other_ref) = bridge.other_frame {
+                                let other_key = FrameKey(other_ref.identity());
+                                if self.arena.lookup_reference(other_key) == other_ref
+                                    && !leaf_frames.contains(&other_key)
+                                {
+                                    leaf_frames.push(other_key);
+                                }
+                            }
+                            for (b_idx, frame) in leaf_frames.into_iter().enumerate() {
+                                bridge_entries
+                                    .push((frame, actor.identity().wrapping_add(b_idx as u32)));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(tram_entries.len() + bridge_entries.len());
+        for (frame, id) in tram_entries {
+            if !self.arena.graph.frame_is_on(frame).unwrap_or(false) {
+                continue;
+            }
+            let Ok(pos) = self.arena.frame_world_position(frame) else {
+                continue;
+            };
+            let dir = self
+                .arena
+                .frame_world_direction(frame)
+                .unwrap_or([0.0, 0.0, 1.0]);
+            if pos.iter().all(|v| v.is_finite()) {
+                out.push(super::collision_response::DynamicObstacleObb {
+                    center: [
+                        flush_pc24(pos[0]),
+                        flush_pc24(pos[1] + 1.4),
+                        flush_pc24(pos[2]),
+                    ],
+                    half_extents: [1.35, 1.5, 5.2],
+                    yaw: yaw_from_direction(dir),
+                    mass_kg: 32_000.0,
+                    movable: false,
+                    id,
+                });
+            }
+        }
+        for (frame, id) in bridge_entries {
+            let Ok(pos) = self.arena.frame_world_position(frame) else {
+                continue;
+            };
+            let dir = self
+                .arena
+                .frame_world_direction(frame)
+                .unwrap_or([0.0, 0.0, 1.0]);
+            if pos.iter().all(|v| v.is_finite()) {
+                out.push(super::collision_response::DynamicObstacleObb {
+                    center: [
+                        flush_pc24(pos[0]),
+                        flush_pc24(pos[1] + 1.2),
+                        flush_pc24(pos[2]),
+                    ],
+                    half_extents: [5.5, 2.0, 2.2],
+                    yaw: yaw_from_direction(dir),
+                    mass_kg: 100_000.0,
+                    movable: false,
+                    id,
+                });
+            }
+        }
+        out
+    }
+
+    /// Populate `city_tick.set_raised_bridge_zones` from all live raised `C_bridge` actors.
+    fn sync_raised_bridge_zones(&mut self) {
+        let mut zones = Vec::new();
+        if let Some(loader) = self.loader.as_ref() {
+            let world = &loader.content.actors.world;
+            let globals = world.bridge_globals();
+            for source in [ActorSource::Primary, ActorSource::Static] {
+                for slot in world.source(source) {
+                    let Some(actor) = *slot else {
+                        continue;
+                    };
+                    let Ok(st) = world.state(actor) else {
+                        continue;
+                    };
+                    if st.vtable != ActorVtable::Bridge {
+                        continue;
+                    }
+                    let Ok(bridge) = world.bridge(actor) else {
+                        continue;
+                    };
+                    let is_raised = bridge.state != crate::bridge_actor::BRIDGE_DOWN
+                        || bridge.angle.abs() > 0.02
+                        || (bridge.index < globals.bridge_is_up.len()
+                            && (globals.bridge_is_up[bridge.index] != 0
+                                || globals.bridge_need_up[bridge.index] != 0));
+                    if !is_raised {
+                        continue;
+                    }
+                    if let Some(frame) = self.resolve_live_actor_frame(actor) {
+                        if let Ok(pos) = self.arena.frame_world_position(frame) {
+                            if pos.iter().all(|v| v.is_finite()) {
+                                zones.push(flush_vec3(pos));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.gameplay_tick.city_tick.set_raised_bridge_zones(&zones);
     }
 
     /// Snapshot the loaded scene with a user-configured draw-distance multiplier
@@ -14731,9 +16162,18 @@ pub(super) mod tests {
             .police_roadblock_pos()
             .is_none());
 
-        // Move Tommy back next to the parked car, board it, toggle headlights ON
-        // in daytime (`L`), and sustain > 50 km/h (below 65 km/h flee threshold)
-        // for >= 800 ms to trigger Tier 1 `Speeding` (`PoliceTier::Ticket`).
+        // Move Tommy back next to the parked car, place a witnessing police patrol
+        // cruiser along the avenue (within 70 m witness range), board the car, toggle
+        // headlights ON in daytime (`L`), and sustain > 50 km/h (below 65 km/h flee
+        // threshold) for >= 800 ms to trigger Tier 1 `Speeding` (`PoliceTier::Ticket`).
+        let (_patrol_witness, _patrol_witness_frame) = spawn_named_dummy_actor(
+            &mut session,
+            scene,
+            4,
+            b"poli00",
+            [12.0, 0.0, 45.0],
+            [0.0, 0.0, 1.0],
+        );
         assert!(session.apply_saved_player_pose([0.0, 0.0, 0.0], 0.0));
         session
             .tick_gameplay(
@@ -18654,7 +20094,16 @@ pub(super) mod tests {
             .is_some());
         let owned_frame = session.gameplay_tick_state().hostile_visuals[1].frame;
         let owned_pos = session.arena.frame_world_position(owned_frame).unwrap();
-        assert!((owned_pos[0] - 4.0).abs() < 1e-3 && (owned_pos[2] - 10.0).abs() < 1e-3);
+        let live_hostile_pos = session.gameplay_tick_state().hostile_ai.shooters()[1].pos;
+        assert!(
+            (owned_pos[0] - live_hostile_pos[0]).abs() < 1e-3
+                && (owned_pos[2] - live_hostile_pos[2]).abs() < 1e-3,
+            "visual must track tactical AI hostile position: owned={owned_pos:?} ai={live_hostile_pos:?}"
+        );
+        assert!(
+            (owned_pos[0] - 4.0).abs() < 0.25 && (owned_pos[2] - 10.0).abs() < 0.25,
+            "owned_pos={owned_pos:?}"
+        );
 
         // Defeat hostile #2 -> spawns a real 3D dropped weapon pickup at [4.0, 0.0, 10.0]!
         session.gameplay_tick.hostile_ai.remove_shooter(2);
@@ -22076,6 +23525,835 @@ pub(super) mod tests {
             session.arena.morph_weight(paulie_face, 0, 1).unwrap() > 0.0,
             "Paulie's face must animate concurrently"
         );
+
+        session.release_gameplay_tick_host().unwrap();
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    struct M61cKlzTri {
+        verts: [[f32; 3]; 3],
+        normal: [f32; 3],
+        props: u32,
+    }
+
+    fn build_m61c_klz_collision(raw_tris: &[M61cKlzTri]) -> crate::game_collision::GameCollision {
+        use crate::game_collision::{
+            CollisionLevelScene, LoadCollisionOutcome, LodVertexBuffer, KLZ_LEVEL_VERTICES,
+            KLZ_MAGIC,
+        };
+        use lhr_assets::klz::PrimitiveKind;
+        use std::convert::Infallible;
+
+        struct StaticKlzScene {
+            bytes: Vec<u8>,
+        }
+        impl CollisionLevelScene for StaticKlzScene {
+            type Error = Infallible;
+            fn read_source(&mut self, _name: &str) -> Result<Option<Vec<u8>>, Self::Error> {
+                Ok(Some(self.bytes.clone()))
+            }
+            fn find_frame_fast(&mut self, _name: &[u8]) -> Result<Option<FrameKey>, Self::Error> {
+                Ok(None)
+            }
+            fn frame_type(&mut self, _frame: FrameKey) -> Result<u32, Self::Error> {
+                Ok(0)
+            }
+            fn set_visual_space_world(&mut self, _frame: FrameKey) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn lock_lod0_vertices(
+                &mut self,
+                _frame: FrameKey,
+            ) -> Result<Option<LodVertexBuffer>, Self::Error> {
+                Ok(None)
+            }
+        }
+
+        let mut tris: Vec<M61cKlzTri> = raw_tris
+            .iter()
+            .map(|t| {
+                let mut v = t.verts;
+                v.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                let n = t.normal;
+                let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-6);
+                M61cKlzTri {
+                    verts: v,
+                    normal: [n[0] / len, n[1] / len, n[2] / len],
+                    props: t.props,
+                }
+            })
+            .collect();
+        tris.sort_by(|a, b| a.verts[0][0].total_cmp(&b.verts[0][0]));
+
+        let push_u32 = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
+        let push_f32 = |out: &mut Vec<u8>, v: f32| out.extend_from_slice(&v.to_le_bytes());
+
+        let face_count = tris.len() as u32;
+        let vertex_count = face_count * 3;
+        let mut data = Vec::new();
+        push_f32(&mut data, -50.0);
+        push_f32(&mut data, -50.0);
+        push_f32(&mut data, 50.0);
+        push_f32(&mut data, 50.0);
+        push_f32(&mut data, 100.0);
+        push_f32(&mut data, 100.0);
+        push_u32(&mut data, 1);
+        push_u32(&mut data, 1);
+        push_f32(&mut data, 100.0);
+        for _ in 0..3 {
+            push_u32(&mut data, 0);
+        }
+        push_u32(&mut data, face_count);
+        for _ in 0..11 {
+            push_u32(&mut data, 0);
+        }
+        push_u32(&mut data, vertex_count);
+        push_u32(&mut data, 0);
+        assert_eq!(data.len(), 0x68);
+        data.resize(data.len() + 20, 0);
+
+        for (idx, tri) in tris.iter().enumerate() {
+            let v_base = (idx * 3) as u32;
+            let stored_n = [-tri.normal[0], -tri.normal[1], -tri.normal[2]];
+            let p0 = tri.verts[0];
+            let d = -(stored_n[0] * p0[0] + stored_n[1] * p0[1] + stored_n[2] * p0[2]);
+            push_u32(&mut data, tri.props);
+            push_u32(&mut data, (u32::from(KLZ_LEVEL_VERTICES) << 16) | v_base);
+            push_u32(&mut data, v_base + 1);
+            push_u32(&mut data, v_base + 2);
+            push_f32(&mut data, stored_n[0]);
+            push_f32(&mut data, stored_n[1]);
+            push_f32(&mut data, stored_n[2]);
+            push_f32(&mut data, d);
+        }
+        for tri in &tris {
+            for v in tri.verts {
+                push_f32(&mut data, v[0]);
+                push_f32(&mut data, v[1]);
+                push_f32(&mut data, v[2]);
+            }
+        }
+        push_u32(&mut data, 0);
+        push_u32(&mut data, face_count);
+        push_u32(&mut data, 0);
+        push_u32(&mut data, 0);
+        push_f32(&mut data, 20.0);
+        for idx in 0..tris.len() {
+            let offset = (idx * 32) as u32;
+            push_u32(
+                &mut data,
+                (u32::from(PrimitiveKind::Triangle.tag()) << 24) | offset,
+            );
+        }
+        let pad = face_count as usize + (((4 - (face_count & 3)) & 3) as usize);
+        data.resize(data.len() + pad, 0);
+
+        let mut file = Vec::new();
+        push_u32(&mut file, KLZ_MAGIC);
+        push_u32(&mut file, 5);
+        push_u32(&mut file, 0x18);
+        push_u32(&mut file, 0);
+        push_u32(&mut file, 0);
+        push_u32(&mut file, 0);
+        file.extend_from_slice(&data);
+
+        let mut collision = crate::game_collision::GameCollision::default();
+        let mut scene = StaticKlzScene { bytes: file };
+        assert_eq!(
+            collision.load_collision("m61c_test.klz", false, &mut scene),
+            Ok(LoadCollisionOutcome::Installed)
+        );
+        collision
+    }
+
+    fn m61c_quad(
+        p0: [f32; 3],
+        p1: [f32; 3],
+        p2: [f32; 3],
+        p3: [f32; 3],
+        normal: [f32; 3],
+        props: u32,
+    ) -> [M61cKlzTri; 2] {
+        [
+            M61cKlzTri {
+                verts: [p0, p1, p2],
+                normal,
+                props,
+            },
+            M61cKlzTri {
+                verts: [p0, p2, p3],
+                normal,
+                props,
+            },
+        ]
+    }
+
+    #[test]
+    fn m61c_6dof_vehicle_physics_flip_recovery_skidmarks_and_dynamic_tram_impulse() {
+        let fixture = TestFixture::new("m61c-6dof-tram-flip");
+        let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+        let (player, _player_frame) =
+            spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let (_car, car_frame) = spawn_named_dummy_actor(
+            &mut session,
+            scene,
+            4,
+            b"poli00",
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+        );
+        // Live C_railway tram wagon (actor kind 8) positioned ahead at z=40.0 so the
+        // car can accelerate freely, test handbrake skidmarks + flip recovery, and then
+        // test DynamicObstacleObb -> resolve_vehicle_against_dynamic_obstacles -> apply_external_impulse.
+        let (_tram, _tram_frame) = spawn_named_dummy_actor(
+            &mut session,
+            scene,
+            8,
+            b"tram_wagon01",
+            [0.0, 0.0, 40.0],
+            [0.0, 0.0, 1.0],
+        );
+        session.game_inline.set_player(Some(player));
+
+        // Board the police cruiser and toggle police siren (`KeyK`) + manual turn signals (`<`/`>`).
+        let board = session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    enter_exit_car_pressed: true,
+                    siren_toggle_pressed: true,
+                    turn_signal_delta: -1,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(board.in_car);
+        assert!(session.gameplay_tick_state().player_police_siren_active);
+        assert!(session.gameplay_tick_state().police_siren_active());
+        assert_eq!(session.gameplay_tick_state().player_turn_signal, -1);
+
+        // Accelerate using 6-DOF vehicle dynamics, then induce handbrake skid to emit 3D skidmarks.
+        for _ in 0..24 {
+            session
+                .tick_gameplay(
+                    50,
+                    &GameplayInputState {
+                        forward: 1.0,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+        }
+        assert!(session.gameplay_tick_state().vehicle_drive.speed_mps > 6.0);
+        session
+            .tick_gameplay(
+                50,
+                &GameplayInputState {
+                    forward: 0.5,
+                    right: 1.0,
+                    sprint_or_handbrake: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            !session.gameplay_tick_state().world_decals.is_empty(),
+            "hard handbrake drift on ground must emit 3D tire skidmark decals"
+        );
+
+        // Simulate flipped rollover -> Czech recovery prompt, then press R (`reload_pressed`) to right.
+        session.gameplay_tick.vehicle_drive.flipped = true;
+        session.gameplay_tick.vehicle_drive.rollover_angle_rad = std::f32::consts::PI;
+        session
+            .tick_gameplay(16, &GameplayInputState::default())
+            .unwrap();
+        assert_eq!(
+            session.gameplay_tick_state().combat.active_toast(),
+            Some("Vozidlo převráceno — stiskni [R] pro postavení na kola.")
+        );
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    reload_weapon: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(!session.gameplay_tick_state().vehicle_drive.flipped);
+        assert!(
+            session
+                .gameplay_tick_state()
+                .vehicle_drive
+                .rollover_angle_rad
+                .abs()
+                < 1e-4
+        );
+
+        // Position cruiser directly in front of the live C_railway tram at z=40.0 at high speed so
+        // dynamic OBB resolution delivers an external impulse knockback + crash damage.
+        session
+            .arena
+            .set_frame_position(car_frame, [0.0, 0.0, 34.2])
+            .unwrap();
+        session
+            .arena
+            .set_frame_direction(car_frame, [0.0, 0.0, 1.0], 0.0)
+            .unwrap();
+        session.arena.update_frame(car_frame).unwrap();
+        session.gameplay_tick.player_yaw = 0.0;
+        session.gameplay_tick.car_speed_mps = 22.0;
+        session.gameplay_tick.vehicle_drive.speed_mps = 22.0;
+        let health_before = session.gameplay_tick_state().combat.car_health;
+        let mut tram_hit = false;
+        for _ in 0..8 {
+            session
+                .tick_gameplay(
+                    33,
+                    &GameplayInputState {
+                        forward: 1.0,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+            if session.gameplay_tick_state().combat.car_health < health_before
+                || session.gameplay_tick_state().vehicle_drive.speed_mps < 15.0
+            {
+                tram_hit = true;
+                break;
+            }
+        }
+        assert!(
+            tram_hit,
+            "driving into live C_railway tram OBB must apply impact impulse / damage (speed={}, health={})",
+            session.gameplay_tick_state().vehicle_drive.speed_mps,
+            session.gameplay_tick_state().combat.car_health
+        );
+
+        session.release_gameplay_tick_host().unwrap();
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn m61c_water_drowning_and_do_jump_ledge_vaulting() {
+        use crate::car_actor_methods::MAT_WATER_DEATH;
+
+        // --- Subtest A: On-foot submersion below detected_water_plane_y - 1.15 m drowns Tommy ---
+        {
+            let fixture = TestFixture::new("m61c-drown-on-foot");
+            let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+            let (player, _pf) =
+                spawn_dummy_actor(&mut session, scene, 2, [0.0, -1.30, 0.0], [0.0, 0.0, 1.0]);
+            session.game_inline.set_player(Some(player));
+            session
+                .gameplay_tick_state_mut()
+                .set_detected_water_plane_y(Some(0.0));
+            session
+                .tick_gameplay(16, &GameplayInputState::default())
+                .unwrap();
+            assert_eq!(session.gameplay_tick_state().combat.player_health, 0);
+            assert!(session.gameplay_tick_state().combat.game_over);
+            assert_eq!(
+                session.gameplay_tick_state().combat.active_toast(),
+                Some(on_foot::DROWN_TOAST_CZ)
+            );
+            assert!(session
+                .gameplay_tick_state()
+                .player_death_anim_code
+                .is_some());
+            session.release_gameplay_tick_host().unwrap();
+            session.discard_terminal().unwrap();
+            assert_eq!(
+                session.owned_counts().unwrap(),
+                MissionOwnedCounts::default()
+            );
+        }
+
+        // --- Subtest B: Driving a car below detected_water_plane_y - 1.40 m stalls & drowns ---
+        {
+            let fixture = TestFixture::new("m61c-drown-in-car");
+            let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+            let (player, _pf) =
+                spawn_dummy_actor(&mut session, scene, 2, [0.0, -1.60, 0.0], [0.0, 0.0, 1.0]);
+            let (_car, _cf) =
+                spawn_dummy_actor(&mut session, scene, 4, [0.0, -1.60, 0.0], [0.0, 0.0, 1.0]);
+            session.game_inline.set_player(Some(player));
+            session
+                .tick_gameplay(
+                    16,
+                    &GameplayInputState {
+                        enter_exit_car_pressed: true,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+            assert!(session.gameplay_tick_state().in_car.is_some());
+            session
+                .gameplay_tick_state_mut()
+                .set_detected_water_plane_y(Some(0.0));
+            session
+                .tick_gameplay(
+                    16,
+                    &GameplayInputState {
+                        forward: 1.0,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(session.gameplay_tick_state().combat.player_health, 0);
+            assert!(session.gameplay_tick_state().combat.game_over);
+            assert_eq!(session.gameplay_tick_state().car_speed_mps, 0.0);
+            assert_eq!(
+                session.gameplay_tick_state().combat.active_toast(),
+                Some(on_foot::DROWN_TOAST_CZ)
+            );
+            session.release_gameplay_tick_host().unwrap();
+            session.discard_terminal().unwrap();
+            assert_eq!(
+                session.owned_counts().unwrap(),
+                MissionOwnedCounts::default()
+            );
+        }
+
+        // --- Subtest C: MAT_WATER_DEATH KLZ collision material triggers drowning ---
+        {
+            let fixture = TestFixture::new("m61c-drown-klz-mat");
+            let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+            let (player, _pf) =
+                spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.05, 0.0], [0.0, 0.0, 1.0]);
+            session.game_inline.set_player(Some(player));
+            let water_props = (MAT_WATER_DEATH as u32) << 24;
+            let tris = m61c_quad(
+                [-20.0, 0.0, -20.0],
+                [-20.0, 0.0, 20.0],
+                [20.0, 0.0, 20.0],
+                [20.0, 0.0, -20.0],
+                [0.0, 1.0, 0.0],
+                water_props,
+            );
+            session.collision = build_m61c_klz_collision(&tris);
+            session
+                .tick_gameplay(16, &GameplayInputState::default())
+                .unwrap();
+            assert_eq!(session.gameplay_tick_state().combat.player_health, 0);
+            assert!(session.gameplay_tick_state().combat.game_over);
+            assert_eq!(
+                session.gameplay_tick_state().combat.active_toast(),
+                Some(on_foot::DROWN_TOAST_CZ)
+            );
+            session.release_gameplay_tick_host().unwrap();
+            session.discard_terminal().unwrap();
+            assert_eq!(
+                session.owned_counts().unwrap(),
+                MissionOwnedCounts::default()
+            );
+        }
+
+        // --- Subtest D: Do_Jump waist-high ledge vault accepts 0.80m ledge and rejects 2.20m wall ---
+        {
+            let fixture = TestFixture::new("m61c-ledge-vault");
+            let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+            let (player, _pf) =
+                spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+            session.game_inline.set_player(Some(player));
+
+            let mut tris = Vec::new();
+            // Flat ground at y = 0.0.
+            tris.extend(m61c_quad(
+                [-20.0, 0.0, -20.0],
+                [-20.0, 0.0, 20.0],
+                [20.0, 0.0, 20.0],
+                [20.0, 0.0, -20.0],
+                [0.0, 1.0, 0.0],
+                0,
+            ));
+            // Waist-high crate ahead (+Z): front face at z=0.55, top surface at y=0.80 (z in [0.55, 2.2]).
+            tris.extend(m61c_quad(
+                [-2.0, 0.0, 0.55],
+                [-2.0, 0.80, 0.55],
+                [2.0, 0.80, 0.55],
+                [2.0, 0.0, 0.55],
+                [0.0, 0.0, -1.0],
+                0,
+            ));
+            tris.extend(m61c_quad(
+                [-2.0, 0.80, 0.55],
+                [-2.0, 0.80, 2.20],
+                [2.0, 0.80, 2.20],
+                [2.0, 0.80, 0.55],
+                [0.0, 1.0, 0.0],
+                0,
+            ));
+            // Tall wall behind (-Z): front face at z=-0.55 up to y=2.20 (must NOT vault).
+            tris.extend(m61c_quad(
+                [-2.0, 0.0, -0.55],
+                [-2.0, 2.20, -0.55],
+                [2.0, 2.20, -0.55],
+                [2.0, 0.0, -0.55],
+                [0.0, 0.0, 1.0],
+                0,
+            ));
+            session.collision = build_m61c_klz_collision(&tris);
+
+            // Helper accepts the 0.80 m ledge ahead (+Z, yaw=0) and rejects the 2.20 m wall (-Z, yaw=PI).
+            let target =
+                on_foot::detect_ledge_vault_target(&session.collision, [0.0, 0.0, 0.0], 0.0)
+                    .expect("0.80m waist-high crate must be vaultable");
+            assert!((target[1] - 0.80).abs() < 0.05, "target={target:?}");
+            assert!(
+                on_foot::detect_ledge_vault_target(
+                    &session.collision,
+                    [0.0, 0.0, 0.0],
+                    std::f32::consts::PI
+                )
+                .is_none(),
+                "2.20m tall wall must not be vaultable"
+            );
+
+            // Live tick: pressing Jump initiates Do_Jump ledge vault and lands smoothly at y=0.80.
+            session
+                .tick_gameplay(
+                    16,
+                    &GameplayInputState {
+                        jump_pressed: true,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+            assert!(
+                session.gameplay_tick_state().ledge_vault.is_some(),
+                "Jump facing waist-high ledge must activate LedgeVaultState"
+            );
+            let mut last = GameTickReport::default();
+            for _ in 0..8 {
+                last = session
+                    .tick_gameplay(50, &GameplayInputState::default())
+                    .unwrap();
+            }
+            assert!(session.gameplay_tick_state().ledge_vault.is_none());
+            assert!(
+                (last.player_pos[1] - 0.80).abs() < 0.08 && last.player_pos[2] > 0.65,
+                "Tommy must land cleanly atop the 0.80m ledge: pos={:?}",
+                last.player_pos
+            );
+
+            session.release_gameplay_tick_host().unwrap();
+            session.discard_terminal().unwrap();
+            assert_eq!(
+                session.owned_counts().unwrap(),
+                MissionOwnedCounts::default()
+            );
+        }
+    }
+
+    #[test]
+    fn m61c_los_checked_melee_block_death_anim_and_equipped_weapon_drop() {
+        use crate::combat_gameplay::{
+            HitZone, HostileCombatant, GAMEITEM_THOMPSON_1928, SLOT_THOMPSON_1928,
+        };
+        use crate::human_anim_blender::{death_anim_id_for_hit, HumanAnimKey, HumanLocomotionKind};
+
+        let fixture = TestFixture::new("m61c-melee-los-death");
+        fixture.write("Models/Tommy.4ds", &four_ds(&[dummy_frame_bytes(b"base")]));
+        fixture.write("Anims/boj HPT box L direct.5ds", &synthetic_5ds(b"base"));
+        fixture.write("Anims/breath01a.5ds", &synthetic_5ds(b"base"));
+        fixture.write(
+            "Models/Gangster01.4ds",
+            &four_ds(&[dummy_frame_bytes(b"base")]),
+        );
+        fixture.write(
+            "Models/thompson.4ds",
+            &four_ds(&[dummy_frame_bytes(b"base")]),
+        );
+        let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+        session
+            .select_host_message_pump(HostMessagePumpMode::NoWindow)
+            .unwrap();
+        let (player, _player_frame, _) = spawn_model_actor(
+            &mut session,
+            scene,
+            2,
+            "Models/Tommy.4ds",
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+        );
+        session.game_inline.set_player(Some(player));
+
+        // Build a solid wall at z = 1.0 between Tommy (z = 0.0) and hostile (z = 1.8, < 2.5 m).
+        let mut tris = Vec::new();
+        tris.extend(m61c_quad(
+            [-20.0, 0.0, -20.0],
+            [-20.0, 0.0, 20.0],
+            [20.0, 0.0, 20.0],
+            [20.0, 0.0, -20.0],
+            [0.0, 1.0, 0.0],
+            0,
+        ));
+        tris.extend(m61c_quad(
+            [-4.0, 0.0, 1.0],
+            [-4.0, 3.0, 1.0],
+            [4.0, 3.0, 1.0],
+            [4.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+            0,
+        ));
+        session.collision = build_m61c_klz_collision(&tris);
+
+        // Register a hostile at 1.8 m behind the wall (within melee reach < 2.5 m, NO LOS!).
+        session
+            .gameplay_tick
+            .hostile_ai
+            .register_shooter(HostileCombatant::new(42, [0.0, 0.0, 1.8], 100));
+
+        // 1. Swing Baseball Bat (slot 4) into the wall: must NOT clip through and hit hostile!
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    select_weapon_slot: Some(4),
+                    fire_weapon: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            session.gameplay_tick_state().hostile_ai.shooters()[0].health,
+            100,
+            "melee strike under 2.5 m must be blocked by intervening static wall"
+        );
+
+        // 2. Let the swing animation expire, then hold melee block (`KeyB`/RMB) while
+        //    holding bat -> MeleeBlock state + anim key!
+        for _ in 0..10 {
+            session
+                .tick_gameplay(
+                    50,
+                    &GameplayInputState {
+                        melee_block_held: true,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+        }
+        assert!(session.gameplay_tick_state().combat.melee_blocking);
+        assert_eq!(
+            session.gameplay_tick_state().player_anim_blender.active_key,
+            Some(HumanAnimKey::new(
+                HumanWeaponStance::Unarmed,
+                HumanLocomotionKind::MeleeBlock
+            ))
+        );
+
+        // 3. Fire Colt 1911 into the static wall -> emits a bullet-hole decal into world_decals!
+        let decals_before_wall = session.gameplay_tick_state().world_decals.len();
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    select_weapon_slot: Some(1),
+                    fire_weapon: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            session.gameplay_tick_state().world_decals.len() > decals_before_wall,
+            "static wall bullet hit must emit a persistent 3D bullet-hole decal"
+        );
+
+        // 4. Tag hostile's equipped weapon as Thompson 1928, step around the wall with clear LOS,
+        //    kill hostile, and verify directional `death_anim_id_for_hit` + equipped weapon drop + blood decal!
+        if let Some(vis) = session.gameplay_tick.hostile_visuals.first_mut() {
+            vis.weapon_item_id = Some(GAMEITEM_THOMPSON_1928);
+            vis.last_hit_zone = HitZone::Head;
+            vis.last_hit_from_front = true;
+            vis.last_crouching = false;
+        }
+        // Position Tommy + chase camera directly behind the hostile (clear LOS on the far side of wall z=1.0).
+        let hostile_pos = session.gameplay_tick.hostile_ai.shooters()[0].pos;
+        assert!(session.apply_saved_player_pose(
+            [hostile_pos[0], 0.0, hostile_pos[2] + 1.6],
+            std::f32::consts::PI,
+        ));
+        session.gameplay_tick.combat.fire_cooldown_ms = 0;
+        // Also reduce hostile HP so one shot from Thompson kills it cleanly.
+        session.gameplay_tick.hostile_ai.shooters_mut()[0].health = 10;
+        let decals_before_kill = session.gameplay_tick_state().world_decals.len();
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    select_weapon_slot: Some(2),
+                    fire_weapon: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            session
+                .gameplay_tick_state()
+                .hostile_ai
+                .shooters()
+                .is_empty(),
+            "clear-LOS shot behind wall must defeat the hostile"
+        );
+        assert!(
+            session.gameplay_tick_state().world_decals.len() > decals_before_kill,
+            "shooting a living hostile must emit a 3D ground blood decal"
+        );
+        assert_eq!(session.gameplay_tick_state().dropped_weapon_count(), 1);
+        let drop = &session.gameplay_tick_state().dropped_weapons[0];
+        assert_eq!(
+            drop.weapon_item_id,
+            Some(GAMEITEM_THOMPSON_1928),
+            "defeated hostile must drop its actual equipped weapon_item_id instead of hostile_id % 3"
+        );
+        assert_eq!(drop.weapon_slot, SLOT_THOMPSON_1928);
+
+        // Verify directional death animation selection helper returns distinct authentic Mafia 1 codes.
+        assert_ne!(
+            death_anim_id_for_hit(HitZone::Head, false, true),
+            death_anim_id_for_hit(HitZone::Body, false, false)
+        );
+        assert_ne!(
+            death_anim_id_for_hit(HitZone::Body, true, true),
+            death_anim_id_for_hit(HitZone::Body, false, true)
+        );
+
+        session.release_gameplay_tick_host().unwrap();
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn m61c_spike_strip_puncture_and_left_door_exit_obstruction_fallback() {
+        let fixture = TestFixture::new("m61c-spikes-and-exit-wall");
+        let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+        let (player, _pf) =
+            spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let (_car, car_frame) =
+            spawn_dummy_actor(&mut session, scene, 4, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        session.game_inline.set_player(Some(player));
+
+        // Board car facing +Z.
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    enter_exit_car_pressed: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(session.gameplay_tick_state().in_car.is_some());
+
+        // Deploy a Tier 3 police roadblock spike strip across the road at z = 5.0.
+        assert!(session
+            .gameplay_tick
+            .police
+            .deploy_spike_strip([0.0, 0.0, 5.0]));
+        assert!(session.gameplay_tick_state().police.spike_strip_active);
+
+        // Drive across z = 5.0 -> check_spike_strip_puncture punctures both front tires (0 & 1)!
+        session.gameplay_tick.car_speed_mps = 14.0;
+        session.gameplay_tick.vehicle_drive.speed_mps = 14.0;
+        for _ in 0..20 {
+            session
+                .tick_gameplay(
+                    50,
+                    &GameplayInputState {
+                        forward: 1.0,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+            let punctured = session
+                .gameplay_tick_state()
+                .punctured_wheels_for_car(car_frame);
+            if punctured[0] && punctured[1] {
+                break;
+            }
+        }
+        let punctured = session
+            .gameplay_tick_state()
+            .punctured_wheels_for_car(car_frame);
+        assert!(
+            punctured[0] && punctured[1],
+            "crossing deployed roadblock spike strip must puncture front wheels: {punctured:?}"
+        );
+        assert_eq!(
+            session.gameplay_tick_state().combat.active_toast(),
+            Some("PŘEJETÍ HŘEBÍKOVÉHO PÁSU — PRORAŽENÉ PNEUMATIKY!")
+        );
+
+        // Now place a solid static wall immediately along the left/driver side (x = -1.2)
+        // of the stopped car at [0, 0, 0] facing +Z (`left = -X`, `right = +X`).
+        let mut tris = Vec::new();
+        tris.extend(m61c_quad(
+            [-20.0, 0.0, -20.0],
+            [-20.0, 0.0, 20.0],
+            [20.0, 0.0, 20.0],
+            [20.0, 0.0, -20.0],
+            [0.0, 1.0, 0.0],
+            0,
+        ));
+        tris.extend(m61c_quad(
+            [-1.2, 0.0, -5.0],
+            [-1.2, 3.0, -5.0],
+            [-1.2, 3.0, 5.0],
+            [-1.2, 0.0, 5.0],
+            [1.0, 0.0, 0.0],
+            0,
+        ));
+        session.collision = build_m61c_klz_collision(&tris);
+        session
+            .arena
+            .set_frame_position(car_frame, [0.0, 0.0, 0.0])
+            .unwrap();
+        session
+            .arena
+            .set_frame_direction(car_frame, [0.0, 0.0, 1.0], 0.0)
+            .unwrap();
+        session.arena.update_frame(car_frame).unwrap();
+        session.gameplay_tick.player_yaw = 0.0;
+        session.gameplay_tick.car_speed_mps = 0.0;
+        session.gameplay_tick.vehicle_drive.speed_mps = 0.0;
+
+        // Exit the car -> left-door TestLineV wall check must fall back to the right/passenger side (+X)!
+        let exit_report = session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    enter_exit_car_pressed: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(!exit_report.in_car);
+        assert!(
+            exit_report.player_pos[0] > 1.0,
+            "blocked left door must fall back to passenger/right side (+X): pos={:?}",
+            exit_report.player_pos
+        );
+        // Smooth CarEntryTransition runs and clears cleanly within ~250ms.
+        for _ in 0..8 {
+            session
+                .tick_gameplay(40, &GameplayInputState::default())
+                .unwrap();
+        }
+        assert!(session.gameplay_tick_state().car_entry_transition.is_none());
 
         session.release_gameplay_tick_host().unwrap();
         session.discard_terminal().unwrap();

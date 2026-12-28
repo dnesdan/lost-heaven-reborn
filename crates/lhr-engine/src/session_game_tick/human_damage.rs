@@ -727,7 +727,20 @@ impl MissionLoadSession {
         // Keep the existing host HUMAN_CANDIE floor. A protected target
         // already below one point must never gain energy from a hit.
         let can_die = !state.human_can_die.contains(&(Some(target), false));
-        let mut energy = if close_kill { 0.0 } else { current - damage };
+        let effective_damage = if is_player
+            && matches!(hit, MissionHumanHit::Stroke { .. })
+            && self.gameplay_tick.combat.melee_blocking
+        {
+            self.gameplay_tick.combat.set_toast("ZABLOKOVÁNO!", 900);
+            damage * crate::combat_gameplay::MELEE_BLOCK_DAMAGE_MULTIPLIER
+        } else {
+            damage
+        };
+        let mut energy = if close_kill {
+            0.0
+        } else {
+            current - effective_damage
+        };
         if !can_die {
             energy = energy.max(current.min(1.0));
         }

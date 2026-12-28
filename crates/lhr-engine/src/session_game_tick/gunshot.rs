@@ -111,6 +111,51 @@ impl MissionLoadSession {
             city_tick::apply_ambient_impact(self, &mut city_state, shot.end, 1.8, 7.0);
             self.gameplay_tick.city_tick = city_state;
         }
+
+        // Persistent 3D world decals: crimson ground blood pool on human/enemy hit,
+        // or dark bullet impact hole on static wall/ground surface contact.
+        let hit_living = human_hit || out.hit_target_id.is_some();
+        if hit_living {
+            let blood_y = self.query_ground_height(shot.end);
+            let lethal = out.enemy_defeated;
+            let size = if lethal { 0.85 } else { 0.55 };
+            self.gameplay_tick
+                .push_world_decal(crate::session_world_fx::PersistentWorldDecal {
+                    pos: [shot.end[0], blood_y, shot.end[2]],
+                    yaw: round.aim_yaw,
+                    width: size,
+                    length: size * 1.15,
+                    color: [0.42, 0.03, 0.03, 0.84],
+                    age_ms: 0,
+                    max_age_ms: 25_000,
+                });
+        } else if shot.end.iter().all(|v| v.is_finite())
+            && shot.muzzle.iter().all(|v| v.is_finite())
+        {
+            let dx = shot.end[0] - shot.muzzle[0];
+            let dy = shot.end[1] - shot.muzzle[1];
+            let dz = shot.end[2] - shot.muzzle[2];
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            // Emit bullet-hole decal when the ray struck a surface within range.
+            if impact.is_some()
+                || shot.vehicle.is_some()
+                || (dist.is_finite()
+                    && dist > 0.25
+                    && dist < super::DEFAULT_PLAYER_TRACER_RANGE_M - 0.5)
+            {
+                self.gameplay_tick.push_world_decal(
+                    crate::session_world_fx::PersistentWorldDecal {
+                        pos: shot.end,
+                        yaw: round.aim_yaw,
+                        width: 0.14,
+                        length: 0.14,
+                        color: [0.08, 0.07, 0.06, 0.85],
+                        age_ms: 0,
+                        max_age_ms: 20_000,
+                    },
+                );
+            }
+        }
         Ok(())
     }
 

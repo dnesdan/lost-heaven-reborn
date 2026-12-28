@@ -292,6 +292,7 @@ fn a_late_player_selection_does_not_expose_host_drops_or_default_weapons() {
         s.gameplay_tick.dropped_weapons.push(DroppedWeaponPickup {
             pos: [0.0; 3],
             weapon_slot: 0,
+            weapon_item_id: None,
             ammo: 8,
             model_frame: None,
             phase: 0.0,
@@ -746,6 +747,7 @@ fn owned_empty_inventory_does_not_consume_host_only_drops_or_default_weapons() {
         s.gameplay_tick.dropped_weapons.push(DroppedWeaponPickup {
             pos: [0.0; 3],
             weapon_slot: 0,
+            weapon_item_id: None,
             ammo: 8,
             model_frame: None,
             phase: 0.0,

@@ -32,6 +32,13 @@ const MAX_TRAFFIC_HEADLIGHT_CARS: usize = 2;
 const DEFAULT_SUN_DIR_PC: [f32; 3] = [-0.35, -0.85, -0.35];
 /// Vertical lift (meters) applied to ground contact shadow quads to prevent Z-fighting.
 const SHADOW_GROUND_LIFT_M: f32 = 0.035;
+/// Vertical depth-bias lift (meters) applied to persistent ground decals
+/// (tire skidmarks, bullet holes, 3D blood pools) so they sit cleanly above road geometry.
+const PERSISTENT_DECAL_GROUND_LIFT_M: f32 = 0.025;
+/// Upward start offset (meters) above camera/subject position for roof occlusion probes.
+const ROOF_PROBE_START_Y_M: f32 = 0.5;
+/// Upward end height (meters) above camera/subject position for roof occlusion probes (`+14.0 m`).
+const ROOF_PROBE_END_Y_M: f32 = 14.0;
 /// Near-black blue-charcoal tint for ground contact shadows.
 const SHADOW_RGB: [f32; 3] = [0.02, 0.03, 0.05];
 /// Maximum camera distances (meters) for projected ground contact shadows.
@@ -97,6 +104,117 @@ fn flush_collision_coord(value: f32) -> f32 {
     } else {
         0.0
     }
+}
+
+/// Persistent 3D world-space ground decal in PC left-handed world coordinates
+/// (reused for tire skidmarks, bullet impact holes, and 3D ground blood pools).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PersistentWorldDecal {
+    pub pos: [f32; 3],
+    pub yaw: f32,
+    pub width: f32,
+    pub length: f32,
+    pub color: [f32; 4],
+    pub age_ms: u32,
+    pub max_age_ms: u32,
+}
+
+impl PersistentWorldDecal {
+    /// Effective opacity after smooth fade-out during the final 25% of lifetime.
+    pub fn fade_alpha(&self) -> f32 {
+        if self.max_age_ms == 0 || self.age_ms >= self.max_age_ms {
+            return 0.0;
+        }
+        let life_frac = (self.age_ms as f32 / self.max_age_ms as f32).clamp(0.0, 1.0);
+        let fade = if life_frac > 0.75 {
+            ((1.0 - life_frac) / 0.25).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        (sanitize_finite(self.color[3]).clamp(0.0, 1.0) * fade).clamp(0.0, 1.0)
+    }
+}
+
+/// Emit persistent 3D ground decals (tire skidmarks, bullet holes, ground blood
+/// pools) as depth-biased `WorldFxKind::Decal` ground quads in GPU RH space.
+pub fn push_persistent_decals_to_batch(
+    batch: &mut lhr_render::WorldFxBatch,
+    decals: &[PersistentWorldDecal],
+) {
+    for decal in decals {
+        if batch.len() >= lhr_render::MAX_WORLD_FX_QUADS {
+            break;
+        }
+        if !is_finite_vec3(decal.pos)
+            || !decal.yaw.is_finite()
+            || !decal.width.is_finite()
+            || !decal.length.is_finite()
+            || decal.width <= 0.0
+            || decal.length <= 0.0
+        {
+            continue;
+        }
+        let alpha = decal.fade_alpha();
+        if alpha <= 0.005 {
+            continue;
+        }
+        let (fwd_pc, right_pc) = horizontal_basis_pc(decal.yaw);
+        let center_pc = [
+            decal.pos[0],
+            decal.pos[1] + PERSISTENT_DECAL_GROUND_LIFT_M,
+            decal.pos[2],
+        ];
+        let half_w = (decal.width * 0.5).clamp(0.01, 20.0);
+        let half_l = (decal.length * 0.5).clamp(0.01, 20.0);
+        batch.push_ground_quad(
+            reflect_z(center_pc),
+            reflect_z(right_pc),
+            reflect_z(fwd_pc),
+            half_w,
+            half_l,
+            [
+                sanitize_finite(decal.color[0]).clamp(0.0, 1.0),
+                sanitize_finite(decal.color[1]).clamp(0.0, 1.0),
+                sanitize_finite(decal.color[2]).clamp(0.0, 1.0),
+                alpha,
+            ],
+            WorldFxKind::Decal,
+            WorldFxBlend::Alpha,
+            sanitize_finite(decal.yaw),
+        );
+    }
+}
+
+/// Check whether `pos` (in PC left-handed world coordinates) is covered by an
+/// overhead roof, ceiling, or tunnel using an upward `GameCollision::test_line_v`
+/// probe from `+0.5 m` to `+14.0 m` above `pos`.
+///
+/// Returns `false` when no static collision level is loaded or the upward probe
+/// reaches open sky unobstructed, allowing rain/precipitation to be suppressed
+/// cleanly inside interiors and tunnels.
+pub fn is_camera_under_roof(collision: &GameCollision, pos: [f32; 3]) -> bool {
+    if collision.level().is_none() || !is_finite_vec3(pos) {
+        return false;
+    }
+    let origin = [
+        flush_collision_coord(pos[0]),
+        flush_collision_coord(pos[1] + ROOF_PROBE_START_Y_M),
+        flush_collision_coord(pos[2]),
+    ];
+    let delta = [0.0, ROOF_PROBE_END_Y_M - ROOF_PROBE_START_Y_M, 0.0];
+    let request = CollisionLineRequest {
+        origin,
+        delta,
+        selector: -1,
+        reject_mask: 0,
+    };
+    let mut outputs = CollisionLineOutputs::default();
+    let mut traversal = CollisionTraversalState::default();
+    let mut resolver = NoDynamicCollisionResolver;
+    matches!(
+        collision.test_line_v(&request, &mut outputs, &mut traversal, &mut resolver),
+        Ok(Some(hit)) if hit.fraction.is_finite() && (0.0..=1.0).contains(&hit.fraction)
+    )
 }
 
 /// Static line-of-sight occlusion check for `I3D_lensflare` billboards via
@@ -1684,9 +1802,40 @@ pub fn build_session_world_fx(
         );
     }
 
+    // 10b. Persistent 3D world decals (tire skidmarks, bullet holes, 3D ground blood pools).
+    push_persistent_decals_to_batch(&mut batch, &gs.world_decals);
+
     // 11. Projective ground headlight cones (`WorldFxKind::HeadlightCone`) & headlight lensflares.
     let collision = session.collision();
     let cam_eye_pc = reflect_z(cam.eye);
+    // 10c. Roof-occluded 3D world-space raindrop streaks (suppressed indoors / under tunnels).
+    let rain_alpha = sanitize_finite(gs.weather_particles.rain_intensity).clamp(0.0, 1.0);
+    if gs.rain_effects_enabled && rain_alpha > 0.02 && !is_camera_under_roof(collision, cam_eye_pc)
+    {
+        let drop_count = ((rain_alpha * 14.0).round() as usize).clamp(4, 14);
+        for i in 0..drop_count {
+            let fi = i as f32;
+            let angle = fi * 2.399_963 + safe_time * 0.25;
+            let dist = 2.8 + ((fi * 1.73).fract()) * 8.5;
+            let fall = (safe_time * 5.2 + fi * 0.37).fract();
+            let drop_pc = [
+                cam_eye_pc[0] + angle.cos() * dist,
+                cam_eye_pc[1] + 3.8 - fall * 6.8,
+                cam_eye_pc[2] + angle.sin() * dist,
+            ];
+            batch.push_billboard(
+                reflect_z(drop_pc),
+                cam.right,
+                flame_up,
+                0.014,
+                0.28,
+                [0.72, 0.80, 0.90, (0.34 * rain_alpha).clamp(0.05, 0.45)],
+                WorldFxKind::Solid,
+                WorldFxBlend::Alpha,
+                0.0,
+            );
+        }
+    }
     if session.headlights_active() {
         let car_pos = sanitize_vec3(summary.player_pos);
         let (fwd_pc, right_pc) = horizontal_basis_pc(summary.player_yaw);
@@ -2706,5 +2855,134 @@ mod tests {
             [0.0, 2.0, 10.1],
             0.96,
         ));
+    }
+
+    #[test]
+    fn push_persistent_decals_emits_skidmarks_bullets_blood_with_fade_and_depth_bias() {
+        let mut batch = WorldFxBatch::new();
+        let decals = [
+            // Fresh tire skidmark aligned along +Z (yaw = 0).
+            PersistentWorldDecal {
+                pos: [10.0, 1.0, 20.0],
+                yaw: 0.0,
+                width: 0.28,
+                length: 1.60,
+                color: [0.04, 0.04, 0.04, 0.80],
+                age_ms: 1000,
+                max_age_ms: 10_000,
+            },
+            // Late-life 3D ground blood pool (90% of max age -> faded opacity).
+            PersistentWorldDecal {
+                pos: [12.0, 1.0, 22.0],
+                yaw: std::f32::consts::FRAC_PI_4,
+                width: 0.90,
+                length: 0.90,
+                color: [0.42, 0.02, 0.02, 0.85],
+                age_ms: 9000,
+                max_age_ms: 10_000,
+            },
+            // Small bullet hole decal.
+            PersistentWorldDecal {
+                pos: [8.0, 1.0, 18.0],
+                yaw: 0.0,
+                width: 0.10,
+                length: 0.10,
+                color: [0.08, 0.07, 0.06, 0.90],
+                age_ms: 500,
+                max_age_ms: 15_000,
+            },
+            // Expired decal -> skipped.
+            PersistentWorldDecal {
+                pos: [5.0, 1.0, 15.0],
+                yaw: 0.0,
+                width: 0.5,
+                length: 0.5,
+                color: [0.1, 0.1, 0.1, 0.8],
+                age_ms: 5000,
+                max_age_ms: 5000,
+            },
+            // Non-finite decal -> skipped safely.
+            PersistentWorldDecal {
+                pos: [f32::NAN, 1.0, 15.0],
+                yaw: 0.0,
+                width: 0.5,
+                length: 0.5,
+                color: [0.1, 0.1, 0.1, 0.8],
+                age_ms: 0,
+                max_age_ms: 5000,
+            },
+        ];
+
+        push_persistent_decals_to_batch(&mut batch, &decals);
+        assert_eq!(batch.quads.len(), 3);
+
+        for q in &batch.quads {
+            assert_eq!(q.kind, WorldFxKind::Decal);
+            assert_eq!(q.blend, WorldFxBlend::Alpha);
+            assert!(
+                (q.corners[0][1] - (1.0 + PERSISTENT_DECAL_GROUND_LIFT_M)).abs() < 1e-4,
+                "decal quad must be depth-biased above ground: y={}",
+                q.corners[0][1]
+            );
+            assert!(q.corners[0][2] < 0.0, "PC +Z must reflect into RH -Z");
+            assert!(q.corners.iter().flatten().all(|v| v.is_finite()));
+        }
+
+        // Verify skidmark width & length match requested dimensions.
+        let skid = batch.quads[0];
+        let w = (skid.corners[1][0] - skid.corners[0][0]).abs();
+        let l = (skid.corners[2][2] - skid.corners[1][2]).abs();
+        assert!((w - 0.28).abs() < 1e-3, "expected width 0.28, got {w}");
+        assert!((l - 1.60).abs() < 1e-3, "expected length 1.60, got {l}");
+        assert!((skid.color[3] - 0.80).abs() < 1e-3);
+
+        // Late-life blood pool must fade significantly in final 25% of lifetime.
+        let blood = batch.quads[1];
+        assert!(
+            blood.color[0] > 0.35 && blood.color[1] < 0.05,
+            "blood decal should keep crimson tint"
+        );
+        assert!(
+            blood.color[3] < 0.40 && blood.color[3] > 0.20,
+            "90%-aged decal should fade smoothly: alpha={}",
+            blood.color[3]
+        );
+    }
+
+    #[test]
+    fn is_camera_under_roof_detects_overhead_ceiling_and_passes_open_sky() {
+        use crate::mission_load_session::collision_response::ceiling_at;
+
+        // No collision tree -> open sky fallback (`false`).
+        let empty = GameCollision::default();
+        assert!(!is_camera_under_roof(&empty, [0.0, 1.5, 0.0]));
+
+        // Overhead ceiling at y = 5.0 covering x,z in [-10, 10]:
+        // camera under ceiling at (0, 1.5, 0) is +3.5 m below ceiling (inside [+0.5, +14.0]) -> true!
+        let roof = ceiling_at(5.0);
+        assert!(
+            is_camera_under_roof(&roof, [0.0, 1.5, 0.0]),
+            "camera under ceiling at y=5.0 must be detected as under roof"
+        );
+        // Camera outside roof footprint at (20, 1.5, 20) sees open sky -> false!
+        assert!(
+            !is_camera_under_roof(&roof, [20.0, 1.5, 20.0]),
+            "camera outside roof footprint must see open sky"
+        );
+        // Camera already above roof at (0, 6.0, 0) sees open sky -> false!
+        assert!(
+            !is_camera_under_roof(&roof, [0.0, 6.0, 0.0]),
+            "camera above roof must see open sky"
+        );
+
+        // Very high structure at y = 20.0 (18.5 m above camera, beyond +14.0 m probe) -> false!
+        let high_bridge = ceiling_at(20.0);
+        assert!(
+            !is_camera_under_roof(&high_bridge, [0.0, 1.5, 0.0]),
+            "structure above +14.0 m probe should not occlude rain"
+        );
+
+        // Non-finite camera coordinates fail safely to `false`.
+        assert!(!is_camera_under_roof(&roof, [f32::NAN, 1.5, 0.0]));
     }
 }

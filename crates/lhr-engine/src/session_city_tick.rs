@@ -43,7 +43,7 @@ use crate::actor_world::{ActorSource, ActorVtable};
 use crate::animation_blending::{I3DANIMOP_LOOP, I3DANIMOP_ONCE};
 use crate::animation_catalog::original_anim_info_name;
 use crate::animation_set_store::{open_animation_set_from_installation, AnimationSetKey};
-use crate::bridge_actor::{PARNIKS, PARNIK_NODES, PARNIK_ROUTES};
+use crate::bridge_actor::{BRIDGE_DOWN, PARNIKS, PARNIK_NODES, PARNIK_ROUTES};
 use crate::collision_query::{CollisionLineOutputs, CollisionLineRequest, CollisionTraversalState};
 use crate::frame_lookup::MAX_LOOKUP_VISITS;
 use crate::frame_transform::{FrameKey, FrameKind};
@@ -112,9 +112,18 @@ const PED_MAX_ACTIVE_PER_GEN: usize = 32;
 const PED_SIDEWALK_SEARCH_RADIUS_M: f32 = 120.0;
 const PED_MAX_PATH_NODES: usize = 8;
 
-/// `ORIGINAL_ANIMATION_CATALOG` codes for generated pedestrian walk loops.
+/// Duration (milliseconds) that panicked pedestrians flee away from gunfire/explosions.
+pub const PED_PANIC_DURATION_MS: u32 = 6_500;
+/// Running speed (m/s) of panicked pedestrians fleeing from danger.
+pub const PED_PANIC_RUN_SPEED_MPS: f32 = 4.1;
+/// Horizontal stopping radius (meters) ahead of raised drawbridges for ambient traffic.
+pub const BRIDGE_TRAFFIC_YIELD_RADIUS_M: f32 = 24.0;
+
+/// `ORIGINAL_ANIMATION_CATALOG` codes for generated pedestrian walk & panic-run loops.
 const ANIM_PED_WALK_PRIMARY: u32 = 0x0006; // "walk1.i3d"
 const ANIM_PED_WALK_FALLBACK: u32 = 0x0005; // "run1.i3d"
+const ANIM_PED_PANIC_RUN_PRIMARY: u32 = 0x0046; // "panika run01a.i3d"
+const ANIM_PED_PANIC_RUN_FALLBACK: u32 = 0x0005; // "run1.i3d"
 
 /// `ORIGINAL_ANIMATION_CATALOG` codes for standing human breathing idle loops.
 const ANIM_HUMAN_IDLE_PRIMARY: u32 = 0x0001; // "breath01a.i3d" ("anims/breath01a.5ds")
@@ -223,6 +232,14 @@ pub struct ActivePedestrianState {
     pub hit_anim_ms: u32,
 }
 
+/// Active panic/flee state for one panicked pedestrian, keyed by `frame`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PedestrianPanicState {
+    pub frame: FrameKey,
+    pub panic_remaining_ms: u32,
+    pub flee_dir: [f32; 2],
+}
+
 /// Presentation state for one mission human, enemy or player. Vehicle seats
 /// belong to the live human and car actors.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -317,6 +334,15 @@ pub struct CityTickState {
     pub pedestrian_walk_anim_set: Option<AnimationSetKey>,
     /// Guards one-shot lazy loading of [`Self::pedestrian_walk_anim_set`].
     pub pedestrian_walk_anim_attempted: bool,
+    /// Shared looping panic-run `.5ds` animation set (`panika run01a.i3d` / `run1.i3d`)
+    /// lazily loaded when pedestrians flee and released cleanly in [`release_city_tick_state`].
+    pub pedestrian_panic_anim_set: Option<AnimationSetKey>,
+    /// Guards one-shot lazy loading of [`Self::pedestrian_panic_anim_set`].
+    pub pedestrian_panic_anim_attempted: bool,
+    /// Active panic/flee timers and escape directions for panicked pedestrians.
+    pub pedestrian_panics: Vec<PedestrianPanicState>,
+    /// World positions of raised/opening drawbridge zones where ambient traffic must yield.
+    pub raised_bridge_zones: Vec<[f32; 3]>,
     /// Script-issued walk, run, crouch and pistol aim loops share the
     /// ordinary animation cache and are released with their city owner.
     pub script_locomotion: crate::human_anim_blender::HumanAnimSetCache,
@@ -373,6 +399,9 @@ pub struct CityTickState {
     pub initialized: bool,
 }
 
+/// Alias for [`CityTickState`] used by M61 city simulation callers.
+pub type CitySimulationState = CityTickState;
+
 impl CityTickState {
     pub fn new() -> Self {
         Self::default()
@@ -384,6 +413,108 @@ impl CityTickState {
             && !session.gameplay_tick.player_vehicle_disabled())
         .then_some(on)
     }
+
+    /// Trigger pedestrian panic/fleeing for every living pedestrian within `radius_m`
+    /// of `threat_pos` (e.g. gunfire, explosion, or reckless collision).
+    ///
+    /// Affected pedestrians enter panic for [`PED_PANIC_DURATION_MS`] (`6500 ms`) with
+    /// `flee_dir` pointing away from `threat_pos`, running at [`PED_PANIC_RUN_SPEED_MPS`]
+    /// (`4.1 m/s`).
+    pub fn trigger_pedestrian_panic(&mut self, threat_pos: [f32; 3], radius_m: f32) {
+        if !is_finite_vec3(threat_pos) || !radius_m.is_finite() || radius_m <= 0.0 {
+            return;
+        }
+        let r_sq = radius_m * radius_m;
+        for ped in &self.pedestrians {
+            if ped.defeated {
+                continue;
+            }
+            let dx = ped.pos[0] - threat_pos[0];
+            let dz = ped.pos[2] - threat_pos[2];
+            let d_sq = dx * dx + dz * dz;
+            if !d_sq.is_finite() || d_sq > r_sq {
+                continue;
+            }
+            let flee_dir = if d_sq > 1e-6 {
+                let inv = 1.0 / d_sq.sqrt();
+                [flush_pc24(dx * inv), flush_pc24(dz * inv)]
+            } else {
+                let d = direction_from_yaw(ped.yaw);
+                [d[0], d[2]]
+            };
+            if let Some(existing) = self
+                .pedestrian_panics
+                .iter_mut()
+                .find(|entry| entry.frame == ped.frame)
+            {
+                existing.panic_remaining_ms = PED_PANIC_DURATION_MS;
+                existing.flee_dir = flee_dir;
+            } else {
+                self.pedestrian_panics.push(PedestrianPanicState {
+                    frame: ped.frame,
+                    panic_remaining_ms: PED_PANIC_DURATION_MS,
+                    flee_dir,
+                });
+            }
+        }
+    }
+
+    /// Number of pedestrians currently in active panic/flee state.
+    pub fn panicked_pedestrian_count(&self) -> usize {
+        self.pedestrian_panics
+            .iter()
+            .filter(|entry| entry.panic_remaining_ms > 0)
+            .count()
+    }
+
+    /// Look up the active [`PedestrianPanicState`] for a tracked pedestrian `frame`.
+    pub fn pedestrian_panic_state(&self, frame: FrameKey) -> Option<&PedestrianPanicState> {
+        self.pedestrian_panics
+            .iter()
+            .find(|entry| entry.frame == frame && entry.panic_remaining_ms > 0)
+    }
+
+    /// Configure active raised drawbridge zones where approaching ambient traffic
+    /// cars must brake and wait cleanly instead of driving onto open bridge leaves.
+    pub fn set_raised_bridge_zones(&mut self, zones: &[[f32; 3]]) {
+        self.raised_bridge_zones.clear();
+        for &pos in zones {
+            if is_finite_vec3(pos) {
+                self.raised_bridge_zones.push(flush_vec3(pos));
+            }
+        }
+    }
+}
+
+/// Returns `true` if a traffic car at `(car_pos, car_dir)` is approaching any raised
+/// drawbridge zone within [`BRIDGE_TRAFFIC_YIELD_RADIUS_M`] and must stop and wait.
+pub fn car_should_yield_for_raised_bridge(
+    car_pos: [f32; 3],
+    car_dir: [f32; 3],
+    raised_zones: &[[f32; 3]],
+) -> bool {
+    if raised_zones.is_empty() || !is_finite_vec3(car_pos) {
+        return false;
+    }
+    let hdir = sanitize_direction([car_dir[0], 0.0, car_dir[2]]);
+    let max_r_sq = BRIDGE_TRAFFIC_YIELD_RADIUS_M * BRIDGE_TRAFFIC_YIELD_RADIUS_M;
+    for &zone in raised_zones {
+        if !is_finite_vec3(zone) {
+            continue;
+        }
+        let dx = zone[0] - car_pos[0];
+        let dz = zone[2] - car_pos[2];
+        let dist_sq = dx * dx + dz * dz;
+        if !dist_sq.is_finite() || dist_sq > max_r_sq {
+            continue;
+        }
+        let ahead = dx * hdir[0] + dz * hdir[2];
+        let lateral = (dx * hdir[2] - dz * hdir[0]).abs();
+        if ahead > 0.0 && ahead <= BRIDGE_TRAFFIC_YIELD_RADIUS_M && lateral <= 14.0 {
+            return true;
+        }
+    }
+    false
 }
 
 /// Execute one Living City AI frame over `session`'s traffic cars, generated
@@ -419,6 +550,7 @@ pub fn tick_city_actors(
 pub fn release_city_tick_state(session: &mut MissionLoadSession, state: &mut CityTickState) {
     let owned_anim_sets = [
         state.pedestrian_walk_anim_set,
+        state.pedestrian_panic_anim_set,
         state.human_idle_anim_set,
         state.human_idle_alt_anim_set,
         state.human_hit_anim_set,
@@ -535,6 +667,7 @@ pub fn release_city_tick_state(session: &mut MissionLoadSession, state: &mut Cit
     // Release caller references on every shared animation set owned by CityTickState.
     for anim_key in [
         state.pedestrian_walk_anim_set.take(),
+        state.pedestrian_panic_anim_set.take(),
         state.human_idle_anim_set.take(),
         state.human_idle_alt_anim_set.take(),
         state.human_hit_anim_set.take(),
@@ -1696,6 +1829,54 @@ fn tick_traffic_cars(
         .map(|_| direction_from_yaw(session.gameplay_tick.player_yaw));
     let player = player_pos.map(|pos| ambient_traffic::Obstacle::player(pos, player_dir));
 
+    // Combine explicit raised bridge zones with any live signaling/raised `C_bridge` actors.
+    let mut raised_bridge_zones = state.raised_bridge_zones.clone();
+    if let Some(loader) = session.loader.as_ref() {
+        let world = &loader.content.actors.world;
+        let globals = world.bridge_globals();
+        for source in [ActorSource::Primary, ActorSource::Static] {
+            for slot in world.source(source) {
+                let Some(actor) = *slot else {
+                    continue;
+                };
+                let Ok(st) = world.state(actor) else {
+                    continue;
+                };
+                if st.vtable != ActorVtable::Bridge {
+                    continue;
+                }
+                let Ok(b) = world.bridge(actor) else {
+                    continue;
+                };
+                let is_raised = b.state != BRIDGE_DOWN
+                    || b.angle.abs() > 0.02
+                    || (b.index < globals.bridge_is_up.len()
+                        && (globals.bridge_is_up[b.index] != 0
+                            || globals.bridge_need_up[b.index] != 0));
+                if !is_raised {
+                    continue;
+                }
+                if let Some(frame) = resolve_live_actor_frame(session, actor) {
+                    if let Ok(pos) = session.arena.frame_world_position(frame) {
+                        if is_finite_vec3(pos) {
+                            raised_bridge_zones.push(flush_vec3(pos));
+                        }
+                    }
+                }
+                if let Some(other_ref) = b.other_frame {
+                    let other_key = FrameKey(other_ref.identity());
+                    if session.arena.lookup_reference(other_key) == other_ref {
+                        if let Ok(pos) = session.arena.frame_world_position(other_key) {
+                            if is_finite_vec3(pos) {
+                                raised_bridge_zones.push(flush_vec3(pos));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut moved_count = 0usize;
 
     for (idx, car) in state.traffic_cars.iter_mut().enumerate() {
@@ -1707,8 +1888,11 @@ fn tick_traffic_cars(
             car.speed_mps = 0.0;
             continue;
         };
+        let bridge_yield =
+            car_should_yield_for_raised_bridge(car.pos, car.dir, &raised_bridge_zones);
+        let effective_braking = braking || bridge_yield;
         let old_pos = car.pos;
-        let patrol = session.drive_patrol_car(car, idx, &snapshots, braking, dt_sec);
+        let patrol = session.drive_patrol_car(car, idx, &snapshots, effective_braking, dt_sec);
         let step = if let Some(travel) = patrol {
             travel
         } else if let Some(net) = session.roads.network() {
@@ -1722,7 +1906,7 @@ fn tick_traffic_cars(
                 &occupied,
                 idx,
                 other_player,
-                braking,
+                effective_braking,
                 dt_sec,
                 &mut state.prng_state,
             )
@@ -1969,6 +2153,28 @@ fn ensure_pedestrian_walk_anim_set(
     }
     state.pedestrian_walk_anim_set = walk_set;
     walk_set
+}
+
+fn ensure_pedestrian_panic_anim_set(
+    session: &mut MissionLoadSession,
+    state: &mut CityTickState,
+) -> Option<AnimationSetKey> {
+    if state.pedestrian_panic_anim_set.is_some() {
+        return state.pedestrian_panic_anim_set;
+    }
+    if state.pedestrian_panic_anim_attempted || session.host_message_pump.mode().is_none() {
+        return None;
+    }
+    state.pedestrian_panic_anim_attempted = true;
+    let panic_set = load_pedestrian_anim_set(session, ANIM_PED_PANIC_RUN_PRIMARY)
+        .or_else(|| load_pedestrian_anim_set(session, ANIM_PED_PANIC_RUN_FALLBACK));
+    if let Some(key) = panic_set {
+        if let Ok(owner) = session.arena.animation_sets_mut().get_mut(key) {
+            owner.set_options(I3DANIMOP_LOOP);
+        }
+    }
+    state.pedestrian_panic_anim_set = panic_set;
+    panic_set
 }
 
 fn ensure_human_idle_alt_anim_set(
@@ -2299,6 +2505,13 @@ fn tick_pedestrians(
     state
         .pedestrians
         .retain(|ped| session.arena.frame(ped.frame).is_ok());
+    state.pedestrian_panics.retain(|entry| {
+        entry.panic_remaining_ms > 0
+            && state
+                .pedestrians
+                .iter()
+                .any(|ped| ped.frame == entry.frame && !ped.defeated)
+    });
     state
         .animated_ped_models
         .retain(|&model| session.arena.model(model).is_ok());
@@ -2467,13 +2680,17 @@ fn tick_pedestrians(
     // Lazily load both the shared walk loop (`walk1`) and the standing breathing
     // idle loop (`breath01a`) once any pedestrian is active, then bind newly
     // spawned pedestrian models with staggered phases so they do not march in lockstep.
-    let (walk_anim_set, idle_anim_set) = if state.pedestrians.is_empty() {
-        (None, None)
+    let (walk_anim_set, idle_anim_set, panic_anim_set) = if state.pedestrians.is_empty() {
+        (None, None, None)
     } else {
-        (
-            ensure_pedestrian_walk_anim_set(session, state),
-            ensure_human_idle_anim_set(session, state),
-        )
+        let walk = ensure_pedestrian_walk_anim_set(session, state);
+        let idle = ensure_human_idle_anim_set(session, state);
+        let panic = if state.pedestrian_panics.is_empty() {
+            state.pedestrian_panic_anim_set
+        } else {
+            ensure_pedestrian_panic_anim_set(session, state)
+        };
+        (walk, idle, panic)
     };
     let distinct_idle_set = idle_anim_set.filter(|&idle| Some(idle) != walk_anim_set);
 
@@ -2527,6 +2744,7 @@ fn tick_pedestrians(
 
     let CityTickState {
         pedestrians,
+        pedestrian_panics,
         traffic_cars,
         saved_ped_callback_flags,
         animated_ped_models,
@@ -2569,12 +2787,31 @@ fn tick_pedestrians(
             }
         }
 
-        let mut stopped = ped.waypoints.is_empty();
+        // Panicked pedestrians flee directly away from the threat at 4.1 m/s.
+        let mut active_panic_dir: Option<[f32; 2]> = None;
+        if let Some(panic_entry) = pedestrian_panics
+            .iter_mut()
+            .find(|entry| entry.frame == ped.frame && entry.panic_remaining_ms > 0)
+        {
+            panic_entry.panic_remaining_ms = panic_entry.panic_remaining_ms.saturating_sub(dt_ms);
+            active_panic_dir = Some(panic_entry.flee_dir);
+        }
+
+        let mut stopped = active_panic_dir.is_none() && ped.waypoints.is_empty();
         let mut dir_x = 0.0f32;
         let mut dir_z = 0.0f32;
         let mut dist = 0.0f32;
+        let move_speed = if active_panic_dir.is_some() {
+            PED_PANIC_RUN_SPEED_MPS
+        } else {
+            ped.speed_mps
+        };
 
-        if !stopped {
+        if let Some(flee) = active_panic_dir {
+            dir_x = flee[0];
+            dir_z = flee[1];
+            dist = move_speed * dt_sec;
+        } else if !stopped {
             let mut target = ped.waypoints[ped.waypoint_idx % ped.waypoints.len()];
             let mut dx = target[0] - ped.pos[0];
             let mut dz = target[2] - ped.pos[2];
@@ -2594,8 +2831,9 @@ fn tick_pedestrians(
             }
         }
 
-        // Yield smoothly if player or an active traffic car is right in front.
-        if !stopped {
+        // Calm pedestrians yield smoothly if player or an active traffic car is right in front;
+        // panicked pedestrians keep running away from the player threat while still avoiding cars.
+        if !stopped && active_panic_dir.is_none() {
             if let Some(pp) = player_pos {
                 let pdx = pp[0] - ped.pos[0];
                 let pdz = pp[2] - ped.pos[2];
@@ -2616,7 +2854,7 @@ fn tick_pedestrians(
         }
 
         if !stopped {
-            let step = (ped.speed_mps * dt_sec).min(dist);
+            let step = (move_speed * dt_sec).min(dist);
             let next_x = flush_pc24(ped.pos[0] + dir_x * step);
             let next_z = flush_pc24(ped.pos[2] + dir_z * step);
             let next_y = query_ground_height_bounded(
@@ -2628,7 +2866,12 @@ fn tick_pedestrians(
 
             let target_yaw = yaw_from_direction([dir_x, 0.0, dir_z]);
             let yaw_diff = wrap_angle(target_yaw - ped.yaw);
-            let alpha = (PED_TURN_RATE_RAD_S * dt_sec).min(1.0);
+            let turn_rate = if active_panic_dir.is_some() {
+                PED_TURN_RATE_RAD_S * 1.8
+            } else {
+                PED_TURN_RATE_RAD_S
+            };
+            let alpha = (turn_rate * dt_sec).min(1.0);
             ped.yaw = wrap_angle(ped.yaw + yaw_diff * alpha);
             let facing = direction_from_yaw(ped.yaw);
 
@@ -2652,26 +2895,31 @@ fn tick_pedestrians(
                 stopped = true;
             } else {
                 moved_count += 1;
-                if let Some(walk_set) = walk_anim_set {
+                let desired_move_set = if active_panic_dir.is_some() {
+                    panic_anim_set.or(walk_anim_set)
+                } else {
+                    walk_anim_set
+                };
+                if let Some(move_set) = desired_move_set {
                     let current_set = session
                         .arena
                         .original_model_driver_animation_set(model, 0)
                         .ok()
                         .flatten();
-                    if (!ped.is_walking_anim || current_set != Some(walk_set))
+                    if (!ped.is_walking_anim || current_set != Some(move_set))
                         && bind_pedestrian_loop_animation(
                             &mut session.arena,
                             saved_ped_callback_flags,
                             animated_ped_models,
                             prng_state,
                             ped.frame,
-                            walk_set,
+                            move_set,
                             false,
                         )
                     {
                         ped.is_walking_anim = true;
                     }
-                    let stride_delta_ms = compute_pedestrian_stride_delta_ms(dt_ms, ped.speed_mps);
+                    let stride_delta_ms = compute_pedestrian_stride_delta_ms(dt_ms, move_speed);
                     if animated_ped_models.contains(&model)
                         && session.arena.model(model).is_ok()
                         && session
@@ -6434,6 +6682,133 @@ mod tests {
             orig_prop_rot
         );
 
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn pedestrian_panic_flees_away_from_gunfire_at_run_speed_and_recovers() {
+        let (_fixture, mut session, _scene) = open_pedestrian_session("pedestrian-panic");
+        let mut city_state: CitySimulationState = CityTickState::default();
+        tick_city_actors(&mut session, &mut city_state, 50).unwrap();
+        assert_eq!(city_state.pedestrians.len(), 2);
+
+        // Place pedestrian 0 near the gunfire threat and pedestrian 1 far outside the radius.
+        city_state.pedestrians[0].pos = [5.0, 0.0, 0.0];
+        city_state.pedestrians[1].pos = [120.0, 0.0, 0.0];
+        let ped0_frame = city_state.pedestrians[0].frame;
+        let ped1_frame = city_state.pedestrians[1].frame;
+
+        city_state.trigger_pedestrian_panic([0.0, 0.0, 0.0], 30.0);
+        assert_eq!(city_state.panicked_pedestrian_count(), 1);
+        let panic0 = city_state
+            .pedestrian_panic_state(ped0_frame)
+            .expect("nearby pedestrian must enter panic");
+        assert_eq!(panic0.panic_remaining_ms, PED_PANIC_DURATION_MS);
+        assert!(
+            panic0.flee_dir[0] > 0.99,
+            "must flee along +X away from origin"
+        );
+        assert!(city_state.pedestrian_panic_state(ped1_frame).is_none());
+
+        // Advance 20 ticks * 50 ms = 1.0 second: fleeing pedestrian runs ~4.1 m along +X.
+        for _ in 0..20 {
+            tick_city_actors(&mut session, &mut city_state, 50).unwrap();
+        }
+        let fled_pos = city_state.pedestrians[0].pos;
+        let delta_x = fled_pos[0] - 5.0;
+        assert!(
+            (delta_x - PED_PANIC_RUN_SPEED_MPS).abs() < 0.15,
+            "panicked pedestrian should run at ~4.1 m/s away from threat: delta_x={delta_x}"
+        );
+        let remaining = city_state
+            .pedestrian_panic_state(ped0_frame)
+            .unwrap()
+            .panic_remaining_ms;
+        assert_eq!(remaining, PED_PANIC_DURATION_MS - 1_000);
+
+        // Exhaust remaining 5.5 seconds of panic -> pedestrian exits panic cleanly.
+        for _ in 0..115 {
+            tick_city_actors(&mut session, &mut city_state, 50).unwrap();
+        }
+        assert_eq!(city_state.panicked_pedestrian_count(), 0);
+        assert!(city_state.pedestrian_panic_state(ped0_frame).is_none());
+
+        release_city_tick_state(&mut session, &mut city_state);
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn ambient_traffic_yields_ahead_of_raised_drawbridge_and_resumes_when_lowered() {
+        let fixture = TestFixture::new("traffic-drawbridge-yield");
+        let nodes = [
+            build_road_node([0.0, 0.0, 0.0], 12.0, &[(0x8000, 1)]),
+            build_road_node([0.0, 0.0, 120.0], 12.0, &[(0x8000, 0)]),
+        ];
+        let links = [build_road_link([0.0, 0.0, 60.0], 12.0, 0, 1)];
+        fixture.write("missions/mise01/road.bin", &build_road_bin(&nodes, &links));
+
+        let (mut session, scene, _cam) = open_city_test_session(&fixture);
+        let (_car_actor, car_frame, _) = attach_pooled_traffic_car(&mut session, scene, false);
+
+        let mut city_state: CitySimulationState = CityTickState::default();
+        tick_city_actors(&mut session, &mut city_state, 16).unwrap();
+        assert_eq!(city_state.traffic_cars.len(), 1);
+
+        // Position car heading +Z at z = 45.0 approaching a raised drawbridge at z = 62.0.
+        city_state.traffic_cars[0].from_id = 0;
+        city_state.traffic_cars[0].to_id = 0x8000;
+        city_state.traffic_cars[0].seg_length = 60.0;
+        city_state.traffic_cars[0].seg_progress = 45.0;
+        city_state.traffic_cars[0].pos = [TRAFFIC_LANE_OFFSET_M, 0.0, 45.0];
+        city_state.traffic_cars[0].dir = [0.0, 0.0, 1.0];
+        city_state.traffic_cars[0].speed_mps = 10.0;
+        city_state.traffic_cars[0].target_speed_mps = 10.0;
+
+        let bridge_pos = [TRAFFIC_LANE_OFFSET_M, 0.0, 62.0];
+        city_state.set_raised_bridge_zones(&[bridge_pos]);
+        assert!(car_should_yield_for_raised_bridge(
+            city_state.traffic_cars[0].pos,
+            city_state.traffic_cars[0].dir,
+            &city_state.raised_bridge_zones,
+        ));
+
+        for _ in 0..25 {
+            tick_city_actors(&mut session, &mut city_state, 50).unwrap();
+        }
+        assert!(
+            city_state.traffic_cars[0].speed_mps < 0.1,
+            "car approaching raised drawbridge must stop cleanly: speed={}",
+            city_state.traffic_cars[0].speed_mps
+        );
+        assert!(
+            city_state.traffic_cars[0].pos[2] < bridge_pos[2],
+            "car must stop BEFORE driving onto the open drawbridge leaf: z={}",
+            city_state.traffic_cars[0].pos[2]
+        );
+
+        // Lower drawbridge (clear raised zones) -> waiting car accelerates and resumes crossing!
+        let stopped_z = city_state.traffic_cars[0].pos[2];
+        city_state.set_raised_bridge_zones(&[]);
+        for _ in 0..20 {
+            tick_city_actors(&mut session, &mut city_state, 50).unwrap();
+        }
+        assert!(
+            city_state.traffic_cars[0].speed_mps > 3.0,
+            "car should resume accelerating once drawbridge lowers: speed={}",
+            city_state.traffic_cars[0].speed_mps
+        );
+        assert!(city_state.traffic_cars[0].pos[2] > stopped_z + 1.0);
+
+        release_city_tick_state(&mut session, &mut city_state);
+        assert!(!session.arena.graph.frame_is_on(car_frame).unwrap());
         session.discard_terminal().unwrap();
         assert_eq!(
             session.owned_counts().unwrap(),

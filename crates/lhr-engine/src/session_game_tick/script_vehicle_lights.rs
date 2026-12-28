@@ -98,7 +98,7 @@ impl Switch<'_> {
     }
 }
 
-pub(super) fn apply(
+pub(in crate::mission_load_session::game_tick) fn apply(
     world: &mut ActorWorld,
     game: &mut GameInlineState,
     gameplay: &mut GameplaySessionState,

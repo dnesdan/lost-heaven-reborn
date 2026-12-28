@@ -28,6 +28,116 @@ pub const PICKUP_RADIUS_M: f32 = 16.0;
 /// Arrival radius (meters) for completing a passenger dropoff.
 pub const DROPOFF_RADIUS_M: f32 = 18.0;
 
+/// Maximum vehicle speed (km/h) allowed to board or alight a taxi passenger.
+pub const TAXI_BOARD_MAX_SPEED_KMH: f32 = 8.0;
+/// Minimum speed bonus in USD when delivering a passenger before the timer expires.
+pub const TAXI_SPEED_BONUS_MIN_USD: i32 = 50;
+/// Maximum speed bonus in USD for a rapid fare delivery.
+pub const TAXI_SPEED_BONUS_MAX_USD: i32 = 150;
+/// Minimum fare countdown timer budget (milliseconds).
+pub const TAXI_FARE_TIMER_MIN_MS: u32 = 45_000;
+/// Maximum fare countdown timer budget (milliseconds).
+pub const TAXI_FARE_TIMER_MAX_MS: u32 = 180_000;
+/// Localized Czech hint when trying to run Freeride taxi fares outside a taxi.
+pub const TAXI_NEED_CAB_HINT: &str = "Pro rozvoz pasažérů nastup do taxíku!";
+/// Localized Czech hint when inside the pickup/dropoff zone above 8 km/h.
+pub const TAXI_SLOW_DOWN_HINT: &str = "Zpomal pod 8 km/h pro nástup/výstup pasažéra.";
+
+/// Authentic Lost Heaven city district landmark used by the Freeride taxi fare loop.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LostHeavenDistrictLandmark {
+    pub id: &'static str,
+    pub czech_name: &'static str,
+    /// Authentic world-space `[x, y, z]` curbside waypoint in Lost Heaven.
+    pub pos: [f32; 3],
+}
+
+impl LostHeavenDistrictLandmark {
+    /// Horizontal `[x, z]` coordinates of this district landmark.
+    pub const fn xz(self) -> [f32; 2] {
+        [self.pos[0], self.pos[2]]
+    }
+}
+
+/// Little Italy curbside anchor (near Salieri's Bar).
+pub const LITTLE_ITALY: LostHeavenDistrictLandmark = LostHeavenDistrictLandmark {
+    id: "LITTLE_ITALY",
+    czech_name: "Malá Itálie",
+    pos: [-1783.0, -5.5, 20.0],
+};
+/// Central Island plaza anchor.
+pub const CENTRAL_ISLAND: LostHeavenDistrictLandmark = LostHeavenDistrictLandmark {
+    id: "CENTRAL_ISLAND",
+    czech_name: "Centrální ostrov",
+    pos: [-980.0, -5.0, -100.0],
+};
+/// Chinatown northern avenue anchor.
+pub const CHINATOWN: LostHeavenDistrictLandmark = LostHeavenDistrictLandmark {
+    id: "CHINATOWN",
+    czech_name: "Čínská čtvrť",
+    pos: [-1480.0, -5.0, 380.0],
+};
+/// Hoboken cinema & boulevard anchor.
+pub const HOBOKEN: LostHeavenDistrictLandmark = LostHeavenDistrictLandmark {
+    id: "HOBOKEN",
+    czech_name: "Hoboken",
+    pos: [-158.0, 8.0, -45.0],
+};
+/// Works Quarter industrial/harbor anchor.
+pub const WORKS_QUARTER: LostHeavenDistrictLandmark = LostHeavenDistrictLandmark {
+    id: "WORKS_QUARTER",
+    czech_name: "Dělnická čtvrť",
+    pos: [-1783.7, -4.9, -212.4],
+};
+/// Oakwood residential east avenue anchor.
+pub const OAKWOOD: LostHeavenDistrictLandmark = LostHeavenDistrictLandmark {
+    id: "OAKWOOD",
+    czech_name: "Oakwood",
+    pos: [490.0, 6.0, 14.0],
+};
+/// New Ark hospital & hillside boulevard anchor.
+pub const NEW_ARK: LostHeavenDistrictLandmark = LostHeavenDistrictLandmark {
+    id: "NEW_ARK",
+    czech_name: "New Ark",
+    pos: [-345.0, 14.0, 170.0],
+};
+/// Downtown financial district anchor.
+pub const DOWNTOWN: LostHeavenDistrictLandmark = LostHeavenDistrictLandmark {
+    id: "DOWNTOWN",
+    czech_name: "Downtown",
+    pos: [-415.0, 4.0, -215.0],
+};
+
+/// Ordered catalog of all 8 authentic Lost Heaven taxi districts.
+pub const LOST_HEAVEN_DISTRICTS: [LostHeavenDistrictLandmark; 8] = [
+    LITTLE_ITALY,
+    CENTRAL_ISLAND,
+    CHINATOWN,
+    HOBOKEN,
+    WORKS_QUARTER,
+    OAKWOOD,
+    NEW_ARK,
+    DOWNTOWN,
+];
+
+/// Rich per-tick event returned by [`FreerideEconomyState::tick_taxi_loop_authentic`],
+/// exposing explicit 3D passenger NPC spawn/board/alight coordinates, speed bonus,
+/// countdown timer, and Czech driver hints.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TaxiTickEvent {
+    pub passenger_spawned_pos: Option<[f32; 3]>,
+    pub passenger_boarded_pos: Option<[f32; 3]>,
+    pub passenger_alighted_pos: Option<[f32; 3]>,
+    pub passenger_picked_up: bool,
+    pub fare_completed: bool,
+    pub base_fare_usd: i32,
+    pub speed_bonus_usd: i32,
+    pub total_payout_usd: i32,
+    pub fare_timer_remaining_ms: u32,
+    pub target_district_name: Option<&'static str>,
+    pub hint: Option<&'static str>,
+}
+
 /// Current phase of the Freeride taxi fare loop.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum TaxiFarePhase {
@@ -50,6 +160,18 @@ pub struct FreerideEconomyState {
     pub fare_index: u32,
     pub police_fine_cooldown_ms: u32,
     pub toast: Option<(String, u32)>,
+    /// Index into [`LOST_HEAVEN_DISTRICTS`] of the active authentic taxi district.
+    pub current_district_index: Option<usize>,
+    /// Full 3D `[x, y, z]` world coordinates of the active taxi pickup/dropoff landmark.
+    pub waypoint_pos: [f32; 3],
+    /// Remaining fare countdown timer in milliseconds during [`TaxiFarePhase::DropoffPassenger`].
+    pub fare_timer_remaining_ms: u32,
+    /// Initial fare countdown timer budget (ms) for computing speed bonus (`+$50..+$150`).
+    pub fare_timer_total_ms: u32,
+    /// World-space 3D position of the currently visible waiting/alighting taxi passenger NPC.
+    pub passenger_npc_pos: Option<[f32; 3]>,
+    /// `true` once authentic Lost Heaven district waypoints have been initialized.
+    pub authentic_taxi_initialized: bool,
 }
 
 impl Default for FreerideEconomyState {
@@ -65,6 +187,12 @@ impl Default for FreerideEconomyState {
             fare_index: 0,
             police_fine_cooldown_ms: 0,
             toast: None,
+            current_district_index: None,
+            waypoint_pos: [0.0, 0.0, 0.0],
+            fare_timer_remaining_ms: 0,
+            fare_timer_total_ms: 0,
+            passenger_npc_pos: None,
+            authentic_taxi_initialized: false,
         }
     }
 }
@@ -129,6 +257,41 @@ impl FreerideEconomyState {
             fare_index: 0,
             police_fine_cooldown_ms: 0,
             toast: None,
+            current_district_index: None,
+            waypoint_pos: [waypoint_xz[0], 0.0, waypoint_xz[1]],
+            fare_timer_remaining_ms: 0,
+            fare_timer_total_ms: 0,
+            passenger_npc_pos: None,
+            authentic_taxi_initialized: false,
+        }
+    }
+
+    /// Returns the currently targeted [`LostHeavenDistrictLandmark`] when authentic
+    /// district taxi routing is active.
+    pub fn current_district(&self) -> Option<LostHeavenDistrictLandmark> {
+        self.current_district_index
+            .and_then(|idx| LOST_HEAVEN_DISTRICTS.get(idx).copied())
+    }
+
+    /// Detailed localized Czech objective banner including the target Lost Heaven
+    /// district name when authentic taxi routing is active.
+    pub fn objective_text_detailed(&self) -> Option<String> {
+        if !self.active {
+            return None;
+        }
+        let district = self.current_district().map(|d| d.czech_name);
+        match (self.taxi_phase, district) {
+            (TaxiFarePhase::Idle, _) => None,
+            (TaxiFarePhase::PickupPassenger, Some(name)) => {
+                Some(format!("Vyzvedni pasažéra — {name}"))
+            }
+            (TaxiFarePhase::DropoffPassenger, Some(name)) => {
+                Some(format!("Odvez pasažéra do čtvrti {name}"))
+            }
+            (TaxiFarePhase::PickupPassenger, None) => {
+                Some("Vyzvedni pasažéra (zlatý bod na radaru)".to_string())
+            }
+            (TaxiFarePhase::DropoffPassenger, None) => Some("Odvez pasažéra k cíli".to_string()),
         }
     }
 
@@ -345,6 +508,231 @@ impl FreerideEconomyState {
         self.tick_taxi_loop(player_xz, player_yaw, in_car, &mut output);
         output
     }
+
+    fn pick_pickup_district_index(
+        player_xz: [f32; 2],
+        exclude_idx: Option<usize>,
+        fare_index: u32,
+    ) -> usize {
+        let mut best: Option<(usize, f32)> = None;
+        for (idx, district) in LOST_HEAVEN_DISTRICTS.iter().enumerate() {
+            if Some(idx) == exclude_idx {
+                continue;
+            }
+            let d = distance_xz(player_xz, district.xz());
+            if !d.is_finite() || d < 25.0 {
+                continue;
+            }
+            if best.is_none_or(|(_, best_d)| d < best_d) {
+                best = Some((idx, d));
+            }
+        }
+        if let Some((idx, _)) = best {
+            return idx;
+        }
+        let count = LOST_HEAVEN_DISTRICTS.len();
+        let fallback = (fare_index as usize) % count;
+        if Some(fallback) == exclude_idx {
+            (fallback + 1) % count
+        } else {
+            fallback
+        }
+    }
+
+    fn pick_dropoff_district_index(pickup_idx: usize, fare_index: u32) -> usize {
+        let count = LOST_HEAVEN_DISTRICTS.len();
+        let stride = 1 + ((fare_index as usize) % (count - 1));
+        (pickup_idx + stride) % count
+    }
+
+    fn compute_fare_timer_ms(from_xz: [f32; 2], to_xz: [f32; 2]) -> u32 {
+        let dist_m = distance_xz(from_xz, to_xz);
+        if !dist_m.is_finite() {
+            return TAXI_FARE_TIMER_MIN_MS;
+        }
+        // ~11 m/s (~40 km/h) expected urban taxi pace plus generous margin.
+        let raw_ms = ((dist_m / 11.0) * 1000.0).round() as u32;
+        raw_ms.clamp(TAXI_FARE_TIMER_MIN_MS, TAXI_FARE_TIMER_MAX_MS)
+    }
+
+    fn compute_speed_bonus_usd(remaining_ms: u32, total_ms: u32) -> i32 {
+        if remaining_ms == 0 || total_ms == 0 {
+            return 0;
+        }
+        let ratio = (remaining_ms as f32 / total_ms as f32).clamp(0.0, 1.0);
+        let span = (TAXI_SPEED_BONUS_MAX_USD - TAXI_SPEED_BONUS_MIN_USD) as f32;
+        (TAXI_SPEED_BONUS_MIN_USD + (span * ratio).round() as i32)
+            .clamp(TAXI_SPEED_BONUS_MIN_USD, TAXI_SPEED_BONUS_MAX_USD)
+    }
+
+    /// Authentic Freeride taxi fare loop using real Lost Heaven district landmarks.
+    ///
+    /// - Requires driving a taxi (`in_taxi == true`, returning a Czech hint otherwise).
+    /// - Requires slowing/stopping (`speed_kmh <= 8.0`) within the pickup or dropoff
+    ///   zone before the passenger boards or alights.
+    /// - Tracks a fare countdown timer and awards a `+$50..+$150` speed bonus on top
+    ///   of the base `$200` fare when arriving before time expires.
+    /// - Emits explicit 3D `passenger_spawned_pos`, `passenger_boarded_pos`, and
+    ///   `passenger_alighted_pos` coordinates so M61-C can render a visible 3D taxi
+    ///   passenger NPC.
+    pub fn tick_taxi_loop_authentic(
+        &mut self,
+        dt_ms: u32,
+        player_pos: [f32; 3],
+        _player_yaw: f32,
+        in_taxi: bool,
+        speed_kmh: f32,
+    ) -> TaxiTickEvent {
+        let mut event = TaxiTickEvent::default();
+
+        // Decay toast and police fine cooldown.
+        if let Some((_, remaining)) = &mut self.toast {
+            *remaining = remaining.saturating_sub(dt_ms);
+            if *remaining == 0 {
+                self.toast = None;
+            }
+        }
+        self.police_fine_cooldown_ms = self.police_fine_cooldown_ms.saturating_sub(dt_ms);
+
+        if !self.active {
+            return event;
+        }
+
+        let player_xz = if player_pos[0].is_finite() && player_pos[2].is_finite() {
+            [player_pos[0], player_pos[2]]
+        } else {
+            [0.0, 0.0]
+        };
+        let speed = if speed_kmh.is_finite() {
+            speed_kmh.abs()
+        } else {
+            f32::INFINITY
+        };
+
+        // Initialize authentic Lost Heaven district waypoint on first authentic tick or Idle.
+        if !self.authentic_taxi_initialized || self.taxi_phase == TaxiFarePhase::Idle {
+            let pickup_idx = Self::pick_pickup_district_index(
+                player_xz,
+                self.current_district_index,
+                self.fare_index,
+            );
+            let district = LOST_HEAVEN_DISTRICTS[pickup_idx];
+            self.current_district_index = Some(pickup_idx);
+            self.waypoint_pos = district.pos;
+            self.waypoint_xz = district.xz();
+            self.distance_to_waypoint_m = distance_xz(player_xz, self.waypoint_xz);
+            self.taxi_phase = TaxiFarePhase::PickupPassenger;
+            self.fare_timer_remaining_ms = 0;
+            self.fare_timer_total_ms = 0;
+            self.passenger_npc_pos = Some(district.pos);
+            self.authentic_taxi_initialized = true;
+            event.passenger_spawned_pos = Some(district.pos);
+        }
+
+        // Tick fare countdown while carrying a passenger.
+        if self.taxi_phase == TaxiFarePhase::DropoffPassenger {
+            self.fare_timer_remaining_ms = self.fare_timer_remaining_ms.saturating_sub(dt_ms);
+        }
+
+        self.distance_to_waypoint_m = distance_xz(player_xz, self.waypoint_xz);
+        event.fare_timer_remaining_ms = self.fare_timer_remaining_ms;
+        event.target_district_name = self.current_district().map(|d| d.czech_name);
+
+        if !in_taxi {
+            event.hint = Some(TAXI_NEED_CAB_HINT);
+            return event;
+        }
+
+        match self.taxi_phase {
+            TaxiFarePhase::Idle => {}
+            TaxiFarePhase::PickupPassenger => {
+                if self.distance_to_waypoint_m <= PICKUP_RADIUS_M {
+                    if speed > TAXI_BOARD_MAX_SPEED_KMH {
+                        event.hint = Some(TAXI_SLOW_DOWN_HINT);
+                    } else {
+                        let pickup_idx = self.current_district_index.unwrap_or(0);
+                        let boarded_pos = self.waypoint_pos;
+                        let dropoff_idx =
+                            Self::pick_dropoff_district_index(pickup_idx, self.fare_index);
+                        let dropoff = LOST_HEAVEN_DISTRICTS[dropoff_idx];
+                        let timer_ms = Self::compute_fare_timer_ms(player_xz, dropoff.xz());
+
+                        self.current_district_index = Some(dropoff_idx);
+                        self.waypoint_pos = dropoff.pos;
+                        self.waypoint_xz = dropoff.xz();
+                        self.distance_to_waypoint_m = distance_xz(player_xz, self.waypoint_xz);
+                        self.taxi_phase = TaxiFarePhase::DropoffPassenger;
+                        self.fare_timer_total_ms = timer_ms;
+                        self.fare_timer_remaining_ms = timer_ms;
+                        self.passenger_npc_pos = None;
+
+                        self.set_toast(
+                            format!("Pasažér nastoupil! Cíl: {}.", dropoff.czech_name),
+                            3200,
+                        );
+                        event.passenger_picked_up = true;
+                        event.passenger_boarded_pos = Some(boarded_pos);
+                        event.fare_timer_remaining_ms = timer_ms;
+                        event.target_district_name = Some(dropoff.czech_name);
+                    }
+                }
+            }
+            TaxiFarePhase::DropoffPassenger => {
+                if self.distance_to_waypoint_m <= DROPOFF_RADIUS_M {
+                    if speed > TAXI_BOARD_MAX_SPEED_KMH {
+                        event.hint = Some(TAXI_SLOW_DOWN_HINT);
+                    } else {
+                        let dropoff_idx = self.current_district_index.unwrap_or(0);
+                        let alighted_pos = self.waypoint_pos;
+                        let speed_bonus = Self::compute_speed_bonus_usd(
+                            self.fare_timer_remaining_ms,
+                            self.fare_timer_total_ms,
+                        );
+                        let total_payout = TAXI_FARE_PAYOUT_USD.saturating_add(speed_bonus);
+
+                        self.cash_usd = self.cash_usd.saturating_add(total_payout);
+                        self.fares_completed = self.fares_completed.saturating_add(1);
+                        self.fare_index = self.fare_index.saturating_add(1);
+
+                        let next_pickup_idx = Self::pick_pickup_district_index(
+                            player_xz,
+                            Some(dropoff_idx),
+                            self.fare_index,
+                        );
+                        let next_pickup = LOST_HEAVEN_DISTRICTS[next_pickup_idx];
+                        self.current_district_index = Some(next_pickup_idx);
+                        self.waypoint_pos = next_pickup.pos;
+                        self.waypoint_xz = next_pickup.xz();
+                        self.distance_to_waypoint_m = distance_xz(player_xz, self.waypoint_xz);
+                        self.taxi_phase = TaxiFarePhase::PickupPassenger;
+                        self.fare_timer_remaining_ms = 0;
+                        self.fare_timer_total_ms = 0;
+                        self.passenger_npc_pos = Some(next_pickup.pos);
+
+                        let msg = if speed_bonus > 0 {
+                            format!(
+                                "Jízdné vyplaceno (+${TAXI_FARE_PAYOUT_USD} + bonus ${speed_bonus})!"
+                            )
+                        } else {
+                            format!("Jízdné vyplaceno (+${TAXI_FARE_PAYOUT_USD})!")
+                        };
+                        self.set_toast(msg, 3400);
+
+                        event.fare_completed = true;
+                        event.base_fare_usd = TAXI_FARE_PAYOUT_USD;
+                        event.speed_bonus_usd = speed_bonus;
+                        event.total_payout_usd = total_payout;
+                        event.passenger_alighted_pos = Some(alighted_pos);
+                        event.passenger_spawned_pos = Some(next_pickup.pos);
+                        event.fare_timer_remaining_ms = 0;
+                        event.target_district_name = Some(next_pickup.czech_name);
+                    }
+                }
+            }
+        }
+
+        event
+    }
 }
 
 #[cfg(test)]
@@ -546,5 +934,96 @@ mod tests {
         assert_eq!(eco.taxi_phase, TaxiFarePhase::PickupPassenger);
         assert!((eco.waypoint_xz[0] - 105.0).abs() < 1e-3);
         assert!((eco.waypoint_xz[1] - 30.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn authentic_taxi_loop_requires_taxi_stop_speed_real_districts_and_awards_speed_bonus() {
+        assert_eq!(LOST_HEAVEN_DISTRICTS.len(), 8);
+        assert_eq!(LITTLE_ITALY.czech_name, "Malá Itálie");
+        assert_eq!(CENTRAL_ISLAND.czech_name, "Centrální ostrov");
+        assert_eq!(CHINATOWN.czech_name, "Čínská čtvrť");
+        assert_eq!(HOBOKEN.czech_name, "Hoboken");
+        assert_eq!(WORKS_QUARTER.czech_name, "Dělnická čtvrť");
+        assert_eq!(OAKWOOD.czech_name, "Oakwood");
+        assert_eq!(NEW_ARK.czech_name, "New Ark");
+        assert_eq!(DOWNTOWN.czech_name, "Downtown");
+
+        let mut eco = FreerideEconomyState::for_mission("freeride", LITTLE_ITALY.xz(), 0.0);
+
+        // 1. Not driving a taxi -> initializes real Lost Heaven pickup landmark, spawns 3D NPC,
+        //    emits Czech hint, and refuses to board even when parked on the pickup spot.
+        let ev_no_taxi = eco.tick_taxi_loop_authentic(16, LITTLE_ITALY.pos, 0.0, false, 0.0);
+        assert_eq!(ev_no_taxi.hint, Some(TAXI_NEED_CAB_HINT));
+        assert!(!ev_no_taxi.passenger_picked_up);
+        let pickup_pos = ev_no_taxi
+            .passenger_spawned_pos
+            .expect("first authentic tick should spawn visible 3D waiting passenger");
+        assert!(LOST_HEAVEN_DISTRICTS.iter().any(|d| d.pos == pickup_pos));
+        assert_eq!(eco.passenger_npc_pos, Some(pickup_pos));
+
+        let ev_foot_at_pickup = eco.tick_taxi_loop_authentic(16, pickup_pos, 0.0, false, 0.0);
+        assert!(!ev_foot_at_pickup.passenger_picked_up);
+        assert_eq!(ev_foot_at_pickup.hint, Some(TAXI_NEED_CAB_HINT));
+
+        // 2. Driving a taxi through pickup too fast (> 8 km/h) does NOT board and hints to slow down.
+        let ev_fast = eco.tick_taxi_loop_authentic(16, pickup_pos, 0.0, true, 24.0);
+        assert!(!ev_fast.passenger_picked_up);
+        assert_eq!(ev_fast.hint, Some(TAXI_SLOW_DOWN_HINT));
+        assert_eq!(eco.taxi_phase, TaxiFarePhase::PickupPassenger);
+
+        // 3. Slowing to <= 8 km/h boards passenger, returns 3D boarded coords, picks distinct district,
+        //    and arms the fare countdown timer.
+        let ev_board = eco.tick_taxi_loop_authentic(16, pickup_pos, 0.0, true, 6.5);
+        assert!(ev_board.passenger_picked_up);
+        assert_eq!(ev_board.passenger_boarded_pos, Some(pickup_pos));
+        assert_eq!(eco.taxi_phase, TaxiFarePhase::DropoffPassenger);
+        assert_eq!(eco.passenger_npc_pos, None);
+        assert!(ev_board.fare_timer_remaining_ms >= TAXI_FARE_TIMER_MIN_MS);
+        let dropoff_pos = eco.waypoint_pos;
+        assert_ne!(dropoff_pos, pickup_pos);
+        assert!(LOST_HEAVEN_DISTRICTS.iter().any(|d| d.pos == dropoff_pos));
+
+        // 4. Driving past dropoff above 8 km/h does not complete fare.
+        let ev_drop_fast = eco.tick_taxi_loop_authentic(1_000, dropoff_pos, 0.0, true, 15.0);
+        assert!(!ev_drop_fast.fare_completed);
+        assert_eq!(ev_drop_fast.hint, Some(TAXI_SLOW_DOWN_HINT));
+
+        // 5. Stopping <= 8 km/h at dropoff before timer expires pays $200 + speed bonus ($50..=$150),
+        //    emits explicit 3D alighted + next spawned NPC coords, and starts the next district pickup.
+        let cash_before = eco.cash_usd;
+        let ev_drop = eco.tick_taxi_loop_authentic(16, dropoff_pos, 0.0, true, 3.0);
+        assert!(ev_drop.fare_completed);
+        assert_eq!(ev_drop.base_fare_usd, TAXI_FARE_PAYOUT_USD);
+        assert!(
+            (TAXI_SPEED_BONUS_MIN_USD..=TAXI_SPEED_BONUS_MAX_USD)
+                .contains(&ev_drop.speed_bonus_usd),
+            "expected speed bonus in 50..=150, got {}",
+            ev_drop.speed_bonus_usd
+        );
+        assert_eq!(
+            ev_drop.total_payout_usd,
+            TAXI_FARE_PAYOUT_USD + ev_drop.speed_bonus_usd
+        );
+        assert_eq!(eco.cash_usd, cash_before + ev_drop.total_payout_usd);
+        assert_eq!(ev_drop.passenger_alighted_pos, Some(dropoff_pos));
+        assert!(ev_drop.passenger_spawned_pos.is_some());
+        assert_eq!(eco.taxi_phase, TaxiFarePhase::PickupPassenger);
+        assert_eq!(eco.fares_completed, 1);
+
+        // 6. Letting the countdown timer expire yields $0 speed bonus (base $200 only).
+        let next_pickup = eco.waypoint_pos;
+        let _ = eco.tick_taxi_loop_authentic(16, next_pickup, 0.0, true, 0.0);
+        assert_eq!(eco.taxi_phase, TaxiFarePhase::DropoffPassenger);
+        let next_dropoff = eco.waypoint_pos;
+        let ev_late = eco.tick_taxi_loop_authentic(
+            TAXI_FARE_TIMER_MAX_MS + 10_000,
+            next_dropoff,
+            0.0,
+            true,
+            0.0,
+        );
+        assert!(ev_late.fare_completed);
+        assert_eq!(ev_late.speed_bonus_usd, 0);
+        assert_eq!(ev_late.total_payout_usd, TAXI_FARE_PAYOUT_USD);
     }
 }

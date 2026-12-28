@@ -422,9 +422,12 @@ impl GameplaySessionState {
             .count()
     }
 
-    /// World sirens require a live response, even if a save restored a
-    /// wanted tier before any cars or roadblocks have been acquired.
+    /// World sirens require a live response (or player-toggled cruiser siren via `KeyK`),
+    /// even if a save restored a wanted tier before any cars or roadblocks have been acquired.
     pub fn police_siren_active(&self) -> bool {
+        if self.player_police_siren_active && self.in_car.is_some() && !self.combat.game_over {
+            return true;
+        }
         self.police.siren_active()
             && !self.combat.game_over
             && (self
@@ -730,6 +733,66 @@ impl MissionLoadSession {
                 })
     }
 
+    /// Returns `true` when the player's currently driven `car_actor` is a Lost Heaven
+    /// police cruiser (`POLI*`, `POLCAD*`, `POLIMFOR*`, `POLIMTUD*`, or traffic `police` flag).
+    pub(in crate::mission_load_session) fn is_driven_car_police(
+        &self,
+        car_actor: ActorReferenceId,
+    ) -> bool {
+        let Some(frame) = self.resolve_live_actor_frame(car_actor) else {
+            return false;
+        };
+        let pool = self
+            .traffic_car_statics
+            .v_elems_external
+            .iter()
+            .find(|e| e.car == Some(car_actor) || e.frame == Some(frame));
+        self.is_police_car_model(frame, Some(car_actor), pool)
+    }
+
+    /// Horizontal distance (meters) from `player` to the nearest active police cruiser
+    /// or deployed roadblock cruiser (including ambient patrols and parked scene cruisers
+    /// prior to pursuit, excluding the player's own driven vehicle).
+    pub(in crate::mission_load_session) fn nearest_ambient_police_cruiser(
+        &self,
+        player: [f32; 3],
+    ) -> Option<f32> {
+        let driven_frame = self
+            .gameplay_tick
+            .in_car
+            .and_then(|actor| self.resolve_live_actor_frame(actor));
+        let traffic_cruisers = self
+            .gameplay_tick
+            .city_tick
+            .traffic_cars
+            .iter()
+            .filter(|car| Some(car.frame) != driven_frame && self.eligible_police_car(car))
+            .map(|car| distance(car.pos, player));
+        let roadblocks = self
+            .gameplay_tick
+            .police_roadblock_frames()
+            .filter(|&frame| {
+                Some(frame) != driven_frame && !self.gameplay_tick.vehicle_disabled(frame)
+            })
+            .filter_map(|frame| self.frame_world_or_local_pos(frame))
+            .map(|pos| distance(pos, player));
+        let scene_cruisers = self
+            .live_vehicle_frames()
+            .into_iter()
+            .filter(|&frame| {
+                Some(frame) != driven_frame
+                    && !self.gameplay_tick.vehicle_disabled(frame)
+                    && self.is_police_car_model(frame, None, None)
+            })
+            .filter_map(|frame| self.frame_world_or_local_pos(frame))
+            .map(|pos| distance(pos, player));
+        traffic_cruisers
+            .chain(roadblocks)
+            .chain(scene_cruisers)
+            .filter(|d| d.is_finite())
+            .reduce(f32::min)
+    }
+
     pub(in crate::mission_load_session) fn nearest_patrol_car(
         &mut self,
         player: [f32; 3],
@@ -770,6 +833,7 @@ impl MissionLoadSession {
     /// both seats empty even when ending the response or restoring a save.
     /// The city owner restores their original visibility at session teardown.
     pub(super) fn hide_taken_traffic_seats(&mut self) {
+        let ejected_drivers = &self.gameplay_tick.carjacked_drivers;
         let city = &mut self.gameplay_tick.city_tick;
         for &(index, actor, frame) in &city.commandeered_traffic_cars {
             let Some(elem) = self.traffic_car_statics.v_elems_external.get(index) else {
@@ -782,6 +846,9 @@ impl MissionLoadSession {
                 .into_iter()
                 .flatten()
             {
+                if ejected_drivers.iter().any(|d| d.frame == key) {
+                    continue;
+                }
                 if self.arena.graph.frame_is_on(key).unwrap_or(false) {
                     city_tick::save_frame_state_once(&self.arena, &mut city.saved_frames, key);
                     let _ = self.arena.set_frame_on(key, 0);

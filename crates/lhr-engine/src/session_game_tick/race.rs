@@ -17,7 +17,7 @@ use crate::mission_load_session::collision_response::{
     racing_car_contact, MovingCar, VehicleContact,
 };
 use crate::race_course::{
-    GridPose, RaceCourse, RaceRun, RaceTraffic, ScriptRaceSettings, MAX_RIVALS,
+    GridPose, RaceCourse, RaceRival, RaceRun, RaceTraffic, ScriptRaceSettings, MAX_RIVALS,
 };
 use crate::racing_championship::{ChampionshipCarClass as Class, ChampionshipPhase};
 use crate::session_vehicle_audio_bridge::CarWheelFrames;
@@ -46,6 +46,7 @@ pub(super) struct RaceGrid {
     cars: Vec<Racer>,
     driver: BoundActor,
     opponents: Vec<Opponent>,
+    rival_dynamics: Vec<RaceRival>,
     player_slot: usize,
     first_car: usize,
     script: Option<ScriptRaceSettings>,
@@ -74,7 +75,10 @@ impl RaceGrid {
         if self.run.elapsed_ms == 0 {
             self.start_pose(self.rival_slot(i), self.run.sign < 0.0)
         } else {
-            self.run.rival_pose(&self.course, i)
+            let base = self.run.rival_pose(&self.course, i);
+            self.rival_dynamics
+                .get(i)
+                .map_or(base, |dyn_state| dyn_state.apply_to_pose(base, 3.5))
         }
     }
 
@@ -406,6 +410,7 @@ impl MissionLoadSession {
         self.gameplay_tick.campaign_chapter.active = false;
         self.gameplay_tick.hostile_ai.clear();
         let run = RaceRun::new(&course, &starts, field.player_slot, false);
+        let rival_dynamics = vec![RaceRival::default(); field.opponents.len()];
         let mut grid = RaceGrid {
             course,
             starts,
@@ -413,6 +418,7 @@ impl MissionLoadSession {
             driver,
             player_slot: field.player_slot,
             opponents: field.opponents,
+            rival_dynamics,
             first_car: 0,
             script,
             run,
@@ -447,6 +453,7 @@ impl MissionLoadSession {
             .map(|slot| grid.start_pose(slot, reverse))
             .collect();
         grid.run = RaceRun::new(&grid.course, &poses, grid.player_slot, reverse);
+        grid.rival_dynamics = vec![RaceRival::default(); grid.opponents.len()];
         let scene = self
             .scene()
             .map_err(|e| format!("race scene: {e:?}"))?
@@ -470,7 +477,7 @@ impl MissionLoadSession {
         };
         for (slot, &pose) in poses.iter().enumerate() {
             let racer = grid.car_at(slot);
-            self.position_race_car(racer, pose, 0.0)?;
+            self.position_race_car(racer, pose, 0.0, 0.0)?;
             if slot == grid.player_slot {
                 self.board_car_immediately(
                     racer.actor.id,
@@ -534,6 +541,7 @@ impl MissionLoadSession {
         racer: &Racer,
         pose: GridPose,
         distance: f32,
+        front_steer_rad: f32,
     ) -> Result<(), String> {
         let BoundActor { id, frame } = racer.actor;
         let dir = pose.dir.to_array();
@@ -557,16 +565,26 @@ impl MissionLoadSession {
             state.set_pos(pos);
             state.set_dir(dir);
         }
-        let rot =
-            wheel_local_rotation_quat(0.0, (distance / racer.radius.max(0.15)).rem_euclid(TAU));
-        for &wheel in racer.wheels.front.iter().chain(&racer.wheels.rear) {
+        let spin = (distance / racer.radius.max(0.15)).rem_euclid(TAU);
+        let front_rot = wheel_local_rotation_quat(front_steer_rad, spin);
+        let rear_rot = wheel_local_rotation_quat(0.0, spin);
+        for &wheel in &racer.wheels.front {
             self.arena
                 .graph
-                .assign_rotation(wheel, rot)
-                .map_err(|e| format!("race wheel: {e:?}"))?;
+                .assign_rotation(wheel, front_rot)
+                .map_err(|e| format!("race front wheel: {e:?}"))?;
             self.arena
                 .update_frame(wheel)
-                .map_err(|e| format!("race wheel update: {e:?}"))?;
+                .map_err(|e| format!("race front wheel update: {e:?}"))?;
+        }
+        for &wheel in &racer.wheels.rear {
+            self.arena
+                .graph
+                .assign_rotation(wheel, rear_rot)
+                .map_err(|e| format!("race rear wheel: {e:?}"))?;
+            self.arena
+                .update_frame(wheel)
+                .map_err(|e| format!("race rear wheel update: {e:?}"))?;
         }
         Ok(())
     }
@@ -789,6 +807,10 @@ impl MissionLoadSession {
                 )
             })
             .collect();
+        if grid.course.start_countdown_ms > 0 {
+            let _ = grid.course.tick_start_countdown(dt);
+        }
+        let mut rival_ram_impulses: Vec<(usize, f32, f32)> = Vec::new();
         grid.run.step_with_traffic(
             &grid.course,
             dt,
@@ -808,25 +830,104 @@ impl MissionLoadSession {
                     };
                     let hit = racing_car_contact(mover, &controlled)?;
                     if hit.speed_loss_mps > 0.0 {
+                        let right = Vec3::new(pose.dir.z, 0.0, -pose.dir.x).normalize_or_zero();
+                        let delta = Vec3::from_array(hit.point) - pose.pos;
+                        let side_sign = if delta.dot(right) >= 0.0 { -1.0 } else { 1.0 };
+                        let lat_imp = side_sign * (hit.speed_loss_mps * 0.45).clamp(0.5, 6.0);
+                        let spin_imp = side_sign * (hit.speed_loss_mps * 0.20).clamp(0.2, 2.5);
+                        rival_ram_impulses.push((i, lat_imp, spin_imp));
                         contacts.push((racer.frame, hit));
                     }
                     Some(hit.speed_loss_mps)
                 },
             },
         );
+        if grid.rival_dynamics.len() < grid.run.rivals.len() {
+            grid.rival_dynamics
+                .resize(grid.run.rivals.len(), RaceRival::default());
+        }
+        for (i, lat_imp, spin_imp) in rival_ram_impulses {
+            if let Some(dyn_state) = grid.rival_dynamics.get_mut(i) {
+                dyn_state.apply_ram_impulse(lat_imp, spin_imp);
+            }
+        }
+        let dt_s = dt as f32 * 0.001;
+        for (i, rival) in grid.run.rivals.iter().enumerate() {
+            if let Some(dyn_state) = grid.rival_dynamics.get_mut(i) {
+                dyn_state.step_dynamics(&grid.course, rival.meters, grid.run.sign, dt_s);
+            }
+        }
         self.sync_rival_poses(grid)?;
         self.publish_race_progress(grid, dt, previous_lap != grid.run.laps_done);
         Ok(contacts)
     }
 
+    /// Apply a lateral shove and yaw spin impulse (`RaceRival::apply_ram_impulse`)
+    /// when the player's race car contacts a rival OBB.
+    pub(super) fn apply_player_rival_ram(
+        &mut self,
+        rival_frame: FrameKey,
+        impact_point: [f32; 3],
+        impact_normal_xz: Option<[f32; 2]>,
+        closing_speed_mps: f32,
+    ) {
+        let Some(grid) = self.gameplay_tick.race_grid.as_mut() else {
+            return;
+        };
+        if !closing_speed_mps.is_finite() || closing_speed_mps <= 0.25 {
+            return;
+        }
+        if grid.rival_dynamics.len() < grid.opponents.len() {
+            grid.rival_dynamics
+                .resize(grid.opponents.len(), RaceRival::default());
+        }
+        for i in 0..grid.opponents.len() {
+            if grid.rival_car(i).actor.frame != rival_frame {
+                continue;
+            }
+            let pose = grid.rival_pose(i);
+            let right = Vec3::new(pose.dir.z, 0.0, -pose.dir.x).normalize_or_zero();
+            let push_dir = impact_normal_xz.map_or_else(
+                || (pose.pos - Vec3::from_array(impact_point)).normalize_or_zero(),
+                |n| Vec3::new(-n[0], 0.0, -n[1]).normalize_or_zero(),
+            );
+            let lat_sign = {
+                let d = push_dir.dot(right);
+                if d.abs() > 0.05 {
+                    d.signum()
+                } else {
+                    1.0
+                }
+            };
+            let rel_along = (Vec3::from_array(impact_point) - pose.pos).dot(pose.dir);
+            let spin_sign = if rel_along < 0.0 { lat_sign } else { -lat_sign };
+            let lat_imp = lat_sign * (closing_speed_mps * 0.55).clamp(0.8, 8.0);
+            let spin_imp = spin_sign * (closing_speed_mps * 0.24).clamp(0.3, 3.2);
+            if let Some(dyn_state) = grid.rival_dynamics.get_mut(i) {
+                dyn_state.apply_ram_impulse(lat_imp, spin_imp);
+            }
+            break;
+        }
+    }
+
     fn sync_rival_poses(&mut self, grid: &RaceGrid) -> Result<(), String> {
         for (i, rival) in grid.run.rivals.iter().enumerate() {
-            let distance = if grid.run.elapsed_ms == 0 {
-                0.0
+            let (distance, front_steer) = if grid.run.elapsed_ms == 0 {
+                (0.0, 0.0)
             } else {
-                rival.meters
+                let curve_steer = grid.run.rival_front_steer(&grid.course, i);
+                let steer = grid.rival_dynamics.get(i).map_or(curve_steer, |dyn_state| {
+                    if dyn_state.spin_offset_rad.abs() > 1e-4
+                        || dyn_state.lateral_offset_m.abs() > 1e-4
+                    {
+                        dyn_state.front_steer_rad
+                    } else {
+                        curve_steer
+                    }
+                });
+                (rival.meters, steer)
             };
-            self.position_race_car(grid.rival_car(i), grid.rival_pose(i), distance)?;
+            self.position_race_car(grid.rival_car(i), grid.rival_pose(i), distance, front_steer)?;
         }
         Ok(())
     }

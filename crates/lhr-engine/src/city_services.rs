@@ -32,6 +32,14 @@ pub const YELLOW_PETE_ANCHOR: [f32; 3] = [-158.0, 8.0, -45.0];
 /// Interaction radius (meters) for opening Yellow Pete's Gunshop menu (`F7`).
 pub const YELLOW_PETE_INTERACT_RADIUS_M: f32 = 8.0;
 
+/// Authentic retail Lucas Bertone's Workshop anchor (under Giuliano Bridge, Hoboken / New Ark).
+pub const LUCAS_BERTONE_ANCHOR: [f32; 3] = [-385.0, 2.5, -215.0];
+/// Interaction radius (meters) for interacting with Lucas Bertone's Workshop.
+pub const LUCAS_BERTONE_INTERACT_RADIUS_M: f32 = 10.0;
+/// Czech HUD interaction prompt shown near Lucas Bertone's Workshop.
+pub const LUCAS_BERTONE_PROMPT: &str =
+    "[G] Autoservis Lucase Bertoneho — speciální zakázky a úpravy";
+
 /// Retail gas station anchor descriptor (`C_pumper`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GasStationSpec {
@@ -166,11 +174,13 @@ pub fn try_refuel_vehicle(fuel: &mut f32, cash_usd: &mut i32, charge_cash: bool)
     }
 }
 
-/// Kind of stationary Lost Heaven city service location (Salieri's Garage or Yellow Pete's Gunshop).
+/// Kind of stationary Lost Heaven city service location (Salieri's Garage,
+/// Yellow Pete's Gunshop, or Lucas Bertone's Workshop).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CityServiceLocationKind {
     SalieriGarage,
     YellowPeteGunshop,
+    LucasBertoneWorkshop,
 }
 
 /// Proximity and Czech HUD prompt metadata for a Lost Heaven city service anchor.
@@ -449,13 +459,49 @@ pub fn yellow_pete_proximity(pos: [f32; 3]) -> Option<CityServiceProximity> {
     })
 }
 
-/// Returns the closest interactable city service (Salieri's Garage or Yellow Pete's Gunshop)
-/// when `pos` is within its interaction radius, suitable for HUD prompts and host proximity checks.
+/// Returns `true` when `pos` is within [`LUCAS_BERTONE_INTERACT_RADIUS_M`] of
+/// [`LUCAS_BERTONE_ANCHOR`].
+pub fn is_near_lucas_bertone(pos: [f32; 3]) -> bool {
+    lucas_bertone_proximity(pos).is_some_and(|p| p.within_range)
+}
+
+/// Computes horizontal distance and interaction prompt metadata for Lucas Bertone's Workshop
+/// beneath Giuliano Bridge.
+pub fn lucas_bertone_proximity(pos: [f32; 3]) -> Option<CityServiceProximity> {
+    let dist = horizontal_dist(pos, LUCAS_BERTONE_ANCHOR)?;
+    Some(CityServiceProximity {
+        kind: CityServiceLocationKind::LucasBertoneWorkshop,
+        name: "Autoservis Lucase Bertoneho",
+        anchor: LUCAS_BERTONE_ANCHOR,
+        distance_m: dist,
+        interact_radius_m: LUCAS_BERTONE_INTERACT_RADIUS_M,
+        within_range: dist <= LUCAS_BERTONE_INTERACT_RADIUS_M,
+        prompt_text: LUCAS_BERTONE_PROMPT,
+    })
+}
+
+/// Authentic Czech service hint spoken/displayed by Lucas Bertone based on how many
+/// exotic vehicles Tommy has already stashed in Salieri's Garage.
+pub fn lucas_bertone_service_hint(stored_car_count: usize) -> &'static str {
+    match stored_car_count {
+        0 => "Lucas Bertone: Mám pro tebe tip na Lassiter V16 v Oakwoodu — stav se po práci!",
+        1..=3 => "Lucas Bertone: Parádní kus! V Downtownu parkuje Thor 810, kdybys chtěl další.",
+        _ => "Lucas Bertone: Královská sbírka, Tommy! Přivez kdykoli jakýkoli vůz na seřízení.",
+    }
+}
+
+/// Returns the closest interactable city service (Salieri's Garage, Yellow Pete's Gunshop,
+/// or Lucas Bertone's Workshop) when `pos` is within its interaction radius, suitable for
+/// HUD prompts and host proximity checks.
 pub fn nearest_city_service_prompt(pos: [f32; 3]) -> Option<CityServiceProximity> {
     let mut best: Option<CityServiceProximity> = None;
-    for candidate in [salieri_garage_proximity(pos), yellow_pete_proximity(pos)]
-        .into_iter()
-        .flatten()
+    for candidate in [
+        salieri_garage_proximity(pos),
+        yellow_pete_proximity(pos),
+        lucas_bertone_proximity(pos),
+    ]
+    .into_iter()
+    .flatten()
     {
         if candidate.within_range
             && best.is_none_or(|current| candidate.distance_m < current.distance_m)
@@ -900,5 +946,44 @@ mod tests {
         assert!(!is_near_salieri_garage([f32::NAN, 0.0, 0.0]));
         assert!(!is_near_yellow_pete([0.0, 0.0, f32::INFINITY]));
         assert_eq!(nearest_city_service_prompt([f32::NAN, 0.0, 0.0]), None);
+    }
+
+    #[test]
+    fn lucas_bertone_workshop_proximity_and_czech_hints() {
+        assert!(is_near_lucas_bertone(LUCAS_BERTONE_ANCHOR));
+        let near = lucas_bertone_proximity([
+            LUCAS_BERTONE_ANCHOR[0] + 4.0,
+            LUCAS_BERTONE_ANCHOR[1],
+            LUCAS_BERTONE_ANCHOR[2] - 3.0,
+        ])
+        .expect("finite Lucas Bertone proximity");
+        assert!(near.within_range);
+        assert!((near.distance_m - 5.0).abs() < 1e-4);
+        assert_eq!(near.kind, CityServiceLocationKind::LucasBertoneWorkshop);
+        assert!(near.prompt_text.contains("Lucase Bertoneho"));
+
+        let prompt = nearest_city_service_prompt(LUCAS_BERTONE_ANCHOR)
+            .expect("Lucas Bertone anchor must produce nearest city service prompt");
+        assert_eq!(prompt.kind, CityServiceLocationKind::LucasBertoneWorkshop);
+
+        // Far away -> out of range.
+        let far = lucas_bertone_proximity([
+            LUCAS_BERTONE_ANCHOR[0] + 40.0,
+            LUCAS_BERTONE_ANCHOR[1],
+            LUCAS_BERTONE_ANCHOR[2],
+        ])
+        .unwrap();
+        assert!(!far.within_range);
+        assert!(!is_near_lucas_bertone([0.0, 0.0, 0.0]));
+        assert!(!is_near_lucas_bertone([f32::NAN, 0.0, 0.0]));
+        assert_eq!(lucas_bertone_proximity([0.0, 0.0, f32::INFINITY]), None);
+
+        // Distinct Czech hints based on garage progress.
+        let h0 = lucas_bertone_service_hint(0);
+        let h2 = lucas_bertone_service_hint(2);
+        let h5 = lucas_bertone_service_hint(5);
+        assert!(h0.contains("Lucas Bertone"));
+        assert_ne!(h0, h2);
+        assert_ne!(h2, h5);
     }
 }

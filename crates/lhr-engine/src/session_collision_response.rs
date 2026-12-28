@@ -115,6 +115,30 @@ pub struct VehicleContact {
     pub speed_loss_mps: f32,
 }
 
+/// Dynamic 3D oriented bounding box collider representing live `C_railway` trams,
+/// raised `C_bridge` leaves/barriers, and dynamic vehicles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DynamicObstacleObb {
+    pub center: [f32; 3],
+    pub half_extents: [f32; 3],
+    pub yaw: f32,
+    pub mass_kg: f32,
+    pub movable: bool,
+    pub id: u32,
+}
+
+/// Mass-weighted linear velocity and off-center yaw spin impulses returned by
+/// [`compute_vehicle_impact_impulse`] and [`resolve_vehicle_against_dynamic_obstacles`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VehicleImpactImpulse {
+    pub mover_vel_delta_xz: [f32; 2],
+    pub mover_yaw_delta: f32,
+    pub other_vel_delta_xz: [f32; 2],
+    pub other_yaw_delta: f32,
+    pub closing_speed_mps: f32,
+    pub obstacle_id: u32,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct StaticRayHit {
     point: [f32; 3],
@@ -1619,6 +1643,336 @@ fn resolve_vehicle_substep(
 }
 
 // ============================================================================
+// Dynamic tram/bridge OBB collision & mass-weighted PIT/T-bone impact impulse
+// ============================================================================
+
+/// Mafia LH 2D yaw torque cross product (`r × f` around `+Y` clockwise-right yaw):
+/// positive pushes `+Z` front toward `+X` right (`+yaw`).
+fn cross_yaw_2d(r: [f32; 2], f: [f32; 2]) -> f32 {
+    flush_pc24(r[1] * f[0] - r[0] * f[1])
+}
+
+/// Compute mass-weighted rigid-body linear momentum conservation and off-center
+/// yaw spin impulse (enabling PIT maneuvers, T-bone spins, and immovable heavy
+/// tram/drawbridge collisions) for a horizontal 2D vehicle impact.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_vehicle_impact_impulse(
+    mover_pos: [f32; 2],
+    mover_vel: [f32; 2],
+    mover_mass_kg: f32,
+    other: &DynamicObstacleObb,
+    other_vel: [f32; 2],
+    contact_point: [f32; 2],
+    normal: [f32; 2],
+) -> VehicleImpactImpulse {
+    let m_pos = [flush_pc24(mover_pos[0]), flush_pc24(mover_pos[1])];
+    let m_vel = [flush_pc24(mover_vel[0]), flush_pc24(mover_vel[1])];
+    let o_pos = [flush_pc24(other.center[0]), flush_pc24(other.center[2])];
+    let o_vel = [flush_pc24(other_vel[0]), flush_pc24(other_vel[1])];
+    let contact = [flush_pc24(contact_point[0]), flush_pc24(contact_point[1])];
+
+    let Some(mut n) = normalize2(normal) else {
+        return VehicleImpactImpulse {
+            obstacle_id: other.id,
+            ..Default::default()
+        };
+    };
+    // Orient separation normal from `other` outward toward `mover` so both normal
+    // conventions produce consistent approach detection and impulse signs.
+    let center_delta = [
+        flush_pc24(m_pos[0] - o_pos[0]),
+        flush_pc24(m_pos[1] - o_pos[1]),
+    ];
+    if dot2(center_delta, n) < -1e-4 {
+        n = [flush_pc24(-n[0]), flush_pc24(-n[1])];
+    }
+
+    let rel_vel = [
+        flush_pc24(m_vel[0] - o_vel[0]),
+        flush_pc24(m_vel[1] - o_vel[1]),
+    ];
+    let closing_speed = (-dot2(rel_vel, n)).max(0.0);
+    if closing_speed <= 1e-5 {
+        return VehicleImpactImpulse {
+            obstacle_id: other.id,
+            ..Default::default()
+        };
+    }
+
+    let m1 = if mover_mass_kg.is_finite() && mover_mass_kg > 0.0 {
+        mover_mass_kg.clamp(150.0, 200_000.0)
+    } else {
+        1200.0
+    };
+    let inv_m1 = 1.0 / m1;
+    // Standard sedan 2D yaw moment of inertia: I = m * (w^2 + l^2) / 12 = m * (hw^2 + hl^2) / 3.
+    let i1 = m1
+        * (VEHICLE_DEFAULT_HALF_WIDTH_M * VEHICLE_DEFAULT_HALF_WIDTH_M
+            + VEHICLE_DEFAULT_HALF_LENGTH_M * VEHICLE_DEFAULT_HALF_LENGTH_M)
+        / 3.0;
+    let inv_i1 = 1.0 / i1.max(1.0);
+
+    let (inv_m2, inv_i2, restitution) =
+        if other.movable && other.mass_kg.is_finite() && other.mass_kg > 0.0 {
+            let m2 = other.mass_kg.clamp(150.0, 200_000.0);
+            let ohx = if other.half_extents[0].is_finite() && other.half_extents[0] > 0.1 {
+                other.half_extents[0].clamp(0.2, 12.0)
+            } else {
+                VEHICLE_DEFAULT_HALF_WIDTH_M
+            };
+            let ohz = if other.half_extents[2].is_finite() && other.half_extents[2] > 0.1 {
+                other.half_extents[2].clamp(0.3, 25.0)
+            } else {
+                VEHICLE_DEFAULT_HALF_LENGTH_M
+            };
+            let i2 = m2 * (ohx * ohx + ohz * ohz) / 3.0;
+            (1.0 / m2, 1.0 / i2.max(1.0), 0.22_f32)
+        } else {
+            // Immovable heavy tram / raised drawbridge leaf / solid barrier.
+            (0.0, 0.0, 0.15_f32)
+        };
+
+    let r1 = [
+        flush_pc24(contact[0] - m_pos[0]),
+        flush_pc24(contact[1] - m_pos[1]),
+    ];
+    let r2 = [
+        flush_pc24(contact[0] - o_pos[0]),
+        flush_pc24(contact[1] - o_pos[1]),
+    ];
+    let r1_cross_n = cross_yaw_2d(r1, n);
+    let r2_cross_n = cross_yaw_2d(r2, n);
+
+    let denom =
+        inv_m1 + inv_m2 + (r1_cross_n * r1_cross_n) * inv_i1 + (r2_cross_n * r2_cross_n) * inv_i2;
+    let j = (1.0 + restitution) * closing_speed / denom.max(1e-8);
+    let j_vec = [j * n[0], j * n[1]];
+
+    VehicleImpactImpulse {
+        mover_vel_delta_xz: [flush_pc24(j_vec[0] * inv_m1), flush_pc24(j_vec[1] * inv_m1)],
+        mover_yaw_delta: flush_pc24((r1_cross_n * j) * inv_i1),
+        other_vel_delta_xz: [
+            flush_pc24(-j_vec[0] * inv_m2),
+            flush_pc24(-j_vec[1] * inv_m2),
+        ],
+        other_yaw_delta: flush_pc24((-r2_cross_n * j) * inv_i2),
+        closing_speed_mps: flush_pc24(closing_speed),
+        obstacle_id: other.id,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn estimate_obb_contact_point_2d(
+    center_a: [f32; 2],
+    u_a: [f32; 2],
+    v_a: [f32; 2],
+    half_l_a: f32,
+    half_w_a: f32,
+    center_b: [f32; 2],
+    u_b: [f32; 2],
+    v_b: [f32; 2],
+    half_l_b: f32,
+    half_w_b: f32,
+    sep_normal: [f32; 2],
+) -> [f32; 2] {
+    // Find mover corners furthest along `-sep_normal` (deepest into `other`),
+    // clamp them into `other`'s OBB footprint, and average ties so centered hits
+    // stay symmetric while off-center PIT/T-bone hits preserve exact lever arms.
+    let corners_a = [
+        [
+            center_a[0] + u_a[0] * half_l_a + v_a[0] * half_w_a,
+            center_a[1] + u_a[1] * half_l_a + v_a[1] * half_w_a,
+        ],
+        [
+            center_a[0] + u_a[0] * half_l_a - v_a[0] * half_w_a,
+            center_a[1] + u_a[1] * half_l_a - v_a[1] * half_w_a,
+        ],
+        [
+            center_a[0] - u_a[0] * half_l_a + v_a[0] * half_w_a,
+            center_a[1] - u_a[1] * half_l_a + v_a[1] * half_w_a,
+        ],
+        [
+            center_a[0] - u_a[0] * half_l_a - v_a[0] * half_w_a,
+            center_a[1] - u_a[1] * half_l_a - v_a[1] * half_w_a,
+        ],
+    ];
+    let mut best_depth = f32::NEG_INFINITY;
+    let mut depths = [0.0_f32; 4];
+    for (i, c) in corners_a.iter().enumerate() {
+        let depth = -dot2([c[0] - center_b[0], c[1] - center_b[1]], sep_normal);
+        depths[i] = depth;
+        if depth > best_depth {
+            best_depth = depth;
+        }
+    }
+
+    let mut sum_x = 0.0_f32;
+    let mut sum_z = 0.0_f32;
+    let mut count = 0.0_f32;
+    for (i, c) in corners_a.iter().enumerate() {
+        if depths[i] >= best_depth - 0.15 {
+            // Project corner into `other`'s local frame and clamp onto `other`'s OBB.
+            let rel = [c[0] - center_b[0], c[1] - center_b[1]];
+            let local_l = dot2(rel, u_b).clamp(-half_l_b, half_l_b);
+            let local_w = dot2(rel, v_b).clamp(-half_w_b, half_w_b);
+            let clamped = [
+                center_b[0] + u_b[0] * local_l + v_b[0] * local_w,
+                center_b[1] + u_b[1] * local_l + v_b[1] * local_w,
+            ];
+            sum_x += clamped[0];
+            sum_z += clamped[1];
+            count += 1.0;
+        }
+    }
+    if count > 0.0 {
+        [flush_pc24(sum_x / count), flush_pc24(sum_z / count)]
+    } else {
+        let support = obb_support_radius_xz(sep_normal, u_a, v_a, half_l_a, half_w_a);
+        [
+            flush_pc24(center_a[0] - sep_normal[0] * support),
+            flush_pc24(center_a[1] - sep_normal[1] * support),
+        ]
+    }
+}
+
+/// Resolve a driven vehicle's proposed move against dynamic 3D OBB obstacles
+/// (`C_railway` trams, raised `C_bridge` leaves/barriers, and dynamic vehicles),
+/// returning the separated world position and strongest mass-weighted impact
+/// impulse (if any obstacle was struck).
+pub fn resolve_vehicle_against_dynamic_obstacles(
+    current_pos: [f32; 3],
+    proposed_pos: [f32; 3],
+    yaw: f32,
+    half_extents: [f32; 3],
+    speed_mps: f32,
+    mass_kg: f32,
+    obstacles: &[DynamicObstacleObb],
+) -> ([f32; 3], Option<VehicleImpactImpulse>) {
+    let cur = flush_vec3(current_pos);
+    let prop = flush_vec3(proposed_pos);
+    if obstacles.is_empty() {
+        return (prop, None);
+    }
+
+    let half_w = if half_extents[0].is_finite() && half_extents[0] >= 0.2 {
+        half_extents[0].min(6.0)
+    } else {
+        VEHICLE_DEFAULT_HALF_WIDTH_M
+    };
+    let half_h = if half_extents[1].is_finite() && half_extents[1] >= 0.2 {
+        half_extents[1].min(6.0)
+    } else {
+        0.9
+    };
+    let half_l = if half_extents[2].is_finite() && half_extents[2] >= 0.4 {
+        half_extents[2].min(12.0)
+    } else {
+        VEHICLE_DEFAULT_HALF_LENGTH_M
+    };
+
+    let speed = flush_pc24(speed_mps);
+    let (fwd, right) = forward_and_right_from_yaw(yaw);
+    let travel_dir = if speed < 0.0 {
+        [flush_pc24(-fwd[0]), flush_pc24(-fwd[1])]
+    } else {
+        fwd
+    };
+    let fallback_sep = [flush_pc24(-travel_dir[0]), flush_pc24(-travel_dir[1])];
+    let mover_vel = [flush_pc24(fwd[0] * speed), flush_pc24(fwd[1] * speed)];
+
+    let dx = prop[0] - cur[0];
+    let dy = prop[1] - cur[1];
+    let dz = prop[2] - cur[2];
+    let horiz_dist = (dx * dx + dz * dz).sqrt();
+    let steps = ((horiz_dist / VEHICLE_SUBSTEP_M).ceil() as usize).clamp(1, MAX_VEHICLE_SUBSTEPS);
+
+    let mut resolved = cur;
+    let mut best_impulse: Option<VehicleImpactImpulse> = None;
+
+    for s in 1..=steps {
+        let t = s as f32 / steps as f32;
+        let mut cand = flush_vec3([cur[0] + dx * t, cur[1] + dy * t, cur[2] + dz * t]);
+        let mut hit_any_this_step = false;
+
+        for obs in obstacles {
+            if !obs.center[0].is_finite()
+                || !obs.center[1].is_finite()
+                || !obs.center[2].is_finite()
+            {
+                continue;
+            }
+            let obs_w = if obs.half_extents[0].is_finite() && obs.half_extents[0] >= 0.1 {
+                obs.half_extents[0].min(20.0)
+            } else {
+                VEHICLE_DEFAULT_HALF_WIDTH_M
+            };
+            let obs_h = if obs.half_extents[1].is_finite() && obs.half_extents[1] >= 0.1 {
+                obs.half_extents[1].min(20.0)
+            } else {
+                1.0
+            };
+            let obs_l = if obs.half_extents[2].is_finite() && obs.half_extents[2] >= 0.1 {
+                obs.half_extents[2].min(30.0)
+            } else {
+                VEHICLE_DEFAULT_HALF_LENGTH_M
+            };
+
+            // Vertical separation guard (e.g. overpass/underpass clearance).
+            if (cand[1] - obs.center[1]).abs() >= (half_h + obs_h) {
+                continue;
+            }
+
+            let (obs_fwd, obs_right) = forward_and_right_from_yaw(obs.yaw);
+            let obs_xz = [flush_pc24(obs.center[0]), flush_pc24(obs.center[2])];
+            let cand_xz = [cand[0], cand[2]];
+
+            if let Some((sep_normal, overlap)) = test_obb_overlap_2d(
+                cand_xz,
+                fwd,
+                right,
+                half_l,
+                half_w,
+                obs_xz,
+                obs_fwd,
+                obs_right,
+                obs_l,
+                obs_w,
+                fallback_sep,
+            ) {
+                hit_any_this_step = true;
+                let contact_point = estimate_obb_contact_point_2d(
+                    cand_xz, fwd, right, half_l, half_w, obs_xz, obs_fwd, obs_right, obs_l, obs_w,
+                    sep_normal,
+                );
+                let push = overlap + VEHICLE_SKIN_WIDTH_M;
+                cand[0] = flush_pc24(cand[0] + sep_normal[0] * push);
+                cand[2] = flush_pc24(cand[2] + sep_normal[1] * push);
+
+                let imp = compute_vehicle_impact_impulse(
+                    cand_xz,
+                    mover_vel,
+                    mass_kg,
+                    obs,
+                    [0.0, 0.0],
+                    contact_point,
+                    sep_normal,
+                );
+                if best_impulse.is_none_or(|prev| imp.closing_speed_mps > prev.closing_speed_mps) {
+                    best_impulse = Some(imp);
+                }
+            }
+        }
+
+        resolved = cand;
+        if hit_any_this_step {
+            break;
+        }
+    }
+
+    (flush_vec3(resolved), best_impulse)
+}
+
+// ============================================================================
 // `MissionLoadSession` convenience wrappers
 // ============================================================================
 
@@ -1711,9 +2065,9 @@ impl MissionLoadSession {
 }
 
 #[cfg(test)]
-pub(super) use tests::{
-    ceiling_at, filtered_wall, high_ledge, low_wall, quarter_grade, wall_at_five,
-};
+pub(crate) use tests::ceiling_at;
+#[cfg(test)]
+pub(super) use tests::{filtered_wall, high_ledge, low_wall, quarter_grade, wall_at_five};
 
 #[cfg(test)]
 mod tests {
@@ -1986,7 +2340,7 @@ mod tests {
         assert!((car.pos[2] - 3.0).abs() < 1e-4);
     }
 
-    pub(in crate::mission_load_session) fn ceiling_at(y: f32) -> GameCollision {
+    pub(crate) fn ceiling_at(y: f32) -> GameCollision {
         build_test_collision(&make_quad_tris(
             [-10.0, y, -10.0],
             [10.0, y, -10.0],
@@ -2656,5 +3010,184 @@ mod tests {
         assert!(car.pos.iter().all(|c| c.is_finite()));
         assert!(car.adjusted_speed_mps.is_finite());
         assert!(car.impact_intensity.is_finite());
+    }
+
+    #[test]
+    fn dynamic_tram_and_raised_bridge_obb_block_driven_vehicle_solidly() {
+        let sedan_half = [
+            VEHICLE_DEFAULT_HALF_WIDTH_M,
+            0.9,
+            VEHICLE_DEFAULT_HALF_LENGTH_M,
+        ];
+
+        // Immovable heavy C_railway tram parked across the road at z = 6.0 (oriented along +X).
+        let tram = DynamicObstacleObb {
+            center: [0.0, 1.5, 6.0],
+            half_extents: [1.35, 1.8, 5.2],
+            yaw: std::f32::consts::FRAC_PI_2,
+            mass_kg: 24_000.0,
+            movable: false,
+            id: 401,
+        };
+        // Raised drawbridge barrier far overhead at y = 8.0 should NOT block street-level car.
+        let high_overpass = DynamicObstacleObb {
+            center: [0.0, 8.0, 3.0],
+            half_extents: [4.0, 1.0, 2.0],
+            yaw: 0.0,
+            mass_kg: 50_000.0,
+            movable: false,
+            id: 402,
+        };
+
+        let (resolved, impulse) = resolve_vehicle_against_dynamic_obstacles(
+            [0.0, 0.9, 1.0],
+            [0.0, 0.9, 6.0],
+            0.0,
+            sedan_half,
+            14.0,
+            1200.0,
+            &[high_overpass, tram],
+        );
+        let imp = impulse.expect("expected solid tram collision");
+        assert_eq!(imp.obstacle_id, 401);
+        // Car front bumper (z + 2.05) must stay outside tram side (z = 6.0 - 1.35 = 4.65).
+        assert!(
+            resolved[2] + VEHICLE_DEFAULT_HALF_LENGTH_M <= 4.65 + 1e-3,
+            "car penetrated immovable tram OBB: pos={resolved:?}"
+        );
+        assert!(
+            imp.mover_vel_delta_xz[1] < -14.0,
+            "immovable tram must stop/rebound mover strongly, got {:?}",
+            imp.mover_vel_delta_xz
+        );
+        assert_eq!(
+            imp.other_vel_delta_xz,
+            [0.0, 0.0],
+            "immovable tram must receive zero linear impulse"
+        );
+        assert_eq!(
+            imp.other_yaw_delta, 0.0,
+            "immovable tram must receive zero yaw impulse"
+        );
+
+        // Raised C_bridge drawbridge leaf/barrier at street level blocks crossing cleanly.
+        let bridge_barrier = DynamicObstacleObb {
+            center: [0.0, 1.2, 4.0],
+            half_extents: [5.0, 1.4, 0.4],
+            yaw: 0.0,
+            mass_kg: 18_000.0,
+            movable: false,
+            id: 501,
+        };
+        let (bridge_pos, bridge_imp) = resolve_vehicle_against_dynamic_obstacles(
+            [0.0, 0.9, 0.5],
+            [0.0, 0.9, 5.0],
+            0.0,
+            sedan_half,
+            10.0,
+            1200.0,
+            &[bridge_barrier],
+        );
+        assert_eq!(bridge_imp.unwrap().obstacle_id, 501);
+        assert!(
+            bridge_pos[2] + VEHICLE_DEFAULT_HALF_LENGTH_M <= 3.6 + 1e-3,
+            "car passed through raised bridge barrier: pos={bridge_pos:?}"
+        );
+    }
+
+    #[test]
+    fn pit_and_tbone_impacts_conserve_momentum_and_induce_off_center_yaw_spin() {
+        let target_car = DynamicObstacleObb {
+            center: [0.0, 0.9, 0.0],
+            half_extents: [
+                VEHICLE_DEFAULT_HALF_WIDTH_M,
+                0.9,
+                VEHICLE_DEFAULT_HALF_LENGTH_M,
+            ],
+            yaw: 0.0,
+            mass_kg: 1500.0,
+            movable: true,
+            id: 77,
+        };
+
+        // 1. Rear-left PIT maneuver: mover hits target's rear-left quarter (`z = -1.6`) moving `+X`.
+        let pit = compute_vehicle_impact_impulse(
+            [-2.8, -1.6],
+            [14.0, 0.0],
+            1200.0,
+            &target_car,
+            [0.0, 0.0],
+            [-0.85, -1.6],
+            [-1.0, 0.0],
+        );
+        assert_eq!(pit.obstacle_id, 77);
+        assert!((pit.closing_speed_mps - 14.0).abs() < 1e-3);
+        // Verify exact linear momentum conservation: m1 * dv1 + m2 * dv2 == 0.
+        let p_sum_x = 1200.0 * pit.mover_vel_delta_xz[0] + 1500.0 * pit.other_vel_delta_xz[0];
+        let p_sum_z = 1200.0 * pit.mover_vel_delta_xz[1] + 1500.0 * pit.other_vel_delta_xz[1];
+        assert!(
+            p_sum_x.abs() < 1e-2 && p_sum_z.abs() < 1e-2,
+            "linear momentum must be conserved: residual=({p_sum_x}, {p_sum_z})"
+        );
+        // Pushing the rear toward +X swings the nose toward -X (negative yaw spin).
+        assert!(
+            pit.other_yaw_delta < -1.5,
+            "rear-left PIT hit must spin target nose left (-yaw), got {}",
+            pit.other_yaw_delta
+        );
+
+        // 2. Front-left T-bone (`z = +1.6`) swings target nose right (+yaw).
+        let front_tbone = compute_vehicle_impact_impulse(
+            [-2.8, 1.6],
+            [14.0, 0.0],
+            1200.0,
+            &target_car,
+            [0.0, 0.0],
+            [-0.85, 1.6],
+            [-1.0, 0.0],
+        );
+        assert!(
+            front_tbone.other_yaw_delta > 1.5,
+            "front-left T-bone must spin target nose right (+yaw), got {}",
+            front_tbone.other_yaw_delta
+        );
+
+        // 3. Centered broadside (`z = 0.0`) produces zero yaw spin on target.
+        let centered = compute_vehicle_impact_impulse(
+            [-2.8, 0.0],
+            [14.0, 0.0],
+            1200.0,
+            &target_car,
+            [0.0, 0.0],
+            [-0.85, 0.0],
+            [-1.0, 0.0],
+        );
+        assert!(centered.other_yaw_delta.abs() < 1e-4);
+
+        // 4. End-to-end OBB resolution for an off-center PIT maneuver also produces yaw spin!
+        let sedan_half = [
+            VEHICLE_DEFAULT_HALF_WIDTH_M,
+            0.9,
+            VEHICLE_DEFAULT_HALF_LENGTH_M,
+        ];
+        let (sep_pos, resolved_pit) = resolve_vehicle_against_dynamic_obstacles(
+            [-3.5, 0.9, -1.6],
+            [-2.0, 0.9, -1.6],
+            std::f32::consts::FRAC_PI_2,
+            sedan_half,
+            14.0,
+            1200.0,
+            &[target_car],
+        );
+        let rpit = resolved_pit.expect("expected PIT contact");
+        assert!(
+            sep_pos[0] + VEHICLE_DEFAULT_HALF_LENGTH_M <= -VEHICLE_DEFAULT_HALF_WIDTH_M + 1e-3,
+            "mover should separate outside target side: {sep_pos:?}"
+        );
+        assert!(
+            rpit.other_yaw_delta < -1.0,
+            "resolved off-center PIT must induce target yaw spin, got {}",
+            rpit.other_yaw_delta
+        );
     }
 }

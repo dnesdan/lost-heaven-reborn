@@ -111,6 +111,8 @@ pub(crate) struct RaceCourse {
     gates: Vec<Gate>,
     line: Vec<Sample>,
     length: f32,
+    /// Remaining 3-2-1-GO start countdown timer in milliseconds (`0` = GO / immediate start).
+    pub start_countdown_ms: u32,
 }
 
 impl RaceCourse {
@@ -196,6 +198,7 @@ impl RaceCourse {
             gates: Vec::with_capacity(circuit.gates.len()),
             line,
             length,
+            start_countdown_ms: 0,
         };
         for gate in &circuit.gates {
             let a = pos(gate.node_idx).xz();
@@ -329,6 +332,171 @@ impl RaceCourse {
     pub fn route(&self) -> Vec<[f32; 2]> {
         self.line.iter().map(|p| p.center.xz().to_array()).collect()
     }
+
+    /// Arm a 3-2-1-GO grid start countdown (e.g., `3000` ms = 3 seconds).
+    #[allow(dead_code)]
+    pub fn begin_start_countdown(&mut self, duration_ms: u32) {
+        self.start_countdown_ms = duration_ms;
+    }
+
+    /// Advance the start countdown by `dt_ms` milliseconds and return the updated
+    /// start-light phase (`3`, `2`, `1`, `0 = GO`).
+    #[allow(dead_code)]
+    pub fn tick_start_countdown(&mut self, dt_ms: u32) -> u8 {
+        self.start_countdown_ms = self.start_countdown_ms.saturating_sub(dt_ms);
+        self.start_light_phase()
+    }
+
+    /// Active Autodrom start gantry light phase (`3`, `2`, `1`, `0 = GO`).
+    #[allow(dead_code)]
+    pub fn start_light_phase(&self) -> u8 {
+        Self::start_light_phase_for_ms(self.start_countdown_ms)
+    }
+
+    /// Map a remaining countdown duration in milliseconds to start-light phase
+    /// (`3` for `> 2000 ms`, `2` for `1001..=2000 ms`, `1` for `1..=1000 ms`, `0 = GO`).
+    #[allow(dead_code)]
+    pub fn start_light_phase_for_ms(countdown_ms: u32) -> u8 {
+        if countdown_ms == 0 {
+            0
+        } else {
+            countdown_ms.div_ceil(1000).min(3) as u8
+        }
+    }
+
+    /// Compute realistic front-wheel steering angle in radians (`+` right, `-` left)
+    /// from the upcoming curve tangent along the circuit.
+    #[allow(dead_code)]
+    pub fn curve_steer_angle_rad(&self, meters: f32, sign: f32) -> f32 {
+        if !meters.is_finite() || !sign.is_finite() || sign == 0.0 {
+            return 0.0;
+        }
+        const LOOKAHEAD_M: f32 = 10.0;
+        const WHEELBASE_M: f32 = 2.75;
+        let d0 = self.pose(meters, 0.0, sign).dir.xz().normalize_or_zero();
+        let d1 = self
+            .pose(meters + LOOKAHEAD_M, 0.0, sign)
+            .dir
+            .xz()
+            .normalize_or_zero();
+        if d0.length_squared() < 1e-6 || d1.length_squared() < 1e-6 {
+            return 0.0;
+        }
+        // Mafia LH right vector of horizontal forward `d0 = (dx, dz)` is `(dz, -dx)`.
+        let right0 = Vec2::new(d0.y, -d0.x);
+        let delta_heading = d1.dot(right0).atan2(d1.dot(d0));
+        let curvature = delta_heading / LOOKAHEAD_M;
+        (curvature * WHEELBASE_M * 1.4).atan().clamp(-0.52, 0.52)
+    }
+}
+
+/// Per-rival steering, lateral ramming displacement, and spin-recovery state
+/// used alongside [`Rival`] for visual front-wheel turn-in and player-vs-rival
+/// bump/PIT physics on the Autodrom circuit.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RaceRival {
+    /// Current front-wheel steering angle in radians (`+` right, `-` left).
+    pub front_steer_rad: f32,
+    /// Active lateral velocity perpendicular to the racing line (`m/s`).
+    pub lateral_vel_mps: f32,
+    /// Active lateral offset from the nominal racing line (`m`).
+    pub lateral_offset_m: f32,
+    /// Active chassis yaw spin offset (`rad`) induced by ramming/PIT impacts.
+    pub spin_offset_rad: f32,
+    /// Active yaw spin angular velocity (`rad/s`).
+    pub spin_vel_rps: f32,
+}
+
+#[allow(dead_code)]
+impl RaceRival {
+    /// Apply a lateral shove (`m/s`) and yaw spin impulse (`rad/s`) from a car
+    /// collision or PIT maneuver.
+    pub fn apply_ram_impulse(&mut self, lateral_impulse: f32, spin_impulse: f32) {
+        if lateral_impulse.is_finite() {
+            self.lateral_vel_mps = (self.lateral_vel_mps + lateral_impulse).clamp(-18.0, 18.0);
+        }
+        if spin_impulse.is_finite() {
+            let clamped = spin_impulse.clamp(-8.0, 8.0);
+            self.spin_vel_rps = (self.spin_vel_rps + clamped).clamp(-8.0, 8.0);
+            self.spin_offset_rad = (self.spin_offset_rad + clamped * 0.08)
+                .clamp(-std::f32::consts::PI, std::f32::consts::PI);
+        }
+    }
+
+    /// Update front-wheel steering from the upcoming curve tangent and smoothly
+    /// damp ramming lateral displacement and yaw spin back onto the racing line.
+    pub fn step_dynamics(&mut self, course: &RaceCourse, meters: f32, sign: f32, dt_s: f32) {
+        let dt = if dt_s.is_finite() && dt_s > 0.0 {
+            dt_s.min(0.1)
+        } else {
+            return;
+        };
+
+        // Target front steering follows upcoming track curvature plus counter-steer recovery.
+        let curve_steer = course.curve_steer_angle_rad(meters, sign);
+        let corrective =
+            (-self.spin_offset_rad * 0.65 - self.lateral_offset_m * 0.12).clamp(-0.35, 0.35);
+        let target_steer = (curve_steer + corrective).clamp(-0.56, 0.56);
+        let max_steer_delta = 4.5 * dt;
+        let diff = target_steer - self.front_steer_rad;
+        if diff.abs() <= max_steer_delta {
+            self.front_steer_rad = target_steer;
+        } else {
+            self.front_steer_rad += diff.signum() * max_steer_delta;
+        }
+
+        // Sub-step lateral and yaw spring-damper recovery back onto the racing line.
+        let sub_steps = ((dt / 0.016).ceil() as u32).clamp(1, 8);
+        let sub_dt = dt / sub_steps as f32;
+        for _ in 0..sub_steps {
+            let lat_acc = -10.0 * self.lateral_offset_m - 4.8 * self.lateral_vel_mps;
+            self.lateral_vel_mps = (self.lateral_vel_mps + lat_acc * sub_dt).clamp(-18.0, 18.0);
+            self.lateral_offset_m =
+                (self.lateral_offset_m + self.lateral_vel_mps * sub_dt).clamp(-4.5, 4.5);
+
+            let spin_acc = -14.0 * self.spin_offset_rad - 5.2 * self.spin_vel_rps;
+            self.spin_vel_rps = (self.spin_vel_rps + spin_acc * sub_dt).clamp(-8.0, 8.0);
+            self.spin_offset_rad = (self.spin_offset_rad + self.spin_vel_rps * sub_dt)
+                .clamp(-std::f32::consts::PI, std::f32::consts::PI);
+        }
+        if self.lateral_offset_m.abs() < 1e-4 && self.lateral_vel_mps.abs() < 1e-3 {
+            self.lateral_offset_m = 0.0;
+            self.lateral_vel_mps = 0.0;
+        }
+        if self.spin_offset_rad.abs() < 1e-4 && self.spin_vel_rps.abs() < 1e-3 {
+            self.spin_offset_rad = 0.0;
+            self.spin_vel_rps = 0.0;
+        }
+    }
+
+    /// Apply current lateral ramming displacement and yaw spin offset to a base
+    /// track [`GridPose`] for 3D rendering.
+    pub fn apply_to_pose(&self, base: GridPose, max_lateral_m: f32) -> GridPose {
+        let limit = if max_lateral_m.is_finite() && max_lateral_m > 0.0 {
+            max_lateral_m
+        } else {
+            3.5
+        };
+        let right = Vec3::new(base.dir.z, 0.0, -base.dir.x).normalize_or_zero();
+        let pos = base.pos + right * self.lateral_offset_m.clamp(-limit, limit);
+        let (sin_s, cos_s) = self.spin_offset_rad.sin_cos();
+        // Mafia LH horizontal rotation by `+spin` turns `+Z` toward `+X`.
+        let rot_dir = Vec3::new(
+            base.dir.x * cos_s + base.dir.z * sin_s,
+            base.dir.y,
+            -base.dir.x * sin_s + base.dir.z * cos_s,
+        )
+        .normalize_or_zero();
+        GridPose {
+            pos,
+            dir: if rot_dir.length_squared() > 1e-6 {
+                rot_dir
+            } else {
+                base.dir
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -416,6 +584,15 @@ impl RaceRun {
     pub fn rival_pose(&self, course: &RaceCourse, i: usize) -> GridPose {
         let rival = &self.rivals[i];
         course.pose(rival.meters, self.rival_lane(i, rival.lane), self.sign)
+    }
+
+    /// Front-wheel steering angle in radians (`+` right, `-` left) for rival `i`
+    /// derived from the upcoming curve tangent on `course`.
+    #[allow(dead_code)]
+    pub fn rival_front_steer(&self, course: &RaceCourse, i: usize) -> f32 {
+        self.rivals
+            .get(i)
+            .map_or(0.0, |r| course.curve_steer_angle_rad(r.meters, self.sign))
     }
 
     fn rival_lane(&self, i: usize, lane: f32) -> f32 {
@@ -593,6 +770,13 @@ impl RaceRun {
         if dt_ms == 0 || !player.is_finite() || self.laps_done >= laps {
             return;
         }
+        // Hold the grid stationary while a 3-2-1 start countdown is active.
+        if course.start_countdown_ms > 0 {
+            for rival in &mut self.rivals {
+                rival.speed = 0.0;
+            }
+            return;
+        }
         self.elapsed_ms = self.elapsed_ms.saturating_add(dt_ms);
         self.lap_ms = self.lap_ms.saturating_add(dt_ms);
         let dt = dt_ms as f32 * 0.001;
@@ -757,6 +941,7 @@ pub(crate) mod tests {
             gates,
             line,
             length: 400.0,
+            start_countdown_ms: 0,
         }
     }
 
@@ -946,5 +1131,92 @@ pub(crate) mod tests {
         }
         assert_eq!(run.rivals[0].meters, 401.);
         assert!(run.rivals[1].meters > 6.);
+    }
+
+    #[test]
+    fn rival_steering_ramming_impulse_recovery_and_start_lights_countdown() {
+        let mut course = square();
+        // Default course starts immediately (phase 0 = GO) so legacy tests stay green.
+        assert_eq!(course.start_countdown_ms, 0);
+        assert_eq!(course.start_light_phase(), 0);
+
+        // 1. 3-2-1-GO start lights progression & grid hold while countdown is active.
+        course.begin_start_countdown(3000);
+        assert_eq!(course.start_light_phase(), 3);
+        let grid: [_; 4] = std::array::from_fn(|i| course.pose(-4.0 - i as f32 * 6.0, 0.0, 1.0));
+        let mut run = RaceRun::new(&course, &grid, 3, false);
+        let start_m0 = run.rivals[0].meters;
+        run.step(&course, 500, run.previous, 2, &[1.0, 1.0, 1.0]);
+        assert_eq!(
+            run.rivals[0].meters, start_m0,
+            "rivals must stay held on the starting grid during 3-2-1 countdown"
+        );
+        assert_eq!(course.tick_start_countdown(500), 3); // 2500 ms -> 3
+        assert_eq!(course.tick_start_countdown(500), 2); // 2000 ms -> 2
+        assert_eq!(course.tick_start_countdown(1000), 1); // 1000 ms -> 1
+        assert_eq!(course.tick_start_countdown(1000), 0); // 0 ms -> GO!
+        run.step(&course, 500, run.previous, 2, &[1.0, 1.0, 1.0]);
+        assert!(
+            run.rivals[0].meters > start_m0,
+            "rivals must launch cleanly once start lights hit 0 = GO"
+        );
+
+        // 2. Front-wheel steering responds cleanly to upcoming corners on both directions.
+        let straight_steer = course.curve_steer_angle_rad(0.0, 1.0);
+        // Gate 0 is at x=50, z=0; corner at x=100, z=0 is at meters = +50 (turning toward +Z = left).
+        let corner_left_steer = course.curve_steer_angle_rad(44.0, 1.0);
+        let corner_right_steer = course.curve_steer_angle_rad(44.0, -1.0);
+        assert!(
+            straight_steer.abs() < 0.05,
+            "straightaway steering should be ~0, got {straight_steer}"
+        );
+        assert!(
+            corner_left_steer < -0.15,
+            "approaching left bend should steer left (-rad), got {corner_left_steer}"
+        );
+        assert!(
+            corner_right_steer > 0.15,
+            "reversed direction approaching right bend should steer right (+rad), got {corner_right_steer}"
+        );
+        assert!(run.rival_front_steer(&course, 0).is_finite());
+
+        // 3. `RaceRival::apply_ram_impulse` displaces & spins rival then damps cleanly back onto line.
+        let mut rival_dyn = RaceRival::default();
+        rival_dyn.apply_ram_impulse(6.0, -3.5);
+        assert!(rival_dyn.lateral_vel_mps > 5.0);
+        assert!(rival_dyn.spin_offset_rad < -0.1);
+
+        let dt = 1.0 / 60.0;
+        let mut peak_offset = 0.0_f32;
+        for _ in 0..20 {
+            rival_dyn.step_dynamics(&course, 0.0, 1.0, dt);
+            peak_offset = peak_offset.max(rival_dyn.lateral_offset_m.abs());
+        }
+        assert!(
+            peak_offset > 0.4,
+            "ramming impulse must displace rival off its lane, peak={peak_offset}"
+        );
+        let base_pose = course.pose(0.0, 0.0, 1.0);
+        let rammed_pose = rival_dyn.apply_to_pose(base_pose, 4.0);
+        assert!(
+            rammed_pose.pos.distance(base_pose.pos) > 0.2,
+            "apply_to_pose should shift rival position laterally"
+        );
+
+        // Over 3 seconds of clean recovery, lateral offset & spin damp smoothly back onto racing line.
+        for _ in 0..180 {
+            rival_dyn.step_dynamics(&course, 0.0, 1.0, dt);
+        }
+        assert!(
+            rival_dyn.lateral_offset_m.abs() < 0.05 && rival_dyn.lateral_vel_mps.abs() < 0.05,
+            "lateral displacement should damp back onto racing line: offset={}, vel={}",
+            rival_dyn.lateral_offset_m,
+            rival_dyn.lateral_vel_mps
+        );
+        assert!(
+            rival_dyn.spin_offset_rad.abs() < 0.05,
+            "spin offset should damp cleanly back to 0: {}",
+            rival_dyn.spin_offset_rad
+        );
     }
 }

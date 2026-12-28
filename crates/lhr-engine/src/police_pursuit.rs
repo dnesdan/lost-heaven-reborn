@@ -53,9 +53,20 @@ pub const ARREST_EVASION_DURATION_MS: u32 = 25_000;
 pub const SHOOTOUT_EVASION_DISTANCE_M: f32 = 95.0;
 /// Evasion duration (ms) required to clear a Tier 3 (`Shootout`) pursuit and pull roadblocks.
 pub const SHOOTOUT_EVASION_DURATION_MS: u32 = 45_000;
+/// Maximum police witness distance (m) for speeding and red-light ticket offenses.
+pub const POLICE_WITNESS_RANGE_M: f32 = 70.0;
+/// Horizontal half-width (m) of a deployed `C_irenka` roadblock spike strip.
+pub const SPIKE_STRIP_HALF_WIDTH_M: f32 = 3.2;
+/// Minimum vehicle rolling speed (m/s) required to puncture tires across a spike strip.
+pub const SPIKE_STRIP_MIN_SPEED_MPS: f32 = 1.5;
 
 /// Authentic Czech HUD prompt while pulling over for a Tier 1 speeding ticket.
 pub const PROMPT_TICKET: &str = "POLICIE — ZASTAVTE A ZAPLAŤTE POKUTU ($20)";
+/// Authentic Czech HUD prompt when witnessed running a red light.
+pub const PROMPT_RED_LIGHT_TICKET: &str =
+    "POLICIE — JÍZDA NA ČERVENOU! ZASTAVTE A ZAPLAŤTE POKUTU ($20)";
+/// Authentic Czech HUD prompt when striking a pedestrian (hit-and-run escalation).
+pub const PROMPT_HIT_AND_RUN: &str = "POLICIE — UJETÍ OD NEHODY (SRAŽENÍ CHODCE)!";
 /// Authentic Czech HUD prompt while an officer is actively arresting Tommy.
 pub const PROMPT_ARRESTING: &str = "ZATČENÍ...";
 /// Authentic Czech HUD prompt while wanted for arrest (Tier 2).
@@ -109,7 +120,8 @@ pub struct PolicePursuitInput {
     pub cash_usd: i32,
 }
 
-/// Discrete gameplay events emitted by [`PolicePursuitState::tick`].
+/// Discrete gameplay events emitted by [`PolicePursuitState::tick`] and
+/// [`PolicePursuitState::step_with_witness`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PolicePursuitEvent {
     pub fine_paid: bool,
@@ -118,8 +130,13 @@ pub struct PolicePursuitEvent {
     pub escalated_to: Option<PoliceTier>,
     pub spawn_roadblock_requested: bool,
     pub clear_roadblock_requested: bool,
+    pub hit_and_run: bool,
+    pub red_light_ticket: bool,
     pub toast: Option<&'static str>,
 }
+
+/// Alias for [`PolicePursuitEvent`] used by witness-gated pursuit callers.
+pub type PolicePursuitEvents = PolicePursuitEvent;
 
 /// Persistent 3-tier Mafia 1 police pursuit controller.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -135,6 +152,10 @@ pub struct PolicePursuitState {
     busted: bool,
     fines_paid_count: u32,
     last_crime_pos: Option<[f32; 3]>,
+    /// World-space `[x, y, z]` position of an active `C_irenka` roadblock spike strip.
+    pub spike_strip_pos: Option<[f32; 3]>,
+    /// `true` while a `C_irenka` spike strip is armed across a Tier 3 police roadblock.
+    pub spike_strip_active: bool,
 }
 
 fn finite_nonneg_f32(value: f32) -> f32 {
@@ -164,6 +185,8 @@ impl PolicePursuitState {
             busted: false,
             fines_paid_count: 0,
             last_crime_pos: None,
+            spike_strip_pos: None,
+            spike_strip_active: false,
         }
     }
 
@@ -204,6 +227,240 @@ impl PolicePursuitState {
     /// Update whether a live 3D Tier 3 police roadblock is currently deployed in the world.
     pub fn set_roadblock_active(&mut self, active: bool) {
         self.roadblock_active = active;
+        if !active {
+            self.clear_spike_strip();
+        }
+    }
+
+    /// Deploy an armed `C_irenka` spike strip at `pos` (typically ahead of a Tier 3 roadblock).
+    pub fn deploy_spike_strip(&mut self, pos: [f32; 3]) -> bool {
+        if let Some(valid) = finite_pos3(pos) {
+            self.spike_strip_pos = Some(valid);
+            self.spike_strip_active = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Disarm and clear any active `C_irenka` spike strip.
+    pub fn clear_spike_strip(&mut self) {
+        self.spike_strip_active = false;
+        self.spike_strip_pos = None;
+    }
+
+    /// Check whether a moving vehicle at `car_pos` crosses an armed `C_irenka` spike strip,
+    /// puncturing tires once on contact and disarming the strip.
+    pub fn check_spike_strip_puncture(&mut self, car_pos: [f32; 3], speed_mps: f32) -> bool {
+        if !self.spike_strip_active {
+            return false;
+        }
+        let Some(strip_pos) = self.spike_strip_pos.and_then(finite_pos3) else {
+            return false;
+        };
+        let Some(pos) = finite_pos3(car_pos) else {
+            return false;
+        };
+        if !speed_mps.is_finite() || speed_mps.abs() < SPIKE_STRIP_MIN_SPEED_MPS {
+            return false;
+        }
+        if (pos[1] - strip_pos[1]).abs() > 2.5 {
+            return false;
+        }
+        let dist_xz = (pos[0] - strip_pos[0]).hypot(pos[2] - strip_pos[2]);
+        if dist_xz.is_finite() && dist_xz <= SPIKE_STRIP_HALF_WIDTH_M {
+            self.spike_strip_active = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Witness-gated police pursuit step.
+    ///
+    /// - Speeding tickets (Tier 1) and red-light offenses only escalate when a police
+    ///   officer/cruiser is within [`POLICE_WITNESS_RANGE_M`] (`<= 70.0 m`).
+    /// - `hit_pedestrian` triggers immediate Tier 2 (`Arrest`) hit-and-run escalation.
+    /// - `gun_fired` triggers immediate Tier 3 (`Shootout`) escalation and roadblock request.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_with_witness(
+        &mut self,
+        dt_ms: u32,
+        speed_kmh: f32,
+        limit_kmh: f32,
+        nearest_police_dist_m: f32,
+        gun_fired: bool,
+        hit_pedestrian: bool,
+        ran_red_light: bool,
+    ) -> PolicePursuitEvents {
+        let mut event = PolicePursuitEvent::default();
+        if self.busted {
+            return event;
+        }
+
+        let speed = finite_nonneg_f32(speed_kmh);
+        let limit = if limit_kmh.is_finite() && limit_kmh > 0.0 {
+            limit_kmh
+        } else {
+            SPEEDING_THRESHOLD_KMH
+        };
+        let police_dist = (nearest_police_dist_m.is_finite() && nearest_police_dist_m >= 0.0)
+            .then_some(nearest_police_dist_m);
+        let witnessed = police_dist.is_some_and(|d| d <= POLICE_WITNESS_RANGE_M);
+
+        self.cooldown_ms = self.cooldown_ms.saturating_sub(dt_ms);
+
+        // 1. Gunfire escalates immediately to Tier 3 (`Shootout`) and requests roadblock/spikes.
+        if gun_fired {
+            let was_shootout = self.tier == PoliceTier::Shootout;
+            self.tier = PoliceTier::Shootout;
+            self.speeding_sustain_ms = 0;
+            self.ticket_timer_ms = 0;
+            self.ticket_stop_hold_ms = 0;
+            self.arrest_progress = 0.0;
+            self.wanted_time_ms = SHOOTOUT_EVASION_DURATION_MS;
+            if !self.roadblock_active {
+                self.roadblock_active = true;
+                event.spawn_roadblock_requested = true;
+            }
+            if !was_shootout {
+                event.escalated_to = Some(PoliceTier::Shootout);
+                event.toast = Some("POLICIE: STŘELBA — ZÁTARASY AKTIVNÍ!");
+            }
+            return event;
+        }
+
+        // 2. Hit-and-run (`hit_pedestrian`) escalates immediately to Tier 2 (`Arrest`).
+        if hit_pedestrian {
+            event.hit_and_run = true;
+            match self.tier {
+                PoliceTier::Clear | PoliceTier::Ticket => {
+                    self.enter_arrest(&mut event, PROMPT_HIT_AND_RUN);
+                    return event;
+                }
+                PoliceTier::Arrest => {
+                    self.wanted_time_ms = ARREST_EVASION_DURATION_MS;
+                }
+                PoliceTier::Shootout => {
+                    self.wanted_time_ms = SHOOTOUT_EVASION_DURATION_MS;
+                }
+            }
+        }
+
+        // 3. Witness-gated red-light infraction triggers Tier 1 Ticket only if police <= 70m.
+        if ran_red_light && witnessed && self.tier == PoliceTier::Clear && self.cooldown_ms == 0 {
+            self.tier = PoliceTier::Ticket;
+            self.speeding_sustain_ms = 0;
+            self.ticket_timer_ms = TICKET_COMPLIANCE_WINDOW_MS;
+            self.ticket_stop_hold_ms = 0;
+            event.escalated_to = Some(PoliceTier::Ticket);
+            event.red_light_ticket = true;
+            event.toast = Some(PROMPT_RED_LIGHT_TICKET);
+            return event;
+        }
+
+        if dt_ms == 0 {
+            return event;
+        }
+
+        match self.tier {
+            PoliceTier::Clear => {
+                if self.cooldown_ms == 0 && witnessed && speed > limit {
+                    self.speeding_sustain_ms = self.speeding_sustain_ms.saturating_add(dt_ms);
+                    if self.speeding_sustain_ms >= SPEEDING_SUSTAIN_MS {
+                        self.tier = PoliceTier::Ticket;
+                        self.speeding_sustain_ms = 0;
+                        self.ticket_timer_ms = TICKET_COMPLIANCE_WINDOW_MS;
+                        self.ticket_stop_hold_ms = 0;
+                        event.escalated_to = Some(PoliceTier::Ticket);
+                        event.toast = Some(PROMPT_TICKET);
+                    }
+                } else {
+                    self.speeding_sustain_ms = self
+                        .speeding_sustain_ms
+                        .saturating_sub(dt_ms.saturating_mul(2));
+                }
+            }
+            PoliceTier::Ticket => {
+                let flee_threshold = (limit + 15.0).max(TICKET_FLEE_SPEED_KMH);
+                if speed > flee_threshold {
+                    self.enter_arrest(&mut event, "POLICIE: ÚTĚK — ZATČENÍ!");
+                    return event;
+                }
+
+                if speed < STOP_SPEED_THRESHOLD_KMH {
+                    self.ticket_stop_hold_ms = self.ticket_stop_hold_ms.saturating_add(dt_ms);
+                } else {
+                    self.ticket_stop_hold_ms = self.ticket_stop_hold_ms.saturating_sub(dt_ms);
+                }
+
+                self.ticket_timer_ms = self.ticket_timer_ms.saturating_sub(dt_ms);
+
+                if self.ticket_stop_hold_ms >= TICKET_STOP_HOLD_MS {
+                    self.tier = PoliceTier::Clear;
+                    self.ticket_timer_ms = 0;
+                    self.ticket_stop_hold_ms = 0;
+                    self.speeding_sustain_ms = 0;
+                    self.cooldown_ms = TICKET_COOLDOWN_MS;
+                    self.fines_paid_count = self.fines_paid_count.saturating_add(1);
+                    event.fine_paid = true;
+                    event.fine_deducted_usd = TICKET_FINE_USD;
+                    event.toast = Some("Pokuta zaplacena (-$20)");
+                } else if self.ticket_timer_ms == 0 {
+                    self.enter_arrest(&mut event, "POLICIE: ZATČENÍ!");
+                }
+            }
+            PoliceTier::Arrest => {
+                let officer_close = police_dist.is_some_and(|dist| dist <= ARREST_PROXIMITY_M);
+                let player_slow = speed < STOP_SPEED_THRESHOLD_KMH;
+                if officer_close && player_slow {
+                    let delta = (dt_ms as f32) / (ARREST_FILL_DURATION_MS as f32);
+                    self.arrest_progress = (self.arrest_progress + delta).clamp(0.0, 1.0);
+                    self.wanted_time_ms = ARREST_EVASION_DURATION_MS;
+                    if self.arrest_progress >= 1.0 {
+                        self.busted = true;
+                        event.busted = true;
+                        event.toast = Some("ZATČEN! Stiskni R pro opakování.");
+                        return event;
+                    }
+                } else {
+                    let decay = (dt_ms as f32) / (ARREST_DECAY_DURATION_MS as f32);
+                    self.arrest_progress = (self.arrest_progress - decay).clamp(0.0, 1.0);
+                }
+
+                let evading = police_dist.is_none_or(|dist| dist > ARREST_EVASION_DISTANCE_M);
+                if evading {
+                    self.wanted_time_ms = self.wanted_time_ms.saturating_sub(dt_ms);
+                    if self.wanted_time_ms == 0 {
+                        self.tier = PoliceTier::Clear;
+                        self.arrest_progress = 0.0;
+                        event.toast = Some("Policii jsi unikl.");
+                    }
+                } else {
+                    self.wanted_time_ms = ARREST_EVASION_DURATION_MS;
+                }
+            }
+            PoliceTier::Shootout => {
+                let evading = police_dist.is_none_or(|dist| dist > SHOOTOUT_EVASION_DISTANCE_M);
+                if evading {
+                    self.wanted_time_ms = self.wanted_time_ms.saturating_sub(dt_ms);
+                    if self.wanted_time_ms == 0 {
+                        self.tier = PoliceTier::Clear;
+                        self.arrest_progress = 0.0;
+                        if self.roadblock_active {
+                            self.roadblock_active = false;
+                            self.clear_spike_strip();
+                            event.clear_roadblock_requested = true;
+                        }
+                        event.toast = Some("Policii jsi unikl — zátarasy staženy.");
+                    }
+                } else {
+                    self.wanted_time_ms = SHOOTOUT_EVASION_DURATION_MS;
+                }
+            }
+        }
+
+        event
     }
 
     /// Advance the 3-tier police pursuit state machine by one frame.
@@ -389,6 +646,7 @@ impl PolicePursuitState {
                         self.arrest_progress = 0.0;
                         if self.roadblock_active {
                             self.roadblock_active = false;
+                            self.clear_spike_strip();
                             event.clear_roadblock_requested = true;
                         }
                         event.toast = Some("Policii jsi unikl — zátarasy staženy.");
@@ -828,5 +1086,89 @@ mod tests {
         assert!(ev_paid.fine_paid);
         assert_eq!(ev_paid.fine_deducted_usd, 5);
         assert_eq!(ev_paid.toast, Some("Pokuta zaplacena"));
+    }
+
+    #[test]
+    fn witness_gated_speeding_and_red_light_require_police_within_70m() {
+        let mut police = PolicePursuitState::new();
+
+        // Speeding at 75 km/h with nearest police at 95 m (> 70 m) must NOT issue a ticket.
+        let ev_far = police.step_with_witness(1_200, 75.0, 50.0, 95.0, false, false, false);
+        assert_eq!(ev_far.escalated_to, None);
+        assert_eq!(police.tier(), PoliceTier::Clear);
+
+        // Running a red light with nearest police at 85 m (> 70 m) must NOT issue a ticket.
+        let ev_red_far = police.step_with_witness(16, 40.0, 50.0, 85.0, false, false, true);
+        assert_eq!(ev_red_far.escalated_to, None);
+        assert!(!ev_red_far.red_light_ticket);
+        assert_eq!(police.tier(), PoliceTier::Clear);
+
+        // Speeding at 62 km/h when a patrol cruiser is within 70 m (55 m) triggers Tier 1 Ticket!
+        let ev_near =
+            police.step_with_witness(SPEEDING_SUSTAIN_MS, 62.0, 50.0, 55.0, false, false, false);
+        assert_eq!(ev_near.escalated_to, Some(PoliceTier::Ticket));
+        assert_eq!(police.tier(), PoliceTier::Ticket);
+
+        // Reset and verify red-light offense witnessed at exact 70.0 m boundary triggers Tier 1.
+        police.reset();
+        let ev_red_near = police.step_with_witness(16, 35.0, 50.0, 70.0, false, false, true);
+        assert_eq!(ev_red_near.escalated_to, Some(PoliceTier::Ticket));
+        assert!(ev_red_near.red_light_ticket);
+        assert_eq!(police.tier(), PoliceTier::Ticket);
+    }
+
+    #[test]
+    fn hit_and_run_escalates_immediately_to_tier2_arrest() {
+        let mut police = PolicePursuitState::new();
+        let ev = police.step_with_witness(16, 45.0, 50.0, 120.0, false, true, false);
+        assert_eq!(ev.escalated_to, Some(PoliceTier::Arrest));
+        assert!(ev.hit_and_run);
+        assert_eq!(police.tier(), PoliceTier::Arrest);
+        assert!(police.siren_active());
+        assert_eq!(ev.toast, Some(PROMPT_HIT_AND_RUN));
+    }
+
+    #[test]
+    fn c_irenka_spike_strip_punctures_crossing_vehicle_once_and_clears_with_roadblock() {
+        let mut police = PolicePursuitState::new();
+        assert!(!police.spike_strip_active);
+        assert_eq!(police.spike_strip_pos, None);
+
+        // Escalate to Tier 3 Shootout and deploy a C_irenka spike strip across the roadblock.
+        let ev = police.step_with_witness(16, 40.0, 50.0, 40.0, true, false, false);
+        assert_eq!(ev.escalated_to, Some(PoliceTier::Shootout));
+        assert!(ev.spawn_roadblock_requested);
+        assert!(police.deploy_spike_strip([100.0, 2.0, 200.0]));
+        assert!(police.spike_strip_active);
+        assert_eq!(police.spike_strip_pos, Some([100.0, 2.0, 200.0]));
+
+        // Car far away does not puncture.
+        assert!(!police.check_spike_strip_puncture([100.0, 2.0, 180.0], 18.0));
+        // Stationary car on strip (< 1.5 m/s) does not false-puncture.
+        assert!(!police.check_spike_strip_puncture([100.0, 2.0, 200.0], 0.5));
+        // Car on overpass (+6 m above strip) does not puncture.
+        assert!(!police.check_spike_strip_puncture([100.0, 8.0, 200.0], 20.0));
+        assert!(police.spike_strip_active);
+
+        // Rolling vehicle crossing within 3.2 m punctures tires and disarms strip!
+        assert!(police.check_spike_strip_puncture([101.5, 2.1, 200.5], 16.0));
+        assert!(!police.spike_strip_active);
+        // Second call does not double-puncture the same consumed strip.
+        assert!(!police.check_spike_strip_puncture([101.5, 2.1, 200.5], 16.0));
+
+        // Re-deploying and then evading Tier 3 clears the spike strip with roadblock teardown.
+        assert!(police.deploy_spike_strip([120.0, 2.0, 220.0]));
+        let ev_clear = police.step_with_witness(
+            SHOOTOUT_EVASION_DURATION_MS,
+            40.0,
+            50.0,
+            120.0,
+            false,
+            false,
+            false,
+        );
+        assert!(ev_clear.clear_roadblock_requested);
+        assert!(!police.spike_strip_active);
+        assert_eq!(police.spike_strip_pos, None);
     }
 }

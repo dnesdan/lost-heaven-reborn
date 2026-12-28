@@ -71,6 +71,18 @@ const GRAVITY_MPS2: f32 = 9.81;
 const AERO_DRAG_FACTOR: f32 = 0.65;
 /// Tire longitudinal friction coefficient for drive-force clamping.
 const TIRE_LONG_MU: f32 = 0.92;
+/// Default dry asphalt tire-surface grip multiplier.
+pub const SURFACE_GRIP_ASPHALT: f32 = 1.0;
+/// Cobblestone / brick street tire-surface grip multiplier.
+pub const SURFACE_GRIP_COBBLE: f32 = 0.88;
+/// Dirt / grass / park terrain tire-surface grip multiplier.
+pub const SURFACE_GRIP_DIRT: f32 = 0.65;
+/// Rain / wet-surface grip multiplier (applied on top of base road grip).
+pub const SURFACE_GRIP_WET_MULTIPLIER: f32 = 0.82;
+/// Rollover angle threshold (`±1.35 rad`) beyond which a vehicle latches `flipped = true`.
+pub const ROLLOVER_FLIP_THRESHOLD_RAD: f32 = 1.35;
+/// Vertical clearance above `ground_y` (`0.18 m`) that triggers airborne freefall.
+pub const AIRBORNE_LAUNCH_CLEARANCE_M: f32 = 0.18;
 /// Minimum skid intensity required before tire-screech audio engages.
 pub const SKID_AUDIO_THRESHOLD: f32 = 0.15;
 /// Dedicated high handle base for bridge-owned `RuntimeAudio` slots (disjoint
@@ -817,6 +829,27 @@ pub struct VehicleDriveState {
     pub wheel_spin_rad: f32,
     /// Accumulated rear wheel rolling angle in radians `[0, TAU)` (locks under handbrake).
     pub rear_wheel_spin_rad: f32,
+    /// Real 2D lateral drift velocity in local vehicle `+right` direction (`m/s`),
+    /// damped by tire cornering stiffness × `surface_grip` and reduced during
+    /// handbrake for authentic 1930s oversteer/drift.
+    pub lateral_slip_mps: f32,
+    /// Vertical velocity (`m/s`, positive upward) while airborne or launching off crests.
+    pub vertical_vel_mps: f32,
+    /// Tracked vertical world height `Y` (`m`) when `ground_y` is provided.
+    pub current_y: f32,
+    /// `true` while the vehicle is airborne above `ground_y + AIRBORNE_LAUNCH_CLEARANCE_M`.
+    pub airborne: bool,
+    /// Downward impact speed (`m/s`, positive) emitted on the frame of touchdown, else `0.0`.
+    pub landing_impact_mps: f32,
+    /// Residual yaw angular spin velocity (`rad/s`) from off-center PIT/T-bone impacts
+    /// and drift oversteer.
+    pub yaw_vel_rps: f32,
+    /// Catastrophic chassis rollover angle in radians (triggers `flipped` past `±1.35 rad`).
+    pub rollover_angle_rad: f32,
+    /// Catastrophic chassis rollover angular velocity (`rad/s`).
+    pub rollover_vel_rps: f32,
+    /// `true` when the vehicle has rolled over past `±ROLLOVER_FLIP_THRESHOLD_RAD`.
+    pub flipped: bool,
 }
 
 impl Default for VehicleDriveState {
@@ -851,12 +884,104 @@ impl VehicleDriveState {
             body_roll_vel: 0.0,
             wheel_spin_rad: 0.0,
             rear_wheel_spin_rad: 0.0,
+            lateral_slip_mps: 0.0,
+            vertical_vel_mps: 0.0,
+            current_y: 0.0,
+            airborne: false,
+            landing_impact_mps: 0.0,
+            yaw_vel_rps: 0.0,
+            rollover_angle_rad: 0.0,
+            rollover_vel_rps: 0.0,
+            flipped: false,
         }
     }
 
     /// Reset to a clean stationary idle state (e.g. when boarding or exiting a car).
     pub fn reset(&mut self, params: &VehicleDriveParams) {
         *self = Self::new(params);
+    }
+
+    /// Right a flipped or heavily rolled vehicle back onto its wheels cleanly.
+    pub fn right_flipped_vehicle(&mut self) {
+        self.rollover_angle_rad = 0.0;
+        self.rollover_vel_rps = 0.0;
+        self.flipped = false;
+        self.body_roll_rad = 0.0;
+        self.body_roll_vel = 0.0;
+        self.lateral_slip_mps = 0.0;
+        self.yaw_vel_rps = 0.0;
+        self.vertical_vel_mps = 0.0;
+        self.landing_impact_mps = 0.0;
+    }
+
+    /// Apply a one-shot world-space horizontal velocity impulse `[vx, vz]` (`m/s`)
+    /// and yaw spin impulse (`rad/s`) projected into the vehicle's heading frame
+    /// (Mafia LH: `fwd = [sin(yaw), cos(yaw)]`, `right = [cos(yaw), -sin(yaw)]`).
+    pub fn apply_external_impulse(
+        &mut self,
+        vel_impulse_xz: [f32; 2],
+        yaw_impulse: f32,
+        heading_yaw_rad: f32,
+    ) {
+        let yaw = if heading_yaw_rad.is_finite() {
+            heading_yaw_rad
+        } else {
+            0.0
+        };
+        let (sin_y, cos_y) = yaw.sin_cos();
+        let fwd = [sin_y, cos_y];
+        let right = [cos_y, -sin_y];
+        let ix = if vel_impulse_xz[0].is_finite() {
+            vel_impulse_xz[0].clamp(-40.0, 40.0)
+        } else {
+            0.0
+        };
+        let iz = if vel_impulse_xz[1].is_finite() {
+            vel_impulse_xz[1].clamp(-40.0, 40.0)
+        } else {
+            0.0
+        };
+        let long_imp = ix * fwd[0] + iz * fwd[1];
+        let lat_imp = ix * right[0] + iz * right[1];
+        if long_imp.abs() > 1e-6 {
+            self.speed_mps = flush_normal((self.speed_mps + long_imp).clamp(-60.0, 90.0));
+        }
+        if lat_imp.abs() > 1e-6 {
+            self.lateral_slip_mps =
+                flush_normal((self.lateral_slip_mps + lat_imp).clamp(-35.0, 35.0));
+            self.body_roll_vel =
+                flush_normal((self.body_roll_vel + lat_imp * 0.45).clamp(-12.0, 12.0));
+            // Extreme lateral impacts (> 4.5 m/s delta-v) impart rollover angular momentum.
+            if lat_imp.abs() > 4.5 {
+                let excess = lat_imp.abs() - 4.5;
+                let roll_kick = lat_imp.signum() * excess * 0.65;
+                self.rollover_vel_rps =
+                    flush_normal((self.rollover_vel_rps + roll_kick).clamp(-16.0, 16.0));
+            }
+        }
+        if yaw_impulse.is_finite() && yaw_impulse.abs() > 1e-6 {
+            let yaw_imp = yaw_impulse.clamp(-12.0, 12.0);
+            self.yaw_vel_rps = flush_normal((self.yaw_vel_rps + yaw_imp).clamp(-12.0, 12.0));
+        }
+    }
+
+    /// Combine longitudinal speed and lateral drift velocity into world-space XZ
+    /// velocity `[vx, vz]` (`m/s`) for Mafia LH heading `heading_yaw_rad`.
+    pub fn world_velocity_xz(&self, heading_yaw_rad: f32) -> [f32; 2] {
+        let yaw = if heading_yaw_rad.is_finite() {
+            heading_yaw_rad
+        } else {
+            0.0
+        };
+        let (sin_y, cos_y) = yaw.sin_cos();
+        let fwd = [sin_y, cos_y];
+        let right = [cos_y, -sin_y];
+        let v_long = flush_normal(self.speed_mps);
+        let v_lat = flush_normal(self.lateral_slip_mps);
+        [
+            flush_normal(fwd[0] * v_long + right[0] * v_lat),
+            flush_normal(fwd[1] * v_long + right[1] * v_lat),
+        ]
     }
 }
 
@@ -886,6 +1011,18 @@ pub struct VehicleDriveStepOutput {
     pub wheel_spin_rad: f32,
     pub rear_wheel_spin_rad: f32,
     pub skid_intensity: f32,
+    /// Local lateral drift velocity (`m/s`).
+    pub lateral_slip_mps: f32,
+    /// Tracked vertical world height `Y` (`m`).
+    pub current_y: f32,
+    /// `true` while airborne above `ground_y + AIRBORNE_LAUNCH_CLEARANCE_M`.
+    pub airborne: bool,
+    /// Touchdown vertical impact speed (`m/s`) on landing frame, else `0.0`.
+    pub landing_impact_mps: f32,
+    /// Catastrophic rollover angle (`rad`).
+    pub rollover_angle_rad: f32,
+    /// `true` when flipped beyond `±ROLLOVER_FLIP_THRESHOLD_RAD`.
+    pub flipped: bool,
 }
 
 /// Per-frame control inputs for [`step_vehicle_drive_with_input`].
@@ -907,6 +1044,44 @@ pub struct VehicleDriveInput {
     /// When `true`, the fuel tank is empty: engine drive power is cut and engine RPM stalls to `0.0`,
     /// while coasting drag, service braking, handbrake, and steering continue to work cleanly.
     pub fuel_empty: bool,
+}
+
+/// Per-frame 6-DOF environment and external-impact inputs for
+/// [`step_vehicle_drive_6dof`].
+///
+/// Kept as a companion struct to [`VehicleDriveInput`] so all existing callers
+/// constructing `VehicleDriveInput` struct literals keep compiling unchanged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VehicleDrive6DofInput {
+    /// Longitudinal road grade sine (`> 0.0` uphill, `< 0.0` downhill; default `0.0`).
+    pub slope_sin: f32,
+    /// Surface grip multiplier (asphalt `1.0`, cobble `0.88`, dirt/grass `0.65`,
+    /// wet `×0.82`; default `1.0`).
+    pub surface_grip: f32,
+    /// Terrain height `Y` directly beneath the vehicle when known (`Some(gy)`
+    /// enables vertical gravity, crest launch, airborne freefall, and touchdown
+    /// landing impact; default `None`).
+    pub ground_y: Option<f32>,
+    /// One-shot world-space horizontal velocity impulse `[vx, vz]` (`m/s`; default `[0.0, 0.0]`).
+    pub external_vel_impulse_xz: [f32; 2],
+    /// One-shot yaw angular-velocity impulse (`rad/s`) from PIT/T-bone impacts (default `0.0`).
+    pub external_yaw_impulse: f32,
+    /// Vehicle heading yaw in radians (Mafia LH: `fwd = [sin(yaw), cos(yaw)]`,
+    /// `right = [cos(yaw), -sin(yaw)]`; default `0.0`).
+    pub heading_yaw_rad: f32,
+}
+
+impl Default for VehicleDrive6DofInput {
+    fn default() -> Self {
+        Self {
+            slope_sin: 0.0,
+            surface_grip: SURFACE_GRIP_ASPHALT,
+            ground_y: None,
+            external_vel_impulse_xz: [0.0, 0.0],
+            external_yaw_impulse: 0.0,
+            heading_yaw_rad: 0.0,
+        }
+    }
 }
 
 /// Step one frame of authentic `C_Vehicle`-grounded drivetrain, braking,
@@ -955,6 +1130,21 @@ pub fn step_vehicle_drive_with_input(
     input: VehicleDriveInput,
     dt_s: f32,
 ) -> VehicleDriveStepOutput {
+    step_vehicle_drive_6dof(state, params, input, VehicleDrive6DofInput::default(), dt_s)
+}
+
+/// Step one frame of full 6-DOF vehicle dynamics: authentic `C_Vehicle`
+/// drivetrain, slope gravity (`-9.81 * slope_sin`), surface-grip-scaled tire
+/// traction and 2D lateral drift (`lateral_slip_mps`), airborne gravity &
+/// touchdown impact (`ground_y`), PIT/T-bone yaw spin (`yaw_vel_rps`), and
+/// catastrophic rollover (`rollover_angle_rad` / `flipped`).
+pub fn step_vehicle_drive_6dof(
+    state: &mut VehicleDriveState,
+    params: &VehicleDriveParams,
+    input: VehicleDriveInput,
+    env: VehicleDrive6DofInput,
+    dt_s: f32,
+) -> VehicleDriveStepOutput {
     let throttle = clamp01(input.throttle);
     let brake = clamp01(input.brake);
     let handbrake = input.handbrake;
@@ -962,6 +1152,18 @@ pub fn step_vehicle_drive_with_input(
     let manual_transmission = input.manual_transmission;
     let manual_shift_delta = input.manual_shift_delta.signum() as i32;
     let fuel_empty = input.fuel_empty;
+    let slope_sin = if env.slope_sin.is_finite() {
+        env.slope_sin.clamp(-0.75, 0.75)
+    } else {
+        0.0
+    };
+    let slope_cos = (1.0 - slope_sin * slope_sin).max(0.0).sqrt();
+    let surface_grip = if env.surface_grip.is_finite() && env.surface_grip > 0.0 {
+        env.surface_grip.clamp(0.15, 1.5)
+    } else {
+        SURFACE_GRIP_ASPHALT
+    };
+    let ground_y = env.ground_y.filter(|y| y.is_finite());
     let dt = if dt_s.is_finite() && dt_s > 0.0 {
         dt_s.min(0.1)
     } else {
@@ -1024,8 +1226,62 @@ pub fn step_vehicle_drive_with_input(
             wheel_spin_rad: state.wheel_spin_rad,
             rear_wheel_spin_rad: state.rear_wheel_spin_rad,
             skid_intensity: 0.0,
+            lateral_slip_mps: flush_normal(state.lateral_slip_mps),
+            current_y: flush_normal(state.current_y),
+            airborne: state.airborne,
+            landing_impact_mps: 0.0,
+            rollover_angle_rad: flush_normal(state.rollover_angle_rad),
+            flipped: state.flipped,
         };
     }
+
+    // 0a. Clear transient per-frame landing impact and apply any one-shot external
+    //     velocity/yaw collision impulses (PIT maneuvers, T-bones, tram hits).
+    state.landing_impact_mps = 0.0;
+    state.apply_external_impulse(
+        env.external_vel_impulse_xz,
+        env.external_yaw_impulse,
+        env.heading_yaw_rad,
+    );
+
+    // 0b. Vertical gravity / airborne freefall / touchdown tracking when `ground_y` is supplied.
+    if let Some(gy) = ground_y {
+        if !state.current_y.is_finite() {
+            state.current_y = gy;
+        }
+        if !state.vertical_vel_mps.is_finite() {
+            state.vertical_vel_mps = 0.0;
+        }
+        if !state.airborne {
+            if state.current_y > gy + AIRBORNE_LAUNCH_CLEARANCE_M || state.vertical_vel_mps > 0.5 {
+                state.airborne = true;
+            } else {
+                state.current_y = flush_normal(gy);
+                state.vertical_vel_mps = 0.0;
+            }
+        }
+        if state.airborne {
+            state.vertical_vel_mps = flush_normal(state.vertical_vel_mps - GRAVITY_MPS2 * dt);
+            state.current_y = flush_normal(state.current_y + state.vertical_vel_mps * dt);
+            if state.current_y <= gy {
+                let impact = (-state.vertical_vel_mps).max(0.0);
+                state.current_y = flush_normal(gy);
+                state.vertical_vel_mps = 0.0;
+                state.airborne = false;
+                state.landing_impact_mps = flush_normal(impact);
+                if impact > 1.0 {
+                    state.body_pitch_vel = flush_normal(
+                        (state.body_pitch_vel - (impact * 0.25).min(2.0)).clamp(-6.0, 6.0),
+                    );
+                }
+            }
+        }
+    } else {
+        state.airborne = false;
+        state.vertical_vel_mps = 0.0;
+    }
+
+    let tires_on_ground = !state.airborne && !state.flipped;
 
     state.shift_cooldown_s = (state.shift_cooldown_s - dt).max(0.0);
     let prev_speed = flush_normal(state.speed_mps);
@@ -1209,8 +1465,8 @@ pub fn step_vehicle_drive_with_input(
     if fuel_empty {
         // Stalled engine: RPM drops to 0.0 cleanly.
         state.rpm = 0.0;
-    } else if state.gear == 0 || (handbrake && prev_speed.abs() < 0.2) {
-        // Free-revving in Neutral or held stationary by handbrake.
+    } else if state.gear == 0 || (handbrake && prev_speed.abs() < 0.2) || !tires_on_ground {
+        // Free-revving in Neutral, held stationary by handbrake, or wheels unloaded in midair.
         let free_accel_rpm_s = (torque_nm / (params.engine_inertia.max(0.05) * TAU)) * 18.0;
         let target_free = (idle_rpm + engine_throttle * (redline_rpm - idle_rpm) * 0.92)
             .clamp(idle_rpm, redline_rpm);
@@ -1241,8 +1497,9 @@ pub fn step_vehicle_drive_with_input(
         state.rpm = (state.rpm + (target_rpm - state.rpm) * alpha).clamp(idle_rpm, redline_rpm);
     }
 
-    // 4. Longitudinal forces: drive, aero drag, rolling resistance, braking, handbrake.
-    let max_grip_force = TIRE_LONG_MU * mass * GRAVITY_MPS2;
+    // 4. Longitudinal forces: drive, slope gravity (`-9.81 * slope_sin`),
+    //    aero drag, rolling resistance, braking, and handbrake.
+    let max_grip_force = TIRE_LONG_MU * surface_grip * mass * GRAVITY_MPS2 * slope_cos;
     let drive_sign = if state.gear < 0 {
         -1.0_f32
     } else if state.gear > 0 {
@@ -1266,7 +1523,8 @@ pub fn step_vehicle_drive_with_input(
         || (state.gear < 0 && prev_speed <= -params.max_reverse_speed_mps);
 
     let mut wheel_drive_force =
-        if !fuel_empty && state.gear != 0 && !handbrake && service_brake <= 0.05 {
+        if tires_on_ground && !fuel_empty && state.gear != 0 && !handbrake && service_brake <= 0.05
+        {
             let raw_force = (torque_nm * gear_ratio * state.clutch_engagement) / wheel_radius;
             let clamped_force = if speed_cap_reached && raw_force > 0.0 {
                 0.0
@@ -1288,11 +1546,27 @@ pub fn step_vehicle_drive_with_input(
         wheel_drive_force = 0.0;
     }
 
+    // Longitudinal slope gravity acceleration (`-9.81 * slope_sin`, uphill slows car,
+    // downhill rolls unbraked/neutral cars cleanly).
+    let slope_accel = if !state.airborne {
+        -GRAVITY_MPS2 * slope_sin
+    } else {
+        0.0
+    };
+
     let aero_drag_force =
         AERO_DRAG_FACTOR * params.drag_coef * params.drag_area_m2 * prev_speed * prev_speed;
-    let roll_resist_force = params.rolling_resistance_coef * mass * GRAVITY_MPS2;
+    let roll_resist_force = if tires_on_ground {
+        params.rolling_resistance_coef * mass * GRAVITY_MPS2 * slope_cos
+    } else if state.flipped {
+        // Roof-slide metal friction decelerates a flipped chassis.
+        0.65 * mass * GRAVITY_MPS2
+    } else {
+        0.0
+    };
+    let roll_resist_accel = roll_resist_force / mass;
 
-    let mut next_speed = prev_speed + (wheel_drive_force / mass) * dt;
+    let mut next_speed = prev_speed + (wheel_drive_force / mass + slope_accel) * dt;
     if manual_transmission
         && state.gear > 0
         && wheel_drive_force > 0.0
@@ -1302,29 +1576,35 @@ pub fn step_vehicle_drive_with_input(
         next_speed = active_forward_cap;
     }
 
-    // Apply opposing drag & rolling resistance smoothly without crossing zero.
+    // Apply opposing drag & rolling/roof resistance smoothly without crossing zero.
     let passive_decel = (aero_drag_force + roll_resist_force) / mass;
     if next_speed.abs() > 1e-4 {
         next_speed = move_toward(next_speed, 0.0, passive_decel * dt);
     }
 
-    // Apply service brake deceleration (always opposes current motion).
+    // Apply service brake deceleration (always opposes current motion, scaled on low grip).
+    let brake_grip_scale = surface_grip.clamp(0.45, 1.15);
     let mut active_brake_decel = 0.0_f32;
-    if service_brake > 0.01 && next_speed.abs() > 1e-4 {
-        let decel = service_brake * params.brake_decel_mps2;
+    if tires_on_ground && service_brake > 0.01 && next_speed.abs() > 1e-4 {
+        let decel = service_brake * params.brake_decel_mps2 * brake_grip_scale;
         active_brake_decel = decel;
         next_speed = move_toward(next_speed, 0.0, decel * dt);
     }
 
-    // Apply handbrake deceleration (strong rear lockup).
-    if handbrake && next_speed.abs() > 1e-4 {
-        let decel = params.handbrake_decel_mps2;
+    // Apply handbrake deceleration (strong rear lockup, scaled on low grip).
+    if tires_on_ground && handbrake && next_speed.abs() > 1e-4 {
+        let decel = params.handbrake_decel_mps2 * brake_grip_scale;
         active_brake_decel = active_brake_decel.max(decel);
         next_speed = move_toward(next_speed, 0.0, decel * dt);
     }
 
-    // Settle tiny residual crawl to exact zero when no throttle is pressed.
-    if engine_throttle <= 0.02 && next_speed.abs() < 0.03 {
+    // Settle tiny residual crawl to exact zero when no throttle is pressed and slope
+    // gravity does not overcome rolling resistance (or when brakes hold the vehicle).
+    let held_by_brakes = tires_on_ground && (handbrake || service_brake > 0.05);
+    if engine_throttle <= 0.02
+        && next_speed.abs() < 0.03
+        && (held_by_brakes || slope_accel.abs() <= roll_resist_accel + 1e-4)
+    {
         next_speed = 0.0;
     }
 
@@ -1347,7 +1627,8 @@ pub fn step_vehicle_drive_with_input(
 
     let long_accel_mps2 = ((next_speed - prev_speed) / dt).clamp(-28.0, 20.0);
 
-    // 5. Speed-sensitive front wheel steering & handbrake drift yaw boost.
+    // 5. Speed-sensitive front wheel steering, handbrake drift, 2D lateral slip
+    //    (`lateral_slip_mps`), and residual yaw spin (`yaw_vel_rps`).
     let speed_blend =
         (1.0 - (next_speed.abs() / params.max_forward_speed_mps.max(1.0))).clamp(0.0, 1.0);
     let max_steer = params.steer_max_fast_rad
@@ -1367,7 +1648,10 @@ pub fn step_vehicle_drive_with_input(
     ));
 
     // Handbrake drift slip ramps up when handbrake is pulled while cornering at speed.
-    let drifting = handbrake && next_speed.abs() > 2.5 && state.front_steer_rad.abs() > 0.02;
+    let drifting = tires_on_ground
+        && handbrake
+        && next_speed.abs() > 2.5
+        && state.front_steer_rad.abs() > 0.02;
     let drift_target = if drifting {
         ((next_speed.abs() - 2.5) / 8.0).clamp(0.25, 1.0)
     } else {
@@ -1377,11 +1661,74 @@ pub fn step_vehicle_drive_with_input(
     state.drift_slip = move_toward(state.drift_slip, drift_target, drift_rate * dt);
 
     let yaw_boost = 1.0 + (params.handbrake_yaw_boost - 1.0).max(0.0) * state.drift_slip;
-    let yaw_rate_rad_s =
-        flush_normal((next_speed / wheelbase) * state.front_steer_rad.tan() * yaw_boost);
+    let ackermann_yaw = if tires_on_ground {
+        (next_speed / wheelbase) * state.front_steer_rad.tan() * yaw_boost
+    } else {
+        0.0
+    };
+
+    // Oversteer yaw kick when drifting under handbrake or sliding laterally on low grip.
+    if drifting {
+        let oversteer_kick =
+            state.front_steer_rad.signum() * state.drift_slip * (1.2 / surface_grip.max(0.4)) * dt;
+        state.yaw_vel_rps = flush_normal((state.yaw_vel_rps + oversteer_kick).clamp(-8.0, 8.0));
+    }
+
+    // Damp residual yaw spin velocity via tire self-aligning torque × surface_grip.
+    let yaw_damp_rate = if state.airborne {
+        0.35
+    } else if state.flipped {
+        4.5
+    } else if handbrake {
+        2.0 * surface_grip
+    } else {
+        5.2 * surface_grip
+    };
+    let yaw_decay = (-yaw_damp_rate * dt).exp();
+    state.yaw_vel_rps = flush_normal(state.yaw_vel_rps * yaw_decay);
+    if state.yaw_vel_rps.abs() < 1e-4 {
+        state.yaw_vel_rps = 0.0;
+    }
+
+    let yaw_rate_rad_s = flush_normal(ackermann_yaw + state.yaw_vel_rps);
     let lat_accel_mps2 = flush_normal((next_speed * yaw_rate_rad_s).clamp(-18.0, 18.0));
 
-    // 6. Spring-damper suspension body pitch (squat/dive) & body roll (corner lean).
+    // 2D lateral drift velocity (`lateral_slip_mps`):
+    // Excess lateral centripetal demand beyond tire grip budget kicks the tail outward;
+    // tire cornering stiffness × `surface_grip` (reduced under handbrake) damps slip.
+    if !state.lateral_slip_mps.is_finite() {
+        state.lateral_slip_mps = 0.0;
+    }
+    if tires_on_ground {
+        let base_lat_grip = 8.5 * surface_grip * slope_cos;
+        let lat_grip_budget = if handbrake {
+            base_lat_grip * 0.28
+        } else {
+            base_lat_grip
+        };
+        let demanded_lat = (next_speed * yaw_rate_rad_s).clamp(-22.0, 22.0);
+        let supported_lat = demanded_lat.clamp(-lat_grip_budget, lat_grip_budget);
+        let slip_drive = -(demanded_lat - supported_lat);
+        let cornering_stiffness = if handbrake {
+            2.1 * surface_grip
+        } else {
+            7.8 * surface_grip
+        };
+        let next_lat =
+            (state.lateral_slip_mps + slip_drive * dt) * (-cornering_stiffness * dt).exp();
+        state.lateral_slip_mps = flush_normal(next_lat.clamp(-30.0, 30.0));
+        if state.lateral_slip_mps.abs() < 1e-3 && slip_drive.abs() < 0.05 {
+            state.lateral_slip_mps = 0.0;
+        }
+    } else if state.flipped {
+        state.lateral_slip_mps = flush_normal(move_toward(state.lateral_slip_mps, 0.0, 6.5 * dt));
+    } else {
+        // Airborne: minimal aerodynamic lateral damping.
+        state.lateral_slip_mps = flush_normal(state.lateral_slip_mps * (-0.25 * dt).exp());
+    }
+
+    // 6. Spring-damper suspension body pitch (squat/dive) & body roll (corner lean),
+    //    plus catastrophic rollover integration (`rollover_angle_rad` / `flipped`).
     // Positive `long_accel` (accelerating forward) -> rear squats, nose pitches UP (+pitch).
     // Negative `long_accel` (braking forward) -> nose dives DOWN (-pitch).
     // Positive `lat_accel` (turning right) -> body leans outward LEFT (+roll in LS3DF).
@@ -1390,7 +1737,20 @@ pub fn step_vehicle_drive_with_input(
     let target_pitch = (long_accel_mps2 * params.pitch_accel_gain).clamp(-max_pitch, max_pitch);
     let target_roll = (lat_accel_mps2 * params.roll_accel_gain).clamp(-max_roll, max_roll);
 
-    // Sub-step suspension integration for unconditional stability up to dt = 0.1s.
+    if !state.rollover_angle_rad.is_finite() {
+        state.rollover_angle_rad = 0.0;
+    }
+    if !state.rollover_vel_rps.is_finite() {
+        state.rollover_vel_rps = 0.0;
+    }
+    // Extreme sideways tripping on high-grip pavement can also excite rollover momentum.
+    if tires_on_ground && state.lateral_slip_mps.abs() > 11.0 && surface_grip >= 0.85 {
+        let trip =
+            state.lateral_slip_mps.signum() * (state.lateral_slip_mps.abs() - 11.0) * 1.4 * dt;
+        state.rollover_vel_rps = flush_normal((state.rollover_vel_rps + trip).clamp(-16.0, 16.0));
+    }
+
+    // Sub-step suspension & rollover integration for unconditional stability up to dt = 0.1s.
     let sub_steps = ((dt / 0.016).ceil() as u32).clamp(1, 8);
     let sub_dt = dt / (sub_steps as f32);
     for _ in 0..sub_steps {
@@ -1415,11 +1775,46 @@ pub fn step_vehicle_drive_with_input(
         {
             state.body_roll_vel = 0.0;
         }
+
+        if state.flipped {
+            let roof_target = if state.rollover_angle_rad < 0.0 {
+                -PI
+            } else {
+                PI
+            };
+            let acc =
+                10.0 * (roof_target - state.rollover_angle_rad) - 5.5 * state.rollover_vel_rps;
+            state.rollover_vel_rps += acc * sub_dt;
+            state.rollover_angle_rad =
+                (state.rollover_angle_rad + state.rollover_vel_rps * sub_dt).clamp(-PI, PI);
+            if state.rollover_angle_rad.abs() < ROLLOVER_FLIP_THRESHOLD_RAD {
+                state.rollover_angle_rad =
+                    state.rollover_angle_rad.signum() * ROLLOVER_FLIP_THRESHOLD_RAD;
+            }
+        } else if state.rollover_angle_rad.abs() > 1e-5 || state.rollover_vel_rps.abs() > 1e-5 {
+            // Below 0.85 rad gravity restores the car upright; past 0.85 rad the CG tips over.
+            let acc = if state.rollover_angle_rad.abs() < 0.85 {
+                -14.0 * state.rollover_angle_rad - 3.2 * state.rollover_vel_rps
+            } else {
+                12.0 * state.rollover_angle_rad.signum() - 2.4 * state.rollover_vel_rps
+            };
+            state.rollover_vel_rps += acc * sub_dt;
+            state.rollover_angle_rad =
+                (state.rollover_angle_rad + state.rollover_vel_rps * sub_dt).clamp(-PI, PI);
+            if state.rollover_angle_rad.abs() >= ROLLOVER_FLIP_THRESHOLD_RAD {
+                state.flipped = true;
+            } else if state.rollover_angle_rad.abs() < 1e-4 && state.rollover_vel_rps.abs() < 1e-3 {
+                state.rollover_angle_rad = 0.0;
+                state.rollover_vel_rps = 0.0;
+            }
+        }
     }
     state.body_pitch_rad = flush_normal(state.body_pitch_rad);
     state.body_pitch_vel = flush_normal(state.body_pitch_vel);
     state.body_roll_rad = flush_normal(state.body_roll_rad);
     state.body_roll_vel = flush_normal(state.body_roll_vel);
+    state.rollover_angle_rad = flush_normal(state.rollover_angle_rad);
+    state.rollover_vel_rps = flush_normal(state.rollover_vel_rps);
 
     // 7. Per-wheel rolling rotation angles (`WHL0`/`WHR0`/`WHL1`/`WHR1`).
     let spin_delta = (next_speed * dt) / wheel_radius;
@@ -1431,26 +1826,36 @@ pub fn step_vehicle_drive_with_input(
 
     // 8. Tire skid intensity (0..1) for audio & skid threshold cues.
     let speed_skid_scale = ((next_speed.abs() - 1.5) / 4.0).clamp(0.0, 1.0);
-    let handbrake_skid = if handbrake {
+    let handbrake_skid = if tires_on_ground && handbrake {
         0.95 * speed_skid_scale
     } else {
         0.0
     };
-    let hard_brake_skid = if active_brake_decel > 9.5 {
+    let hard_brake_skid = if tires_on_ground && active_brake_decel > 9.5 {
         ((active_brake_decel - 9.5) / 8.0).clamp(0.0, 1.0) * speed_skid_scale
     } else {
         0.0
     };
-    let corner_skid = if lat_accel_mps2.abs() > 5.5 {
+    let corner_skid = if tires_on_ground && lat_accel_mps2.abs() > 5.5 {
         ((lat_accel_mps2.abs() - 5.5) / 6.0).clamp(0.0, 1.0) * speed_skid_scale
     } else {
         0.0
     };
-    let skid_intensity = handbrake_skid
-        .max(hard_brake_skid)
-        .max(corner_skid)
-        .max(state.drift_slip * 0.9)
-        .clamp(0.0, 1.0);
+    let lateral_slip_skid = if tires_on_ground && state.lateral_slip_mps.abs() > 1.2 {
+        ((state.lateral_slip_mps.abs() - 1.2) / 4.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let skid_intensity = if tires_on_ground {
+        handbrake_skid
+            .max(hard_brake_skid)
+            .max(corner_skid)
+            .max(lateral_slip_skid)
+            .max(state.drift_slip * 0.9)
+            .clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
 
     let rpm_norm = if fuel_empty {
         0.0
@@ -1460,7 +1865,8 @@ pub fn step_vehicle_drive_with_input(
 
     VehicleDriveStepOutput {
         speed_mps: state.speed_mps,
-        applied_throttle: if !fuel_empty && wheel_drive_force * drive_sign > 0.0 {
+        applied_throttle: if tires_on_ground && !fuel_empty && wheel_drive_force * drive_sign > 0.0
+        {
             drive_sign * engine_throttle
         } else {
             0.0
@@ -1481,6 +1887,12 @@ pub fn step_vehicle_drive_with_input(
         wheel_spin_rad: state.wheel_spin_rad,
         rear_wheel_spin_rad: state.rear_wheel_spin_rad,
         skid_intensity: flush_normal(skid_intensity),
+        lateral_slip_mps: state.lateral_slip_mps,
+        current_y: state.current_y,
+        airborne: state.airborne,
+        landing_impact_mps: state.landing_impact_mps,
+        rollover_angle_rad: state.rollover_angle_rad,
+        flipped: state.flipped,
     }
 }
 
@@ -9308,5 +9720,318 @@ pub(crate) mod tests {
         // Unducked music on frame 2 once all 4 spatial voices complete.
         assert!((out[4] - 0.4).abs() < 1e-5, "got {}", out[4]);
         assert!((out[5] - 0.4).abs() < 1e-5, "got {}", out[5]);
+    }
+
+    #[test]
+    fn six_dof_uphill_slowdown_and_downhill_neutral_roll() {
+        let params = VehicleDriveParams::bolt_taxi_defaults();
+        let dt = 1.0 / 60.0;
+
+        // 1. Uphill (`slope_sin = +0.22`) noticeably slows acceleration compared to flat road.
+        let mut flat_state = VehicleDriveState::new(&params);
+        let mut uphill_state = VehicleDriveState::new(&params);
+        let full_throttle = VehicleDriveInput {
+            throttle: 1.0,
+            ..VehicleDriveInput::default()
+        };
+        let uphill_env = VehicleDrive6DofInput {
+            slope_sin: 0.22,
+            ..VehicleDrive6DofInput::default()
+        };
+        for _ in 0..(4 * 60) {
+            step_vehicle_drive_6dof(
+                &mut flat_state,
+                &params,
+                full_throttle,
+                VehicleDrive6DofInput::default(),
+                dt,
+            );
+            step_vehicle_drive_6dof(&mut uphill_state, &params, full_throttle, uphill_env, dt);
+        }
+        assert!(
+            uphill_state.speed_mps < flat_state.speed_mps - 3.0,
+            "steep uphill must slow car significantly: uphill={}, flat={}",
+            uphill_state.speed_mps,
+            flat_state.speed_mps
+        );
+
+        // 2. Neutral unbraked car on a downhill (`slope_sin = -0.20`) rolls forward smoothly.
+        let mut neutral_downhill = VehicleDriveState::new(&params);
+        assert_eq!(neutral_downhill.gear, 0);
+        let coast_input = VehicleDriveInput::default();
+        let downhill_env = VehicleDrive6DofInput {
+            slope_sin: -0.20,
+            ..VehicleDrive6DofInput::default()
+        };
+        for _ in 0..(2 * 60) {
+            step_vehicle_drive_6dof(
+                &mut neutral_downhill,
+                &params,
+                coast_input,
+                downhill_env,
+                dt,
+            );
+        }
+        assert!(
+            neutral_downhill.speed_mps > 2.5,
+            "neutral unbraked car should roll forward downhill, got {}",
+            neutral_downhill.speed_mps
+        );
+
+        // 3. Neutral unbraked car on an uphill (`slope_sin = +0.20`) rolls backward downhill.
+        let mut neutral_uphill = VehicleDriveState::new(&params);
+        for _ in 0..(2 * 60) {
+            step_vehicle_drive_6dof(&mut neutral_uphill, &params, coast_input, uphill_env, dt);
+        }
+        assert!(
+            neutral_uphill.speed_mps < -2.5,
+            "neutral unbraked car on uphill should roll backward, got {}",
+            neutral_uphill.speed_mps
+        );
+
+        // 4. Holding handbrake keeps a car parked stationary on a steep slope.
+        let mut parked = VehicleDriveState::new(&params);
+        let handbrake_input = VehicleDriveInput {
+            handbrake: true,
+            ..VehicleDriveInput::default()
+        };
+        for _ in 0..60 {
+            step_vehicle_drive_6dof(&mut parked, &params, handbrake_input, downhill_env, dt);
+        }
+        assert!(
+            parked.speed_mps.abs() < 0.05,
+            "handbrake must hold car stationary on slope, got {}",
+            parked.speed_mps
+        );
+    }
+
+    #[test]
+    fn six_dof_airborne_freefall_and_touchdown_landing_impact() {
+        let params = VehicleDriveParams::bolt_taxi_defaults();
+        let mut state = VehicleDriveState::new(&params);
+        state.gear = 2;
+        state.speed_mps = 16.0;
+        state.current_y = 4.0; // 4.0 m crest/bridge drop above ground_y = 0.0
+
+        let dt = 1.0 / 60.0;
+        let input = VehicleDriveInput {
+            throttle: 0.5,
+            ..VehicleDriveInput::default()
+        };
+        let env = VehicleDrive6DofInput {
+            ground_y: Some(0.0),
+            ..VehicleDrive6DofInput::default()
+        };
+
+        let mut was_airborne = false;
+        let mut airborne_frames = 0u32;
+        let mut touchdown_impact = 0.0_f32;
+        for _ in 0..120 {
+            let out = step_vehicle_drive_6dof(&mut state, &params, input, env, dt);
+            if out.airborne {
+                was_airborne = true;
+                airborne_frames += 1;
+                assert_eq!(out.landing_impact_mps, 0.0);
+                assert_eq!(
+                    out.applied_throttle, 0.0,
+                    "airborne car must not apply tire drive force"
+                );
+            } else if was_airborne && touchdown_impact == 0.0 {
+                touchdown_impact = out.landing_impact_mps;
+                assert!((out.current_y - 0.0).abs() < 1e-4);
+                break;
+            }
+        }
+        assert!(was_airborne, "car 4 m above ground_y must launch airborne");
+        assert!(
+            (45..=65).contains(&airborne_frames),
+            "4 m drop under 9.81 m/s^2 takes ~0.90s (~54 frames), got {airborne_frames}"
+        );
+        // Expected impact velocity: sqrt(2 * 9.81 * 4.0) ≈ 8.86 m/s.
+        assert!(
+            touchdown_impact > 7.5 && touchdown_impact < 10.0,
+            "expected ~8.86 m/s touchdown impact, got {touchdown_impact}"
+        );
+
+        // Next frame on the ground clears transient landing_impact_mps back to 0.0.
+        let post = step_vehicle_drive_6dof(&mut state, &params, input, env, dt);
+        assert!(!post.airborne);
+        assert_eq!(post.landing_impact_mps, 0.0);
+    }
+
+    #[test]
+    fn six_dof_lateral_drift_on_low_grip_and_handbrake_oversteer() {
+        let params = VehicleDriveParams::bolt_taxi_defaults();
+        let dt = 1.0 / 60.0;
+
+        let mut dry_asphalt = VehicleDriveState::new(&params);
+        dry_asphalt.gear = 2;
+        dry_asphalt.speed_mps = 16.0;
+        let mut wet_dirt = dry_asphalt.clone();
+        let mut handbrake_drift = dry_asphalt.clone();
+
+        let turn_input = VehicleDriveInput {
+            throttle: 0.4,
+            steer: 1.0,
+            ..VehicleDriveInput::default()
+        };
+        let hb_input = VehicleDriveInput {
+            throttle: 0.0,
+            handbrake: true,
+            steer: 1.0,
+            ..VehicleDriveInput::default()
+        };
+        let dry_env = VehicleDrive6DofInput {
+            surface_grip: SURFACE_GRIP_ASPHALT,
+            ..VehicleDrive6DofInput::default()
+        };
+        let low_grip_env = VehicleDrive6DofInput {
+            surface_grip: SURFACE_GRIP_DIRT * SURFACE_GRIP_WET_MULTIPLIER,
+            ..VehicleDrive6DofInput::default()
+        };
+
+        let mut max_dry_slip = 0.0_f32;
+        let mut max_low_grip_slip = 0.0_f32;
+        let mut max_hb_slip = 0.0_f32;
+        for _ in 0..30 {
+            dry_asphalt.speed_mps = 16.0;
+            wet_dirt.speed_mps = 16.0;
+            handbrake_drift.speed_mps = 16.0;
+            let o_dry = step_vehicle_drive_6dof(&mut dry_asphalt, &params, turn_input, dry_env, dt);
+            let o_low =
+                step_vehicle_drive_6dof(&mut wet_dirt, &params, turn_input, low_grip_env, dt);
+            let o_hb =
+                step_vehicle_drive_6dof(&mut handbrake_drift, &params, hb_input, dry_env, dt);
+            max_dry_slip = max_dry_slip.max(o_dry.lateral_slip_mps.abs());
+            max_low_grip_slip = max_low_grip_slip.max(o_low.lateral_slip_mps.abs());
+            max_hb_slip = max_hb_slip.max(o_hb.lateral_slip_mps.abs());
+        }
+
+        assert!(
+            max_low_grip_slip > max_dry_slip + 0.5,
+            "wet dirt must drift noticeably more than dry asphalt: low={max_low_grip_slip}, dry={max_dry_slip}"
+        );
+        assert!(
+            max_hb_slip > 1.5 && max_hb_slip > max_dry_slip + 0.8,
+            "handbrake turn must produce strong lateral drift: hb={max_hb_slip}, dry={max_dry_slip}"
+        );
+        // World velocity at yaw = 0 combines forward (+Z) and lateral slip (+X) components.
+        let world_vel = handbrake_drift.world_velocity_xz(0.0);
+        assert!(world_vel[1] > 10.0 && world_vel[0].abs() > 1.0);
+    }
+
+    #[test]
+    fn six_dof_extreme_lateral_impact_rollover_recovery_and_pit_yaw_spin() {
+        let params = VehicleDriveParams::bolt_taxi_defaults();
+        let dt = 1.0 / 60.0;
+
+        // 1. PIT / T-bone yaw spin impulse spins the car and damps cleanly back toward zero.
+        let mut pit_state = VehicleDriveState::new(&params);
+        pit_state.gear = 2;
+        pit_state.speed_mps = 14.0;
+        let out_pit = step_vehicle_drive_6dof(
+            &mut pit_state,
+            &params,
+            VehicleDriveInput::default(),
+            VehicleDrive6DofInput {
+                external_yaw_impulse: 4.5,
+                ..VehicleDrive6DofInput::default()
+            },
+            dt,
+        );
+        assert!(
+            out_pit.yaw_rate_rad_s > 3.5 && pit_state.yaw_vel_rps > 3.5,
+            "PIT yaw impulse should impart spin rate, got {}",
+            out_pit.yaw_rate_rad_s
+        );
+        assert!(
+            !pit_state.flipped,
+            "pure yaw spin impulse without extreme lateral shock should not flip car"
+        );
+        for _ in 0..120 {
+            step_vehicle_drive_6dof(
+                &mut pit_state,
+                &params,
+                VehicleDriveInput::default(),
+                VehicleDrive6DofInput::default(),
+                dt,
+            );
+        }
+        assert!(
+            pit_state.yaw_vel_rps.abs() < 0.05,
+            "yaw spin velocity should damp out cleanly, got {}",
+            pit_state.yaw_vel_rps
+        );
+
+        // 2. Extreme lateral T-bone impact triggers rollover beyond ±1.35 rad (`flipped = true`).
+        let mut roll_state = VehicleDriveState::new(&params);
+        roll_state.gear = 2;
+        roll_state.speed_mps = 12.0;
+        step_vehicle_drive_6dof(
+            &mut roll_state,
+            &params,
+            VehicleDriveInput::default(),
+            VehicleDrive6DofInput {
+                external_vel_impulse_xz: [18.0, 0.0], // broadside hit along +right at yaw = 0
+                heading_yaw_rad: 0.0,
+                ..VehicleDrive6DofInput::default()
+            },
+            dt,
+        );
+        for _ in 0..60 {
+            step_vehicle_drive_6dof(
+                &mut roll_state,
+                &params,
+                VehicleDriveInput {
+                    throttle: 1.0,
+                    ..VehicleDriveInput::default()
+                },
+                VehicleDrive6DofInput::default(),
+                dt,
+            );
+        }
+        assert!(
+            roll_state.flipped
+                && roll_state.rollover_angle_rad.abs() >= ROLLOVER_FLIP_THRESHOLD_RAD,
+            "extreme broadside shock must roll car beyond ±1.35 rad: flipped={}, angle={}",
+            roll_state.flipped,
+            roll_state.rollover_angle_rad
+        );
+        // While flipped, throttle cannot drive the vehicle forward.
+        let flipped_out = step_vehicle_drive_6dof(
+            &mut roll_state,
+            &params,
+            VehicleDriveInput {
+                throttle: 1.0,
+                ..VehicleDriveInput::default()
+            },
+            VehicleDrive6DofInput::default(),
+            dt,
+        );
+        assert_eq!(flipped_out.applied_throttle, 0.0);
+
+        // 3. `right_flipped_vehicle` restores upright state cleanly and resumes driving.
+        roll_state.right_flipped_vehicle();
+        assert!(!roll_state.flipped);
+        assert_eq!(roll_state.rollover_angle_rad, 0.0);
+        assert_eq!(roll_state.lateral_slip_mps, 0.0);
+        assert_eq!(roll_state.yaw_vel_rps, 0.0);
+        for _ in 0..60 {
+            step_vehicle_drive_6dof(
+                &mut roll_state,
+                &params,
+                VehicleDriveInput {
+                    throttle: 1.0,
+                    ..VehicleDriveInput::default()
+                },
+                VehicleDrive6DofInput::default(),
+                dt,
+            );
+        }
+        assert!(
+            roll_state.speed_mps > 2.0,
+            "righted vehicle must accelerate normally again, got {}",
+            roll_state.speed_mps
+        );
     }
 }

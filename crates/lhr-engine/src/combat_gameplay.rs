@@ -1223,6 +1223,24 @@ pub const HOSTILE_FIRE_CADENCE_MIN_MS: u32 = 1100;
 pub const HOSTILE_FIRE_CADENCE_MAX_MS: u32 = 1800;
 /// Default damage inflicted by a hostile firearm hit.
 pub const HOSTILE_DEFAULT_DAMAGE: u8 = 8;
+/// Default magazine capacity for a tactical hostile shooter.
+pub const HOSTILE_DEFAULT_MAG_AMMO: u8 = 7;
+/// Reload duration (milliseconds) when a tactical hostile empties its magazine.
+pub const HOSTILE_RELOAD_DURATION_MS: u32 = 1600;
+/// Standing aim/muzzle height above feet (meters) for tactical hostile LOS & targeting.
+pub const HOSTILE_STANDING_AIM_HEIGHT_M: f32 = 1.35;
+/// Crouching aim/muzzle height above feet (meters) for tactical hostile LOS & targeting.
+pub const HOSTILE_CROUCHING_AIM_HEIGHT_M: f32 = 0.88;
+/// Tactical cover/peek cycle interval (milliseconds).
+pub const HOSTILE_COVER_CYCLE_MS: u32 = 2400;
+/// Lateral tactical strafing/flanking speed (m/s) when exposed with line of sight.
+pub const HOSTILE_STRAFE_SPEED_MPS: f32 = 1.35;
+/// Incoming melee damage multiplier when actively blocking (`75%` damage reduction).
+pub const MELEE_BLOCK_DAMAGE_MULTIPLIER: f32 = 0.25;
+/// Maximum melee heavy-attack charge duration (milliseconds).
+pub const MELEE_HEAVY_CHARGE_MAX_MS: u32 = 600;
+/// Damage multiplier delivered on a fully charged (`600 ms`) heavy melee backswing.
+pub const MELEE_HEAVY_DAMAGE_MULTIPLIER: f32 = 1.6;
 /// Minimum player blood splash duration in milliseconds (`C_human.cpp:3897`: `+ 50`).
 pub const BLOOD_SPLASH_MIN_MS: u32 = 50;
 /// Maximum player blood splash duration in milliseconds (`C_human.cpp:3897`: `400 + 50`).
@@ -1241,10 +1259,25 @@ pub struct HostileCombatant {
     pub fire_timer_ms: u32,
     pub alerted: bool,
     pub shots_fired: u32,
+    /// Rounds remaining in the shooter's current magazine.
+    pub mag_ammo: u8,
+    /// Maximum magazine capacity restored when a reload finishes.
+    pub max_mag_ammo: u8,
+    /// Remaining tactical reload countdown in milliseconds (`0` when ready).
+    pub reload_remaining_ms: u32,
+    /// `true` while ducking in cover or reloading.
+    pub crouching: bool,
+    /// Signed lateral strafe/flank direction (`-1.0` left, `+1.0` right).
+    pub tactical_strafe_dir: f32,
+    /// Elapsed milliseconds in the current cover/peek posture cycle.
+    pub cover_timer_ms: u32,
 }
 
+/// Alias for [`HostileCombatant`] used by tactical AI callers.
+pub type HostileShooter = HostileCombatant;
+
 impl HostileCombatant {
-    /// Creates a new hostile combatant with default return-fire parameters.
+    /// Creates a new hostile combatant with default return-fire and tactical parameters.
     pub fn new(id: u32, pos: [f32; 3], health: i32) -> Self {
         Self {
             id,
@@ -1255,6 +1288,12 @@ impl HostileCombatant {
             fire_timer_ms: HOSTILE_FIRE_CADENCE_MIN_MS,
             alerted: false,
             shots_fired: 0,
+            mag_ammo: HOSTILE_DEFAULT_MAG_AMMO,
+            max_mag_ammo: HOSTILE_DEFAULT_MAG_AMMO,
+            reload_remaining_ms: 0,
+            crouching: false,
+            tactical_strafe_dir: if id.is_multiple_of(2) { 1.0 } else { -1.0 },
+            cover_timer_ms: 0,
         }
     }
 }
@@ -1267,6 +1306,9 @@ pub struct HostileFireEvent {
     pub damage: f32,
     pub hit_player: bool,
 }
+
+/// Batch of hostile return-fire events emitted during one AI step.
+pub type HostileFireEvents = Vec<HostileFireEvent>;
 
 /// Fixed-capacity (`16` shooters) hostile return-fire AI tracker with distance-scaled
 /// accuracy and `C_human.cpp:3897` player blood splash tracking.
@@ -1391,6 +1433,11 @@ impl HostileAiTracker {
     /// Read-only view of currently tracked hostile shooters.
     pub fn shooters(&self) -> &[HostileCombatant] {
         &self.shooters
+    }
+
+    /// Mutable view of currently tracked hostile shooters for tactical inspection/tuning.
+    pub fn shooters_mut(&mut self) -> &mut [HostileCombatant] {
+        &mut self.shooters
     }
 
     /// Number of living tracked shooters.
@@ -1522,6 +1569,192 @@ impl HostileAiTracker {
         self.tick_into_filtered(dt_ms, player_pos, player_alive, &mut events, can_fire);
         events
     }
+
+    /// Tactical hostile combat step enforcing finite magazines + reload windows,
+    /// crouch/peek cover cycles, lateral strafing/flanking when exposed, mandatory
+    /// line-of-sight gating BEFORE firing, and lowered aim height (`+0.88 m` vs
+    /// `+1.35 m`) when `player_crouching == true`.
+    pub fn step_hostiles_tactical<F>(
+        &mut self,
+        dt_ms: u32,
+        player_pos: [f32; 3],
+        player_crouching: bool,
+        mut has_los: F,
+    ) -> HostileFireEvents
+    where
+        F: FnMut([f32; 3], [f32; 3]) -> bool,
+    {
+        let mut out_events = Vec::new();
+        self.blood_splash_ms = self.blood_splash_ms.saturating_sub(dt_ms);
+        self.shooters.retain(|s| s.health > 0);
+
+        if dt_ms == 0
+            || !player_pos[0].is_finite()
+            || !player_pos[1].is_finite()
+            || !player_pos[2].is_finite()
+        {
+            return out_events;
+        }
+
+        let target_aim_height = if player_crouching {
+            HOSTILE_CROUCHING_AIM_HEIGHT_M
+        } else {
+            HOSTILE_STANDING_AIM_HEIGHT_M
+        };
+        let target_aim_pos = [
+            player_pos[0],
+            player_pos[1] + target_aim_height,
+            player_pos[2],
+        ];
+        let dt_sec = dt_ms as f32 * 0.001;
+
+        let len = self.shooters.len();
+        for idx in 0..len {
+            let s_pos = self.shooters[idx].pos;
+            let dx = player_pos[0] - s_pos[0];
+            let dy = player_pos[1] - s_pos[1];
+            let dz = player_pos[2] - s_pos[2];
+            let dist_sq = dx * dx + dy * dy + dz * dz;
+            if !dist_sq.is_finite() {
+                continue;
+            }
+            let dist_m = dist_sq.sqrt();
+            if dist_m > HOSTILE_ACQUISITION_RANGE_M {
+                self.shooters[idx].alerted = false;
+                self.shooters[idx].crouching = false;
+                continue;
+            }
+
+            // Active reload: duck into cover and wait out reload_remaining_ms.
+            if self.shooters[idx].reload_remaining_ms > 0 {
+                self.shooters[idx].crouching = true;
+                self.shooters[idx].reload_remaining_ms =
+                    self.shooters[idx].reload_remaining_ms.saturating_sub(dt_ms);
+                if self.shooters[idx].reload_remaining_ms == 0 {
+                    let cap = self.shooters[idx].max_mag_ammo.max(1);
+                    self.shooters[idx].mag_ammo = cap;
+                    self.shooters[idx].crouching = false;
+                    self.shooters[idx].cover_timer_ms = 0;
+                }
+                continue;
+            }
+
+            let muzzle_height = if self.shooters[idx].crouching {
+                HOSTILE_CROUCHING_AIM_HEIGHT_M
+            } else {
+                HOSTILE_STANDING_AIM_HEIGHT_M
+            };
+            let shooter_muzzle = [s_pos[0], s_pos[1] + muzzle_height, s_pos[2]];
+
+            // Mandatory line-of-sight check BEFORE firing (prevents blind shots into walls).
+            if !has_los(shooter_muzzle, target_aim_pos) {
+                self.shooters[idx].alerted = false;
+                let cover_elapsed = self.shooters[idx].cover_timer_ms.saturating_add(dt_ms);
+                if cover_elapsed >= HOSTILE_COVER_CYCLE_MS {
+                    self.shooters[idx].cover_timer_ms = cover_elapsed % HOSTILE_COVER_CYCLE_MS;
+                    self.shooters[idx].crouching = !self.shooters[idx].crouching;
+                    let dir = if self.shooters[idx].tactical_strafe_dir >= 0.0 {
+                        -1.0
+                    } else {
+                        1.0
+                    };
+                    self.shooters[idx].tactical_strafe_dir = dir;
+                } else {
+                    self.shooters[idx].cover_timer_ms = cover_elapsed;
+                }
+                continue;
+            }
+
+            self.shooters[idx].alerted = true;
+
+            // Fire only when cadence timer expires AND rounds remain in magazine.
+            let remaining = self.shooters[idx].fire_timer_ms.saturating_sub(dt_ms);
+            if remaining > 0 {
+                self.shooters[idx].fire_timer_ms = remaining;
+            } else if self.shooters[idx].mag_ammo == 0 {
+                self.shooters[idx].reload_remaining_ms = HOSTILE_RELOAD_DURATION_MS;
+                self.shooters[idx].crouching = true;
+                self.shooters[idx].cover_timer_ms = 0;
+                continue;
+            } else {
+                let base_acc = self.shooters[idx].base_accuracy;
+                let weapon_dmg = self.shooters[idx].weapon_damage;
+                let next_cadence = self.next_cadence_ms();
+                let hit_roll = self.next_unit_f32();
+                let crouch_scale = if player_crouching { 0.80 } else { 1.0 };
+                let prob =
+                    (Self::hit_probability(base_acc, dist_m) * crouch_scale).clamp(0.05, 0.95);
+                let hit_player = hit_roll < prob;
+                let damage = if hit_player { weapon_dmg as f32 } else { 0.0 };
+
+                self.shooters[idx].fire_timer_ms = next_cadence;
+                self.shooters[idx].shots_fired = self.shooters[idx].shots_fired.saturating_add(1);
+                self.shooters[idx].mag_ammo = self.shooters[idx].mag_ammo.saturating_sub(1);
+                if self.shooters[idx].mag_ammo == 0 {
+                    self.shooters[idx].reload_remaining_ms = HOSTILE_RELOAD_DURATION_MS;
+                    self.shooters[idx].crouching = true;
+                    self.shooters[idx].cover_timer_ms = 0;
+                }
+
+                if hit_player {
+                    let splash_span = BLOOD_SPLASH_MAX_MS - BLOOD_SPLASH_MIN_MS + 1;
+                    self.blood_splash_ms = BLOOD_SPLASH_MIN_MS + (self.next_u32() % splash_span);
+                    self.blood_splash_screen_xy = [self.next_unit_f32(), self.next_unit_f32()];
+                }
+
+                out_events.push(HostileFireEvent {
+                    shooter_pos: shooter_muzzle,
+                    target_pos: target_aim_pos,
+                    damage,
+                    hit_player,
+                });
+            }
+
+            // When exposed with clear LOS and not reloading, run cover/peek cycle
+            // and lateral flanking/strafing perpendicular to the player sightline.
+            if self.shooters[idx].reload_remaining_ms == 0 {
+                let cover_elapsed = self.shooters[idx].cover_timer_ms.saturating_add(dt_ms);
+                if cover_elapsed >= HOSTILE_COVER_CYCLE_MS {
+                    self.shooters[idx].cover_timer_ms = cover_elapsed % HOSTILE_COVER_CYCLE_MS;
+                    self.shooters[idx].crouching = !self.shooters[idx].crouching;
+                    let flipped = if self.shooters[idx].tactical_strafe_dir >= 0.0 {
+                        -1.0
+                    } else {
+                        1.0
+                    };
+                    self.shooters[idx].tactical_strafe_dir = flipped;
+                } else {
+                    self.shooters[idx].cover_timer_ms = cover_elapsed;
+                }
+
+                let horiz_sq = dx * dx + dz * dz;
+                if horiz_sq > 6.25 {
+                    let inv_h = 1.0 / horiz_sq.sqrt();
+                    let to_x = dx * inv_h;
+                    let to_z = dz * inv_h;
+                    // Right-hand lateral tangent vector perpendicular to player direction.
+                    let right_x = to_z;
+                    let right_z = -to_x;
+                    let raw_dir = self.shooters[idx].tactical_strafe_dir;
+                    let strafe_sign = if raw_dir.is_finite() && raw_dir.abs() > 1e-3 {
+                        raw_dir.signum()
+                    } else {
+                        1.0
+                    };
+                    let speed = if self.shooters[idx].crouching {
+                        HOSTILE_STRAFE_SPEED_MPS * 0.45
+                    } else {
+                        HOSTILE_STRAFE_SPEED_MPS
+                    };
+                    let step = speed * dt_sec * strafe_sign;
+                    self.shooters[idx].pos[0] += right_x * step;
+                    self.shooters[idx].pos[2] += right_z * step;
+                }
+            }
+        }
+
+        out_events
+    }
 }
 
 /// Maximum distance (meters) at which Morello's pursuers open fire.
@@ -1594,6 +1827,11 @@ pub struct CombatState {
     pub active_weapon_item_id: Option<u16>,
     /// Deterministic shot sequence counter driving reproducible ballistic spread.
     pub ballistic_shot_seq: u32,
+    /// `true` while Tommy is holding the melee guard/block stance (unarmed or melee weapon),
+    /// reducing incoming melee damage by 75%.
+    pub melee_blocking: bool,
+    /// Accumulated heavy melee wind-up charge in milliseconds (`0..=600`).
+    pub melee_charge_ms: u32,
 }
 
 impl Default for CombatState {
@@ -1619,6 +1857,8 @@ impl Default for CombatState {
             status_toast: None,
             active_weapon_item_id: None,
             ballistic_shot_seq: 0,
+            melee_blocking: false,
+            melee_charge_ms: 0,
         }
     }
 }
@@ -1665,6 +1905,8 @@ impl CombatState {
         self.morello_fire_timer_ms = 0;
         self.game_over = false;
         self.status_toast = None;
+        self.melee_blocking = false;
+        self.melee_charge_ms = 0;
     }
 
     /// Normalized `[0.0, 1.0]` muzzle flash intensity for HUD/camera overlays.
@@ -2183,6 +2425,148 @@ impl CombatState {
         }
 
         output
+    }
+
+    /// Update active melee guard/blocking stance (`kryt`).
+    ///
+    /// Blocking is only permitted while alive, not reloading, and unarmed or holding
+    /// a melee weapon (`unarmed_or_melee == true`). Entering block stance cancels any
+    /// active heavy melee wind-up charge.
+    pub fn set_melee_blocking(&mut self, blocking: bool, unarmed_or_melee: bool) -> bool {
+        let active = blocking && unarmed_or_melee && !self.game_over && !self.is_reloading();
+        self.melee_blocking = active;
+        if active {
+            self.melee_charge_ms = 0;
+        }
+        active
+    }
+
+    /// Apply incoming melee damage to the player, reducing it by 75% when
+    /// `self.melee_blocking == true`, and returning the effective HP damage applied.
+    pub fn apply_incoming_melee_damage(&mut self, raw_damage: i32) -> i32 {
+        if raw_damage <= 0 || self.game_over {
+            return 0;
+        }
+        let effective = if self.melee_blocking {
+            let reduced = ((raw_damage as f32) * MELEE_BLOCK_DAMAGE_MULTIPLIER).round() as i32;
+            self.set_toast("ZABLOKOVÁNO!", 900);
+            reduced.max(1)
+        } else {
+            raw_damage
+        };
+        self.apply_player_damage(effective);
+        effective
+    }
+
+    /// Normalized `[0.0, 1.0]` heavy melee wind-up charge progress.
+    pub fn melee_charge_ratio(&self) -> f32 {
+        (self.melee_charge_ms as f32 / MELEE_HEAVY_CHARGE_MAX_MS as f32).clamp(0.0, 1.0)
+    }
+
+    /// Returns `true` when the melee heavy attack has reached full charge (`>= 600 ms`).
+    pub const fn is_melee_heavy_charged(&self) -> bool {
+        self.melee_charge_ms >= MELEE_HEAVY_CHARGE_MAX_MS
+    }
+
+    /// Computes melee damage multiplier (`1.0..=1.6`) for a given charge duration (`0..=600 ms`).
+    pub fn melee_damage_multiplier_for_charge(charge_ms: u32) -> f32 {
+        let ratio =
+            (charge_ms.min(MELEE_HEAVY_CHARGE_MAX_MS) as f32) / (MELEE_HEAVY_CHARGE_MAX_MS as f32);
+        1.0 + (MELEE_HEAVY_DAMAGE_MULTIPLIER - 1.0) * ratio
+    }
+
+    /// Consumes the accumulated `melee_charge_ms`, resets it to `0`, and returns the
+    /// resulting damage multiplier (`1.0` uncharged .. `1.6` at `600 ms`).
+    pub fn release_melee_charge_multiplier(&mut self) -> f32 {
+        let charged = self.melee_charge_ms;
+        self.melee_charge_ms = 0;
+        Self::melee_damage_multiplier_for_charge(charged)
+    }
+
+    /// Advance heavy melee attack charging while `attack_held` is `true` (up to `600 ms`)
+    /// and deliver the swing on release (`attack_held == false` with `melee_charge_ms > 0`).
+    ///
+    /// Returns `(CombatTickOutput, was_heavy_swing)` where a full `600 ms` charge deals
+    /// `1.6x` base melee damage.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_melee_charge(
+        &mut self,
+        dt_ms: u32,
+        attack_held: bool,
+        melee_or_unarmed: bool,
+        active_item_id: Option<u16>,
+        player_xz: [f32; 2],
+        player_yaw: f32,
+        targets: &mut [CombatTarget],
+    ) -> (CombatTickOutput, bool) {
+        let mut output = CombatTickOutput::default();
+        if !melee_or_unarmed || self.game_over || self.is_reloading() || self.melee_blocking {
+            self.melee_charge_ms = 0;
+            return (output, false);
+        }
+
+        if attack_held {
+            self.melee_charge_ms = self
+                .melee_charge_ms
+                .saturating_add(dt_ms)
+                .min(MELEE_HEAVY_CHARGE_MAX_MS);
+            return (output, false);
+        }
+
+        if self.melee_charge_ms == 0 {
+            return (output, false);
+        }
+
+        let charged_ms = self.melee_charge_ms;
+        self.melee_charge_ms = 0;
+        if self.fire_cooldown_ms > 0 {
+            return (output, false);
+        }
+
+        let (base_damage, range_m, cooldown_ms, recoil) = active_item_id
+            .and_then(mafia_weapon_spec)
+            .filter(|spec| spec.kind == MafiaWeaponKind::Melee)
+            .map(|spec| {
+                (
+                    spec.damage,
+                    spec.range_m,
+                    spec.cooldown_ms,
+                    spec.recoil_pitch_rad,
+                )
+            })
+            .unwrap_or((
+                MELEE_FIST_DAMAGE,
+                MELEE_FIST_RANGE_M,
+                MELEE_FIST_COOLDOWN_MS,
+                BAT_RECOIL_PITCH_RAD,
+            ));
+
+        let is_heavy = charged_ms >= MELEE_HEAVY_CHARGE_MAX_MS;
+        let mult = Self::melee_damage_multiplier_for_charge(charged_ms);
+        let final_damage = ((base_damage as f32) * mult).round().max(1.0) as i32;
+
+        self.melee_swing_ms = MELEE_SWING_DURATION_MS;
+        self.recoil_pitch_rad = (self.recoil_pitch_rad + recoil * mult).clamp(0.0, 0.35);
+        self.fire_cooldown_ms = cooldown_ms;
+        output.melee_swung = true;
+
+        if let Some(hit_idx) = Self::ray_hit_test_xz(player_xz, player_yaw, range_m, targets) {
+            let target = &mut targets[hit_idx];
+            target.health = target.health.saturating_sub(final_damage).max(0);
+            self.hits_landed = self.hits_landed.saturating_add(1);
+            output.hit_target_id = Some(target.id);
+            if target.health == 0 {
+                self.enemies_defeated = self.enemies_defeated.saturating_add(1);
+                output.enemy_defeated = true;
+                self.set_toast("NEPŘÍTEL ZNEŠKODNĚN", 2000);
+            } else if is_heavy {
+                self.set_toast("TĚŽKÝ ÚDER!", 1400);
+            } else {
+                self.set_toast("ZÁSAH!", 1200);
+            }
+        }
+
+        (output, is_heavy)
     }
 }
 
@@ -3388,5 +3772,156 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn tactical_hostile_ai_enforces_los_reload_crouch_aim_height_and_strafing() {
+        let mut tracker = HostileAiTracker::new();
+        let mut shooter: HostileShooter = HostileCombatant::new(10, [0.0, 0.0, 12.0], 100);
+        shooter.mag_ammo = 2;
+        shooter.max_mag_ammo = 2;
+        shooter.fire_timer_ms = 100;
+        assert!(tracker.register_shooter(shooter));
+
+        // 1. Blocked LOS prevents firing and preserves magazine ammo completely.
+        let mut los_queries = Vec::new();
+        let blocked = tracker.step_hostiles_tactical(200, [0.0, 0.0, 0.0], false, |from, to| {
+            los_queries.push((from, to));
+            false
+        });
+        assert!(blocked.is_empty());
+        assert_eq!(los_queries.len(), 1);
+        assert!(
+            (los_queries[0].1[1] - HOSTILE_STANDING_AIM_HEIGHT_M).abs() < 1e-5,
+            "standing player aim height must be +1.35m"
+        );
+        assert_eq!(tracker.shooters()[0].mag_ammo, 2);
+        assert!(!tracker.shooters()[0].alerted);
+
+        // 2. Clear LOS with crouching player targets lowered aim height (+0.88m) & strafes laterally.
+        let pos_before = tracker.shooters()[0].pos;
+        let shot1 = tracker.step_hostiles_tactical(200, [0.0, 0.0, 0.0], true, |_, _| true);
+        assert_eq!(shot1.len(), 1);
+        assert!(
+            (shot1[0].target_pos[1] - HOSTILE_CROUCHING_AIM_HEIGHT_M).abs() < 1e-5,
+            "crouching player aim height must be +0.88m, got {}",
+            shot1[0].target_pos[1]
+        );
+        assert_eq!(tracker.shooters()[0].mag_ammo, 1);
+        assert!(
+            (tracker.shooters()[0].pos[0] - pos_before[0]).abs() > 0.05,
+            "exposed shooter should strafe laterally along X"
+        );
+
+        // 3. Emptying the last round triggers reload_remaining_ms and crouching cover posture.
+        tracker.shooters_mut()[0].fire_timer_ms = 100;
+        let shot2 = tracker.step_hostiles_tactical(150, [0.0, 0.0, 0.0], false, |_, _| true);
+        assert_eq!(shot2.len(), 1);
+        assert!((shot2[0].target_pos[1] - HOSTILE_STANDING_AIM_HEIGHT_M).abs() < 1e-5);
+        assert_eq!(tracker.shooters()[0].mag_ammo, 0);
+        assert_eq!(
+            tracker.shooters()[0].reload_remaining_ms,
+            HOSTILE_RELOAD_DURATION_MS
+        );
+        assert!(tracker.shooters()[0].crouching);
+
+        // 4. Cannot fire during reload window even with clear LOS.
+        tracker.shooters_mut()[0].fire_timer_ms = 0;
+        let mid_reload = tracker.step_hostiles_tactical(800, [0.0, 0.0, 0.0], false, |_, _| true);
+        assert!(mid_reload.is_empty());
+        assert_eq!(
+            tracker.shooters()[0].reload_remaining_ms,
+            HOSTILE_RELOAD_DURATION_MS - 800
+        );
+        assert!(tracker.shooters()[0].crouching);
+
+        // 5. Completing reload restores magazine to max_mag_ammo and stands back up.
+        let finish_reload =
+            tracker.step_hostiles_tactical(800, [0.0, 0.0, 0.0], false, |_, _| true);
+        assert!(finish_reload.is_empty());
+        assert_eq!(tracker.shooters()[0].reload_remaining_ms, 0);
+        assert_eq!(tracker.shooters()[0].mag_ammo, 2);
+        assert!(!tracker.shooters()[0].crouching);
+
+        // 6. Next tick can fire again after reload completes.
+        let post_reload = tracker.step_hostiles_tactical(100, [0.0, 0.0, 0.0], false, |_, _| true);
+        assert_eq!(post_reload.len(), 1);
+        assert_eq!(tracker.shooters()[0].mag_ammo, 1);
+    }
+
+    #[test]
+    fn melee_blocking_reduces_damage_by_75_percent_and_heavy_charge_deals_1_6x() {
+        let mut combat = CombatState::default();
+
+        // Blocking requires unarmed or melee weapon.
+        assert!(!combat.set_melee_blocking(true, false));
+        assert!(!combat.melee_blocking);
+        assert!(combat.set_melee_blocking(true, true));
+        assert!(combat.melee_blocking);
+
+        // Incoming 40 melee damage is reduced by 75% to 10 damage while blocking.
+        let blocked_dmg = combat.apply_incoming_melee_damage(40);
+        assert_eq!(blocked_dmg, 10);
+        assert_eq!(combat.player_health, 90);
+        assert_eq!(combat.active_toast(), Some("ZABLOKOVÁNO!"));
+
+        // Dropping block takes full unreduced 40 melee damage.
+        assert!(!combat.set_melee_blocking(false, true));
+        let unblocked_dmg = combat.apply_incoming_melee_damage(40);
+        assert_eq!(unblocked_dmg, 40);
+        assert_eq!(combat.player_health, 50);
+
+        // Heavy melee charge ramps up to 600 ms and delivers 1.6x Baseball Bat damage (45 * 1.6 = 72).
+        let mut targets = [CombatTarget {
+            id: 901,
+            pos_xz: [0.0, 2.0],
+            radius_m: 1.0,
+            health: 100,
+        }];
+        let (hold1, heavy1) = combat.step_melee_charge(
+            300,
+            true,
+            true,
+            Some(GAMEITEM_BASEBALL_BAT),
+            [0.0, 0.0],
+            0.0,
+            &mut targets,
+        );
+        assert!(!hold1.melee_swung);
+        assert!(!heavy1);
+        assert_eq!(combat.melee_charge_ms, 300);
+        assert!(!combat.is_melee_heavy_charged());
+
+        // Holding past 600 ms clamps cleanly at MELEE_HEAVY_CHARGE_MAX_MS.
+        let (hold2, _) = combat.step_melee_charge(
+            500,
+            true,
+            true,
+            Some(GAMEITEM_BASEBALL_BAT),
+            [0.0, 0.0],
+            0.0,
+            &mut targets,
+        );
+        assert!(!hold2.melee_swung);
+        assert_eq!(combat.melee_charge_ms, MELEE_HEAVY_CHARGE_MAX_MS);
+        assert!(combat.is_melee_heavy_charged());
+        assert!((combat.melee_charge_ratio() - 1.0).abs() < 1e-6);
+
+        // Releasing delivers heavy backswing: 45 * 1.6 = 72 damage (100 -> 28 HP).
+        let (rel_out, was_heavy) = combat.step_melee_charge(
+            16,
+            false,
+            true,
+            Some(GAMEITEM_BASEBALL_BAT),
+            [0.0, 0.0],
+            0.0,
+            &mut targets,
+        );
+        assert!(rel_out.melee_swung);
+        assert!(was_heavy);
+        assert_eq!(rel_out.hit_target_id, Some(901));
+        assert_eq!(targets[0].health, 28);
+        assert_eq!(combat.melee_charge_ms, 0);
+        assert_eq!(combat.active_toast(), Some("TĚŽKÝ ÚDER!"));
     }
 }

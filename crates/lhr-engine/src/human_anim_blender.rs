@@ -50,10 +50,59 @@ pub enum HumanLocomotionKind {
     HitReaction,
     Death,
     MeleeSwing,
+    MeleeBlock,
     Jump,
     Lockpick,
     AlertAim,
     Firing,
+}
+
+/// Alias for [`HumanLocomotionKind`] used by animation intent callers.
+pub type HumanLocomotionIntent = HumanLocomotionKind;
+
+/// Map a hit zone, crouch posture, and hit direction (`from_front`) to an authentic
+/// Mafia 1 `ORIGINAL_ANIMATION_CATALOG` death clip code (`C_human::GetAnimIDForDeath`,
+/// `GAME 0x57a630`).
+///
+/// Produces distinct clips across headshots, front/back chest hits, leg collapses,
+/// and crouched deaths:
+/// - Standing Head: `0x008a` (`smrt stoj hlava zepredu`) / `0x0089` (`smrt stoj hlava zezadu`)
+/// - Standing Body: `0x0086` (`smrt stoj bricho A`) / `0x0083` (`smrt stoj zada A`)
+/// - Standing Legs: `0x006a` (`smrt pad dozadu`) / `0x0070` (`smrt pad dopredu A`)
+/// - Crouched Head: `0x0091` (`smrt drep hlava zepredu`) / `0x0090` (`smrt drep hlava zezadu`)
+/// - Crouched Body: `0x008e` (`smrt drep bricho A`) / `0x008c` (`smrt drep zada A`)
+/// - Crouched Legs: `0x008f` (`smrt drep bricho B`) / `0x008d` (`smrt drep zada B`)
+pub fn death_anim_id_for_hit(
+    hit_zone: crate::combat_gameplay::HitZone,
+    crouching: bool,
+    from_front: bool,
+) -> u32 {
+    use crate::combat_gameplay::HitZone;
+    match (crouching, hit_zone, from_front) {
+        (false, HitZone::Head, true) => 0x008a,
+        (false, HitZone::Head, false) => 0x0089,
+        (false, HitZone::Body, true) => 0x0086,
+        (false, HitZone::Body, false) => 0x0083,
+        (false, HitZone::Legs, true) => 0x006a,
+        (false, HitZone::Legs, false) => 0x0070,
+        (true, HitZone::Head, true) => 0x0091,
+        (true, HitZone::Head, false) => 0x0090,
+        (true, HitZone::Body, true) => 0x008e,
+        (true, HitZone::Body, false) => 0x008c,
+        (true, HitZone::Legs, true) => 0x008f,
+        (true, HitZone::Legs, false) => 0x008d,
+    }
+}
+
+/// Authentic Mafia 1 melee-block (`kryt`) animation filename (`C_human.cpp:2647-2656`)
+/// for an optional retail `tables/predmety.def` `weapon_item_id` (`None` = unarmed).
+pub fn melee_block_clip_name(weapon_item_id: Option<u16>) -> &'static str {
+    match weapon_item_id {
+        Some(crate::combat_gameplay::GAMEITEM_KNIFE) => "boj HPT nuz kryt.i3d",
+        Some(crate::combat_gameplay::GAMEITEM_BASEBALL_BAT)
+        | Some(crate::combat_gameplay::GAMEITEM_CROWBAR) => "boj HPT basb kryt.i3d",
+        _ => "boj HPT box kryt.i3d",
+    }
 }
 
 /// Complete animation selection key combining weapon stance, locomotion kind,
@@ -111,6 +160,8 @@ pub fn catalog_codes_for(key: HumanAnimKey) -> (u32, u32) {
         HumanLocomotionKind::Death => (0x0086, 0x006a),
         // boj basb z LH.i3d / boj box L direct.i3d
         HumanLocomotionKind::MeleeSwing => (0x00a9, 0x00b9),
+        // boj HPT box L direct.i3d / boj HPT basb LH.i3d (catalog fallback for `kryt` guard stance)
+        HumanLocomotionKind::MeleeBlock => (0x00bf, 0x00ae),
         // jump1.i3d / !doskok.i3d
         HumanLocomotionKind::Jump => (0x005f, 0x0067),
         // KradeniAuta01.i3d / breath01a.i3d
@@ -148,6 +199,7 @@ pub fn catalog_codes_for(key: HumanAnimKey) -> (u32, u32) {
                 | HumanLocomotionKind::HitReaction
                 | HumanLocomotionKind::Death
                 | HumanLocomotionKind::MeleeSwing
+                | HumanLocomotionKind::MeleeBlock
                 | HumanLocomotionKind::Jump
                 | HumanLocomotionKind::Lockpick
                 | HumanLocomotionKind::AlertAim
@@ -201,6 +253,7 @@ pub fn nominal_speed_mps(loco: HumanLocomotionKind) -> f32 {
         | HumanLocomotionKind::HitReaction
         | HumanLocomotionKind::Death
         | HumanLocomotionKind::MeleeSwing
+        | HumanLocomotionKind::MeleeBlock
         | HumanLocomotionKind::Jump
         | HumanLocomotionKind::Lockpick
         | HumanLocomotionKind::AlertAim
@@ -557,7 +610,7 @@ mod tests {
         HumanWeaponStance::Rifle,
     ];
 
-    const ALL_LOCOS: [HumanLocomotionKind; 16] = [
+    const ALL_LOCOS: [HumanLocomotionKind; 17] = [
         HumanLocomotionKind::Idle,
         HumanLocomotionKind::Walk,
         HumanLocomotionKind::Run,
@@ -570,6 +623,7 @@ mod tests {
         HumanLocomotionKind::HitReaction,
         HumanLocomotionKind::Death,
         HumanLocomotionKind::MeleeSwing,
+        HumanLocomotionKind::MeleeBlock,
         HumanLocomotionKind::Jump,
         HumanLocomotionKind::Lockpick,
         HumanLocomotionKind::AlertAim,
@@ -698,7 +752,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked_pairs, 128);
+        assert_eq!(checked_pairs, 136);
 
         // Verify authentic Mafia 1 crouch banks (0x2000 unarmed, 0x4000 pistol, 0x8000 SMG)
         // and Jump / Lockpick / AlertAim / Firing action codes.
@@ -1186,5 +1240,94 @@ mod tests {
         assert!(cache.is_empty());
         assert!(arena.get(idle_unarmed).is_err());
         assert!(arena.get(walk_pistol).is_err());
+    }
+
+    #[test]
+    fn death_anim_id_for_hit_returns_12_distinct_authentic_catalog_clips() {
+        use crate::combat_gameplay::HitZone;
+
+        let zones = [HitZone::Head, HitZone::Body, HitZone::Legs];
+        let mut seen = Vec::new();
+        for crouching in [false, true] {
+            for zone in zones {
+                for from_front in [true, false] {
+                    let code = death_anim_id_for_hit(zone, crouching, from_front);
+                    let name = catalog_filename(code).unwrap_or_else(|| {
+                        panic!("death clip 0x{code:04x} missing from ORIGINAL_ANIMATION_CATALOG")
+                    });
+                    let name_str = std::str::from_utf8(name).unwrap();
+                    assert!(
+                        name_str.starts_with("smrt "),
+                        "expected smrt* death clip for ({zone:?}, crouch={crouching}, front={from_front}), got {name_str}"
+                    );
+                    assert!(
+                        !seen.contains(&code),
+                        "duplicate death clip 0x{code:04x} ({name_str}) for ({zone:?}, crouch={crouching}, front={from_front})"
+                    );
+                    seen.push(code);
+                }
+            }
+        }
+        assert_eq!(seen.len(), 12);
+
+        // Spot-check key authentic Mafia 1 directional death mappings.
+        assert_eq!(
+            catalog_filename(death_anim_id_for_hit(HitZone::Head, false, true)),
+            Some(b"smrt stoj hlava zepredu.I3D".as_slice())
+        );
+        assert_eq!(
+            catalog_filename(death_anim_id_for_hit(HitZone::Head, false, false)),
+            Some(b"smrt stoj hlava zezadu.i3d".as_slice())
+        );
+        assert_eq!(
+            catalog_filename(death_anim_id_for_hit(HitZone::Body, false, true)),
+            Some(b"smrt stoj bricho A.i3d".as_slice())
+        );
+        assert_eq!(
+            catalog_filename(death_anim_id_for_hit(HitZone::Body, false, false)),
+            Some(b"smrt stoj zada A.I3D".as_slice())
+        );
+        assert_eq!(
+            catalog_filename(death_anim_id_for_hit(HitZone::Legs, false, true)),
+            Some(b"smrt pad dozadu.I3D".as_slice())
+        );
+        assert_eq!(
+            catalog_filename(death_anim_id_for_hit(HitZone::Head, true, true)),
+            Some(b"smrt drep hlava zepredu.I3D".as_slice())
+        );
+    }
+
+    #[test]
+    fn melee_block_intent_and_kryt_clip_selection() {
+        let intent: HumanLocomotionIntent = HumanLocomotionIntent::MeleeBlock;
+        assert_eq!(intent, HumanLocomotionKind::MeleeBlock);
+        assert!(is_looping(intent));
+        assert_eq!(i3d_anim_op_for(intent), I3DANIMOP_LOOP as i32);
+        assert_eq!(nominal_speed_mps(intent), 0.0);
+
+        let (primary, fallback) =
+            catalog_codes_for(HumanAnimKey::new(HumanWeaponStance::Unarmed, intent));
+        assert_eq!((primary, fallback), (0x00bf, 0x00ae));
+        assert!(catalog_filename(primary).is_some());
+        assert!(catalog_filename(fallback).is_some());
+
+        // Authentic Mafia 1 `kryt` guard clip filenames per melee weapon.
+        assert_eq!(melee_block_clip_name(None), "boj HPT box kryt.i3d");
+        assert_eq!(
+            melee_block_clip_name(Some(crate::combat_gameplay::GAMEITEM_KNUCKLEDUSTER)),
+            "boj HPT box kryt.i3d"
+        );
+        assert_eq!(
+            melee_block_clip_name(Some(crate::combat_gameplay::GAMEITEM_BASEBALL_BAT)),
+            "boj HPT basb kryt.i3d"
+        );
+        assert_eq!(
+            melee_block_clip_name(Some(crate::combat_gameplay::GAMEITEM_CROWBAR)),
+            "boj HPT basb kryt.i3d"
+        );
+        assert_eq!(
+            melee_block_clip_name(Some(crate::combat_gameplay::GAMEITEM_KNIFE)),
+            "boj HPT nuz kryt.i3d"
+        );
     }
 }
