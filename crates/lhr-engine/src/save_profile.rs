@@ -12,6 +12,27 @@ pub const SAVE_PROFILE_VERSION: u32 = 1;
 /// Extended format version supporting `garage_cars` and `unlocked_weapons_mask` (`LHR_SAVE_V2`).
 pub const SAVE_PROFILE_VERSION_V2: u32 = 2;
 pub const ACTIVE_PROFILE_FILE: &str = "active_profile.txt";
+/// Binary save slot index reserved for automatic checkpoint saves (`mafiaNNN.000`).
+pub const AUTOSAVE_SLOT_INDEX: u32 = 0;
+/// Number of manual binary save slots per profile (`Slots 1..=5`, stored as `mafiaNNN.001..005`).
+pub const MANUAL_SAVE_SLOT_COUNT: u32 = 5;
+
+/// Returns `true` for empty, menu-only (`00menu*`), or FMV-only (`fmv*`) scenes
+/// that cannot host a mid-mission gameplay save/restore.
+pub fn is_non_playable_scene(mission_name: &str) -> bool {
+    let trimmed = mission_name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower == "00menu"
+        || lower.starts_with("00menu")
+        || lower == "menu"
+        || lower == "fmv"
+        || lower.starts_with("fmv ")
+        || lower.starts_with("fmv_")
+        || lower.starts_with("fmv-")
+}
 
 const SAVE_HEADER_V1: &str = "LHR_SAVE_V1";
 const SAVE_HEADER_V2: &str = "LHR_SAVE_V2";
@@ -40,6 +61,9 @@ impl GameSaveProfile {
     /// A legacy position has neither a suspended VM nor a race owner.
     pub fn validate_gameplay_restore(&self) -> Result<(), String> {
         let name = self.mission_name.trim();
+        if is_non_playable_scene(name) {
+            return Err(format!("cannot restore non-playable scene '{name}'"));
+        }
         if crate::campaign_missions::script_owns_chapter(name)
             || name.eq_ignore_ascii_case("championship")
         {
@@ -455,6 +479,151 @@ pub fn list_slots(dir: &Path) -> Vec<(u8, Option<GameSaveProfile>)> {
         .collect()
 }
 
+/// Summary metadata for one encrypted binary save slot (`mafia{profile:03}.{slot:03}`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SaveSlotMetadata {
+    pub slot_index: u32,
+    pub is_autosave: bool,
+    pub occupied: bool,
+    pub mission_name: String,
+    pub display_label: String,
+    pub cash_usd: i32,
+    pub health: f32,
+    pub modified_unix_secs: u64,
+}
+
+/// Lists Autosave (`slot_index = 0`) and manual binary save slots (`1..=MANUAL_SAVE_SLOT_COUNT`)
+/// for `profile_idx` under `root_dir`, formatting Czech UI display labels such as
+/// `"Autosave — MISE01 (100 HP)"` or `"Slot 2 — Prázdný"`.
+pub fn list_profile_save_slots(root_dir: &Path, profile_idx: u32) -> Vec<SaveSlotMetadata> {
+    let mut slots = Vec::with_capacity((MANUAL_SAVE_SLOT_COUNT as usize) + 1);
+    for slot_index in AUTOSAVE_SLOT_INDEX..=MANUAL_SAVE_SLOT_COUNT {
+        let is_autosave = slot_index == AUTOSAVE_SLOT_INDEX;
+        let prefix = if is_autosave {
+            "Autosave".to_string()
+        } else {
+            format!("Slot {slot_index}")
+        };
+        let empty = SaveSlotMetadata {
+            slot_index,
+            is_autosave,
+            occupied: false,
+            mission_name: String::new(),
+            display_label: format!("{prefix} — Prázdný"),
+            cash_usd: 0,
+            health: 0.0,
+            modified_unix_secs: 0,
+        };
+        let Ok(path) = crate::binary_savegame::binary_slot_path(root_dir, profile_idx, slot_index)
+        else {
+            slots.push(empty);
+            continue;
+        };
+        let Ok(meta) = fs::metadata(&path) else {
+            slots.push(empty);
+            continue;
+        };
+        if !meta.is_file() {
+            slots.push(empty);
+            continue;
+        }
+        let modified_unix_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        match crate::binary_savegame::load_binary_slot(root_dir, profile_idx, slot_index) {
+            Ok(snapshot) => {
+                let mission_name = snapshot.mission_name.trim().to_string();
+                let health = snapshot.player.health.max(0) as f32;
+                let hp_display = health.round() as i32;
+                let display_label = format!("{prefix} — {mission_name} ({hp_display} HP)");
+                slots.push(SaveSlotMetadata {
+                    slot_index,
+                    is_autosave,
+                    occupied: true,
+                    mission_name,
+                    display_label,
+                    cash_usd: snapshot.cash_usd,
+                    health,
+                    modified_unix_secs,
+                });
+            }
+            Err(_) => {
+                slots.push(SaveSlotMetadata {
+                    display_label: format!("{prefix} — Poškozený"),
+                    modified_unix_secs,
+                    ..empty
+                });
+            }
+        }
+    }
+    slots
+}
+
+/// Deletes the encrypted binary save slot (`mafia{profile:03}.{slot:03}`) and any companion
+/// `.lhrsave` mirror. Returns `Ok(true)` if the slot existed and was deleted, `Ok(false)`
+/// if the slot was already absent, or `Err` on out-of-bounds indices or I/O failures.
+pub fn delete_profile_save_slot(
+    root_dir: &Path,
+    profile_idx: u32,
+    slot_index: u32,
+) -> Result<bool, String> {
+    let path = crate::binary_savegame::binary_slot_path(root_dir, profile_idx, slot_index)?;
+    match fs::remove_file(&path) {
+        Ok(()) => {
+            let mirror = path.with_added_extension("lhrsave");
+            match fs::remove_file(&mirror) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!(
+                        "deleted save slot '{}' but failed to remove mirror '{}': {err}",
+                        path.display(),
+                        mirror.display()
+                    ));
+                }
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!(
+            "failed to delete save slot '{}': {err}",
+            path.display()
+        )),
+    }
+}
+
+/// Saves an encrypted binary snapshot to `mafia{profile_idx:03}.{slot_index:03}` under `root_dir`,
+/// preserving an existing profile header or creating a default profile if absent.
+pub fn save_binary_slot(
+    root_dir: &Path,
+    profile_idx: u32,
+    slot_index: u32,
+    snapshot: &crate::binary_savegame::BinarySaveSnapshot,
+) -> Result<PathBuf, String> {
+    let existing_name = crate::binary_savegame::profile::read_profile_head(root_dir, profile_idx)?
+        .map(|head| head.name_str().to_string())
+        .filter(|name| !name.trim().is_empty());
+    let profile_name = existing_name.as_deref().unwrap_or("Tommy");
+    crate::binary_savegame::save_binary_slot(
+        root_dir,
+        profile_idx,
+        profile_name,
+        slot_index,
+        snapshot,
+    )
+}
+
+/// Loads and decrypts a binary snapshot from `mafia{profile_idx:03}.{slot_index:03}` under `root_dir`.
+pub fn load_binary_slot(
+    root_dir: &Path,
+    profile_idx: u32,
+    slot_index: u32,
+) -> Result<crate::binary_savegame::BinarySaveSnapshot, String> {
+    crate::binary_savegame::load_binary_slot(root_dir, profile_idx, slot_index)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -732,5 +901,145 @@ completed_missions=
         assert_eq!(parsed_v1.version, SAVE_PROFILE_VERSION);
         assert!(parsed_v1.garage_cars.is_empty());
         assert_eq!(parsed_v1.unlocked_weapons_mask, 0);
+    }
+
+    #[test]
+    fn m60a_multi_slot_autosave_list_save_load_and_delete() {
+        use crate::binary_savegame::{
+            BinaryPlayerState, BinarySaveSnapshot, BinaryVmProgramFullState,
+        };
+
+        let dir = unique_test_dir("m60a_browser");
+
+        // 1. Empty profile returns Autosave (0) + manual Slots 1..=5 with Czech labels.
+        let initial = list_profile_save_slots(&dir, 0);
+        assert_eq!(initial.len(), (MANUAL_SAVE_SLOT_COUNT as usize) + 1);
+        assert_eq!(initial[0].slot_index, AUTOSAVE_SLOT_INDEX);
+        assert!(initial[0].is_autosave);
+        assert!(!initial[0].occupied);
+        assert_eq!(initial[0].display_label, "Autosave — Prázdný");
+        for slot in 1..=MANUAL_SAVE_SLOT_COUNT {
+            let meta = &initial[slot as usize];
+            assert_eq!(meta.slot_index, slot);
+            assert!(!meta.is_autosave);
+            assert!(!meta.occupied);
+            assert_eq!(meta.display_label, format!("Slot {slot} — Prázdný"));
+        }
+
+        // 2. Save Autosave (slot 0) and manual slots 2 & 5 with full VM state.
+        let mut auto_snap = BinarySaveSnapshot {
+            mission_name: "MISE01".to_string(),
+            cash_usd: 250,
+            player: BinaryPlayerState {
+                health: 100,
+                max_health: 100,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        auto_snap
+            .extensions
+            .vm_programs_full
+            .push(BinaryVmProgramFullState {
+                kind: 2,
+                owner_name: "script_0".to_string(),
+                pc: 8,
+                ai_priority: 50,
+                ..Default::default()
+            });
+        let auto_path = save_binary_slot(&dir, 0, AUTOSAVE_SLOT_INDEX, &auto_snap).unwrap();
+        assert_eq!(auto_path, dir.join("savegame").join("mafia000.000"));
+        assert_eq!(
+            load_binary_slot(&dir, 0, AUTOSAVE_SLOT_INDEX).unwrap(),
+            auto_snap
+        );
+
+        let slot2_snap = BinarySaveSnapshot {
+            mission_name: "MISE04-MOTEL".to_string(),
+            cash_usd: 1_200,
+            player: BinaryPlayerState {
+                health: 64,
+                max_health: 100,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        save_binary_slot(&dir, 0, 2, &slot2_snap).unwrap();
+
+        let slot5_snap = BinarySaveSnapshot {
+            mission_name: "freeride".to_string(),
+            cash_usd: 9_500,
+            player: BinaryPlayerState {
+                health: 88,
+                max_health: 100,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        save_binary_slot(&dir, 0, MANUAL_SAVE_SLOT_COUNT, &slot5_snap).unwrap();
+
+        let listed = list_profile_save_slots(&dir, 0);
+        assert!(listed[0].occupied);
+        assert!(listed[0].is_autosave);
+        assert_eq!(listed[0].mission_name, "MISE01");
+        assert_eq!(listed[0].display_label, "Autosave — MISE01 (100 HP)");
+        assert_eq!(listed[0].cash_usd, 250);
+        assert_eq!(listed[0].health, 100.0);
+        assert!(listed[0].modified_unix_secs > 0);
+
+        assert!(!listed[1].occupied);
+        assert_eq!(listed[1].display_label, "Slot 1 — Prázdný");
+
+        assert!(listed[2].occupied);
+        assert!(!listed[2].is_autosave);
+        assert_eq!(listed[2].mission_name, "MISE04-MOTEL");
+        assert_eq!(listed[2].display_label, "Slot 2 — MISE04-MOTEL (64 HP)");
+        assert_eq!(listed[2].cash_usd, 1_200);
+        assert_eq!(listed[2].health, 64.0);
+
+        assert!(listed[5].occupied);
+        assert_eq!(listed[5].display_label, "Slot 5 — freeride (88 HP)");
+        assert_eq!(load_binary_slot(&dir, 0, 5).unwrap(), slot5_snap);
+
+        // 3. Deleting an occupied slot removes it and returns Ok(true); deleting an empty slot returns Ok(false).
+        assert!(delete_profile_save_slot(&dir, 0, 2).unwrap());
+        assert!(!delete_profile_save_slot(&dir, 0, 2).unwrap());
+        assert!(!delete_profile_save_slot(&dir, 0, 3).unwrap());
+        assert!(delete_profile_save_slot(&dir, 999, 0).is_err());
+
+        let after_delete = list_profile_save_slots(&dir, 0);
+        assert!(!after_delete[2].occupied);
+        assert_eq!(after_delete[2].display_label, "Slot 2 — Prázdný");
+        assert!(after_delete[0].occupied);
+        assert!(after_delete[5].occupied);
+
+        // 4. Corrupted slot file is reported gracefully without panicking and can be deleted.
+        let corrupt_path = crate::binary_savegame::binary_slot_path(&dir, 0, 4).unwrap();
+        fs::write(&corrupt_path, b"corrupt_bytes").unwrap();
+        let with_corrupt = list_profile_save_slots(&dir, 0);
+        assert!(!with_corrupt[4].occupied);
+        assert_eq!(with_corrupt[4].display_label, "Slot 4 — Poškozený");
+        assert!(delete_profile_save_slot(&dir, 0, 4).unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m60a_validate_gameplay_restore_rejects_menu_and_fmv_scenes() {
+        for bad in ["", "   ", "00menu", "00MENU_CZ", "menu", "fmv", "fmv konec"] {
+            assert!(is_non_playable_scene(bad), "expected '{bad}' non-playable");
+            let mut p = sample_profile(1);
+            p.mission_name = bad.to_string();
+            assert!(p.validate_gameplay_restore().is_err());
+        }
+        for playable in ["MISE01", "mise02a-taxi", "freeride", "EXTREME", "TUTORIAL"] {
+            assert!(
+                !is_non_playable_scene(playable),
+                "expected '{playable}' playable"
+            );
+        }
+        let mut free = sample_profile(1);
+        free.mission_name = "freeride".to_string();
+        assert!(free.validate_gameplay_restore().is_ok());
     }
 }

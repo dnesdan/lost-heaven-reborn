@@ -3748,6 +3748,31 @@ pub enum SetEventOutcome {
     Started,
     Busy,
 }
+
+const FULL_VM_MAX_GOSUB_DEPTH: usize = 64;
+const FULL_VM_MAX_FLOATS: usize = 1024;
+const FULL_VM_MAX_REG_REFS: usize = 64;
+
+/// Full live `C_program` VM execution snapshot (`VMS2`), storing execution
+/// cursors, timers, block/priority flags, `gosub_stack`, float registers, and
+/// stably-named actor/frame registers that survive scene reloads.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FullVmProgramSnapshot {
+    pub pc: u32,
+    pub elapsed: u32,
+    pub command_time: u32,
+    pub event_time: u32,
+    pub event_command_time: u32,
+    pub continuation: bool,
+    pub in_block: bool,
+    pub block_mode: u8,
+    pub ai_priority: u8,
+    pub gosub_stack: Vec<u32>,
+    pub floats: Vec<f32>,
+    pub actor_reg_names: Vec<Option<String>>,
+    pub frame_reg_names: Vec<Option<String>>,
+}
+
 impl CProgram {
     pub fn runtime(&self) -> Option<&ProgramRuntime> {
         self.runtime.as_ref()
@@ -3819,6 +3844,280 @@ impl CProgram {
                 }
             }
         }
+        true
+    }
+
+    /// Capture full live VM execution state (`VMS2`) for a `Ready` program,
+    /// translating volatile `ActorReferenceId` / `FrameReferenceId` registers
+    /// into stable names via caller-provided resolvers so saves survive reloads.
+    pub fn capture_full_vm_state<FA, FF>(
+        &self,
+        mut resolve_actor_name: FA,
+        mut resolve_frame_name: FF,
+    ) -> Option<FullVmProgramSnapshot>
+    where
+        FA: FnMut(ActorReferenceId) -> Option<String>,
+        FF: FnMut(FrameReferenceId) -> Option<String>,
+    {
+        let rt = self.runtime.as_ref()?;
+        if rt.stage != RuntimeStage::Ready {
+            return None;
+        }
+        let budget = f32::from_bits(rt.fields.command_budget_bits);
+        let ai_priority = if budget.is_finite() {
+            ((1.0 - budget.clamp(0.0, 1.0)) * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as u8
+        } else {
+            50
+        };
+        let block_mode = match rt.fields.flags.block_mode {
+            BLOCK_MODE_UP => BLOCK_MODE_UP,
+            BLOCK_MODE_DOWN => BLOCK_MODE_DOWN,
+            _ => BLOCK_MODE_NONE,
+        };
+        let gosub_stack = rt
+            .fields
+            .gosub_stack
+            .iter()
+            .copied()
+            .take(FULL_VM_MAX_GOSUB_DEPTH)
+            .collect();
+        let floats = rt
+            .fields
+            .floats
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .take(FULL_VM_MAX_FLOATS)
+            .map(|&v| if v.is_finite() { v } else { 0.0 })
+            .collect();
+        let actor_reg_names = rt
+            .fields
+            .actors
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .take(FULL_VM_MAX_REG_REFS)
+            .map(|slot| match slot {
+                RuntimeReferenceSlot::Reference(id) => resolve_actor_name(*id),
+                RuntimeReferenceSlot::Empty | RuntimeReferenceSlot::Uninitialized => None,
+            })
+            .collect();
+        let frame_reg_names = rt
+            .fields
+            .frames
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .take(FULL_VM_MAX_REG_REFS)
+            .map(|slot| match slot {
+                RuntimeReferenceSlot::Reference(id) => resolve_frame_name(*id),
+                RuntimeReferenceSlot::Empty | RuntimeReferenceSlot::Uninitialized => None,
+            })
+            .collect();
+        Some(FullVmProgramSnapshot {
+            pc: rt.fields.program_counter(),
+            elapsed: rt.fields.elapsed,
+            command_time: rt.fields.command_time,
+            event_time: rt.fields.event_time,
+            event_command_time: rt.fields.event_command_time,
+            continuation: rt.fields.continuation(),
+            in_block: rt.fields.flags.in_block,
+            block_mode,
+            ai_priority,
+            gosub_stack,
+            floats,
+            actor_reg_names,
+            frame_reg_names,
+        })
+    }
+
+    /// Restore full live VM execution state (`VMS2`) onto a `Ready` program,
+    /// clamping instruction indices to valid bounds, validating and zero-padding
+    /// float banks, and re-resolving stable actor/frame names to live IDs.
+    pub fn restore_full_vm_state<FA, FF>(
+        &mut self,
+        snapshot: &FullVmProgramSnapshot,
+        mut resolve_actor_by_name: FA,
+        mut resolve_frame_by_name: FF,
+    ) -> bool
+    where
+        FA: FnMut(&str) -> Option<ActorReferenceId>,
+        FF: FnMut(&str) -> Option<FrameReferenceId>,
+    {
+        let Some(rt) = self.runtime.as_mut() else {
+            return false;
+        };
+        if rt.stage != RuntimeStage::Ready {
+            return false;
+        }
+        let count = rt.instructions.active().len();
+        if count == 0 {
+            return false;
+        }
+        let max_pc = (count - 1) as u32;
+        let clamped_pc = snapshot.pc.min(max_pc);
+        rt.fields.scheduler.program_counter = clamped_pc;
+        rt.fields.last_pc = clamped_pc;
+        rt.fields.elapsed = snapshot.elapsed;
+        rt.fields.command_time = snapshot.command_time;
+        rt.fields.event_time = snapshot.event_time;
+        rt.fields.event_command_time = snapshot.event_command_time;
+        rt.fields.scheduler.continuation = u8::from(snapshot.continuation);
+        rt.fields.flags.in_block = snapshot.in_block;
+        rt.fields.flags.block_mode = match snapshot.block_mode {
+            BLOCK_MODE_UP => BLOCK_MODE_UP,
+            BLOCK_MODE_DOWN => BLOCK_MODE_DOWN,
+            _ => BLOCK_MODE_NONE,
+        };
+        rt.fields.flags.stop_at_return = false;
+        let clamped_priority = snapshot.ai_priority.min(100);
+        let budget = (100.0 - f32::from(clamped_priority)) * 0.01;
+        rt.fields.command_budget_bits = budget.to_bits();
+
+        rt.fields.gosub_stack.clear();
+        for &ret_pc in snapshot
+            .gosub_stack
+            .iter()
+            .take(FULL_VM_MAX_GOSUB_DEPTH.min(MAX_GOSUB_DEPTH))
+        {
+            rt.fields.gosub_stack.push(ret_pc.min(max_pc));
+        }
+
+        let bounded_floats_len = snapshot.floats.len().min(FULL_VM_MAX_FLOATS);
+        if let Some(bank) = rt.fields.floats.as_mut() {
+            if bounded_floats_len <= bank.len() {
+                bank.fill(0.0);
+                for (dst, &src) in bank
+                    .iter_mut()
+                    .zip(snapshot.floats.iter().take(bounded_floats_len))
+                {
+                    if src.is_finite() {
+                        *dst = src;
+                    }
+                }
+            } else {
+                let mut resized = vec![0.0f32; bounded_floats_len].into_boxed_slice();
+                for (dst, &src) in resized
+                    .iter_mut()
+                    .zip(snapshot.floats.iter().take(bounded_floats_len))
+                {
+                    if src.is_finite() {
+                        *dst = src;
+                    }
+                }
+                rt.fields.float_count = resized.len() as u32;
+                rt.fields.floats = Some(resized);
+            }
+        } else if bounded_floats_len > 0 {
+            let mut allocated = vec![0.0f32; bounded_floats_len].into_boxed_slice();
+            for (dst, &src) in allocated
+                .iter_mut()
+                .zip(snapshot.floats.iter().take(bounded_floats_len))
+            {
+                if src.is_finite() {
+                    *dst = src;
+                }
+            }
+            rt.fields.float_count = allocated.len() as u32;
+            rt.fields.floats = Some(allocated);
+        }
+
+        let bounded_actors_len = snapshot.actor_reg_names.len().min(FULL_VM_MAX_REG_REFS);
+        if let Some(bank) = rt.fields.actors.as_mut() {
+            if bounded_actors_len <= bank.len() {
+                bank.fill(RuntimeReferenceSlot::Empty);
+                for (dst, opt_name) in bank
+                    .iter_mut()
+                    .zip(snapshot.actor_reg_names.iter().take(bounded_actors_len))
+                {
+                    if let Some(name) = opt_name.as_deref() {
+                        if let Some(id) = resolve_actor_by_name(name) {
+                            *dst = RuntimeReferenceSlot::Reference(id);
+                        }
+                    }
+                }
+            } else {
+                let mut resized =
+                    vec![RuntimeReferenceSlot::Empty; bounded_actors_len].into_boxed_slice();
+                for (dst, opt_name) in resized
+                    .iter_mut()
+                    .zip(snapshot.actor_reg_names.iter().take(bounded_actors_len))
+                {
+                    if let Some(name) = opt_name.as_deref() {
+                        if let Some(id) = resolve_actor_by_name(name) {
+                            *dst = RuntimeReferenceSlot::Reference(id);
+                        }
+                    }
+                }
+                rt.fields.actor_count = resized.len() as u32;
+                rt.fields.actors = Some(resized);
+            }
+        } else if bounded_actors_len > 0 {
+            let mut allocated =
+                vec![RuntimeReferenceSlot::Empty; bounded_actors_len].into_boxed_slice();
+            for (dst, opt_name) in allocated
+                .iter_mut()
+                .zip(snapshot.actor_reg_names.iter().take(bounded_actors_len))
+            {
+                if let Some(name) = opt_name.as_deref() {
+                    if let Some(id) = resolve_actor_by_name(name) {
+                        *dst = RuntimeReferenceSlot::Reference(id);
+                    }
+                }
+            }
+            rt.fields.actor_count = allocated.len() as u32;
+            rt.fields.actors = Some(allocated);
+        }
+
+        let bounded_frames_len = snapshot.frame_reg_names.len().min(FULL_VM_MAX_REG_REFS);
+        if let Some(bank) = rt.fields.frames.as_mut() {
+            if bounded_frames_len <= bank.len() {
+                bank.fill(RuntimeReferenceSlot::Empty);
+                for (dst, opt_name) in bank
+                    .iter_mut()
+                    .zip(snapshot.frame_reg_names.iter().take(bounded_frames_len))
+                {
+                    if let Some(name) = opt_name.as_deref() {
+                        if let Some(id) = resolve_frame_by_name(name) {
+                            *dst = RuntimeReferenceSlot::Reference(id);
+                        }
+                    }
+                }
+            } else {
+                let mut resized =
+                    vec![RuntimeReferenceSlot::Empty; bounded_frames_len].into_boxed_slice();
+                for (dst, opt_name) in resized
+                    .iter_mut()
+                    .zip(snapshot.frame_reg_names.iter().take(bounded_frames_len))
+                {
+                    if let Some(name) = opt_name.as_deref() {
+                        if let Some(id) = resolve_frame_by_name(name) {
+                            *dst = RuntimeReferenceSlot::Reference(id);
+                        }
+                    }
+                }
+                rt.fields.frame_count = resized.len() as u32;
+                rt.fields.frames = Some(resized);
+            }
+        } else if bounded_frames_len > 0 {
+            let mut allocated =
+                vec![RuntimeReferenceSlot::Empty; bounded_frames_len].into_boxed_slice();
+            for (dst, opt_name) in allocated
+                .iter_mut()
+                .zip(snapshot.frame_reg_names.iter().take(bounded_frames_len))
+            {
+                if let Some(name) = opt_name.as_deref() {
+                    if let Some(id) = resolve_frame_by_name(name) {
+                        *dst = RuntimeReferenceSlot::Reference(id);
+                    }
+                }
+            }
+            rt.fields.frame_count = allocated.len() as u32;
+            rt.fields.frames = Some(allocated);
+        }
+
         true
     }
 
@@ -10070,6 +10369,175 @@ mod review_b_tests {
         assert_eq!(fields.event_command_time, 0);
         assert_eq!(fields.event_time, 0);
         assert_eq!(fields.floats.as_deref().unwrap(), &[1.5, 0.0, 0.0, 0.0]);
+        p.discard_runtime_host().unwrap();
+    }
+
+    #[test]
+    fn m60a_full_vm_state_capture_and_restore_survives_volatile_id_rebind() {
+        let mut backend = TestBackend::default();
+        let source = b"dim_flt 4\ndim_act 3\ndim_frm 2\nlet flt[0] = 1.0\nlet flt[1] = 2.0\nend";
+        let mut p1 = build_program(source, &mut backend);
+        assert_eq!(p1.init_fresh_runtime(&mut backend).unwrap().errors, 0);
+
+        let old_paulie = ActorReferenceId::from_existing(101);
+        let old_salieri = ActorReferenceId::from_existing(102);
+        let old_door = FrameReferenceId::from_existing(201);
+
+        {
+            let fields = &mut p1.runtime.as_mut().unwrap().fields;
+            fields.scheduler.program_counter = 4;
+            fields.elapsed = 12_345;
+            fields.command_time = 678;
+            fields.event_time = 910;
+            fields.event_command_time = 1112;
+            fields.scheduler.continuation = 1;
+            fields.flags.in_block = true;
+            fields.flags.block_mode = BLOCK_MODE_DOWN;
+            fields.command_budget_bits = ((100.0 - 75.0_f32) * 0.01).to_bits();
+            fields.gosub_stack = vec![2, 5];
+            fields.float_count = 4;
+            fields.floats = Some(vec![1.25, -3.5, 0.0, 42.0].into_boxed_slice());
+            fields.actor_count = 3;
+            fields.actors = Some(
+                vec![
+                    RuntimeReferenceSlot::Reference(old_paulie),
+                    RuntimeReferenceSlot::Empty,
+                    RuntimeReferenceSlot::Reference(old_salieri),
+                ]
+                .into_boxed_slice(),
+            );
+            fields.frame_count = 2;
+            fields.frames = Some(
+                vec![
+                    RuntimeReferenceSlot::Empty,
+                    RuntimeReferenceSlot::Reference(old_door),
+                ]
+                .into_boxed_slice(),
+            );
+        }
+
+        let snap = p1
+            .capture_full_vm_state(
+                |id| {
+                    if id == old_paulie {
+                        Some("paulie".to_string())
+                    } else if id == old_salieri {
+                        Some("salieri".to_string())
+                    } else {
+                        None
+                    }
+                },
+                |id| (id == old_door).then(|| "bar_door01".to_string()),
+            )
+            .expect("Ready program should capture full VM snapshot");
+
+        assert_eq!(snap.pc, 4);
+        assert_eq!(snap.elapsed, 12_345);
+        assert_eq!(snap.command_time, 678);
+        assert_eq!(snap.event_time, 910);
+        assert_eq!(snap.event_command_time, 1112);
+        assert!(snap.continuation);
+        assert!(snap.in_block);
+        assert_eq!(snap.block_mode, BLOCK_MODE_DOWN);
+        assert_eq!(snap.ai_priority, 75);
+        assert_eq!(snap.gosub_stack, vec![2, 5]);
+        assert_eq!(snap.floats, vec![1.25, -3.5, 0.0, 42.0]);
+        assert_eq!(
+            snap.actor_reg_names,
+            vec![
+                Some("paulie".to_string()),
+                None,
+                Some("salieri".to_string()),
+            ]
+        );
+        assert_eq!(
+            snap.frame_reg_names,
+            vec![None, Some("bar_door01".to_string())]
+        );
+
+        // Restore onto a freshly compiled program (no DIM_* executed yet) with brand-new IDs.
+        let mut p2 = build_program(source, &mut backend);
+        assert_eq!(p2.init_fresh_runtime(&mut backend).unwrap().errors, 0);
+        let new_paulie = ActorReferenceId::from_existing(9001);
+        let new_salieri = ActorReferenceId::from_existing(9002);
+        let new_door = FrameReferenceId::from_existing(8001);
+
+        assert!(p2.restore_full_vm_state(
+            &snap,
+            |name| match name {
+                "paulie" => Some(new_paulie),
+                "salieri" => Some(new_salieri),
+                _ => None,
+            },
+            |name| (name == "bar_door01").then_some(new_door),
+        ));
+
+        let f2 = &p2.runtime().unwrap().fields;
+        assert_eq!(f2.program_counter(), 4);
+        assert_eq!(f2.elapsed, 12_345);
+        assert_eq!(f2.command_time, 678);
+        assert_eq!(f2.event_time, 910);
+        assert_eq!(f2.event_command_time, 1112);
+        assert!(f2.continuation());
+        assert!(f2.flags.in_block);
+        assert_eq!(f2.flags.block_mode, BLOCK_MODE_DOWN);
+        assert!((f2.ai_priority() - 0.25).abs() < 1e-6);
+        assert_eq!(f2.gosub_stack, vec![2, 5]);
+        assert_eq!(f2.float_count, 4);
+        assert_eq!(f2.floats.as_deref().unwrap(), &[1.25, -3.5, 0.0, 42.0]);
+        assert_eq!(f2.actor_count, 3);
+        assert_eq!(f2.get_actor_reg(0), Some(new_paulie));
+        assert_eq!(f2.get_actor_reg(1), None);
+        assert_eq!(f2.get_actor_reg(2), Some(new_salieri));
+        assert_eq!(f2.frame_count, 2);
+        assert_eq!(f2.get_frame_reg(0), None);
+        assert_eq!(f2.get_frame_reg(1), Some(new_door));
+
+        p1.discard_runtime_host().unwrap();
+        p2.discard_runtime_host().unwrap();
+    }
+
+    #[test]
+    fn m60a_full_vm_state_restore_clamps_bounds_sanitizes_floats_and_zero_pads() {
+        let mut backend = TestBackend::default();
+        let source = b"dim_flt 4\nlet flt[0] = 1.0\nend";
+        let mut p = build_program(source, &mut backend);
+        // Program without runtime rejects capture & restore.
+        assert!(p.capture_full_vm_state(|_| None, |_| None).is_none());
+        assert!(!p.restore_full_vm_state(&FullVmProgramSnapshot::default(), |_| None, |_| None));
+
+        assert_eq!(p.init_fresh_runtime(&mut backend).unwrap().errors, 0);
+        {
+            let fields = &mut p.runtime.as_mut().unwrap().fields;
+            fields.float_count = 4;
+            fields.floats = Some(vec![9.0, 8.0, 7.0, 6.0].into_boxed_slice());
+        }
+
+        let max_pc = (p.runtime().unwrap().instructions.active().len() - 1) as u32;
+        let snap = FullVmProgramSnapshot {
+            pc: 9999,
+            elapsed: 50,
+            command_time: 10,
+            event_time: 20,
+            event_command_time: 30,
+            continuation: false,
+            in_block: true,
+            block_mode: 99,
+            ai_priority: 250,
+            gosub_stack: vec![0, 5000, max_pc],
+            floats: vec![2.5, f32::NAN, f32::INFINITY],
+            actor_reg_names: vec![Some("missing_actor".to_string())],
+            frame_reg_names: vec![Some("missing_frame".to_string())],
+        };
+        assert!(p.restore_full_vm_state(&snap, |_| None, |_| None));
+        let fields = &p.runtime().unwrap().fields;
+        assert_eq!(fields.program_counter(), max_pc);
+        assert_eq!(fields.gosub_stack, vec![0, max_pc, max_pc]);
+        assert_eq!(fields.flags.block_mode, BLOCK_MODE_NONE);
+        assert_eq!(fields.ai_priority(), 0.0);
+        assert_eq!(fields.floats.as_deref().unwrap(), &[2.5, 0.0, 0.0, 0.0]);
+        assert_eq!(fields.get_actor_reg(0), None);
+        assert_eq!(fields.get_frame_reg(0), None);
         p.discard_runtime_host().unwrap();
     }
 

@@ -363,7 +363,7 @@ pub type HudState = LiveHudTelemetry;
 pub type HudTelemetry = LiveHudTelemetry;
 
 /// Live per-frame gameplay HUD telemetry snapshot.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct LiveHudTelemetry {
     /// Current player health (`0..=100`).
     pub health: i32,
@@ -460,6 +460,11 @@ pub struct LiveHudTelemetry {
     pub cutscene_fade_alpha: f32,
     /// Full-screen cutscene fade overlay RGB color (`0x00RRGGBB` / `0xAARRGGBB`).
     pub cutscene_fade_color: u32,
+    /// Full-screen `.rep` cutscene overlay texture (`S_cutscene_overlay_key::texture`).
+    pub cutscene_overlay_texture: Option<Arc<lhr_assets::Texture>>,
+    /// When `true` (`OVERLAYF_OPAQUE`), renders `cutscene_overlay_texture` at full
+    /// opacity beneath the fade tint; when `false`, modulates it by `cutscene_fade_alpha`.
+    pub cutscene_overlay_opaque: bool,
     /// Atmospheric rain streak intensity (`0.0..=1.0`, rendered when `> 0.01`).
     pub rain_intensity: f32,
     /// Vehicle exhaust smoke wisp alpha (`0.0..=1.0`, rendered when `in_car && > 0.01`).
@@ -538,6 +543,183 @@ impl LiveHudTelemetry {
     }
 }
 
+fn opt_asset_texture_eq(
+    a: Option<&Arc<lhr_assets::Texture>>,
+    b: Option<&Arc<lhr_assets::Texture>>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            Arc::ptr_eq(x, y) || (x.width == y.width && x.height == y.height && x.rgba == y.rgba)
+        }
+        _ => false,
+    }
+}
+
+impl PartialEq for LiveHudTelemetry {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            health,
+            max_health,
+            in_car,
+            passenger,
+            speed_kmh,
+            speedometer_mph,
+            car_gear,
+            car_rpm_norm,
+            player_pos,
+            player_yaw_rad,
+            radar_cars,
+            traffic_blips,
+            subtitle_text,
+            objective_text,
+            mission_label,
+            camera_mode_label,
+            fps_or_tick,
+            police_alert,
+            police_progress,
+            weapon_label,
+            weapon_ammo,
+            weapon_holstered,
+            headlights_on,
+            is_night_mission,
+            speed_limiter_on,
+            mission_banner,
+            objective_distance_m,
+            pause_menu,
+            options_menu,
+            scene_selector,
+            full_map_open,
+            car_health,
+            car_damage_bar,
+            car_fuel,
+            cash_usd,
+            muzzle_flash_alpha,
+            damage_flash_alpha,
+            reloading,
+            game_over,
+            campaign_failed,
+            mission_failure_text,
+            status_toast,
+            cutscene_letterbox,
+            cutscene_fade_alpha,
+            cutscene_fade_color,
+            cutscene_overlay_texture,
+            cutscene_overlay_opaque,
+            rain_intensity,
+            exhaust_smoke_alpha,
+            particle_tick,
+            crosshair_spread,
+            crosshair_hit_flash,
+            engine_smoke_alpha,
+            ballistics_fx,
+            thrown_projectiles,
+            fire_zones,
+            explosions,
+            blood_splash_alpha,
+            hostile_blips,
+            medkit_blip,
+            interaction_prompt,
+            lockpick_progress,
+            crouching,
+            in_tram,
+            chapter_banner,
+            suppress_2d_world_fx,
+            carcyclopedia,
+            credits_screen,
+            police_tier,
+            police_prompt,
+            arrest_progress,
+            busted,
+            championship_hud,
+            race_route,
+            vehicle_fire_warning_ms,
+            sniper_scope_active,
+            city_service_prompt,
+        } = self;
+        *health == other.health
+            && *max_health == other.max_health
+            && *in_car == other.in_car
+            && *passenger == other.passenger
+            && *speed_kmh == other.speed_kmh
+            && *speedometer_mph == other.speedometer_mph
+            && *car_gear == other.car_gear
+            && *car_rpm_norm == other.car_rpm_norm
+            && *player_pos == other.player_pos
+            && *player_yaw_rad == other.player_yaw_rad
+            && *radar_cars == other.radar_cars
+            && *traffic_blips == other.traffic_blips
+            && *subtitle_text == other.subtitle_text
+            && *objective_text == other.objective_text
+            && *mission_label == other.mission_label
+            && *camera_mode_label == other.camera_mode_label
+            && *fps_or_tick == other.fps_or_tick
+            && *police_alert == other.police_alert
+            && *police_progress == other.police_progress
+            && *weapon_label == other.weapon_label
+            && *weapon_ammo == other.weapon_ammo
+            && *weapon_holstered == other.weapon_holstered
+            && *headlights_on == other.headlights_on
+            && *is_night_mission == other.is_night_mission
+            && *speed_limiter_on == other.speed_limiter_on
+            && *mission_banner == other.mission_banner
+            && *objective_distance_m == other.objective_distance_m
+            && *pause_menu == other.pause_menu
+            && *options_menu == other.options_menu
+            && *scene_selector == other.scene_selector
+            && *full_map_open == other.full_map_open
+            && *car_health == other.car_health
+            && *car_damage_bar == other.car_damage_bar
+            && *car_fuel == other.car_fuel
+            && *cash_usd == other.cash_usd
+            && *muzzle_flash_alpha == other.muzzle_flash_alpha
+            && *damage_flash_alpha == other.damage_flash_alpha
+            && *reloading == other.reloading
+            && *game_over == other.game_over
+            && *campaign_failed == other.campaign_failed
+            && *mission_failure_text == other.mission_failure_text
+            && *status_toast == other.status_toast
+            && *cutscene_letterbox == other.cutscene_letterbox
+            && *cutscene_fade_alpha == other.cutscene_fade_alpha
+            && *cutscene_fade_color == other.cutscene_fade_color
+            && opt_asset_texture_eq(
+                cutscene_overlay_texture.as_ref(),
+                other.cutscene_overlay_texture.as_ref(),
+            )
+            && *cutscene_overlay_opaque == other.cutscene_overlay_opaque
+            && *rain_intensity == other.rain_intensity
+            && *exhaust_smoke_alpha == other.exhaust_smoke_alpha
+            && *particle_tick == other.particle_tick
+            && *crosshair_spread == other.crosshair_spread
+            && *crosshair_hit_flash == other.crosshair_hit_flash
+            && *engine_smoke_alpha == other.engine_smoke_alpha
+            && *ballistics_fx == other.ballistics_fx
+            && *thrown_projectiles == other.thrown_projectiles
+            && *fire_zones == other.fire_zones
+            && *explosions == other.explosions
+            && *blood_splash_alpha == other.blood_splash_alpha
+            && *hostile_blips == other.hostile_blips
+            && *medkit_blip == other.medkit_blip
+            && *interaction_prompt == other.interaction_prompt
+            && *lockpick_progress == other.lockpick_progress
+            && *crouching == other.crouching
+            && *in_tram == other.in_tram
+            && *chapter_banner == other.chapter_banner
+            && *suppress_2d_world_fx == other.suppress_2d_world_fx
+            && *carcyclopedia == other.carcyclopedia
+            && *credits_screen == other.credits_screen
+            && *police_tier == other.police_tier
+            && *police_prompt == other.police_prompt
+            && *arrest_progress == other.arrest_progress
+            && *busted == other.busted
+            && *championship_hud == other.championship_hud
+            && *race_route == other.race_route
+            && *vehicle_fire_warning_ms == other.vehicle_fire_warning_ms
+            && *sniper_scope_active == other.sniper_scope_active
+            && *city_service_prompt == other.city_service_prompt
+    }
+}
+
 impl Default for LiveHudTelemetry {
     fn default() -> Self {
         Self {
@@ -586,6 +768,8 @@ impl Default for LiveHudTelemetry {
             cutscene_letterbox: false,
             cutscene_fade_alpha: 0.0,
             cutscene_fade_color: 0,
+            cutscene_overlay_texture: None,
+            cutscene_overlay_opaque: false,
             rain_intensity: 0.0,
             exhaust_smoke_alpha: 0.0,
             particle_tick: 0,
@@ -1639,6 +1823,8 @@ pub fn telemetry_from_session_with_text(
         cutscene_letterbox,
         cutscene_fade_alpha,
         cutscene_fade_color,
+        cutscene_overlay_texture: None,
+        cutscene_overlay_opaque: cutscene_host.overlay_is_opaque(),
         rain_intensity: sanitize_unit(tick_state.weather_particles.rain_intensity),
         exhaust_smoke_alpha: 0.0,
         particle_tick: 0,
@@ -2973,6 +3159,37 @@ pub fn hud_overlay_fingerprint(
     h.write_bool(telemetry.cutscene_letterbox);
     h.write_quantized_f32(sanitize_unit(telemetry.cutscene_fade_alpha), 255.0);
     h.write_u32(telemetry.cutscene_fade_color);
+    h.write_bool(telemetry.cutscene_overlay_opaque);
+    match telemetry.cutscene_overlay_texture.as_ref() {
+        Some(tex) => {
+            h.write_u64(1);
+            h.write_u32(tex.width);
+            h.write_u32(tex.height);
+            let bytes = tex.rgba.as_slice();
+            h.write_u64(bytes.len() as u64);
+            if bytes.len() <= 16_384 {
+                let (chunks, rem) = bytes.as_chunks::<8>();
+                for &chunk in chunks {
+                    h.write_u64(u64::from_le_bytes(chunk));
+                }
+                if !rem.is_empty() {
+                    let mut tail = [0u8; 8];
+                    tail[..rem.len()].copy_from_slice(rem);
+                    h.write_u64(u64::from_le_bytes(tail));
+                }
+            } else {
+                // Deterministic strided content hash for large fullscreen textures.
+                let samples = 512usize;
+                let max_off = bytes.len() - 8;
+                for i in 0..samples {
+                    let off = (i * max_off) / (samples - 1);
+                    let word = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+                    h.write_u64(word);
+                }
+            }
+        }
+        None => h.write_u64(0),
+    }
 
     let rain = sanitize_unit(telemetry.rain_intensity);
     h.write_quantized_f32(if rain > 0.01 { rain } else { 0.0 }, 200.0);
@@ -6279,26 +6496,117 @@ fn subtitle_bar_geometry(
     })
 }
 
+fn blit_cutscene_overlay_texture(
+    canvas: &mut Canvas<'_>,
+    tex: &lhr_assets::Texture,
+    alpha_scale: f32,
+    force_opaque: bool,
+) {
+    if canvas.width <= 0 || canvas.height <= 0 || tex.width == 0 || tex.height == 0 {
+        return;
+    }
+    let Some(required) = (tex.width as usize)
+        .checked_mul(tex.height as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return;
+    };
+    if tex.rgba.len() < required {
+        return;
+    }
+    let scale = if force_opaque {
+        1.0
+    } else {
+        sanitize_unit(alpha_scale)
+    };
+    if scale <= 0.004 {
+        return;
+    }
+
+    let dw = canvas.width;
+    let dh = canvas.height;
+    let sw = tex.width as usize;
+    let sh = tex.height as usize;
+    let inv_dw = 1.0 / (dw as f32);
+    let inv_dh = 1.0 / (dh as f32);
+    let max_sx = (sw - 1) as f32;
+    let max_sy = (sh - 1) as f32;
+
+    for py in 0..dh {
+        let v = ((py as f32 + 0.5) * inv_dh * (sh as f32) - 0.5).clamp(0.0, max_sy);
+        let y0 = (v.floor() as usize).min(sh - 1);
+        let y1 = (y0 + 1).min(sh - 1);
+        let fy = v - (y0 as f32);
+        let row0 = y0 * sw;
+        let row1 = y1 * sw;
+        for px in 0..dw {
+            let u = ((px as f32 + 0.5) * inv_dw * (sw as f32) - 0.5).clamp(0.0, max_sx);
+            let x0 = (u.floor() as usize).min(sw - 1);
+            let x1 = (x0 + 1).min(sw - 1);
+            let fx = u - (x0 as f32);
+
+            let i00 = (row0 + x0) * 4;
+            let i10 = (row0 + x1) * 4;
+            let i01 = (row1 + x0) * 4;
+            let i11 = (row1 + x1) * 4;
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+
+            let sample = |ch: usize| -> u8 {
+                let val = f32::from(tex.rgba[i00 + ch]) * w00
+                    + f32::from(tex.rgba[i10 + ch]) * w10
+                    + f32::from(tex.rgba[i01 + ch]) * w01
+                    + f32::from(tex.rgba[i11 + ch]) * w11;
+                val.round().clamp(0.0, 255.0) as u8
+            };
+            let r = sample(0);
+            let g = sample(1);
+            let b = sample(2);
+            let a = if force_opaque { 255 } else { sample(3) };
+            canvas.blend_pixel(px, py, [r, g, b, a], scale);
+        }
+    }
+}
+
 fn draw_cutscene_fade_overlay(canvas: &mut Canvas<'_>, telemetry: &LiveHudTelemetry) {
     let alpha = sanitize_unit(telemetry.cutscene_fade_alpha);
-    if alpha <= 0.004 {
+    let draw_solid_fade = |canvas: &mut Canvas<'_>, alpha: f32| {
+        if alpha <= 0.004 {
+            return;
+        }
+        let color = telemetry.cutscene_fade_color;
+        let r = ((color >> 16) & 0xff) as u8;
+        let g = ((color >> 8) & 0xff) as u8;
+        let b = (color & 0xff) as u8;
+        let a = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+        if a == 0 {
+            return;
+        }
+        canvas.fill_rect(
+            0.0,
+            0.0,
+            canvas.width as f32,
+            canvas.height as f32,
+            [r, g, b, a],
+        );
+    };
+
+    if let Some(tex) = telemetry.cutscene_overlay_texture.as_deref() {
+        // mafia-re game/ui/g_indicators.cpp:1895-1988 (`DrawAll`):
+        // opaque mode blits the fullscreen overlay texture at 100% opacity beneath
+        // any fade tint; translucent mode modulates the overlay texture by fade alpha.
+        if telemetry.cutscene_overlay_opaque {
+            blit_cutscene_overlay_texture(canvas, tex, 1.0, true);
+            draw_solid_fade(canvas, alpha);
+        } else {
+            blit_cutscene_overlay_texture(canvas, tex, alpha, false);
+        }
         return;
     }
-    let color = telemetry.cutscene_fade_color;
-    let r = ((color >> 16) & 0xff) as u8;
-    let g = ((color >> 8) & 0xff) as u8;
-    let b = (color & 0xff) as u8;
-    let a = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
-    if a == 0 {
-        return;
-    }
-    canvas.fill_rect(
-        0.0,
-        0.0,
-        canvas.width as f32,
-        canvas.height as f32,
-        [r, g, b, a],
-    );
+
+    draw_solid_fade(canvas, alpha);
 }
 
 fn draw_cutscene_letterbox(
@@ -13497,6 +13805,8 @@ mod tests {
             cutscene_letterbox: false,
             cutscene_fade_alpha: 0.0,
             cutscene_fade_color: 0,
+            cutscene_overlay_texture: None,
+            cutscene_overlay_opaque: false,
             rain_intensity: 0.0,
             exhaust_smoke_alpha: 0.0,
             particle_tick: 0,
@@ -18279,5 +18589,100 @@ mod tests {
         assert_eq!(scratch.len(), 160 * 120 * 4);
         assert_eq!(scratch.as_ptr(), initial_ptr);
         assert_eq!(scratch.capacity(), initial_cap);
+    }
+
+    #[test]
+    fn cutscene_textured_overlay_renders_translucent_and_opaque_and_updates_fingerprint() {
+        let solid_tex = |rgba: [u8; 4]| {
+            Arc::new(lhr_assets::Texture {
+                width: 4,
+                height: 4,
+                rgba: rgba.into_iter().cycle().take(4 * 4 * 4).collect(),
+            })
+        };
+        let crimson = solid_tex([200, 40, 20, 255]);
+        let cobalt = solid_tex([30, 80, 220, 255]);
+        let vp = [64, 48];
+        let center_px = |buf: &[u8]| {
+            let idx = ((24 * 64 + 32) * 4) as usize;
+            [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
+        };
+
+        // 1. Fingerprint sensitivity to presence, pixel content, and opaque mode.
+        let base = LiveHudTelemetry {
+            cutscene_letterbox: true,
+            cutscene_fade_alpha: 0.5,
+            ..LiveHudTelemetry::default()
+        };
+        let fp_none = hud_overlay_fingerprint(vp, &base, false);
+
+        let mut translucent = base.clone();
+        translucent.cutscene_overlay_texture = Some(crimson.clone());
+        translucent.cutscene_overlay_opaque = false;
+        let fp_crimson_trans = hud_overlay_fingerprint(vp, &translucent, false);
+        assert_ne!(
+            fp_none, fp_crimson_trans,
+            "binding an overlay texture must change hud_overlay_fingerprint"
+        );
+
+        let mut cobalt_trans = translucent.clone();
+        cobalt_trans.cutscene_overlay_texture = Some(cobalt.clone());
+        let fp_cobalt_trans = hud_overlay_fingerprint(vp, &cobalt_trans, false);
+        assert_ne!(
+            fp_crimson_trans, fp_cobalt_trans,
+            "different overlay texture pixels with identical dimensions must change fingerprint"
+        );
+
+        let mut opaque = translucent.clone();
+        opaque.cutscene_overlay_opaque = true;
+        let fp_crimson_opaque = hud_overlay_fingerprint(vp, &opaque, false);
+        assert_ne!(
+            fp_crimson_trans, fp_crimson_opaque,
+            "toggling cutscene_overlay_opaque must change fingerprint"
+        );
+
+        // Structural PartialEq compares overlay texture pixels cleanly.
+        let crimson_copy = solid_tex([200, 40, 20, 255]);
+        let mut translucent_copy = translucent.clone();
+        translucent_copy.cutscene_overlay_texture = Some(crimson_copy);
+        assert_eq!(translucent, translucent_copy);
+        assert_ne!(translucent, cobalt_trans);
+
+        // 2. Translucent mode: alpha == 0 leaves middle transparent; alpha == 0.5 modulates alpha.
+        let mut trans_zero = translucent.clone();
+        trans_zero.cutscene_fade_alpha = 0.0;
+        let tex_zero = build_hud_overlay_texture(64, 48, &trans_zero);
+        assert_eq!(center_px(&tex_zero.rgba), [0, 0, 0, 0]);
+
+        let tex_half = build_hud_overlay_texture(64, 48, &translucent);
+        let px_half = center_px(&tex_half.rgba);
+        assert_eq!(px_half[0], 200);
+        assert_eq!(px_half[1], 40);
+        assert_eq!(px_half[2], 20);
+        assert!(
+            (px_half[3] as i32 - 128).abs() <= 2,
+            "expected ~50% modulated alpha in translucent mode, got {:?}",
+            px_half
+        );
+
+        // 3. Opaque mode: alpha == 0 blits texture at full opacity; fade > 0 tints over it.
+        let mut opaque_clear = opaque.clone();
+        opaque_clear.cutscene_fade_alpha = 0.0;
+        let tex_opaque_clear = build_hud_overlay_texture(64, 48, &opaque_clear);
+        assert_eq!(center_px(&tex_opaque_clear.rgba), [200, 40, 20, 255]);
+
+        let mut opaque_dim = opaque.clone();
+        opaque_dim.cutscene_fade_alpha = 0.5;
+        opaque_dim.cutscene_fade_color = 0x0000_0000;
+        let tex_opaque_dim = build_hud_overlay_texture(64, 48, &opaque_dim);
+        let px_dim = center_px(&tex_opaque_dim.rgba);
+        assert!(
+            (px_dim[0] as i32 - 100).abs() <= 2
+                && (px_dim[1] as i32 - 20).abs() <= 2
+                && (px_dim[2] as i32 - 10).abs() <= 2
+                && px_dim[3] == 255,
+            "expected 50% black fade tint over opaque crimson texture, got {:?}",
+            px_dim
+        );
     }
 }

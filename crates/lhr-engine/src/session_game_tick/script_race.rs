@@ -164,11 +164,33 @@ impl MissionLoadSession {
         let Some(settings) = saved else {
             let circuit = snapshot.restores_championship()
                 || AutodromRaceState::is_circuit_mission(&snapshot.mission_name);
-            if !gt.can_save_without_vm()
-                || (!gt.active_mission_name.is_empty()
-                    && circuit != AutodromRaceState::is_circuit_mission(&gt.active_mission_name))
-            {
+            if gt.story_race() {
                 return Err("save does not match the running mission owner".into());
+            }
+            if !gt.can_save_without_vm() {
+                let same_mission = !gt.active_mission_name.is_empty()
+                    && gt
+                        .active_mission_name
+                        .trim()
+                        .eq_ignore_ascii_case(snapshot.mission_name.trim());
+                if !snapshot.has_vm_or_world_state() || !same_mission {
+                    return Err("save does not match the running mission owner".into());
+                }
+                return Ok(None);
+            }
+            if !gt.active_mission_name.is_empty() {
+                if circuit != AutodromRaceState::is_circuit_mission(&gt.active_mission_name) {
+                    return Err("save does not match the running mission owner".into());
+                }
+                if crate::campaign_missions::script_owns_chapter(&snapshot.mission_name)
+                    && !circuit
+                    && !gt
+                        .active_mission_name
+                        .trim()
+                        .eq_ignore_ascii_case(snapshot.mission_name.trim())
+                {
+                    return Err("save does not match the running mission owner".into());
+                }
             }
             return Ok(None);
         };

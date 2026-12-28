@@ -3020,6 +3020,7 @@ enum MenuShellPhase {
     PlayingFmv { video: String },
     Credits,
     ProfileSelect,
+    LoadGameBrowser,
     LiveGameplay { mission: String },
 }
 
@@ -3134,6 +3135,7 @@ fn resolve_menu_shell_transition(
             MenuShellInput::ShortcutKey(KeyCode::Escape | KeyCode::Enter | KeyCode::NumpadEnter),
         )
         | (MenuShellPhase::ProfileSelect, MenuShellInput::ShortcutKey(KeyCode::Escape))
+        | (MenuShellPhase::LoadGameBrowser, MenuShellInput::ShortcutKey(KeyCode::Escape))
         | (MenuShellPhase::LiveGameplay { .. }, MenuShellInput::GameplayEscape) => {
             MenuShellTransition::ReturnToMainMenu
         }
@@ -3331,6 +3333,155 @@ fn handle_scene_selector_key(
 fn cycle_freeride_preset(index: &mut usize) -> (&'static str, &'static str) {
     *index = (*index + 1) % FREERIDE_PRESETS.len();
     FREERIDE_PRESETS[*index]
+}
+
+/// Interactive Czech Main Menu Load Game Slot Browser (`Autosave` + `Slot 1..=5`)
+/// backed by live metadata from `save_profile::list_profile_save_slots`.
+#[derive(Clone, Debug)]
+struct LoadGameBrowserState {
+    profile_idx: u32,
+    profile_name: String,
+    slots: Vec<lhr_engine::save_profile::SaveSlotMetadata>,
+    selected_index: usize,
+    status_message: Option<String>,
+}
+
+impl LoadGameBrowserState {
+    fn open(save_dir: &std::path::Path, profile_idx: u32, profile_name: String) -> Self {
+        let slots = lhr_engine::save_profile::list_profile_save_slots(save_dir, profile_idx);
+        let selected_index = slots.iter().position(|meta| meta.occupied).unwrap_or(0);
+        Self {
+            profile_idx,
+            profile_name,
+            slots,
+            selected_index,
+            status_message: None,
+        }
+    }
+
+    fn refresh(&mut self, save_dir: &std::path::Path) {
+        self.slots = lhr_engine::save_profile::list_profile_save_slots(save_dir, self.profile_idx);
+        let total = self.slots.len() + 1;
+        if self.selected_index >= total {
+            self.selected_index = total.saturating_sub(1);
+        }
+    }
+
+    fn to_overlay(&self) -> lhr_engine::session_hud_overlay::PauseMenuOverlay {
+        let mut items: Vec<String> = self
+            .slots
+            .iter()
+            .map(|meta| {
+                if meta.occupied && meta.cash_usd > 0 {
+                    format!("{} | ${}", meta.display_label, meta.cash_usd)
+                } else {
+                    meta.display_label.clone()
+                }
+            })
+            .collect();
+        items.push("Zpět".to_string());
+        let footer_hint = if let Some(msg) = &self.status_message {
+            format!("{msg}  |  Šipky: Výběr  |  Enter: Načíst  |  Del: Smazat  |  Esc: Zpět")
+        } else {
+            "Šipky / WASD: Výběr  |  Enter: Načíst  |  Del: Smazat  |  Esc: Zpět".to_string()
+        };
+        lhr_engine::session_hud_overlay::PauseMenuOverlay {
+            title: format!("NAHRÁT HRU — {}", self.profile_name),
+            selected_index: self.selected_index.min(items.len().saturating_sub(1)),
+            items,
+            footer_hint,
+        }
+    }
+}
+
+/// Outcome of feeding a key press into [`LoadGameBrowserState`].
+#[derive(Clone, Debug, PartialEq)]
+enum LoadGameBrowserKeyOutcome {
+    RefreshOverlay,
+    LoadSnapshot {
+        slot_index: u32,
+        snapshot: Box<lhr_engine::binary_savegame::BinarySaveSnapshot>,
+    },
+    CloseToMainMenu,
+}
+
+fn handle_load_game_browser_key(
+    state: &mut LoadGameBrowserState,
+    save_dir: &std::path::Path,
+    code: KeyCode,
+) -> LoadGameBrowserKeyOutcome {
+    let total = state.slots.len() + 1;
+    match code {
+        KeyCode::Escape => LoadGameBrowserKeyOutcome::CloseToMainMenu,
+        KeyCode::ArrowUp | KeyCode::KeyW => {
+            state.selected_index = (state.selected_index + total - 1) % total;
+            state.status_message = None;
+            LoadGameBrowserKeyOutcome::RefreshOverlay
+        }
+        KeyCode::ArrowDown | KeyCode::KeyS => {
+            state.selected_index = (state.selected_index + 1) % total;
+            state.status_message = None;
+            LoadGameBrowserKeyOutcome::RefreshOverlay
+        }
+        KeyCode::Delete | KeyCode::Backspace => {
+            if let Some(meta) = state.slots.get(state.selected_index) {
+                let slot_index = meta.slot_index;
+                match lhr_engine::save_profile::delete_profile_save_slot(
+                    save_dir,
+                    state.profile_idx,
+                    slot_index,
+                ) {
+                    Ok(true) => {
+                        state.refresh(save_dir);
+                        state.status_message = Some(
+                            if slot_index == lhr_engine::save_profile::AUTOSAVE_SLOT_INDEX {
+                                "Autosave smazán".to_string()
+                            } else {
+                                format!("Slot {slot_index} smazán")
+                            },
+                        );
+                    }
+                    Ok(false) => {
+                        state.status_message = Some("Pozice je již prázdná".to_string());
+                    }
+                    Err(err) => {
+                        state.status_message = Some(format!("Chyba mazání: {err}"));
+                    }
+                }
+            }
+            LoadGameBrowserKeyOutcome::RefreshOverlay
+        }
+        KeyCode::Enter | KeyCode::NumpadEnter => {
+            let Some(meta) = state.slots.get(state.selected_index) else {
+                return LoadGameBrowserKeyOutcome::CloseToMainMenu;
+            };
+            let slot_index = meta.slot_index;
+            if !meta.occupied {
+                state.status_message = Some("Vybraná pozice je prázdná".to_string());
+                return LoadGameBrowserKeyOutcome::RefreshOverlay;
+            }
+            match lhr_engine::save_profile::load_binary_slot(
+                save_dir,
+                state.profile_idx,
+                slot_index,
+            )
+            .and_then(|snapshot| {
+                snapshot.validate_gameplay_restore()?;
+                Ok(snapshot)
+            }) {
+                Ok(snapshot) => LoadGameBrowserKeyOutcome::LoadSnapshot {
+                    slot_index,
+                    snapshot: Box::new(snapshot),
+                },
+                Err(error) => {
+                    eprintln!("Nepodařilo se načíst uloženou hru (slot {slot_index}): {error}");
+                    state.status_message = Some("Chyba načtení uložené pozice".to_string());
+                    LoadGameBrowserKeyOutcome::RefreshOverlay
+                }
+            }
+        }
+        _ => LoadGameBrowserKeyOutcome::RefreshOverlay,
+    }
 }
 
 fn build_options_menu_overlay(
@@ -4307,6 +4458,7 @@ struct MainShellApp {
     options_selected_index: usize,
     credits_screen: Option<CreditsScreenState>,
     profile_select: Option<ProfileSelectState>,
+    load_game_browser: Option<LoadGameBrowserState>,
     active_profile_number: u32,
     active_profile_name: String,
     freeride_preset_index: usize,
@@ -4407,6 +4559,7 @@ impl MainShellApp {
             options_selected_index: 0,
             credits_screen: None,
             profile_select: None,
+            load_game_browser: None,
             active_profile_number,
             active_profile_name,
             freeride_preset_index,
@@ -4438,6 +4591,9 @@ impl MainShellApp {
     }
 
     fn menu_camera_selection_index(&self) -> usize {
+        if self.load_game_browser.is_some() {
+            return 1;
+        }
         if self.scene_selector_open {
             return 4;
         }
@@ -4532,6 +4688,8 @@ impl MainShellApp {
             MenuShellPhase::Credits
         } else if self.profile_select.is_some() {
             MenuShellPhase::ProfileSelect
+        } else if self.load_game_browser.is_some() {
+            MenuShellPhase::LoadGameBrowser
         } else {
             MenuShellPhase::MainMenu
         }
@@ -4542,6 +4700,7 @@ impl MainShellApp {
             && !self.options_open
             && self.credits_screen.is_none()
             && self.profile_select.is_none()
+            && self.load_game_browser.is_none()
         {
             return self.app.refresh_menu();
         }
@@ -4557,6 +4716,11 @@ impl MainShellApp {
                         .as_ref()
                         .map(ProfileSelectState::to_overlay)
                         .or_else(|| {
+                            self.load_game_browser
+                                .as_ref()
+                                .map(LoadGameBrowserState::to_overlay)
+                        })
+                        .or_else(|| {
                             self.options_open.then(|| {
                                 build_options_menu_overlay(
                                     &self.options,
@@ -4569,6 +4733,7 @@ impl MainShellApp {
                 },
                 scene_selector: (self.credits_screen.is_none()
                     && self.profile_select.is_none()
+                    && self.load_game_browser.is_none()
                     && !self.options_open
                     && self.scene_selector_open)
                     .then(|| build_scene_selector_overlay(self.scene_selector_index)),
@@ -4655,12 +4820,13 @@ impl MainShellApp {
                 self.start_live_gameplay(event_loop, launch);
             }
             MenuShellTransition::LoadSavedGame => {
-                self.load_saved_game_slot_1(event_loop);
+                self.open_load_game_browser(event_loop);
             }
             MenuShellTransition::OpenOptions => {
                 self.scene_selector_open = false;
                 self.credits_screen = None;
                 self.profile_select = None;
+                self.load_game_browser = None;
                 self.options_open = true;
                 self.options_selected_index = 0;
                 if let Err(error) = self.refresh_menu_overlay() {
@@ -4674,6 +4840,7 @@ impl MainShellApp {
                 self.scene_selector_open = false;
                 self.options_open = false;
                 self.profile_select = None;
+                self.load_game_browser = None;
                 let cached_inst = self
                     .cached_installation
                     .clone()
@@ -4695,6 +4862,7 @@ impl MainShellApp {
                 self.scene_selector_open = false;
                 self.options_open = false;
                 self.credits_screen = None;
+                self.load_game_browser = None;
                 let save_dir = lhr_engine::save_profile::default_save_dir();
                 let mut selector =
                     ProfileSelectState::open(&save_dir, self.app.options.root.as_deref());
@@ -4734,6 +4902,7 @@ impl MainShellApp {
                 } else {
                     self.credits_screen = None;
                     self.profile_select = None;
+                    self.load_game_browser = None;
                     self.options_open = false;
                     self.scene_selector_open = false;
                     if let Err(error) = self.refresh_menu_overlay() {
@@ -4747,118 +4916,29 @@ impl MainShellApp {
         }
     }
 
-    fn load_saved_game_slot_1(&mut self, event_loop: &ActiveEventLoop) {
-        use lhr_engine::binary_savegame::{
-            binary_slot_path,
-            gameplay::{load_slot_one, GameplaySave},
-            load_binary_slot,
-        };
+    fn open_load_game_browser(&mut self, event_loop: &ActiveEventLoop) {
+        self.scene_selector_open = false;
+        self.options_open = false;
+        self.credits_screen = None;
+        self.profile_select = None;
         let save_dir = lhr_engine::save_profile::default_save_dir();
-
-        // Pick the most recently modified available binary save slot among Slots 1..=3
-        // (native indices 0..=2), falling back to Slot 1 (including legacy text mirror).
-        let mut best_slot: Option<(u32, std::time::SystemTime)> = None;
-        for slot_idx in 0u32..3 {
-            if let Ok(path) = binary_slot_path(&save_dir, self.active_profile_number, slot_idx) {
-                if path.is_file() {
-                    let modified = std::fs::metadata(&path)
-                        .ok()
-                        .and_then(|meta| meta.modified().ok())
-                        .unwrap_or(std::time::UNIX_EPOCH);
-                    if best_slot.is_none_or(|(_, prev)| modified > prev) {
-                        best_slot = Some((slot_idx, modified));
-                    }
-                }
-            }
-        }
-
-        if let Some((slot_idx, _)) = best_slot {
-            if slot_idx > 0 {
-                match load_binary_slot(&save_dir, self.active_profile_number, slot_idx).and_then(
-                    |snapshot| {
-                        snapshot.validate_gameplay_restore()?;
-                        Ok(snapshot)
-                    },
-                ) {
-                    Ok(snapshot) => {
-                        println!(
-                            "Loaded binary savegame slot {} (profile {}): mission='{}' hp={}/{} cash=${} police_tier={}",
-                            slot_idx,
-                            self.active_profile_number,
-                            snapshot.mission_name,
-                            snapshot.player.health,
-                            snapshot.player.max_health,
-                            snapshot.cash_usd,
-                            snapshot.police_tier,
-                        );
-                        let launch = if snapshot.restores_championship() {
-                            MenuGameplayLaunch::RacingChampionship
-                        } else {
-                            MenuGameplayLaunch::CustomMission(snapshot.mission_name.clone())
-                        };
-                        self.start_live_gameplay_with_state(
-                            event_loop,
-                            launch,
-                            Some(snapshot),
-                            None,
-                        );
-                        return;
-                    }
-                    Err(error) => {
-                        eprintln!(
-                            "Nepodařilo se načíst uloženou hru ze Slotu {}: {error}; zkouším Slot 1",
-                            slot_idx + 1
-                        );
-                    }
-                }
-            }
-        }
-
-        match load_slot_one(
+        let browser = LoadGameBrowserState::open(
             &save_dir,
             self.active_profile_number,
-            &self.active_profile_name,
-        ) {
-            Ok(Some(GameplaySave::Binary(snapshot))) => {
-                println!(
-                    "Loaded binary savegame slot 0 (profile {}): mission='{}' hp={}/{} cash=${} police_tier={}",
-                    self.active_profile_number,
-                    snapshot.mission_name,
-                    snapshot.player.health,
-                    snapshot.player.max_health,
-                    snapshot.cash_usd,
-                    snapshot.police_tier,
-                );
-                let launch = if snapshot.restores_championship() {
-                    MenuGameplayLaunch::RacingChampionship
-                } else {
-                    MenuGameplayLaunch::CustomMission(snapshot.mission_name.clone())
-                };
-                self.start_live_gameplay_with_state(event_loop, launch, Some(*snapshot), None);
-            }
-            Ok(Some(GameplaySave::Text(profile))) => {
-                println!("Loaded saved profile: {}", profile.summary_label());
-                self.start_live_gameplay(
-                    event_loop,
-                    MenuGameplayLaunch::CustomMission(profile.mission_name.clone()),
-                );
-                if let Some(controller) = self.state.active_mut() {
-                    if let Err(error) = controller.apply_saved_profile(&profile) {
-                        eprintln!("Nepodařilo se obnovit uloženou hru: {error}");
-                    }
-                }
-            }
-            Ok(None) => {
-                println!(
-                    "Žádná uložená hra ve Slotech 1–3 ({}) — zůstávám v hlavním menu",
-                    save_dir.display()
-                );
-            }
-            Err(error) => {
-                eprintln!(
-                    "Nepodařilo se načíst uloženou hru ze Slotu 1: {error}; zůstávám v hlavním menu"
-                );
-            }
+            self.active_profile_name.clone(),
+        );
+        let occupied_count = browser.slots.iter().filter(|s| s.occupied).count();
+        println!(
+            "Opening Load Game Slot Browser for '{}' ({occupied_count}/{} slots occupied)",
+            browser.profile_name,
+            browser.slots.len()
+        );
+        self.load_game_browser = Some(browser);
+        if let Err(error) = self.refresh_menu_overlay() {
+            self.app.fail(event_loop, &error);
+        }
+        if let Some(window) = self.app.window.as_ref() {
+            window.request_redraw();
         }
     }
 
@@ -4945,6 +5025,7 @@ impl MainShellApp {
                 self.active_launch = Some(launch);
                 self.scene_selector_open = false;
                 self.options_open = false;
+                self.load_game_browser = None;
                 self.app.keys.clear();
                 self.app.menu_shift = false;
                 self.app.pointer.leave();
@@ -5054,6 +5135,43 @@ impl MainShellApp {
             None,
             incoming,
         );
+    }
+
+    fn transition_to_saved_mission(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        mission_name: String,
+        snapshot: lhr_engine::binary_savegame::BinarySaveSnapshot,
+    ) {
+        match self
+            .state
+            .teardown_to_menu(live_gameplay_host::LiveGameplaySessionController::shutdown)
+        {
+            Ok(Some(report)) => {
+                self.record_teardown_report("load_saved_mission", &report);
+                println!(
+                    "Cross-mission save load from '{}' (ticks={}, zero_leaks={}, owned_counts={:?}) -> reloading '{}'",
+                    report.mission,
+                    report.ticks_executed,
+                    report.zero_leaks,
+                    report.owned_counts_after_disposal,
+                    mission_name,
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.record_teardown_error("load_saved_mission", &error);
+                self.app.fail(event_loop, &error);
+                return;
+            }
+        }
+        self.active_launch = None;
+        let launch = if snapshot.restores_championship() {
+            MenuGameplayLaunch::RacingChampionship
+        } else {
+            MenuGameplayLaunch::CustomMission(mission_name)
+        };
+        self.start_live_gameplay_with_state(event_loop, launch, Some(snapshot), None);
     }
 
     fn return_to_main_menu(&mut self, event_loop: &ActiveEventLoop) {
@@ -5268,6 +5386,16 @@ impl ApplicationHandler for MainShellApp {
                                 next_scene,
                             )) => {
                                 self.transition_to_next_mission(event_loop, next_scene);
+                            }
+                            Some(live_gameplay_host::InteractiveExitReason::LoadSavedMission {
+                                mission_name,
+                                snapshot,
+                            }) => {
+                                self.transition_to_saved_mission(
+                                    event_loop,
+                                    mission_name,
+                                    *snapshot,
+                                );
                             }
                             Some(live_gameplay_host::PauseMenuAction::Resume) | None => {}
                         }
@@ -5547,6 +5675,75 @@ impl ApplicationHandler for MainShellApp {
                                         );
                                     }
                                     ProfileSelectKeyOutcome::CloseToMainMenu => {
+                                        self.dispatch_menu_transition(
+                                            event_loop,
+                                            MenuShellTransition::ReturnToMainMenu,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+            if let Some(browser) = self.load_game_browser.as_mut() {
+                if let WindowEvent::KeyboardInput {
+                    event: key_event,
+                    is_synthetic,
+                    ..
+                } = &event
+                {
+                    if key_event.state == ElementState::Pressed && !*is_synthetic {
+                        if let PhysicalKey::Code(code) = key_event.physical_key {
+                            let allow_repeat = matches!(
+                                code,
+                                KeyCode::ArrowUp
+                                    | KeyCode::ArrowDown
+                                    | KeyCode::KeyW
+                                    | KeyCode::KeyS
+                            );
+                            if !key_event.repeat || allow_repeat {
+                                let save_dir = lhr_engine::save_profile::default_save_dir();
+                                match handle_load_game_browser_key(browser, &save_dir, code) {
+                                    LoadGameBrowserKeyOutcome::RefreshOverlay => {
+                                        if let Err(error) = self.refresh_menu_overlay() {
+                                            self.app.fail(event_loop, &error);
+                                        }
+                                        if let Some(window) = self.app.window.as_ref() {
+                                            window.request_redraw();
+                                        }
+                                    }
+                                    LoadGameBrowserKeyOutcome::LoadSnapshot {
+                                        slot_index,
+                                        snapshot,
+                                    } => {
+                                        println!(
+                                            "Loaded binary savegame slot {} (profile {}): mission='{}' hp={}/{} cash=${} police_tier={}",
+                                            slot_index,
+                                            self.active_profile_number,
+                                            snapshot.mission_name,
+                                            snapshot.player.health,
+                                            snapshot.player.max_health,
+                                            snapshot.cash_usd,
+                                            snapshot.police_tier,
+                                        );
+                                        self.load_game_browser = None;
+                                        let launch = if snapshot.restores_championship() {
+                                            MenuGameplayLaunch::RacingChampionship
+                                        } else {
+                                            MenuGameplayLaunch::CustomMission(
+                                                snapshot.mission_name.clone(),
+                                            )
+                                        };
+                                        self.start_live_gameplay_with_state(
+                                            event_loop,
+                                            launch,
+                                            Some(*snapshot),
+                                            None,
+                                        );
+                                    }
+                                    LoadGameBrowserKeyOutcome::CloseToMainMenu => {
                                         self.dispatch_menu_transition(
                                             event_loop,
                                             MenuShellTransition::ReturnToMainMenu,
@@ -9105,5 +9302,131 @@ mod menu_live_gameplay_state_machine_tests {
             resolve_menu_shell_transition(&phase, MenuShellInput::ShortcutKey(KeyCode::Digit1)),
             MenuShellTransition::NoOp
         );
+    }
+
+    #[test]
+    fn m60c_main_menu_load_game_browser_navigation_delete_and_load_transitions() {
+        use lhr_engine::binary_savegame::{
+            BinaryDoorState, BinarySaveSnapshot, BinaryVmProgramFullState, BinaryWorldActorState,
+        };
+        use lhr_engine::save_profile::{
+            save_binary_slot, AUTOSAVE_SLOT_INDEX, MANUAL_SAVE_SLOT_COUNT,
+        };
+
+        let dir =
+            std::env::temp_dir().join(format!("lhr-m60c-main-load-browser-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_vm_save = |mission: &str, hp: i32, cash: i32| {
+            let mut snap = BinarySaveSnapshot {
+                mission_name: mission.to_string(),
+                cash_usd: cash,
+                ..Default::default()
+            };
+            snap.player.health = hp;
+            snap.player.max_health = 100;
+            snap.extensions
+                .vm_programs_full
+                .push(BinaryVmProgramFullState {
+                    kind: 2,
+                    owner_name: "main_vm".to_string(),
+                    owner_id: 0,
+                    pc: 11,
+                    ai_priority: 50,
+                    ..Default::default()
+                });
+            snap.extensions.world_state = Some(BinaryWorldActorState {
+                doors: vec![BinaryDoorState {
+                    frame_name: "salieri_door".to_string(),
+                    open: true,
+                    locked: false,
+                    usable: true,
+                    angle: 1.0,
+                }],
+                ..Default::default()
+            });
+            snap
+        };
+
+        let auto_snap = make_vm_save("MISE01", 95, 200);
+        let slot2_snap = make_vm_save("mise04-mesto", 72, 850);
+        save_binary_slot(&dir, 0, AUTOSAVE_SLOT_INDEX, &auto_snap).unwrap();
+        save_binary_slot(&dir, 0, 2, &slot2_snap).unwrap();
+
+        // Escape from MenuShellPhase::LoadGameBrowser returns to MainMenu.
+        assert_eq!(
+            resolve_menu_shell_transition(
+                &MenuShellPhase::LoadGameBrowser,
+                MenuShellInput::ShortcutKey(KeyCode::Escape)
+            ),
+            MenuShellTransition::ReturnToMainMenu
+        );
+
+        let mut browser = LoadGameBrowserState::open(&dir, 0, "Tommy".to_string());
+        assert_eq!(browser.slots.len(), (MANUAL_SAVE_SLOT_COUNT as usize) + 1);
+        assert_eq!(browser.selected_index, 0); // first occupied slot = Autosave (slot 0)
+        let overlay = browser.to_overlay();
+        assert_eq!(overlay.items.len(), (MANUAL_SAVE_SLOT_COUNT as usize) + 2);
+        assert!(overlay.items[0].contains("Autosave"));
+        assert!(overlay.items[0].contains("MISE01"));
+        assert!(overlay.items[1].contains("Prázdný"));
+        assert!(overlay.items[2].contains("mise04-mesto"));
+        assert!(overlay.items[2].contains("$850"));
+        assert_eq!(overlay.items.last().map(String::as_str), Some("Zpět"));
+
+        // ArrowDown -> Slot 1 (empty); Enter stays in browser with empty-slot status.
+        assert_eq!(
+            handle_load_game_browser_key(&mut browser, &dir, KeyCode::ArrowDown),
+            LoadGameBrowserKeyOutcome::RefreshOverlay
+        );
+        assert_eq!(browser.selected_index, 1);
+        assert_eq!(
+            handle_load_game_browser_key(&mut browser, &dir, KeyCode::Enter),
+            LoadGameBrowserKeyOutcome::RefreshOverlay
+        );
+        assert_eq!(
+            browser.status_message.as_deref(),
+            Some("Vybraná pozice je prázdná")
+        );
+
+        // KeyS -> Slot 2 (occupied); Enter loads full VMS2+WRL1 snapshot!
+        assert_eq!(
+            handle_load_game_browser_key(&mut browser, &dir, KeyCode::KeyS),
+            LoadGameBrowserKeyOutcome::RefreshOverlay
+        );
+        assert_eq!(browser.selected_index, 2);
+        assert_eq!(
+            handle_load_game_browser_key(&mut browser, &dir, KeyCode::Enter),
+            LoadGameBrowserKeyOutcome::LoadSnapshot {
+                slot_index: 2,
+                snapshot: Box::new(slot2_snap),
+            }
+        );
+
+        // Navigate back up to Autosave (slot 0) and press Delete -> removes slot 0 from disk!
+        handle_load_game_browser_key(&mut browser, &dir, KeyCode::ArrowUp);
+        handle_load_game_browser_key(&mut browser, &dir, KeyCode::KeyW);
+        assert_eq!(browser.selected_index, 0);
+        assert_eq!(
+            handle_load_game_browser_key(&mut browser, &dir, KeyCode::Delete),
+            LoadGameBrowserKeyOutcome::RefreshOverlay
+        );
+        assert!(!browser.slots[0].occupied);
+        assert!(browser.slots[0].display_label.contains("Prázdný"));
+
+        // ArrowUp wraps to "Zpět"; Enter closes to Main Menu.
+        handle_load_game_browser_key(&mut browser, &dir, KeyCode::ArrowUp);
+        assert_eq!(browser.selected_index, browser.slots.len());
+        assert_eq!(
+            handle_load_game_browser_key(&mut browser, &dir, KeyCode::Enter),
+            LoadGameBrowserKeyOutcome::CloseToMainMenu
+        );
+        assert_eq!(
+            handle_load_game_browser_key(&mut browser, &dir, KeyCode::Escape),
+            LoadGameBrowserKeyOutcome::CloseToMainMenu
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

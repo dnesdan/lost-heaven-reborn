@@ -52,76 +52,80 @@ impl ActiveSpeech {
 /// Backwards-compatible single-speaker helpers (`primary`, `as_ref`, `is_some`,
 /// `is_none`, `primary_clock`) operate on the newest/primary active speaker.
 #[derive(Clone, Debug, Default, PartialEq)]
-#[allow(dead_code)]
-pub(super) struct ActiveSpeechPool {
+pub(in crate::mission_load_session) struct ActiveSpeechPool {
     channels: Vec<ActiveSpeech>,
 }
 
-#[allow(dead_code)]
 impl ActiveSpeechPool {
-    pub(super) fn new() -> Self {
+    pub(in crate::mission_load_session) fn new() -> Self {
         Self {
             channels: Vec::with_capacity(MAX_SPEECH_CHANNELS),
         }
     }
 
-    pub(super) fn len(&self) -> usize {
+    #[allow(dead_code)]
+    pub(in crate::mission_load_session) fn len(&self) -> usize {
         self.channels.len()
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    #[allow(dead_code)]
+    pub(in crate::mission_load_session) fn is_empty(&self) -> bool {
         self.channels.is_empty()
     }
 
-    pub(super) fn is_full(&self) -> bool {
+    pub(in crate::mission_load_session) fn is_full(&self) -> bool {
         self.channels.len() >= MAX_SPEECH_CHANNELS
     }
 
-    pub(super) fn as_slice(&self) -> &[ActiveSpeech] {
+    pub(in crate::mission_load_session) fn as_slice(&self) -> &[ActiveSpeech] {
         &self.channels
     }
 
-    pub(super) fn iter(&self) -> std::slice::Iter<'_, ActiveSpeech> {
+    pub(in crate::mission_load_session) fn iter(&self) -> std::slice::Iter<'_, ActiveSpeech> {
         self.channels.iter()
     }
 
     /// Backwards-compatible single-speaker getter returning the newest/primary active speaker.
-    pub(super) fn primary(&self) -> Option<&ActiveSpeech> {
+    pub(in crate::mission_load_session) fn primary(&self) -> Option<&ActiveSpeech> {
         self.channels.last()
     }
 
     /// Mutable access to the newest/primary active speaker.
-    pub(super) fn primary_mut(&mut self) -> Option<&mut ActiveSpeech> {
+    #[allow(dead_code)]
+    pub(in crate::mission_load_session) fn primary_mut(&mut self) -> Option<&mut ActiveSpeech> {
         self.channels.last_mut()
     }
 
     /// Backwards-compatible `Option::as_ref`-style getter for the newest/primary speaker.
-    pub(super) fn as_ref(&self) -> Option<&ActiveSpeech> {
+    pub(in crate::mission_load_session) fn as_ref(&self) -> Option<&ActiveSpeech> {
         self.primary()
     }
 
     /// Backwards-compatible `Option::is_some`-style predicate.
-    pub(super) fn is_some(&self) -> bool {
+    pub(in crate::mission_load_session) fn is_some(&self) -> bool {
         !self.channels.is_empty()
     }
 
     /// Backwards-compatible `Option::is_none`-style predicate.
-    pub(super) fn is_none(&self) -> bool {
+    #[allow(dead_code)]
+    pub(in crate::mission_load_session) fn is_none(&self) -> bool {
         self.channels.is_empty()
     }
 
     /// Speech clock for the newest/primary active speaker.
-    pub(super) fn primary_clock(&self) -> Option<SpeechClock> {
+    pub(in crate::mission_load_session) fn primary_clock(&self) -> Option<SpeechClock> {
         self.primary().map(ActiveSpeech::clock)
     }
 
     /// Speech clocks for every currently active concurrent speaker.
-    pub(super) fn clocks(&self) -> Vec<SpeechClock> {
+    #[allow(dead_code)]
+    pub(in crate::mission_load_session) fn clocks(&self) -> Vec<SpeechClock> {
         self.channels.iter().map(ActiveSpeech::clock).collect()
     }
 
     /// Pop and return the newest/primary active speaker.
-    pub(super) fn take_primary(&mut self) -> Option<ActiveSpeech> {
+    #[allow(dead_code)]
+    pub(in crate::mission_load_session) fn take_primary(&mut self) -> Option<ActiveSpeech> {
         self.channels.pop()
     }
 
@@ -132,7 +136,10 @@ impl ActiveSpeechPool {
     ///   so other concurrent speakers remain untouched.
     /// - Otherwise, if the pool already holds `MAX_SPEECH_CHANNELS` speakers,
     ///   evicts and returns the oldest entry so the pool remains strictly bounded.
-    pub(super) fn push(&mut self, speech: ActiveSpeech) -> Option<ActiveSpeech> {
+    pub(in crate::mission_load_session) fn push(
+        &mut self,
+        speech: ActiveSpeech,
+    ) -> Option<ActiveSpeech> {
         let evicted = if let Some(idx) = self.channels.iter().position(|existing| {
             existing.channel == speech.channel
                 || (speech.target.is_some() && existing.target == speech.target)
@@ -148,7 +155,11 @@ impl ActiveSpeechPool {
     }
 
     /// Remove and return the active speaker bound to dabing `channel`, if present.
-    pub(super) fn remove_channel(&mut self, channel: usize) -> Option<ActiveSpeech> {
+    #[allow(dead_code)]
+    pub(in crate::mission_load_session) fn remove_channel(
+        &mut self,
+        channel: usize,
+    ) -> Option<ActiveSpeech> {
         let idx = self
             .channels
             .iter()
@@ -158,7 +169,9 @@ impl ActiveSpeechPool {
 
     /// Retain active speakers satisfying `keep`, returning all removed speakers
     /// in order so the caller can release only their channels/faces.
-    pub(super) fn retain_and_collect_removed<F: FnMut(&ActiveSpeech) -> bool>(
+    pub(in crate::mission_load_session) fn retain_and_collect_removed<
+        F: FnMut(&ActiveSpeech) -> bool,
+    >(
         &mut self,
         mut keep: F,
     ) -> Vec<ActiveSpeech> {
@@ -176,7 +189,7 @@ impl ActiveSpeechPool {
     }
 
     /// Drain all active speakers from the pool.
-    pub(super) fn drain_all(&mut self) -> Vec<ActiveSpeech> {
+    pub(in crate::mission_load_session) fn drain_all(&mut self) -> Vec<ActiveSpeech> {
         std::mem::take(&mut self.channels)
     }
 }
@@ -219,7 +232,7 @@ impl MissionLoadSession {
         })
     }
 
-    fn speech_frame(&self, reference: FrameReferenceId) -> Option<FrameKey> {
+    pub(super) fn speech_frame(&self, reference: FrameReferenceId) -> Option<FrameKey> {
         let frame = FrameKey(reference.identity());
         (self.arena.frame(frame).is_ok() && self.arena.lookup_reference(frame) == reference)
             .then_some(frame)
@@ -329,25 +342,58 @@ impl MissionLoadSession {
     }
 
     pub(in crate::mission_load_session) fn reconcile_speech(&mut self) {
-        let Some(active) = self.gameplay_tick.active_speech.as_ref() else {
+        if self.gameplay_tick.active_speech.is_empty() {
             return;
-        };
+        }
         // mafia-re 2a0d9f5 game/ui/g_dabing.cpp:192-224. A recycled frame
         // must never receive the old speaker's animation or its reset writes.
-        let speaker = active.playback.owner.speaker();
-        let missing = speaker.is_some_and(|speaker| !self.live_speaker(speaker))
-            || active.root.is_some_and(|root| {
-                speaker
-                    .and_then(|s| self.speaker_root(s))
-                    .map(|key| self.arena.lookup_reference(key))
-                    != Some(root)
+        let mut invalidated = Vec::new();
+        for entry in self.gameplay_tick.active_speech.as_slice() {
+            if self.active_speech_invalid(entry) {
+                entry.playback.stop.stop();
+            }
+            let channel_free = self
+                .gameplay_tick
+                .dabing_owner
+                .channel(entry.channel)
+                .is_ok_and(|ch| ch.state == DABING_STATE_FREE);
+            if entry.is_stopped() || channel_free {
+                invalidated.push(entry.channel);
+            }
+        }
+        if !invalidated.is_empty() {
+            let removed = self
+                .gameplay_tick
+                .active_speech
+                .retain_and_collect_removed(|entry| !invalidated.contains(&entry.channel));
+            for entry in removed {
+                let removed_target = entry.target.and_then(|r| self.speech_frame(r));
+                if let Some((jaw_frame, orig_pos, orig_rot)) =
+                    self.gameplay_tick.lip_sync_fallback_jaw
+                {
+                    if removed_target == Some(jaw_frame) {
+                        self.gameplay_tick.lip_sync_fallback_jaw = None;
+                        self.gameplay_tick.lip_sync_fallback_ms = 0;
+                        if self.arena.frame(jaw_frame).is_ok() {
+                            let _ = self.arena.set_frame_position(jaw_frame, orig_pos);
+                            let _ = self.arena.graph.assign_rotation(jaw_frame, orig_rot);
+                            let _ = self.arena.update_frame(jaw_frame);
+                        }
+                    }
+                }
+                self.release_active_speech_entry(entry);
+            }
+        }
+        self.gameplay_tick.lip_sync_face_frame = self
+            .gameplay_tick
+            .active_speech
+            .primary()
+            .and_then(|line| line.target)
+            .and_then(|frame_ref| self.speech_frame(frame_ref))
+            .filter(|&frame| {
+                self.arena.morph_level_count(frame).unwrap_or(0) > 0
+                    && self.arena.morph_region_count(frame).unwrap_or(0) > 0
             });
-        if missing || !self.speech_target_live(active) {
-            active.playback.stop.stop();
-        }
-        if active.playback.stop.stopped() {
-            self.reset_lip_sync_state();
-        }
     }
 
     pub(crate) fn stop_recording_speech(&mut self) {
@@ -355,12 +401,13 @@ impl MissionLoadSession {
         self.reconcile_speech();
     }
 
-    /// Start one decoded line in the host's existing voice slot. Both the
-    /// interactive and capture paths drain this same recording/script queue.
+    /// Start one decoded line in the host's multi-speaker voice pool (`MAX_SPEECH_CHANNELS = 4`).
+    /// Both the interactive and capture paths drain this same recording/script queue without
+    /// cancelling previously started concurrent speakers while capacity remains.
     pub fn play_pending_speech(&mut self, bridge: &mut GameplayAudioBridge) -> bool {
         self.reconcile_speech();
         bridge.discard_stopped_speech();
-        if bridge.has_voice()
+        if self.gameplay_tick.active_speech.is_full()
             || self
                 .gameplay_tick
                 .dabing_owner
@@ -396,6 +443,23 @@ impl MissionLoadSession {
             {
                 continue;
             }
+            // Promote any currently active primary speech channel into the 3D
+            // spatial voice pool so the previous speaker keeps talking alongside
+            // the new speaker without truncating its `SpeechPlayback` clock.
+            if bridge.has_voice() {
+                let prev_pos = self
+                    .gameplay_tick
+                    .active_speech
+                    .primary()
+                    .and_then(|entry| entry.root)
+                    .and_then(|r| self.speech_frame(r))
+                    .and_then(|key| self.arena.state(key).ok())
+                    .map(|state| {
+                        let m = &state.world.elements;
+                        [m[12], m[13], m[14]]
+                    });
+                bridge.promote_primary_voice_to_spatial(prev_pos);
+            }
             let playback = match bridge.play_speech(&self.installation, &path, owner, stop) {
                 Ok(Some(playback)) => playback,
                 Ok(None) => continue,
@@ -410,7 +474,6 @@ impl MissionLoadSession {
         }
     }
 
-    #[allow(dead_code)]
     fn active_speech_invalid(&self, active: &ActiveSpeech) -> bool {
         let speaker = active.playback.owner.speaker();
         let missing = speaker.is_some_and(|speaker| !self.live_speaker(speaker))
@@ -423,8 +486,7 @@ impl MissionLoadSession {
         missing || !self.speech_target_live(active)
     }
 
-    #[allow(dead_code)]
-    fn release_active_speech_entry(&mut self, line: ActiveSpeech) {
+    pub(super) fn release_active_speech_entry(&mut self, line: ActiveSpeech) {
         let target_live = self.speech_target_live(&line);
         let allowed_faces = if target_live {
             line.target
@@ -448,7 +510,6 @@ impl MissionLoadSession {
 
     #[allow(dead_code)]
     fn sync_primary_mirror(&mut self, pool: &ActiveSpeechPool) {
-        self.gameplay_tick.active_speech = pool.primary().cloned();
         self.gameplay_tick.lip_sync_face_frame = pool
             .primary()
             .and_then(|line| line.target)

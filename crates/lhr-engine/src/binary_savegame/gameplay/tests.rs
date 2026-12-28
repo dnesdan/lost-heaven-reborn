@@ -189,3 +189,116 @@ fn inaccessible_corrupt_or_unrestorable_primary_never_uses_a_working_mirror() {
     assert!(load_slot_one(&dir, 0, "Tommy").is_err());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn m60a_native_vm_chapters_with_vm_or_world_state_pass_restore_validation_and_slot_roundtrip() {
+    use crate::binary_savegame::{
+        BinaryDoorState, BinaryVmProgramFullState, BinaryVmProgramState, BinaryWorldActorState,
+    };
+
+    let dir = unique_test_dir("m60a_vm_restore");
+
+    // 1. Native VM chapters with VMS2, VMS1, or WRL1 state are allowed on all story chapters.
+    for mission in [
+        "MISE01",
+        "mise02a-taxi",
+        "MISE04-MOTEL",
+        "MISE10-LETISTE",
+        "MISE20-GALERY",
+    ] {
+        let (mut snap_vms2, text) = saves(mission, 350);
+        snap_vms2
+            .extensions
+            .vm_programs_full
+            .push(BinaryVmProgramFullState {
+                kind: 2,
+                owner_name: "main_script".to_string(),
+                owner_id: 0,
+                pc: 12,
+                elapsed: 1000,
+                ai_priority: 50,
+                ..Default::default()
+            });
+        assert!(snap_vms2.has_vm_or_world_state());
+        snap_vms2.validate_gameplay_restore().unwrap();
+        assert_eq!(
+            snap_vms2.check_restore_mission(mission).unwrap(),
+            RestoreMissionCheck::SameMission
+        );
+        assert_eq!(
+            snap_vms2
+                .check_restore_mission(&mission.to_ascii_lowercase())
+                .unwrap(),
+            RestoreMissionCheck::SameMission
+        );
+        assert_eq!(
+            snap_vms2.check_restore_mission("freeride").unwrap(),
+            RestoreMissionCheck::NeedsSceneReload {
+                target_mission: mission.to_string(),
+            }
+        );
+        assert_eq!(
+            snap_vms2.check_restore_mission("").unwrap(),
+            RestoreMissionCheck::NeedsSceneReload {
+                target_mission: mission.to_string(),
+            }
+        );
+
+        save_slot_one(&dir, 0, "Tommy", &snap_vms2, &text).unwrap();
+        assert_eq!(
+            load_slot_one(&dir, 0, "Tommy").unwrap(),
+            Some(GameplaySave::Binary(Box::new(snap_vms2)))
+        );
+
+        // VMS1 alone also unlocks native VM chapter restore.
+        let (mut snap_vms1, _) = saves(mission, 100);
+        snap_vms1.extensions.vm_programs.push(BinaryVmProgramState {
+            kind: 2,
+            owner_id: 0,
+            program_counter: 5,
+            ..Default::default()
+        });
+        snap_vms1.validate_gameplay_restore().unwrap();
+
+        // WRL1 alone also unlocks native VM chapter restore.
+        let (mut snap_wrl1, _) = saves(mission, 100);
+        snap_wrl1.extensions.world_state = Some(BinaryWorldActorState {
+            doors: vec![BinaryDoorState {
+                frame_name: "bar_door".to_string(),
+                open: true,
+                locked: false,
+                usable: true,
+                angle: 1.2,
+            }],
+            ..Default::default()
+        });
+        snap_wrl1.validate_gameplay_restore().unwrap();
+    }
+
+    // 2. Non-playable / menu / FMV scenes are ALWAYS rejected even when VM state is present.
+    for bad_scene in [
+        "",
+        "   ",
+        "00menu",
+        "00MENU",
+        "00menu_cz",
+        "fmv konec",
+        "FMV",
+    ] {
+        let (mut bad, _) = saves(bad_scene, 0);
+        bad.extensions
+            .vm_programs_full
+            .push(BinaryVmProgramFullState {
+                kind: 2,
+                owner_name: "menu_script".to_string(),
+                ..Default::default()
+            });
+        assert!(
+            bad.validate_gameplay_restore().is_err(),
+            "expected '{bad_scene}' to be rejected"
+        );
+        assert!(bad.check_restore_mission(bad_scene).is_err());
+    }
+
+    fs::remove_dir_all(dir).unwrap();
+}

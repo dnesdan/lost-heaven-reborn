@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    read_rep_from_installation, AnimationSetKey, CutsceneHost, HashSet, LiveCutsceneHostAdapter,
+    read_rep_from_installation, AnimationSetKey, CutsceneHost, LiveCutsceneHostAdapter,
     SessionCutsceneHost,
 };
 
@@ -52,6 +52,7 @@ impl LiveCutsceneHostAdapter<'_> {
         if kind == Recording::Partial {
             host.stop_recording_voices();
         }
+        host.pending_sound_events.clear();
         host.active_rep_name = Some(name.to_owned());
         host.recording_source = None;
         host.pending_global_program = None;
@@ -62,6 +63,7 @@ impl LiveCutsceneHostAdapter<'_> {
 
     pub(crate) fn close_recording(&mut self) {
         self.host.stop_recording_voices();
+        self.host.pending_sound_events.clear();
         let mut recorder = std::mem::take(&mut self.host.recorder);
         self.finish_playback(&mut recorder);
         self.release_playback_visuals();
@@ -69,9 +71,10 @@ impl LiveCutsceneHostAdapter<'_> {
         recorder.destroy();
 
         let host = &mut *self.host;
-        let mut released_keys: HashSet<AnimationSetKey> = HashSet::new();
+        let mut released_keys: Vec<AnimationSetKey> = Vec::new();
         for key in host.opened_anim_sets.drain(..) {
-            if released_keys.insert(key) {
+            if !released_keys.contains(&key) {
+                released_keys.push(key);
                 let _ = self.arena.animation_sets_mut().release(key);
             }
         }

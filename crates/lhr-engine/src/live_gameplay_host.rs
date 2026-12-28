@@ -3583,6 +3583,7 @@ fn build_save_profile_from_session(
 
 /// Restore saved pose, combat, and economy progress from `profile` onto a live
 /// [`MissionLoadSession`] and display the Czech load confirmation toast.
+#[allow(dead_code)]
 pub fn apply_saved_profile_to_session(
     session: &mut MissionLoadSession,
     profile: &GameSaveProfile,
@@ -4207,13 +4208,17 @@ fn execute_scripted_capture(
 
 /// Action selected from the in-game 1930s Mafia pause menu (`Esc`) or an
 /// interactive session exit / chapter-progression transition (`Enter` on completion).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PauseMenuAction {
     Resume,
     RestartMission,
     ReturnToMainMenu,
     QuitApp,
     NextMission(String),
+    LoadSavedMission {
+        mission_name: String,
+        snapshot: Box<lhr_engine::binary_savegame::BinarySaveSnapshot>,
+    },
 }
 
 // Both interactive windows service the same failure menu. Held keys,
@@ -4757,6 +4762,9 @@ pub struct LiveGameplaySessionController {
     pause_selected: usize,
     save_slot_picker: Option<SaveSlotPickerMode>,
     save_slot_picker_selected: usize,
+    save_slot_entries: Vec<save_profile::SaveSlotMetadata>,
+    cutscene_overlay_texture_cache:
+        std::collections::BTreeMap<String, Option<Arc<lhr_assets::Texture>>>,
     pending_pause_action: Option<PauseMenuAction>,
     options: GameOptions,
     options_menu_open: bool,
@@ -4771,21 +4779,91 @@ pub struct LiveGameplaySessionController {
     fmv: InWindowFmvStateMachine<InWindowFmvPlayer>,
 }
 
-// Only the suspended START instruction has a restorable story race record.
-// Saving the movie or its result as an ordinary circuit would lose the VM.
+/// Allow saving on ALL playable chapters (including native `scene2.bin` VM
+/// chapters via `VMS2`+`WRL1`), disallowing only failed/finished/game-over
+/// states, pre-start story race preludes, and non-playable `00menu`/`fmv` scenes.
 fn can_save_session(session: &MissionLoadSession) -> bool {
     if session.campaign_failed() || session.campaign_finished() {
         return false;
     }
     let state = session.gameplay_tick_state();
-    if state.story_race() {
-        return state.race_course_stats().is_some()
-            && !state.autodrom_race.finished
-            && !state.combat.game_over;
+    if state.combat.game_over {
+        return false;
     }
-    // A pose alone cannot restore registers, jobs, cutscenes or the entry
-    // actors of a running script. Never replace a usable slot with that.
-    state.can_save_without_vm()
+    if state.story_race() {
+        return state.race_course_stats().is_some() && !state.autodrom_race.finished;
+    }
+    !save_profile::is_non_playable_scene(&state.active_mission_name)
+}
+
+fn load_cutscene_overlay_texture(
+    installation: &lhr_assets::Installation,
+    cache: &mut std::collections::BTreeMap<String, Option<Arc<lhr_assets::Texture>>>,
+    raw_name: &str,
+) -> Option<Arc<lhr_assets::Texture>> {
+    let trimmed = raw_name.trim().replace('\\', "/");
+    if trimmed.is_empty() {
+        return None;
+    }
+    let key = trimmed.to_ascii_lowercase();
+    if let Some(cached) = cache.get(&key) {
+        return cached.clone();
+    }
+    if cache.len() >= 32 {
+        cache.clear();
+    }
+    let mut candidates = Vec::with_capacity(4);
+    if trimmed.contains('/') {
+        candidates.push(trimmed.clone());
+    } else {
+        candidates.push(format!("maps/{trimmed}"));
+        candidates.push(trimmed.clone());
+    }
+    if !key.ends_with(".tga") && !key.ends_with(".bmp") {
+        let base = if trimmed.contains('/') {
+            trimmed.clone()
+        } else {
+            format!("maps/{trimmed}")
+        };
+        candidates.push(format!("{base}.tga"));
+        candidates.push(format!("{base}.bmp"));
+    }
+    let decoded = candidates.into_iter().find_map(|path| {
+        let bytes = installation.read_optional(&path).ok().flatten()?;
+        let tex = if bytes.starts_with(b"BM") {
+            lhr_assets::decode_bmp_original(&bytes)
+                .ok()
+                .or_else(|| lhr_assets::decode_bmp(&bytes).ok())
+        } else {
+            lhr_assets::decode_tga(&bytes).ok()
+        }?;
+        Some(Arc::new(tex))
+    });
+    cache.insert(key, decoded.clone());
+    decoded
+}
+
+fn format_save_slot_row_label(meta: &save_profile::SaveSlotMetadata) -> String {
+    if meta.occupied && meta.cash_usd > 0 {
+        format!("{} | ${}", meta.display_label, meta.cash_usd)
+    } else {
+        meta.display_label.clone()
+    }
+}
+
+fn resolve_slot_load_transition(
+    snapshot: lhr_engine::binary_savegame::BinarySaveSnapshot,
+    active_mission: &str,
+) -> Result<Option<InteractiveExitReason>, String> {
+    match snapshot.check_restore_mission(active_mission)? {
+        lhr_engine::binary_savegame::RestoreMissionCheck::SameMission => Ok(None),
+        lhr_engine::binary_savegame::RestoreMissionCheck::NeedsSceneReload { target_mission } => {
+            Ok(Some(InteractiveExitReason::LoadSavedMission {
+                mission_name: target_mission,
+                snapshot: Box::new(snapshot),
+            }))
+        }
+    }
 }
 
 impl LiveGameplaySessionController {
@@ -5031,6 +5109,8 @@ impl LiveGameplaySessionController {
             pause_selected: 0,
             save_slot_picker: None,
             save_slot_picker_selected: 0,
+            save_slot_entries: Vec::new(),
+            cutscene_overlay_texture_cache: std::collections::BTreeMap::new(),
             pending_pause_action: None,
             options,
             options_menu_open: false,
@@ -5086,6 +5166,7 @@ impl LiveGameplaySessionController {
 
     /// Restore saved pose, combat, and economy progress from `profile` onto this
     /// active gameplay session.
+    #[allow(dead_code)]
     pub fn apply_saved_profile(&mut self, profile: &GameSaveProfile) -> Result<(), String> {
         apply_saved_profile_to_session(&mut self.session, profile)?;
         if profile.player_pos.iter().all(|v| v.is_finite()) {
@@ -5210,7 +5291,58 @@ impl LiveGameplaySessionController {
         })
     }
 
-    fn save_active_session_to_slot(&mut self, slot_one_based: u8) {
+    fn refresh_save_slot_entries(&mut self, mode: SaveSlotPickerMode) {
+        let save_dir = save_profile::default_save_dir();
+        let all =
+            save_profile::list_profile_save_slots(&save_dir, self.config.active_profile_number);
+        self.save_slot_entries = match mode {
+            SaveSlotPickerMode::Save => all.into_iter().filter(|meta| !meta.is_autosave).collect(),
+            SaveSlotPickerMode::Load => all,
+        };
+        let total = self.save_slot_entries.len() + 1;
+        if self.save_slot_picker_selected >= total {
+            self.save_slot_picker_selected = total.saturating_sub(1);
+        }
+    }
+
+    fn perform_disk_autosave(&mut self, tag: &str) {
+        if !can_save_session(&self.session) {
+            return;
+        }
+        let save_dir = save_profile::default_save_dir();
+        let profile =
+            build_save_profile_from_session(&self.config.mission, &self.summary, &self.session, 1);
+        let snapshot = self
+            .session
+            .capture_binary_save_snapshot(&self.config.mission, &profile.completed_missions);
+        let saved = snapshot.validate_gameplay_restore().and_then(|()| {
+            let _ = lhr_engine::binary_savegame::profile::ensure_profile(
+                &save_dir,
+                self.config.active_profile_number,
+                &self.config.active_profile_name,
+            );
+            save_profile::save_binary_slot(
+                &save_dir,
+                self.config.active_profile_number,
+                save_profile::AUTOSAVE_SLOT_INDEX,
+                &snapshot,
+            )
+            .map(|_| ())
+        });
+        match saved {
+            Ok(()) => {
+                self.session
+                    .gameplay_tick_state_mut()
+                    .combat
+                    .set_toast("Hra automaticky uložena.", 2500);
+            }
+            Err(error) => {
+                eprintln!("Autosave ({tag}) failed: {error}");
+            }
+        }
+    }
+
+    fn save_active_session_to_slot(&mut self, slot_index: u32) {
         if !can_save_session(&self.session) {
             self.session
                 .gameplay_tick_state_mut()
@@ -5218,41 +5350,36 @@ impl LiveGameplaySessionController {
                 .set_toast("V tuto chvíli nelze hru uložit", 2500);
             return;
         }
-        let slot_one_based = slot_one_based.clamp(1, 3);
+        let slot_index = slot_index.clamp(1, save_profile::MANUAL_SAVE_SLOT_COUNT);
+        let profile_slot = slot_index.clamp(1, 3) as u8;
         let profile = build_save_profile_from_session(
             &self.config.mission,
             &self.summary,
             &self.session,
-            slot_one_based,
+            profile_slot,
         );
         let save_dir = save_profile::default_save_dir();
         let snapshot = self
             .session
             .capture_binary_save_snapshot(&self.config.mission, &profile.completed_missions);
-        let saved = if slot_one_based == 1 {
-            lhr_engine::binary_savegame::gameplay::save_slot_one(
+        let saved = snapshot.validate_gameplay_restore().and_then(|()| {
+            let _ = lhr_engine::binary_savegame::profile::ensure_profile(
                 &save_dir,
                 self.config.active_profile_number,
                 &self.config.active_profile_name,
+            );
+            save_profile::save_binary_slot(
+                &save_dir,
+                self.config.active_profile_number,
+                slot_index,
                 &snapshot,
-                &profile,
             )
-        } else {
-            snapshot.validate_gameplay_restore().and_then(|()| {
-                lhr_engine::binary_savegame::save_binary_slot(
-                    &save_dir,
-                    self.config.active_profile_number,
-                    &self.config.active_profile_name,
-                    u32::from(slot_one_based - 1),
-                    &snapshot,
-                )
-                .map(|_| ())
-            })
-        };
+            .map(|_| ())
+        });
         let toast = match saved {
-            Ok(()) => format!("Hra uložena (Slot {slot_one_based})"),
+            Ok(()) => format!("Hra uložena (Slot {slot_index})"),
             Err(error) => {
-                eprintln!("Failed to save game to Slot {slot_one_based}: {error}");
+                eprintln!("Failed to save game to Slot {slot_index}: {error}");
                 "Chyba uložení".to_string()
             }
         };
@@ -5262,68 +5389,128 @@ impl LiveGameplaySessionController {
             .set_toast(toast, 2500);
     }
 
-    fn load_active_session_from_slot(&mut self, slot_one_based: u8) {
-        let slot_one_based = slot_one_based.clamp(1, 3);
-        let save_dir = save_profile::default_save_dir();
-        let toast = if slot_one_based == 1 {
-            match lhr_engine::binary_savegame::gameplay::load_slot_one(
-                &save_dir,
-                self.config.active_profile_number,
-                &self.config.active_profile_name,
-            ) {
-                Ok(Some(lhr_engine::binary_savegame::gameplay::GameplaySave::Binary(snapshot))) => {
-                    match self.session.apply_binary_save_snapshot(&snapshot) {
-                        Ok(()) => "Hra načtena (Slot 1)".to_string(),
-                        Err(error) => {
-                            eprintln!("Failed to apply Slot 1 save: {error}");
-                            "Chyba načtení (Slot 1)".to_string()
-                        }
-                    }
-                }
-                Ok(Some(lhr_engine::binary_savegame::gameplay::GameplaySave::Text(profile))) => {
-                    match self.apply_saved_profile(&profile) {
-                        Ok(()) => "Hra načtena (Slot 1)".to_string(),
-                        Err(error) => {
-                            eprintln!("Failed to apply Slot 1 text save: {error}");
-                            "Chyba načtení (Slot 1)".to_string()
-                        }
-                    }
-                }
-                Ok(None) => "Slot 1 je prázdný".to_string(),
-                Err(error) => {
-                    eprintln!("Failed to load Slot 1: {error}");
-                    "Chyba načtení (Slot 1)".to_string()
-                }
-            }
+    fn load_active_session_from_slot(&mut self, slot_index: u32) -> bool {
+        let slot_label = if slot_index == save_profile::AUTOSAVE_SLOT_INDEX {
+            "Autosave".to_string()
         } else {
-            let slot_idx = u32::from(slot_one_based - 1);
-            match lhr_engine::binary_savegame::binary_slot_path(
-                &save_dir,
-                self.config.active_profile_number,
-                slot_idx,
-            ) {
-                Ok(path) if !path.is_file() => format!("Slot {slot_one_based} je prázdný"),
-                Ok(_) => match lhr_engine::binary_savegame::load_binary_slot(
-                    &save_dir,
-                    self.config.active_profile_number,
-                    slot_idx,
-                )
-                .and_then(|snapshot| {
-                    snapshot.validate_gameplay_restore()?;
-                    self.session.apply_binary_save_snapshot(&snapshot)
-                }) {
-                    Ok(()) => format!("Hra načtena (Slot {slot_one_based})"),
-                    Err(error) => {
-                        eprintln!("Failed to load Slot {slot_one_based}: {error}");
-                        format!("Chyba načtení (Slot {slot_one_based})")
-                    }
-                },
-                Err(error) => {
-                    eprintln!("Failed to resolve Slot {slot_one_based} path: {error}");
-                    format!("Chyba načtení (Slot {slot_one_based})")
-                }
+            format!("Slot {slot_index}")
+        };
+        let save_dir = save_profile::default_save_dir();
+        let exists = lhr_engine::binary_savegame::binary_slot_path(
+            &save_dir,
+            self.config.active_profile_number,
+            slot_index,
+        )
+        .map(|path| path.is_file());
+        match exists {
+            Ok(false) => {
+                self.session
+                    .gameplay_tick_state_mut()
+                    .combat
+                    .set_toast(format!("{slot_label} je prázdný"), 2500);
+                return false;
+            }
+            Err(error) => {
+                eprintln!("Failed to resolve {slot_label} path: {error}");
+                self.session
+                    .gameplay_tick_state_mut()
+                    .combat
+                    .set_toast(format!("Chyba načtení ({slot_label})"), 2500);
+                return false;
+            }
+            Ok(true) => {}
+        }
+
+        let snapshot = match save_profile::load_binary_slot(
+            &save_dir,
+            self.config.active_profile_number,
+            slot_index,
+        ) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                eprintln!("Failed to load {slot_label}: {error}");
+                self.session
+                    .gameplay_tick_state_mut()
+                    .combat
+                    .set_toast(format!("Chyba načtení ({slot_label})"), 2500);
+                return false;
             }
         };
+
+        let active_mission = {
+            let name = self
+                .session
+                .gameplay_tick_state()
+                .active_mission_name
+                .trim();
+            if !name.is_empty() {
+                name.to_string()
+            } else {
+                self.config.mission.clone()
+            }
+        };
+
+        match resolve_slot_load_transition(snapshot.clone(), &active_mission) {
+            Ok(Some(reload_reason)) => {
+                self.pending_pause_action = Some(reload_reason);
+                true
+            }
+            Ok(None) => match self.session.apply_binary_save_snapshot(&snapshot) {
+                Ok(()) => {
+                    let tick_state = self.session.gameplay_tick_state();
+                    self.summary.player_pos = if snapshot.player.in_car {
+                        snapshot.car.map_or(snapshot.player.pos, |c| c.pos)
+                    } else {
+                        snapshot.player.pos
+                    };
+                    self.summary.player_yaw = tick_state.player_yaw;
+                    self.summary.in_car = tick_state.in_car.is_some();
+                    self.session
+                        .gameplay_tick_state_mut()
+                        .combat
+                        .set_toast(format!("Hra načtena ({slot_label})"), 2500);
+                    true
+                }
+                Err(error) => {
+                    eprintln!("Failed to apply {slot_label} save: {error}");
+                    self.session
+                        .gameplay_tick_state_mut()
+                        .combat
+                        .set_toast(format!("Chyba načtení ({slot_label})"), 2500);
+                    false
+                }
+            },
+            Err(error) => {
+                eprintln!("Failed to validate {slot_label} save: {error}");
+                self.session
+                    .gameplay_tick_state_mut()
+                    .combat
+                    .set_toast(format!("Chyba načtení ({slot_label})"), 2500);
+                false
+            }
+        }
+    }
+
+    fn delete_save_slot(&mut self, mode: SaveSlotPickerMode, slot_index: u32) {
+        let save_dir = save_profile::default_save_dir();
+        let slot_label = if slot_index == save_profile::AUTOSAVE_SLOT_INDEX {
+            "Autosave".to_string()
+        } else {
+            format!("Slot {slot_index}")
+        };
+        let toast = match save_profile::delete_profile_save_slot(
+            &save_dir,
+            self.config.active_profile_number,
+            slot_index,
+        ) {
+            Ok(true) => format!("Pozice smazána ({slot_label})"),
+            Ok(false) => format!("{slot_label} je již prázdný"),
+            Err(error) => {
+                eprintln!("Failed to delete {slot_label}: {error}");
+                format!("Chyba mazání ({slot_label})")
+            }
+        };
+        self.refresh_save_slot_entries(mode);
         self.session
             .gameplay_tick_state_mut()
             .combat
@@ -5332,20 +5519,30 @@ impl LiveGameplaySessionController {
 
     fn build_pause_or_slot_picker_overlay(&self) -> PauseMenuOverlay {
         if let Some(mode) = self.save_slot_picker {
-            let title = match mode {
-                SaveSlotPickerMode::Save => "ULOŽIT HRU",
-                SaveSlotPickerMode::Load => "NAČÍST HRU",
+            let (title, footer_hint) = match mode {
+                SaveSlotPickerMode::Save => (
+                    "ULOŽIT HRU",
+                    "SIPKY: VYBER  |  ENTER: ULOZIT  |  DEL: SMAZAT  |  ESC: ZPET",
+                ),
+                SaveSlotPickerMode::Load => (
+                    "NAČÍST HRU",
+                    "SIPKY: VYBER  |  ENTER: NACIST  |  DEL: SMAZAT  |  ESC: ZPET",
+                ),
             };
+            let mut items: Vec<String> = self
+                .save_slot_entries
+                .iter()
+                .map(format_save_slot_row_label)
+                .collect();
+            items.push("Zpět".to_string());
+            let selected_index = self
+                .save_slot_picker_selected
+                .min(items.len().saturating_sub(1));
             PauseMenuOverlay {
                 title: title.to_string(),
-                items: vec![
-                    "Slot 1".to_string(),
-                    "Slot 2".to_string(),
-                    "Slot 3".to_string(),
-                    "Zpět".to_string(),
-                ],
-                selected_index: self.save_slot_picker_selected.min(3),
-                footer_hint: "SIPKY: VYBER  |  ENTER: POTVRDIT  |  ESC: ZPET".to_string(),
+                items,
+                selected_index,
+                footer_hint: footer_hint.to_string(),
             }
         } else {
             PauseMenuOverlay::czech_default(self.pause_selected)
@@ -5822,27 +6019,45 @@ impl LiveGameplaySessionController {
             if is_synthetic {
                 return GameplayKeyOutcome::Continue;
             }
+            let total_items = self.save_slot_entries.len() + 1;
             match code {
                 KeyCode::Escape if !repeat => {
                     self.save_slot_picker = None;
                 }
                 KeyCode::ArrowUp | KeyCode::KeyW => {
-                    self.save_slot_picker_selected = (self.save_slot_picker_selected + 3) % 4;
+                    self.save_slot_picker_selected =
+                        (self.save_slot_picker_selected + total_items - 1) % total_items;
                 }
                 KeyCode::ArrowDown | KeyCode::KeyS => {
-                    self.save_slot_picker_selected = (self.save_slot_picker_selected + 1) % 4;
+                    self.save_slot_picker_selected =
+                        (self.save_slot_picker_selected + 1) % total_items;
+                }
+                KeyCode::Delete | KeyCode::Backspace if !repeat => {
+                    if let Some(meta) = self.save_slot_entries.get(self.save_slot_picker_selected) {
+                        let slot_index = meta.slot_index;
+                        self.delete_save_slot(mode, slot_index);
+                    }
                 }
                 KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space if !repeat => {
-                    if self.save_slot_picker_selected < 3 {
-                        let slot = (self.save_slot_picker_selected + 1) as u8;
+                    if let Some(meta) = self.save_slot_entries.get(self.save_slot_picker_selected) {
+                        let slot_index = meta.slot_index;
                         match mode {
-                            SaveSlotPickerMode::Save => self.save_active_session_to_slot(slot),
-                            SaveSlotPickerMode::Load => self.load_active_session_from_slot(slot),
+                            SaveSlotPickerMode::Save => {
+                                self.save_active_session_to_slot(slot_index);
+                                self.save_slot_picker = None;
+                                self.pause_menu_open = false;
+                                self.last_redraw = Some(Instant::now());
+                                self.accumulated_ms = 0;
+                            }
+                            SaveSlotPickerMode::Load => {
+                                if self.load_active_session_from_slot(slot_index) {
+                                    self.save_slot_picker = None;
+                                    self.pause_menu_open = false;
+                                    self.last_redraw = Some(Instant::now());
+                                    self.accumulated_ms = 0;
+                                }
+                            }
                         }
-                        self.save_slot_picker = None;
-                        self.pause_menu_open = false;
-                        self.last_redraw = Some(Instant::now());
-                        self.accumulated_ms = 0;
                     } else {
                         self.save_slot_picker = None;
                     }
@@ -5869,10 +6084,19 @@ impl LiveGameplaySessionController {
                 PauseMenuCommand::OpenSavePicker => {
                     self.save_slot_picker = Some(SaveSlotPickerMode::Save);
                     self.save_slot_picker_selected = 0;
+                    self.refresh_save_slot_entries(SaveSlotPickerMode::Save);
                 }
                 PauseMenuCommand::OpenLoadPicker => {
                     self.save_slot_picker = Some(SaveSlotPickerMode::Load);
                     self.save_slot_picker_selected = 0;
+                    self.refresh_save_slot_entries(SaveSlotPickerMode::Load);
+                    if let Some(first_occupied) = self
+                        .save_slot_entries
+                        .iter()
+                        .position(|entry| entry.occupied)
+                    {
+                        self.save_slot_picker_selected = first_occupied;
+                    }
                 }
                 PauseMenuCommand::OpenOptions => {
                     self.save_slot_picker = None;
@@ -6177,6 +6401,8 @@ impl LiveGameplaySessionController {
                             .map_err(|error| {
                                 format!("tick_cutscene_scene_frame failed: {error}")
                             })?;
+                        self.audio
+                            .drain_cutscene_sound_events(&mut self.session, &self.installation);
                         self.session.play_pending_speech(&mut self.audio.bridge);
                     }
                     self.summary.tick_count = self.summary.tick_count.saturating_add(1);
@@ -6221,6 +6447,15 @@ impl LiveGameplaySessionController {
 
                     report.dt_ms
                 };
+
+                if let Some(autosave_tag) = self
+                    .session
+                    .gameplay_tick_state_mut()
+                    .mission_scripts
+                    .take_pending_disk_autosave()
+                {
+                    self.perform_disk_autosave(&autosave_tag);
+                }
 
                 if let Some(video_name) = self
                     .session
@@ -6340,6 +6575,19 @@ impl LiveGameplaySessionController {
             &snapshot.draw_normals,
             &snapshot.reflections,
         )?;
+        let (cutscene_overlay_texture, cutscene_overlay_opaque) = {
+            let ch = &self.session.gameplay_tick_state().cutscene_host;
+            let name = ch.active_overlay_texture_name().map(str::to_string);
+            let opaque = ch.overlay_is_opaque();
+            let tex = name.as_deref().and_then(|tex_name| {
+                load_cutscene_overlay_texture(
+                    &self.installation,
+                    &mut self.cutscene_overlay_texture_cache,
+                    tex_name,
+                )
+            });
+            (tex, opaque)
+        };
         if self.script_menu.is_open() {
             let menu = self
                 .script_menu
@@ -6371,6 +6619,8 @@ impl LiveGameplaySessionController {
                 &self.cutscene,
                 pause_menu,
             );
+            telemetry.cutscene_overlay_texture = cutscene_overlay_texture;
+            telemetry.cutscene_overlay_opaque = cutscene_overlay_opaque;
             if self.options_menu_open {
                 telemetry.options_menu = Some(self.build_options_menu_overlay());
             }
@@ -6383,6 +6633,7 @@ impl LiveGameplaySessionController {
         } else if is_menu_or_cutscene_mission(&self.config.mission)
             && !self.pause_menu_open
             && !self.options_menu_open
+            && cutscene_overlay_texture.is_none()
         {
             self.gpu_sync
                 .sync_empty_hud_overlay(&mut self.renderer, viewport)?;
@@ -6395,6 +6646,8 @@ impl LiveGameplaySessionController {
                 &self.mission_label,
                 CAMERA_MODE_LABELS[0],
             );
+            telemetry.cutscene_overlay_texture = cutscene_overlay_texture;
+            telemetry.cutscene_overlay_opaque = cutscene_overlay_opaque;
             telemetry.speedometer_mph = self.options.speedometer_mph;
             telemetry.full_map_open = self.full_map_open
                 && !self.pause_menu_open
@@ -6615,6 +6868,14 @@ impl InteractiveGameplayApp {
             Some(PauseMenuAction::NextMission(next_scene)) => {
                 self.reload_scene(event_loop, Some(next_scene))
             }
+            Some(PauseMenuAction::LoadSavedMission {
+                mission_name,
+                snapshot,
+            }) => {
+                if let Err(error) = self.replace_session_with_snapshot(mission_name, *snapshot) {
+                    self.fail(event_loop, error);
+                }
+            }
             Some(PauseMenuAction::Resume) | None => {}
         }
     }
@@ -6623,6 +6884,47 @@ impl InteractiveGameplayApp {
         if let Err(error) = self.replace_session(next) {
             self.fail(event_loop, error);
         }
+    }
+
+    fn replace_session_with_snapshot(
+        &mut self,
+        mission_name: String,
+        snapshot: lhr_engine::binary_savegame::BinarySaveSnapshot,
+    ) -> Result<(), String> {
+        let old = self.controller.as_ref().ok_or("no mission to replace")?;
+        self.config.incoming_change = None;
+        self.config.championship_mode = snapshot.restores_championship();
+        self.config.freeride_selection = mission_name
+            .eq_ignore_ascii_case(FREERIDE_MISSION)
+            .then(default_freeride_selection);
+        self.config.mission = mission_name;
+        self.config.pending_binary_save = Some(snapshot);
+        let gpu = old.renderer.render_device();
+        let old = self.controller.take().ok_or("no mission to close")?;
+        let report = old.shutdown()?;
+        if !report.zero_leaks || report.owned_counts_after_disposal != MissionOwnedCounts::default()
+        {
+            return Err(format!(
+                "cross-mission load leaked mission owners: {:?}",
+                report.owned_counts_after_disposal
+            ));
+        }
+        let window = self.window.as_ref().ok_or("no gameplay window")?;
+        let size = window.inner_size();
+        let surface = self.surface_config.as_mut().ok_or("no gameplay surface")?;
+        surface.width = size.width.max(1);
+        surface.height = size.height.max(1);
+        let fresh = LiveGameplaySessionController::start_on_swapchain(
+            self.config.clone(),
+            self.adapter.as_ref().ok_or("no gameplay adapter")?,
+            gpu,
+            self.swapchain.as_ref().ok_or("no gameplay swapchain")?,
+            surface.clone(),
+        )?;
+        window.set_title(&fresh.window_title());
+        self.controller = Some(fresh);
+        window.request_redraw();
+        Ok(())
     }
 
     fn replace_session(&mut self, next: Option<String>) -> Result<(), String> {
@@ -10274,5 +10576,118 @@ mod tests {
             &frame_b, src_w, src_h, dst_w, dst_h, rect,
         );
         assert_eq!(reusable, expected_b);
+    }
+
+    #[test]
+    fn m60c_can_save_session_unlocked_for_native_vm_chapters_and_disabled_for_menu() {
+        let root =
+            std::env::temp_dir().join(format!("lhr-m60c-can-save-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let installation = lhr_assets::Installation::open(&root).unwrap();
+        let mut session =
+            MissionLoadSession::new(installation, Pc24PrecisionState::new(false)).unwrap();
+
+        for playable in [
+            "MISE01",
+            "mise02-ulicka",
+            "mise04-mesto",
+            "mise11-vila",
+            "freeride",
+        ] {
+            session.enable_mise01_mission(playable, [0.0; 3], 0.0);
+            assert!(
+                can_save_session(&session),
+                "can_save_session must be enabled for playable chapter '{playable}'"
+            );
+        }
+
+        for non_playable in ["00menu", "00MENU", "fmv", "fmv_intro", ""] {
+            session.enable_mise01_mission(non_playable, [0.0; 3], 0.0);
+            assert!(
+                !can_save_session(&session),
+                "can_save_session must be disabled for non-playable scene '{non_playable}'"
+            );
+        }
+
+        session.enable_mise01_mission("MISE01", [0.0; 3], 0.0);
+        session.gameplay_tick_state_mut().combat.game_over = true;
+        assert!(!can_save_session(&session));
+
+        session.discard_terminal().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m60c_cross_mission_load_returns_load_saved_mission_and_caches_overlay_texture() {
+        use lhr_engine::binary_savegame::{BinarySaveSnapshot, BinaryVmProgramFullState};
+
+        let mut snap = BinarySaveSnapshot {
+            mission_name: "mise04-mesto".to_string(),
+            cash_usd: 500,
+            ..Default::default()
+        };
+        snap.player.health = 90;
+        snap.player.max_health = 100;
+        snap.extensions
+            .vm_programs_full
+            .push(BinaryVmProgramFullState {
+                kind: 2,
+                owner_name: "main_script".to_string(),
+                owner_id: 0,
+                pc: 7,
+                ai_priority: 50,
+                ..Default::default()
+            });
+
+        // Same mission -> None (in-place restore).
+        assert_eq!(
+            resolve_slot_load_transition(snap.clone(), "MISE04-MESTO").unwrap(),
+            None
+        );
+        // Different active mission -> InteractiveExitReason::LoadSavedMission.
+        assert_eq!(
+            resolve_slot_load_transition(snap.clone(), "MISE01").unwrap(),
+            Some(InteractiveExitReason::LoadSavedMission {
+                mission_name: "mise04-mesto".to_string(),
+                snapshot: Box::new(snap.clone()),
+            })
+        );
+        assert_eq!(
+            resolve_slot_load_transition(snap.clone(), "freeride").unwrap(),
+            Some(InteractiveExitReason::LoadSavedMission {
+                mission_name: "mise04-mesto".to_string(),
+                snapshot: Box::new(snap),
+            })
+        );
+
+        // Verify load_cutscene_overlay_texture decodes and caches maps/*.tga.
+        let root =
+            std::env::temp_dir().join(format!("lhr-m60c-overlay-tex-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("maps")).unwrap();
+        // Minimal 2x2 uncompressed 32-bit BGRA TGA (top-left origin).
+        let mut tga = vec![0u8; 18 + 2 * 2 * 4];
+        tga[2] = 2;
+        tga[12] = 2;
+        tga[14] = 2;
+        tga[16] = 32;
+        tga[17] = 0x20;
+        for px in tga[18..].as_chunks_mut::<4>().0 {
+            *px = [10, 40, 220, 255];
+        }
+        std::fs::write(root.join("maps/newspaper.tga"), &tga).unwrap();
+
+        let installation = lhr_assets::Installation::open(&root).unwrap();
+        let mut cache = std::collections::BTreeMap::new();
+        let first = load_cutscene_overlay_texture(&installation, &mut cache, "newspaper.tga")
+            .expect("newspaper.tga must decode from maps/");
+        assert_eq!((first.width, first.height), (2, 2));
+        let second = load_cutscene_overlay_texture(&installation, &mut cache, "NEWSPAPER.TGA")
+            .expect("cached hit");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(load_cutscene_overlay_texture(&installation, &mut cache, "missing.tga").is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

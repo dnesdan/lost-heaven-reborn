@@ -3,6 +3,8 @@
 //! Stereo sample positions are counted in integers with a remainder in
 //! thousandths of a frame, including at the 16 ms simulation cadence.
 #![forbid(unsafe_code)]
+use std::collections::BTreeMap;
+
 use super::*;
 use lhr_engine::{
     collision_query::{CollisionLineOutputs, CollisionLineRequest, CollisionTraversalState},
@@ -16,6 +18,8 @@ const DEFAULT_HOST_MUSIC_GAIN: f32 = 0.35;
 const GROUND_MATERIAL_RAY_UP_M: f32 = 1.2;
 const GROUND_MATERIAL_RAY_DEPTH_M: f32 = 3.0;
 const MAX_FRAME_ANCESTOR_WALK: usize = 32;
+const MAX_REP_SOUND_CACHE_ENTRIES: usize = 64;
+const MAX_REP_SOUND_SECONDS: f32 = 30.0;
 
 pub(super) struct Playback {
     pub(super) bridge: GameplayAudioBridge,
@@ -31,6 +35,7 @@ pub(super) struct Playback {
     pub(super) chapter_voice_tracks: Vec<String>,
     next_chapter_voice_index: usize,
     chapter_voice_elapsed_ms: u32,
+    rep_sound_cache: BTreeMap<String, Option<Arc<[f32]>>>,
     scratch: Vec<f32>,
     remainder: u64,
 }
@@ -51,10 +56,149 @@ impl Default for Playback {
             chapter_voice_tracks: Vec::new(),
             next_chapter_voice_index: 0,
             chapter_voice_elapsed_ms: 0,
+            rep_sound_cache: BTreeMap::new(),
             scratch: Vec::new(),
             remainder: 0,
         }
     }
+}
+
+fn decode_pcm_wav_to_stereo_44100(bytes: &[u8]) -> Option<Vec<f32>> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut offset = 12usize;
+    let mut audio_format = 0u16;
+    let mut channels = 0u16;
+    let mut sample_rate = 0u32;
+    let mut bits_per_sample = 0u16;
+    let mut data_slice: Option<&[u8]> = None;
+    while offset + 8 <= bytes.len() {
+        let id = &bytes[offset..offset + 4];
+        let size = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().ok()?) as usize;
+        offset += 8;
+        let end = offset.checked_add(size)?.min(bytes.len());
+        let chunk = &bytes[offset..end];
+        if id == b"fmt " && chunk.len() >= 16 {
+            audio_format = u16::from_le_bytes([chunk[0], chunk[1]]);
+            channels = u16::from_le_bytes([chunk[2], chunk[3]]);
+            sample_rate = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            bits_per_sample = u16::from_le_bytes([chunk[14], chunk[15]]);
+        } else if id == b"data" {
+            data_slice = Some(chunk);
+        }
+        offset = end + (size & 1);
+    }
+    let raw = data_slice?;
+    if !matches!(channels, 1 | 2) || sample_rate == 0 {
+        return None;
+    }
+    let ch = usize::from(channels);
+    let bytes_per_sample = usize::from(bits_per_sample / 8);
+    if bytes_per_sample == 0 {
+        return None;
+    }
+    let frame_stride = ch * bytes_per_sample;
+    let src_frames = raw.len() / frame_stride;
+    if src_frames == 0 {
+        return None;
+    }
+    let mut src_stereo = Vec::with_capacity(src_frames * 2);
+    for frame in 0..src_frames {
+        let base = frame * frame_stride;
+        let read_sample = |chan: usize| -> Option<f32> {
+            let off = base + chan * bytes_per_sample;
+            match (audio_format, bits_per_sample) {
+                (1, 8) => Some((f32::from(raw[off]) - 128.0) / 128.0),
+                (1, 16) => {
+                    let s = i16::from_le_bytes([raw[off], raw[off + 1]]);
+                    Some(f32::from(s) / 32768.0)
+                }
+                (1, 24) => {
+                    let s = ((raw[off] as i32)
+                        | ((raw[off + 1] as i32) << 8)
+                        | ((raw[off + 2] as i8 as i32) << 16)) as f32;
+                    Some(s / 8_388_608.0)
+                }
+                (3, 32) => {
+                    let v =
+                        f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+                    Some(if v.is_finite() {
+                        v.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    })
+                }
+                _ => None,
+            }
+        };
+        let l = read_sample(0)?;
+        let r = if ch == 2 { read_sample(1)? } else { l };
+        src_stereo.push(l);
+        src_stereo.push(r);
+    }
+
+    let target_rate = mafia_music::MUSIC_SAMPLE_RATE;
+    let max_out_frames = (MAX_REP_SOUND_SECONDS * target_rate as f32).ceil() as usize;
+    if sample_rate == target_rate {
+        src_stereo.truncate(max_out_frames * 2);
+        return Some(src_stereo);
+    }
+    let exact_out_frames =
+        ((src_frames as f64) * f64::from(target_rate) / f64::from(sample_rate)).ceil() as usize;
+    let out_frames = exact_out_frames.clamp(1, max_out_frames.max(1));
+    let step = f64::from(sample_rate) / f64::from(target_rate);
+    let mut out = Vec::with_capacity(out_frames * 2);
+    for i in 0..out_frames {
+        let pos = (i as f64) * step;
+        let i0 = (pos.floor() as usize).min(src_frames - 1);
+        let i1 = (i0 + 1).min(src_frames - 1);
+        let frac = (pos - i0 as f64) as f32;
+        let l = src_stereo[i0 * 2] + (src_stereo[i1 * 2] - src_stereo[i0 * 2]) * frac;
+        let r = src_stereo[i0 * 2 + 1] + (src_stereo[i1 * 2 + 1] - src_stereo[i0 * 2 + 1]) * frac;
+        out.push(l);
+        out.push(r);
+    }
+    Some(out)
+}
+
+fn decode_rep_wav_stereo_f32(
+    installation: &lhr_assets::Installation,
+    frame_name: &str,
+) -> Option<Arc<[f32]>> {
+    let trimmed = frame_name.trim().replace('\\', "/");
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let mut candidates = Vec::with_capacity(4);
+    if lower.ends_with(".wav") {
+        candidates.push(trimmed.clone());
+        if !lower.starts_with("sounds/") {
+            candidates.push(format!("sounds/{trimmed}"));
+        }
+    } else {
+        if !lower.starts_with("sounds/") {
+            candidates.push(format!("sounds/{trimmed}.wav"));
+            candidates.push(format!("sounds/{lower}.wav"));
+        }
+        candidates.push(format!("{trimmed}.wav"));
+    }
+
+    let wav_bytes = candidates
+        .into_iter()
+        .find_map(|path| installation.read_optional(&path).ok().flatten())?;
+
+    if let Some(stereo) = decode_pcm_wav_to_stereo_44100(&wav_bytes) {
+        if stereo.len() >= 2 {
+            return Some(Arc::from(stereo));
+        }
+    }
+
+    mafia_music::decode_audio_bytes_to_stereo_f32(&wav_bytes, "wav", MAX_REP_SOUND_SECONDS)
+        .ok()
+        .filter(|pcm| pcm.len() >= 2)
+        .map(Arc::from)
 }
 
 /// Map a native Mafia 1 KLZ `g_material.h` surface material ID (`(properties >> 24) as u8`)
@@ -532,6 +676,43 @@ impl Playback {
         }
     }
 
+    /// Drain queued `.rep` cutscene `S_cutscene_sound` triggers from
+    /// `session.gameplay_tick.cutscene_host` and play enabled sound frames
+    /// from the cached `Installation` with 3D `world_pos` attenuation.
+    pub(super) fn drain_cutscene_sound_events(
+        &mut self,
+        session: &mut MissionLoadSession,
+        installation: &lhr_assets::Installation,
+    ) -> usize {
+        let events = session
+            .gameplay_tick_state_mut()
+            .cutscene_host
+            .take_pending_sound_events();
+        let mut played = 0usize;
+        for trigger in events {
+            if !trigger.enabled {
+                continue;
+            }
+            let key = trigger.frame_name.trim().to_ascii_lowercase();
+            if key.is_empty() {
+                continue;
+            }
+            if !self.rep_sound_cache.contains_key(&key) {
+                if self.rep_sound_cache.len() >= MAX_REP_SOUND_CACHE_ENTRIES {
+                    self.rep_sound_cache.clear();
+                }
+                let decoded = decode_rep_wav_stereo_f32(installation, &trigger.frame_name);
+                self.rep_sound_cache.insert(key.clone(), decoded);
+            }
+            if let Some(Some(pcm)) = self.rep_sound_cache.get(&key) {
+                self.bridge
+                    .play_spatial_voice(pcm.to_vec(), trigger.world_pos);
+                played += 1;
+            }
+        }
+        played
+    }
+
     pub(super) fn on_gameplay_tick(
         &mut self,
         session: &mut MissionLoadSession,
@@ -541,6 +722,7 @@ impl Playback {
         mission: &str,
     ) -> Result<(), String> {
         self.poll_async_music();
+        self.drain_cutscene_sound_events(session, installation);
         if report.in_car != previous.in_car {
             self.bridge.trigger_car_door();
         }
@@ -861,6 +1043,87 @@ mod tests {
         assert!(!audio.is_music_loading());
         assert!(!audio.bridge.has_music());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m60c_rep_sound_triggers_drain_and_play_spatial_wav_with_3d_panning() {
+        let root =
+            std::env::temp_dir().join(format!("lhr-m60c-rep-sound-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sounds")).unwrap();
+
+        // Build a minimal 16-bit mono 44.1 kHz PCM WAV with steady positive DC amplitude.
+        let sample_count = 64u32;
+        let data_bytes = sample_count * 2;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&44_100u32.to_le_bytes());
+        wav.extend_from_slice(&(44_100u32 * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for _ in 0..sample_count {
+            wav.extend_from_slice(&12_000i16.to_le_bytes());
+        }
+        std::fs::write(root.join("sounds/bar_glass.wav"), &wav).unwrap();
+
+        let installation = lhr_assets::Installation::open(&root).unwrap();
+        let mut session = MissionLoadSession::new(
+            lhr_assets::Installation::open(&root).unwrap(),
+            Pc24PrecisionState::new(false),
+        )
+        .unwrap();
+        session
+            .gameplay_tick_state_mut()
+            .cutscene_host
+            .pending_sound_events
+            .extend([
+                lhr_engine::session_cutscene_host::CutsceneSoundTrigger {
+                    frame_name: "bar_glass".to_string(),
+                    enabled: false,
+                    world_pos: Some([-5.0, 0.0, 0.0]),
+                },
+                lhr_engine::session_cutscene_host::CutsceneSoundTrigger {
+                    frame_name: "bar_glass".to_string(),
+                    enabled: true,
+                    world_pos: Some([4.0, 0.0, 0.0]),
+                },
+            ]);
+
+        let mut audio = Playback::default();
+        audio.bridge.set_volume_levels(1.0, 1.0);
+        audio.bridge.set_spatial_sources(SpatialAudioSources {
+            listener_pos: [0.0, 0.0, 0.0],
+            listener_right: [1.0, 0.0, 0.0],
+            ..SpatialAudioSources::default()
+        });
+        assert_eq!(
+            audio.drain_cutscene_sound_events(&mut session, &installation),
+            1
+        );
+        assert!(session
+            .gameplay_tick_state_mut()
+            .cutscene_host
+            .take_pending_sound_events()
+            .is_empty());
+        assert!(audio.bridge.has_voice());
+
+        audio.scratch = vec![0.0; 16];
+        audio.submit(&mut None);
+        assert!(
+            audio.scratch[1] > audio.scratch[0] && audio.scratch[1] > 0.0,
+            "right-side .rep sound event must pan right: {:?}",
+            &audio.scratch[..4]
+        );
+
+        session.discard_terminal().unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

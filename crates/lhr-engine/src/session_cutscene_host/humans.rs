@@ -6,7 +6,8 @@ use super::visuals::HumanChannels;
 use super::{
     normalize_squat, read_quat_wxyz_le, read_u32_le, read_vec3_le, vec3_is_finite, ActorId,
     AnimSetId, AnimationSetKey, CutsceneHost, CutsceneRecorder, FrameKey, LiveCutsceneHostAdapter,
-    ModelArena, ModelKey, SQuat, SceneKey, ACTOR_ENTITY, ACTOR_HUMAN, ACTOR_PLAYER,
+    ModelArena, ModelKey, SQuat, SceneKey, ACTOR_CAR, ACTOR_ENTITY, ACTOR_HUMAN, ACTOR_PLAYER,
+    CAR_REC_TYPE_PART,
 };
 use crate::cutscene_recorder::{CutsceneRecordKey, CutsceneRecords};
 use crate::human_actor::{
@@ -84,6 +85,17 @@ impl LiveCutsceneHostAdapter<'_> {
         })
     }
 
+    fn is_car_stream(&self, actor: ActorId, recording: &CutsceneRecorder) -> bool {
+        let handle = self.actor_records_handle(actor);
+        let by_recording = recording.recording.actors.iter().any(|entry| {
+            entry.records == handle && entry.actor == Some(actor) && entry.actor_type == ACTOR_CAR
+        });
+        by_recording
+            || self
+                .binding(actor)
+                .is_some_and(|b| b.actor_type == ACTOR_CAR)
+    }
+
     fn human_error(&mut self, actor: ActorId, offset: usize, error: String) {
         let name = self
             .binding(actor)
@@ -99,7 +111,11 @@ impl LiveCutsceneHostAdapter<'_> {
         recording: &CutsceneRecorder,
         key: CutsceneRecordKey<'_>,
     ) {
+        self.tick_scaled_time = Some(recording.scaled_time);
         if key.kind == 0 || !self.is_human_stream(actor, recording) {
+            if self.is_car_stream(actor, recording) && key.kind == CAR_REC_TYPE_PART {
+                self.apply_car_part_dropout(actor, key.bytes);
+            }
             self.actor_play_record_bytes(
                 actor,
                 recording.scaled_time,
@@ -126,8 +142,11 @@ impl LiveCutsceneHostAdapter<'_> {
         recording: &CutsceneRecorder,
         records: &CutsceneRecords,
     ) {
+        self.tick_scaled_time = Some(recording.scaled_time);
+        self.tick_dt_ms = Some(dt);
         if !self.is_human_stream(actor, recording) {
-            self.actor_play_step(actor, dt);
+            let is_car = self.is_car_stream(actor, recording);
+            self.play_non_human_step(actor, dt, recording, records, is_car);
             return;
         }
         if self.host.visuals.error.is_some() {

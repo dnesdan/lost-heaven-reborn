@@ -10,7 +10,7 @@
 //! (`release_gameplay_tick_host`).
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::f32::consts::{PI, TAU};
 
@@ -271,7 +271,7 @@ type VehicleDeformEntry = (MeshLevelKey, Vec<[f32; 3]>);
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VehicleDeformBackup {
-    entries: HashMap<(u64, u32), VehicleDeformEntry>,
+    entries: BTreeMap<(u64, u32), VehicleDeformEntry>,
 }
 
 impl VehicleDeformBackup {
@@ -305,7 +305,7 @@ impl VehicleDeformBackup {
     }
 
     pub fn drain_all(&mut self) -> impl Iterator<Item = (MeshLevelKey, Vec<[f32; 3]>)> + '_ {
-        self.entries.drain().map(|(_, pair)| pair)
+        std::mem::take(&mut self.entries).into_values()
     }
 }
 
@@ -930,7 +930,7 @@ pub struct GameplaySessionState {
     vehicle_damage: destruction::VehicleDamageState,
     /// Per-vehicle wheel puncture flags keyed by car root [`FrameKey`] raw ID
     /// (`0 = FL`, `1 = FR`, `2 = RL`, `3 = RR`).
-    pub punctured_wheels_by_car: HashMap<u32, [bool; 4]>,
+    pub punctured_wheels_by_car: BTreeMap<u32, [bool; 4]>,
     /// Original local positions of punctured wheel frames tucked upward for droop,
     /// restored cleanly on retry and `release_gameplay_tick_host`.
     pub saved_wheel_local_positions: Vec<(FrameKey, [f32; 3])>,
@@ -945,7 +945,7 @@ pub struct GameplaySessionState {
     pub pending_glass_shatter_sfx: bool,
     /// Lip-sync dubbing owner driving facial morph weights (`tables/dat/{speech}.dat`).
     pub dabing_owner: DabingOwner,
-    pub(in crate::mission_load_session) active_speech: Option<speech::ActiveSpeech>,
+    pub(in crate::mission_load_session) active_speech: speech::ActiveSpeechPool,
     /// Active speaking face frame with morph regions/levels driven by `dabing_owner`.
     pub lip_sync_face_frame: Option<FrameKey>,
     /// Fallback jaw/head bone `(frame, orig_local_pos, orig_local_rot)` when no
@@ -971,7 +971,7 @@ pub struct GameplaySessionState {
     /// Display/model identifier of `garage_spawned_car`.
     pub garage_spawned_car_name: Option<String>,
     /// Real 3D feet world Y coordinates for `combat_targets` keyed by `CombatTarget::id`.
-    pub combat_target_y: HashMap<u32, f32>,
+    pub combat_target_y: BTreeMap<u32, f32>,
     /// Real 3D vertical hit zone (`Head` / `Body` / `Legs`) recorded by the most recent player gunshot.
     pub last_shot_hit_zone: Option<crate::combat_gameplay::HitZone>,
     /// Throttle cooldown (ms) preventing empty-fuel toast spam while holding accelerator.
@@ -1349,14 +1349,14 @@ impl Default for GameplaySessionState {
             initial_spawn_yaw: 0.0,
             vehicle_deform_backup: VehicleDeformBackup::new(),
             vehicle_damage: destruction::VehicleDamageState::default(),
-            punctured_wheels_by_car: HashMap::new(),
+            punctured_wheels_by_car: BTreeMap::new(),
             saved_wheel_local_positions: Vec::new(),
             punctured_wheel_spark_positions: Vec::with_capacity(4),
             shattered_glass_frames: Vec::new(),
             glass_shards: Vec::with_capacity(MAX_GLASS_SHARDS),
             pending_glass_shatter_sfx: false,
             dabing_owner: DabingOwner::new(),
-            active_speech: None,
+            active_speech: speech::ActiveSpeechPool::new(),
             lip_sync_face_frame: None,
             lip_sync_fallback_jaw: None,
             lip_sync_fallback_ms: 0,
@@ -1368,7 +1368,7 @@ impl Default for GameplaySessionState {
             garage_spawned_car_actor: None,
             garage_spawned_car_record: None,
             garage_spawned_car_name: None,
-            combat_target_y: HashMap::new(),
+            combat_target_y: BTreeMap::new(),
             last_shot_hit_zone: None,
             fuel_empty_toast_cooldown_ms: 0,
             yellow_pete_gunshop: crate::city_services::YellowPeteGunshopState::default(),
@@ -2490,7 +2490,7 @@ fn synthesize_lip_sync_dat_words(stem: &str) -> Vec<u32> {
 
 struct ArenaDabingFaceSink<'a> {
     arena: &'a mut ModelArena,
-    face_frame: Option<FrameKey>,
+    allowed_faces: Vec<FrameKey>,
     jaw_frame: Option<FrameKey>,
     jaw_open: f32,
     wrote_weight: bool,
@@ -2498,7 +2498,10 @@ struct ArenaDabingFaceSink<'a> {
 
 impl DabingFaceSink for ArenaDabingFaceSink<'_> {
     fn set_face_weight(&mut self, face: DabingFaceId, region: u32, level: u32, weight: f32) {
-        if self.face_frame.or(self.jaw_frame) != Some(FrameKey(face.0)) {
+        let key = FrameKey(face.0);
+        let is_face = self.allowed_faces.contains(&key);
+        let is_jaw = self.jaw_frame == Some(key);
+        if !is_face && !is_jaw {
             return;
         }
         let w = if weight.is_finite() {
@@ -2506,16 +2509,74 @@ impl DabingFaceSink for ArenaDabingFaceSink<'_> {
         } else {
             0.0
         };
-        if level > 0 && w > self.jaw_open {
+        if is_jaw && level > 0 && w > self.jaw_open {
             self.jaw_open = w;
         }
         self.wrote_weight = true;
-        if let Some(frame) = self.face_frame {
+        if is_face {
             let _ = self
                 .arena
-                .set_morph_weight(frame, region as i32, level as i32, w);
+                .set_morph_weight(key, region as i32, level as i32, w);
         }
     }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+fn resolve_frame_key_stable_name(arena: &ModelArena, frame: FrameKey) -> Option<String> {
+    if arena.frame(frame).is_err() {
+        return None;
+    }
+    let raw = actor_frame_name(arena, frame);
+    let nul_trimmed = raw.split(|&b| b == 0).next().unwrap_or_default();
+    let decoded = String::from_utf8_lossy(nul_trimmed);
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bounded = truncate_utf8_bytes(trimmed, 256);
+    (!bounded.trim().is_empty()).then_some(bounded)
+}
+
+fn resolve_frame_ref_stable_name(
+    arena: &ModelArena,
+    frame_ref: FrameReferenceId,
+) -> Option<String> {
+    let key = FrameKey(frame_ref.identity());
+    if arena.frame(key).is_err() {
+        return None;
+    }
+    resolve_frame_key_stable_name(arena, key)
+}
+
+fn resolve_actor_stable_name(
+    world: &crate::actor_world::ActorWorld,
+    arena: &ModelArena,
+    actor: ActorReferenceId,
+) -> Option<String> {
+    let fref = world.state(actor).ok()?.frame_id()?;
+    resolve_frame_ref_stable_name(arena, fref)
+}
+
+fn resolve_program_stable_name(program: &crate::original_program::CProgram) -> Option<String> {
+    let raw = program.name()?.c_bytes()?;
+    let nul_trimmed = raw.split(|&b| b == 0).next().unwrap_or_default();
+    let decoded = String::from_utf8_lossy(nul_trimmed);
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bounded = truncate_utf8_bytes(trimmed, 256);
+    (!bounded.trim().is_empty()).then_some(bounded)
 }
 
 impl MissionLoadSession {
@@ -3123,6 +3184,8 @@ impl MissionLoadSession {
                     0
                 },
                 vm_programs: self.capture_vm_program_states(),
+                vm_programs_full: self.capture_vm_program_states_full(),
+                world_state: self.capture_world_actor_state(),
             },
             player,
             car,
@@ -3173,7 +3236,7 @@ impl MissionLoadSession {
             };
 
         let world = &loader.content.actors.world;
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = BTreeSet::new();
         for source in [
             ActorSource::Primary,
             ActorSource::Static,
@@ -3206,6 +3269,893 @@ impl MissionLoadSession {
         out
     }
 
+    /// Capture full live `Ready` `C_program` VM execution states (`VMS2`) for
+    /// entity, detector, and global mission programs, translating volatile
+    /// actor/frame registers into stable names so saves survive scene reloads.
+    pub fn capture_vm_program_states_full(
+        &self,
+    ) -> Vec<crate::binary_savegame::BinaryVmProgramFullState> {
+        let Some(loader) = self.loader.as_ref() else {
+            return Vec::new();
+        };
+        let world = &loader.content.actors.world;
+        let arena = &self.arena;
+        let mut out = Vec::new();
+        let mut capture_one =
+            |kind: u8,
+             owner_name: String,
+             owner_id: u32,
+             program: &crate::original_program::CProgram| {
+                if out.len() >= 512 {
+                    return;
+                }
+                let Some(snap) = program.capture_full_vm_state(
+                    |actor_id| resolve_actor_stable_name(world, arena, actor_id),
+                    |frame_id| resolve_frame_ref_stable_name(arena, frame_id),
+                ) else {
+                    return;
+                };
+                out.push(
+                    crate::binary_savegame::BinaryVmProgramFullState::from_snapshot(
+                        kind, owner_name, owner_id, snap,
+                    ),
+                );
+            };
+
+        let mut seen = BTreeSet::new();
+        for source in [
+            ActorSource::Primary,
+            ActorSource::Static,
+            ActorSource::Active,
+        ] {
+            for slot in world.source(source) {
+                let Some(actor) = *slot else {
+                    continue;
+                };
+                if !seen.insert(actor.identity()) {
+                    continue;
+                }
+                if let Ok(entity) = world.entity(actor) {
+                    if let Some(program) = entity.program() {
+                        let owner_name = resolve_actor_stable_name(world, arena, actor)
+                            .or_else(|| resolve_program_stable_name(program))
+                            .unwrap_or_default();
+                        capture_one(0, owner_name, actor.identity(), program);
+                    }
+                }
+                if let Ok(detector) = world.detector(actor) {
+                    if let Some(program) = detector.program() {
+                        let owner_name = resolve_actor_stable_name(world, arena, actor)
+                            .or_else(|| resolve_program_stable_name(program))
+                            .unwrap_or_default();
+                        capture_one(1, owner_name, actor.identity(), program);
+                    }
+                }
+            }
+        }
+        for (idx, program) in loader.content.programs().iter().enumerate() {
+            if let Ok(owner_id) = u32::try_from(idx) {
+                let owner_name = resolve_program_stable_name(program)
+                    .unwrap_or_else(|| format!("global_{owner_id}"));
+                capture_one(2, owner_name, owner_id, program);
+            }
+        }
+        out
+    }
+
+    fn collect_named_scene_frames(
+        &self,
+    ) -> (BTreeMap<String, FrameKey>, BTreeMap<String, FrameKey>) {
+        let mut by_name = BTreeMap::new();
+        let mut by_name_lower = BTreeMap::new();
+        let mut stack: Vec<FrameKey> = Vec::new();
+        if let Ok(Some(scene_key)) = self.scene() {
+            stack.push(scene_key.root());
+            if let Ok(scene) = self.arena.scene(scene_key) {
+                for &sector in &scene.sectors {
+                    stack.push(sector.frame());
+                }
+            }
+        }
+        if let Some(loader) = self.loader.as_ref() {
+            let world = &loader.content.actors.world;
+            for source in [
+                ActorSource::Primary,
+                ActorSource::Static,
+                ActorSource::Active,
+            ] {
+                for slot in world.source(source) {
+                    if let Some(actor) = *slot {
+                        if let Some(fk) = self.resolve_live_actor_frame(actor) {
+                            stack.push(fk);
+                        }
+                    }
+                }
+            }
+        }
+        let mut visited: BTreeSet<u32> = BTreeSet::new();
+        while let Some(fk) = stack.pop() {
+            if !visited.insert(fk.0) {
+                continue;
+            }
+            if let Some(name) = resolve_frame_key_stable_name(&self.arena, fk) {
+                let lower = name.to_ascii_lowercase();
+                by_name.entry(name).or_insert(fk);
+                by_name_lower.entry(lower).or_insert(fk);
+            }
+            if let Ok(links) = self.arena.links(fk) {
+                if let Some(child) = links.child {
+                    stack.push(child);
+                }
+                if let Some(next) = links.next {
+                    stack.push(next);
+                }
+            }
+        }
+        (by_name, by_name_lower)
+    }
+
+    /// Restore full live `Ready` `C_program` VM execution states (`VMS2`), matching
+    /// stably by `(kind, owner_name)` with `owner_id` fallback and re-resolving
+    /// saved actor/frame register names to current live handles.
+    pub fn restore_vm_program_states_full(
+        &mut self,
+        states: &[crate::binary_savegame::BinaryVmProgramFullState],
+    ) -> usize {
+        if states.is_empty() {
+            return 0;
+        }
+        let (frames_by_name, frames_by_name_lower) = self.collect_named_scene_frames();
+        let frame_refs_by_name: BTreeMap<String, FrameReferenceId> = frames_by_name
+            .iter()
+            .map(|(k, &fk)| (k.clone(), self.arena.lookup_reference(fk)))
+            .collect();
+        let frame_refs_by_name_lower: BTreeMap<String, FrameReferenceId> = frames_by_name_lower
+            .iter()
+            .map(|(k, &fk)| (k.clone(), self.arena.lookup_reference(fk)))
+            .collect();
+
+        let Some(loader) = self.loader.as_mut() else {
+            return 0;
+        };
+        let arena = &self.arena;
+        let mut actors_by_identity: BTreeMap<u32, ActorReferenceId> = BTreeMap::new();
+        let mut actors_by_name: BTreeMap<String, ActorReferenceId> = BTreeMap::new();
+        let mut actors_by_name_lower: BTreeMap<String, ActorReferenceId> = BTreeMap::new();
+        let mut entity_by_name: BTreeMap<String, ActorReferenceId> = BTreeMap::new();
+        let mut entity_by_name_lower: BTreeMap<String, ActorReferenceId> = BTreeMap::new();
+        let mut detector_by_name: BTreeMap<String, ActorReferenceId> = BTreeMap::new();
+        let mut detector_by_name_lower: BTreeMap<String, ActorReferenceId> = BTreeMap::new();
+        let mut global_by_name: BTreeMap<String, usize> = BTreeMap::new();
+        let mut global_by_name_lower: BTreeMap<String, usize> = BTreeMap::new();
+
+        {
+            let world = &loader.content.actors.world;
+            let mut seen = BTreeSet::new();
+            for source in [
+                ActorSource::Primary,
+                ActorSource::Static,
+                ActorSource::Active,
+            ] {
+                for slot in world.source(source) {
+                    let Some(actor) = *slot else {
+                        continue;
+                    };
+                    if !seen.insert(actor.identity()) {
+                        continue;
+                    }
+                    actors_by_identity.insert(actor.identity(), actor);
+                    if let Some(name) = resolve_actor_stable_name(world, arena, actor) {
+                        let lower = name.to_ascii_lowercase();
+                        actors_by_name.entry(name.clone()).or_insert(actor);
+                        actors_by_name_lower.entry(lower.clone()).or_insert(actor);
+                        if world.entity(actor).is_ok() {
+                            entity_by_name.entry(name.clone()).or_insert(actor);
+                            entity_by_name_lower.entry(lower.clone()).or_insert(actor);
+                        }
+                        if world.detector(actor).is_ok() {
+                            detector_by_name.entry(name).or_insert(actor);
+                            detector_by_name_lower.entry(lower).or_insert(actor);
+                        }
+                    }
+                    if let Ok(entity) = world.entity(actor) {
+                        if let Some(pname) = entity.program().and_then(resolve_program_stable_name)
+                        {
+                            let lower = pname.to_ascii_lowercase();
+                            entity_by_name.entry(pname).or_insert(actor);
+                            entity_by_name_lower.entry(lower).or_insert(actor);
+                        }
+                    }
+                    if let Ok(detector) = world.detector(actor) {
+                        if let Some(pname) =
+                            detector.program().and_then(resolve_program_stable_name)
+                        {
+                            let lower = pname.to_ascii_lowercase();
+                            detector_by_name.entry(pname).or_insert(actor);
+                            detector_by_name_lower.entry(lower).or_insert(actor);
+                        }
+                    }
+                }
+            }
+            for (idx, program) in loader.content.programs().iter().enumerate() {
+                if let Some(pname) = resolve_program_stable_name(program) {
+                    let lower = pname.to_ascii_lowercase();
+                    global_by_name.entry(pname).or_insert(idx);
+                    global_by_name_lower.entry(lower).or_insert(idx);
+                }
+            }
+        }
+
+        let lookup_actor = |name: &str| -> Option<ActorReferenceId> {
+            actors_by_name.get(name).copied().or_else(|| {
+                actors_by_name_lower
+                    .get(&name.to_ascii_lowercase())
+                    .copied()
+            })
+        };
+        let lookup_frame = |name: &str| -> Option<FrameReferenceId> {
+            frame_refs_by_name.get(name).copied().or_else(|| {
+                frame_refs_by_name_lower
+                    .get(&name.to_ascii_lowercase())
+                    .copied()
+            })
+        };
+
+        let mut restored = 0usize;
+        for state in states {
+            let snap = state.to_snapshot();
+            let owner_trimmed = state.owner_name.trim();
+            match state.kind {
+                0 => {
+                    let actor = (!owner_trimmed.is_empty())
+                        .then(|| {
+                            entity_by_name.get(owner_trimmed).copied().or_else(|| {
+                                entity_by_name_lower
+                                    .get(&owner_trimmed.to_ascii_lowercase())
+                                    .copied()
+                            })
+                        })
+                        .flatten()
+                        .or_else(|| actors_by_identity.get(&state.owner_id).copied());
+                    let Some(actor) = actor else {
+                        continue;
+                    };
+                    let world = &mut loader.content.actors.world;
+                    if let Ok(Some(mut program)) = world.take_entity_program(actor) {
+                        if program.restore_full_vm_state(&snap, lookup_actor, lookup_frame) {
+                            restored += 1;
+                        }
+                        let _ = world.return_entity_program(actor, Some(program));
+                    }
+                }
+                1 => {
+                    let actor = (!owner_trimmed.is_empty())
+                        .then(|| {
+                            detector_by_name.get(owner_trimmed).copied().or_else(|| {
+                                detector_by_name_lower
+                                    .get(&owner_trimmed.to_ascii_lowercase())
+                                    .copied()
+                            })
+                        })
+                        .flatten()
+                        .or_else(|| actors_by_identity.get(&state.owner_id).copied());
+                    let Some(actor) = actor else {
+                        continue;
+                    };
+                    let world = &mut loader.content.actors.world;
+                    if let Ok(Some(mut program)) = world.take_detector_program(actor) {
+                        if program.restore_full_vm_state(&snap, lookup_actor, lookup_frame) {
+                            restored += 1;
+                        }
+                        let _ = world.return_detector_program(actor, Some(program));
+                    }
+                }
+                2 => {
+                    let idx = (!owner_trimmed.is_empty())
+                        .then(|| {
+                            global_by_name.get(owner_trimmed).copied().or_else(|| {
+                                global_by_name_lower
+                                    .get(&owner_trimmed.to_ascii_lowercase())
+                                    .copied()
+                            })
+                        })
+                        .flatten()
+                        .unwrap_or(state.owner_id as usize);
+                    if let Some(program) = loader.content.program_mut(idx) {
+                        if program.restore_full_vm_state(&snap, lookup_actor, lookup_frame) {
+                            restored += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        restored
+    }
+
+    /// Capture live world door, entity/NPC, detector, broken glass, objective,
+    /// countdown timer, and unbreakable car states (`WRL1`). Returns `None` when
+    /// none of those world records exist on the session.
+    pub fn capture_world_actor_state(
+        &self,
+    ) -> Option<crate::binary_savegame::BinaryWorldActorState> {
+        use crate::binary_savegame::{
+            BinaryDetectorState, BinaryDoorState, BinaryEntityActorState, BinaryWorldActorState,
+            MAX_BROKEN_WORLD_GLASS, MAX_MISSION_OBJECTIVES, MAX_UNBREAKABLE_CARS,
+            MAX_WORLD_DETECTORS, MAX_WORLD_DOORS, MAX_WORLD_ENTITIES,
+        };
+
+        let mut doors = Vec::new();
+        let mut entities = Vec::new();
+        let mut detectors = Vec::new();
+        let mut unbreakable_cars = Vec::new();
+        let mut unbreakable_seen = BTreeSet::new();
+
+        let player_actor = self.resolve_gameplay_player_actor();
+        if let Some(loader) = self.loader.as_ref() {
+            let world = &loader.content.actors.world;
+            let mut seen = BTreeSet::new();
+            for source in [
+                ActorSource::Primary,
+                ActorSource::Static,
+                ActorSource::Active,
+            ] {
+                for slot in world.source(source) {
+                    let Some(actor) = *slot else {
+                        continue;
+                    };
+                    if !seen.insert(actor.identity()) {
+                        continue;
+                    }
+                    let Ok(st) = world.state(actor) else {
+                        continue;
+                    };
+
+                    if self
+                        .gameplay_tick
+                        .mission_scripts
+                        .unbreakable_cars
+                        .contains(&actor.identity())
+                        && unbreakable_cars.len() < MAX_UNBREAKABLE_CARS
+                    {
+                        if let Some(car_name) = resolve_actor_stable_name(world, &self.arena, actor)
+                        {
+                            if unbreakable_seen.insert(car_name.to_ascii_lowercase()) {
+                                unbreakable_cars.push(car_name);
+                            }
+                        }
+                    }
+
+                    match st.vtable {
+                        ActorVtable::Door if doors.len() < MAX_WORLD_DOORS => {
+                            let Some(frame_name) =
+                                resolve_actor_stable_name(world, &self.arena, actor)
+                            else {
+                                continue;
+                            };
+                            let Ok(door) = world.door(actor) else {
+                                continue;
+                            };
+                            let active = self
+                                .gameplay_tick
+                                .active_doors
+                                .iter()
+                                .find(|d| d.actor == actor);
+                            let in_gameinit = (door.flags & DOORF_IN_GAMEINIT) != 0;
+                            let open = if let Some(ad) = active {
+                                matches!(
+                                    ad.motion,
+                                    DoorMotionState::Open | DoorMotionState::Opening
+                                )
+                            } else if in_gameinit {
+                                matches!(
+                                    door.motion_state(),
+                                    Some(DoorMotionState::Open | DoorMotionState::Opening)
+                                ) || door.open != 0
+                            } else {
+                                door.open != 0
+                            };
+                            let angle = if let Some(ad) = active {
+                                finite_or_zero(ad.angle)
+                            } else if in_gameinit {
+                                finite_or_zero(door.angle)
+                            } else if open {
+                                finite_or_zero(door.max_angle)
+                            } else {
+                                0.0
+                            };
+                            let locked = door.is_locked() || (door.flags & DOORF_LOCKED) != 0;
+                            let usable = (door.flags & DOORF_NO_USE) == 0
+                                && (!in_gameinit || door.using_listed);
+                            doors.push(BinaryDoorState {
+                                frame_name,
+                                open,
+                                locked,
+                                usable,
+                                angle,
+                            });
+                        }
+                        ActorVtable::Entity | ActorVtable::Human
+                            if Some(actor) != player_actor
+                                && entities.len() < MAX_WORLD_ENTITIES =>
+                        {
+                            let Some(frame_name) =
+                                resolve_actor_stable_name(world, &self.arena, actor)
+                            else {
+                                continue;
+                            };
+                            let frame = self.resolve_live_actor_frame(actor);
+                            let pos = frame
+                                .and_then(|fk| self.frame_world_or_local_pos(fk))
+                                .filter(|p| p.iter().all(|v| v.is_finite()))
+                                .unwrap_or_else(|| flush_vec3(st.pos()));
+                            let yaw = frame
+                                .and_then(|fk| self.arena.state(fk).ok())
+                                .map(|fst| {
+                                    yaw_from_direction([
+                                        fst.world.elements[8],
+                                        fst.world.elements[9],
+                                        fst.world.elements[10],
+                                    ])
+                                })
+                                .filter(|v| v.is_finite())
+                                .unwrap_or_else(|| yaw_from_direction(st.dir()));
+                            let yaw = if yaw.is_finite() {
+                                wrap_angle(yaw)
+                            } else {
+                                0.0
+                            };
+                            let (health, active_weapon_id, in_car_name) =
+                                if let Ok(human) = world.human(actor) {
+                                    let hp =
+                                        finite_or_zero(human.current_properties.float_component(
+                                            crate::human_actor::HUMAN_PROPERTY_ENERGY,
+                                        ));
+                                    let weapon = human.weapon_kind();
+                                    let car_name = human.car().and_then(|car_actor| {
+                                        resolve_actor_stable_name(world, &self.arena, car_actor)
+                                    });
+                                    (hp, weapon, car_name)
+                                } else {
+                                    (0.0, 0, None)
+                                };
+                            let (ai_state, ai_substate) = if let Ok(entity) = world.entity(actor) {
+                                let gi = entity.game_init_state();
+                                if gi.ai_state != 0 || gi.ai_substate != 0 {
+                                    (gi.ai_state, gi.ai_substate.max(0) as u32)
+                                } else if let Some(&(s, sub, _)) = self
+                                    .gameplay_tick
+                                    .mission_scripts
+                                    .entity_ai_states
+                                    .get(&actor.identity())
+                                {
+                                    (s, sub)
+                                } else {
+                                    (0, 0)
+                                }
+                            } else {
+                                self.gameplay_tick
+                                    .mission_scripts
+                                    .entity_ai_states
+                                    .get(&actor.identity())
+                                    .map_or((0, 0), |&(s, sub, _)| (s, sub))
+                            };
+                            entities.push(BinaryEntityActorState {
+                                frame_name,
+                                pos: flush_vec3(pos),
+                                yaw,
+                                health,
+                                ai_state,
+                                ai_substate,
+                                active_weapon_id,
+                                dead: st.get_dead(),
+                                in_car_name,
+                            });
+                        }
+                        ActorVtable::Detector if detectors.len() < MAX_WORLD_DETECTORS => {
+                            let Some(frame_name) =
+                                resolve_actor_stable_name(world, &self.arena, actor)
+                            else {
+                                continue;
+                            };
+                            let Ok(det) = world.detector(actor) else {
+                                continue;
+                            };
+                            let wait_for_use = det.wait_for_use
+                                || self.gameplay_tick.mission_scripts.is_waiting_for_use(actor);
+                            detectors.push(BinaryDetectorState {
+                                frame_name,
+                                signal: i32::from(det.get_signal()),
+                                wait_for_use,
+                                wait_for_hit: det.wait_for_hit,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let mut broken_world_glass = Vec::new();
+        let mut glass_seen = BTreeSet::new();
+        for &(frame, _) in &self.gameplay_tick.shattered_glass_frames {
+            if broken_world_glass.len() >= MAX_BROKEN_WORLD_GLASS {
+                break;
+            }
+            if let Some(name) = resolve_frame_key_stable_name(&self.arena, frame) {
+                if glass_seen.insert(name.to_ascii_lowercase()) {
+                    broken_world_glass.push(name);
+                }
+            }
+        }
+
+        let mission_objectives: Vec<i32> = self
+            .game_inline
+            .objectives()
+            .iter()
+            .take(MAX_MISSION_OBJECTIVES)
+            .map(|&id| id as i32)
+            .collect();
+
+        let active_timer_ms = self.indicators.as_ref().and_then(|hud| {
+            hud.is_shown(crate::indicators::INDF_TIMER)
+                .then(|| hud.timer_get_interval())
+        });
+
+        if doors.is_empty()
+            && entities.is_empty()
+            && detectors.is_empty()
+            && broken_world_glass.is_empty()
+            && mission_objectives.is_empty()
+            && active_timer_ms.is_none()
+            && unbreakable_cars.is_empty()
+        {
+            return None;
+        }
+
+        Some(BinaryWorldActorState {
+            doors,
+            entities,
+            detectors,
+            broken_world_glass,
+            mission_objectives,
+            active_timer_ms,
+            unbreakable_cars,
+        })
+    }
+
+    /// Restore live world door, entity/NPC, detector, broken glass, objective,
+    /// countdown timer, and unbreakable car states from a `WRL1` payload with
+    /// zero frame/using-object leaks.
+    pub fn restore_world_actor_state(
+        &mut self,
+        world_state: &crate::binary_savegame::BinaryWorldActorState,
+    ) {
+        let (frames_by_name, frames_by_name_lower) = self.collect_named_scene_frames();
+
+        // Build deterministic name -> actor lookup tables from live ActorWorld.
+        let mut doors_by_name: BTreeMap<String, ActorReferenceId> = BTreeMap::new();
+        let mut doors_by_name_lower: BTreeMap<String, ActorReferenceId> = BTreeMap::new();
+        let mut entities_by_name: BTreeMap<String, ActorReferenceId> = BTreeMap::new();
+        let mut entities_by_name_lower: BTreeMap<String, ActorReferenceId> = BTreeMap::new();
+        let mut detectors_by_name: BTreeMap<String, ActorReferenceId> = BTreeMap::new();
+        let mut detectors_by_name_lower: BTreeMap<String, ActorReferenceId> = BTreeMap::new();
+        let mut cars_by_name: BTreeMap<String, ActorReferenceId> = BTreeMap::new();
+        let mut cars_by_name_lower: BTreeMap<String, ActorReferenceId> = BTreeMap::new();
+
+        if let Some(loader) = self.loader.as_ref() {
+            let world = &loader.content.actors.world;
+            let mut seen = BTreeSet::new();
+            for source in [
+                ActorSource::Primary,
+                ActorSource::Static,
+                ActorSource::Active,
+            ] {
+                for slot in world.source(source) {
+                    let Some(actor) = *slot else {
+                        continue;
+                    };
+                    if !seen.insert(actor.identity()) {
+                        continue;
+                    }
+                    let Ok(st) = world.state(actor) else {
+                        continue;
+                    };
+                    let Some(name) = resolve_actor_stable_name(world, &self.arena, actor) else {
+                        continue;
+                    };
+                    let lower = name.to_ascii_lowercase();
+                    match st.vtable {
+                        ActorVtable::Door => {
+                            doors_by_name.entry(name).or_insert(actor);
+                            doors_by_name_lower.entry(lower).or_insert(actor);
+                        }
+                        ActorVtable::Entity | ActorVtable::Human => {
+                            entities_by_name.entry(name).or_insert(actor);
+                            entities_by_name_lower.entry(lower).or_insert(actor);
+                        }
+                        ActorVtable::Detector => {
+                            detectors_by_name.entry(name).or_insert(actor);
+                            detectors_by_name_lower.entry(lower).or_insert(actor);
+                        }
+                        ActorVtable::Car | ActorVtable::CarEx | ActorVtable::TrafficCar => {
+                            cars_by_name.entry(name).or_insert(actor);
+                            cars_by_name_lower.entry(lower).or_insert(actor);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // 1. Restore C_door actors (locked, usable, open/closed, angle).
+        for saved in &world_state.doors {
+            let key = saved.frame_name.trim();
+            let Some(actor) = doors_by_name
+                .get(key)
+                .copied()
+                .or_else(|| doors_by_name_lower.get(&key.to_ascii_lowercase()).copied())
+            else {
+                continue;
+            };
+            let door_meta = self.loader.as_mut().and_then(|loader| {
+                let world = &mut loader.content.actors.world;
+                let _ = world.set_door_locked(actor, saved.locked);
+                let door = world.door(actor).ok()?;
+                let in_gameinit = (door.flags & DOORF_IN_GAMEINIT) != 0;
+                let max_angle = if door.max_angle.is_finite() && door.max_angle.abs() > 0.05 {
+                    door.max_angle.abs().clamp(0.1, 3.0)
+                } else {
+                    std::f32::consts::FRAC_PI_2
+                };
+                let open_speed = if door.open_speed.is_finite() && door.open_speed > 1e-5 {
+                    door.open_speed.clamp(0.0005, 0.05)
+                } else {
+                    0.004
+                };
+                let close_speed = if door.close_speed.is_finite() && door.close_speed > 1e-5 {
+                    door.close_speed.clamp(0.0005, 0.05)
+                } else {
+                    0.004
+                };
+                let reverse = door.reverse != 0;
+                if in_gameinit {
+                    let _ = world.door_enable_using(actor, saved.usable, &mut self.using_object);
+                    let angle = finite_or_zero(saved.angle);
+                    let percent = if saved.open || angle.abs() > 1e-4 {
+                        if max_angle > 1e-4 {
+                            (angle / max_angle * 100.0).clamp(0.0, 100.0)
+                        } else if saved.open {
+                            100.0
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    };
+                    let _ = world.door_set_open_pose(
+                        &mut self.arena,
+                        &mut self.collision,
+                        actor,
+                        percent,
+                    );
+                }
+                Some((in_gameinit, max_angle, open_speed, close_speed, reverse))
+            });
+            if let Some((false, max_angle, open_speed, close_speed, reverse)) = door_meta {
+                let angle = if saved.angle.is_finite() && saved.angle.abs() > 1e-4 {
+                    saved
+                        .angle
+                        .clamp(-std::f32::consts::PI, std::f32::consts::PI)
+                } else if saved.open {
+                    max_angle
+                } else {
+                    0.0
+                };
+                if saved.open || angle.abs() > 1e-4 {
+                    if let Some(door_frame) = self.resolve_live_actor_frame(actor) {
+                        let orig_rot =
+                            self.arena
+                                .graph
+                                .frame_rotation(door_frame)
+                                .unwrap_or(SQuat {
+                                    wxyz: [1.0, 0.0, 0.0, 0.0],
+                                });
+                        self.gameplay_tick.active_doors.push(ActiveDoorState {
+                            actor,
+                            frame: door_frame,
+                            orig_rot,
+                            base_rot: orig_rot,
+                            angle,
+                            max_angle,
+                            open_speed,
+                            close_speed,
+                            reverse,
+                            motion: if saved.open {
+                                DoorMotionState::Open
+                            } else {
+                                DoorMotionState::Closed
+                            },
+                        });
+                        Self::apply_door_frame_rotation(
+                            &mut self.arena,
+                            door_frame,
+                            orig_rot,
+                            reverse,
+                            angle,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Restore C_entity / mission human actors (pos, yaw, health, AI state, weapon, dead, car seat).
+        for saved in &world_state.entities {
+            let key = saved.frame_name.trim();
+            let Some(actor) = entities_by_name.get(key).copied().or_else(|| {
+                entities_by_name_lower
+                    .get(&key.to_ascii_lowercase())
+                    .copied()
+            }) else {
+                continue;
+            };
+            let clean_pos = flush_vec3(saved.pos);
+            let dir = direction_from_yaw(wrap_angle(finite_or_zero(saved.yaw)));
+            if let Some(frame) = self.resolve_live_actor_frame(actor) {
+                let local_pos = self.world_pos_to_frame_local(frame, clean_pos);
+                let _ = self.arena.set_frame_position(frame, local_pos);
+                let _ = self.arena.set_frame_direction(frame, dir, 0.0);
+                let _ = self.arena.update_frame(frame);
+            }
+            let car_actor = saved.in_car_name.as_deref().and_then(|car_name| {
+                let ckey = car_name.trim();
+                cars_by_name
+                    .get(ckey)
+                    .copied()
+                    .or_else(|| cars_by_name_lower.get(&ckey.to_ascii_lowercase()).copied())
+            });
+            if let Some(loader) = self.loader.as_mut() {
+                let world = &mut loader.content.actors.world;
+                if let Ok(base) = world.state_mut_inner(actor) {
+                    base.set_pos(clean_pos);
+                    base.set_dir(dir);
+                }
+                let _ = world.set_actor_dead(actor, saved.dead);
+                let _ = world.set_human_property(
+                    actor,
+                    crate::human_actor::HUMAN_PROPERTY_ENERGY,
+                    finite_or_zero(saved.health).max(0.0),
+                );
+                if let Ok(human) = world.human_mut(actor) {
+                    human.set_weapon_kind(saved.active_weapon_id);
+                }
+                let _ = world.set_human_car(actor, car_actor);
+                if let Ok(entity) = world.entity_mut(actor) {
+                    let gi = entity.game_init_state_mut();
+                    gi.ai_state = saved.ai_state;
+                    gi.ai_substate = saved.ai_substate as i32;
+                }
+            }
+            if saved.ai_state != 0 || saved.ai_substate != 0 {
+                self.gameplay_tick
+                    .mission_scripts
+                    .entity_ai_states
+                    .insert(actor.identity(), (saved.ai_state, saved.ai_substate, 0));
+            } else {
+                self.gameplay_tick
+                    .mission_scripts
+                    .entity_ai_states
+                    .remove(&actor.identity());
+            }
+        }
+
+        // 3. Restore C_detector actors (signal, wait_for_hit, wait_for_use).
+        for saved in &world_state.detectors {
+            let key = saved.frame_name.trim();
+            let Some(actor) = detectors_by_name.get(key).copied().or_else(|| {
+                detectors_by_name_lower
+                    .get(&key.to_ascii_lowercase())
+                    .copied()
+            }) else {
+                continue;
+            };
+            if let Some(loader) = self.loader.as_mut() {
+                let world = &mut loader.content.actors.world;
+                let _ = world.set_detector_signal(actor, saved.signal != 0);
+                if let Ok(mut flags) = world.detector_collision_flags(actor) {
+                    flags.wait_for_hit = saved.wait_for_hit;
+                    let _ = world.set_detector_collision_flags(actor, flags);
+                }
+                if saved.wait_for_use {
+                    if !self.gameplay_tick.mission_scripts.is_waiting_for_use(actor) {
+                        let entry = mission_script_tick::DetectorWaitForUseEntry {
+                            actor,
+                            action: 0,
+                            in_sector: false,
+                        };
+                        let _ = entry.arm(
+                            world,
+                            &mut self.arena,
+                            &mut self.using_object,
+                            &mut self.gameplay_tick.mission_scripts.waiting_for_use,
+                        );
+                    }
+                } else {
+                    self.gameplay_tick
+                        .mission_scripts
+                        .waiting_for_use
+                        .retain(|entry| entry.actor != actor);
+                    let _ = self
+                        .using_object
+                        .del_object(crate::using_object::UsingObjectId::Detector(actor));
+                }
+            }
+        }
+
+        // 4. Re-hide broken world glass frames while saving original on-state for zero-leak teardown.
+        for glass_name in &world_state.broken_world_glass {
+            let key = glass_name.trim();
+            let Some(frame) = frames_by_name
+                .get(key)
+                .copied()
+                .or_else(|| frames_by_name_lower.get(&key.to_ascii_lowercase()).copied())
+            else {
+                continue;
+            };
+            if self.arena.frame(frame).is_err()
+                || self
+                    .gameplay_tick
+                    .shattered_glass_frames
+                    .iter()
+                    .any(|&(f, _)| f == frame)
+            {
+                continue;
+            }
+            let orig_on = u32::from(self.arena.graph.frame_is_on(frame).unwrap_or(false));
+            if orig_on != 0 {
+                self.gameplay_tick
+                    .shattered_glass_frames
+                    .push((frame, orig_on));
+                let _ = self.arena.set_frame_on(frame, 0);
+            }
+        }
+
+        // 5. Restore active script objectives.
+        self.game_inline.mission_objectives_clear();
+        for &obj_id in &world_state.mission_objectives {
+            if obj_id > 0 {
+                self.game_inline.mission_objectives_add(obj_id as u32);
+            }
+        }
+
+        // 6. Restore countdown timer state.
+        if let Some(hud) = self.indicators.as_mut() {
+            if let Some(timer_ms) = world_state.active_timer_ms {
+                hud.add_flags(crate::indicators::INDF_TIMER);
+                hud.timer_set_interval(timer_ms);
+            } else {
+                self.game_inline.timer_off();
+                hud.remove_flags(crate::indicators::INDF_TIMER);
+            }
+        }
+
+        // 7. Restore script-protected unbreakable cars.
+        self.gameplay_tick.mission_scripts.unbreakable_cars.clear();
+        for car_name in &world_state.unbreakable_cars {
+            let key = car_name.trim();
+            if let Some(car_actor) = cars_by_name
+                .get(key)
+                .copied()
+                .or_else(|| cars_by_name_lower.get(&key.to_ascii_lowercase()).copied())
+            {
+                self.gameplay_tick
+                    .mission_scripts
+                    .unbreakable_cars
+                    .insert(car_actor.identity());
+            }
+        }
+    }
+
     /// Restore live `Ready` `C_program` VM execution states from `VMS1` binary
     /// save records, safely clamping each `program_counter` strictly below its
     /// active instruction count. Returns the number of restored VM programs.
@@ -3220,7 +4170,7 @@ impl MissionLoadSession {
             return 0;
         };
         let needs_actor_map = states.iter().any(|s| s.kind == 0 || s.kind == 1);
-        let mut actors_by_identity = std::collections::HashMap::new();
+        let mut actors_by_identity = BTreeMap::new();
         if needs_actor_map {
             let world = &loader.content.actors.world;
             for source in [
@@ -3480,6 +4430,7 @@ impl MissionLoadSession {
         self.release_police_roadblocks();
         self.release_hostile_visuals();
         self.release_dropped_weapons();
+        self.restore_active_doors();
         self.cancel_lockpick();
         self.restore_vehicle_damage()?;
         self.restore_vehicle_deform_backups();
@@ -3869,7 +4820,14 @@ impl MissionLoadSession {
             indicators.player_set_lives(hp.max(0) as u32);
         }
         self.sync_combat_targets();
-        self.restore_vm_program_states(&snapshot.extensions.vm_programs);
+        if !snapshot.extensions.vm_programs_full.is_empty() {
+            self.restore_vm_program_states_full(&snapshot.extensions.vm_programs_full);
+        } else {
+            self.restore_vm_program_states(&snapshot.extensions.vm_programs);
+        }
+        if let Some(world_state) = &snapshot.extensions.world_state {
+            self.restore_world_actor_state(world_state);
+        }
         Ok(())
     }
 
@@ -4743,10 +5701,14 @@ impl MissionLoadSession {
         speaker: Option<Speaker>,
         playback: Option<SpeechPlayback>,
     ) {
-        if self.gameplay_tick.active_speech.is_some()
-            || self.gameplay_tick.lip_sync_face_frame.is_some()
-            || self.gameplay_tick.lip_sync_fallback_jaw.is_some()
-            || self.gameplay_tick.lip_sync_fallback_ms != 0
+        // Explicit soundless API replaces any prior single-speaker fallback.
+        // Live audio lines join `active_speech` (`ActiveSpeechPool`, up to 4
+        // concurrent speakers) without resetting or cancelling other speakers.
+        if playback.is_none()
+            && (self.gameplay_tick.active_speech.is_some()
+                || self.gameplay_tick.lip_sync_face_frame.is_some()
+                || self.gameplay_tick.lip_sync_fallback_jaw.is_some()
+                || self.gameplay_tick.lip_sync_fallback_ms != 0)
         {
             self.reset_lip_sync_state();
         }
@@ -4794,11 +5756,52 @@ impl MissionLoadSession {
             .zip(root)
             .map(|(speaker, root)| self.speech_targets(speaker, root))
             .unwrap_or_default();
+        let target = face.or(jaw);
+        let target_ref = target.map(|frame| self.arena.lookup_reference(frame));
+
+        if playback.is_some() {
+            // If this same speaker is already active in the pool, release ONLY
+            // their prior channel/jaw so concurrent speakers stay undisturbed.
+            if let Some(tref) = target_ref {
+                let replaced = self
+                    .gameplay_tick
+                    .active_speech
+                    .retain_and_collect_removed(|entry| entry.target != Some(tref));
+                for old in replaced {
+                    if let Some((jaw_frame, orig_pos, orig_rot)) =
+                        self.gameplay_tick.lip_sync_fallback_jaw
+                    {
+                        if old.target.and_then(|r| self.speech_frame(r)) == Some(jaw_frame) {
+                            self.gameplay_tick.lip_sync_fallback_jaw = None;
+                            self.gameplay_tick.lip_sync_fallback_ms = 0;
+                            if self.arena.frame(jaw_frame).is_ok() {
+                                let _ = self.arena.set_frame_position(jaw_frame, orig_pos);
+                                let _ = self.arena.graph.assign_rotation(jaw_frame, orig_rot);
+                                let _ = self.arena.update_frame(jaw_frame);
+                            }
+                        }
+                    }
+                    self.release_active_speech_entry(old);
+                }
+            }
+        }
+
         if let Some(face_frame) = face {
             self.gameplay_tick.lip_sync_face_frame = Some(face_frame);
-            self.gameplay_tick.lip_sync_fallback_jaw = None;
-            self.gameplay_tick.lip_sync_fallback_ms = 0;
+            if playback.is_none() {
+                self.gameplay_tick.lip_sync_fallback_jaw = None;
+                self.gameplay_tick.lip_sync_fallback_ms = 0;
+            }
         } else if let Some(jaw_frame) = jaw {
+            if let Some((prev_jaw, prev_pos, prev_rot)) =
+                self.gameplay_tick.lip_sync_fallback_jaw.take()
+            {
+                if prev_jaw != jaw_frame && self.arena.frame(prev_jaw).is_ok() {
+                    let _ = self.arena.set_frame_position(prev_jaw, prev_pos);
+                    let _ = self.arena.graph.assign_rotation(prev_jaw, prev_rot);
+                    let _ = self.arena.update_frame(prev_jaw);
+                }
+            }
             let orig_pos = self
                 .arena
                 .frame_local_position(jaw_frame)
@@ -4811,8 +5814,10 @@ impl MissionLoadSession {
             self.gameplay_tick.lip_sync_fallback_ms = speech_duration_ms;
         } else {
             self.gameplay_tick.lip_sync_face_frame = None;
-            self.gameplay_tick.lip_sync_fallback_jaw = None;
-            self.gameplay_tick.lip_sync_fallback_ms = speech_duration_ms;
+            if playback.is_none() {
+                self.gameplay_tick.lip_sync_fallback_jaw = None;
+                self.gameplay_tick.lip_sync_fallback_ms = speech_duration_ms;
+            }
         }
 
         let speech_id = stem.parse::<u32>().unwrap_or_else(|_| {
@@ -4841,16 +5846,33 @@ impl MissionLoadSession {
         }
         let _ = owner.speak_marker(channel, speech_id, playback.is_some(), kind);
         let _ = owner.attach_data(channel, data_words);
-        let target = face.or(jaw);
         if let Some(frame) = target {
             let _ = owner.attach_face(channel, DabingFaceId(frame.0));
         }
-        self.gameplay_tick.active_speech = playback.map(|playback| speech::ActiveSpeech {
-            playback,
-            channel,
-            root: root.map(|frame| self.arena.lookup_reference(frame)),
-            target: target.map(|frame| self.arena.lookup_reference(frame)),
-        });
+        if let Some(playback) = playback {
+            let entry = speech::ActiveSpeech {
+                playback,
+                channel,
+                root: root.map(|frame| self.arena.lookup_reference(frame)),
+                target: target_ref,
+            };
+            if let Some(evicted) = self.gameplay_tick.active_speech.push(entry) {
+                if let Some((jaw_frame, orig_pos, orig_rot)) =
+                    self.gameplay_tick.lip_sync_fallback_jaw
+                {
+                    if evicted.target.and_then(|r| self.speech_frame(r)) == Some(jaw_frame) {
+                        self.gameplay_tick.lip_sync_fallback_jaw = None;
+                        self.gameplay_tick.lip_sync_fallback_ms = 0;
+                        if self.arena.frame(jaw_frame).is_ok() {
+                            let _ = self.arena.set_frame_position(jaw_frame, orig_pos);
+                            let _ = self.arena.graph.assign_rotation(jaw_frame, orig_rot);
+                            let _ = self.arena.update_frame(jaw_frame);
+                        }
+                    }
+                }
+                self.release_active_speech_entry(evicted);
+            }
+        }
     }
 
     /// Tick human breathing/idle animations during cutscenes so standing actors
@@ -12251,16 +13273,65 @@ impl MissionLoadSession {
 
     fn tick_lip_sync(&mut self, dt_ms: u32) {
         self.reconcile_speech();
-        let clock = self
+        let jaw_frame = self.gameplay_tick.lip_sync_fallback_jaw.map(|jaw| jaw.0);
+        let mut allowed_faces: Vec<FrameKey> = self
             .gameplay_tick
             .active_speech
-            .as_ref()
-            .map(speech::ActiveSpeech::clock);
-        let face_frame = self.gameplay_tick.lip_sync_face_frame;
+            .iter()
+            .filter_map(|entry| entry.target.and_then(|r| self.speech_frame(r)))
+            .filter(|&frame| {
+                Some(frame) != jaw_frame
+                    && self.arena.morph_level_count(frame).unwrap_or(0) > 0
+                    && self.arena.morph_region_count(frame).unwrap_or(0) > 0
+            })
+            .collect();
+        if let Some(primary_face) = self.gameplay_tick.lip_sync_face_frame {
+            if !allowed_faces.contains(&primary_face) {
+                allowed_faces.push(primary_face);
+            }
+        }
+
+        let primary_channel = self
+            .gameplay_tick
+            .active_speech
+            .primary()
+            .map(|entry| entry.channel);
+        let ended_secondary: Vec<crate::dabing::SpeechClock> = self
+            .gameplay_tick
+            .active_speech
+            .iter()
+            .filter(|entry| Some(entry.channel) != primary_channel)
+            .filter(|entry| {
+                entry.playback.position_ms().is_none()
+                    && self
+                        .gameplay_tick
+                        .dabing_owner
+                        .channel(entry.channel)
+                        .is_ok_and(|ch| ch.state == crate::dabing::DABING_STATE_SPEAKING)
+            })
+            .map(speech::ActiveSpeech::clock)
+            .collect();
+        for sec_clock in ended_secondary {
+            let mut sec_sink = ArenaDabingFaceSink {
+                arena: &mut self.arena,
+                allowed_faces: allowed_faces.clone(),
+                jaw_frame,
+                jaw_open: 0.0,
+                wrote_weight: false,
+            };
+            self.gameplay_tick.dabing_owner.tick_with_speech(
+                &self.audio,
+                &mut sec_sink,
+                0,
+                Some(sec_clock),
+            );
+        }
+
+        let clock = self.gameplay_tick.active_speech.primary_clock();
         let mut sink = ArenaDabingFaceSink {
             arena: &mut self.arena,
-            face_frame,
-            jaw_frame: self.gameplay_tick.lip_sync_fallback_jaw.map(|jaw| jaw.0),
+            allowed_faces,
+            jaw_frame,
             jaw_open: 0.0,
             wrote_weight: false,
         };
@@ -12269,98 +13340,77 @@ impl MissionLoadSession {
             .tick_with_speech(&self.audio, &mut sink, dt_ms, clock);
         let jaw_open = sink.jaw_open;
         let wrote_weight = sink.wrote_weight;
-        if clock.is_some_and(|clock| {
-            self.gameplay_tick
-                .dabing_owner
-                .channel(clock.channel)
-                .is_ok_and(|channel| channel.state == crate::dabing::DABING_STATE_FREE)
-        }) {
-            self.reset_lip_sync_state();
-            return;
-        }
 
-        if face_frame.is_none() {
-            if let Some((jaw_frame, orig_pos, orig_rot)) = self.gameplay_tick.lip_sync_fallback_jaw
-            {
-                if self.gameplay_tick.lip_sync_fallback_ms > 0 {
-                    self.gameplay_tick.lip_sync_fallback_ms =
-                        if let Some(active) = self.gameplay_tick.active_speech.as_ref() {
-                            active.playback.position_ms().map_or(0, |position| {
-                                active.playback.duration_ms().saturating_sub(position)
-                            })
-                        } else {
-                            self.gameplay_tick
-                                .lip_sync_fallback_ms
-                                .saturating_sub(dt_ms)
-                        };
-                    if self.gameplay_tick.lip_sync_fallback_ms == 0 {
-                        if self.arena.frame(jaw_frame).is_ok() {
-                            let _ = self.arena.set_frame_position(jaw_frame, orig_pos);
-                            let _ = self.arena.graph.assign_rotation(jaw_frame, orig_rot);
-                            let _ = self.arena.update_frame(jaw_frame);
-                        }
-                    } else if self.arena.frame(jaw_frame).is_ok() {
-                        let open = if wrote_weight {
-                            jaw_open
-                        } else {
-                            let phase = (self.gameplay_tick.lip_sync_fallback_ms as f32) * 0.025;
-                            phase.sin().mul_add(0.5, 0.5)
-                        }
-                        .clamp(0.0, 1.0);
-                        let pos = [
-                            orig_pos[0],
-                            flush_pc24(orig_pos[1] - open * 0.015),
-                            orig_pos[2],
-                        ];
-                        let rot = SQuat::try_make_axis_angle_reduced([1.0, 0.0, 0.0], open * 0.14)
-                            .map(|q| orig_rot.compose(q))
-                            .unwrap_or(orig_rot);
-                        let _ = self.arena.set_frame_position(jaw_frame, pos);
-                        let _ = self.arena.graph.assign_rotation(jaw_frame, rot);
+        if let Some((jaw_frame, orig_pos, orig_rot)) = self.gameplay_tick.lip_sync_fallback_jaw {
+            if self.gameplay_tick.lip_sync_fallback_ms > 0 {
+                let jaw_owner = self.gameplay_tick.active_speech.iter().find(|entry| {
+                    entry.target.and_then(|r| self.speech_frame(r)) == Some(jaw_frame)
+                });
+                self.gameplay_tick.lip_sync_fallback_ms = if let Some(active) = jaw_owner {
+                    active.playback.position_ms().map_or(0, |position| {
+                        active.playback.duration_ms().saturating_sub(position)
+                    })
+                } else if self.gameplay_tick.active_speech.is_empty() {
+                    self.gameplay_tick
+                        .lip_sync_fallback_ms
+                        .saturating_sub(dt_ms)
+                } else {
+                    0
+                };
+                if self.gameplay_tick.lip_sync_fallback_ms == 0 {
+                    if self.arena.frame(jaw_frame).is_ok() {
+                        let _ = self.arena.set_frame_position(jaw_frame, orig_pos);
+                        let _ = self.arena.graph.assign_rotation(jaw_frame, orig_rot);
                         let _ = self.arena.update_frame(jaw_frame);
                     }
+                } else if self.arena.frame(jaw_frame).is_ok() {
+                    let open = if wrote_weight {
+                        jaw_open
+                    } else {
+                        let phase = (self.gameplay_tick.lip_sync_fallback_ms as f32) * 0.025;
+                        phase.sin().mul_add(0.5, 0.5)
+                    }
+                    .clamp(0.0, 1.0);
+                    let pos = [
+                        orig_pos[0],
+                        flush_pc24(orig_pos[1] - open * 0.015),
+                        orig_pos[2],
+                    ];
+                    let rot = SQuat::try_make_axis_angle_reduced([1.0, 0.0, 0.0], open * 0.14)
+                        .map(|q| orig_rot.compose(q))
+                        .unwrap_or(orig_rot);
+                    let _ = self.arena.set_frame_position(jaw_frame, pos);
+                    let _ = self.arena.graph.assign_rotation(jaw_frame, rot);
+                    let _ = self.arena.update_frame(jaw_frame);
                 }
-            } else if self.gameplay_tick.lip_sync_fallback_ms > 0 {
-                self.gameplay_tick.lip_sync_fallback_ms = self
-                    .gameplay_tick
-                    .lip_sync_fallback_ms
-                    .saturating_sub(dt_ms);
             }
+        } else if self.gameplay_tick.lip_sync_fallback_ms > 0 {
+            self.gameplay_tick.lip_sync_fallback_ms = self
+                .gameplay_tick
+                .lip_sync_fallback_ms
+                .saturating_sub(dt_ms);
         }
+
+        self.reconcile_speech();
     }
 
     fn reset_lip_sync_state(&mut self) {
-        let active = self.gameplay_tick.active_speech.take();
-        let target_live = active
-            .as_ref()
-            .is_none_or(|line| self.speech_target_live(line));
-        let face_frame = self
-            .gameplay_tick
-            .lip_sync_face_frame
-            .take()
-            .filter(|_| target_live);
-        let jaw = self
-            .gameplay_tick
-            .lip_sync_fallback_jaw
-            .take()
-            .filter(|_| target_live);
-        let mut sink = ArenaDabingFaceSink {
-            arena: &mut self.arena,
-            face_frame,
-            jaw_frame: jaw.map(|jaw| jaw.0),
-            jaw_open: 0.0,
-            wrote_weight: false,
-        };
-        if let Some(line) = active {
-            // Retry and teardown can interrupt live PCM. Natural completion
-            // must leave the last submitted block audible.
-            if line.playback.position_ms().is_some() {
-                line.playback.stop.stop();
+        let active_entries = self.gameplay_tick.active_speech.drain_all();
+        let face_frame = self.gameplay_tick.lip_sync_face_frame.take();
+        let jaw = self.gameplay_tick.lip_sync_fallback_jaw.take();
+        if !active_entries.is_empty() {
+            for line in active_entries {
+                self.release_active_speech_entry(line);
             }
-            self.gameplay_tick
-                .dabing_owner
-                .release_bridge_channel(line.channel, &mut sink);
         } else {
+            let allowed_faces = face_frame.into_iter().collect();
+            let mut sink = ArenaDabingFaceSink {
+                arena: &mut self.arena,
+                allowed_faces,
+                jaw_frame: jaw.map(|jaw| jaw.0),
+                jaw_open: 0.0,
+                wrote_weight: false,
+            };
             self.gameplay_tick
                 .dabing_owner
                 .recorder_close_reset(&mut sink, &self.audio);
@@ -20485,6 +21535,548 @@ pub(super) mod tests {
         assert_ne!(second_actor, first_actor);
 
         // Full zero-leak teardown through release_gameplay_tick_host + discard_terminal.
+        session.release_gameplay_tick_host().unwrap();
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn m60c_vms2_and_wrl1_live_session_roundtrip_and_zero_leaks() {
+        use crate::binary_savegame::{load_binary_slot, save_binary_slot};
+        use crate::indicators::{IndicatorsState, TimerClock, INDF_TIMER};
+        use crate::native_precision::Pc24PrecisionState;
+        use crate::original_program::RuntimeReferenceSlot;
+        use crate::session_vehicle_audio_bridge::tests::make_pcm16_wav;
+
+        fn chunk(kind: u16, payload: &[u8]) -> Vec<u8> {
+            [
+                kind.to_le_bytes().as_slice(),
+                &u32::try_from(payload.len() + 6).unwrap().to_le_bytes(),
+                payload,
+            ]
+            .concat()
+        }
+        fn object_chunk(kind: u32, name: &[u8], fields: &[u8]) -> Vec<u8> {
+            let mut zname = name.to_vec();
+            zname.push(0);
+            chunk(
+                0x4010,
+                &[
+                    chunk(0x4011, &kind.to_le_bytes()),
+                    chunk(0x10, &zname),
+                    fields.to_vec(),
+                ]
+                .concat(),
+            )
+        }
+        fn program_record(name: &[u8], source: &[u8]) -> Vec<u8> {
+            chunk(
+                0xae51,
+                &[
+                    vec![0u8],
+                    (name.len() as u32).to_le_bytes().to_vec(),
+                    name.to_vec(),
+                    (source.len() as u32).to_le_bytes().to_vec(),
+                    source.to_vec(),
+                ]
+                .concat(),
+            )
+        }
+        fn actor_record(name: &[u8], kind: u32, data: &[u8]) -> Vec<u8> {
+            let mut zname = name.to_vec();
+            zname.push(0);
+            chunk(
+                0xae21,
+                &[
+                    chunk(0xae23, &zname),
+                    chunk(0xae22, &kind.to_le_bytes()),
+                    chunk(0xae24, data),
+                ]
+                .concat(),
+            )
+        }
+
+        let fixture = TestFixture::new("m60c_vms2_wrl1_roundtrip");
+        fixture.write("tables/version.txt", b"en");
+        let mut language = vec![0; 56 + 256 * 2];
+        language[..4].copy_from_slice(b"Lang");
+        language[4..6].copy_from_slice(b"en");
+        fixture.write("tables/lang_en.def", &language);
+
+        fixture.write("missions/mise01/scene.4ds", &four_ds(&[]));
+        fixture.write(
+            "sounds/00001111.wav",
+            &make_pcm16_wav(44_100, &vec![4_000; 8_820]),
+        );
+
+        let mut body = Vec::new();
+        body.extend(chunk(0x4000, &object_chunk(9, b"ent_vm", &[])));
+        let ent_prog = program_record(
+            b"ent_vm_prog",
+            b"commandblock 1\ndim_flt 3\ndim_act 2\ndim_frm 2\nlet flt[0] = 42.5\nlet flt[1] = -7.25\nfindactor 0,\"det_vm\"\nfindframe 0,\"window_bar\"\ngosub 10\ncommandblock 0\nlabel 10\nlet flt[2] = 99.0\ncommandblock 0\nreturn",
+        );
+        let ent_data = [
+            vec![6u8],
+            1u32.to_le_bytes().to_vec(),
+            0u32.to_le_bytes().to_vec(),
+            vec![0u8; 64],
+            vec![0u8],
+            ent_prog[6..].to_vec(),
+        ]
+        .concat();
+        body.extend(chunk(0xae20, &actor_record(b"ent_vm", 27, &ent_data)));
+
+        body.extend(chunk(0x4000, &object_chunk(9, b"det_vm", &[])));
+        let det_prog = program_record(
+            b"det_vm_prog",
+            b"commandblock 1\ndim_flt 2\nlet flt[0] = 13.75\ncommandblock 0\ncommandblock 1\nlet flt[1] = 2.5\ncommandblock 0",
+        );
+        let det_data = [
+            vec![0u8],
+            9u32.to_le_bytes().to_vec(),
+            det_prog[6..].to_vec(),
+        ]
+        .concat();
+        body.extend(chunk(0xae20, &actor_record(b"det_vm", 5, &det_data)));
+
+        let scene2_bytes = chunk(0x4c53, &[chunk(1, &[5, 0, 1, 0]), body].concat());
+        fixture.write("missions/mise01/scene2.bin", &scene2_bytes);
+
+        let installation = lhr_assets::Installation::open(&fixture.0).unwrap();
+        let mut session =
+            MissionLoadSession::new(installation, Pc24PrecisionState::new(false)).unwrap();
+        session
+            .install_indicators(IndicatorsState::constructed(TimerClock {
+                hour: 9,
+                minute: 0,
+                second: 0,
+            }))
+            .unwrap();
+        session.select_loading_menu_startup_language().unwrap();
+        session.create_loading_indicator_assets().unwrap();
+        let mut screen = InspectionScreen {
+            size: [800, 600],
+            viewport: [0, 0, 800, 600],
+        };
+        assert_eq!(
+            session.open_source_in_order(
+                &mut OpenAttempt::default(),
+                "mise01",
+                false,
+                &[b"Models"],
+                GameCameraProjection {
+                    global_mode: 0,
+                    screen_flag_46f4: false,
+                },
+                &mut screen,
+                &mut DummyDevice,
+            ),
+            Ok(OpenResult::Opened)
+        );
+        let scene = session.scene().unwrap().unwrap();
+        let cam = session
+            .driver
+            .create_camera_frame(&mut session.arena, &session.resources, scene, &mut screen)
+            .unwrap();
+        session
+            .arena
+            .scene_set_active_camera(scene, Some(cam))
+            .unwrap();
+        session.arena.release(cam.frame()).unwrap();
+
+        let (player, _) =
+            spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        session.game_inline.set_player(Some(player));
+        let (door_actor, door_frame) =
+            spawn_dummy_actor(&mut session, scene, 6, [3.0, 0.0, 4.0], [0.0, 0.0, 1.0]);
+        session
+            .arena
+            .set_frame_name(door_frame, Some(b"bar_door"))
+            .unwrap();
+        let (car_actor, car_frame) =
+            spawn_dummy_actor(&mut session, scene, 4, [8.0, 0.0, 2.0], [0.0, 0.0, 1.0]);
+        session
+            .arena
+            .set_frame_name(car_frame, Some(b"salieri_car"))
+            .unwrap();
+        let primary = session.arena.scene_primary_sector(scene).unwrap().frame();
+        let glass_frame = session.arena.create_dummy_frame().unwrap();
+        session
+            .arena
+            .link_frame(glass_frame, Some(primary), 0)
+            .unwrap();
+        session
+            .arena
+            .set_frame_name(glass_frame, Some(b"window_bar"))
+            .unwrap();
+        session.arena.set_frame_on(glass_frame, 1).unwrap();
+        session.arena.update_frame(glass_frame).unwrap();
+        session.arena.scene_add_frame(scene, glass_frame).unwrap();
+        session.arena.release(glass_frame).unwrap();
+
+        session.enable_mise01_mission("MISE01", [0.0, 0.0, 0.0], 0.0);
+        session
+            .tick_gameplay(16, &GameplayInputState::default())
+            .unwrap();
+
+        // Locate ent_vm and det_vm actors.
+        let (ent_actor, det_actor) = {
+            let world = &session.loader.as_ref().unwrap().content.actors.world;
+            let mut ent = None;
+            let mut det = None;
+            for src in [
+                ActorSource::Primary,
+                ActorSource::Static,
+                ActorSource::Active,
+            ] {
+                for slot in world.source(src) {
+                    if let Some(a) = *slot {
+                        if let Some(name) = resolve_actor_stable_name(world, &session.arena, a) {
+                            if name == "ent_vm" {
+                                ent = Some(a);
+                            } else if name == "det_vm" {
+                                det = Some(a);
+                            }
+                        }
+                    }
+                }
+            }
+            (ent.expect("ent_vm"), det.expect("det_vm"))
+        };
+
+        // Configure rich live WRL1 + VMS2 state to capture.
+        {
+            let world = &mut session.loader.as_mut().unwrap().content.actors.world;
+            world.set_door_locked(door_actor, true).unwrap();
+            world.set_detector_signal(det_actor, true).unwrap();
+            world
+                .set_detector_collision_flags(
+                    det_actor,
+                    crate::script_lookup::DetectorCollisionFlags {
+                        wait_for_hit: true,
+                        dyn_colls: false,
+                    },
+                )
+                .unwrap();
+            world
+                .set_human_property(ent_actor, crate::human_actor::HUMAN_PROPERTY_ENERGY, 63.5)
+                .unwrap();
+            world.human_mut(ent_actor).unwrap().set_weapon_kind(7);
+            world.set_human_car(ent_actor, Some(car_actor)).unwrap();
+            {
+                let gi = world.entity_mut(ent_actor).unwrap().game_init_state_mut();
+                gi.ai_state = 12;
+                gi.ai_substate = 4;
+            }
+            let ent_frame = session.resolve_live_actor_frame(ent_actor).unwrap();
+            session
+                .arena
+                .set_frame_position(ent_frame, [11.25, 0.5, -6.5])
+                .unwrap();
+            session
+                .arena
+                .set_frame_direction(ent_frame, direction_from_yaw(0.75), 0.0)
+                .unwrap();
+            session.arena.update_frame(ent_frame).unwrap();
+        }
+        // Swing door open, shatter window_bar glass, stage objectives, countdown timer, unbreakable car.
+        session.gameplay_tick.active_doors.push(ActiveDoorState {
+            actor: door_actor,
+            frame: door_frame,
+            orig_rot: session.arena.graph.frame_rotation(door_frame).unwrap(),
+            base_rot: session.arena.graph.frame_rotation(door_frame).unwrap(),
+            angle: 1.15,
+            max_angle: std::f32::consts::FRAC_PI_2,
+            open_speed: 0.004,
+            close_speed: 0.004,
+            reverse: false,
+            motion: DoorMotionState::Open,
+        });
+        assert!(session.shatter_glass_frame(glass_frame, [0.0, 0.0, 1.0]));
+        assert!(!session.arena.graph.frame_is_on(glass_frame).unwrap());
+        session.game_inline.mission_objectives_clear();
+        session.game_inline.mission_objectives_add(1_960_001);
+        session.game_inline.mission_objectives_add(1_960_002);
+        if let Some(hud) = session.indicators.as_mut() {
+            hud.add_flags(INDF_TIMER);
+            hud.timer_set_interval(45_000);
+        }
+        session
+            .gameplay_tick
+            .mission_scripts
+            .unbreakable_cars
+            .insert(car_actor.identity());
+
+        // Capture full VMS2 + WRL1 snapshot and persist through encrypted disk codec.
+        let snap = session.capture_binary_save_snapshot("MISE01", &[]);
+        assert!(snap.has_vm_or_world_state());
+        snap.validate_gameplay_restore().unwrap();
+        let ent_vms2 = snap
+            .extensions
+            .vm_programs_full
+            .iter()
+            .find(|p| p.kind == 0 && p.owner_name == "ent_vm")
+            .expect("ent_vm VMS2 record");
+        assert!(
+            !ent_vms2.gosub_stack.is_empty(),
+            "gosub_stack must be captured in VMS2"
+        );
+        assert_eq!(ent_vms2.floats, vec![42.5, -7.25, 99.0]);
+        assert_eq!(
+            ent_vms2.actor_reg_names.first().and_then(Option::as_deref),
+            Some("det_vm")
+        );
+        assert_eq!(
+            ent_vms2.frame_reg_names.first().and_then(Option::as_deref),
+            Some("window_bar")
+        );
+        let ws = snap
+            .extensions
+            .world_state
+            .as_ref()
+            .expect("WRL1 world_state must be populated");
+        assert!(ws.doors.iter().any(|d| d.frame_name == "bar_door"
+            && d.open
+            && d.locked
+            && (d.angle - 1.15).abs() < 1e-3));
+        assert!(ws.entities.iter().any(|e| {
+            e.frame_name == "ent_vm"
+                && (e.health - 63.5).abs() < 1e-2
+                && e.ai_state == 12
+                && e.ai_substate == 4
+                && e.active_weapon_id == 7
+                && e.in_car_name.as_deref() == Some("salieri_car")
+        }));
+        assert!(ws
+            .detectors
+            .iter()
+            .any(|d| d.frame_name == "det_vm" && d.signal == 1 && d.wait_for_hit));
+        assert!(ws.broken_world_glass.iter().any(|g| g == "window_bar"));
+        assert_eq!(ws.mission_objectives, vec![1_960_001, 1_960_002]);
+        assert_eq!(ws.active_timer_ms, Some(45_000));
+        assert_eq!(ws.unbreakable_cars, vec!["salieri_car".to_string()]);
+
+        save_binary_slot(&fixture.0, 0, "Tommy", 1, &snap).unwrap();
+        let decoded = load_binary_slot(&fixture.0, 0, 1).unwrap();
+        assert_eq!(decoded, snap);
+
+        // Mutate live world + VM registers so restore genuinely proves round-trip.
+        {
+            let world = &mut session.loader.as_mut().unwrap().content.actors.world;
+            world.set_door_locked(door_actor, false).unwrap();
+            world.set_detector_signal(det_actor, false).unwrap();
+            world
+                .set_detector_collision_flags(
+                    det_actor,
+                    crate::script_lookup::DetectorCollisionFlags {
+                        wait_for_hit: false,
+                        dyn_colls: false,
+                    },
+                )
+                .unwrap();
+            world
+                .set_human_property(ent_actor, crate::human_actor::HUMAN_PROPERTY_ENERGY, 10.0)
+                .unwrap();
+            world.human_mut(ent_actor).unwrap().set_weapon_kind(0);
+            world.set_human_car(ent_actor, None).unwrap();
+            world.set_actor_dead(ent_actor, true).unwrap();
+            let gi = world.entity_mut(ent_actor).unwrap().game_init_state_mut();
+            gi.ai_state = 0;
+            gi.ai_substate = 0;
+            if let Ok(Some(mut prog)) = world.take_entity_program(ent_actor) {
+                let empty_snap = crate::original_program::FullVmProgramSnapshot::default();
+                assert!(prog.restore_full_vm_state(&empty_snap, |_| None, |_| None));
+                world.return_entity_program(ent_actor, Some(prog)).unwrap();
+            }
+        }
+        session.restore_active_doors();
+        session.restore_shattered_glass_frames();
+        assert!(session.arena.graph.frame_is_on(glass_frame).unwrap());
+        session.game_inline.mission_objectives_clear();
+        if let Some(hud) = session.indicators.as_mut() {
+            hud.remove_flags(INDF_TIMER);
+        }
+        session
+            .gameplay_tick
+            .mission_scripts
+            .unbreakable_cars
+            .clear();
+
+        // Restore full VMS2 + WRL1 snapshot onto active MISE01 session.
+        session.apply_binary_save_snapshot(&decoded).unwrap();
+
+        // Verify VM registers, gosub_stack, actor/frame register re-resolution, and world state!
+        {
+            let world = &session.loader.as_ref().unwrap().content.actors.world;
+            let ent_rt = world
+                .entity(ent_actor)
+                .unwrap()
+                .program()
+                .unwrap()
+                .runtime()
+                .unwrap();
+            assert_eq!(ent_rt.fields.gosub_stack, ent_vms2.gosub_stack);
+            assert_eq!(
+                ent_rt.fields.floats.as_deref(),
+                Some(&[42.5, -7.25, 99.0][..])
+            );
+            assert_eq!(
+                ent_rt.fields.actors.as_deref().and_then(|b| b.first()),
+                Some(&RuntimeReferenceSlot::Reference(det_actor))
+            );
+            assert_eq!(
+                ent_rt.fields.frames.as_deref().and_then(|b| b.first()),
+                Some(&RuntimeReferenceSlot::Reference(
+                    session.arena.lookup_reference(glass_frame)
+                ))
+            );
+            assert!(world.door(door_actor).unwrap().is_locked());
+            assert!(world.detector_signal(det_actor).unwrap());
+            assert!(
+                world
+                    .detector_collision_flags(det_actor)
+                    .unwrap()
+                    .wait_for_hit
+            );
+            assert!(!world.actor_dead(ent_actor).unwrap());
+            assert!(
+                (world
+                    .human(ent_actor)
+                    .unwrap()
+                    .current_properties
+                    .float_component(crate::human_actor::HUMAN_PROPERTY_ENERGY)
+                    - 63.5)
+                    .abs()
+                    < 1e-2
+            );
+            assert_eq!(world.human(ent_actor).unwrap().weapon_kind(), 7);
+            assert_eq!(world.human_car(ent_actor).unwrap(), Some(Some(car_actor)));
+            let gi = world.entity(ent_actor).unwrap().game_init_state();
+            assert_eq!((gi.ai_state, gi.ai_substate), (12, 4));
+        }
+        assert!(session
+            .gameplay_tick
+            .active_doors
+            .iter()
+            .any(|d| d.actor == door_actor && d.motion == DoorMotionState::Open));
+        assert!(
+            !session.arena.graph.frame_is_on(glass_frame).unwrap(),
+            "broken world glass must be re-hidden on restore"
+        );
+        assert!(
+            session
+                .gameplay_tick
+                .shattered_glass_frames
+                .iter()
+                .any(|&(f, orig)| f == glass_frame && orig == 1),
+            "re-hidden glass must save original frame state for zero-leak teardown"
+        );
+        assert_eq!(session.game_inline.objectives(), &[1_960_001, 1_960_002]);
+        assert!(session.indicators.as_ref().unwrap().is_shown(INDF_TIMER));
+        assert_eq!(
+            session.indicators.as_ref().unwrap().timer_get_interval(),
+            45_000
+        );
+        assert!(session
+            .gameplay_tick
+            .mission_scripts
+            .unbreakable_cars
+            .contains(&car_actor.identity()));
+
+        // Zero-leak teardown restores hidden glass frame and releases all owners cleanly.
+        session.release_gameplay_tick_host().unwrap();
+        assert!(
+            session.arena.graph.frame_is_on(glass_frame).unwrap(),
+            "release_gameplay_tick_host must restore hidden glass frame"
+        );
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn m60c_active_speech_pool_animates_multiple_speakers_concurrently_on_session() {
+        use crate::human_actor::{ACTOR_ENTITY, ACTOR_PLAYER};
+        use crate::session_vehicle_audio_bridge::tests::make_pcm16_wav;
+
+        let fixture = TestFixture::new("m60c_live_active_speech_pool");
+        let face_frame = mesh_frame_bytes(
+            0,
+            [0.0; 3],
+            b"base",
+            &[[0.0, 1.6, 0.0], [0.1, 1.6, 0.0], [0.0, 1.7, 0.0]],
+            &[[0, 1, 2]],
+            Some((3, 5)),
+        );
+        fixture.write("Models/Face.4ds", &four_ds_with_material(&[face_frame]));
+        for speech in [1111u32, 2222] {
+            let stem = format!("{speech:08}");
+            fixture.write(
+                &format!("sounds/{stem}.wav"),
+                &make_pcm16_wav(44_100, &vec![6_000; 22_050]),
+            );
+            let mut data = 11u32.to_le_bytes().to_vec();
+            data.extend([0; 4]);
+            for _ in 0..10 {
+                data.extend([220, 200, 40, 60, 180, 140, 0, 0]);
+            }
+            fixture.write(&format!("tables/dat/{stem}.dat"), &data);
+        }
+
+        let (mut session, scene, _) = open_gameplay_test_session(&fixture);
+        let (tommy, tommy_model, _) = spawn_model_actor(
+            &mut session,
+            scene,
+            ACTOR_PLAYER,
+            "Models/Face.4ds",
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+        );
+        let tommy_face = find_test_child(&session.arena, tommy_model, b"base");
+        session.game_inline.set_player(Some(tommy));
+
+        let (paulie, paulie_model, _) = spawn_model_actor(
+            &mut session,
+            scene,
+            ACTOR_ENTITY,
+            "Models/Face.4ds",
+            [2.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+        );
+        let paulie_face = find_test_child(&session.arena, paulie_model, b"base");
+
+        session
+            .gameplay_tick
+            .mission_scripts
+            .staged_speech_ids
+            .extend([(Some(tommy), 1111), (Some(paulie), 2222)]);
+
+        let mut bridge = GameplayAudioBridge::default();
+        assert!(session.play_pending_speech(&mut bridge));
+        assert_eq!(session.gameplay_tick.active_speech.len(), 1);
+        session.tick_lip_sync(40);
+        assert!(session.arena.morph_weight(tommy_face, 0, 1).unwrap() > 0.0);
+
+        // Second speaker starts while first is still active -> both animate concurrently!
+        assert!(session.play_pending_speech(&mut bridge));
+        assert_eq!(session.gameplay_tick.active_speech.len(), 2);
+        let mut mixed = vec![0.0_f32; 1764 * 2];
+        assert_eq!(bridge.mix_music_into(&mut mixed), 1764);
+        session.tick_lip_sync(40);
+        assert!(
+            session.arena.morph_weight(tommy_face, 0, 1).unwrap() > 0.0,
+            "Tommy's face must keep animating after Paulie begins speaking"
+        );
+        assert!(
+            session.arena.morph_weight(paulie_face, 0, 1).unwrap() > 0.0,
+            "Paulie's face must animate concurrently"
+        );
+
         session.release_gameplay_tick_host().unwrap();
         session.discard_terminal().unwrap();
         assert_eq!(

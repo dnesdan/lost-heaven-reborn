@@ -15,6 +15,11 @@
 pub mod gameplay;
 pub mod profile;
 mod race;
+pub use crate::save_profile::{
+    delete_profile_save_slot, is_non_playable_scene, list_profile_save_slots, SaveSlotMetadata,
+    AUTOSAVE_SLOT_INDEX, MANUAL_SAVE_SLOT_COUNT,
+};
+pub use gameplay::RestoreMissionCheck;
 pub(crate) use race::SavedRace;
 
 use std::fs;
@@ -59,8 +64,19 @@ pub(crate) const MAX_SAVED_DENTS: usize = 16;
 const MAX_EXTENSIONS: usize = 32;
 const MAX_GARAGE_CARS: usize = crate::city_services::MAX_GARAGE_CARS;
 const EXT_TAG_VM_STATE: [u8; 4] = *b"VMS1";
+pub const EXT_TAG_VM_FULL: [u8; 4] = *b"VMS2";
+pub const EXT_TAG_WORLD_STATE: [u8; 4] = *b"WRL1";
 const MAX_VM_PROGRAMS: usize = 512;
 const MAX_VM_FLOATS: usize = 1024;
+pub const MAX_GOSUB_DEPTH: usize = 64;
+pub const MAX_VM_REG_REFS: usize = 64;
+pub const MAX_WORLD_DOORS: usize = 512;
+pub const MAX_WORLD_ENTITIES: usize = 256;
+pub const MAX_WORLD_DETECTORS: usize = 512;
+pub const MAX_BROKEN_WORLD_GLASS: usize = 512;
+pub const MAX_MISSION_OBJECTIVES: usize = 64;
+pub const MAX_UNBREAKABLE_CARS: usize = 128;
+const MAX_ENTITY_NAME_BYTES: usize = 256;
 
 /// Serialized player actor state (`ACTOR_PLAYER` record).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -140,6 +156,122 @@ pub struct BinaryVmProgramState {
     pub floats: Vec<f32>,
 }
 
+/// Full serialized live `C_program` VM execution state (`VMS2` extension), stably
+/// keyed by `(kind, owner_name)` so saves survive scene reloads across volatile IDs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BinaryVmProgramFullState {
+    /// 0 = Entity, 1 = Detector, 2 = Global
+    pub kind: u8,
+    /// Stable owner actor/frame/program name.
+    pub owner_name: String,
+    /// Optional legacy numeric owner identity / global program index.
+    pub owner_id: u32,
+    pub pc: u32,
+    pub elapsed: u32,
+    pub command_time: u32,
+    pub event_time: u32,
+    pub event_command_time: u32,
+    pub continuation: bool,
+    pub in_block: bool,
+    pub block_mode: u8,
+    pub ai_priority: u8,
+    pub gosub_stack: Vec<u32>,
+    pub floats: Vec<f32>,
+    pub actor_reg_names: Vec<Option<String>>,
+    pub frame_reg_names: Vec<Option<String>>,
+}
+
+impl BinaryVmProgramFullState {
+    pub fn from_snapshot(
+        kind: u8,
+        owner_name: String,
+        owner_id: u32,
+        snap: crate::original_program::FullVmProgramSnapshot,
+    ) -> Self {
+        Self {
+            kind,
+            owner_name,
+            owner_id,
+            pc: snap.pc,
+            elapsed: snap.elapsed,
+            command_time: snap.command_time,
+            event_time: snap.event_time,
+            event_command_time: snap.event_command_time,
+            continuation: snap.continuation,
+            in_block: snap.in_block,
+            block_mode: snap.block_mode,
+            ai_priority: snap.ai_priority,
+            gosub_stack: snap.gosub_stack,
+            floats: snap.floats,
+            actor_reg_names: snap.actor_reg_names,
+            frame_reg_names: snap.frame_reg_names,
+        }
+    }
+
+    pub fn to_snapshot(&self) -> crate::original_program::FullVmProgramSnapshot {
+        crate::original_program::FullVmProgramSnapshot {
+            pc: self.pc,
+            elapsed: self.elapsed,
+            command_time: self.command_time,
+            event_time: self.event_time,
+            event_command_time: self.event_command_time,
+            continuation: self.continuation,
+            in_block: self.in_block,
+            block_mode: self.block_mode,
+            ai_priority: self.ai_priority,
+            gosub_stack: self.gosub_stack.clone(),
+            floats: self.floats.clone(),
+            actor_reg_names: self.actor_reg_names.clone(),
+            frame_reg_names: self.frame_reg_names.clone(),
+        }
+    }
+}
+
+/// Serialized world door state (`WRL1`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BinaryDoorState {
+    pub frame_name: String,
+    pub open: bool,
+    pub locked: bool,
+    pub usable: bool,
+    pub angle: f32,
+}
+
+/// Serialized world entity/NPC actor state (`WRL1`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BinaryEntityActorState {
+    pub frame_name: String,
+    pub pos: [f32; 3],
+    pub yaw: f32,
+    pub health: f32,
+    pub ai_state: u32,
+    pub ai_substate: u32,
+    pub active_weapon_id: u32,
+    pub dead: bool,
+    pub in_car_name: Option<String>,
+}
+
+/// Serialized detector actor state (`WRL1`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BinaryDetectorState {
+    pub frame_name: String,
+    pub signal: i32,
+    pub wait_for_use: bool,
+    pub wait_for_hit: bool,
+}
+
+/// Serialized live world actor & mission state (`WRL1` extension).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BinaryWorldActorState {
+    pub doors: Vec<BinaryDoorState>,
+    pub entities: Vec<BinaryEntityActorState>,
+    pub detectors: Vec<BinaryDetectorState>,
+    pub broken_world_glass: Vec<String>,
+    pub mission_objectives: Vec<i32>,
+    pub active_timer_ms: Option<u32>,
+    pub unbreakable_cars: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BinarySaveExtensions {
     pub vehicles: Vec<BinaryVehicleDamage>,
@@ -158,6 +290,10 @@ pub struct BinarySaveExtensions {
     pub parnik_phase: u8,
     /// Live `C_program` VM execution states (`VMS1`).
     pub vm_programs: Vec<BinaryVmProgramState>,
+    /// Full live `C_program` VM execution states (`VMS2`).
+    pub vm_programs_full: Vec<BinaryVmProgramFullState>,
+    /// Live world door/entity/detector/glass/objective/timer state (`WRL1`).
+    pub world_state: Option<BinaryWorldActorState>,
 }
 
 /// Serialized campaign chapter enemy actor state (`ACTOR_ENTITY` record).
@@ -333,6 +469,10 @@ fn validate_snapshot(snapshot: &BinarySaveSnapshot) -> Result<(), String> {
         ));
     }
     validate_vm_programs(&snapshot.extensions.vm_programs)?;
+    validate_vm_programs_full(&snapshot.extensions.vm_programs_full)?;
+    if let Some(world_state) = &snapshot.extensions.world_state {
+        validate_world_state(world_state)?;
+    }
     if let Some(race) = &snapshot.extensions.race {
         race.validate_round(snapshot.championship_active, snapshot.championship_round)?;
     }
@@ -655,6 +795,15 @@ fn encode_extensions(buf: &mut Vec<u8>, extensions: &BinarySaveExtensions) {
             &encode_vm_programs(&extensions.vm_programs),
         );
     }
+    if !extensions.vm_programs_full.is_empty() {
+        section(
+            &EXT_TAG_VM_FULL,
+            &encode_vm_programs_full(&extensions.vm_programs_full),
+        );
+    }
+    if let Some(world_state) = &extensions.world_state {
+        section(&EXT_TAG_WORLD_STATE, &encode_world_state(world_state));
+    }
     buf[count_at..count_at + 4].copy_from_slice(&count.to_le_bytes());
 }
 
@@ -890,6 +1039,514 @@ fn decode_vm_programs(bytes: &[u8]) -> Result<Vec<BinaryVmProgramState>, String>
     Ok(programs)
 }
 
+fn validate_vm_programs_full(entries: &[BinaryVmProgramFullState]) -> Result<(), String> {
+    if entries.len() > MAX_VM_PROGRAMS {
+        return Err(format!(
+            "vm_programs_full count {} exceeds {MAX_VM_PROGRAMS}",
+            entries.len()
+        ));
+    }
+    for entry in entries {
+        if entry.kind > 2 {
+            return Err(format!(
+                "invalid vm_program_full kind {} (expected 0..=2)",
+                entry.kind
+            ));
+        }
+        if entry.owner_name.len() > MAX_ENTITY_NAME_BYTES {
+            return Err(format!(
+                "vm_program_full owner_name length {} exceeds {MAX_ENTITY_NAME_BYTES}",
+                entry.owner_name.len()
+            ));
+        }
+        if entry.block_mode > 2 {
+            return Err(format!(
+                "invalid vm_program_full block_mode {} (expected 0..=2)",
+                entry.block_mode
+            ));
+        }
+        if entry.ai_priority > 100 {
+            return Err(format!(
+                "invalid vm_program_full ai_priority {} (expected 0..=100)",
+                entry.ai_priority
+            ));
+        }
+        if entry.gosub_stack.len() > MAX_GOSUB_DEPTH {
+            return Err(format!(
+                "vm_program_full gosub_stack depth {} exceeds {MAX_GOSUB_DEPTH}",
+                entry.gosub_stack.len()
+            ));
+        }
+        if entry.floats.len() > MAX_VM_FLOATS {
+            return Err(format!(
+                "vm_program_full float count {} exceeds {MAX_VM_FLOATS}",
+                entry.floats.len()
+            ));
+        }
+        for &val in &entry.floats {
+            check_finite(val, "vms2.float")?;
+        }
+        if entry.actor_reg_names.len() > MAX_VM_REG_REFS {
+            return Err(format!(
+                "vm_program_full actor_reg_names count {} exceeds {MAX_VM_REG_REFS}",
+                entry.actor_reg_names.len()
+            ));
+        }
+        for name in entry.actor_reg_names.iter().flatten() {
+            if name.len() > MAX_ENTITY_NAME_BYTES {
+                return Err("vm_program_full actor_reg_name exceeds maximum length".into());
+            }
+        }
+        if entry.frame_reg_names.len() > MAX_VM_REG_REFS {
+            return Err(format!(
+                "vm_program_full frame_reg_names count {} exceeds {MAX_VM_REG_REFS}",
+                entry.frame_reg_names.len()
+            ));
+        }
+        for name in entry.frame_reg_names.iter().flatten() {
+            if name.len() > MAX_ENTITY_NAME_BYTES {
+                return Err("vm_program_full frame_reg_name exceeds maximum length".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn encode_opt_str(buf: &mut Vec<u8>, opt: Option<&str>) {
+    match opt {
+        Some(s) => {
+            write_bool(buf, true);
+            write_str(buf, s);
+        }
+        None => write_bool(buf, false),
+    }
+}
+
+fn decode_opt_str(
+    c: &mut Cursor<'_>,
+    max_len: usize,
+    label: &str,
+) -> Result<Option<String>, String> {
+    if c.read_bool(label)? {
+        Ok(Some(c.read_str(max_len, label)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn encode_vm_programs_full(entries: &[BinaryVmProgramFullState]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    write_u32(&mut buf, entries.len() as u32);
+    for entry in entries {
+        write_u8(&mut buf, entry.kind);
+        write_str(&mut buf, &entry.owner_name);
+        write_u32(&mut buf, entry.owner_id);
+        write_u32(&mut buf, entry.pc);
+        write_u32(&mut buf, entry.elapsed);
+        write_u32(&mut buf, entry.command_time);
+        write_u32(&mut buf, entry.event_time);
+        write_u32(&mut buf, entry.event_command_time);
+        write_bool(&mut buf, entry.continuation);
+        write_bool(&mut buf, entry.in_block);
+        write_u8(&mut buf, entry.block_mode);
+        write_u8(&mut buf, entry.ai_priority);
+        write_u32(&mut buf, entry.gosub_stack.len() as u32);
+        for &ret_pc in &entry.gosub_stack {
+            write_u32(&mut buf, ret_pc);
+        }
+        write_u32(&mut buf, entry.floats.len() as u32);
+        for &val in &entry.floats {
+            write_f32(&mut buf, val);
+        }
+        write_u32(&mut buf, entry.actor_reg_names.len() as u32);
+        for opt in &entry.actor_reg_names {
+            encode_opt_str(&mut buf, opt.as_deref());
+        }
+        write_u32(&mut buf, entry.frame_reg_names.len() as u32);
+        for opt in &entry.frame_reg_names {
+            encode_opt_str(&mut buf, opt.as_deref());
+        }
+    }
+    buf
+}
+
+fn decode_vm_programs_full(bytes: &[u8]) -> Result<Vec<BinaryVmProgramFullState>, String> {
+    let mut c = Cursor::new(bytes);
+    let count = c.read_u32("vms2.count")? as usize;
+    if count > MAX_VM_PROGRAMS {
+        return Err(format!(
+            "vm_programs_full count {count} exceeds {MAX_VM_PROGRAMS}"
+        ));
+    }
+    let mut programs = Vec::with_capacity(count);
+    for _ in 0..count {
+        let kind = c.read_u8("vms2.kind")?;
+        if kind > 2 {
+            return Err(format!(
+                "invalid vm_program_full kind {kind} in VMS2 (expected 0..=2)"
+            ));
+        }
+        let owner_name = c.read_str(MAX_ENTITY_NAME_BYTES, "vms2.owner_name")?;
+        let owner_id = c.read_u32("vms2.owner_id")?;
+        let pc = c.read_u32("vms2.pc")?;
+        let elapsed = c.read_u32("vms2.elapsed")?;
+        let command_time = c.read_u32("vms2.command_time")?;
+        let event_time = c.read_u32("vms2.event_time")?;
+        let event_command_time = c.read_u32("vms2.event_command_time")?;
+        let continuation = c.read_bool("vms2.continuation")?;
+        let in_block = c.read_bool("vms2.in_block")?;
+        let block_mode = c.read_u8("vms2.block_mode")?;
+        if block_mode > 2 {
+            return Err(format!(
+                "invalid vm_program_full block_mode {block_mode} in VMS2 (expected 0..=2)"
+            ));
+        }
+        let ai_priority = c.read_u8("vms2.ai_priority")?;
+        if ai_priority > 100 {
+            return Err(format!(
+                "invalid vm_program_full ai_priority {ai_priority} in VMS2 (expected 0..=100)"
+            ));
+        }
+        let gosub_len = c.read_u32("vms2.gosub_len")? as usize;
+        if gosub_len > MAX_GOSUB_DEPTH {
+            return Err(format!(
+                "vm_program_full gosub_stack depth {gosub_len} exceeds {MAX_GOSUB_DEPTH}"
+            ));
+        }
+        let mut gosub_stack = Vec::with_capacity(gosub_len);
+        for _ in 0..gosub_len {
+            gosub_stack.push(c.read_u32("vms2.gosub_pc")?);
+        }
+        let float_len = c.read_u32("vms2.float_len")? as usize;
+        if float_len > MAX_VM_FLOATS {
+            return Err(format!(
+                "vm_program_full float count {float_len} exceeds {MAX_VM_FLOATS}"
+            ));
+        }
+        let mut floats = Vec::with_capacity(float_len);
+        for _ in 0..float_len {
+            floats.push(c.read_finite_f32("vms2.float")?);
+        }
+        let actor_len = c.read_u32("vms2.actor_reg_len")? as usize;
+        if actor_len > MAX_VM_REG_REFS {
+            return Err(format!(
+                "vm_program_full actor_reg_names count {actor_len} exceeds {MAX_VM_REG_REFS}"
+            ));
+        }
+        let mut actor_reg_names = Vec::with_capacity(actor_len);
+        for _ in 0..actor_len {
+            actor_reg_names.push(decode_opt_str(
+                &mut c,
+                MAX_ENTITY_NAME_BYTES,
+                "vms2.actor_reg_name",
+            )?);
+        }
+        let frame_len = c.read_u32("vms2.frame_reg_len")? as usize;
+        if frame_len > MAX_VM_REG_REFS {
+            return Err(format!(
+                "vm_program_full frame_reg_names count {frame_len} exceeds {MAX_VM_REG_REFS}"
+            ));
+        }
+        let mut frame_reg_names = Vec::with_capacity(frame_len);
+        for _ in 0..frame_len {
+            frame_reg_names.push(decode_opt_str(
+                &mut c,
+                MAX_ENTITY_NAME_BYTES,
+                "vms2.frame_reg_name",
+            )?);
+        }
+        programs.push(BinaryVmProgramFullState {
+            kind,
+            owner_name,
+            owner_id,
+            pc,
+            elapsed,
+            command_time,
+            event_time,
+            event_command_time,
+            continuation,
+            in_block,
+            block_mode,
+            ai_priority,
+            gosub_stack,
+            floats,
+            actor_reg_names,
+            frame_reg_names,
+        });
+    }
+    if c.remaining() != 0 {
+        return Err("trailing data in VMS2 section".into());
+    }
+    Ok(programs)
+}
+
+fn validate_non_empty_name(name: &str, field: &str) -> Result<(), String> {
+    if name.trim().is_empty() || name.len() > MAX_ENTITY_NAME_BYTES {
+        return Err(format!(
+            "invalid '{field}' length ({}): expected 1..={MAX_ENTITY_NAME_BYTES}",
+            name.len()
+        ));
+    }
+    Ok(())
+}
+
+fn validate_world_state(world: &BinaryWorldActorState) -> Result<(), String> {
+    if world.doors.len() > MAX_WORLD_DOORS {
+        return Err(format!(
+            "wrl1 doors count {} exceeds {MAX_WORLD_DOORS}",
+            world.doors.len()
+        ));
+    }
+    for door in &world.doors {
+        validate_non_empty_name(&door.frame_name, "wrl1.door.frame_name")?;
+        check_finite(door.angle, "wrl1.door.angle")?;
+    }
+    if world.entities.len() > MAX_WORLD_ENTITIES {
+        return Err(format!(
+            "wrl1 entities count {} exceeds {MAX_WORLD_ENTITIES}",
+            world.entities.len()
+        ));
+    }
+    for entity in &world.entities {
+        validate_non_empty_name(&entity.frame_name, "wrl1.entity.frame_name")?;
+        check_finite_vec3(entity.pos, "wrl1.entity.pos")?;
+        check_finite(entity.yaw, "wrl1.entity.yaw")?;
+        check_finite(entity.health, "wrl1.entity.health")?;
+        if let Some(car_name) = &entity.in_car_name {
+            validate_non_empty_name(car_name, "wrl1.entity.in_car_name")?;
+        }
+    }
+    if world.detectors.len() > MAX_WORLD_DETECTORS {
+        return Err(format!(
+            "wrl1 detectors count {} exceeds {MAX_WORLD_DETECTORS}",
+            world.detectors.len()
+        ));
+    }
+    for det in &world.detectors {
+        validate_non_empty_name(&det.frame_name, "wrl1.detector.frame_name")?;
+    }
+    if world.broken_world_glass.len() > MAX_BROKEN_WORLD_GLASS {
+        return Err(format!(
+            "wrl1 broken_world_glass count {} exceeds {MAX_BROKEN_WORLD_GLASS}",
+            world.broken_world_glass.len()
+        ));
+    }
+    for glass in &world.broken_world_glass {
+        validate_non_empty_name(glass, "wrl1.broken_world_glass")?;
+    }
+    if world.mission_objectives.len() > MAX_MISSION_OBJECTIVES {
+        return Err(format!(
+            "wrl1 mission_objectives count {} exceeds {MAX_MISSION_OBJECTIVES}",
+            world.mission_objectives.len()
+        ));
+    }
+    if world.unbreakable_cars.len() > MAX_UNBREAKABLE_CARS {
+        return Err(format!(
+            "wrl1 unbreakable_cars count {} exceeds {MAX_UNBREAKABLE_CARS}",
+            world.unbreakable_cars.len()
+        ));
+    }
+    for car in &world.unbreakable_cars {
+        validate_non_empty_name(car, "wrl1.unbreakable_cars")?;
+    }
+    Ok(())
+}
+
+fn encode_world_state(world: &BinaryWorldActorState) -> Vec<u8> {
+    let mut buf = Vec::new();
+    write_u32(&mut buf, world.doors.len() as u32);
+    for door in &world.doors {
+        write_str(&mut buf, &door.frame_name);
+        write_bool(&mut buf, door.open);
+        write_bool(&mut buf, door.locked);
+        write_bool(&mut buf, door.usable);
+        write_f32(&mut buf, door.angle);
+    }
+    write_u32(&mut buf, world.entities.len() as u32);
+    for entity in &world.entities {
+        write_str(&mut buf, &entity.frame_name);
+        for c in entity.pos {
+            write_f32(&mut buf, c);
+        }
+        write_f32(&mut buf, entity.yaw);
+        write_f32(&mut buf, entity.health);
+        write_u32(&mut buf, entity.ai_state);
+        write_u32(&mut buf, entity.ai_substate);
+        write_u32(&mut buf, entity.active_weapon_id);
+        write_bool(&mut buf, entity.dead);
+        encode_opt_str(&mut buf, entity.in_car_name.as_deref());
+    }
+    write_u32(&mut buf, world.detectors.len() as u32);
+    for det in &world.detectors {
+        write_str(&mut buf, &det.frame_name);
+        write_i32(&mut buf, det.signal);
+        write_bool(&mut buf, det.wait_for_use);
+        write_bool(&mut buf, det.wait_for_hit);
+    }
+    write_u32(&mut buf, world.broken_world_glass.len() as u32);
+    for glass in &world.broken_world_glass {
+        write_str(&mut buf, glass);
+    }
+    write_u32(&mut buf, world.mission_objectives.len() as u32);
+    for &obj in &world.mission_objectives {
+        write_i32(&mut buf, obj);
+    }
+    match world.active_timer_ms {
+        Some(ms) => {
+            write_bool(&mut buf, true);
+            write_u32(&mut buf, ms);
+        }
+        None => write_bool(&mut buf, false),
+    }
+    write_u32(&mut buf, world.unbreakable_cars.len() as u32);
+    for car in &world.unbreakable_cars {
+        write_str(&mut buf, car);
+    }
+    buf
+}
+
+fn decode_world_state(bytes: &[u8]) -> Result<BinaryWorldActorState, String> {
+    let mut c = Cursor::new(bytes);
+
+    let doors_len = c.read_u32("wrl1.doors.len")? as usize;
+    if doors_len > MAX_WORLD_DOORS {
+        return Err(format!(
+            "wrl1 doors count {doors_len} exceeds {MAX_WORLD_DOORS}"
+        ));
+    }
+    let mut doors = Vec::with_capacity(doors_len);
+    for _ in 0..doors_len {
+        let frame_name = c.read_str(MAX_ENTITY_NAME_BYTES, "wrl1.door.frame_name")?;
+        validate_non_empty_name(&frame_name, "wrl1.door.frame_name")?;
+        let open = c.read_bool("wrl1.door.open")?;
+        let locked = c.read_bool("wrl1.door.locked")?;
+        let usable = c.read_bool("wrl1.door.usable")?;
+        let angle = c.read_finite_f32("wrl1.door.angle")?;
+        doors.push(BinaryDoorState {
+            frame_name,
+            open,
+            locked,
+            usable,
+            angle,
+        });
+    }
+
+    let entities_len = c.read_u32("wrl1.entities.len")? as usize;
+    if entities_len > MAX_WORLD_ENTITIES {
+        return Err(format!(
+            "wrl1 entities count {entities_len} exceeds {MAX_WORLD_ENTITIES}"
+        ));
+    }
+    let mut entities = Vec::with_capacity(entities_len);
+    for _ in 0..entities_len {
+        let frame_name = c.read_str(MAX_ENTITY_NAME_BYTES, "wrl1.entity.frame_name")?;
+        validate_non_empty_name(&frame_name, "wrl1.entity.frame_name")?;
+        let pos = [
+            c.read_finite_f32("wrl1.entity.pos.x")?,
+            c.read_finite_f32("wrl1.entity.pos.y")?,
+            c.read_finite_f32("wrl1.entity.pos.z")?,
+        ];
+        let yaw = c.read_finite_f32("wrl1.entity.yaw")?;
+        let health = c.read_finite_f32("wrl1.entity.health")?;
+        let ai_state = c.read_u32("wrl1.entity.ai_state")?;
+        let ai_substate = c.read_u32("wrl1.entity.ai_substate")?;
+        let active_weapon_id = c.read_u32("wrl1.entity.active_weapon_id")?;
+        let dead = c.read_bool("wrl1.entity.dead")?;
+        let in_car_name = decode_opt_str(&mut c, MAX_ENTITY_NAME_BYTES, "wrl1.entity.in_car_name")?;
+        if let Some(ref car_name) = in_car_name {
+            validate_non_empty_name(car_name, "wrl1.entity.in_car_name")?;
+        }
+        entities.push(BinaryEntityActorState {
+            frame_name,
+            pos,
+            yaw,
+            health,
+            ai_state,
+            ai_substate,
+            active_weapon_id,
+            dead,
+            in_car_name,
+        });
+    }
+
+    let detectors_len = c.read_u32("wrl1.detectors.len")? as usize;
+    if detectors_len > MAX_WORLD_DETECTORS {
+        return Err(format!(
+            "wrl1 detectors count {detectors_len} exceeds {MAX_WORLD_DETECTORS}"
+        ));
+    }
+    let mut detectors = Vec::with_capacity(detectors_len);
+    for _ in 0..detectors_len {
+        let frame_name = c.read_str(MAX_ENTITY_NAME_BYTES, "wrl1.detector.frame_name")?;
+        validate_non_empty_name(&frame_name, "wrl1.detector.frame_name")?;
+        let signal = c.read_i32("wrl1.detector.signal")?;
+        let wait_for_use = c.read_bool("wrl1.detector.wait_for_use")?;
+        let wait_for_hit = c.read_bool("wrl1.detector.wait_for_hit")?;
+        detectors.push(BinaryDetectorState {
+            frame_name,
+            signal,
+            wait_for_use,
+            wait_for_hit,
+        });
+    }
+
+    let glass_len = c.read_u32("wrl1.broken_world_glass.len")? as usize;
+    if glass_len > MAX_BROKEN_WORLD_GLASS {
+        return Err(format!(
+            "wrl1 broken_world_glass count {glass_len} exceeds {MAX_BROKEN_WORLD_GLASS}"
+        ));
+    }
+    let mut broken_world_glass = Vec::with_capacity(glass_len);
+    for _ in 0..glass_len {
+        let glass = c.read_str(MAX_ENTITY_NAME_BYTES, "wrl1.broken_world_glass")?;
+        validate_non_empty_name(&glass, "wrl1.broken_world_glass")?;
+        broken_world_glass.push(glass);
+    }
+
+    let objectives_len = c.read_u32("wrl1.mission_objectives.len")? as usize;
+    if objectives_len > MAX_MISSION_OBJECTIVES {
+        return Err(format!(
+            "wrl1 mission_objectives count {objectives_len} exceeds {MAX_MISSION_OBJECTIVES}"
+        ));
+    }
+    let mut mission_objectives = Vec::with_capacity(objectives_len);
+    for _ in 0..objectives_len {
+        mission_objectives.push(c.read_i32("wrl1.mission_objective")?);
+    }
+
+    let active_timer_ms = if c.read_bool("wrl1.active_timer_ms.present")? {
+        Some(c.read_u32("wrl1.active_timer_ms")?)
+    } else {
+        None
+    };
+
+    let unbreakable_len = c.read_u32("wrl1.unbreakable_cars.len")? as usize;
+    if unbreakable_len > MAX_UNBREAKABLE_CARS {
+        return Err(format!(
+            "wrl1 unbreakable_cars count {unbreakable_len} exceeds {MAX_UNBREAKABLE_CARS}"
+        ));
+    }
+    let mut unbreakable_cars = Vec::with_capacity(unbreakable_len);
+    for _ in 0..unbreakable_len {
+        let car = c.read_str(MAX_ENTITY_NAME_BYTES, "wrl1.unbreakable_cars")?;
+        validate_non_empty_name(&car, "wrl1.unbreakable_cars")?;
+        unbreakable_cars.push(car);
+    }
+
+    if c.remaining() != 0 {
+        return Err("trailing data in WRL1 section".into());
+    }
+    Ok(BinaryWorldActorState {
+        doors,
+        entities,
+        detectors,
+        broken_world_glass,
+        mission_objectives,
+        active_timer_ms,
+        unbreakable_cars,
+    })
+}
+
 fn decode_extensions(g: &mut Cursor<'_>) -> Result<BinarySaveExtensions, String> {
     let count = g.read_u32("extensions.count")? as usize;
     if count > MAX_EXTENSIONS {
@@ -928,6 +1585,10 @@ fn decode_extensions(g: &mut Cursor<'_>) -> Result<BinarySaveExtensions, String>
             extensions.parnik_phase = parnik_phase;
         } else if tag == EXT_TAG_VM_STATE {
             extensions.vm_programs = decode_vm_programs(payload)?;
+        } else if tag == EXT_TAG_VM_FULL {
+            extensions.vm_programs_full = decode_vm_programs_full(payload)?;
+        } else if tag == EXT_TAG_WORLD_STATE {
+            extensions.world_state = Some(decode_world_state(payload)?);
         }
     }
     Ok(extensions)
@@ -2475,6 +3136,323 @@ mod tests {
         let mut trailing = valid_vms1.clone();
         trailing.push(0);
         assert!(decode_vm_programs(&trailing).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m60a_vms2_extension_round_trip_omission_and_malformed_rejection() {
+        let dir = unique_test_dir("m60a_vms2");
+
+        // 1. Default extensions omit VMS2 completely.
+        let default_ext = BinarySaveExtensions::default();
+        let mut default_bytes = Vec::new();
+        encode_extensions(&mut default_bytes, &default_ext);
+        assert_eq!(default_bytes, 0u32.to_le_bytes());
+        assert!(!default_bytes.windows(4).any(|w| w == EXT_TAG_VM_FULL));
+
+        // 2. Full VMS2 round-trip through encrypted binary slot save/load.
+        let mut snap = rich_snapshot();
+        snap.extensions.vm_programs_full = vec![
+            BinaryVmProgramFullState {
+                kind: 0,
+                owner_name: "paulie".to_string(),
+                owner_id: 42,
+                pc: 27,
+                elapsed: 15_400,
+                command_time: 500,
+                event_time: 120,
+                event_command_time: 80,
+                continuation: true,
+                in_block: true,
+                block_mode: 2,
+                ai_priority: 75,
+                gosub_stack: vec![4, 19],
+                floats: vec![0.0, -12.5, 99.25],
+                actor_reg_names: vec![Some("tommy".to_string()), None, Some("sam".to_string())],
+                frame_reg_names: vec![None, Some("bar_door01".to_string())],
+            },
+            BinaryVmProgramFullState {
+                kind: 2,
+                owner_name: String::new(),
+                owner_id: 0,
+                pc: 3,
+                elapsed: 0,
+                command_time: 0,
+                event_time: 0,
+                event_command_time: 0,
+                continuation: false,
+                in_block: false,
+                block_mode: 0,
+                ai_priority: 50,
+                gosub_stack: vec![],
+                floats: vec![],
+                actor_reg_names: vec![],
+                frame_reg_names: vec![],
+            },
+        ];
+
+        let mut ext_bytes = Vec::new();
+        encode_extensions(&mut ext_bytes, &snap.extensions);
+        assert!(ext_bytes.windows(4).any(|w| w == EXT_TAG_VM_FULL));
+
+        save_binary_slot(&dir, 0, "Tommy", 1, &snap).expect("save VMS2");
+        let loaded = load_binary_slot(&dir, 0, 1).expect("load VMS2");
+        assert_eq!(loaded, snap);
+
+        // Conversion helper parity with FullVmProgramSnapshot.
+        let rt_snap = loaded.extensions.vm_programs_full[0].to_snapshot();
+        let rebuilt = BinaryVmProgramFullState::from_snapshot(0, "paulie".into(), 42, rt_snap);
+        assert_eq!(rebuilt, loaded.extensions.vm_programs_full[0]);
+
+        // 3. Reject out-of-bounds kind, block_mode, ai_priority, gosub_stack, floats, reg counts, and NaN/Inf.
+        let mut bad = snap.clone();
+        bad.extensions.vm_programs_full[0].kind = 3;
+        assert!(save_binary_slot(&dir, 0, "Tommy", 2, &bad).is_err());
+        assert!(decode_vm_programs_full(&encode_vm_programs_full(
+            &bad.extensions.vm_programs_full
+        ))
+        .is_err());
+
+        let mut bad = snap.clone();
+        bad.extensions.vm_programs_full[0].block_mode = 3;
+        assert!(save_binary_slot(&dir, 0, "Tommy", 2, &bad).is_err());
+        assert!(decode_vm_programs_full(&encode_vm_programs_full(
+            &bad.extensions.vm_programs_full
+        ))
+        .is_err());
+
+        let mut bad = snap.clone();
+        bad.extensions.vm_programs_full[0].ai_priority = 101;
+        assert!(save_binary_slot(&dir, 0, "Tommy", 2, &bad).is_err());
+        assert!(decode_vm_programs_full(&encode_vm_programs_full(
+            &bad.extensions.vm_programs_full
+        ))
+        .is_err());
+
+        let mut bad = snap.clone();
+        bad.extensions.vm_programs_full[0].gosub_stack = vec![1; MAX_GOSUB_DEPTH + 1];
+        assert!(save_binary_slot(&dir, 0, "Tommy", 2, &bad).is_err());
+        assert!(decode_vm_programs_full(&encode_vm_programs_full(
+            &bad.extensions.vm_programs_full
+        ))
+        .is_err());
+
+        let mut bad = snap.clone();
+        bad.extensions.vm_programs_full[0].floats = vec![0.0; MAX_VM_FLOATS + 1];
+        assert!(save_binary_slot(&dir, 0, "Tommy", 2, &bad).is_err());
+        assert!(decode_vm_programs_full(&encode_vm_programs_full(
+            &bad.extensions.vm_programs_full
+        ))
+        .is_err());
+
+        let mut bad = snap.clone();
+        bad.extensions.vm_programs_full[0].floats[0] = f32::NAN;
+        assert!(save_binary_slot(&dir, 0, "Tommy", 2, &bad).is_err());
+        assert!(decode_vm_programs_full(&encode_vm_programs_full(
+            &bad.extensions.vm_programs_full
+        ))
+        .is_err());
+
+        let mut bad = snap.clone();
+        bad.extensions.vm_programs_full[0].actor_reg_names = vec![None; MAX_VM_REG_REFS + 1];
+        assert!(save_binary_slot(&dir, 0, "Tommy", 2, &bad).is_err());
+        assert!(decode_vm_programs_full(&encode_vm_programs_full(
+            &bad.extensions.vm_programs_full
+        ))
+        .is_err());
+
+        let mut bad = snap.clone();
+        bad.extensions.vm_programs_full[0].frame_reg_names = vec![None; MAX_VM_REG_REFS + 1];
+        assert!(save_binary_slot(&dir, 0, "Tommy", 2, &bad).is_err());
+        assert!(decode_vm_programs_full(&encode_vm_programs_full(
+            &bad.extensions.vm_programs_full
+        ))
+        .is_err());
+
+        // 4. Reject truncated and trailing VMS2 payloads.
+        let valid_vms2 = encode_vm_programs_full(&snap.extensions.vm_programs_full);
+        assert!(decode_vm_programs_full(&valid_vms2).is_ok());
+        for cut in 0..valid_vms2.len() {
+            assert!(decode_vm_programs_full(&valid_vms2[..cut]).is_err());
+        }
+        let mut trailing = valid_vms2;
+        trailing.push(0);
+        assert!(decode_vm_programs_full(&trailing).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m60a_wrl1_extension_round_trip_omission_and_malformed_rejection() {
+        let dir = unique_test_dir("m60a_wrl1");
+
+        // 1. None world_state is omitted from encoded extensions.
+        let default_ext = BinarySaveExtensions::default();
+        let mut default_bytes = Vec::new();
+        encode_extensions(&mut default_bytes, &default_ext);
+        assert!(!default_bytes.windows(4).any(|w| w == EXT_TAG_WORLD_STATE));
+
+        // 2. Populated WRL1 round-trips byte-exact through encrypted binary save/load.
+        let world = BinaryWorldActorState {
+            doors: vec![
+                BinaryDoorState {
+                    frame_name: "salieri_bar_door".to_string(),
+                    open: true,
+                    locked: false,
+                    usable: true,
+                    angle: 1.57,
+                },
+                BinaryDoorState {
+                    frame_name: "vault_door".to_string(),
+                    open: false,
+                    locked: true,
+                    usable: false,
+                    angle: 0.0,
+                },
+            ],
+            entities: vec![
+                BinaryEntityActorState {
+                    frame_name: "paulie".to_string(),
+                    pos: [12.5, 0.25, -44.0],
+                    yaw: 1.1,
+                    health: 95.0,
+                    ai_state: 3,
+                    ai_substate: 1,
+                    active_weapon_id: 11,
+                    dead: false,
+                    in_car_name: Some("bolt_v8_01".to_string()),
+                },
+                BinaryEntityActorState {
+                    frame_name: "guard_02".to_string(),
+                    pos: [20.0, 0.0, -50.0],
+                    yaw: -0.5,
+                    health: 0.0,
+                    ai_state: 0,
+                    ai_substate: 0,
+                    active_weapon_id: 7,
+                    dead: true,
+                    in_car_name: None,
+                },
+            ],
+            detectors: vec![BinaryDetectorState {
+                frame_name: "det_motel_gate".to_string(),
+                signal: -3,
+                wait_for_use: true,
+                wait_for_hit: false,
+            }],
+            broken_world_glass: vec!["win_front_01".to_string(), "win_side_02".to_string()],
+            mission_objectives: vec![5001, 5002, -1],
+            active_timer_ms: Some(45_000),
+            unbreakable_cars: vec!["bolt_v8_01".to_string()],
+        };
+
+        let mut snap = rich_snapshot();
+        snap.extensions.world_state = Some(world.clone());
+        let mut ext_bytes = Vec::new();
+        encode_extensions(&mut ext_bytes, &snap.extensions);
+        assert!(ext_bytes.windows(4).any(|w| w == EXT_TAG_WORLD_STATE));
+
+        save_binary_slot(&dir, 0, "Tommy", 2, &snap).expect("save WRL1");
+        let loaded = load_binary_slot(&dir, 0, 2).expect("load WRL1");
+        assert_eq!(loaded, snap);
+        assert_eq!(loaded.extensions.world_state.as_ref(), Some(&world));
+
+        // 3. Reject NaN/Inf floats, empty names, and oversized collections on save & decode.
+        let mut bad = snap.clone();
+        bad.extensions.world_state.as_mut().unwrap().doors[0].angle = f32::NAN;
+        assert!(save_binary_slot(&dir, 0, "Tommy", 3, &bad).is_err());
+        assert!(decode_world_state(&encode_world_state(
+            bad.extensions.world_state.as_ref().unwrap()
+        ))
+        .is_err());
+
+        let mut bad = snap.clone();
+        bad.extensions.world_state.as_mut().unwrap().entities[0].pos[1] = f32::INFINITY;
+        assert!(save_binary_slot(&dir, 0, "Tommy", 3, &bad).is_err());
+        assert!(decode_world_state(&encode_world_state(
+            bad.extensions.world_state.as_ref().unwrap()
+        ))
+        .is_err());
+
+        let mut bad = snap.clone();
+        bad.extensions.world_state.as_mut().unwrap().doors[0].frame_name = "  ".to_string();
+        assert!(save_binary_slot(&dir, 0, "Tommy", 3, &bad).is_err());
+        assert!(decode_world_state(&encode_world_state(
+            bad.extensions.world_state.as_ref().unwrap()
+        ))
+        .is_err());
+
+        let mut bad_count = world.clone();
+        bad_count.mission_objectives = vec![1; MAX_MISSION_OBJECTIVES + 1];
+        assert!(validate_world_state(&bad_count).is_err());
+        assert!(decode_world_state(&encode_world_state(&bad_count)).is_err());
+
+        let mut bad_cars = world.clone();
+        bad_cars.unbreakable_cars = (0..=MAX_UNBREAKABLE_CARS)
+            .map(|i| format!("car_{i}"))
+            .collect();
+        assert!(validate_world_state(&bad_cars).is_err());
+        assert!(decode_world_state(&encode_world_state(&bad_cars)).is_err());
+
+        // 4. Reject every truncation point and trailing byte.
+        let valid_wrl1 = encode_world_state(&world);
+        assert!(decode_world_state(&valid_wrl1).is_ok());
+        for cut in 0..valid_wrl1.len() {
+            assert!(decode_world_state(&valid_wrl1[..cut]).is_err());
+        }
+        let mut trailing = valid_wrl1;
+        trailing.push(0);
+        assert!(decode_world_state(&trailing).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m60a_all_extensions_coexist_and_legacy_v3_without_vms2_wrl1_decodes_cleanly() {
+        let dir = unique_test_dir("m60a_compat");
+        let mut snap = rich_snapshot();
+        snap.extensions.garage_cars = vec!["bolt_ace".to_string()];
+        snap.extensions.unlocked_weapons_mask =
+            crate::combat_gameplay::DEFAULT_UNLOCKED_WEAPONS_MASK;
+        snap.extensions.slot_weapon_ids = [7, 0, 0, 0, 0, 0];
+        snap.extensions.item_ammo[0] = Some((7, 28));
+        snap.extensions.medkit_used = true;
+        snap.extensions.parnik_phase = 2;
+        snap.extensions.vm_programs = vec![BinaryVmProgramState {
+            kind: 2,
+            owner_id: 0,
+            program_counter: 5,
+            elapsed: 100,
+            command_time: 10,
+            continuation: 1,
+            floats: vec![1.0],
+        }];
+
+        // Legacy v3 save without VMS2 / WRL1 decodes with empty vm_programs_full and None world_state.
+        save_binary_slot(&dir, 0, "Tommy", 1, &snap).expect("save legacy v3");
+        let loaded_legacy = load_binary_slot(&dir, 0, 1).expect("load legacy v3");
+        assert!(loaded_legacy.extensions.vm_programs_full.is_empty());
+        assert!(loaded_legacy.extensions.world_state.is_none());
+        assert_eq!(loaded_legacy, snap);
+
+        // Now attach VMS2 + WRL1 alongside GAR1 + ARS1 + AMO1 + VMS1 and round-trip together.
+        snap.extensions.vm_programs_full = vec![BinaryVmProgramFullState {
+            kind: 2,
+            owner_name: "script_0".to_string(),
+            owner_id: 0,
+            pc: 9,
+            elapsed: 200,
+            ai_priority: 50,
+            ..Default::default()
+        }];
+        snap.extensions.world_state = Some(BinaryWorldActorState {
+            active_timer_ms: Some(12_000),
+            ..Default::default()
+        });
+        save_binary_slot(&dir, 0, "Tommy", 2, &snap).expect("save full v3");
+        let loaded_full = load_binary_slot(&dir, 0, 2).expect("load full v3");
+        assert_eq!(loaded_full, snap);
 
         let _ = fs::remove_dir_all(&dir);
     }

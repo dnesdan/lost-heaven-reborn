@@ -9,7 +9,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use lhr_assets::Installation;
 
@@ -18,12 +18,14 @@ use crate::animation_set_store::{open_animation_set_from_installation, Animation
 use crate::cutscene_camera::is_cutscene_scene;
 use crate::cutscene_recorder::{
     ActorId, AnimSetId, CutsceneDabingItem, CutsceneHost, CutsceneMorphItem, CutsceneRecorder,
-    CutsceneSubtitleItem, FrameId, Quat, RecordHandle, Vec3, ACTOR_ACTOR, ACTOR_CAR, ACTOR_DOOR,
-    ACTOR_DYN_OBJECT, ACTOR_ENTITY, ACTOR_HUMAN, ACTOR_PLAYER, CUTSCENE_FILE_MAGIC, CUTSCENE_PLAY,
-    FILE_ACTOR_SIZE, FILE_HEADER_SIZE,
+    CutsceneRecords, CutsceneSubtitleItem, FrameId, Quat, RecordHandle, Vec3, ACTOR_ACTOR,
+    ACTOR_CAR, ACTOR_DOOR, ACTOR_DYN_OBJECT, ACTOR_ENTITY, ACTOR_HUMAN, ACTOR_PLAYER,
+    CUTSCENE_FILE_MAGIC, CUTSCENE_PLAY, FILE_ACTOR_SIZE, FILE_HEADER_SIZE,
 };
 use crate::frame_camera::CameraKey;
-use crate::frame_transform::{frm_wmat_valid, FrameKey};
+use crate::frame_lookup::MAX_LOOKUP_VISITS;
+use crate::frame_transform::{frm_wmat_valid, FrameKey, FrameKind};
+use crate::game_camera_runtime::ENUMF_ALL;
 use crate::host_message_pump::HostMessagePump;
 use crate::mission_load_session::{EntityBlockWorld, MissionLoadSession};
 use crate::model_loading::{ModelArena, ModelKey};
@@ -58,6 +60,26 @@ const ACTF_CUTSCENE_RECORD: u32 = 0x8;
 
 /// Native `S_actor_record::anim` bit selecting camera attachment (`C_actor.h:126`).
 const ACTOR_REC_CAMERA: u32 = 0x4000;
+/// Native `S_actor_record::anim` bit disabling inter-key blending (`C_actor.h:127`).
+const ACTOR_REC_NO_BLEND: u32 = 0x8000;
+
+/// Native `S_car_record::type` indicating a part fell off during recording (`C_car.h:395`).
+const CAR_REC_TYPE_PART: i32 = 2;
+/// Minimum byte length of an `S_car_record` carrying `part` at `0x2c..0x30` (`C_car.h:386`).
+const CAR_REC_PART_MIN_BYTES: usize = 0x30;
+/// `S_car_record::part` bit layout (`C_car.h:406-407`).
+const CAR_PART_KIND_MASK: u32 = 0x7;
+const CAR_PART_INDEX_SHIFT: u32 = 8;
+/// `C_DropOut.h:19-25` car part dropout categories.
+const DROPOUT_WHEEL: u32 = 1;
+const DROPOUT_BUMPER: u32 = 2;
+const DROPOUT_LIGHT: u32 = 3;
+const DROPOUT_SPZ: u32 = 4;
+const DROPOUT_MIRROR: u32 = 5;
+const DROPOUT_WING: u32 = 6;
+const DROPOUT_DOOR: u32 = 7;
+/// `g_dabing.h:76` number of morph levels cleared per region during cutscene morph ticks.
+const DABING_MORPH_LEVELS: usize = 8;
 
 /// Minimum byte length of an `S_actor_record` / `S_human_record` prefix carrying
 /// `time` (`0x00`), `type` (`0x04`), `pos` (`0x08..0x14`), and `rot` (`0x14..0x24`).
@@ -77,6 +99,43 @@ pub struct CutsceneCameraPose {
     pub forward: [f32; 3],
     pub roll_rad: f32,
     pub fov_rad: f32,
+}
+
+/// Queued `S_cutscene_sound` frame toggle emitted during `.rep` cutscene playback
+/// for downstream audio bridges.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CutsceneSoundTrigger {
+    pub frame_name: String,
+    pub enabled: bool,
+    pub world_pos: Option<[f32; 3]>,
+}
+
+/// Active dubbing eye/head gaze target link (`DABING_CUTSCENE_TARGETS`,
+/// `DABING_CUTSCENE_TARGET_N`, `DABING_CUTSCENE_TARGET_E`) for a channel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CutsceneGazeTarget {
+    pub channel: usize,
+    pub target_n_name: Option<String>,
+    pub target_e_name: Option<String>,
+    pub target_n_frame: Option<FrameKey>,
+    pub target_e_frame: Option<FrameKey>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ActiveCutsceneMorph {
+    frame: FrameKey,
+    start_time: u32,
+    duration: u32,
+    elapsed: u32,
+    levels: [[u8; 2]; 2],
+    born_this_tick: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct SavedMorphWeights {
+    region_count: usize,
+    level_count: usize,
+    weights: Vec<f32>,
 }
 
 /// Persistent session-owned cutscene playback and dialog-camera state stored on
@@ -103,20 +162,26 @@ pub struct SessionCutsceneHost {
     pub active_subtitle_id: Option<u32>,
     pub active_subtitle_remaining_ms: u32,
     pub pending_voice_paths: VecDeque<String>,
+    pub pending_sound_events: Vec<CutsceneSoundTrigger>,
     voices: voices::RecordingVoices,
     opened_anim_sets: Vec<AnimationSetKey>,
     saved_frames: Vec<(FrameKey, [f32; 3], SQuat, u32)>,
     visuals: visuals::RecordedVisuals,
-    actor_records_handles: HashMap<ActorId, RecordHandle>,
-    actor_cutscene_flags: HashMap<ActorId, u32>,
+    actor_records_handles: BTreeMap<ActorId, RecordHandle>,
+    actor_cutscene_flags: BTreeMap<ActorId, u32>,
     // One layer per acquisition. Keep owner-scoped identities even when a
     // load reaches only a prefix or the game moves an actor between lists.
     entity_blocks: Vec<VecDeque<ActorReferenceId>>,
-    anim_id_to_key: HashMap<AnimSetId, AnimationSetKey>,
+    anim_id_to_key: BTreeMap<AnimSetId, AnimationSetKey>,
     next_anim_id: AnimSetId,
     dialog_participants: (Option<ActorReferenceId>, Option<ActorReferenceId>),
     active_overlay_texture: Option<String>,
     overlay_opaque: bool,
+    active_morphs: Vec<ActiveCutsceneMorph>,
+    saved_morph_weights: BTreeMap<u32, SavedMorphWeights>,
+    active_gaze_targets: BTreeMap<usize, CutsceneGazeTarget>,
+    dropped_car_parts: BTreeSet<(ActorId, u32)>,
+    last_tick_dt_ms: u32,
 }
 
 impl Default for SessionCutsceneHost {
@@ -145,6 +210,7 @@ impl PartialEq for SessionCutsceneHost {
             && self.active_subtitle_id == other.active_subtitle_id
             && self.active_subtitle_remaining_ms == other.active_subtitle_remaining_ms
             && self.pending_voice_paths == other.pending_voice_paths
+            && self.pending_sound_events == other.pending_sound_events
             && self.voices == other.voices
             && self.opened_anim_sets == other.opened_anim_sets
             && self.saved_frames == other.saved_frames
@@ -158,6 +224,11 @@ impl PartialEq for SessionCutsceneHost {
             && self.dialog_participants == other.dialog_participants
             && self.active_overlay_texture == other.active_overlay_texture
             && self.overlay_opaque == other.overlay_opaque
+            && self.active_morphs == other.active_morphs
+            && self.saved_morph_weights == other.saved_morph_weights
+            && self.active_gaze_targets == other.active_gaze_targets
+            && self.dropped_car_parts == other.dropped_car_parts
+            && self.last_tick_dt_ms == other.last_tick_dt_ms
     }
 }
 
@@ -180,19 +251,52 @@ impl SessionCutsceneHost {
             active_subtitle_id: None,
             active_subtitle_remaining_ms: 0,
             pending_voice_paths: VecDeque::new(),
+            pending_sound_events: Vec::new(),
             voices: voices::RecordingVoices::default(),
             opened_anim_sets: Vec::new(),
             saved_frames: Vec::new(),
             visuals: visuals::RecordedVisuals::default(),
-            actor_records_handles: HashMap::new(),
-            actor_cutscene_flags: HashMap::new(),
+            actor_records_handles: BTreeMap::new(),
+            actor_cutscene_flags: BTreeMap::new(),
             entity_blocks: Vec::new(),
-            anim_id_to_key: HashMap::new(),
+            anim_id_to_key: BTreeMap::new(),
             next_anim_id: 1,
             dialog_participants: (None, None),
             active_overlay_texture: None,
             overlay_opaque: false,
+            active_morphs: Vec::new(),
+            saved_morph_weights: BTreeMap::new(),
+            active_gaze_targets: BTreeMap::new(),
+            dropped_car_parts: BTreeSet::new(),
+            last_tick_dt_ms: 0,
         }
+    }
+
+    /// Drain all queued `S_cutscene_sound` triggers emitted since the previous call.
+    pub fn take_pending_sound_events(&mut self) -> Vec<CutsceneSoundTrigger> {
+        std::mem::take(&mut self.pending_sound_events)
+    }
+
+    /// Name of the active `.rep` cutscene overlay texture (`S_cutscene_overlay_key::texture`),
+    /// if an overlay texture is currently active.
+    pub fn active_overlay_texture_name(&self) -> Option<&str> {
+        self.active_overlay_texture.as_deref()
+    }
+
+    /// Returns `true` when the active `.rep` cutscene overlay texture is opaque
+    /// (`OVERLAYF_OPAQUE`), rendering at full opacity beneath any fade tint.
+    pub fn overlay_is_opaque(&self) -> bool {
+        self.overlay_opaque
+    }
+
+    /// Inspect the active dubbing gaze target link on `channel`, if any.
+    pub fn active_gaze_target(&self, channel: usize) -> Option<&CutsceneGazeTarget> {
+        self.active_gaze_targets.get(&channel)
+    }
+
+    /// Deterministic map of all active dubbing gaze target links keyed by channel index.
+    pub fn active_gaze_targets(&self) -> &BTreeMap<usize, CutsceneGazeTarget> {
+        &self.active_gaze_targets
     }
 
     /// Returns `true` while a `.rep` cutscene is actively playing.
@@ -239,6 +343,7 @@ impl SessionCutsceneHost {
 
     /// Advance the active cutscene subtitle timer by `dt_ms` and clear it on expiry.
     pub fn tick_subtitle_timer(&mut self, dt_ms: u32) {
+        self.last_tick_dt_ms = dt_ms;
         if self.active_subtitle_id.is_some() {
             self.active_subtitle_remaining_ms =
                 self.active_subtitle_remaining_ms.saturating_sub(dt_ms);
@@ -437,8 +542,10 @@ pub struct LiveCutsceneHostAdapter<'a> {
     pump: &'a mut HostMessagePump,
     host: &'a mut SessionCutsceneHost,
     bindings: Vec<BoundCutsceneActor>,
-    by_actor_id: HashMap<ActorId, usize>,
-    canonical_name_overrides: HashMap<ActorId, String>,
+    by_actor_id: BTreeMap<ActorId, usize>,
+    canonical_name_overrides: BTreeMap<ActorId, String>,
+    tick_scaled_time: Option<u32>,
+    tick_dt_ms: Option<u32>,
 }
 
 impl<'a> LiveCutsceneHostAdapter<'a> {
@@ -456,12 +563,12 @@ impl<'a> LiveCutsceneHostAdapter<'a> {
             mission,
         } = owners;
         let mut bindings = Vec::new();
-        let mut by_actor_id = HashMap::new();
-        let mut bound_frames: HashSet<u32> = HashSet::new();
+        let mut by_actor_id = BTreeMap::new();
+        let mut bound_frames: BTreeSet<u32> = BTreeSet::new();
 
         // 1. Collect all unique live mission actors from ActorWorld (Primary | Active | Static).
         if let Some(world) = entities.as_ref().map(|owners| &*owners.actors) {
-            let mut seen_actors = HashSet::new();
+            let mut seen_actors = BTreeSet::new();
             for source in [
                 ActorSource::Primary,
                 ActorSource::Active,
@@ -510,7 +617,7 @@ impl<'a> LiveCutsceneHostAdapter<'a> {
                     stack.push(sector.frame());
                 }
             }
-            let mut visited: HashSet<u32> = HashSet::new();
+            let mut visited: BTreeSet<u32> = BTreeSet::new();
             while let Some(fk) = stack.pop() {
                 if !visited.insert(fk.0) {
                     continue;
@@ -558,7 +665,9 @@ impl<'a> LiveCutsceneHostAdapter<'a> {
             mission,
             bindings,
             by_actor_id,
-            canonical_name_overrides: HashMap::new(),
+            canonical_name_overrides: BTreeMap::new(),
+            tick_scaled_time: None,
+            tick_dt_ms: None,
         }
     }
 
@@ -684,6 +793,306 @@ impl<'a> LiveCutsceneHostAdapter<'a> {
             (_, None) => {}
         }
         self.host.save_frame_once(self.arena, frame);
+    }
+
+    fn update_frame_sector(&mut self, frame_key: FrameKey) {
+        let Some(scene_key) = self.scene_key else {
+            return;
+        };
+        let parent = self.arena.links(frame_key).ok().and_then(|l| l.parent);
+        let can_resector = match parent {
+            None => true,
+            Some(p) if p == scene_key.root() => true,
+            Some(p) => self
+                .arena
+                .state(p)
+                .is_ok_and(|st| st.kind == FrameKind::Sector),
+        };
+        if !can_resector {
+            return;
+        }
+        let Ok(world_pos) = self.arena.frame_world_position(frame_key) else {
+            return;
+        };
+        if !vec3_is_finite(world_pos) {
+            return;
+        }
+        let prev_sector = self.arena.get_sector(frame_key).ok().flatten();
+        if self
+            .arena
+            .set_frame_sector_pos(scene_key, frame_key, world_pos)
+            .is_ok()
+            && self.arena.get_sector(frame_key).ok().flatten() != prev_sector
+        {
+            let _ = self.arena.update_frame(frame_key);
+        }
+    }
+
+    pub(super) fn apply_car_part_dropout(&mut self, actor: ActorId, bytes: &[u8]) {
+        if bytes.len() < CAR_REC_PART_MIN_BYTES {
+            return;
+        }
+        let Some(car_root) = self.binding(actor).and_then(|b| b.frame_key) else {
+            return;
+        };
+        if self.arena.frame(car_root).is_err() {
+            return;
+        }
+        let Some(part_word) = read_u32_le(bytes, 0x2c) else {
+            return;
+        };
+        let kind = part_word & CAR_PART_KIND_MASK;
+        let index = part_word >> CAR_PART_INDEX_SHIFT;
+        let Some(part_frame) = find_car_dropout_part_frame(self.arena, car_root, kind, index)
+        else {
+            return;
+        };
+        if self.host.dropped_car_parts.insert((actor, part_frame.0)) {
+            self.host.save_frame_once(self.arena, part_frame);
+            let _ = self.arena.set_frame_on(part_frame, 0);
+            let _ = self.arena.update_frame(part_frame);
+        }
+    }
+
+    pub(super) fn play_non_human_step(
+        &mut self,
+        actor: ActorId,
+        _dt: u32,
+        recording: &CutsceneRecorder,
+        records: &CutsceneRecords,
+        is_car: bool,
+    ) {
+        let Some(frame_key) = self.binding(actor).and_then(|b| b.frame_key) else {
+            return;
+        };
+        if self.arena.frame(frame_key).is_err() {
+            return;
+        }
+        let Some(cur_off) = records.cur else {
+            let _ = self.arena.update_frame(frame_key);
+            return;
+        };
+        let Some((cur_time, cur_kind, cur_bytes)) = read_record_slice(records, cur_off) else {
+            let _ = self.arena.update_frame(frame_key);
+            return;
+        };
+
+        if cur_kind == 0 {
+            self.save_recorded_frame(actor, frame_key);
+            let _ = self.arena.set_frame_on(frame_key, 0);
+            let _ = self.arena.update_frame(frame_key);
+            return;
+        }
+
+        let Some((cur_pos, cur_rot)) = decode_record_transform(cur_bytes) else {
+            let _ = self.arena.update_frame(frame_key);
+            return;
+        };
+
+        let anim_word = if !is_car && cur_bytes.len() >= ACTOR_RECORD_FULL_BYTES {
+            read_u32_le(cur_bytes, 0x58).unwrap_or(0)
+        } else {
+            0
+        };
+        let no_blend = !is_car && (anim_word & ACTOR_REC_NO_BLEND) != 0;
+
+        let next_decoded = records
+            .next
+            .filter(|&next_off| next_off != cur_off)
+            .and_then(|next_off| read_record_slice(records, next_off))
+            .filter(|&(_, next_kind, _)| next_kind != 0)
+            .and_then(|(next_time, _, next_bytes)| {
+                let (next_pos, next_rot) = decode_record_transform(next_bytes)?;
+                Some((next_time, next_pos, next_rot))
+            });
+
+        // mafia-re game/vehicles/C_car.cpp:4843-4871 (C_car::PlayStep) &
+        // game/actors/C_actor.cpp:717-763 (C_actor::PlayStep):
+        // smoothly interpolate position linearly and rotation via shortest-arc SLERP.
+        let scaled = recording.scaled_time as i32;
+        let (pos, rot) = if scaled <= cur_time || no_blend {
+            (cur_pos, cur_rot)
+        } else if let Some((next_time, next_pos, next_rot)) = next_decoded {
+            if scaled <= next_time && next_time > cur_time {
+                let f =
+                    ((scaled - cur_time) as f32 / (next_time - cur_time) as f32).clamp(0.0, 1.0);
+                (
+                    lerp_vec3(cur_pos, next_pos, f),
+                    slerp_squat(cur_rot, next_rot, f),
+                )
+            } else {
+                (next_pos, next_rot)
+            }
+        } else {
+            (cur_pos, cur_rot)
+        };
+
+        self.save_recorded_frame(actor, frame_key);
+        let _ = self.arena.set_frame_position(frame_key, pos);
+        let _ = self.arena.graph.assign_rotation(frame_key, rot);
+        let _ = self.arena.set_frame_on(frame_key, 1);
+        let _ = self.arena.update_frame(frame_key);
+        self.update_frame_sector(frame_key);
+
+        if (anim_word & ACTOR_REC_CAMERA) != 0 {
+            if let (Ok(world_pos), Ok(world_dir)) = (
+                self.arena.frame_world_position(frame_key),
+                self.arena.frame_world_direction(frame_key),
+            ) {
+                let cur_fov = self
+                    .host
+                    .active_camera_pose
+                    .map_or(50.0_f32.to_radians(), |p| p.fov_rad);
+                self.apply_active_camera(world_pos, world_dir, 0.0, cur_fov);
+            }
+        }
+    }
+
+    fn find_morph_target_frame(&self, raw_name: &str) -> Option<FrameKey> {
+        let name = raw_name.trim();
+        if name.is_empty() || name.eq_ignore_ascii_case("<none>") {
+            return None;
+        }
+        let candidate = self
+            .find_actor_by_frame_name(name)
+            .and_then(|id| self.binding(id).and_then(|b| b.frame_key))
+            .or_else(|| {
+                let scene_key = self.scene_key?;
+                self.arena
+                    .scene_find_frame(
+                        scene_key,
+                        Some(name.as_bytes()),
+                        ENUMF_ALL,
+                        MAX_LOOKUP_VISITS,
+                    )
+                    .ok()
+                    .flatten()
+            })?;
+        if self.arena.morph_level_count(candidate).is_ok() {
+            return Some(candidate);
+        }
+        // If `name` named an actor/model root, locate its morphable face child (preferring "base").
+        let descendants = collect_descendant_frames(self.arena, candidate);
+        if let Some(&base_fk) = descendants.iter().find(|&&fk| {
+            self.arena.morph_level_count(fk).is_ok()
+                && decode_arena_frame_name(self.arena, fk).is_some_and(|n| {
+                    n.rsplit('.')
+                        .next()
+                        .unwrap_or(&n)
+                        .eq_ignore_ascii_case("base")
+                })
+        }) {
+            return Some(base_fk);
+        }
+        descendants
+            .into_iter()
+            .find(|&fk| self.arena.morph_level_count(fk).is_ok())
+    }
+
+    fn save_morph_weights_once(&mut self, frame: FrameKey) {
+        if self.host.saved_morph_weights.contains_key(&frame.0) {
+            return;
+        }
+        let (Ok(region_count), Ok(level_count)) = (
+            self.arena.morph_region_count(frame),
+            self.arena.morph_level_count(frame),
+        ) else {
+            return;
+        };
+        let mut weights = Vec::with_capacity(region_count.saturating_mul(level_count));
+        for region in 0..region_count {
+            for level in 0..level_count {
+                let w = self
+                    .arena
+                    .morph_weight(frame, region as i32, level as i32)
+                    .unwrap_or(0.0);
+                weights.push(w);
+            }
+        }
+        self.host.saved_morph_weights.insert(
+            frame.0,
+            SavedMorphWeights {
+                region_count,
+                level_count,
+                weights,
+            },
+        );
+    }
+
+    fn apply_morph_weights(
+        &mut self,
+        frame: FrameKey,
+        levels: [[u8; 2]; 2],
+        elapsed: u32,
+        duration: u32,
+    ) {
+        let (Ok(region_count), Ok(level_count)) = (
+            self.arena.morph_region_count(frame),
+            self.arena.morph_level_count(frame),
+        ) else {
+            return;
+        };
+        let active_regions = region_count.min(2);
+        let clear_levels = level_count.min(DABING_MORPH_LEVELS);
+        for region in 0..active_regions {
+            for level in 0..clear_levels {
+                let _ = self
+                    .arena
+                    .set_morph_weight(frame, region as i32, level as i32, 0.0);
+            }
+        }
+        let finished = duration == 0 || elapsed >= duration;
+        let factor = if finished {
+            1.0_f32
+        } else {
+            (elapsed as f32 / duration as f32).clamp(0.0, 1.0)
+        };
+        for (region, pair) in levels.iter().enumerate().take(active_regions) {
+            let from_level = usize::from(pair[0]);
+            let to_level = usize::from(pair[1]);
+            if finished || from_level == to_level {
+                if to_level < level_count {
+                    let _ = self
+                        .arena
+                        .set_morph_weight(frame, region as i32, to_level as i32, 1.0);
+                }
+            } else {
+                if from_level < level_count {
+                    let _ = self.arena.set_morph_weight(
+                        frame,
+                        region as i32,
+                        from_level as i32,
+                        1.0 - factor,
+                    );
+                }
+                if to_level < level_count {
+                    let _ =
+                        self.arena
+                            .set_morph_weight(frame, region as i32, to_level as i32, factor);
+                }
+            }
+        }
+    }
+
+    fn restore_saved_morph_weights(&mut self) {
+        let saved = std::mem::take(&mut self.host.saved_morph_weights);
+        self.host.active_morphs.clear();
+        for (raw_frame, snapshot) in saved {
+            let frame = FrameKey(raw_frame);
+            if self.arena.frame(frame).is_err() || self.arena.morph_level_count(frame).is_err() {
+                continue;
+            }
+            for region in 0..snapshot.region_count {
+                for level in 0..snapshot.level_count {
+                    let idx = region * snapshot.level_count + level;
+                    if let Some(&w) = snapshot.weights.get(idx) {
+                        let _ = self
+                            .arena
+                            .set_morph_weight(frame, region as i32, level as i32, w);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -845,21 +1254,15 @@ impl CutsceneHost for LiveCutsceneHostAdapter<'_> {
             return;
         }
 
-        if bytes.len() < ACTOR_RECORD_TRANSFORM_BYTES {
-            return;
+        if rec_type == CAR_REC_TYPE_PART
+            && self
+                .binding(actor)
+                .is_some_and(|b| b.actor_type == ACTOR_CAR)
+        {
+            self.apply_car_part_dropout(actor, bytes);
         }
 
-        let Some(pos) = read_vec3_le(bytes, 0x08) else {
-            return;
-        };
-        let Some(rot_wxyz) = read_quat_wxyz_le(bytes, 0x14) else {
-            return;
-        };
-
-        if !vec3_is_finite(pos) || pos.iter().any(|c| c.abs() > 1.0e7) {
-            return;
-        }
-        let Some(quat) = normalize_squat(rot_wxyz) else {
+        let Some((pos, quat)) = decode_record_transform(bytes) else {
             return;
         };
 
@@ -869,6 +1272,7 @@ impl CutsceneHost for LiveCutsceneHostAdapter<'_> {
         let _ = self.arena.graph.assign_rotation(frame_key, quat);
         let _ = self.arena.set_frame_on(frame_key, 1);
         let _ = self.arena.update_frame(frame_key);
+        self.update_frame_sector(frame_key);
 
         // If a full S_actor_record attaches the camera to this actor frame, mirror it.
         if bytes.len() >= ACTOR_RECORD_FULL_BYTES {
@@ -893,6 +1297,7 @@ impl CutsceneHost for LiveCutsceneHostAdapter<'_> {
         if let Some(frame_key) = self.binding(actor).and_then(|b| b.frame_key) {
             if self.arena.frame(frame_key).is_ok() {
                 let _ = self.arena.update_frame(frame_key);
+                self.update_frame_sector(frame_key);
             }
         }
     }
@@ -922,9 +1327,31 @@ impl CutsceneHost for LiveCutsceneHostAdapter<'_> {
     }
 
     fn release_playback_visuals(&mut self) {
+        self.restore_saved_morph_weights();
+        self.host.active_gaze_targets.clear();
+        self.host.dropped_car_parts.clear();
+        self.host.active_overlay_texture = None;
+        self.host.overlay_opaque = false;
+
         let actors = self.entities.as_mut().map(|world| &mut *world.actors);
         if let Err(error) = self.host.release_visuals(self.arena, actors) {
             self.host.visuals.error.get_or_insert(error);
+        }
+
+        if let Some(scene_key) = self.scene_key {
+            if let Ok(Some(cam_key)) = self.arena.scene_active_camera(scene_key) {
+                if let Ok(world_pos) = self.arena.frame_world_position(cam_key.frame()) {
+                    if vec3_is_finite(world_pos) {
+                        let prev_sector = self.arena.get_sector(cam_key.frame()).ok().flatten();
+                        let _ =
+                            self.arena
+                                .set_frame_sector_pos(scene_key, cam_key.frame(), world_pos);
+                        if self.arena.get_sector(cam_key.frame()).ok().flatten() != prev_sector {
+                            let _ = self.arena.camera_update(cam_key);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -958,7 +1385,17 @@ impl CutsceneHost for LiveCutsceneHostAdapter<'_> {
                         arena.camera_set_position(cam_key, pos)?;
                         arena.camera_set_direction(cam_key, norm_dir, roll_rad)?;
                         arena.camera_set_fov(cam_key, fov_rad)?;
-                        arena.camera_update(cam_key)
+                        arena.camera_update(cam_key)?;
+                        // mafia-re game/mission/C_recorder.cpp:632 (`SetFrameSector(cam)`):
+                        // re-parent camera frame into the sector containing the cut position so
+                        // portal/sector culling renders the new room/exterior immediately.
+                        let world_pos = arena.frame_world_position(cam_key.frame()).unwrap_or(pos);
+                        let prev_sector = arena.get_sector(cam_key.frame()).ok().flatten();
+                        let _ = arena.set_frame_sector_pos(scene_key, cam_key.frame(), world_pos);
+                        if arena.get_sector(cam_key.frame()).ok().flatten() != prev_sector {
+                            arena.camera_update(cam_key)?;
+                        }
+                        Ok(())
                     });
             }
         }
@@ -984,7 +1421,7 @@ impl CutsceneHost for LiveCutsceneHostAdapter<'_> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        self.host.overlay_opaque = opaque;
+        self.host.overlay_opaque = self.host.active_overlay_texture.is_some() && opaque;
     }
 
     fn set_overlay_fade(&mut self, fade: f32, color: u32) {
@@ -1006,16 +1443,53 @@ impl CutsceneHost for LiveCutsceneHostAdapter<'_> {
     }
 
     fn set_sound_frame_on(&mut self, frame_name: &str, on: bool) {
-        let Some(actor_id) = self.find_actor_by_frame_name(frame_name) else {
+        let trimmed = frame_name.trim();
+        if trimmed.is_empty() {
             return;
-        };
-        let Some(frame_key) = self.binding(actor_id).and_then(|b| b.frame_key) else {
-            return;
-        };
-        if self.arena.frame(frame_key).is_ok() {
-            self.host.save_frame_once(self.arena, frame_key);
-            let _ = self.arena.set_frame_on(frame_key, u32::from(on));
         }
+        let frame_key = self
+            .find_actor_by_frame_name(trimmed)
+            .and_then(|actor_id| self.binding(actor_id).and_then(|b| b.frame_key))
+            .or_else(|| {
+                let scene_key = self.scene_key?;
+                self.arena
+                    .scene_find_frame(
+                        scene_key,
+                        Some(trimmed.as_bytes()),
+                        ENUMF_ALL,
+                        MAX_LOOKUP_VISITS,
+                    )
+                    .ok()
+                    .flatten()
+            });
+        let world_pos = if let Some(fk) = frame_key.filter(|&fk| self.arena.frame(fk).is_ok()) {
+            self.host.save_frame_once(self.arena, fk);
+            let _ = self.arena.set_frame_on(fk, u32::from(on));
+            self.arena
+                .frame_world_position(fk)
+                .ok()
+                .filter(|p| vec3_is_finite(*p))
+                .or_else(|| {
+                    self.arena
+                        .state(fk)
+                        .ok()
+                        .map(|st| {
+                            [
+                                st.local.elements[12],
+                                st.local.elements[13],
+                                st.local.elements[14],
+                            ]
+                        })
+                        .filter(|p| vec3_is_finite(*p))
+                })
+        } else {
+            None
+        };
+        self.host.pending_sound_events.push(CutsceneSoundTrigger {
+            frame_name: trimmed.to_string(),
+            enabled: on,
+            world_pos,
+        });
     }
 
     fn dabing_cutscene(&mut self, item: &CutsceneDabingItem) {
@@ -1033,9 +1507,53 @@ impl CutsceneHost for LiveCutsceneHostAdapter<'_> {
         }
     }
 
-    fn dabing_cutscene_morph(&mut self, _item: &CutsceneMorphItem, _scaled_time: u32) {}
+    fn dabing_cutscene_morph(&mut self, item: &CutsceneMorphItem, scaled_time: u32) {
+        self.tick_scaled_time = Some(scaled_time);
+        let Some(frame) = self.find_morph_target_frame(&item.frame_name_str()) else {
+            return;
+        };
+        self.save_morph_weights_once(frame);
+        let duration = u32::try_from(item.duration).unwrap_or(0);
+        let elapsed = scaled_time.saturating_sub(item.time);
+        self.apply_morph_weights(frame, item.level, elapsed, duration);
 
-    fn dabing_update_frames(&mut self) {}
+        self.host.active_morphs.retain(|m| m.frame != frame);
+        if duration > 0 && elapsed < duration {
+            self.host.active_morphs.push(ActiveCutsceneMorph {
+                frame,
+                start_time: item.time,
+                duration,
+                elapsed,
+                levels: item.level,
+                born_this_tick: true,
+            });
+        }
+    }
+
+    fn dabing_update_frames(&mut self) {
+        let dt_ms = self.tick_dt_ms.unwrap_or(self.host.last_tick_dt_ms);
+        let observed_scaled = self.tick_scaled_time;
+
+        if !self.host.active_morphs.is_empty() {
+            let mut active = std::mem::take(&mut self.host.active_morphs);
+            active.retain_mut(|morph| {
+                if morph.born_this_tick {
+                    morph.born_this_tick = false;
+                    return morph.elapsed < morph.duration;
+                }
+                morph.elapsed = if let Some(st) = observed_scaled {
+                    st.saturating_sub(morph.start_time)
+                } else {
+                    morph.elapsed.saturating_add(dt_ms)
+                };
+                self.apply_morph_weights(morph.frame, morph.levels, morph.elapsed, morph.duration);
+                morph.elapsed < morph.duration
+            });
+            self.host.active_morphs = active;
+        }
+
+        self.update_gaze_targets(dt_ms);
+    }
 
     fn dabing_stop(&mut self, chanel: i32) {
         self.stop_speech(chanel);
@@ -1535,6 +2053,282 @@ fn normalize_squat(wxyz: [f32; 4]) -> Option<SQuat> {
             (f64::from(wxyz[2]) * inv) as f32,
             (f64::from(wxyz[3]) * inv) as f32,
         ],
+    })
+}
+
+fn lerp_vec3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let t = if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let inv = 1.0 - t;
+    [
+        a[0] * inv + b[0] * t,
+        a[1] * inv + b[1] * t,
+        a[2] * inv + b[2] * t,
+    ]
+}
+
+/// Shortest-arc spherical linear interpolation between two WXYZ quaternions.
+fn slerp_squat(a: SQuat, b: SQuat, t: f32) -> SQuat {
+    let t = if t.is_finite() {
+        f64::from(t.clamp(0.0, 1.0))
+    } else {
+        0.0
+    };
+    let qa = normalize_squat(a.wxyz).unwrap_or(SQuat {
+        wxyz: [1.0, 0.0, 0.0, 0.0],
+    });
+    let qb = normalize_squat(b.wxyz).unwrap_or(qa);
+    let a = qa.wxyz.map(f64::from);
+    let mut b = qb.wxyz.map(f64::from);
+    let mut dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    if dot < 0.0 {
+        dot = -dot;
+        for c in &mut b {
+            *c = -*c;
+        }
+    }
+    let dot = dot.clamp(-1.0, 1.0);
+    let (s0, s1) = if 1.0 - dot > 1.0e-6 {
+        let omega = dot.acos();
+        let sinom = omega.sin();
+        if sinom.abs() > 1.0e-8 && sinom.is_finite() {
+            (((1.0 - t) * omega).sin() / sinom, (t * omega).sin() / sinom)
+        } else {
+            (1.0 - t, t)
+        }
+    } else {
+        (1.0 - t, t)
+    };
+    let raw = [
+        (s0 * a[0] + s1 * b[0]) as f32,
+        (s0 * a[1] + s1 * b[1]) as f32,
+        (s0 * a[2] + s1 * b[2]) as f32,
+        (s0 * a[3] + s1 * b[3]) as f32,
+    ];
+    normalize_squat(raw).unwrap_or(qa)
+}
+
+fn read_record_slice(records: &CutsceneRecords, offset: usize) -> Option<(i32, i32, &[u8])> {
+    let tail = records.block_data.get(offset..)?;
+    let time = read_i32_le(tail, 0)?;
+    let kind = read_i32_le(tail, 4)?;
+    let size = usize::try_from(*records.record_sizes.get(kind as usize)?).ok()?;
+    let bytes = tail.get(..size)?;
+    Some((time, kind, bytes))
+}
+
+fn decode_record_transform(bytes: &[u8]) -> Option<([f32; 3], SQuat)> {
+    if bytes.len() < ACTOR_RECORD_TRANSFORM_BYTES {
+        return None;
+    }
+    let pos = read_vec3_le(bytes, 0x08)?;
+    if !vec3_is_finite(pos) || pos.iter().any(|c| c.abs() > 1.0e7) {
+        return None;
+    }
+    let rot_wxyz = read_quat_wxyz_le(bytes, 0x14)?;
+    let quat = normalize_squat(rot_wxyz)?;
+    Some((pos, quat))
+}
+
+fn collect_descendant_frames(arena: &ModelArena, root: FrameKey) -> Vec<FrameKey> {
+    let mut visited = BTreeSet::new();
+    let mut out = Vec::new();
+    let mut stack = Vec::new();
+    if let Ok(links) = arena.links(root) {
+        if let Some(child) = links.child {
+            stack.push(child);
+        }
+    }
+    while let Some(fk) = stack.pop() {
+        if !visited.insert(fk.0) {
+            continue;
+        }
+        out.push(fk);
+        if let Ok(links) = arena.links(fk) {
+            if let Some(next) = links.next {
+                stack.push(next);
+            }
+            if let Some(child) = links.child {
+                stack.push(child);
+            }
+        }
+    }
+    out
+}
+
+fn frame_pos_relative_to_root(arena: &ModelArena, frame: FrameKey, root: FrameKey) -> [f32; 3] {
+    let Ok(st) = arena.state(frame) else {
+        return [0.0; 3];
+    };
+    let mut pos = [
+        st.local.elements[12],
+        st.local.elements[13],
+        st.local.elements[14],
+    ];
+    let mut cursor = arena.links(frame).ok().and_then(|l| l.parent);
+    let mut guard = 0usize;
+    while let Some(parent) = cursor {
+        if parent == root || guard >= 64 {
+            break;
+        }
+        guard += 1;
+        if let Ok(pst) = arena.state(parent) {
+            pos = pst.local.transform_point(pos);
+        }
+        cursor = arena.links(parent).ok().and_then(|l| l.parent);
+    }
+    sanitize_vec3(pos, [0.0; 3])
+}
+
+fn decode_car_zone_pos_24(code: u32, bbox_min: [f32; 3], bbox_size: [f32; 3]) -> [f32; 3] {
+    // mafia-re game/vehicles/C_Vehicle.cpp:4479-4494 (`DecodePos(24, code)`).
+    let z = ((code & 0xff) as f32 / 255.0) * bbox_size[2] + bbox_min[2];
+    let y = (((code >> 8) & 0xff) as f32 / 255.0) * bbox_size[1] + bbox_min[1];
+    let x = (((code >> 16) & 0xff) as f32 / 255.0) * bbox_size[0] + bbox_min[0];
+    [x, y, z]
+}
+
+fn find_car_dropout_part_frame(
+    arena: &ModelArena,
+    car_root: FrameKey,
+    kind: u32,
+    index: u32,
+) -> Option<FrameKey> {
+    let descendants = collect_descendant_frames(arena, car_root);
+    if descendants.is_empty() {
+        return None;
+    }
+
+    if kind == DROPOUT_WHEEL {
+        let axle = index / 2;
+        let side = if index.is_multiple_of(2) { 'l' } else { 'r' };
+        let wh_name = format!("wh{side}{axle}");
+        let wheel_name_a = format!("wheel{index}");
+        let wheel_name_b = format!("wheel_{index}");
+        for &fk in &descendants {
+            let Some(name) = decode_arena_frame_name(arena, fk) else {
+                continue;
+            };
+            let suffix = name.rsplit('.').next().unwrap_or(&name);
+            if suffix.eq_ignore_ascii_case(&wh_name)
+                || suffix.eq_ignore_ascii_case(&wheel_name_a)
+                || suffix.eq_ignore_ascii_case(&wheel_name_b)
+            {
+                return Some(fk);
+            }
+        }
+        // Fallback: sort WHL/WHR wheels in Mafia's canonical (axle, side) order.
+        let mut wheels: Vec<((u32, u8, u32), FrameKey)> = Vec::new();
+        for &fk in &descendants {
+            let Some(name) = decode_arena_frame_name(arena, fk) else {
+                continue;
+            };
+            let suffix = name
+                .rsplit('.')
+                .next()
+                .unwrap_or(&name)
+                .to_ascii_lowercase();
+            if let Some(rest) = suffix.strip_prefix("whl") {
+                if let Ok(a) = rest.parse::<u32>() {
+                    wheels.push(((a, 0, fk.0), fk));
+                }
+            } else if let Some(rest) = suffix.strip_prefix("whr") {
+                if let Ok(a) = rest.parse::<u32>() {
+                    wheels.push(((a, 1, fk.0), fk));
+                }
+            }
+        }
+        wheels.sort_by_key(|&(k, _)| k);
+        return wheels.get(index as usize).map(|&(_, fk)| fk);
+    }
+
+    let (deform_prop, name_tokens): (&str, &[&str]) = match kind {
+        DROPOUT_BUMPER => ("DEFORM BUMPER", &["bumper", "naraznik"]),
+        DROPOUT_LIGHT => ("DEFORM LIGHT", &["light", "lamp", "svetlo"]),
+        DROPOUT_SPZ => ("DEFORM SPZ", &["spz", "plate"]),
+        DROPOUT_MIRROR => ("DEFORM MIRROR", &["mirror", "zrcatko"]),
+        DROPOUT_WING => ("DEFORM WING", &["wing", "fender", "blatnik"]),
+        DROPOUT_DOOR => ("DEFORM DOOR", &["door", "dvere"]),
+        _ => return None,
+    };
+
+    let visible_descendants: Vec<FrameKey> = descendants
+        .iter()
+        .copied()
+        .filter(|&fk| arena.graph.frame_is_on(fk).unwrap_or(true))
+        .collect();
+
+    let mut candidates: Vec<FrameKey> = visible_descendants
+        .iter()
+        .copied()
+        .filter(|&fk| {
+            arena
+                .frame_property_or_empty(fk)
+                .ok()
+                .map(|bytes| String::from_utf8_lossy(bytes).to_ascii_uppercase())
+                .is_some_and(|prop| prop.contains(deform_prop))
+        })
+        .collect();
+
+    if candidates.is_empty() {
+        candidates = visible_descendants
+            .iter()
+            .copied()
+            .filter(|&fk| {
+                decode_arena_frame_name(arena, fk).is_some_and(|name| {
+                    let suffix = name
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(&name)
+                        .to_ascii_lowercase();
+                    name_tokens.iter().any(|tok| suffix.contains(tok))
+                })
+            })
+            .collect();
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+    if candidates.len() == 1 {
+        return Some(candidates[0]);
+    }
+
+    // 24-bit CodeZonePos carries non-zero X/Y bytes in bits 8..24; small indices select directly.
+    if (index >> 8) == 0 {
+        return candidates
+            .get(index as usize)
+            .copied()
+            .or_else(|| candidates.first().copied());
+    }
+
+    let mut bbox_min = [f32::INFINITY; 3];
+    let mut bbox_max = [f32::NEG_INFINITY; 3];
+    for &fk in &descendants {
+        let p = frame_pos_relative_to_root(arena, fk, car_root);
+        for axis in 0..3 {
+            bbox_min[axis] = bbox_min[axis].min(p[axis]);
+            bbox_max[axis] = bbox_max[axis].max(p[axis]);
+        }
+    }
+    let bbox_size = [
+        (bbox_max[0] - bbox_min[0]).max(1.0e-3),
+        (bbox_max[1] - bbox_min[1]).max(1.0e-3),
+        (bbox_max[2] - bbox_min[2]).max(1.0e-3),
+    ];
+    let target = decode_car_zone_pos_24(index, bbox_min, bbox_size);
+
+    candidates.into_iter().min_by(|&a, &b| {
+        let pa = frame_pos_relative_to_root(arena, a, car_root);
+        let pb = frame_pos_relative_to_root(arena, b, car_root);
+        let da =
+            (pa[0] - target[0]).powi(2) + (pa[1] - target[1]).powi(2) + (pa[2] - target[2]).powi(2);
+        let db =
+            (pb[0] - target[0]).powi(2) + (pb[1] - target[1]).powi(2) + (pb[2] - target[2]).powi(2);
+        da.total_cmp(&db).then_with(|| a.0.cmp(&b.0))
     })
 }
 
@@ -2099,6 +2893,694 @@ pub(crate) mod tests {
             .opened_anim_sets()
             .is_empty());
 
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    type DummySpec<'a> = (&'a [u8], u16, [f32; 3], &'a [u8]);
+
+    fn four_ds_dummies(entries: &[DummySpec<'_>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"4DS\0");
+        out.extend_from_slice(&29u16.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // materials
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes()); // frames
+        for &(name, parent, pos, prop) in entries {
+            out.push(6); // FrameType::Dummy
+            out.extend_from_slice(&parent.to_le_bytes());
+            for &c in &pos {
+                out.extend_from_slice(&c.to_le_bytes());
+            }
+            for &c in &[1.0_f32, 1.0, 1.0] {
+                out.extend_from_slice(&c.to_le_bytes());
+            }
+            for &c in &[1.0_f32, 0.0, 0.0, 0.0] {
+                out.extend_from_slice(&c.to_le_bytes());
+            }
+            out.push(1); // culling / logic flags (FRMFLAGS_ON = 1)
+            out.push(name.len() as u8);
+            out.extend_from_slice(name);
+            out.push(prop.len() as u8);
+            out.extend_from_slice(prop);
+            for &c in &[-1.0_f32, -1.0, -1.0, 1.0, 1.0, 1.0] {
+                out.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        out.push(0); // use_5ds
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_custom_rep(
+        actor_frame_name: &str,
+        actor_type: i32,
+        record_sizes: [i32; 4],
+        last_key_time: i32,
+        actor_block_payload: &[u8],
+        overlay_keys: &[Vec<u8>],
+        sound_events: &[Vec<u8>],
+        dabing_items: &[Vec<u8>],
+        morph_items: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let mut anim_names = Vec::new();
+        anim_names.extend_from_slice(&0i32.to_le_bytes());
+        anim_names.extend_from_slice(&0x100i32.to_le_bytes());
+
+        let mut actor_block = vec![0u8; RECORDS_BLOCK_HEADER];
+        actor_block.extend_from_slice(actor_block_payload);
+
+        let mut actor_desc = vec![0u8; FILE_ACTOR_SIZE];
+        write_fixed(&mut actor_desc[0x00..0x24], actor_frame_name);
+        write_fixed(&mut actor_desc[0x24..0x48], "act0");
+        for (i, &sz) in record_sizes.iter().enumerate() {
+            let off = 0x48 + i * 4;
+            actor_desc[off..off + 4].copy_from_slice(&sz.to_le_bytes());
+        }
+        actor_desc[0x58..0x5c].copy_from_slice(&0i32.to_le_bytes());
+        actor_desc[0x5c..0x60].copy_from_slice(&last_key_time.to_le_bytes());
+        actor_desc[0x60..0x64].copy_from_slice(&actor_type.to_le_bytes());
+        actor_desc[0x64..0x68].copy_from_slice(&(actor_block.len() as u32).to_le_bytes());
+        actor_desc[0x68..0x6c].copy_from_slice(&0u32.to_le_bytes());
+
+        let mut cam_keys = vec![0u8; 3 * CAMERA_KEY_SIZE];
+        for (idx, (t, fov)) in [
+            (0u32, 60.0_f32),
+            (500u32, 60.0_f32),
+            (1000u32, CUTSCENE_END_FOV),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let k = &mut cam_keys[idx * CAMERA_KEY_SIZE..(idx + 1) * CAMERA_KEY_SIZE];
+            k[0x00..0x04].copy_from_slice(&t.to_le_bytes());
+            k[0x04..0x08].copy_from_slice(&t.to_le_bytes());
+            k[0x08..0x0c].copy_from_slice(&CUTKEYF_UNKNOWN_1.to_le_bytes());
+            k[0x0c..0x10].copy_from_slice(&0.0_f32.to_le_bytes());
+            k[0x10..0x14].copy_from_slice(&2.0_f32.to_le_bytes());
+            k[0x14..0x18].copy_from_slice(&0.0_f32.to_le_bytes());
+            k[0x34..0x38].copy_from_slice(&fov.to_le_bytes());
+        }
+
+        let mut target_keys = vec![0u8; TARGET_KEY_SIZE];
+        target_keys[0x08..0x0c].copy_from_slice(&CUTKEYF_UNKNOWN_1.to_le_bytes());
+        target_keys[0x10..0x14].copy_from_slice(&2.0_f32.to_le_bytes());
+        target_keys[0x14..0x18].copy_from_slice(&10.0_f32.to_le_bytes());
+
+        let overlay_bytes: usize = overlay_keys.iter().map(Vec::len).sum();
+        let sound_bytes: usize = sound_events.iter().map(Vec::len).sum();
+        let mut lists = Vec::new();
+        lists.extend_from_slice(&0u32.to_le_bytes()); // speed
+        lists.extend_from_slice(&(overlay_bytes as u32).to_le_bytes());
+        lists.extend_from_slice(&0u32.to_le_bytes()); // programs
+        lists.extend_from_slice(&(sound_bytes as u32).to_le_bytes());
+        for k in overlay_keys {
+            lists.extend_from_slice(k);
+        }
+        for s in sound_events {
+            lists.extend_from_slice(s);
+        }
+
+        let mut tracks = vec![0u8; TRACKS_HEAD_SIZE];
+        tracks[0..4].copy_from_slice(&(dabing_items.len() as u32).to_le_bytes());
+        tracks[4..8].copy_from_slice(&0u32.to_le_bytes());
+        tracks[8..12].copy_from_slice(&(morph_items.len() as u32).to_le_bytes());
+        for d in dabing_items {
+            tracks.extend_from_slice(d);
+        }
+        for m in morph_items {
+            tracks.extend_from_slice(m);
+        }
+
+        let mut header = vec![0u8; FILE_HEADER_SIZE];
+        header[0x00..0x04].copy_from_slice(&CUTSCENE_FILE_MAGIC.to_le_bytes());
+        header[0x04..0x08].copy_from_slice(&(anim_names.len() as i32).to_le_bytes());
+        header[0x08..0x0c].copy_from_slice(&(actor_block.len() as u32).to_le_bytes());
+        header[0x0c..0x10].copy_from_slice(&1u32.to_le_bytes());
+        header[0x14..0x18].copy_from_slice(&3u32.to_le_bytes());
+        header[0x18..0x1c].copy_from_slice(&1u32.to_le_bytes());
+        header[0x1c..0x20].copy_from_slice(&(lists.len() as u32).to_le_bytes());
+        header[0x20..0x24].copy_from_slice(&(tracks.len() as u32).to_le_bytes());
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&anim_names);
+        out.extend_from_slice(&actor_desc);
+        out.extend_from_slice(&actor_block);
+        out.extend_from_slice(&cam_keys);
+        out.extend_from_slice(&target_keys);
+        out.extend_from_slice(&lists);
+        out.extend_from_slice(&tracks);
+        out
+    }
+
+    #[test]
+    fn car_rep_interpolates_position_slerps_rotation_and_handles_part_dropout() {
+        let fixture = TestFixture::new("car-interp-dropout");
+        // Parent indices in 4DS are 1-based (0 = root, 1 = frame 0 = CAR_HERO).
+        let scene_4ds = four_ds_dummies(&[
+            (b"CAR_HERO", 0, [0.0, 0.0, 0.0], b""),
+            (b"CAR_HERO.WHL0", 1, [-0.8, 0.3, 1.4], b""),
+            (b"CAR_HERO.WHR0", 1, [0.8, 0.3, 1.4], b""),
+            (b"CAR_HERO.BUMPER_F", 1, [0.0, 0.4, 2.1], b"DEFORM BUMPER"),
+        ]);
+        fixture.write("missions/intro/scene.4ds", &scene_4ds);
+        fixture.write("missions/intro/scene2.bin", &empty_scene2());
+
+        let make_car_key = |time: i32, kind: i32, pos: [f32; 3], rot: [f32; 4], part: u32| {
+            let size = if kind == CAR_REC_TYPE_PART {
+                0x38
+            } else {
+                0x2c
+            };
+            let mut rec = vec![0u8; size];
+            rec[0x00..0x04].copy_from_slice(&time.to_le_bytes());
+            rec[0x04..0x08].copy_from_slice(&kind.to_le_bytes());
+            for (i, &c) in pos.iter().enumerate() {
+                rec[0x08 + i * 4..0x0c + i * 4].copy_from_slice(&c.to_le_bytes());
+            }
+            for (i, &c) in rot.iter().enumerate() {
+                rec[0x14 + i * 4..0x18 + i * 4].copy_from_slice(&c.to_le_bytes());
+            }
+            if kind == CAR_REC_TYPE_PART {
+                rec[0x2c..0x30].copy_from_slice(&part.to_le_bytes());
+            }
+            rec
+        };
+
+        // Antipodal quaternion for 90 deg yaw around +Y to test shortest-arc SLERP.
+        let half_90 = std::f32::consts::FRAC_PI_4;
+        let q90_antipodal = [-half_90.cos(), 0.0, -half_90.sin(), 0.0];
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&make_car_key(
+            0,
+            1,
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            0,
+        ));
+        payload.extend_from_slice(&make_car_key(
+            100,
+            CAR_REC_TYPE_PART,
+            [20.0, 4.0, -10.0],
+            q90_antipodal,
+            DROPOUT_WHEEL | (0 << CAR_PART_INDEX_SHIFT),
+        ));
+        payload.extend_from_slice(&make_car_key(
+            200,
+            CAR_REC_TYPE_PART,
+            [40.0, 4.0, -10.0],
+            q90_antipodal,
+            DROPOUT_BUMPER | (0 << CAR_PART_INDEX_SHIFT),
+        ));
+
+        let rep = build_custom_rep(
+            "CAR_HERO",
+            ACTOR_CAR,
+            [8, 0x2c, 0x38, 0x38],
+            200,
+            &payload,
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        fixture.write("records/car_chase.rep", &rep);
+
+        let mut session = open_intro_session(&fixture);
+        let scene_key = session.scene().unwrap().expect("scene must exist");
+        let find_fk = |session: &MissionLoadSession, name: &[u8]| {
+            session
+                .arena()
+                .scene_find_frame(scene_key, Some(name), ENUMF_ALL, MAX_LOOKUP_VISITS)
+                .unwrap()
+                .unwrap_or_else(|| panic!("missing frame {}", String::from_utf8_lossy(name)))
+        };
+        let car_fk = find_fk(&session, b"CAR_HERO");
+        let whl0_fk = find_fk(&session, b"CAR_HERO.WHL0");
+        let whr0_fk = find_fk(&session, b"CAR_HERO.WHR0");
+        let bumper_fk = find_fk(&session, b"CAR_HERO.BUMPER_F");
+
+        assert!(session.try_start_rep_cutscene("records/car_chase.rep"));
+
+        // Tick to exact midpoint t = 50 ms: verify smooth linear pos lerp + shortest-arc SLERP.
+        session.drain_and_tick_cutscene_host(50).unwrap();
+        let st_mid = session.arena().state(car_fk).unwrap();
+        let pos_mid = [
+            st_mid.local.elements[12],
+            st_mid.local.elements[13],
+            st_mid.local.elements[14],
+        ];
+        assert!(
+            (pos_mid[0] - 10.0).abs() < 1e-3
+                && (pos_mid[1] - 2.0).abs() < 1e-3
+                && (pos_mid[2] + 5.0).abs() < 1e-3,
+            "expected midpoint pos [10, 2, -5], got {:?}",
+            pos_mid
+        );
+        let half_45 = std::f32::consts::FRAC_PI_8;
+        let expected_mid_q = [half_45.cos(), 0.0, half_45.sin(), 0.0];
+        let dot = (st_mid.rotation.wxyz[0] * expected_mid_q[0]
+            + st_mid.rotation.wxyz[1] * expected_mid_q[1]
+            + st_mid.rotation.wxyz[2] * expected_mid_q[2]
+            + st_mid.rotation.wxyz[3] * expected_mid_q[3])
+            .abs();
+        assert!(
+            dot > 0.9999,
+            "expected shortest-arc 45 deg yaw SLERP midpoint {:?}, got {:?}",
+            expected_mid_q,
+            st_mid.rotation.wxyz
+        );
+        assert!(
+            session.arena().graph.frame_is_on(whl0_fk).unwrap(),
+            "WHL0 must remain visible before t=100 dropout key"
+        );
+
+        // Tick to t = 100 ms: WHL0 drops out and hides, WHR0 stays visible.
+        session.drain_and_tick_cutscene_host(50).unwrap();
+        assert!(
+            !session.arena().graph.frame_is_on(whl0_fk).unwrap(),
+            "CAR_REC_TYPE_PART must hide WHL0 at t=100"
+        );
+        assert!(
+            session.arena().graph.frame_is_on(whr0_fk).unwrap(),
+            "unrelated WHR0 wheel must stay visible"
+        );
+        assert!(
+            session.arena().graph.frame_is_on(bumper_fk).unwrap(),
+            "BUMPER_F must remain visible before t=200"
+        );
+
+        // Tick to t = 200 ms: BUMPER_F drops out and hides.
+        session.drain_and_tick_cutscene_host(100).unwrap();
+        assert!(
+            !session.arena().graph.frame_is_on(bumper_fk).unwrap(),
+            "CAR_REC_TYPE_PART must hide BUMPER_F at t=200"
+        );
+
+        // Zero-leak teardown restores both dropped parts cleanly.
+        release_session_cutscene_host(&mut session);
+        assert!(
+            session.arena().graph.frame_is_on(whl0_fk).unwrap(),
+            "WHL0 visibility must restore on teardown"
+        );
+        assert!(
+            session.arena().graph.frame_is_on(bumper_fk).unwrap(),
+            "BUMPER_F visibility must restore on teardown"
+        );
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn cutscene_sound_events_queue_drain_clear_and_overlay_texture_accessors_work() {
+        use crate::cutscene_recorder::{
+            CUTSCENE_SOUND_OFF, CUTSCENE_SOUND_ON, OVERLAYF_OPAQUE, OVERLAYF_TEXTURE,
+            SOUND_EVENT_SIZE,
+        };
+
+        let fixture = TestFixture::new("sound-and-overlay");
+        let scene_4ds = four_ds_dummies(&[
+            (b"PROP_MAIN", 0, [0.0, 0.0, 0.0], b""),
+            (b"SFX_DOOR", 0, [3.0, 1.5, -4.0], b""),
+        ]);
+        fixture.write("missions/intro/scene.4ds", &scene_4ds);
+        fixture.write("missions/intro/scene2.bin", &empty_scene2());
+
+        let mut actor_rec = vec![0u8; ACTOR_RECORD_FULL_BYTES];
+        actor_rec[0x04..0x08].copy_from_slice(&1i32.to_le_bytes());
+        actor_rec[0x14..0x18].copy_from_slice(&1.0_f32.to_le_bytes());
+
+        let mut okey = vec![0u8; OVERLAY_KEY_SIZE];
+        let oflags = OVERLAYF_FULL | OVERLAYF_TEXTURE | OVERLAYF_OPAQUE | 10u32;
+        okey[0x00..0x04].copy_from_slice(&oflags.to_le_bytes());
+        okey[0x0c..0x10].copy_from_slice(&0x00ff_ffffu32.to_le_bytes());
+        write_fixed(&mut okey[0x10..0x20], "newspaper.tga");
+
+        let make_sound = |time: u32, mode: i32, name: &str| {
+            let mut row = vec![0u8; SOUND_EVENT_SIZE];
+            row[0x00..0x04].copy_from_slice(&time.to_le_bytes());
+            row[0x04..0x08].copy_from_slice(&mode.to_le_bytes());
+            write_fixed(&mut row[0x08..0x28], name);
+            row
+        };
+        let sounds = vec![
+            make_sound(0, CUTSCENE_SOUND_ON, "SFX_DOOR"),
+            make_sound(10, CUTSCENE_SOUND_ON, "ambient_distant"),
+            make_sound(40, CUTSCENE_SOUND_OFF, "SFX_DOOR"),
+        ];
+
+        let rep = build_custom_rep(
+            "PROP_MAIN",
+            ACTOR_ACTOR,
+            [8, ACTOR_RECORD_FULL_BYTES as i32, 0, 0],
+            200,
+            &actor_rec,
+            &[okey],
+            &sounds,
+            &[],
+            &[],
+        );
+        fixture.write("records/sfx_test.rep", &rep);
+
+        let mut session = open_intro_session(&fixture);
+        assert!(session.try_start_rep_cutscene("records/sfx_test.rep"));
+
+        // Tick 25 ms -> first two sound triggers fire + textured opaque overlay activates.
+        session.drain_and_tick_cutscene_host(25).unwrap();
+        let ch = &mut session.gameplay_tick_state_mut().cutscene_host;
+        assert_eq!(ch.active_overlay_texture_name(), Some("newspaper.tga"));
+        assert!(ch.overlay_is_opaque());
+
+        let events = ch.take_pending_sound_events();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0],
+            CutsceneSoundTrigger {
+                frame_name: "SFX_DOOR".to_string(),
+                enabled: true,
+                world_pos: Some([3.0, 1.5, -4.0]),
+            }
+        );
+        assert_eq!(
+            events[1],
+            CutsceneSoundTrigger {
+                frame_name: "ambient_distant".to_string(),
+                enabled: true,
+                world_pos: None,
+            }
+        );
+        assert!(
+            ch.take_pending_sound_events().is_empty(),
+            "take_pending_sound_events must drain queue"
+        );
+
+        // Tick 30 ms -> t=55 ms fires SFX_DOOR OFF trigger; unload must clear undrained events.
+        session.drain_and_tick_cutscene_host(30).unwrap();
+        assert_eq!(
+            session
+                .gameplay_tick_state()
+                .cutscene_host
+                .pending_sound_events
+                .len(),
+            1
+        );
+        release_session_cutscene_host(&mut session);
+        assert!(session
+            .gameplay_tick_state()
+            .cutscene_host
+            .pending_sound_events
+            .is_empty());
+        assert_eq!(
+            session
+                .gameplay_tick_state()
+                .cutscene_host
+                .active_overlay_texture_name(),
+            None
+        );
+        assert!(!session
+            .gameplay_tick_state()
+            .cutscene_host
+            .overlay_is_opaque());
+
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn cutscene_morph_weights_and_gaze_targets_apply_and_restore_cleanly() {
+        use crate::cutscene_recorder::MORPH_ITEM_SIZE;
+        use lhr_assets::{
+            FaceGroup, Frame as AssetFrame, Lod, Material, Model as AssetModel, MorphChannelRecord,
+            MorphDefinition, MorphLodRecord, MorphRecord, MorphSampleRecord, Vertex,
+        };
+        use std::sync::Arc;
+
+        let fixture = TestFixture::new("morph-and-gaze");
+        let scene_4ds = four_ds_dummies(&[
+            (b"STAGE_PROP", 0, [0.0, 0.0, 0.0], b""),
+            (b"PAULIE_TARGET", 0, [6.0, 1.5, 6.0], b""),
+        ]);
+        fixture.write("missions/intro/scene.4ds", &scene_4ds);
+        fixture.write("missions/intro/scene2.bin", &empty_scene2());
+
+        let mut actor_rec = vec![0u8; ACTOR_RECORD_FULL_BYTES];
+        actor_rec[0x04..0x08].copy_from_slice(&1i32.to_le_bytes());
+        actor_rec[0x14..0x18].copy_from_slice(&1.0_f32.to_le_bytes());
+
+        // Dabing track: bind speaker TOMMY_HEAD on channel 0 at t=0, link both gaze targets
+        // to PAULIE_TARGET at t=10, then unlink eye target (TARGET_E) at t=80 while keeping N.
+        let make_dab = |time: u32, chanel: i32, speech: u32, name: &str| {
+            let mut row = vec![0u8; DABING_ITEM_SIZE];
+            row[0x00..0x04].copy_from_slice(&time.to_le_bytes());
+            row[0x04..0x08].copy_from_slice(&chanel.to_le_bytes());
+            row[0x08..0x0c].copy_from_slice(&speech.to_le_bytes());
+            write_fixed(&mut row[0x0c..0x24], name);
+            row
+        };
+        let dabing_items = vec![
+            make_dab(0, 0, 1, "TOMMY_HEAD"),
+            make_dab(10, 0, voices::DABING_CUTSCENE_TARGETS, "PAULIE_TARGET"),
+            make_dab(80, 0, voices::DABING_CUTSCENE_TARGET_E, ""),
+        ];
+
+        // Morph track: blend TOMMY_HEAD.base region 0 (level 0 -> 1) & region 1 (level 0 -> 2)
+        // over 100 ms starting at t=0.
+        let mut morph_row = vec![0u8; MORPH_ITEM_SIZE];
+        morph_row[0x00..0x04].copy_from_slice(&0u32.to_le_bytes());
+        morph_row[0x04..0x08].copy_from_slice(&100i32.to_le_bytes());
+        write_fixed(&mut morph_row[0x08..0x28], "TOMMY_HEAD");
+        morph_row[0x28] = 0; // region 0 from
+        morph_row[0x29] = 1; // region 0 to
+        morph_row[0x2a] = 0; // region 1 from
+        morph_row[0x2b] = 2; // region 1 to
+
+        let rep = build_custom_rep(
+            "STAGE_PROP",
+            ACTOR_ACTOR,
+            [8, ACTOR_RECORD_FULL_BYTES as i32, 0, 0],
+            200,
+            &actor_rec,
+            &[],
+            &[],
+            &dabing_items,
+            &[morph_row],
+        );
+        fixture.write("records/dialog_face.rep", &rep);
+
+        let mut session = open_intro_session(&fixture);
+        let scene_key = session.scene().unwrap().expect("scene must exist");
+        let primary_sector = session
+            .arena()
+            .scene(scene_key)
+            .unwrap()
+            .sectors
+            .first()
+            .map(|s| s.frame())
+            .unwrap_or_else(|| scene_key.root());
+
+        // Build a real Model with a 2-region x 3-level morph face child ("base") and "neck" bone.
+        let triangle = [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let make_channel = || MorphChannelRecord {
+            vertex_count: 3,
+            index_mode: Some(1),
+            vertex_indices: vec![0, 1, 2],
+            samples: triangle
+                .iter()
+                .flat_map(|&p| {
+                    [
+                        MorphSampleRecord {
+                            position: p,
+                            normal: [0.0, 0.0, -1.0],
+                        },
+                        MorphSampleRecord {
+                            position: [p[0] + 0.2, p[1], p[2]],
+                            normal: [0.0, 0.0, -1.0],
+                        },
+                        MorphSampleRecord {
+                            position: [p[0], p[1] + 0.2, p[2]],
+                            normal: [0.0, 0.0, -1.0],
+                        },
+                    ]
+                })
+                .collect(),
+        };
+        let base_frame = AssetFrame {
+            kind: 1,
+            visual: Some(5), // plain I3D_VISUAL_MORPH
+            render_flags: 0,
+            logic_flags: 0,
+            culling: 0,
+            name: "base".into(),
+            name_bytes: b"base".to_vec(),
+            properties: Vec::new(),
+            dummy_bounds: None,
+            light: None,
+            joint: None,
+            target: None,
+            occluder: None,
+            sector: None,
+            skin: None,
+            morph: Some(MorphRecord {
+                target_count: 3,
+                definition: Some(MorphDefinition {
+                    channel_count: 2,
+                    lods: vec![MorphLodRecord {
+                        channels: vec![make_channel(), make_channel()],
+                    }],
+                    trailer_words: [-1.0_f32, -1.0, -0.2, 1.0, 1.0, 0.2, 0.0, 0.0, 0.0, 1.5]
+                        .map(f32::to_bits),
+                }),
+            }),
+            lensflare: None,
+            mirror: None,
+            parent: None,
+            position: [0.0, 1.5, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            rotation_wxyz: [1.0, 0.0, 0.0, 0.0],
+            instance: None,
+            lods: vec![Lod {
+                distance: 0.0,
+                uv_only: None,
+                vertices: triangle
+                    .map(|position| Vertex {
+                        position,
+                        normal: [0.0, 0.0, -1.0],
+                        uv: [0.0, 0.0],
+                    })
+                    .to_vec(),
+                groups: vec![FaceGroup {
+                    material: 0,
+                    indices: vec![0, 1, 2],
+                }],
+            }],
+        };
+        let mut neck_frame = base_frame.clone();
+        neck_frame.kind = 6; // Dummy bone
+        neck_frame.visual = None;
+        neck_frame.name = "neck".into();
+        neck_frame.name_bytes = b"neck".to_vec();
+        neck_frame.lods.clear();
+        neck_frame.morph = None;
+        neck_frame.dummy_bounds = Some([[-0.1, -0.1, -0.1], [0.1, 0.1, 0.1]]);
+
+        let model_source = Arc::new(AssetModel {
+            frames: vec![base_frame, neck_frame],
+            materials: vec![Material {
+                flags: 0x1000_8000,
+                ambient: [0.0; 3],
+                diffuse: [1.0, 1.0, 1.0],
+                texture: String::new(),
+                emission: [0.0; 3],
+                opacity: 1.0,
+                reflection: None,
+                environment_texture: None,
+                alpha_texture: None,
+                animation: None,
+            }],
+        });
+
+        let (speaker_model, face_fk, neck_fk) = {
+            let owners = session.cutscene_host_parts_mut();
+            let arena = owners.arena;
+            let model = arena.create_model().unwrap();
+            arena
+                .set_frame_name(model.root(), Some(b"TOMMY_HEAD"))
+                .unwrap();
+            let loaded = arena.load_parsed_into_model(model, model_source).unwrap();
+            arena
+                .load_plain_visual_resources(model, owners.installation)
+                .unwrap();
+            let face_fk = loaded.frames()[0];
+            let neck_fk = loaded.frames()[1];
+            arena
+                .link_frame(model.root(), Some(primary_sector), 0)
+                .unwrap();
+            arena.update_frame(model.root()).unwrap();
+            (model, face_fk, neck_fk)
+        };
+
+        assert_eq!(session.arena().morph_weight(face_fk, 0, 0).unwrap(), 1.0);
+        assert_eq!(session.arena().morph_weight(face_fk, 0, 1).unwrap(), 0.0);
+        assert_eq!(session.arena().morph_weight(face_fk, 1, 2).unwrap(), 0.0);
+        let orig_neck_rot = session.arena().state(neck_fk).unwrap().rotation;
+
+        assert!(session.try_start_rep_cutscene("records/dialog_face.rep"));
+
+        // Tick 1: t = 50 ms -> binds speaker, morph at midpoint (0.5 / 0.5).
+        session.drain_and_tick_cutscene_host(50).unwrap();
+        assert!((session.arena().morph_weight(face_fk, 0, 0).unwrap() - 0.5).abs() < 1e-4);
+        assert!((session.arena().morph_weight(face_fk, 0, 1).unwrap() - 0.5).abs() < 1e-4);
+        assert!((session.arena().morph_weight(face_fk, 1, 0).unwrap() - 0.5).abs() < 1e-4);
+        assert!((session.arena().morph_weight(face_fk, 1, 2).unwrap() - 0.5).abs() < 1e-4);
+
+        // Tick 2: t = 100 ms -> morph completes to target levels, gaze target links to PAULIE_TARGET.
+        session.drain_and_tick_cutscene_host(50).unwrap();
+        assert!((session.arena().morph_weight(face_fk, 0, 0).unwrap() - 0.0).abs() < 1e-4);
+        assert!((session.arena().morph_weight(face_fk, 0, 1).unwrap() - 1.0).abs() < 1e-4);
+        assert!((session.arena().morph_weight(face_fk, 1, 0).unwrap() - 0.0).abs() < 1e-4);
+        assert!((session.arena().morph_weight(face_fk, 1, 2).unwrap() - 1.0).abs() < 1e-4);
+
+        let gaze_mid = session
+            .gameplay_tick_state()
+            .cutscene_host
+            .active_gaze_target(0)
+            .expect("gaze target should be active on channel 0");
+        assert_eq!(gaze_mid.target_n_name.as_deref(), Some("PAULIE_TARGET"));
+        assert_eq!(gaze_mid.target_e_name.as_deref(), Some("PAULIE_TARGET"));
+
+        // Neck bone should have smoothly rotated away from identity toward PAULIE_TARGET (+X/+Z).
+        let gazed_rot = session.arena().state(neck_fk).unwrap().rotation;
+        assert!(
+            gazed_rot.wxyz[2].abs() > 0.05,
+            "expected neck bone to smoothly yaw toward PAULIE_TARGET, got {:?}",
+            gazed_rot.wxyz
+        );
+
+        // Tick 3: t = 120 ms -> consumes t=80 TARGET_E unlink while keeping TARGET_N active.
+        session.drain_and_tick_cutscene_host(20).unwrap();
+        let gaze_after_e_clear = session
+            .gameplay_tick_state()
+            .cutscene_host
+            .active_gaze_target(0)
+            .expect("target_n must stay active after clearing target_e");
+        assert_eq!(
+            gaze_after_e_clear.target_n_name.as_deref(),
+            Some("PAULIE_TARGET")
+        );
+        assert_eq!(gaze_after_e_clear.target_e_name, None);
+
+        // Zero-leak teardown restores morph weights, neck rotation, and clears gaze targets.
+        release_session_cutscene_host(&mut session);
+        assert!((session.arena().morph_weight(face_fk, 0, 0).unwrap() - 1.0).abs() < 1e-4);
+        assert!((session.arena().morph_weight(face_fk, 0, 1).unwrap() - 0.0).abs() < 1e-4);
+        assert!((session.arena().morph_weight(face_fk, 1, 0).unwrap() - 1.0).abs() < 1e-4);
+        assert!((session.arena().morph_weight(face_fk, 1, 2).unwrap() - 0.0).abs() < 1e-4);
+        assert_eq!(
+            session.arena().state(neck_fk).unwrap().rotation,
+            orig_neck_rot
+        );
+        assert!(session
+            .gameplay_tick_state()
+            .cutscene_host
+            .active_gaze_targets()
+            .is_empty());
+
+        // Release our synthetic test model before verifying zero-leak terminal teardown.
+        {
+            let arena = session.cutscene_host_parts_mut().arena;
+            arena.link_frame(speaker_model.root(), None, 0).unwrap();
+            arena.release(speaker_model.root()).unwrap();
+        }
         session.discard_terminal().unwrap();
         assert_eq!(
             session.owned_counts().unwrap(),

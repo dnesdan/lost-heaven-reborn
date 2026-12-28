@@ -8,6 +8,7 @@ use super::{
 };
 use crate::campaign_missions::{script_owns_chapter, AutodromRaceState};
 use crate::load_save_ui::ProfileFileHead;
+pub use crate::save_profile::is_non_playable_scene;
 use crate::save_profile::{self, GameSaveProfile, ACTIVE_PROFILE_FILE};
 use std::fmt::Write as _;
 use std::path::Path;
@@ -15,17 +16,37 @@ use std::path::Path;
 #[cfg(test)]
 mod tests;
 
+/// Result of comparing a validated save snapshot against the currently loaded scene,
+/// distinguishing in-place state restore from an automatic cross-mission scene reload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestoreMissionCheck {
+    SameMission,
+    NeedsSceneReload { target_mission: String },
+}
+
 impl BinarySaveSnapshot {
     pub fn restores_championship(&self) -> bool {
         self.championship_active || self.mission_name.eq_ignore_ascii_case("championship")
     }
 
+    /// Returns `true` when this binary snapshot carries serialized VM or world
+    /// actor state (`VMS2`, `VMS1`, or `WRL1`) sufficient to resume a native
+    /// `scene2.bin` VM chapter.
+    pub fn has_vm_or_world_state(&self) -> bool {
+        !self.extensions.vm_programs_full.is_empty()
+            || !self.extensions.vm_programs.is_empty()
+            || self.extensions.world_state.is_some()
+    }
+
     pub fn validate_gameplay_restore(&self) -> Result<(), String> {
-        let name = &self.mission_name;
+        let name = self.mission_name.trim();
+        if is_non_playable_scene(name) {
+            return Err(format!("cannot restore non-playable scene '{name}'"));
+        }
         let circuit = AutodromRaceState::is_circuit_mission(name);
-        if script_owns_chapter(name) && !circuit {
+        if script_owns_chapter(name) && !circuit && !self.has_vm_or_world_state() {
             return Err(format!(
-                "cannot restore '{name}' without its mission scripts"
+                "cannot restore '{name}' without its mission scripts or VM/world save state"
             ));
         }
         // A direct circuit (including pre-RAC1 saves) has no waiting script.
@@ -43,6 +64,25 @@ impl BinarySaveSnapshot {
             }
         }
         Ok(())
+    }
+
+    /// Validate that this snapshot is restorable and determine whether it can
+    /// be restored in-place onto `active_mission` or requires reloading into
+    /// `target_mission`.
+    pub fn check_restore_mission(
+        &self,
+        active_mission: &str,
+    ) -> Result<RestoreMissionCheck, String> {
+        self.validate_gameplay_restore()?;
+        let saved = self.mission_name.trim();
+        let active = active_mission.trim();
+        if !active.is_empty() && active.eq_ignore_ascii_case(saved) {
+            Ok(RestoreMissionCheck::SameMission)
+        } else {
+            Ok(RestoreMissionCheck::NeedsSceneReload {
+                target_mission: saved.to_string(),
+            })
+        }
     }
 }
 

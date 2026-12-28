@@ -253,6 +253,10 @@ pub struct MissionScriptTickState {
     /// Video name or path requested by `PLAY_AVI_INTRO` (`357`) for the live host
     /// to present inside the active window (e.g. `"intro"`).
     pub pending_play_video: Option<String>,
+    /// Disk autosave checkpoint tag staged by `AUTOSAVEGAME` (`129`) or
+    /// `AUTOSAVEGAMEFULL` (`130`) for the live gameplay host to persist to
+    /// `save_profile::AUTOSAVE_SLOT_INDEX` (`0`).
+    pub pending_disk_autosave: Option<String>,
     /// Opt in only when the caller consumes recording commands and owns
     /// playback itself. The session normally executes them synchronously.
     pub external_recorder: bool,
@@ -334,6 +338,12 @@ impl MissionScriptTickState {
         self.pending_play_video.take()
     }
 
+    /// Consume any pending disk autosave trigger staged by `AUTOSAVEGAME` (`129`)
+    /// or `AUTOSAVEGAMEFULL` (`130`).
+    pub fn take_pending_disk_autosave(&mut self) -> Option<String> {
+        self.pending_disk_autosave.take()
+    }
+
     /// Merge M59 state produced while `GameInitStart` executed against
     /// `session.gameplay_tick.mission_scripts` into the live tick `state`.
     pub(super) fn absorb_global_init_m59(&mut self, source: &mut Self) {
@@ -405,6 +415,9 @@ impl MissionScriptTickState {
         }
         if let Some(active) = source.active_console_toast_id.take() {
             self.active_console_toast_id = Some(active);
+        }
+        if let Some(tag) = source.pending_disk_autosave.take() {
+            self.pending_disk_autosave = Some(tag);
         }
     }
 
@@ -498,6 +511,7 @@ struct ScriptEffectCollectors {
     forced_car_seats: Vec<(ActorReferenceId, Option<ActorReferenceId>, i32)>,
     pending_cutscene_commands: std::collections::VecDeque<CutsceneScriptCommand>,
     pending_play_video: Option<String>,
+    pending_disk_autosave: Option<String>,
     external_recorder: bool,
     cutscene_playing_flag: bool,
     frame_lm_levels: std::collections::BTreeMap<u32, i32>,
@@ -575,6 +589,7 @@ impl ScriptEffectCollectors {
             forced_car_seats: std::mem::take(&mut state.forced_car_seats),
             pending_cutscene_commands: std::mem::take(&mut state.pending_cutscene_commands),
             pending_play_video: state.pending_play_video.take(),
+            pending_disk_autosave: state.pending_disk_autosave.take(),
             external_recorder: state.external_recorder,
             cutscene_playing_flag: state.cutscene_playing_flag,
             frame_lm_levels: std::mem::take(&mut state.frame_lm_levels),
@@ -621,6 +636,7 @@ impl ScriptEffectCollectors {
         state.forced_car_seats = self.forced_car_seats;
         state.pending_cutscene_commands = self.pending_cutscene_commands;
         state.pending_play_video = self.pending_play_video;
+        state.pending_disk_autosave = self.pending_disk_autosave;
         state.cutscene_playing_flag = self.cutscene_playing_flag;
         state.frame_lm_levels = self.frame_lm_levels;
         state.disabled_coll_frames = self.disabled_coll_frames;
@@ -928,6 +944,7 @@ impl RuntimeBackend for LiveScriptProgramEffects<'_> {
         fields: RuntimeView<'_>,
         command: RuntimeEffect,
     ) -> Result<(), String> {
+        let autosaves_before = self.game.autosave_log().saves.len();
         self.presentation.execute_recording(
             world,
             fields,
@@ -945,6 +962,24 @@ impl RuntimeBackend for LiveScriptProgramEffects<'_> {
             .take_pending_play_video()
         {
             self.collectors.pending_play_video = Some(video);
+        }
+        if let Some(tag) = self
+            .vehicles
+            .gameplay
+            .mission_scripts
+            .take_pending_disk_autosave()
+        {
+            self.collectors.pending_disk_autosave = Some(tag);
+        } else if self.game.autosave_log().saves.len() > autosaves_before {
+            if let Some(last) = self.game.autosave_log().saves.last() {
+                let kind = if last.full {
+                    "autosavegamefull"
+                } else {
+                    "autosavegame"
+                };
+                self.collectors.pending_disk_autosave =
+                    Some(format!("{kind}:{}", last.head.number));
+            }
         }
         self.collectors.cutscene_playing_flag = self.vehicles.gameplay.cutscene_host.is_playing();
         Ok(())
@@ -1231,7 +1266,14 @@ impl RuntimeBackend for LiveScriptProgramEffects<'_> {
                 full,
                 message,
             } => {
-                self.game.save_game_from_script(slot, full, message);
+                if self.game.save_game_from_script(slot, full, message) {
+                    let kind = if full {
+                        "autosavegamefull"
+                    } else {
+                        "autosavegame"
+                    };
+                    self.collectors.pending_disk_autosave = Some(format!("{kind}:{slot}"));
+                }
             }
             PoliceManagerOn {
                 arrest_text,
@@ -1935,6 +1977,7 @@ pub(super) fn tick_mission_script_actors(
                 .loader
                 .as_ref()
                 .is_some_and(|loader| !loader.content.programs().is_empty());
+            let autosaves_before = session.game_inline.autosave_log().saves.len();
             if let Ok(mut init_budget) = DispatchBudget::new(GAME_INIT_DISPATCH_BUDGET) {
                 match session.run_global_program_start(&mut init_budget, &mut diagnostic) {
                     Ok(_) => {
@@ -1949,6 +1992,17 @@ pub(super) fn tick_mission_script_actors(
                             state.initialized_runtimes_in_gameplay = true;
                         }
                     }
+                }
+            }
+            let saves = &session.game_inline.autosave_log().saves;
+            if saves.len() > autosaves_before {
+                if let Some(last) = saves.last() {
+                    let kind = if last.full {
+                        "autosavegamefull"
+                    } else {
+                        "autosavegame"
+                    };
+                    state.pending_disk_autosave = Some(format!("{kind}:{}", last.head.number));
                 }
             }
         }
@@ -5287,6 +5341,54 @@ mod tests {
             19,
             "commands following PLAY_AVI_INTRO must continue executing cleanly"
         );
+
+        release_mission_script_tick_state(&mut session, &mut script_state);
+        assert_eq!(script_state, MissionScriptTickState::default());
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn m60c_autosavegame_and_autosavegamefull_stage_pending_disk_autosave() {
+        let fixture = ScriptTestFixture::new("m60c-autosavegame-disk");
+        let mut body = Vec::new();
+        let script = b"commandblock 1\nautosavegame 5001,1\ncommandblock 0\ncommandblock 1\nautosavegamefull 5002,0\ncommandblock 0";
+        body.extend(detector_actor_chunk(
+            b"det_autosave",
+            b"det_autosave_prog",
+            script,
+        ));
+        fixture.write_mission(
+            "MISE01",
+            &four_ds(&[dummy_frame(b"det_autosave")]),
+            &scene2(&body),
+        );
+
+        let (mut session, _scene) = open_test_mission(&fixture, "MISE01");
+        let mut script_state = MissionScriptTickState::new();
+
+        let r1 = tick_mission_scripts_in_gameplay(&mut session, &mut script_state, 16).unwrap();
+        assert_eq!(r1.staged_autosaves, 1);
+        assert_eq!(
+            script_state.pending_disk_autosave.as_deref(),
+            Some("autosavegame:5001")
+        );
+        assert_eq!(
+            script_state.take_pending_disk_autosave().as_deref(),
+            Some("autosavegame:5001")
+        );
+        assert_eq!(script_state.take_pending_disk_autosave(), None);
+
+        let r2 = tick_mission_scripts_in_gameplay(&mut session, &mut script_state, 16).unwrap();
+        assert_eq!(r2.staged_autosaves, 2);
+        assert_eq!(
+            script_state.take_pending_disk_autosave().as_deref(),
+            Some("autosavegamefull:5002")
+        );
+        assert_eq!(script_state.take_pending_disk_autosave(), None);
 
         release_mission_script_tick_state(&mut session, &mut script_state);
         assert_eq!(script_state, MissionScriptTickState::default());

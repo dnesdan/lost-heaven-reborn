@@ -22,7 +22,7 @@ use crate::police_pursuit::{
 use crate::road_network::{RoadNetwork, ROAD_INVALID_NODE, ROAD_ZONE_BIT};
 use glam::Vec3;
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 
 #[path = "pursuit/forced_arrest.rs"]
 mod forced_arrest;
