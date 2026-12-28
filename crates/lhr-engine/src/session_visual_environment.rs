@@ -544,25 +544,36 @@ pub fn build_lab_environment_with_draw_distance(
         }
     };
 
-    // 3. Directional sun/moon metadata (kept accurate while DebugView::Source preserves baked light).
+    // 3. Directional sun/moon & ambient balance for live dynamic mesh lighting
+    //    (keeps daytime cars/humans crisp and sunlit while nighttime actors stay
+    //    realistically dark-ambient lit so headlights & streetlamps illuminate them).
     let (sun_color, sun_intensity, sun_azimuth_degrees, sun_elevation_degrees) =
         match atmosphere.sun_light {
             Some(sun) => {
                 let (az, el) = sun_angles_from_direction(sun.direction);
-                let intensity = if sun.intensity.is_finite() {
-                    sun.intensity.clamp(0.0, 4.0)
+                let intensity = if !sun.intensity.is_finite() {
+                    if night_hint {
+                        0.22
+                    } else {
+                        0.75
+                    }
+                } else if sun.intensity <= 0.0 {
+                    0.0
+                } else if night_hint {
+                    sun.intensity.clamp(0.0, 0.55)
                 } else {
-                    0.7
+                    (sun.intensity * 0.55).clamp(0.25, 1.15)
                 };
                 (sanitize_rgb(sun.color), intensity, az, el)
             }
-            None if night_hint => ([0.54, 0.60, 0.68], 0.3, -30.0, 50.0),
-            None => ([1.0, 0.95, 0.85], 0.7, -35.0, 45.0),
+            None if night_hint => ([0.54, 0.60, 0.68], 0.22, -30.0, 50.0),
+            None => ([1.0, 0.95, 0.85], 0.75, -35.0, 45.0),
         };
     let ambient_scalar = match ambient_color {
-        Some(amb) => rgb_luminance(amb).clamp(0.1, 2.0),
-        None if night_hint => 0.25,
-        None => 0.65,
+        Some(amb) if night_hint => rgb_luminance(amb).clamp(0.10, 0.24),
+        Some(amb) => rgb_luminance(amb).clamp(0.35, 0.65),
+        None if night_hint => 0.18,
+        None => 0.50,
     };
 
     // 4. Live rain/snow precipitation from LS3DF scene weather words.
@@ -645,6 +656,7 @@ pub fn build_lab_environment_with_draw_distance(
         layered_fog_top_y,
         layered_fog_density,
         water_uv_scroll: [0.0, 0.0],
+        dynamic_mesh_lighting: true,
     };
 
     (env, fog_from_scene, ambient_from_scene, weather_from_scene)
@@ -780,6 +792,7 @@ mod tests {
             build_lab_environment(&atmosphere, "freeride");
         assert!(env.validate().is_ok());
         assert!(env.enabled);
+        assert!(env.dynamic_mesh_lighting);
         assert!(env.fog_enabled);
         assert!(fog_real);
         assert!(amb_real);
@@ -794,6 +807,8 @@ mod tests {
         assert!(env.background[2] > env.background[0]);
         assert!(env.background[2] > 0.55);
         assert!(env.sun_elevation_degrees > 60.0);
+        assert!(env.ambient >= 0.35 && env.ambient <= 0.65);
+        assert!(env.sun_intensity >= 0.5 && env.sun_intensity <= 1.15);
     }
 
     #[test]
@@ -822,6 +837,7 @@ mod tests {
         let (env, fog_real, amb_real, weather_real) = build_lab_environment(&atmosphere, "MISE01");
         assert!(env.validate().is_ok());
         assert!(env.enabled);
+        assert!(env.dynamic_mesh_lighting);
         assert!(env.fog_enabled);
         assert!(fog_real);
         assert!(amb_real);
@@ -833,6 +849,9 @@ mod tests {
         // Deep midnight blue-indigo: blue dominates, noticeably above flat black.
         assert!(env.background[2] > env.background[0]);
         assert!(env.background[2] > 0.12 && env.background[2] < 0.25);
+        // Nighttime cars/humans stay realistically dark-ambient lit for headlights/streetlamps.
+        assert!(env.ambient <= 0.24 && env.ambient >= 0.10);
+        assert!(env.sun_intensity <= 0.55);
     }
 
     #[test]
@@ -841,6 +860,7 @@ mod tests {
 
         let (day_env, day_fog, day_amb, day_weather) = build_lab_environment(&empty, "freeride");
         assert!(day_env.validate().is_ok());
+        assert!(day_env.dynamic_mesh_lighting);
         assert!(!day_fog && !day_amb && !day_weather);
         assert_eq!(day_env.background, FALLBACK_DAY_SKY);
         assert_eq!(day_env.fog_color, FALLBACK_DAY_FOG);
@@ -850,12 +870,16 @@ mod tests {
         let (night_env, night_fog, night_amb, night_weather) =
             build_lab_environment(&empty, "MISE01");
         assert!(night_env.validate().is_ok());
+        assert!(night_env.dynamic_mesh_lighting);
         assert!(!night_fog && !night_amb && !night_weather);
         assert_eq!(night_env.background, FALLBACK_NIGHT_SKY);
         assert_eq!(night_env.fog_color, FALLBACK_NIGHT_FOG);
         assert!(night_env.fog_enabled);
         assert!(night_env.fog_end > night_env.fog_start);
         assert!(day_env.background[2] > night_env.background[2]);
+        assert!(day_env.ambient > night_env.ambient);
+        assert!(night_env.ambient < 0.25);
+        assert!(day_env.sun_intensity > night_env.sun_intensity);
     }
 
     #[test]

@@ -1067,22 +1067,21 @@ pub fn telemetry_from_session_with_text(
         let world = &loader.content.actors.world;
         let arena = session.arena();
         let lookup = ModelFrameLookup::borrow(arena, true);
-        let mut seen_railways = Vec::new();
+        let mut seen_railways = std::collections::HashSet::new();
         for source in [ActorSource::Primary, ActorSource::Static] {
             for slot in world.source(source) {
                 let Some(actor) = *slot else {
                     continue;
                 };
-                if seen_railways.contains(&actor) {
-                    continue;
-                }
                 let Ok(base) = world.state(actor) else {
                     continue;
                 };
                 if base.vtable != ActorVtable::Railway {
                     continue;
                 }
-                seen_railways.push(actor);
+                if !seen_railways.insert(actor) {
+                    continue;
+                }
                 let mut xz = None;
                 if let Some(frame_ref) = base.frame_id() {
                     let key = FrameKey(frame_ref.identity());
@@ -2691,15 +2690,508 @@ pub fn build_hud_overlay_texture_with_assets(
     telemetry: &LiveHudTelemetry,
     assets: Option<&crate::mafia_hud_assets::MafiaHudAssets>,
 ) -> lhr_render::Texture {
-    let mut texture = transparent_hud_texture([width, height]);
-    composite_hud_rgba8_with_assets(
-        &mut texture.rgba,
-        texture.width,
-        texture.height,
-        telemetry,
-        assets,
+    let mut rgba = Vec::new();
+    let [width, height] =
+        build_hud_overlay_texture_with_assets_into(width, height, telemetry, assets, &mut rgba);
+    lhr_render::Texture {
+        width,
+        height,
+        rgba,
+        repeat: [false, false],
+    }
+}
+
+/// Render the full Mafia 1 HUD into a caller-owned RGBA8 scratch buffer,
+/// clearing and reusing its existing heap capacity instead of allocating a
+/// fresh multi-megabyte buffer on every frame.
+///
+/// Returns the clamped `[width, height]` dimensions actually rasterized into
+/// `rgba_scratch` (whose length is set to `width * height * 4`).
+pub fn build_hud_overlay_texture_with_assets_into(
+    width: u32,
+    height: u32,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&crate::mafia_hud_assets::MafiaHudAssets>,
+    rgba_scratch: &mut Vec<u8>,
+) -> [u32; 2] {
+    let width = width.max(1);
+    let height = height.max(1);
+    let byte_len = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    rgba_scratch.clear();
+    rgba_scratch.resize(byte_len, 0);
+    composite_hud_rgba8_with_assets(rgba_scratch, width, height, telemetry, assets);
+    [width, height]
+}
+
+struct HudFingerprintHasher(u64);
+
+impl HudFingerprintHasher {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    fn new() -> Self {
+        Self(Self::OFFSET_BASIS)
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.0 ^= value;
+        self.0 = self.0.wrapping_mul(Self::PRIME);
+    }
+
+    #[inline]
+    fn write_bool(&mut self, value: bool) {
+        self.write_u64(u64::from(value));
+    }
+
+    #[inline]
+    fn write_i32(&mut self, value: i32) {
+        self.write_u64(value as i64 as u64);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(u64::from(value));
+    }
+
+    #[inline]
+    fn write_quantized_f32(&mut self, value: f32, scale: f32) {
+        let q = if value.is_finite() {
+            (value * scale).round().clamp(-1.0e12, 1.0e12) as i64
+        } else {
+            i64::MIN
+        };
+        self.write_u64(q as u64);
+    }
+
+    #[inline]
+    fn write_str(&mut self, s: &str) {
+        self.write_u64(s.len() as u64);
+        let bytes = s.as_bytes();
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            self.write_u64(u64::from_le_bytes(chunk));
+        }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.write_u64(u64::from_le_bytes(tail));
+        }
+    }
+
+    #[inline]
+    fn write_opt_str(&mut self, value: Option<&str>) {
+        match value {
+            Some(s) => {
+                self.write_u64(1);
+                self.write_str(s);
+            }
+            None => self.write_u64(0),
+        }
+    }
+
+    fn write_pause_overlay(&mut self, overlay: Option<&PauseMenuOverlay>) {
+        match overlay {
+            Some(menu) => {
+                self.write_u64(1);
+                self.write_str(&menu.title);
+                self.write_u64(menu.selected_index as u64);
+                self.write_str(&menu.footer_hint);
+                self.write_u64(menu.items.len() as u64);
+                for item in &menu.items {
+                    self.write_str(item);
+                }
+            }
+            None => self.write_u64(0),
+        }
+    }
+
+    #[inline]
+    fn finish(self) -> u64 {
+        // SplitMix64 avalanche finalizer for uniform 64-bit mixing.
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+}
+
+/// Compute a deterministic 64-bit dirty-fingerprint over the visually relevant
+/// quantized [`LiveHudTelemetry`], raster viewport, asset presence, and active
+/// HUD overlays (pause, options, city map, garage/gunshop, Carcyclopedia,
+/// credits, championship, subtitles, objectives, weapons, police).
+///
+/// Unrelated per-tick counters (`fps_or_tick`, `particle_tick`) only enter the
+/// fingerprint through the specific animation phase buckets that are currently
+/// visible on screen, so unchanged HUD frames hash identically and can skip
+/// both CPU rasterization and GPU `update_texture` uploads.
+pub fn hud_overlay_fingerprint(
+    viewport: [u32; 2],
+    telemetry: &LiveHudTelemetry,
+    has_assets: bool,
+) -> u64 {
+    let mut h = HudFingerprintHasher::new();
+    h.write_u32(viewport[0].max(1));
+    h.write_u32(viewport[1].max(1));
+    h.write_bool(has_assets);
+
+    h.write_i32(telemetry.health);
+    h.write_i32(telemetry.max_health);
+    h.write_bool(telemetry.in_car);
+    h.write_bool(telemetry.passenger);
+    h.write_quantized_f32(sanitize_non_negative(telemetry.speed_kmh), 10.0);
+    h.write_bool(telemetry.speedometer_mph);
+    h.write_i32(telemetry.car_gear);
+    h.write_quantized_f32(sanitize_unit(telemetry.car_rpm_norm), 200.0);
+
+    for c in telemetry.player_pos {
+        h.write_quantized_f32(sanitize_finite(c), 10.0);
+    }
+    let norm_yaw = sanitize_finite(telemetry.player_yaw_rad).rem_euclid(TAU);
+    h.write_quantized_f32(norm_yaw, 200.0);
+
+    h.write_u64(telemetry.radar_cars.len() as u64);
+    for &[x, z] in &telemetry.radar_cars {
+        h.write_quantized_f32(sanitize_finite(x), 4.0);
+        h.write_quantized_f32(sanitize_finite(z), 4.0);
+    }
+
+    let mut has_pursuer = false;
+    h.write_u64(telemetry.traffic_blips.len() as u64);
+    for blip in &telemetry.traffic_blips {
+        if blip.kind == RadarBlipKind::Pursuer {
+            has_pursuer = true;
+        }
+        h.write_u32(blip.kind as u32);
+        h.write_quantized_f32(sanitize_finite(blip.world_xz[0]), 4.0);
+        h.write_quantized_f32(sanitize_finite(blip.world_xz[1]), 4.0);
+    }
+
+    h.write_opt_str(telemetry.subtitle_text.as_deref());
+    h.write_opt_str(telemetry.objective_text.as_deref());
+    h.write_str(&telemetry.mission_label);
+    h.write_str(telemetry.camera_mode_label);
+
+    h.write_u32(telemetry.police_alert as u32);
+    let police_progress = sanitize_unit(telemetry.police_progress);
+    h.write_quantized_f32(police_progress, 200.0);
+    h.write_opt_str(telemetry.weapon_label.as_deref());
+    match telemetry.weapon_ammo {
+        Some((loaded, reserve)) => {
+            h.write_u64(1);
+            h.write_u32(u32::from(loaded));
+            h.write_u32(u32::from(reserve));
+        }
+        None => h.write_u64(0),
+    }
+    h.write_bool(telemetry.weapon_holstered);
+    h.write_bool(telemetry.headlights_on);
+    h.write_bool(telemetry.is_night_mission);
+    h.write_bool(telemetry.speed_limiter_on);
+    h.write_opt_str(telemetry.mission_banner.as_deref());
+    match telemetry.objective_distance_m {
+        Some(dist) => {
+            h.write_u64(1);
+            h.write_quantized_f32(sanitize_non_negative(dist), 2.0);
+        }
+        None => h.write_u64(0),
+    }
+
+    h.write_pause_overlay(telemetry.pause_menu.as_ref());
+    h.write_pause_overlay(telemetry.options_menu.as_ref());
+    match telemetry.scene_selector.as_ref() {
+        Some(sel) => {
+            h.write_u64(1);
+            h.write_str(&sel.title);
+            h.write_u64(sel.selected_index as u64);
+            h.write_str(&sel.footer_hint);
+            h.write_u64(sel.items.len() as u64);
+            for item in &sel.items {
+                h.write_str(item);
+            }
+        }
+        None => h.write_u64(0),
+    }
+    h.write_bool(telemetry.full_map_open);
+
+    h.write_quantized_f32(sanitize_finite(telemetry.car_health).clamp(0.0, 100.0), 2.0);
+    match telemetry.car_damage_bar {
+        Some(v) => {
+            h.write_u64(1);
+            h.write_quantized_f32(sanitize_unit(v), 200.0);
+        }
+        None => h.write_u64(0),
+    }
+    let fuel = sanitize_unit(telemetry.car_fuel);
+    h.write_quantized_f32(fuel, 200.0);
+    match telemetry.cash_usd {
+        Some(cash) => {
+            h.write_u64(1);
+            h.write_i32(cash);
+        }
+        None => h.write_u64(0),
+    }
+
+    let damage_flash = sanitize_unit(telemetry.damage_flash_alpha);
+    h.write_quantized_f32(
+        if damage_flash > 0.01 {
+            damage_flash
+        } else {
+            0.0
+        },
+        200.0,
     );
-    texture
+    let blood_splash = sanitize_unit(telemetry.blood_splash_alpha);
+    h.write_quantized_f32(
+        if blood_splash > 0.01 {
+            blood_splash
+        } else {
+            0.0
+        },
+        200.0,
+    );
+    h.write_bool(telemetry.reloading);
+    h.write_bool(telemetry.game_over);
+    h.write_bool(telemetry.campaign_failed);
+    h.write_opt_str(telemetry.mission_failure_text.as_deref());
+    h.write_opt_str(telemetry.status_toast.as_deref());
+
+    h.write_bool(telemetry.cutscene_letterbox);
+    h.write_quantized_f32(sanitize_unit(telemetry.cutscene_fade_alpha), 255.0);
+    h.write_u32(telemetry.cutscene_fade_color);
+
+    let rain = sanitize_unit(telemetry.rain_intensity);
+    h.write_quantized_f32(if rain > 0.01 { rain } else { 0.0 }, 200.0);
+    h.write_bool(telemetry.suppress_2d_world_fx);
+    let mut animate_particles = rain > 0.01;
+    if !telemetry.suppress_2d_world_fx {
+        let muzzle = sanitize_unit(telemetry.muzzle_flash_alpha);
+        h.write_quantized_f32(if muzzle > 0.01 { muzzle } else { 0.0 }, 200.0);
+        let exhaust = sanitize_unit(telemetry.exhaust_smoke_alpha);
+        let engine_smoke = sanitize_unit(telemetry.engine_smoke_alpha);
+        if telemetry.in_car {
+            h.write_quantized_f32(if exhaust > 0.01 { exhaust } else { 0.0 }, 200.0);
+            h.write_quantized_f32(
+                if engine_smoke > 0.01 {
+                    engine_smoke
+                } else {
+                    0.0
+                },
+                200.0,
+            );
+            if exhaust > 0.01 || engine_smoke > 0.01 {
+                animate_particles = true;
+            }
+        }
+        let bfx = &telemetry.ballistics_fx;
+        h.write_u32(bfx.muzzle_star_ms);
+        if bfx.muzzle_star_ms > 0 {
+            h.write_quantized_f32(bfx.muzzle_star_scale, 100.0);
+        }
+        h.write_u64(bfx.casings.len() as u64);
+        for c in &bfx.casings {
+            h.write_quantized_f32(c.x_norm, 500.0);
+            h.write_quantized_f32(c.y_norm, 500.0);
+            h.write_u32(c.age_ms / 16);
+            h.write_bool(c.is_shotgun_hull);
+        }
+        h.write_u64(bfx.tracers.len() as u64);
+        for t in &bfx.tracers {
+            h.write_quantized_f32(t.start_x, 500.0);
+            h.write_quantized_f32(t.start_y, 500.0);
+            h.write_quantized_f32(t.end_x, 500.0);
+            h.write_quantized_f32(t.end_y, 500.0);
+            h.write_u32(t.age_ms / 16);
+            h.write_bool(t.is_pellet);
+            h.write_bool(t.is_enemy);
+        }
+        h.write_u64(bfx.sparks.len() as u64);
+        for s in &bfx.sparks {
+            h.write_quantized_f32(s.x_norm, 500.0);
+            h.write_quantized_f32(s.y_norm, 500.0);
+            h.write_u32(s.age_ms / 16);
+        }
+        h.write_u64(telemetry.thrown_projectiles.len() as u64);
+        for p in &telemetry.thrown_projectiles {
+            h.write_quantized_f32(p.screen_x_norm, 500.0);
+            h.write_quantized_f32(p.screen_y_norm, 500.0);
+            h.write_quantized_f32(p.scale, 100.0);
+            h.write_bool(p.is_molotov);
+            h.write_quantized_f32(p.spin_rad, 50.0);
+        }
+        h.write_u64(telemetry.fire_zones.len() as u64);
+        for fz in &telemetry.fire_zones {
+            h.write_quantized_f32(fz.screen_x_norm, 500.0);
+            h.write_quantized_f32(fz.screen_y_norm, 500.0);
+            h.write_quantized_f32(fz.radius_norm, 200.0);
+            h.write_quantized_f32(fz.intensity, 100.0);
+            h.write_quantized_f32(fz.phase, 20.0);
+        }
+        h.write_u64(telemetry.explosions.len() as u64);
+        for ex in &telemetry.explosions {
+            h.write_quantized_f32(ex.screen_x_norm, 500.0);
+            h.write_quantized_f32(ex.screen_y_norm, 500.0);
+            h.write_quantized_f32(ex.radius_norm, 200.0);
+            h.write_quantized_f32(ex.progress, 200.0);
+        }
+    }
+    if animate_particles {
+        h.write_u64(telemetry.particle_tick % 100_000);
+    }
+
+    h.write_quantized_f32(sanitize_unit(telemetry.crosshair_spread), 200.0);
+    h.write_quantized_f32(sanitize_unit(telemetry.crosshair_hit_flash), 200.0);
+
+    h.write_u64(telemetry.hostile_blips.len() as u64);
+    for &[x, z] in &telemetry.hostile_blips {
+        h.write_quantized_f32(sanitize_finite(x), 4.0);
+        h.write_quantized_f32(sanitize_finite(z), 4.0);
+    }
+    match telemetry.medkit_blip {
+        Some([x, z]) => {
+            h.write_u64(1);
+            h.write_quantized_f32(sanitize_finite(x), 4.0);
+            h.write_quantized_f32(sanitize_finite(z), 4.0);
+        }
+        None => h.write_u64(0),
+    }
+
+    h.write_opt_str(telemetry.interaction_prompt.as_deref());
+    match telemetry.lockpick_progress {
+        Some(p) => {
+            h.write_u64(1);
+            h.write_quantized_f32(sanitize_unit(p), 200.0);
+        }
+        None => h.write_u64(0),
+    }
+    h.write_bool(telemetry.crouching);
+    h.write_bool(telemetry.in_tram);
+    h.write_opt_str(telemetry.chapter_banner.as_deref());
+
+    match telemetry.carcyclopedia.as_ref() {
+        Some(card) => {
+            h.write_u64(1);
+            h.write_str(&card.car_name);
+            h.write_str(&card.manufacturer_class);
+            h.write_str(&card.index_label);
+            h.write_u32(card.color_count);
+            h.write_bool(card.auto_rotate);
+            h.write_str(&card.footer_hint);
+            h.write_u64(card.description_lines.len() as u64);
+            for line in &card.description_lines {
+                h.write_str(line);
+            }
+        }
+        None => h.write_u64(0),
+    }
+
+    match telemetry.credits_screen.as_ref() {
+        Some(credits) => {
+            h.write_u64(1);
+            h.write_str(&credits.header);
+            h.write_quantized_f32(credits.scroll_y, 4.0);
+            h.write_quantized_f32(credits.total_height, 4.0);
+            h.write_str(&credits.footer_hint);
+            h.write_u64(credits.lines.len() as u64);
+            for line in &credits.lines {
+                h.write_u32(line.credit_type);
+                h.write_quantized_f32(line.y, 4.0);
+                h.write_str(&line.title);
+                h.write_str(&line.text);
+                h.write_str(&line.text2);
+            }
+        }
+        None => h.write_u64(0),
+    }
+
+    h.write_u32(u32::from(telemetry.police_tier));
+    h.write_opt_str(telemetry.police_prompt.as_deref());
+    let arrest = sanitize_unit(telemetry.arrest_progress);
+    h.write_quantized_f32(if arrest > 0.01 { arrest } else { 0.0 }, 200.0);
+    h.write_bool(telemetry.busted);
+
+    match telemetry.championship_hud.as_ref() {
+        Some(champ) => {
+            h.write_u64(1);
+            match champ.progress {
+                Some(p) => {
+                    h.write_u64(1);
+                    h.write_u64(p.round as u64);
+                    h.write_u32(p.lap);
+                    h.write_u32(p.laps);
+                    h.write_u32(p.position);
+                    h.write_u32(p.lap_ms / 10);
+                }
+                None => h.write_u64(0),
+            }
+            h.write_str(&champ.phase_label);
+            h.write_str(&champ.round_label);
+            h.write_str(&champ.difficulty_label);
+            h.write_str(&champ.car_label);
+            h.write_str(&champ.best_lap_label);
+            h.write_opt_str(champ.trophy_banner.as_deref());
+            h.write_bool(champ.show_modal);
+            h.write_str(&champ.footer_hint);
+            h.write_u64(champ.standings.len() as u64);
+            for (name, pts, best) in &champ.standings {
+                h.write_str(name);
+                h.write_u32(*pts);
+                h.write_str(best);
+            }
+        }
+        None => h.write_u64(0),
+    }
+
+    match telemetry.race_route.as_ref() {
+        Some(route) => {
+            h.write_u64(1);
+            h.write_u64(route.len() as u64);
+            for &[x, z] in route {
+                h.write_quantized_f32(sanitize_finite(x), 2.0);
+                h.write_quantized_f32(sanitize_finite(z), 2.0);
+            }
+        }
+        None => h.write_u64(0),
+    }
+
+    match telemetry.vehicle_fire_warning_ms {
+        Some(ms) => {
+            h.write_u64(1);
+            h.write_u32(ms / 50);
+        }
+        None => h.write_u64(0),
+    }
+    h.write_bool(telemetry.sniper_scope_active);
+    h.write_opt_str(telemetry.city_service_prompt.as_deref());
+
+    // Only hash animation phase buckets from `fps_or_tick` for active animated widgets.
+    if has_pursuer {
+        h.write_bool((telemetry.fps_or_tick / 10).is_multiple_of(2));
+    }
+    if telemetry.show_vehicle_instruments() && fuel <= 0.15 {
+        h.write_bool((telemetry.fps_or_tick / 15).is_multiple_of(2));
+    }
+    if telemetry.police_alert != PoliceAlertKind::None {
+        h.write_bool((telemetry.fps_or_tick / 12).is_multiple_of(2));
+        if police_progress > 0.0 {
+            h.write_u64((telemetry.fps_or_tick / 2) % 16);
+        }
+    }
+    if !telemetry.busted {
+        if telemetry.police_prompt.is_some() {
+            h.write_bool((telemetry.fps_or_tick / 10).is_multiple_of(2));
+        }
+        if arrest > 0.01 {
+            h.write_u64((telemetry.fps_or_tick / 2) % 14);
+        }
+    }
+    if telemetry.full_map_open && telemetry.objective_text.is_some() {
+        h.write_u64(telemetry.fps_or_tick / 500);
+    }
+
+    h.finish()
 }
 
 fn transparent_hud_texture([width, height]: [u32; 2]) -> lhr_render::Texture {
@@ -17625,5 +18117,155 @@ mod tests {
         assert!((HudLayout::for_viewport(1280, 720).scale - 1.0).abs() < 1e-4);
         assert!((HudLayout::for_viewport(1920, 1080).scale - 1.5).abs() < 1e-4);
         assert!((HudLayout::for_viewport(3840, 2160).scale - 3.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn hud_overlay_fingerprint_detects_state_changes_and_skips_unchanged_frames() {
+        let base = LiveHudTelemetry {
+            health: 100,
+            max_health: 100,
+            in_car: true,
+            speed_kmh: 48.0,
+            speedometer_mph: false,
+            car_gear: 2,
+            car_rpm_norm: 0.45,
+            player_pos: [12.0, 0.5, -34.0],
+            player_yaw_rad: 0.25,
+            mission_label: "FREERIDE".into(),
+            camera_mode_label: "FOLLOW",
+            weapon_label: Some("COLT 1911".into()),
+            weapon_ammo: Some((7, 28)),
+            weapon_holstered: false,
+            fps_or_tick: 100,
+            particle_tick: 100,
+            suppress_2d_world_fx: true,
+            ..LiveHudTelemetry::default()
+        };
+        let vp = [1280, 720];
+        let base_fp = hud_overlay_fingerprint(vp, &base, false);
+
+        // Unchanged HUD state with advancing idle tick counters must keep the
+        // exact same fingerprint so CPU rasterization & GPU upload are skipped.
+        let mut idle_next = base.clone();
+        idle_next.fps_or_tick = 101;
+        idle_next.particle_tick = 101;
+        assert_eq!(
+            hud_overlay_fingerprint(vp, &idle_next, false),
+            base_fp,
+            "idle tick progression without active animations must skip HUD rasterization"
+        );
+
+        // Health change.
+        let mut changed = base.clone();
+        changed.health = 85;
+        assert_ne!(hud_overlay_fingerprint(vp, &changed, false), base_fp);
+
+        // Speed change.
+        let mut changed = base.clone();
+        changed.speed_kmh = 52.5;
+        assert_ne!(hud_overlay_fingerprint(vp, &changed, false), base_fp);
+
+        // Pause menu open & selection change (also covers garage/gunshop modals).
+        let mut paused = base.clone();
+        paused.pause_menu = Some(PauseMenuOverlay::czech_default(0));
+        let paused_fp = hud_overlay_fingerprint(vp, &paused, false);
+        assert_ne!(paused_fp, base_fp);
+        let mut paused_sel = paused.clone();
+        paused_sel.pause_menu = Some(PauseMenuOverlay::czech_default(2));
+        assert_ne!(hud_overlay_fingerprint(vp, &paused_sel, false), paused_fp);
+
+        // Full city map open.
+        let mut map = base.clone();
+        map.full_map_open = true;
+        assert_ne!(hud_overlay_fingerprint(vp, &map, false), base_fp);
+
+        // Subtitle text change.
+        let mut sub = base.clone();
+        sub.subtitle_text = Some("Tady to máš, Tommy.".into());
+        assert_ne!(hud_overlay_fingerprint(vp, &sub, false), base_fp);
+
+        // Ammo change.
+        let mut ammo = base.clone();
+        ammo.weapon_ammo = Some((6, 28));
+        assert_ne!(hud_overlay_fingerprint(vp, &ammo, false), base_fp);
+
+        // Options menu open.
+        let mut opts = base.clone();
+        opts.options_menu = Some(PauseMenuOverlay {
+            title: "NASTAVENÍ".into(),
+            items: vec!["Hudba: 80%".into(), "Zpět".into()],
+            selected_index: 0,
+            footer_hint: "ESC".into(),
+        });
+        assert_ne!(hud_overlay_fingerprint(vp, &opts, false), base_fp);
+
+        // Viewport and asset-presence changes.
+        assert_ne!(hud_overlay_fingerprint([1920, 1080], &base, false), base_fp);
+        assert_ne!(hud_overlay_fingerprint(vp, &base, true), base_fp);
+
+        // Active animation phase (police siren flip / rain particle_tick) updates fingerprint.
+        let mut wanted = base.clone();
+        wanted.police_alert = PoliceAlertKind::Wanted;
+        wanted.fps_or_tick = 0;
+        let wanted_a = hud_overlay_fingerprint(vp, &wanted, false);
+        wanted.fps_or_tick = 12;
+        let wanted_b = hud_overlay_fingerprint(vp, &wanted, false);
+        assert_ne!(
+            wanted_a, wanted_b,
+            "active police siren flip must invalidate HUD"
+        );
+
+        let mut rainy = base.clone();
+        rainy.rain_intensity = 0.6;
+        rainy.particle_tick = 10;
+        let rain_a = hud_overlay_fingerprint(vp, &rainy, false);
+        rainy.particle_tick = 11;
+        let rain_b = hud_overlay_fingerprint(vp, &rainy, false);
+        assert_ne!(
+            rain_a, rain_b,
+            "active rain streak tick must invalidate HUD"
+        );
+    }
+
+    #[test]
+    fn build_hud_overlay_texture_with_assets_into_reuses_capacity_without_reallocating() {
+        let mut scratch = Vec::new();
+        let mut first_tel = LiveHudTelemetry {
+            health: 100,
+            in_car: true,
+            speed_kmh: 40.0,
+            subtitle_text: Some("První věta".into()),
+            ..LiveHudTelemetry::default()
+        };
+
+        let dims_1 =
+            build_hud_overlay_texture_with_assets_into(320, 180, &first_tel, None, &mut scratch);
+        assert_eq!(dims_1, [320, 180]);
+        assert_eq!(scratch.len(), 320 * 180 * 4);
+        let initial_ptr = scratch.as_ptr();
+        let initial_cap = scratch.capacity();
+        let expected_1 = build_hud_overlay_texture_with_assets(320, 180, &first_tel, None);
+        assert_eq!(scratch, expected_1.rgba);
+
+        // Second call with different HUD state (subtitle removed, health lowered)
+        // must reuse the exact same allocation AND fully clear previous pixels.
+        first_tel.health = 50;
+        first_tel.subtitle_text = None;
+        let dims_2 =
+            build_hud_overlay_texture_with_assets_into(320, 180, &first_tel, None, &mut scratch);
+        assert_eq!(dims_2, [320, 180]);
+        assert_eq!(scratch.as_ptr(), initial_ptr);
+        assert_eq!(scratch.capacity(), initial_cap);
+        let expected_2 = build_hud_overlay_texture_with_assets(320, 180, &first_tel, None);
+        assert_eq!(scratch, expected_2.rgba);
+        assert_ne!(expected_1.rgba, expected_2.rgba);
+
+        // Smaller viewport also reuses existing capacity with zero reallocation.
+        let dims_3 =
+            build_hud_overlay_texture_with_assets_into(160, 120, &first_tel, None, &mut scratch);
+        assert_eq!(dims_3, [160, 120]);
+        assert_eq!(scratch.len(), 160 * 120 * 4);
+        assert_eq!(scratch.as_ptr(), initial_ptr);
+        assert_eq!(scratch.capacity(), initial_cap);
     }
 }

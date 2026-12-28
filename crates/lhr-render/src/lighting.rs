@@ -46,20 +46,28 @@ impl Renderer {
             .draws
             .get_mut(index)
             .ok_or("Lighting mesh index unavailable")?;
-        draw.lighting_parameters = [0., 1., 1.];
+        let default_params = [0f32, 1., 1.];
+        let params_changed =
+            bytemuck::bytes_of(&draw.lighting_parameters) != bytemuck::bytes_of(&default_params);
+        let atlas_changed = !Arc::ptr_eq(&draw.lighting_material, &draw.material)
+            || draw.lighting_atlas_source.strong_count() != 0;
+        draw.lighting_parameters = default_params;
         draw.lighting_material = Arc::clone(&draw.material);
+        draw.lighting_atlas_source = Weak::new();
         self.lighting_materials
             .borrow_mut()
             .retain(|_, entry| entry.source.strong_count() != 0);
-        self.queue.write_buffer(
-            &draw.parameters_buffer,
-            0,
-            bytemuck::cast_slice(&parameters(
-                draw.policy,
-                draw.lighting_parameters,
-                draw.reflection_parameters,
-            )),
-        );
+        if params_changed || atlas_changed {
+            self.queue.write_buffer(
+                &draw.parameters_buffer,
+                0,
+                bytemuck::cast_slice(&parameters(
+                    draw.policy,
+                    draw.lighting_parameters,
+                    draw.reflection_parameters,
+                )),
+            );
+        }
         Ok(())
     }
     pub fn set_mesh_lighting(
@@ -98,7 +106,8 @@ impl Renderer {
                 (2., if modulate_2x { 2. } else { 1. }, 1.)
             }
         };
-        let atlas = match lighting.mode {
+        let next_params = [mode, factor, base];
+        let validated_atlas = match lighting.mode {
             LightingMode::LightMap { .. } => {
                 let source = lighting
                     .atlas
@@ -112,84 +121,19 @@ impl Renderer {
                 {
                     return Err("Saved lightmap atlas extent is invalid".into());
                 }
-                let key = (Arc::as_ptr(source) as usize, false);
-                let mut cache = self.lighting_materials.borrow_mut();
-                cache.retain(|_, entry| entry.source.strong_count() != 0);
-                if let Some(entry) = cache.get(&key) {
-                    Arc::clone(&entry.material)
-                } else {
-                    let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                        label: Some("Saved lightmap linear RGB atlas"),
-                        size: wgpu::Extent3d {
-                            width: source.width,
-                            height: source.height,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                        view_formats: &[],
-                    });
-                    self.queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &texture,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        &source.rgba,
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(source.width * 4),
-                            rows_per_image: Some(source.height),
-                        },
-                        texture.size(),
-                    );
-                    self.lighting_uploads.atlas_uploads =
-                        self.lighting_uploads.atlas_uploads.saturating_add(1);
-                    let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
-                        mag_filter: wgpu::FilterMode::Linear,
-                        min_filter: wgpu::FilterMode::Linear,
-                        ..Default::default()
-                    });
-                    let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("Saved lightmap atlas"),
-                        layout: &self.texture_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(
-                                    &texture.create_view(&Default::default()),
-                                ),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::Sampler(&sampler),
-                            },
-                        ],
-                    });
-                    let material = Arc::new(GpuMaterial {
-                        texture,
-                        group,
-                        repeat: [false; 2],
-                    });
-                    cache.insert(
-                        key,
-                        CachedMaterial {
-                            source: Arc::downgrade(source),
-                            material: Arc::clone(&material),
-                        },
-                    );
-                    material
-                }
+                Some(source)
             }
-            LightingMode::VertexColors { .. } => Arc::clone(&draw.material),
+            LightingMode::VertexColors { .. } => None,
         };
-        let draw = &mut self.draws[index];
-        // The draw owns a topology-sized COPY_DST buffer. Compare bytes, so
-        // signed zero changes are not hidden by floating-point equality.
+        let params_unchanged =
+            bytemuck::bytes_of(&draw.lighting_parameters) == bytemuck::bytes_of(&next_params);
+        let atlas_unchanged = match validated_atlas {
+            Some(source) => {
+                draw.lighting_atlas_source.strong_count() > 0
+                    && std::ptr::eq(draw.lighting_atlas_source.as_ptr(), Arc::as_ptr(source))
+            }
+            None => Arc::ptr_eq(&draw.lighting_material, &draw.material),
+        };
         let vertices = || {
             lighting
                 .uv2
@@ -197,12 +141,103 @@ impl Renderer {
                 .zip(&lighting.colors)
                 .map(|(uv, c)| [uv[0], uv[1], c[0], c[1], c[2], c[3]])
         };
-        if draw
+        // Fast path: when lighting parameters, atlas pointer, and per-vertex bytes are
+        // identical to the previous frame, skip GPU buffer writes and cache sweeps entirely.
+        let vertices_changed = draw
             .lighting_vertices
             .iter()
             .zip(vertices())
-            .any(|(old, new)| bytemuck::bytes_of(old) != bytemuck::bytes_of(&new))
-        {
+            .any(|(old, new)| bytemuck::bytes_of(old) != bytemuck::bytes_of(&new));
+        if params_unchanged && atlas_unchanged && !vertices_changed {
+            return Ok(());
+        }
+        let next_atlas = if atlas_unchanged {
+            None
+        } else {
+            Some(match validated_atlas {
+                Some(source) => {
+                    let key = (Arc::as_ptr(source) as usize, false);
+                    let mut cache = self.lighting_materials.borrow_mut();
+                    cache.retain(|_, entry| entry.source.strong_count() != 0);
+                    let material = if let Some(entry) = cache.get(&key) {
+                        Arc::clone(&entry.material)
+                    } else {
+                        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                            label: Some("Saved lightmap linear RGB atlas"),
+                            size: wgpu::Extent3d {
+                                width: source.width,
+                                height: source.height,
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: wgpu::TextureFormat::Rgba8Unorm,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                                | wgpu::TextureUsages::COPY_DST,
+                            view_formats: &[],
+                        });
+                        self.queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &texture,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            &source.rgba,
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(source.width * 4),
+                                rows_per_image: Some(source.height),
+                            },
+                            texture.size(),
+                        );
+                        self.lighting_uploads.atlas_uploads =
+                            self.lighting_uploads.atlas_uploads.saturating_add(1);
+                        let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
+                            mag_filter: wgpu::FilterMode::Linear,
+                            min_filter: wgpu::FilterMode::Linear,
+                            ..Default::default()
+                        });
+                        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("Saved lightmap atlas"),
+                            layout: &self.texture_layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        &texture.create_view(&Default::default()),
+                                    ),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::Sampler(&sampler),
+                                },
+                            ],
+                        });
+                        let material = Arc::new(GpuMaterial {
+                            texture,
+                            group,
+                            repeat: [false; 2],
+                        });
+                        cache.insert(
+                            key,
+                            CachedMaterial {
+                                source: Arc::downgrade(source),
+                                material: Arc::clone(&material),
+                            },
+                        );
+                        material
+                    };
+                    (material, Arc::downgrade(source))
+                }
+                None => (Arc::clone(&draw.material), Weak::new()),
+            })
+        };
+        let draw = &mut self.draws[index];
+        // The draw owns a topology-sized COPY_DST buffer. Compare bytes, so
+        // signed zero changes are not hidden by floating-point equality.
+        if vertices_changed {
             for (old, new) in draw.lighting_vertices.iter_mut().zip(vertices()) {
                 *old = new;
             }
@@ -214,20 +249,25 @@ impl Renderer {
             self.lighting_uploads.vertex_uploads =
                 self.lighting_uploads.vertex_uploads.saturating_add(1);
         }
-        draw.lighting_material = atlas;
-        draw.lighting_parameters = [mode, factor, base];
-        self.queue.write_buffer(
-            &draw.parameters_buffer,
-            0,
-            bytemuck::cast_slice(&parameters(
-                draw.policy,
-                draw.lighting_parameters,
-                draw.reflection_parameters,
-            )),
-        );
-        self.lighting_materials
-            .borrow_mut()
-            .retain(|_, entry| entry.source.strong_count() != 0);
+        if let Some((atlas, source_weak)) = next_atlas {
+            draw.lighting_material = atlas;
+            draw.lighting_atlas_source = source_weak;
+            self.lighting_materials
+                .borrow_mut()
+                .retain(|_, entry| entry.source.strong_count() != 0);
+        }
+        if !params_unchanged {
+            draw.lighting_parameters = next_params;
+            self.queue.write_buffer(
+                &draw.parameters_buffer,
+                0,
+                bytemuck::cast_slice(&parameters(
+                    draw.policy,
+                    draw.lighting_parameters,
+                    draw.reflection_parameters,
+                )),
+            );
+        }
         Ok(())
     }
 }

@@ -23,6 +23,10 @@ pub struct CarInspectionScene {
     /// Canonical frame identity for each materialized GPU draw.
     pub draw_frames: Vec<FrameKey>,
     pub lighting: Vec<Option<lhr_render::MeshLighting>>,
+    /// Per-draw world-space smooth vertex normals (`[nx, ny, -nz]` in GPU presentation space)
+    /// parallel to `scene.meshes`. `None` for meshes without source vertex normals (e.g. baked
+    /// lightmaps or mirror quads).
+    pub draw_normals: Vec<Option<Vec<[f32; 3]>>>,
     /// Per-draw Fresnel environment reflection `(strength, rgb_tint)` parallel to `scene.meshes`.
     pub reflections: Vec<(f32, [f32; 3])>,
     /// Detected elevation (`Y` in PC/RH world space) of horizontal water surfaces in this snapshot.
@@ -535,6 +539,7 @@ fn snapshot_arena_tree_inner(
             scene: Scene { meshes: Vec::new() },
             draw_frames: Vec::new(),
             lighting: Vec::new(),
+            draw_normals: Vec::new(),
             reflections: Vec::new(),
             detected_water_plane_y: None,
             visited_frames: seen.len(),
@@ -549,6 +554,7 @@ fn snapshot_arena_tree_inner(
     let mut meshes = Vec::new();
     let mut draw_frames = Vec::new();
     let mut lighting = Vec::new();
+    let mut draw_normals = Vec::new();
     let mut reflections = Vec::new();
     let mut water_plane_ys = Vec::new();
     let mut atlas_textures = BTreeMap::<(usize, u64), Arc<Texture>>::new();
@@ -567,7 +573,25 @@ fn snapshot_arena_tree_inner(
         billboard_colors,
     ) in &frames
     {
-        let material_accesses = {
+        // Render's per-group state uses the current live visual, even
+        // when the face-group material is null.
+        let visual_z_bias =
+            arena.state(*frame).map_err(|e| e.to_string())?.visual_flags & 0x100 != 0;
+        let frame_is_water = arena
+            .frame_name_or_empty(*frame)
+            .ok()
+            .is_some_and(is_water_name_bytes);
+        let (
+            material_accesses,
+            billboard,
+            lit,
+            vertex_count,
+            object_vertex_alpha,
+            mut managed_colors,
+            mut managed_uv2,
+            mut mesh_vertices,
+            mut mesh_normals,
+        ) = {
             let permissive = arena.permissive_original_data();
             let resources = arena
                 .loaded_visual_resources()
@@ -589,34 +613,21 @@ fn snapshot_arena_tree_inner(
                     ));
                 }
             };
-            view.groups
+            let material_accesses = view
+                .groups
                 .iter()
                 .map(|group| {
                     group
                         .material_key
                         .filter(|_| group.material.is_some_and(|m| m.flags & 0x40000 != 0))
                 })
-                .collect::<Vec<_>>()
-        };
-        for (group_number, material_key) in material_accesses.into_iter().enumerate() {
-            if let Some(key) = material_key {
-                arena.access_material_texture(key).map_err(|e| {
-                    format!("Live material GetTexture frame {frame:?} group {group_number}: {e:?}")
-                })?;
+                .collect::<Vec<_>>();
+            if material_accesses.is_empty() {
+                continue;
             }
-            let resources = arena
-                .loaded_visual_resources()
-                .ok_or("Car CPU resource owner unavailable")?;
-            let view = resources
-                .inspection_mesh_at_lod_for_group(
-                    *object,
-                    *lod_index,
-                    CAR_INSPECTION_MAX_DRAWS,
-                    group_number,
-                )
-                .map_err(|e| format!("Live material geometry frame {frame:?}: {e:?}"))?
-                .ok_or("Live selected geometry disappeared")?;
             let billboard = view.visual_type == crate::i3d_object::ObjectVisualType::Billboard;
+            let lit = view.visual_type == crate::i3d_object::ObjectVisualType::LitUnconstructed;
+            let vertex_count = view.vertex_count as usize;
             let pose = if matches!(
                 view.visual_type,
                 crate::i3d_object::ObjectVisualType::Singlemesh
@@ -625,7 +636,7 @@ fn snapshot_arena_tree_inner(
                 let pose = arena
                     .owned_singlemesh_selected_vertices(*frame, *lod_index)
                     .map_err(|e| format!("Selected singlemesh pose frame {frame:?}: {e:?}"))?;
-                if pose.len() != view.vertex_count as usize {
+                if pose.len() != vertex_count {
                     return Err(format!(
                         "Selected singlemesh pose/geometry extent frame {frame:?}"
                     ));
@@ -641,16 +652,13 @@ fn snapshot_arena_tree_inner(
                     .map_err(|e| {
                         format!("Selected morph render positions frame {frame:?}: {e:?}")
                     })?;
-                if positions.len() != view.vertex_count as usize {
+                if positions.len() != vertex_count {
                     return Err("Selected morph render position extent unavailable".into());
                 }
                 Some(positions)
             } else {
                 None
             };
-            let saved = resources
-                .saved_lit_lod(*object, *lod_index)
-                .map_err(|e| format!("Saved lighting view: {e:?}"))?;
             let managed_colors = view
                 .color_byte_offset
                 .map(|offset| {
@@ -680,9 +688,7 @@ fn snapshot_arena_tree_inner(
                         .collect::<Result<Vec<_>, String>>()
                 })
                 .transpose()?;
-            let object_vertex_alpha = if !billboard
-                && view.visual_type != crate::i3d_object::ObjectVisualType::LitUnconstructed
-            {
+            let object_vertex_alpha = if !billboard && !lit {
                 Some(crate::presentation_material::packed_object_vertex_alpha(
                     view.groups.first().and_then(|group| group.material),
                     *fade,
@@ -690,11 +696,116 @@ fn snapshot_arena_tree_inner(
             } else {
                 None
             };
+            if !view.uv_offset.into_iter().all(f32::is_finite) {
+                return Err("Car material or UV offset is nonfinite".into());
+            }
+            let has_source_normals = pose.is_some()
+                || (!lit
+                    && view.color_byte_offset.is_none()
+                    && view.lightmap_uv_byte_offset.is_none()
+                    && view.vertex_stride >= 32
+                    && view.uv_byte_offset >= 24);
+            let normal_matrix = has_source_normals.then(|| compute_world_normal_matrix(world));
+            let mut vertices = Vec::new();
+            vertices
+                .try_reserve_exact(vertex_count)
+                .map_err(|_| "Car vertex allocation unavailable")?;
+            let mut normals = if has_source_normals {
+                let mut n = Vec::new();
+                n.try_reserve_exact(vertex_count)
+                    .map_err(|_| "Car vertex normal allocation unavailable")?;
+                Some(n)
+            } else {
+                None
+            };
+            for (index, vertex) in view
+                .vertex_bytes
+                .chunks_exact(view.vertex_stride)
+                .enumerate()
+            {
+                let point = if let Some(positions) = &morph_positions {
+                    positions
+                        .position(index)
+                        .map_err(|e| format!("Morph draw position: {e:?}"))?
+                } else if let Some(pose) = pose {
+                    let point = pose[index].position;
+                    if !point.into_iter().all(f32::is_finite) {
+                        return Err("Nonfinite live singlemesh pose".into());
+                    }
+                    point
+                } else {
+                    [word(vertex, 0)?, word(vertex, 4)?, word(vertex, 8)?]
+                };
+                let [x, y, z] = world
+                    .try_transform_point(point)
+                    .map_err(|_| "Car world transform outside verified arithmetic domain")?;
+                let uv = [
+                    word(vertex, view.uv_byte_offset)? + view.uv_offset[0],
+                    word(vertex, view.uv_byte_offset + 4)? + view.uv_offset[1],
+                ];
+                if !uv.into_iter().all(f32::is_finite) {
+                    return Err("Car UV transform overflow".into());
+                }
+                vertices.push(Vertex {
+                    position: [x, y, -z],
+                    uv,
+                });
+                if let (Some(normals_out), Some(nmat)) = (normals.as_mut(), normal_matrix.as_ref())
+                {
+                    let local_normal = if let Some(pose) = pose {
+                        pose[index].normal
+                    } else {
+                        match (
+                            read_normal_word(vertex, 12),
+                            read_normal_word(vertex, 16),
+                            read_normal_word(vertex, 20),
+                        ) {
+                            (Some(nx), Some(ny), Some(nz)) => [nx, ny, nz],
+                            _ => [0.0, 1.0, 0.0],
+                        }
+                    };
+                    normals_out.push(transform_normal_to_gpu(nmat, local_normal));
+                }
+            }
+            (
+                material_accesses,
+                billboard,
+                lit,
+                vertex_count,
+                object_vertex_alpha,
+                managed_colors,
+                managed_uv2,
+                Some(vertices),
+                normals,
+            )
+        };
+        let group_count = material_accesses.len();
+        for (group_number, material_key) in material_accesses.into_iter().enumerate() {
+            let is_last_group = group_number + 1 == group_count;
+            if let Some(key) = material_key {
+                arena.access_material_texture(key).map_err(|e| {
+                    format!("Live material GetTexture frame {frame:?} group {group_number}: {e:?}")
+                })?;
+            }
+            let resources = arena
+                .loaded_visual_resources()
+                .ok_or("Car CPU resource owner unavailable")?;
+            let view = resources
+                .inspection_mesh_at_lod_for_group(
+                    *object,
+                    *lod_index,
+                    CAR_INSPECTION_MAX_DRAWS,
+                    group_number,
+                )
+                .map_err(|e| format!("Live material geometry frame {frame:?}: {e:?}"))?
+                .ok_or("Live selected geometry disappeared")?;
+            let saved = resources
+                .saved_lit_lod(*object, *lod_index)
+                .map_err(|e| format!("Saved lighting view: {e:?}"))?;
             let group = &view.groups[group_number];
             if meshes.len() >= CAR_INSPECTION_MAX_DRAWS {
                 return Err("Car inspection exceeds its draw budget".into());
             }
-            let vertex_count = view.vertex_count as usize;
             let index_count = group.index_bytes.len() / 2;
             charge(
                 &mut bytes,
@@ -703,7 +814,6 @@ fn snapshot_arena_tree_inner(
                     .and_then(|n| index_count.checked_mul(4).and_then(|i| n.checked_add(i)))
                     .ok_or("Car geometry size overflow")?,
             )?;
-            let lit = view.visual_type == crate::i3d_object::ObjectVisualType::LitUnconstructed;
             let material = group.material;
             let flags = material.map_or(0, |m| m.flags);
             let has_texture = flags & 0x40000 != 0 && group.texture.is_some();
@@ -771,10 +881,6 @@ fn snapshot_arena_tree_inner(
                     visual_z_bias: false,
                 }
             };
-            // Render's per-group state uses the current live visual, even
-            // when the face-group material is null.
-            let visual_z_bias =
-                arena.state(*frame).map_err(|e| e.to_string())?.visual_flags & 0x100 != 0;
             match &mut policy {
                 lhr_render::RenderMaterial::Original(material) => {
                     material.visual_z_bias = visual_z_bias
@@ -835,49 +941,25 @@ fn snapshot_arena_tree_inner(
             {
                 omitted += 1;
             }
-            if material.is_some_and(|m| !m.diffuse.into_iter().all(f32::is_finite))
-                || !view.uv_offset.into_iter().all(f32::is_finite)
-            {
+            if material.is_some_and(|m| !m.diffuse.into_iter().all(f32::is_finite)) {
                 return Err("Car material or UV offset is nonfinite".into());
             }
             let texture = image.admit(&mut bytes)?;
-            let mut vertices = Vec::new();
-            vertices
-                .try_reserve_exact(vertex_count)
-                .map_err(|_| "Car vertex allocation unavailable")?;
-            for (index, vertex) in view
-                .vertex_bytes
-                .chunks_exact(view.vertex_stride)
-                .enumerate()
-            {
-                let point = if let Some(positions) = &morph_positions {
-                    positions
-                        .position(index)
-                        .map_err(|e| format!("Morph draw position: {e:?}"))?
-                } else if let Some(pose) = pose {
-                    let point = pose[index].position;
-                    if !point.into_iter().all(f32::is_finite) {
-                        return Err("Nonfinite live singlemesh pose".into());
-                    }
-                    point
-                } else {
-                    [word(vertex, 0)?, word(vertex, 4)?, word(vertex, 8)?]
-                };
-                let [x, y, z] = world
-                    .try_transform_point(point)
-                    .map_err(|_| "Car world transform outside verified arithmetic domain")?;
-                let uv = [
-                    word(vertex, view.uv_byte_offset)? + view.uv_offset[0],
-                    word(vertex, view.uv_byte_offset + 4)? + view.uv_offset[1],
-                ];
-                if !uv.into_iter().all(f32::is_finite) {
-                    return Err("Car UV transform overflow".into());
-                }
-                vertices.push(Vertex {
-                    position: [x, y, -z],
-                    uv,
-                });
-            }
+            let vertices = if is_last_group {
+                mesh_vertices
+                    .take()
+                    .ok_or("Car vertex storage already consumed")?
+            } else {
+                mesh_vertices
+                    .as_ref()
+                    .ok_or("Car vertex storage unavailable")?
+                    .clone()
+            };
+            let normals = if is_last_group {
+                mesh_normals.take()
+            } else {
+                mesh_normals.clone()
+            };
             let mut indices = Vec::new();
             indices
                 .try_reserve_exact(index_count)
@@ -979,14 +1061,24 @@ fn snapshot_arena_tree_inner(
                             texture
                         };
                         Some(lhr_render::MeshLighting {
-                            uv2: managed_uv2
-                                .as_ref()
-                                .ok_or("Managed atlas UV unavailable")?
-                                .clone(),
-                            colors: managed_colors
-                                .as_ref()
-                                .ok_or("Managed lightmap diffuse unavailable")?
-                                .clone(),
+                            uv2: if is_last_group {
+                                managed_uv2.take().ok_or("Managed atlas UV unavailable")?
+                            } else {
+                                managed_uv2
+                                    .as_ref()
+                                    .ok_or("Managed atlas UV unavailable")?
+                                    .clone()
+                            },
+                            colors: if is_last_group {
+                                managed_colors
+                                    .take()
+                                    .ok_or("Managed lightmap diffuse unavailable")?
+                            } else {
+                                managed_colors
+                                    .as_ref()
+                                    .ok_or("Managed lightmap diffuse unavailable")?
+                                    .clone()
+                            },
                             atlas: Some(texture),
                             mode: lhr_render::LightingMode::LightMap {
                                 base_texture: has_texture,
@@ -1010,22 +1102,24 @@ fn snapshot_arena_tree_inner(
                         )?;
                         Some(lhr_render::MeshLighting {
                             uv2: vec![[0.; 2]; vertices.len()],
-                            colors: managed_colors
-                                .as_ref()
-                                .ok_or("Managed saved vertex diffuse unavailable")?
-                                .clone(),
+                            colors: if is_last_group {
+                                managed_colors
+                                    .take()
+                                    .ok_or("Managed saved vertex diffuse unavailable")?
+                            } else {
+                                managed_colors
+                                    .as_ref()
+                                    .ok_or("Managed saved vertex diffuse unavailable")?
+                                    .clone()
+                            },
                             atlas: None,
                             mode: lhr_render::LightingMode::VertexColors { modulate_2x: true },
                         })
                     }
                 }
             };
-            let is_water_surface = {
-                let frame_is_water = arena
-                    .frame_name_or_empty(*frame)
-                    .ok()
-                    .is_some_and(is_water_name_bytes);
-                let tex_is_water = resources
+            let is_water_surface = frame_is_water
+                || resources
                     .source_materials(*object)
                     .ok()
                     .and_then(|mats| {
@@ -1033,8 +1127,6 @@ fn snapshot_arena_tree_inner(
                             .or_else(|| (mats.len() == 1).then(|| &mats[0]))
                     })
                     .is_some_and(|m| is_water_name_bytes(m.texture.as_bytes()));
-                frame_is_water || tex_is_water
-            };
             let reflection = if is_water_surface {
                 collect_horizontal_water_ys(&vertices, &indices, &mut water_plane_ys);
                 (0.72, [0.78, 0.88, 0.94])
@@ -1054,6 +1146,7 @@ fn snapshot_arena_tree_inner(
                 }
             };
             lighting.push(saved_lighting);
+            draw_normals.push(normals);
             reflections.push(reflection);
             draw_frames.push(*frame);
             meshes.push(Mesh {
@@ -1162,6 +1255,7 @@ fn snapshot_arena_tree_inner(
             sort_center: center,
         });
         lighting.push(None);
+        draw_normals.push(None);
         reflections.push((0.88, sanitized_rgb));
         draw_frames.push(frame);
         meshes.push(Mesh {
@@ -1177,6 +1271,7 @@ fn snapshot_arena_tree_inner(
         scene: Scene { meshes },
         draw_frames,
         lighting,
+        draw_normals,
         reflections,
         detected_water_plane_y: median_water_plane_y(&mut water_plane_ys),
         visited_frames: seen.len(),
@@ -1188,16 +1283,89 @@ fn snapshot_arena_tree_inner(
     })
 }
 
-fn is_water_name_bytes(raw: &[u8]) -> bool {
-    let trimmed = raw.split(|&b| b == 0).next().unwrap_or(raw);
-    let Ok(name) = std::str::from_utf8(trimmed) else {
-        return false;
+fn read_normal_word(bytes: &[u8], offset: usize) -> Option<f32> {
+    let slice = bytes.get(offset..offset.checked_add(4)?)?;
+    let value = f32::from_bits(u32::from_le_bytes(slice.try_into().ok()?));
+    value.is_finite().then_some(value)
+}
+
+fn compute_world_normal_matrix(world: &crate::native_transform::SMatrix) -> glam::Mat3 {
+    // SMatrix uses row-vector multiplication (`p_world = p_local * M`), so the
+    // equivalent column-vector linear transform `A` has columns equal to the
+    // upper-left 3x3 rows of `SMatrix`. Normals transform by `(A^-1)^T`.
+    let e = &world.elements;
+    let a = glam::Mat3::from_cols(
+        glam::Vec3::new(e[0], e[1], e[2]),
+        glam::Vec3::new(e[4], e[5], e[6]),
+        glam::Vec3::new(e[8], e[9], e[10]),
+    );
+    let det = a.determinant();
+    if det.is_finite() && det.abs() > 1e-12 {
+        let inv_t = a.inverse().transpose();
+        if inv_t.is_finite() {
+            return inv_t;
+        }
+    }
+    let norm_col = |v: glam::Vec3, fallback: glam::Vec3| {
+        if v.is_finite() {
+            v.try_normalize().unwrap_or(fallback)
+        } else {
+            fallback
+        }
     };
-    let lower = name.to_ascii_lowercase();
-    lower.contains("voda")
-        || lower.contains("water")
-        || lower.contains("reka")
-        || lower.contains("river")
+    glam::Mat3::from_cols(
+        norm_col(a.x_axis, glam::Vec3::X),
+        norm_col(a.y_axis, glam::Vec3::Y),
+        norm_col(a.z_axis, glam::Vec3::Z),
+    )
+}
+
+fn transform_normal_to_gpu(normal_matrix: &glam::Mat3, local_normal: [f32; 3]) -> [f32; 3] {
+    if !local_normal.into_iter().all(f32::is_finite) {
+        return [0.0, 1.0, 0.0];
+    }
+    let world_pc = *normal_matrix * glam::Vec3::from_array(local_normal);
+    if !world_pc.is_finite() {
+        return [0.0, 1.0, 0.0];
+    }
+    let len_sq = world_pc.length_squared();
+    if !len_sq.is_finite() || len_sq <= 1e-12 {
+        return [0.0, 1.0, 0.0];
+    }
+    let unit = world_pc / len_sq.sqrt();
+    if !unit.is_finite() {
+        return [0.0, 1.0, 0.0];
+    }
+    let sanitize_zero = |v: f32| if v == 0.0 { 0.0 } else { v };
+    // Reflect Z from PC source space into GPU presentation space ([x, y, -z]).
+    [
+        sanitize_zero(unit.x),
+        sanitize_zero(unit.y),
+        sanitize_zero(-unit.z),
+    ]
+}
+
+fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn is_water_name_bytes(raw: &[u8]) -> bool {
+    let trimmed = match raw.iter().position(|&b| b == 0) {
+        Some(end) => &raw[..end],
+        None => raw,
+    };
+    if trimmed.len() < 4 {
+        return false;
+    }
+    contains_ascii_case_insensitive(trimmed, b"voda")
+        || contains_ascii_case_insensitive(trimmed, b"water")
+        || contains_ascii_case_insensitive(trimmed, b"reka")
+        || contains_ascii_case_insensitive(trimmed, b"river")
 }
 
 fn collect_horizontal_water_ys(vertices: &[Vertex], indices: &[u32], out_ys: &mut Vec<f32>) {
@@ -2420,6 +2588,96 @@ mod tests {
         arena.close(dry_model).unwrap();
 
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn is_water_name_bytes_matches_ascii_case_variants_without_allocation() {
+        for water in [
+            b"voda".as_slice(),
+            b"VODA",
+            b"VoDa",
+            b"p_voda_hladina.bmp",
+            b"water",
+            b"WATER",
+            b"WaTeR_01",
+            b"reka",
+            b"REKA_SURFACE",
+            b"ReKa",
+            b"river",
+            b"RIVER",
+            b"RiVeR_bank.tga",
+            b"VODA\0asphalt",
+            b"\xf8eka_voda.bmp",
+        ] {
+            assert!(
+                is_water_name_bytes(water),
+                "expected water match for {:?}",
+                String::from_utf8_lossy(water)
+            );
+        }
+        for dry in [
+            b"".as_slice(),
+            b"vod",
+            b"wat",
+            b"asphalt_road",
+            b"vodka.bmp",
+            b"car_body",
+            b"asphalt\0voda",
+            b"\0water",
+        ] {
+            assert!(
+                !is_water_name_bytes(dry),
+                "expected non-water for {:?}",
+                String::from_utf8_lossy(dry)
+            );
+        }
+    }
+
+    #[test]
+    fn world_normal_transform_handles_rotation_nonuniform_scale_and_degenerate_fallback() {
+        // 1. Identity reflects Z into GPU presentation space.
+        let id = compute_world_normal_matrix(&crate::native_transform::SMatrix::identity());
+        assert_eq!(
+            transform_normal_to_gpu(&id, [0.0, 1.0, 0.0]),
+            [0.0, 1.0, 0.0]
+        );
+        assert_eq!(
+            transform_normal_to_gpu(&id, [0.0, 0.0, 1.0]),
+            [0.0, 0.0, -1.0]
+        );
+
+        // 2. Non-uniform scale (2, 1, 1) transforms normals via inverse-transpose (0.5, 1, 1).
+        let mut scaled = crate::native_transform::SMatrix::identity();
+        scaled.elements[0] = 2.0;
+        let scaled_nmat = compute_world_normal_matrix(&scaled);
+        let transformed = transform_normal_to_gpu(&scaled_nmat, [1.0, 1.0, 0.0]);
+        let expected_len = (0.25_f32 + 1.0_f32).sqrt();
+        assert!((transformed[0] - 0.5 / expected_len).abs() < 1e-5);
+        assert!((transformed[1] - 1.0 / expected_len).abs() < 1e-5);
+        assert_eq!(transformed[2], 0.0);
+
+        // 3. Negative X scale (mirror) preserves outward normal sign.
+        let mut mirrored = crate::native_transform::SMatrix::identity();
+        mirrored.elements[0] = -1.0;
+        let mirrored_nmat = compute_world_normal_matrix(&mirrored);
+        assert_eq!(
+            transform_normal_to_gpu(&mirrored_nmat, [1.0, 0.0, 0.0]),
+            [-1.0, 0.0, 0.0]
+        );
+
+        // 4. Degenerate / non-finite normals safely fall back to [0.0, 1.0, 0.0].
+        assert_eq!(
+            transform_normal_to_gpu(&id, [0.0, 0.0, 0.0]),
+            [0.0, 1.0, 0.0]
+        );
+        assert_eq!(
+            transform_normal_to_gpu(&id, [f32::NAN, 0.0, 1.0]),
+            [0.0, 1.0, 0.0]
+        );
+        assert_eq!(
+            transform_normal_to_gpu(&id, [f32::INFINITY, 0.0, 0.0]),
+            [0.0, 1.0, 0.0]
+        );
     }
 }
 

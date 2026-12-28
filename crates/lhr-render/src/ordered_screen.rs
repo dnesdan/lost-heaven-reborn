@@ -105,6 +105,8 @@ pub(super) fn raw_texture_group(
     let view = texture.create_view(&wgpu::TextureViewDescriptor {
         label: Some("Ordered screen raw UNORM view"),
         format: Some(texture.format().remove_srgb_suffix()),
+        base_mip_level: 0,
+        mip_level_count: Some(1),
         ..Default::default()
     });
     let filter = if linear {
@@ -195,6 +197,7 @@ impl OrderedScreenBatch<'_> {
             &renderer.material_layout,
             renderer.linear,
             renderer.anisotropy_clamp,
+            false,
             std::slice::from_ref(&mesh),
             &mut renderer.materials.borrow_mut(),
         )?);

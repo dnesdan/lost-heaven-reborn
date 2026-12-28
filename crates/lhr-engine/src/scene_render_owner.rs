@@ -52,6 +52,7 @@ pub struct CanonicalSceneState {
     precision: crate::native_precision::Pc24PrecisionState,
     closed: bool,
     pub lighting: Vec<Option<lhr_render::MeshLighting>>,
+    pub draw_normals: Vec<Option<Vec<[f32; 3]>>>,
     pub reflections: Vec<(f32, [f32; 3])>,
     cleanup_failure: Option<String>,
     // Keep startup data through automatic dropping of every source field too.
@@ -133,6 +134,7 @@ pub struct CanonicalSceneSnapshot {
     pub frame: SceneRenderFrame,
     pub draw_frames: Vec<crate::frame_transform::FrameKey>,
     pub lighting: Vec<Option<lhr_render::MeshLighting>>,
+    pub draw_normals: Vec<Option<Vec<[f32; 3]>>>,
     pub reflections: Vec<(f32, [f32; 3])>,
     pub detected_water_plane_y: Option<f32>,
 }
@@ -189,6 +191,7 @@ impl CanonicalSceneOwner {
             precision: Default::default(),
             closed: false,
             lighting: Vec::new(),
+            draw_normals: Vec::new(),
             reflections: Vec::new(),
             cleanup_failure: None,
         };
@@ -458,6 +461,7 @@ impl CanonicalSceneState {
             },
         )?;
         self.lighting = std::mem::take(&mut snapshot.lighting);
+        self.draw_normals = snapshot.draw_normals.clone();
         self.reflections = snapshot.reflections.clone();
         Ok(snapshot)
     }
@@ -467,6 +471,13 @@ impl CanonicalSceneState {
                 renderer.set_mesh_lighting(i, lighting)?;
             } else {
                 renderer.clear_mesh_lighting(i)?;
+            }
+        }
+        for (i, normals) in self.draw_normals.iter().enumerate() {
+            if let Some(normals) = normals {
+                renderer.set_mesh_normals(i, normals)?;
+            } else {
+                renderer.clear_mesh_normals(i)?;
             }
         }
         for (i, &(strength, tint)) in self.reflections.iter().enumerate() {
@@ -592,6 +603,7 @@ impl CanonicalSceneState {
                     ));
                 }
                 o.lighting.clear();
+                o.draw_normals.clear();
                 o.reflections.clear();
                 o.startup_patches = None;
                 o.closed = true;
@@ -707,14 +719,16 @@ pub fn snapshot_scene_with_draw_distance(
                 )?,
             )
         };
+        let main_set: std::collections::HashSet<u32> = visible.main.iter().map(|f| f.0).collect();
+        let near_set: std::collections::HashSet<u32> = visible.near.iter().map(|f| f.0).collect();
         let mirror_frames: Vec<_> = arena
             .scene_mirrors(scene)
             .map_err(|e| e.to_string())?
             .iter()
             .copied()
             .filter(|&f| {
-                !visible.main.contains(&f)
-                    && !visible.near.contains(&f)
+                !main_set.contains(&f.0)
+                    && !near_set.contains(&f.0)
                     && arena.graph.frame_is_on(f).unwrap_or(false)
                     && match arena.get_sector(f).ok().flatten() {
                         Some(sector) => arena
@@ -724,6 +738,8 @@ pub fn snapshot_scene_with_draw_distance(
                     }
             })
             .collect();
+        let mirror_set: std::collections::HashSet<u32> =
+            mirror_frames.iter().map(|f| f.0).collect();
         let world_frames: Vec<_> = visible
             .main
             .iter()
@@ -739,46 +755,61 @@ pub fn snapshot_scene_with_draw_distance(
                 camera,
             )?;
         let detected_water_plane_y = world_snapshot.detected_water_plane_y;
-        let (scene_meshes, draw_frames, lighting, reflections, backdrop_draws, world_offset) =
-            if let Some(mut bg) = backdrop_snapshot {
-                let bg_count = bg.draw_frames.len();
-                bg.scene.meshes.append(&mut world_snapshot.scene.meshes);
-                bg.draw_frames.append(&mut world_snapshot.draw_frames);
-                bg.lighting.append(&mut world_snapshot.lighting);
-                bg.reflections.append(&mut world_snapshot.reflections);
-                (
-                    bg.scene,
-                    bg.draw_frames,
-                    bg.lighting,
-                    bg.reflections,
-                    (0..bg_count).collect::<Vec<_>>(),
-                    bg_count,
-                )
-            } else {
-                (
-                    world_snapshot.scene,
-                    world_snapshot.draw_frames,
-                    world_snapshot.lighting,
-                    world_snapshot.reflections,
-                    Vec::new(),
-                    0usize,
-                )
-            };
-        let world_indices = |members: &[crate::frame_transform::FrameKey]| -> Vec<usize> {
-            draw_frames[world_offset..]
-                .iter()
-                .enumerate()
-                .filter_map(|(i, f)| members.contains(f).then_some(world_offset + i))
-                .collect()
+        let (
+            scene_meshes,
+            draw_frames,
+            lighting,
+            draw_normals,
+            reflections,
+            backdrop_draws,
+            world_offset,
+        ) = if let Some(mut bg) = backdrop_snapshot {
+            let bg_count = bg.draw_frames.len();
+            bg.scene.meshes.append(&mut world_snapshot.scene.meshes);
+            bg.draw_frames.append(&mut world_snapshot.draw_frames);
+            bg.lighting.append(&mut world_snapshot.lighting);
+            bg.draw_normals.append(&mut world_snapshot.draw_normals);
+            bg.reflections.append(&mut world_snapshot.reflections);
+            (
+                bg.scene,
+                bg.draw_frames,
+                bg.lighting,
+                bg.draw_normals,
+                bg.reflections,
+                (0..bg_count).collect::<Vec<_>>(),
+                bg_count,
+            )
+        } else {
+            (
+                world_snapshot.scene,
+                world_snapshot.draw_frames,
+                world_snapshot.lighting,
+                world_snapshot.draw_normals,
+                world_snapshot.reflections,
+                Vec::new(),
+                0usize,
+            )
         };
-        let mut main_draws: Vec<usize> = world_indices(&visible.main);
-        if !mirror_frames.is_empty() {
-            main_draws.extend(world_indices(&mirror_frames));
+        let mut main_draws = Vec::with_capacity(visible.main.len() + mirror_frames.len());
+        let mut mirror_draws = Vec::with_capacity(mirror_frames.len());
+        let mut near_draws = Vec::with_capacity(visible.near.len());
+        for (i, f) in draw_frames[world_offset..].iter().enumerate() {
+            let draw_index = world_offset + i;
+            if main_set.contains(&f.0) {
+                main_draws.push(draw_index);
+            }
+            if !mirror_set.is_empty() && mirror_set.contains(&f.0) {
+                mirror_draws.push(draw_index);
+            }
+            if near_set.contains(&f.0) {
+                near_draws.push(draw_index);
+            }
         }
+        main_draws.extend(mirror_draws);
         let draws = ScenePassDraws {
             backdrop: backdrop_draws,
             main: main_draws,
-            near: world_indices(&visible.near),
+            near: near_draws,
         };
         let (_, frame) = camera_frame(arena, scene, viewport, draws)?;
         Ok(CanonicalSceneSnapshot {
@@ -786,6 +817,7 @@ pub fn snapshot_scene_with_draw_distance(
             frame,
             draw_frames,
             lighting,
+            draw_normals,
             reflections,
             detected_water_plane_y,
         })
@@ -830,6 +862,7 @@ mod cleanup_tests {
             precision: Default::default(),
             closed: false,
             lighting: Vec::new(),
+            draw_normals: Vec::new(),
             reflections: Vec::new(),
             cleanup_failure: None,
         };

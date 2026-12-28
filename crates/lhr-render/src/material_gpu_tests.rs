@@ -132,8 +132,9 @@ fn alpha_reference_blend_factors_queue_sorting_and_depth_are_pixels() {
         ],
     );
     approximately(pixel(&renderer), [128, 64, 63, 159]);
-    // Object-bound centers can order overlapping face groups differently from
-    // individual fragment depths. Source regular transparent draws STILL write Z.
+    // AlphaMode::Blend disables Z-write so overlapping transparent surfaces
+    // (glass, headlights, decals) blend instead of occluding one another,
+    // while still testing against the opaque depth buffer.
     replace(
         &mut renderer,
         &[
@@ -142,7 +143,16 @@ fn alpha_reference_blend_factors_queue_sorting_and_depth_are_pixels() {
             triangle(texture([0, 0, 255, 255]), 0.95, opaque(0.95)),
         ],
     );
-    approximately(pixel(&renderer), [128, 0, 127, 191]);
+    approximately(pixel(&renderer), [64, 128, 63, 159]);
+    // Opaque depth still blocks transparent fragments behind it.
+    replace(
+        &mut renderer,
+        &[
+            triangle(texture([255, 0, 0, 128]), 0.9, blend(0.9)),
+            triangle(texture([0, 0, 255, 255]), 0.5, opaque(0.5)),
+        ],
+    );
+    assert_eq!(pixel(&renderer), [0, 0, 255, 255]);
     // Material parameters must not split the immutable GPU texture cache.
     let shared = texture([255; 4]);
     let first = triangle(Arc::clone(&shared), 0.2, opaque(0.2));

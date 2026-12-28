@@ -27,6 +27,24 @@ fn flip_front_face(face: FrontFace) -> FrontFace {
     }
 }
 
+fn camera_forward_from_vp(vp: Mat4) -> Option<Vec3> {
+    // For right-handed perspective_rh * look_at_rh, row 3 xyz equals +camera_forward.
+    // Orthographic matrices have row 3 xyz == 0 and return None.
+    let fwd = Vec3::new(vp.x_axis.w, vp.y_axis.w, vp.z_axis.w);
+    if fwd.is_finite() && fwd.length_squared() > 1e-6 {
+        Some(fwd.normalize())
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShadowCastKind {
+    None,
+    Opaque,
+    Cutout,
+}
+
 #[derive(Clone, Debug)]
 pub struct SceneRenderPass {
     /// Column-major GPU matrix. The engine owns source-camera evaluation.
@@ -74,23 +92,14 @@ impl Renderer {
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let shadow_map_for_main = if self.shadow_map.enabled && !frame.main.draws.is_empty() {
-            let sun_vp = self.sun_view_projection();
-            let shadow_view = self.shadow_map_view(self.shadow_map.resolution);
-            let shadow_cam_buf =
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("Sun shadow camera uniform"),
-                        contents: bytemuck::cast_slice(&sun_vp.to_cols_array()),
-                        usage: wgpu::BufferUsages::UNIFORM,
-                    });
-            let shadow_cam_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Sun shadow camera bind group"),
-                layout: &self.shadow_camera_layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: shadow_cam_buf.as_entire_binding(),
-                }],
-            });
+            let sun_proj =
+                self.sun_view_projection(camera_forward_from_vp(frame.main.view_projection));
+            let (shadow_view, shadow_gen) = self.shadow_map_view(self.shadow_map.resolution);
+            self.queue.write_buffer(
+                &self.scene_passes.shadow_camera_buffer,
+                0,
+                bytemuck::cast_slice(&sun_proj.view_proj.to_cols_array()),
+            );
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("Sun directional shadow pass"),
@@ -106,26 +115,48 @@ impl Renderer {
                     timestamp_writes: None,
                     occlusion_query_set: None,
                 });
-                pass.set_pipeline(&self.shadow_pipeline);
-                pass.set_bind_group(0, &shadow_cam_group, &[]);
+                let mut active_kind: Option<ShadowCastKind> = None;
                 for &index in &frame.main.draws {
                     let draw = &self.draws[index];
-                    let casts_shadow = match draw.policy {
-                        RenderMaterial::Legacy | RenderMaterial::OriginalNull { .. } => true,
-                        RenderMaterial::Original(m) => {
-                            matches!(m.alpha, AlphaMode::Opaque)
-                                && matches!(m.queue, MaterialQueue::Opaque)
+                    let cast_kind = match draw.policy {
+                        RenderMaterial::Legacy | RenderMaterial::OriginalNull { .. } => {
+                            ShadowCastKind::Opaque
                         }
+                        RenderMaterial::Original(m) => match m.alpha {
+                            AlphaMode::Opaque if matches!(m.queue, MaterialQueue::Opaque) => {
+                                ShadowCastKind::Opaque
+                            }
+                            AlphaMode::ColorKey => ShadowCastKind::Cutout,
+                            _ => ShadowCastKind::None,
+                        },
                     };
-                    if !casts_shadow {
+                    if cast_kind == ShadowCastKind::None {
                         continue;
+                    }
+                    if !sun_proj.intersects_sphere(draw.bounding_sphere.get()) {
+                        continue;
+                    }
+                    if active_kind != Some(cast_kind) {
+                        match cast_kind {
+                            ShadowCastKind::Opaque => pass.set_pipeline(&self.shadow_pipeline),
+                            ShadowCastKind::Cutout => {
+                                pass.set_pipeline(&self.shadow_cutout_pipeline)
+                            }
+                            ShadowCastKind::None => unreachable!(),
+                        }
+                        pass.set_bind_group(0, &self.scene_passes.shadow_camera_group, &[]);
+                        active_kind = Some(cast_kind);
+                    }
+                    if cast_kind == ShadowCastKind::Cutout {
+                        pass.set_bind_group(1, &draw.material.group, &[]);
+                        pass.set_bind_group(2, &draw.parameters, &[]);
                     }
                     pass.set_vertex_buffer(0, draw.vertex.slice(..));
                     pass.set_index_buffer(draw.index.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..draw.count, 0, 0..1);
                 }
             }
-            Some((shadow_view, sun_vp))
+            Some((shadow_view, shadow_gen, sun_proj.view_proj))
         } else {
             None
         };
@@ -133,7 +164,8 @@ impl Renderer {
             let divisor = self.planar_reflection.scale_divisor.max(1);
             let refl_w = (width / divisor).max(1);
             let refl_h = (height / divisor).max(1);
-            let (refl_color, refl_msaa, refl_depth) = self.planar_reflection_target(refl_w, refl_h);
+            let (refl_color, refl_msaa, refl_depth, planar_gen) =
+                self.planar_reflection_target(refl_w, refl_h);
 
             let plane_y = self.planar_reflection.plane_y;
             let mirror_mat = Mat4::from_cols_array(&[
@@ -170,79 +202,29 @@ impl Renderer {
                     frame.backdrop.view_projection * backdrop_mirror,
                     &frame.backdrop.draws,
                     false,
+                    &self.scene_passes.planar_backdrop,
                 ),
                 (
                     frame.main.view_projection * mirror_mat,
                     &frame.main.draws,
                     true,
+                    &self.scene_passes.planar_main,
                 ),
             ];
             let mut refl_cull = frame.initial_cull;
-            for (pass_idx, (vp, draws, is_main)) in refl_passes.into_iter().enumerate() {
-                let cam_buf = self
-                    .device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("Planar reflection pass camera"),
-                        contents: bytemuck::cast_slice(&vp.to_cols_array()),
-                        usage: wgpu::BufferUsages::UNIFORM,
-                    });
+            for (pass_idx, (vp, draws, is_main, slot)) in refl_passes.into_iter().enumerate() {
+                self.queue.write_buffer(
+                    &slot.camera_buffer,
+                    0,
+                    bytemuck::cast_slice(&vp.to_cols_array()),
+                );
                 let mut refl_lab =
                     self.lab_uniform(refl_w, refl_h, is_main, false, Some(refl_eye), false);
                 if is_main {
                     refl_lab.planar_reflection[3] = 1.0;
                 }
-                let env_buf = self
-                    .device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("Planar reflection lab uniform"),
-                        contents: bytemuck::bytes_of(&refl_lab),
-                        usage: wgpu::BufferUsages::UNIFORM,
-                    });
-                let lights = if is_main {
-                    &self.dynamic_lights_buffer
-                } else {
-                    &self.zero_dynamic_lights_buffer
-                };
-                let refl_cam_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("Planar reflection camera group"),
-                    layout: &self.camera_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: cam_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: env_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: lights.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(
-                                &self.planar_fallback_view,
-                            ),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: wgpu::BindingResource::Sampler(
-                                &self.planar_reflection_sampler,
-                            ),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: wgpu::BindingResource::TextureView(
-                                &self.shadow_fallback_view,
-                            ),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 6,
-                            resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
-                        },
-                    ],
-                });
+                self.queue
+                    .write_buffer(&slot.lab_buffer, 0, bytemuck::bytes_of(&refl_lab));
                 let (color_view, resolve_target) = match &refl_msaa {
                     Some(msaa) => (
                         msaa,
@@ -292,7 +274,7 @@ impl Renderer {
                     1.,
                 );
                 pass.set_scissor_rect(r_left, r_top, r_right - r_left, r_bottom - r_top);
-                pass.set_bind_group(0, &refl_cam_group, &[]);
+                pass.set_bind_group(0, &slot.bind_group, &[]);
                 if !draws.is_empty() {
                     let mut ordered = draws.clone();
                     if is_main {
@@ -341,6 +323,7 @@ impl Renderer {
                                 pass.set_bind_group(2, &draw.parameters, &[]);
                                 pass.set_bind_group(3, &draw.lighting_material.group, &[]);
                                 pass.set_vertex_buffer(1, draw.lighting_vertex.slice(..));
+                                pass.set_vertex_buffer(2, draw.normal_vertex.slice(..));
                             }
                             RenderMaterial::Original(m) => {
                                 let mut key: PipelineKey = m.into();
@@ -349,6 +332,7 @@ impl Renderer {
                                 pass.set_bind_group(2, &draw.parameters, &[]);
                                 pass.set_bind_group(3, &draw.lighting_material.group, &[]);
                                 pass.set_vertex_buffer(1, draw.lighting_vertex.slice(..));
+                                pass.set_vertex_buffer(2, draw.normal_vertex.slice(..));
                             }
                         }
                         pass.set_bind_group(1, &draw.material.group, &[]);
@@ -358,77 +342,80 @@ impl Renderer {
                     }
                 }
             }
-            Some(refl_color)
+            Some((refl_color, planar_gen))
         } else {
             None
         };
 
-        // Each pass owns an immutable matrix allocation. Queue writes into one
-        // shared uniform would make all three passes observe the final matrix.
-        let cameras: Vec<_> = [&frame.backdrop, &frame.main, &frame.near]
-            .into_iter()
-            .enumerate()
-            .map(|(number, layer)| {
-                let buffer = self
-                    .device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("Canonical Scene pass camera"),
-                        contents: bytemuck::cast_slice(&layer.view_projection.to_cols_array()),
-                        usage: wgpu::BufferUsages::UNIFORM,
-                    });
-                // Backdrop geometry retains source color and ignores host
-                // lighting, fog, debug views and model transforms.
-                let use_planar = number == 1 && planar_view_for_main.is_some();
-                let mut lab_data =
-                    self.lab_uniform(width, height, number != 0, false, None, use_planar);
-                let shadow_tex_view = if number == 1 {
-                    if let Some((ref shadow_view, sun_vp)) = shadow_map_for_main {
-                        lab_data.sun_view_proj = sun_vp.to_cols_array_2d();
-                        lab_data.shadow_params = [
-                            1.0,
-                            self.shadow_map.strength,
-                            self.shadow_map.bias,
-                            1.0 / self.shadow_map.resolution as f32,
-                        ];
-                        shadow_view
-                    } else {
-                        &self.shadow_fallback_view
-                    }
-                } else {
-                    &self.shadow_fallback_view
-                };
-                let environment =
-                    self.device
-                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("Canonical Scene host preview parameters"),
-                            contents: bytemuck::bytes_of(&lab_data),
-                            usage: wgpu::BufferUsages::UNIFORM,
-                        });
-                let lights = if number == 0 {
-                    &self.zero_dynamic_lights_buffer
-                } else {
-                    &self.dynamic_lights_buffer
-                };
-                let refl_tex_view = if use_planar {
-                    planar_view_for_main.as_ref().unwrap()
-                } else {
-                    &self.planar_fallback_view
-                };
-                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("Canonical Scene pass camera"),
+        // Update each persistent pass uniform buffer independently so all three
+        // passes observe their own camera matrix and LabUniform without churn.
+        self.queue.write_buffer(
+            &self.scene_passes.backdrop.camera_buffer,
+            0,
+            bytemuck::cast_slice(&frame.backdrop.view_projection.to_cols_array()),
+        );
+        let backdrop_lab = self.lab_uniform(width, height, false, false, None, false);
+        self.queue.write_buffer(
+            &self.scene_passes.backdrop.lab_buffer,
+            0,
+            bytemuck::bytes_of(&backdrop_lab),
+        );
+
+        let use_planar = planar_view_for_main.is_some();
+        self.queue.write_buffer(
+            &self.scene_passes.main_camera_buffer,
+            0,
+            bytemuck::cast_slice(&frame.main.view_projection.to_cols_array()),
+        );
+        let mut main_lab = self.lab_uniform(width, height, true, false, None, use_planar);
+        if let Some((_, _, sun_vp)) = shadow_map_for_main {
+            main_lab.sun_view_proj = sun_vp.to_cols_array_2d();
+            main_lab.shadow_params = [
+                1.0,
+                self.shadow_map.strength,
+                self.shadow_map.bias,
+                1.0 / self.shadow_map.resolution as f32,
+            ];
+        }
+        self.queue.write_buffer(
+            &self.scene_passes.main_lab_buffer,
+            0,
+            bytemuck::bytes_of(&main_lab),
+        );
+        let desired_planar_id = planar_view_for_main.as_ref().map(|(_, gen)| *gen);
+        let desired_shadow_id = shadow_map_for_main.as_ref().map(|(_, gen, _)| *gen);
+        let main_bind_group = {
+            let mut cache = self.scene_passes.main_group_cache.borrow_mut();
+            let rebuild = match cache.as_ref() {
+                Some(entry) => {
+                    entry.planar_id != desired_planar_id || entry.shadow_id != desired_shadow_id
+                }
+                None => true,
+            };
+            if rebuild {
+                let refl_tex_view = planar_view_for_main
+                    .as_ref()
+                    .map(|(v, _)| v)
+                    .unwrap_or(&self.planar_fallback_view);
+                let shadow_tex_view = shadow_map_for_main
+                    .as_ref()
+                    .map(|(v, _, _)| v)
+                    .unwrap_or(&self.shadow_fallback_view);
+                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Canonical Scene main pass camera"),
                     layout: &self.camera_layout,
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
-                            resource: buffer.as_entire_binding(),
+                            resource: self.scene_passes.main_camera_buffer.as_entire_binding(),
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
-                            resource: environment.as_entire_binding(),
+                            resource: self.scene_passes.main_lab_buffer.as_entire_binding(),
                         },
                         wgpu::BindGroupEntry {
                             binding: 2,
-                            resource: lights.as_entire_binding(),
+                            resource: self.dynamic_lights_buffer.as_entire_binding(),
                         },
                         wgpu::BindGroupEntry {
                             binding: 3,
@@ -449,9 +436,33 @@ impl Renderer {
                             resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
                         },
                     ],
-                })
-            })
-            .collect();
+                });
+                *cache = Some(MainPassBindGroupCache {
+                    planar_id: desired_planar_id,
+                    shadow_id: desired_shadow_id,
+                    bind_group,
+                });
+            }
+            cache.as_ref().expect("populated cache").bind_group.clone()
+        };
+
+        self.queue.write_buffer(
+            &self.scene_passes.near.camera_buffer,
+            0,
+            bytemuck::cast_slice(&frame.near.view_projection.to_cols_array()),
+        );
+        let near_lab = self.lab_uniform(width, height, true, false, None, false);
+        self.queue.write_buffer(
+            &self.scene_passes.near.lab_buffer,
+            0,
+            bytemuck::bytes_of(&near_lab),
+        );
+
+        let cameras = [
+            &self.scene_passes.backdrop.bind_group,
+            &main_bind_group,
+            &self.scene_passes.near.bind_group,
+        ];
         let depth = self.depth_view(width, height);
         let msaa_color = self.msaa_color_view(width, height);
         let mut current_cull = frame.initial_cull;
@@ -497,7 +508,7 @@ impl Renderer {
                 1.,
             );
             pass.set_scissor_rect(left, top, right - left, bottom - top);
-            pass.set_bind_group(0, &cameras[number], &[]);
+            pass.set_bind_group(0, cameras[number], &[]);
             if !layer.draws.is_empty() {
                 // Engine face-group selection supplies source order. Preserve that
                 // membership, then apply the existing material queue policy.
@@ -539,6 +550,7 @@ impl Renderer {
                             pass.set_bind_group(2, &draw.parameters, &[]);
                             pass.set_bind_group(3, &draw.lighting_material.group, &[]);
                             pass.set_vertex_buffer(1, draw.lighting_vertex.slice(..));
+                            pass.set_vertex_buffer(2, draw.normal_vertex.slice(..));
                         }
                         RenderMaterial::Original(m) => {
                             current_cull = (!m.two_sided).then_some(m.front_face);
@@ -546,6 +558,7 @@ impl Renderer {
                             pass.set_bind_group(2, &draw.parameters, &[]);
                             pass.set_bind_group(3, &draw.lighting_material.group, &[]);
                             pass.set_vertex_buffer(1, draw.lighting_vertex.slice(..));
+                            pass.set_vertex_buffer(2, draw.normal_vertex.slice(..));
                         }
                     }
                     pass.set_bind_group(1, &draw.material.group, &[]);
@@ -555,10 +568,10 @@ impl Renderer {
                 }
             }
             if number == 1 {
-                self.world_fx.draw(&mut pass, &cameras[1]);
+                self.world_fx.draw(&mut pass, cameras[1]);
             }
         }
-        self.render_lab_precipitation(&mut encoder, view, &cameras[1], frame.viewport);
+        self.render_lab_precipitation(&mut encoder, view, cameras[1], frame.viewport);
         Ok(encoder)
     }
     pub fn render_scene_frame_with_overlay(
@@ -1483,6 +1496,288 @@ mod tests {
         assert_eq!(
             shad_lit, base_lit,
             "expected unoccluded floor pixel to stay bright: baseline={base_lit:?}, shadowed={shad_lit:?}"
+        );
+    }
+
+    #[test]
+    fn camera_forward_extraction_and_shadow_texel_snapping_eliminate_swimming() {
+        let eye = Vec3::new(10.0, 5.0, 12.0);
+        let target = Vec3::new(14.0, 3.0, 2.0);
+        let vp = Mat4::perspective_rh(50f32.to_radians(), 16.0 / 9.0, 0.1, 200.0)
+            * Mat4::look_at_rh(eye, target, Vec3::Y);
+        let extracted = camera_forward_from_vp(vp).expect("perspective vp has forward vector");
+        let expected = (target - eye).normalize();
+        assert!(
+            (extracted - expected).length() < 1e-5,
+            "extracted={extracted:?}, expected={expected:?}"
+        );
+        assert!(camera_forward_from_vp(Mat4::IDENTITY).is_none());
+
+        // Verify texel-snapping invariance: moving focus_center arbitrarily preserves
+        // fractional shadow texel coordinates of any static world point P (pure CPU math).
+        let env = LabEnvironment::default();
+        let res = 1024u32;
+        let half_extent = 64.0f32;
+        let world_point = Vec3::new(12.34, 1.5, -7.89);
+        let sample_texel_fract = |cfg: ShadowMapConfig, fwd: Option<Vec3>| -> (f32, f32) {
+            let proj = compute_sun_shadow_projection(env, cfg, fwd);
+            let clip = proj.view_proj * world_point.extend(1.0);
+            let ndc = clip.truncate() / clip.w;
+            let u = (ndc.x * 0.5 + 0.5) * res as f32;
+            let v = (0.5 - ndc.y * 0.5) * res as f32;
+            (u.rem_euclid(1.0), v.rem_euclid(1.0))
+        };
+        let mut ref_fract = None;
+        let mut last_cfg = ShadowMapConfig::default();
+        for focus in [
+            [0.0, 0.0, 0.0],
+            [0.037, 0.011, -0.029],
+            [3.25, 0.5, -2.65],
+            [-11.2, 2.0, 8.9],
+        ] {
+            last_cfg = ShadowMapConfig {
+                enabled: true,
+                resolution: res,
+                half_extent,
+                bias: 0.002,
+                strength: 0.4,
+                focus_center: focus,
+            };
+            let f = sample_texel_fract(last_cfg, Some(expected));
+            match ref_fract {
+                None => ref_fract = Some(f),
+                Some((rx, ry)) => {
+                    let dx = ((f.0 - rx + 0.5).rem_euclid(1.0) - 0.5).abs();
+                    let dy = ((f.1 - ry + 0.5).rem_euclid(1.0) - 0.5).abs();
+                    assert!(
+                        dx < 1e-3 && dy < 1e-3,
+                        "shadow texel grid drifted for focus={focus:?}: ref=({rx}, {ry}), got={f:?}"
+                    );
+                }
+            }
+        }
+        // Verify forward shift moves snapped_center along camera forward.
+        let unshifted = compute_sun_shadow_projection(env, last_cfg, None);
+        let shifted = compute_sun_shadow_projection(env, last_cfg, Some(Vec3::new(0.0, 0.0, -1.0)));
+        assert!(
+            shifted.snapped_center.z < unshifted.snapped_center.z - half_extent * 0.25,
+            "expected forward shift toward -Z: unshifted={:?}, shifted={:?}",
+            unshifted.snapped_center,
+            shifted.snapped_center
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan or Metal adapter; run with --ignored"]
+    fn shadow_cutout_casts_alpha_tested_shadows_and_attenuates_on_lightmaps() {
+        let instance = instance();
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+
+        let floor = Mesh {
+            material: RenderMaterial::Original(OriginalMaterial {
+                color: [1.0; 4],
+                alpha: AlphaMode::Opaque,
+                queue: MaterialQueue::Opaque,
+                has_texture: true,
+                color_key_reference: 0,
+                two_sided: true,
+                front_face: FrontFace::CounterClockwise,
+                visual_z_bias: false,
+                sort_center: [0.0; 3],
+            }),
+            vertices: [
+                [-10.0, 0.0, 10.0],
+                [10.0, 0.0, 10.0],
+                [10.0, 0.0, -10.0],
+                [-10.0, 0.0, -10.0],
+            ]
+            .map(|position| Vertex {
+                position,
+                uv: [0.5, 0.5],
+            })
+            .to_vec(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            texture: Some(Arc::new(Texture {
+                width: 1,
+                height: 1,
+                rgba: vec![220, 220, 220, 255],
+                repeat: [false; 2],
+            })),
+        };
+        // ColorKey foliage/fence caster directly above the floor:
+        // Left half (u < 0.5, x < 0) is opaque green (a=255); right half (u >= 0.5, x > 0) is transparent (a=0).
+        // With straight-overhead sun (elevation = 85 deg, azimuth = 0), shadow falls right below it.
+        let mut cutout_rgba = Vec::with_capacity(4 * 2 * 4);
+        for _ in 0..2 {
+            cutout_rgba.extend_from_slice(&[40, 160, 40, 255]);
+            cutout_rgba.extend_from_slice(&[40, 160, 40, 255]);
+            cutout_rgba.extend_from_slice(&[0, 0, 0, 0]);
+            cutout_rgba.extend_from_slice(&[0, 0, 0, 0]);
+        }
+        let cutout_caster = Mesh {
+            material: RenderMaterial::Original(OriginalMaterial {
+                color: [1.0; 4],
+                alpha: AlphaMode::ColorKey,
+                queue: MaterialQueue::ColorKey,
+                has_texture: true,
+                color_key_reference: 128,
+                two_sided: true,
+                front_face: FrontFace::CounterClockwise,
+                visual_z_bias: false,
+                sort_center: [0.0, 3.0, 0.0],
+            }),
+            vertices: [
+                ([-3.0, 3.0, 3.0], [0.0, 1.0]),
+                ([3.0, 3.0, 3.0], [1.0, 1.0]),
+                ([3.0, 3.0, -3.0], [1.0, 0.0]),
+                ([-3.0, 3.0, -3.0], [0.0, 0.0]),
+            ]
+            .map(|(position, uv)| Vertex { position, uv })
+            .to_vec(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            texture: Some(Arc::new(Texture {
+                width: 4,
+                height: 2,
+                rgba: cutout_rgba,
+                repeat: [false; 2],
+            })),
+        };
+        // Distant opaque caster far outside the shadow ortho volume (exercising sphere culling).
+        let distant_caster = Mesh {
+            vertices: [
+                [500.0, 3.0, 500.0],
+                [502.0, 3.0, 500.0],
+                [502.0, 3.0, 498.0],
+                [500.0, 3.0, 498.0],
+            ]
+            .map(|position| Vertex {
+                position,
+                uv: [0.5, 0.5],
+            })
+            .to_vec(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            texture: Some(Arc::new(Texture {
+                width: 1,
+                height: 1,
+                rgba: vec![200, 200, 200, 255],
+                repeat: [false; 2],
+            })),
+            material: floor.material,
+        };
+        let scene = Scene {
+            meshes: vec![floor, cutout_caster, distant_caster],
+        };
+        let mut renderer = pollster::block_on(Renderer::with_adapter(
+            &adapter,
+            &scene,
+            wgpu::TextureFormat::Rgba8Unorm,
+            false,
+        ))
+        .unwrap();
+
+        // Look down at the floor from z = 9, y = 2.5 (below the y = 3 caster so the caster
+        // does not occlude the camera's view of the floor!).
+        let eye = Vec3::new(0.0, 2.2, 7.5);
+        let target = Vec3::new(0.0, 0.0, 0.0);
+        let vp = Mat4::perspective_rh(50f32.to_radians(), 1.0, 0.1, 100.0)
+            * Mat4::look_at_rh(eye, target, Vec3::Y);
+        renderer
+            .set_lab_environment(
+                LabEnvironment {
+                    enabled: false,
+                    sun_azimuth_degrees: 0.0,
+                    sun_elevation_degrees: 88.0,
+                    ..Default::default()
+                },
+                eye.to_array(),
+                0.0,
+            )
+            .unwrap();
+        renderer.set_shadow_map(ShadowMapConfig {
+            enabled: true,
+            resolution: 512,
+            half_extent: 15.0,
+            bias: 0.002,
+            strength: 0.60,
+            focus_center: [0.0, 0.0, 0.0],
+        });
+        let frame = SceneRenderFrame {
+            initial_cull: None,
+            viewport: [0, 0, 64, 64],
+            backdrop: SceneRenderPass {
+                view_projection: Mat4::IDENTITY,
+                draws: vec![],
+            },
+            main: SceneRenderPass {
+                view_projection: vp,
+                draws: vec![0, 1, 2],
+            },
+            near: SceneRenderPass {
+                view_projection: Mat4::IDENTITY,
+                draws: vec![],
+            },
+        };
+
+        let rgba = renderer.readback_scene_frame(64, 64, &frame).unwrap();
+        // Left floor pixel (x = 22, y = 36) lies under the opaque half -> darkened by cutout shadow.
+        // Right floor pixel (x = 42, y = 36) lies under the transparent half -> stays bright [220,220,220]!
+        let opaque_shadow_px = &rgba[(36 * 64 + 22) * 4..(36 * 64 + 22) * 4 + 4];
+        let cutout_hole_px = &rgba[(36 * 64 + 42) * 4..(36 * 64 + 42) * 4 + 4];
+        assert!(
+            opaque_shadow_px[0] < 130,
+            "expected opaque half of ColorKey caster to shadow floor: {opaque_shadow_px:?}"
+        );
+        assert_eq!(
+            cutout_hole_px,
+            &[220, 220, 220, 255],
+            "expected transparent half of ColorKey caster to let sun through: {cutout_hole_px:?}"
+        );
+
+        // Verify persistent main pass bind group cache is populated and reused on next frame.
+        let cached_ids = renderer
+            .scene_passes
+            .main_group_cache
+            .borrow()
+            .as_ref()
+            .map(|c| (c.planar_id, c.shadow_id));
+        assert!(matches!(cached_ids, Some((None, Some(_)))));
+        let second = renderer.readback_scene_frame(64, 64, &frame).unwrap();
+        assert_eq!(rgba, second);
+        let cached_ids_after = renderer
+            .scene_passes
+            .main_group_cache
+            .borrow()
+            .as_ref()
+            .map(|c| (c.planar_id, c.shadow_id));
+        assert_eq!(cached_ids, cached_ids_after);
+
+        // Apply a baked LightMap matching [220, 220, 220] brightness to the floor:
+        // shadow darkening must be gentler on lightmapped geometry than on unlightmapped geometry.
+        let lm_atlas = Arc::new(Texture {
+            width: 1,
+            height: 1,
+            rgba: vec![220, 220, 220, 255],
+            repeat: [false; 2],
+        });
+        let lm = MeshLighting {
+            uv2: vec![[0.5, 0.5]; 4],
+            colors: vec![[0.0, 0.0, 0.0, 1.0]; 4],
+            atlas: Some(lm_atlas),
+            mode: LightingMode::LightMap {
+                base_texture: false,
+                modulate_2x: false,
+            },
+        };
+        renderer.set_mesh_lighting(0, &lm).unwrap();
+        // Repeat identical set_mesh_lighting to exercise the zero-write fast path.
+        renderer.set_mesh_lighting(0, &lm).unwrap();
+        let lm_rgba = renderer.readback_scene_frame(64, 64, &frame).unwrap();
+        let lm_shadow_px = &lm_rgba[(36 * 64 + 22) * 4..(36 * 64 + 22) * 4 + 4];
+        let lm_lit_px = &lm_rgba[(36 * 64 + 42) * 4..(36 * 64 + 42) * 4 + 4];
+        assert_eq!(lm_lit_px, &[220, 220, 220, 255]);
+        assert!(
+            lm_shadow_px[0] > opaque_shadow_px[0].saturating_add(30) && lm_shadow_px[0] < 200,
+            "expected gentler shadow attenuation on lightmapped floor: unlit={opaque_shadow_px:?}, lightmapped={lm_shadow_px:?}"
         );
     }
 }

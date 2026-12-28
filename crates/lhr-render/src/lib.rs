@@ -3,7 +3,7 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     ops::Range,
     path::Path,
@@ -165,8 +165,12 @@ struct Draw {
     lighting_vertex: wgpu::Buffer,
     lighting_vertices: Vec<[f32; 6]>,
     lighting_material: Arc<GpuMaterial>,
+    lighting_atlas_source: Weak<Texture>,
     lighting_parameters: [f32; 3],
     reflection_parameters: [f32; 4],
+    normal_vertex: wgpu::Buffer,
+    normal_bytes: Vec<u8>,
+    bounding_sphere: Cell<[f32; 4]>,
 }
 struct GpuMaterial {
     group: wgpu::BindGroup,
@@ -213,13 +217,65 @@ impl Default for ShadowMapConfig {
 
 struct ShadowMapTarget {
     resolution: u32,
+    generation: u64,
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
+}
+
+struct SunShadowProjection {
+    view_proj: Mat4,
+    right: Vec3,
+    up: Vec3,
+    sun_dir: Vec3,
+    snapped_center: Vec3,
+    half_extent: f32,
+}
+
+impl SunShadowProjection {
+    fn intersects_sphere(&self, sphere: [f32; 4]) -> bool {
+        let center = Vec3::new(sphere[0], sphere[1], sphere[2]);
+        let radius = sphere[3];
+        if !center.is_finite() || !radius.is_finite() {
+            return true;
+        }
+        let rel = center - self.snapped_center;
+        let h = self.half_extent;
+        if rel.dot(self.right).abs() > h + radius || rel.dot(self.up).abs() > h + radius {
+            return false;
+        }
+        let dist_from_sun = 2.0 * h - rel.dot(self.sun_dir);
+        dist_from_sun + radius >= 0.1 && dist_from_sun - radius <= 4.0 * h
+    }
+}
+
+struct PassUniformSlot {
+    camera_buffer: wgpu::Buffer,
+    lab_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+}
+
+struct MainPassBindGroupCache {
+    planar_id: Option<u64>,
+    shadow_id: Option<u64>,
+    bind_group: wgpu::BindGroup,
+}
+
+struct ScenePassResources {
+    shadow_camera_buffer: wgpu::Buffer,
+    shadow_camera_group: wgpu::BindGroup,
+    planar_backdrop: PassUniformSlot,
+    planar_main: PassUniformSlot,
+    backdrop: PassUniformSlot,
+    main_camera_buffer: wgpu::Buffer,
+    main_lab_buffer: wgpu::Buffer,
+    main_group_cache: RefCell<Option<MainPassBindGroupCache>>,
+    near: PassUniformSlot,
 }
 
 struct PlanarReflectionTarget {
     size: [u32; 2],
     sample_count: u32,
+    generation: u64,
     color_view: wgpu::TextureView,
     msaa_color_view: Option<wgpu::TextureView>,
     depth_view: wgpu::TextureView,
@@ -311,9 +367,11 @@ pub struct Renderer {
     shadow_map: ShadowMapConfig,
     shadow_fallback_view: wgpu::TextureView,
     shadow_sampler: wgpu::Sampler,
-    shadow_camera_layout: wgpu::BindGroupLayout,
     shadow_pipeline: wgpu::RenderPipeline,
+    shadow_cutout_pipeline: wgpu::RenderPipeline,
     shadow_target: RefCell<Option<ShadowMapTarget>>,
+    scene_passes: ScenePassResources,
+    target_generation: Cell<u64>,
     world_fx: world_fx::WorldFxGpu,
     lab_weather_pipeline: wgpu::RenderPipeline,
     lab_environment: LabEnvironment,
@@ -400,6 +458,7 @@ impl Renderer {
         config.scale_divisor = config.scale_divisor.clamp(1, 8);
         if !config.enabled {
             *self.planar_target.borrow_mut() = None;
+            *self.scene_passes.main_group_cache.borrow_mut() = None;
         }
         self.planar_reflection = config;
     }
@@ -432,6 +491,7 @@ impl Renderer {
         }
         if !config.enabled {
             *self.shadow_target.borrow_mut() = None;
+            *self.scene_passes.main_group_cache.borrow_mut() = None;
         }
         self.shadow_map = config;
     }
@@ -485,6 +545,7 @@ impl Renderer {
         *self.depth.borrow_mut() = None;
         *self.msaa_color.borrow_mut() = None;
         *self.planar_target.borrow_mut() = None;
+        *self.scene_passes.main_group_cache.borrow_mut() = None;
         Ok(actual)
     }
 
@@ -827,6 +888,17 @@ impl Renderer {
                 bind_group_layouts: &[&shadow_camera_layout],
                 push_constant_ranges: &[],
             });
+        let shadow_depth_stencil = Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: true,
+            depth_compare: wgpu::CompareFunction::LessEqual,
+            stencil: Default::default(),
+            bias: wgpu::DepthBiasState {
+                constant: 2,
+                slope_scale: 1.5,
+                clamp: 0.0,
+            },
+        });
         let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Sun shadow depth pass"),
             layout: Some(&shadow_pipeline_layout),
@@ -847,21 +919,48 @@ impl Renderer {
                 cull_mode: None,
                 ..Default::default()
             },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::LessEqual,
-                stencil: Default::default(),
-                bias: wgpu::DepthBiasState {
-                    constant: 2,
-                    slope_scale: 1.5,
-                    clamp: 0.0,
-                },
-            }),
+            depth_stencil: shadow_depth_stencil.clone(),
             multisample: Default::default(),
             multiview: None,
             cache: None,
         });
+        let shadow_cutout_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Sun shadow cutout pipeline layout"),
+                bind_group_layouts: &[&shadow_camera_layout, &texture_layout, &material_layout],
+                push_constant_ranges: &[],
+            });
+        let shadow_cutout_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Sun shadow alpha cutout pass"),
+                layout: Some(&shadow_cutout_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_shadow_cutout"),
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: 20,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2],
+                    }],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_shadow_cutout"),
+                    targets: &[],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: shadow_depth_stencil,
+                multisample: Default::default(),
+                multiview: None,
+                cache: None,
+            });
         let (pipeline, backdrop_pipeline, inspection_cutout_pipeline) =
             build_scene_pipelines(&device, &shader, &camera_layout, &texture_layout, format, 1);
         let original_pipelines = build_original_pipelines(
@@ -991,6 +1090,17 @@ impl Renderer {
             multiview: None,
             cache: None,
         });
+        let scene_passes = create_scene_pass_resources(
+            &device,
+            &shadow_camera_layout,
+            &camera_layout,
+            &dynamic_lights_buffer,
+            &zero_dynamic_lights_buffer,
+            &planar_fallback_view,
+            &planar_reflection_sampler,
+            &shadow_fallback_view,
+            &shadow_sampler,
+        );
         let mut materials = MaterialCache::new();
         let draws = upload_meshes(
             &device,
@@ -999,6 +1109,7 @@ impl Renderer {
             &material_layout,
             linear,
             1,
+            true,
             &scene.meshes,
             &mut materials,
         )?;
@@ -1028,9 +1139,11 @@ impl Renderer {
             shadow_map: ShadowMapConfig::default(),
             shadow_fallback_view,
             shadow_sampler,
-            shadow_camera_layout,
             shadow_pipeline,
+            shadow_cutout_pipeline,
             shadow_target: RefCell::new(None),
+            scene_passes,
+            target_generation: Cell::new(1),
             world_fx,
             lab_weather_pipeline,
             lab_environment: LabEnvironment::default(),
@@ -1073,6 +1186,7 @@ impl Renderer {
             &self.material_layout,
             self.linear,
             self.anisotropy_clamp,
+            true,
             meshes,
             &mut self.materials.borrow_mut(),
         )?;
@@ -1136,20 +1250,13 @@ impl Renderer {
         {
             return Err("Replacement texture dimensions differ".into());
         }
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &draw.material.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
+        upload_texture_with_mips(
+            &self.queue,
+            &draw.material.texture,
+            pixels.width,
+            pixels.height,
             &pixels.rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(pixels.width * 4),
-                rows_per_image: Some(pixels.height),
-            },
-            draw.material.texture.size(),
+            draw.material.texture.mip_level_count(),
         );
         // This mutable upload no longer represents the immutable CPU source.
         // Existing draws keep their shared GPU allocation; a future upload of
@@ -1234,6 +1341,36 @@ impl Renderer {
         );
         Ok(())
     }
+    /// Upload per-vertex smooth normals for an existing draw. Unchanged bytes
+    /// perform zero GPU writes; nonfinite values or count mismatches fail cleanly.
+    pub fn set_mesh_normals(&mut self, index: usize, normals: &[[f32; 3]]) -> Result<(), String> {
+        let draw = self.draws.get_mut(index).ok_or("Mesh index unavailable")?;
+        if normals.len() != draw.vertex_count {
+            return Err("Mesh normal count differs".into());
+        }
+        if normals.iter().flatten().any(|v| !v.is_finite()) {
+            return Err("Mesh normals contain nonfinite values".into());
+        }
+        let incoming: &[u8] = bytemuck::cast_slice(normals);
+        if draw.normal_bytes.as_slice() == incoming {
+            return Ok(());
+        }
+        draw.normal_bytes.copy_from_slice(incoming);
+        self.queue
+            .write_buffer(&draw.normal_vertex, 0, &draw.normal_bytes);
+        Ok(())
+    }
+    /// Clear per-vertex smooth normals back to zero (restoring derivative face normals).
+    pub fn clear_mesh_normals(&mut self, index: usize) -> Result<(), String> {
+        let draw = self.draws.get_mut(index).ok_or("Mesh index unavailable")?;
+        if draw.normal_bytes.iter().all(|&b| b == 0) {
+            return Ok(());
+        }
+        draw.normal_bytes.fill(0);
+        self.queue
+            .write_buffer(&draw.normal_vertex, 0, &draw.normal_bytes);
+        Ok(())
+    }
     /// Queue replacement vertices for an existing draw, preserving its topology and material.
     ///
     /// Updates take effect on the next queue submission, like `update_texture`.
@@ -1242,6 +1379,7 @@ impl Renderer {
     pub fn update_mesh_vertices(&self, index: usize, vertices: &[Vertex]) -> Result<(), String> {
         let draw = self.draws.get(index).ok_or("Mesh index unavailable")?;
         validate_vertex_replacement(draw.vertex_count, vertices)?;
+        draw.bounding_sphere.set(compute_bounding_sphere(vertices));
         self.queue
             .write_buffer(&draw.vertex, 0, bytemuck::cast_slice(vertices));
         Ok(())
@@ -1307,13 +1445,18 @@ impl Renderer {
         });
         Some(view)
     }
-    fn shadow_map_view(&self, resolution: u32) -> wgpu::TextureView {
+    fn next_target_generation(&self) -> u64 {
+        let next = self.target_generation.get().wrapping_add(1).max(1);
+        self.target_generation.set(next);
+        next
+    }
+    fn shadow_map_view(&self, resolution: u32) -> (wgpu::TextureView, u64) {
         let mut cached = self.shadow_target.borrow_mut();
         if let Some(target) = cached
             .as_ref()
             .filter(|target| target.resolution == resolution)
         {
-            return target.view.clone();
+            return (target.view.clone(), target.generation);
         }
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Sun shadow map depth"),
@@ -1330,45 +1473,17 @@ impl Renderer {
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
+        let generation = self.next_target_generation();
         *cached = Some(ShadowMapTarget {
             resolution,
+            generation,
             _texture: texture,
             view: view.clone(),
         });
-        view
+        (view, generation)
     }
-    fn sun_view_projection(&self) -> Mat4 {
-        let e = self.lab_environment;
-        let azimuth = e.sun_azimuth_degrees.to_radians();
-        let elevation = e.sun_elevation_degrees.to_radians();
-        let mut sun_dir = Vec3::new(
-            elevation.cos() * azimuth.sin(),
-            elevation.sin(),
-            elevation.cos() * azimuth.cos(),
-        );
-        if !sun_dir.is_finite() || sun_dir.length_squared() < 1e-6 {
-            sun_dir = Vec3::new(0.4, 0.85, 0.35);
-        }
-        sun_dir.y = sun_dir.y.max(0.05);
-        sun_dir = sun_dir.normalize();
-        let center = Vec3::from_array(self.shadow_map.focus_center);
-        let half_extent = self.shadow_map.half_extent;
-        let sun_eye = center + sun_dir * (half_extent * 2.0);
-        let up = if sun_dir.y.abs() > 0.98 {
-            Vec3::Z
-        } else {
-            Vec3::Y
-        };
-        let view = Mat4::look_at_rh(sun_eye, center, up);
-        let proj = Mat4::orthographic_rh(
-            -half_extent,
-            half_extent,
-            -half_extent,
-            half_extent,
-            0.1,
-            half_extent * 4.0,
-        );
-        proj * view
+    fn sun_view_projection(&self, camera_forward: Option<Vec3>) -> SunShadowProjection {
+        compute_sun_shadow_projection(self.lab_environment, self.shadow_map, camera_forward)
     }
     fn planar_reflection_target(
         &self,
@@ -1378,6 +1493,7 @@ impl Renderer {
         wgpu::TextureView,
         Option<wgpu::TextureView>,
         wgpu::TextureView,
+        u64,
     ) {
         let mut cached = self.planar_target.borrow_mut();
         if let Some(target) = cached
@@ -1388,6 +1504,7 @@ impl Renderer {
                 target.color_view.clone(),
                 target.msaa_color_view.clone(),
                 target.depth_view.clone(),
+                target.generation,
             );
         }
         let color_tex = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -1439,14 +1556,16 @@ impl Renderer {
             view_formats: &[],
         });
         let depth_view = depth_tex.create_view(&Default::default());
+        let generation = self.next_target_generation();
         *cached = Some(PlanarReflectionTarget {
             size: [width, height],
             sample_count: self.msaa_samples,
+            generation,
             color_view: color_view.clone(),
             msaa_color_view: msaa_color_view.clone(),
             depth_view: depth_view.clone(),
         });
-        (color_view, msaa_color_view, depth_view)
+        (color_view, msaa_color_view, depth_view, generation)
     }
     /// Render a scene followed by the final mesh as an alpha-composited design-canvas overlay.
     pub fn render_with_overlay(
@@ -1558,6 +1677,7 @@ impl Renderer {
                         pass.set_bind_group(2, &draw.parameters, &[]);
                         pass.set_bind_group(3, &draw.lighting_material.group, &[]);
                         pass.set_vertex_buffer(1, draw.lighting_vertex.slice(..));
+                        pass.set_vertex_buffer(2, draw.normal_vertex.slice(..));
                     }
                     RenderMaterial::Original(m) => {
                         current_cull = (!m.two_sided).then_some(m.front_face);
@@ -1565,6 +1685,7 @@ impl Renderer {
                         pass.set_bind_group(2, &draw.parameters, &[]);
                         pass.set_bind_group(3, &draw.lighting_material.group, &[]);
                         pass.set_vertex_buffer(1, draw.lighting_vertex.slice(..));
+                        pass.set_vertex_buffer(2, draw.normal_vertex.slice(..));
                     }
                 }
                 if preview && self.lab_hidden_draws.contains(&index) {
@@ -1847,7 +1968,7 @@ fn create_material_sampler(
     } else {
         wgpu::FilterMode::Nearest
     };
-    let mipmap_filter = if anisotropy_clamp > 1 {
+    let mipmap_filter = if linear || anisotropy_clamp > 1 {
         wgpu::FilterMode::Linear
     } else {
         wgpu::FilterMode::Nearest
@@ -2001,6 +2122,11 @@ fn build_original_pipelines(
                                             step_mode: wgpu::VertexStepMode::Vertex,
                                             attributes: &wgpu::vertex_attr_array![2=>Float32x2,3=>Float32x4],
                                         },
+                                        wgpu::VertexBufferLayout {
+                                            array_stride: 12,
+                                            step_mode: wgpu::VertexStepMode::Vertex,
+                                            attributes: &wgpu::vertex_attr_array![4=>Float32x3],
+                                        },
                                     ],
                                     compilation_options: Default::default(),
                                 },
@@ -2028,7 +2154,11 @@ fn build_original_pipelines(
                                 },
                                 depth_stencil: Some(wgpu::DepthStencilState {
                                     format: material::ORIGINAL_DEPTH_FORMAT,
-                                    depth_write_enabled: depth_enabled,
+                                    depth_write_enabled: depth_enabled
+                                        && !matches!(
+                                            key.alpha,
+                                            AlphaMode::Blend | AlphaMode::Additive
+                                        ),
                                     depth_compare: if depth_enabled {
                                         wgpu::CompareFunction::LessEqual
                                     } else {
@@ -2058,6 +2188,385 @@ fn build_original_pipelines(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn create_pass_uniform_slot(
+    device: &wgpu::Device,
+    camera_layout: &wgpu::BindGroupLayout,
+    lights: &wgpu::Buffer,
+    planar_view: &wgpu::TextureView,
+    planar_sampler: &wgpu::Sampler,
+    shadow_view: &wgpu::TextureView,
+    shadow_sampler: &wgpu::Sampler,
+    label: &str,
+) -> PassUniformSlot {
+    let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(label),
+        contents: bytemuck::cast_slice(&Mat4::IDENTITY.to_cols_array()),
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    });
+    let lab_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: std::mem::size_of::<lab_environment::LabUniform>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout: camera_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: lab_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: lights.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(planar_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(planar_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(shadow_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::Sampler(shadow_sampler),
+            },
+        ],
+    });
+    PassUniformSlot {
+        camera_buffer,
+        lab_buffer,
+        bind_group,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_scene_pass_resources(
+    device: &wgpu::Device,
+    shadow_camera_layout: &wgpu::BindGroupLayout,
+    camera_layout: &wgpu::BindGroupLayout,
+    dynamic_lights: &wgpu::Buffer,
+    zero_lights: &wgpu::Buffer,
+    planar_fallback_view: &wgpu::TextureView,
+    planar_sampler: &wgpu::Sampler,
+    shadow_fallback_view: &wgpu::TextureView,
+    shadow_sampler: &wgpu::Sampler,
+) -> ScenePassResources {
+    let shadow_camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("Persistent sun shadow camera uniform"),
+        contents: bytemuck::cast_slice(&Mat4::IDENTITY.to_cols_array()),
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    });
+    let shadow_camera_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Persistent sun shadow camera group"),
+        layout: shadow_camera_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: shadow_camera_buffer.as_entire_binding(),
+        }],
+    });
+    let planar_backdrop = create_pass_uniform_slot(
+        device,
+        camera_layout,
+        zero_lights,
+        planar_fallback_view,
+        planar_sampler,
+        shadow_fallback_view,
+        shadow_sampler,
+        "Persistent planar reflection backdrop pass",
+    );
+    let planar_main = create_pass_uniform_slot(
+        device,
+        camera_layout,
+        dynamic_lights,
+        planar_fallback_view,
+        planar_sampler,
+        shadow_fallback_view,
+        shadow_sampler,
+        "Persistent planar reflection main pass",
+    );
+    let backdrop = create_pass_uniform_slot(
+        device,
+        camera_layout,
+        zero_lights,
+        planar_fallback_view,
+        planar_sampler,
+        shadow_fallback_view,
+        shadow_sampler,
+        "Persistent canonical backdrop pass",
+    );
+    let main_camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("Persistent canonical main pass camera"),
+        contents: bytemuck::cast_slice(&Mat4::IDENTITY.to_cols_array()),
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    });
+    let main_lab_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Persistent canonical main pass lab"),
+        size: std::mem::size_of::<lab_environment::LabUniform>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let near = create_pass_uniform_slot(
+        device,
+        camera_layout,
+        dynamic_lights,
+        planar_fallback_view,
+        planar_sampler,
+        shadow_fallback_view,
+        shadow_sampler,
+        "Persistent canonical near pass",
+    );
+    ScenePassResources {
+        shadow_camera_buffer,
+        shadow_camera_group,
+        planar_backdrop,
+        planar_main,
+        backdrop,
+        main_camera_buffer,
+        main_lab_buffer,
+        main_group_cache: RefCell::new(None),
+        near,
+    }
+}
+
+fn compute_sun_shadow_projection(
+    env: LabEnvironment,
+    shadow_map: ShadowMapConfig,
+    camera_forward: Option<Vec3>,
+) -> SunShadowProjection {
+    let azimuth = env.sun_azimuth_degrees.to_radians();
+    let elevation = env.sun_elevation_degrees.to_radians();
+    let mut sun_dir = Vec3::new(
+        elevation.cos() * azimuth.sin(),
+        elevation.sin(),
+        elevation.cos() * azimuth.cos(),
+    );
+    if !sun_dir.is_finite() || sun_dir.length_squared() < 1e-6 {
+        sun_dir = Vec3::new(0.4, 0.85, 0.35);
+    }
+    sun_dir.y = sun_dir.y.max(0.05);
+    sun_dir = sun_dir.normalize();
+    let focus = Vec3::from_array(shadow_map.focus_center);
+    let half_extent = shadow_map.half_extent;
+    let center = match camera_forward {
+        Some(fwd) if fwd.is_finite() && fwd.length_squared() > 1e-6 => {
+            focus + fwd.normalize() * (half_extent * 0.35)
+        }
+        _ => focus,
+    };
+    let up_hint = if sun_dir.y.abs() > 0.98 {
+        Vec3::Z
+    } else {
+        Vec3::Y
+    };
+    // Orthonormal light basis matching Mat4::look_at_rh(sun_eye, snapped_center, up_hint).
+    let light_forward = -sun_dir;
+    let right = light_forward.cross(up_hint).normalize();
+    let light_up = right.cross(light_forward);
+    // Snap light-space XY center to exact shadow-texel increments to eliminate shadow swimming.
+    let texel_size = (2.0 * half_extent) / shadow_map.resolution.max(1) as f32;
+    let snapped_x = (center.dot(right) / texel_size).round() * texel_size;
+    let snapped_y = (center.dot(light_up) / texel_size).round() * texel_size;
+    let snapped_z = center.dot(sun_dir);
+    let snapped_center = right * snapped_x + light_up * snapped_y + sun_dir * snapped_z;
+    let sun_eye = snapped_center + sun_dir * (half_extent * 2.0);
+    let view = Mat4::look_at_rh(sun_eye, snapped_center, up_hint);
+    let proj = Mat4::orthographic_rh(
+        -half_extent,
+        half_extent,
+        -half_extent,
+        half_extent,
+        0.1,
+        half_extent * 4.0,
+    );
+    SunShadowProjection {
+        view_proj: proj * view,
+        right,
+        up: light_up,
+        sun_dir,
+        snapped_center,
+        half_extent,
+    }
+}
+
+fn compute_bounding_sphere(vertices: &[Vertex]) -> [f32; 4] {
+    if vertices.is_empty() {
+        return [0.0; 4];
+    }
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    for v in vertices {
+        let p = Vec3::from_array(v.position);
+        min = min.min(p);
+        max = max.max(p);
+    }
+    let center = (min + max) * 0.5;
+    let mut max_dist_sq = 0.0f32;
+    for v in vertices {
+        let d2 = (Vec3::from_array(v.position) - center).length_squared();
+        if d2 > max_dist_sq {
+            max_dist_sq = d2;
+        }
+    }
+    [center.x, center.y, center.z, max_dist_sq.sqrt()]
+}
+
+/// Alpha-aware box-filter downsampling for one mip level.
+/// Weights RGB by alpha so transparent texels do not bleed dark halos into
+/// ColorKey / alpha-tested foliage edges, while averaging alpha cleanly.
+fn downsample_mip_rgba(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst: &mut Vec<u8>,
+    dst_w: u32,
+    dst_h: u32,
+) {
+    dst.clear();
+    dst.resize(dst_w as usize * dst_h as usize * 4, 0);
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    for dy in 0..dh {
+        let y0 = dy * 2;
+        let y1 = if dy + 1 == dh && sh > 1 {
+            sh
+        } else {
+            (y0 + 2).min(sh)
+        };
+        for dx in 0..dw {
+            let x0 = dx * 2;
+            let x1 = if dx + 1 == dw && sw > 1 {
+                sw
+            } else {
+                (x0 + 2).min(sw)
+            };
+            let mut sum_a = 0u32;
+            let mut sum_r = 0u32;
+            let mut sum_g = 0u32;
+            let mut sum_b = 0u32;
+            let mut raw_r = 0u32;
+            let mut raw_g = 0u32;
+            let mut raw_b = 0u32;
+            let mut count = 0u32;
+            for sy in y0..y1 {
+                let row = sy * sw;
+                for sx in x0..x1 {
+                    let off = (row + sx) * 4;
+                    let r = u32::from(src[off]);
+                    let g = u32::from(src[off + 1]);
+                    let b = u32::from(src[off + 2]);
+                    let a = u32::from(src[off + 3]);
+                    sum_a += a;
+                    sum_r += r * a;
+                    sum_g += g * a;
+                    sum_b += b * a;
+                    raw_r += r;
+                    raw_g += g;
+                    raw_b += b;
+                    count += 1;
+                }
+            }
+            let out_off = (dy * dw + dx) * 4;
+            let out_a = ((sum_a + count / 2) / count) as u8;
+            let (out_r, out_g, out_b) = if let Some(denom) = std::num::NonZeroU32::new(sum_a) {
+                let half = sum_a / 2;
+                (
+                    ((sum_r + half) / denom.get()) as u8,
+                    ((sum_g + half) / denom.get()) as u8,
+                    ((sum_b + half) / denom.get()) as u8,
+                )
+            } else {
+                (
+                    ((raw_r + count / 2) / count) as u8,
+                    ((raw_g + count / 2) / count) as u8,
+                    ((raw_b + count / 2) / count) as u8,
+                )
+            };
+            dst[out_off] = out_r;
+            dst[out_off + 1] = out_g;
+            dst[out_off + 2] = out_b;
+            dst[out_off + 3] = out_a;
+        }
+    }
+}
+
+fn upload_texture_with_mips(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    mip_level_count: u32,
+) {
+    let mut mip_w = width;
+    let mut mip_h = height;
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(mip_w * 4),
+            rows_per_image: Some(mip_h),
+        },
+        wgpu::Extent3d {
+            width: mip_w,
+            height: mip_h,
+            depth_or_array_layers: 1,
+        },
+    );
+    if mip_level_count <= 1 {
+        return;
+    }
+    let mut prev: Vec<u8> = Vec::new();
+    let mut curr: Vec<u8> = Vec::new();
+    for level in 1..mip_level_count {
+        let src = if level == 1 { rgba } else { &prev };
+        let next_w = (mip_w / 2).max(1);
+        let next_h = (mip_h / 2).max(1);
+        downsample_mip_rgba(src, mip_w, mip_h, &mut curr, next_w, next_h);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: level,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &curr,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(next_w * 4),
+                rows_per_image: Some(next_h),
+            },
+            wgpu::Extent3d {
+                width: next_w,
+                height: next_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        std::mem::swap(&mut prev, &mut curr);
+        mip_w = next_w;
+        mip_h = next_h;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn upload_meshes(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -2065,6 +2574,7 @@ fn upload_meshes(
     material_layout: &wgpu::BindGroupLayout,
     linear: bool,
     anisotropy_clamp: u16,
+    generate_mipmaps: bool,
     meshes: &[Mesh],
     materials: &mut MaterialCache,
 ) -> Result<Vec<Draw>, String> {
@@ -2109,7 +2619,15 @@ fn upload_meshes(
         let tex = mesh.texture.as_ref().expect("validated texture");
         let srgb = matches!(mesh.material, RenderMaterial::Legacy);
         let key = (Arc::as_ptr(tex) as usize, srgb);
-        let material = if let Some(cached) = materials.get(&key) {
+        let mip_level_count = if generate_mipmaps {
+            tex.width.max(tex.height).ilog2() + 1
+        } else {
+            1
+        };
+        let material = if let Some(cached) = materials
+            .get(&key)
+            .filter(|cached| cached.material.texture.mip_level_count() >= mip_level_count)
+        {
             Arc::clone(&cached.material)
         } else {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -2119,7 +2637,7 @@ fn upload_meshes(
                     height: tex.height,
                     depth_or_array_layers: 1,
                 },
-                mip_level_count: 1,
+                mip_level_count,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: if srgb {
@@ -2134,20 +2652,13 @@ fn upload_meshes(
                     &[]
                 },
             });
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
+            upload_texture_with_mips(
+                queue,
+                &texture,
+                tex.width,
+                tex.height,
                 &tex.rgba,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(tex.width * 4),
-                    rows_per_image: Some(tex.height),
-                },
-                texture.size(),
+                mip_level_count,
             );
             let sampler = create_material_sampler(device, linear, tex.repeat, anisotropy_clamp);
             let material = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2206,6 +2717,13 @@ fn upload_meshes(
             contents: bytemuck::cast_slice(&lighting_vertices),
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
+        let normal_bytes = vec![0u8; mesh.vertices.len() * std::mem::size_of::<[f32; 3]>()];
+        let normal_vertex = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Default mesh vertex normals"),
+            contents: &normal_bytes,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        });
+        let bounding_sphere = Cell::new(compute_bounding_sphere(&mesh.vertices));
         draws.push(Draw {
             vertex: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
@@ -2224,10 +2742,14 @@ fn upload_meshes(
                 .try_into()
                 .map_err(|_| "Too many indices")?,
             lighting_material: Arc::clone(&material),
+            lighting_atlas_source: Weak::new(),
             lighting_vertices,
             lighting_vertex,
             lighting_parameters: [0., 1., 1.],
             reflection_parameters: material::DEFAULT_REFLECTION_PARAMETERS,
+            normal_vertex,
+            normal_bytes,
+            bounding_sphere,
             ordered_raw_group,
             material,
             source: Arc::downgrade(tex),
@@ -2543,6 +3065,235 @@ mod tests {
             );
         }
         assert!(screen_matrix(800, 600, [800.0, 600.0]).is_finite());
+    }
+
+    #[test]
+    fn mipmap_box_filter_is_alpha_aware_and_handles_odd_dimensions() {
+        // 1) Opaque 2x2 averages cleanly.
+        let opaque = [
+            100, 50, 0, 255, 200, 150, 100, 255, 100, 50, 0, 255, 200, 150, 100, 255,
+        ];
+        let mut out = Vec::new();
+        downsample_mip_rgba(&opaque, 2, 2, &mut out, 1, 1);
+        assert_eq!(out, vec![150, 100, 50, 255]);
+
+        // 2) ColorKey foliage edge: 2 green opaque texels + 2 transparent black texels.
+        //    Alpha averages to 128, while alpha-weighted RGB retains pure green with zero dark halo!
+        let foliage = [20, 180, 30, 255, 0, 0, 0, 0, 0, 0, 0, 0, 20, 180, 30, 255];
+        downsample_mip_rgba(&foliage, 2, 2, &mut out, 1, 1);
+        assert_eq!(out, vec![20, 180, 30, 128]);
+
+        // 3) All-transparent block falls back to unweighted RGB cleanly without divide-by-zero.
+        let transparent = [10, 20, 30, 0, 30, 40, 50, 0, 10, 20, 30, 0, 30, 40, 50, 0];
+        downsample_mip_rgba(&transparent, 2, 2, &mut out, 1, 1);
+        assert_eq!(out, vec![20, 30, 40, 0]);
+
+        // 4) Odd 3x3 -> 1x1 covers all 9 texels cleanly.
+        let mut odd = vec![0u8; 3 * 3 * 4];
+        for px in odd.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[90, 180, 27, 255]);
+        }
+        downsample_mip_rgba(&odd, 3, 3, &mut out, 1, 1);
+        assert_eq!(out, vec![90, 180, 27, 255]);
+
+        // 5) Rectangular 4x1 -> 2x1 -> 1x1.
+        let strip = [
+            0, 0, 0, 255, 200, 100, 50, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        ];
+        downsample_mip_rgba(&strip, 4, 1, &mut out, 2, 1);
+        assert_eq!(out, vec![100, 50, 25, 255, 255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn bounding_sphere_and_shadow_frustum_culling_accept_inside_and_reject_outside() {
+        let verts = [
+            [-2.0, -1.0, -3.0],
+            [4.0, 5.0, 3.0],
+            [-2.0, 5.0, -3.0],
+            [4.0, -1.0, 3.0],
+        ]
+        .map(|position| Vertex {
+            position,
+            uv: [0.0, 0.0],
+        });
+        let sphere = compute_bounding_sphere(&verts);
+        assert!((sphere[0] - 1.0).abs() < 1e-5);
+        assert!((sphere[1] - 2.0).abs() < 1e-5);
+        assert!((sphere[2] - 0.0).abs() < 1e-5);
+        let expected_r = (3.0f32 * 3.0 + 3.0 * 3.0 + 3.0 * 3.0).sqrt();
+        assert!((sphere[3] - expected_r).abs() < 1e-5);
+
+        let proj = SunShadowProjection {
+            view_proj: Mat4::IDENTITY,
+            right: Vec3::X,
+            up: Vec3::Z,
+            sun_dir: Vec3::Y,
+            snapped_center: Vec3::ZERO,
+            half_extent: 20.0,
+        };
+        assert!(proj.intersects_sphere([0.0, 0.0, 0.0, 1.0]));
+        assert!(proj.intersects_sphere([20.9, 0.0, 0.0, 1.0]));
+        assert!(!proj.intersects_sphere([22.0, 0.0, 0.0, 1.0]));
+        assert!(!proj.intersects_sphere([0.0, 0.0, -25.0, 2.0]));
+        // Beyond far plane (dist_from_sun = 40 - (-50) = 90 > 80 + 1).
+        assert!(!proj.intersects_sphere([0.0, -50.0, 0.0, 1.0]));
+        // Behind near plane (dist_from_sun = 40 - 45 = -5, -5 + 1 < 0.1).
+        assert!(!proj.intersects_sphere([0.0, 45.0, 0.0, 1.0]));
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan or Metal adapter; run with --ignored"]
+    fn gpu_mipmaps_generate_full_chain_for_scene_textures_and_single_mip_for_1x1_and_hud() {
+        let instance = instance();
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
+            .expect("GPU mipmap test requires a graphics adapter");
+        // 16x16 high-frequency checkerboard (alternating black and white pixels).
+        let mut checker = Vec::with_capacity(16 * 16 * 4);
+        for y in 0..16u32 {
+            for x in 0..16u32 {
+                let c = if (x + y) % 2 == 0 { 255u8 } else { 0u8 };
+                checker.extend_from_slice(&[c, c, c, 255]);
+            }
+        }
+        let checker_tex = Arc::new(Texture {
+            width: 16,
+            height: 16,
+            rgba: checker,
+            repeat: [true; 2],
+        });
+        let unit_tex = Arc::new(Texture {
+            width: 1,
+            height: 1,
+            rgba: vec![200, 100, 50, 255],
+            repeat: [false; 2],
+        });
+        let checker_quad = Mesh {
+            vertices: [
+                ([-1.0, -1.0, 0.0], [0.0, 16.0]),
+                ([1.0, -1.0, 0.0], [16.0, 16.0]),
+                ([1.0, 1.0, 0.0], [16.0, 0.0]),
+                ([-1.0, 1.0, 0.0], [0.0, 0.0]),
+            ]
+            .map(|(position, uv)| Vertex { position, uv })
+            .to_vec(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            texture: Some(Arc::clone(&checker_tex)),
+            material: RenderMaterial::Original(OriginalMaterial {
+                color: [1.0; 4],
+                alpha: AlphaMode::Opaque,
+                queue: MaterialQueue::Opaque,
+                has_texture: true,
+                color_key_reference: 0,
+                two_sided: true,
+                front_face: FrontFace::CounterClockwise,
+                visual_z_bias: false,
+                sort_center: [0.0; 3],
+            }),
+        };
+        let unit_quad = Mesh {
+            texture: Some(unit_tex),
+            ..Mesh {
+                vertices: checker_quad.vertices.clone(),
+                indices: checker_quad.indices.clone(),
+                texture: None,
+                material: checker_quad.material,
+            }
+        };
+        let mut renderer = pollster::block_on(Renderer::with_adapter(
+            &adapter,
+            &Scene {
+                meshes: vec![checker_quad, unit_quad],
+            },
+            wgpu::TextureFormat::Rgba8Unorm,
+            true,
+        ))
+        .unwrap();
+        // 16x16 scene texture gets full 5-level mip chain; 1x1 stays at 1 mip.
+        assert_eq!(renderer.draws[0].material.texture.mip_level_count(), 5);
+        assert_eq!(renderer.draws[1].material.texture.mip_level_count(), 1);
+        renderer.set_anisotropy_clamp(4);
+
+        // Fresh 16x16 HUD texture uploaded via OrderedScreenBatch stays at mip_level_count == 1.
+        let hud_tex = Arc::new(Texture {
+            width: 16,
+            height: 16,
+            rgba: vec![255; 16 * 16 * 4],
+            repeat: [false; 2],
+        });
+        let mut hud_batch = renderer.ordered_screen_batch();
+        hud_batch
+            .push(Mesh {
+                vertices: [
+                    ([0.0, 0.0, 0.0], [0.0, 0.0]),
+                    ([16.0, 0.0, 0.0], [1.0, 0.0]),
+                    ([16.0, 16.0, 0.0], [1.0, 1.0]),
+                    ([0.0, 16.0, 0.0], [0.0, 1.0]),
+                ]
+                .map(|(position, uv)| Vertex { position, uv })
+                .to_vec(),
+                indices: vec![0, 1, 2, 0, 2, 3],
+                texture: Some(hud_tex),
+                material: RenderMaterial::Legacy,
+            })
+            .unwrap();
+        // Verify cache entry created for HUD texture has mip_level_count == 1.
+        assert!(renderer
+            .materials
+            .borrow()
+            .values()
+            .any(|cached| cached.material.texture.width() == 16
+                && cached.material.texture.mip_level_count() == 1));
+        drop(hud_batch);
+
+        // Draw heavily minified checkerboard (16 repeats across 32 pixels = 8 texels/pixel -> mip 3+).
+        // With generated mipmaps, center pixel must average to mid-gray (~128) instead of 0 or 255.
+        let frame = SceneRenderFrame {
+            initial_cull: None,
+            viewport: [0, 0, 32, 32],
+            backdrop: SceneRenderPass {
+                view_projection: Mat4::IDENTITY,
+                draws: vec![],
+            },
+            main: SceneRenderPass {
+                view_projection: Mat4::IDENTITY,
+                draws: vec![0],
+            },
+            near: SceneRenderPass {
+                view_projection: Mat4::IDENTITY,
+                draws: vec![],
+            },
+        };
+        let rgba = renderer.readback_scene_frame(32, 32, &frame).unwrap();
+        let center = &rgba[(16 * 32 + 16) * 4..(16 * 32 + 16) * 4 + 4];
+        assert!(
+            center[0].abs_diff(128) <= 6
+                && center[1].abs_diff(128) <= 6
+                && center[2].abs_diff(128) <= 6,
+            "expected filtered mid-gray from generated mipmaps: {center:?}"
+        );
+
+        // update_texture must regenerate all mip levels so minified view updates cleanly to red.
+        let mut solid_red = Vec::with_capacity(16 * 16 * 4);
+        for _ in 0..256 {
+            solid_red.extend_from_slice(&[240, 20, 20, 255]);
+        }
+        renderer
+            .update_texture(
+                0,
+                &Texture {
+                    width: 16,
+                    height: 16,
+                    rgba: solid_red,
+                    repeat: [true; 2],
+                },
+            )
+            .unwrap();
+        let updated = renderer.readback_scene_frame(32, 32, &frame).unwrap();
+        let red_center = &updated[(16 * 32 + 16) * 4..(16 * 32 + 16) * 4 + 4];
+        assert!(
+            red_center[0].abs_diff(240) <= 3 && red_center[1].abs_diff(20) <= 3,
+            "expected update_texture to update mip chain: {red_center:?}"
+        );
     }
 }
 

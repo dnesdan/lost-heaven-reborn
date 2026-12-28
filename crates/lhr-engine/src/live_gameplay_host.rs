@@ -63,10 +63,10 @@ use lhr_engine::{
     scene_render::SceneSnapshotSequence,
     session_cutscene_host::CutsceneCameraPose as HostCutsceneCameraPose,
     session_hud_overlay::{
-        build_hud_overlay_mesh, build_hud_overlay_texture_with_assets,
-        composite_hud_on_png_with_assets, load_localized_text_db, project_world_fx_with_camera,
-        telemetry_from_session_with_text, CarcyclopediaHudCard, HudTextLookup, LiveHudTelemetry,
-        PauseMenuOverlay,
+        build_hud_overlay_mesh, build_hud_overlay_texture_with_assets_into,
+        composite_hud_on_png_with_assets, hud_overlay_fingerprint, load_localized_text_db,
+        project_world_fx_with_camera, telemetry_from_session_with_text, CarcyclopediaHudCard,
+        HudTextLookup, LiveHudTelemetry, PauseMenuOverlay,
     },
     session_input::KeyboardMouseInput,
     session_vehicle_audio_bridge::{
@@ -2550,9 +2550,74 @@ fn boot_mission_session_inner(
 struct SceneGpuSync {
     meshes: Vec<Mesh>,
     has_lighting: Vec<bool>,
+    last_draw_lighting_fingerprints: Vec<Option<u64>>,
+    last_draw_normals: Vec<Option<(usize, u64)>>,
     reflections: Vec<(f32, [f32; 3])>,
     hud_overlay_viewport: Option<[u32; 2]>,
     hud_overlay_empty: bool,
+    hud_rgba_scratch: Vec<u8>,
+    last_hud_fingerprint: Option<(u64, Option<usize>)>,
+}
+
+#[inline]
+fn fnv_mix_u64(hash: &mut u64, value: u64) {
+    *hash ^= value;
+    *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+}
+
+fn mesh_lighting_fingerprint(lighting: &MeshLighting) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    match lighting.mode {
+        lhr_render::LightingMode::LightMap {
+            base_texture,
+            modulate_2x,
+        } => {
+            fnv_mix_u64(&mut h, 1);
+            fnv_mix_u64(
+                &mut h,
+                u64::from(base_texture) | (u64::from(modulate_2x) << 1),
+            );
+        }
+        lhr_render::LightingMode::VertexColors { modulate_2x } => {
+            fnv_mix_u64(&mut h, 2);
+            fnv_mix_u64(&mut h, u64::from(modulate_2x));
+        }
+    }
+    match lighting.atlas.as_ref() {
+        Some(atlas) => {
+            fnv_mix_u64(&mut h, 1);
+            fnv_mix_u64(&mut h, Arc::as_ptr(atlas) as usize as u64);
+            fnv_mix_u64(
+                &mut h,
+                u64::from(atlas.width) | (u64::from(atlas.height) << 32),
+            );
+        }
+        None => fnv_mix_u64(&mut h, 0),
+    }
+    fnv_mix_u64(&mut h, lighting.uv2.len() as u64);
+    for &[u, v] in &lighting.uv2 {
+        let bits = u64::from(u.to_bits()) | (u64::from(v.to_bits()) << 32);
+        fnv_mix_u64(&mut h, bits);
+    }
+    fnv_mix_u64(&mut h, lighting.colors.len() as u64);
+    for &[r, g, b, a] in &lighting.colors {
+        let rg = u64::from(r.to_bits()) | (u64::from(g.to_bits()) << 32);
+        let ba = u64::from(b.to_bits()) | (u64::from(a.to_bits()) << 32);
+        fnv_mix_u64(&mut h, rg);
+        fnv_mix_u64(&mut h, ba);
+    }
+    h
+}
+
+fn mesh_normals_fingerprint(normals: &[[f32; 3]]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    fnv_mix_u64(&mut h, normals.len() as u64);
+    for &[x, y, z] in normals {
+        let xy = u64::from(x.to_bits()) | (u64::from(y.to_bits()) << 32);
+        fnv_mix_u64(&mut h, xy);
+        fnv_mix_u64(&mut h, u64::from(z.to_bits()));
+    }
+    h
 }
 
 fn hud_raster_viewport(viewport: [u32; 2]) -> [u32; 2] {
@@ -2595,10 +2660,14 @@ impl SceneGpuSync {
         renderer: &mut Renderer,
         next_meshes: Vec<Mesh>,
         lighting: &[Option<MeshLighting>],
+        draw_normals: &[Option<Vec<[f32; 3]>>],
         reflections: &[(f32, [f32; 3])],
     ) -> Result<(), String> {
         if lighting.len() != next_meshes.len() {
             return Err("Scene snapshot mesh count and lighting count differ".into());
+        }
+        if draw_normals.len() != next_meshes.len() {
+            return Err("Scene snapshot mesh count and normal count differ".into());
         }
         if reflections.len() != next_meshes.len() {
             return Err("Scene snapshot mesh count and reflection count differ".into());
@@ -2613,6 +2682,14 @@ impl SceneGpuSync {
             self.has_lighting.splice(
                 old_range.clone(),
                 std::iter::repeat_n(false, new_range.len()),
+            );
+            self.last_draw_lighting_fingerprints.splice(
+                old_range.clone(),
+                std::iter::repeat_n(None, new_range.len()),
+            );
+            self.last_draw_normals.splice(
+                old_range.clone(),
+                std::iter::repeat_n(None, new_range.len()),
             );
             self.reflections.splice(
                 old_range,
@@ -2643,12 +2720,35 @@ impl SceneGpuSync {
         for (index, entry) in lighting.iter().enumerate() {
             match entry {
                 Some(mesh_lighting) => {
-                    renderer.set_mesh_lighting(index, mesh_lighting)?;
-                    self.has_lighting[index] = true;
+                    let fp = mesh_lighting_fingerprint(mesh_lighting);
+                    if !self.has_lighting[index]
+                        || self.last_draw_lighting_fingerprints[index] != Some(fp)
+                    {
+                        renderer.set_mesh_lighting(index, mesh_lighting)?;
+                        self.has_lighting[index] = true;
+                        self.last_draw_lighting_fingerprints[index] = Some(fp);
+                    }
                 }
                 None if self.has_lighting[index] => {
                     renderer.clear_mesh_lighting(index)?;
                     self.has_lighting[index] = false;
+                    self.last_draw_lighting_fingerprints[index] = None;
+                }
+                None => {}
+            }
+        }
+        for (index, entry) in draw_normals.iter().enumerate() {
+            match entry {
+                Some(normals) => {
+                    let fp = (normals.len(), mesh_normals_fingerprint(normals));
+                    if self.last_draw_normals[index] != Some(fp) {
+                        renderer.set_mesh_normals(index, normals)?;
+                        self.last_draw_normals[index] = Some(fp);
+                    }
+                }
+                None if self.last_draw_normals[index].is_some() => {
+                    renderer.clear_mesh_normals(index)?;
+                    self.last_draw_normals[index] = None;
                 }
                 None => {}
             }
@@ -2712,6 +2812,7 @@ impl SceneGpuSync {
             }
         }
         self.hud_overlay_empty = false;
+        self.last_hud_fingerprint = None;
         Ok(())
     }
 
@@ -2721,6 +2822,9 @@ impl SceneGpuSync {
     ///
     /// Above 1080p, rasterizes at an aspect-preserving `hud_w × 1080` canvas
     /// so GPU bilinear scaling keeps 4K crisp at 4× lower CPU & PCIe cost.
+    /// Reuses `self.hud_rgba_scratch` to eliminate per-frame multi-megabyte
+    /// heap churn and skips both rasterization and `renderer.update_texture`
+    /// whenever the quantized HUD fingerprint is unchanged.
     fn sync_hud_overlay(
         &mut self,
         renderer: &mut Renderer,
@@ -2729,9 +2833,67 @@ impl SceneGpuSync {
         hud_assets: Option<&MafiaHudAssets>,
     ) -> Result<(), String> {
         let hud_vp = hud_raster_viewport(viewport);
-        let texture =
-            build_hud_overlay_texture_with_assets(hud_vp[0], hud_vp[1], telemetry, hud_assets);
-        self.sync_hud_overlay_texture(renderer, hud_vp, texture)
+        let assets_ptr = hud_assets.map(|a| std::ptr::from_ref(a) as usize);
+        let fingerprint = (
+            hud_overlay_fingerprint(hud_vp, telemetry, hud_assets.is_some()),
+            assets_ptr,
+        );
+        if !self.hud_overlay_empty
+            && self.hud_overlay_viewport == Some(hud_vp)
+            && self.last_hud_fingerprint == Some(fingerprint)
+        {
+            return Ok(());
+        }
+        let [w, h] = build_hud_overlay_texture_with_assets_into(
+            hud_vp[0],
+            hud_vp[1],
+            telemetry,
+            hud_assets,
+            &mut self.hud_rgba_scratch,
+        );
+        let raster_vp = [w, h];
+        let design = [w as f32, h as f32];
+        match hud_overlay_slot_action(self.meshes.len(), self.hud_overlay_viewport, raster_vp) {
+            HudOverlaySlotAction::UpdateInPlace(hud_index) => {
+                // Temporarily move `hud_rgba_scratch` into the upload wrapper and
+                // reclaim its backing allocation immediately after `update_texture`.
+                let rgba = std::mem::take(&mut self.hud_rgba_scratch);
+                let texture = lhr_render::Texture {
+                    width: w,
+                    height: h,
+                    rgba,
+                    repeat: [false, false],
+                };
+                let result = renderer.update_texture(hud_index, &texture);
+                self.hud_rgba_scratch = texture.rgba;
+                result?;
+            }
+            HudOverlaySlotAction::ReplaceOnResize(hud_index) => {
+                let texture = lhr_render::Texture {
+                    width: w,
+                    height: h,
+                    rgba: self.hud_rgba_scratch.clone(),
+                    repeat: [false, false],
+                };
+                let mesh = build_hud_overlay_mesh(design, Arc::new(texture));
+                renderer.replace_meshes(hud_index..hud_index + 1, &[mesh])?;
+                self.hud_overlay_viewport = Some(raster_vp);
+            }
+            HudOverlaySlotAction::Insert(hud_index) => {
+                let texture = lhr_render::Texture {
+                    width: w,
+                    height: h,
+                    rgba: self.hud_rgba_scratch.clone(),
+                    repeat: [false, false],
+                };
+                let mesh = build_hud_overlay_mesh(design, Arc::new(texture));
+                renderer.replace_meshes(hud_index..hud_index, &[mesh])?;
+                self.hud_overlay_viewport = Some(raster_vp);
+            }
+        }
+        self.hud_overlay_empty = false;
+        self.last_hud_fingerprint = Some(fingerprint);
+        Ok(())
     }
 
     /// Synchronize a fully transparent 1×1 HUD overlay (suppressing the in-game
@@ -2754,6 +2916,7 @@ impl SceneGpuSync {
         };
         self.sync_hud_overlay_texture(renderer, [1, 1], texture)?;
         self.hud_overlay_empty = true;
+        self.last_hud_fingerprint = None;
         Ok(())
     }
 }
@@ -3070,6 +3233,7 @@ fn capture_frame_with_hud(
         renderer,
         snapshot.scene.meshes,
         &snapshot.lighting,
+        &snapshot.draw_normals,
         &snapshot.reflections,
     )?;
     renderer
@@ -5580,6 +5744,7 @@ impl LiveGameplaySessionController {
             &mut self.renderer,
             snapshot.scene.meshes,
             &snapshot.lighting,
+            &snapshot.draw_normals,
             &snapshot.reflections,
         )?;
         if self.script_menu.is_open() {
@@ -7235,6 +7400,42 @@ mod tests {
     }
 
     #[test]
+    fn mesh_lighting_and_normal_fingerprints_distinguish_mutations() {
+        let base_normals = vec![[0.0, 1.0, 0.0], [0.0, 0.0, -1.0]];
+        let rotated_normals = vec![[1.0, 0.0, 0.0], [0.0, 0.0, -1.0]];
+        assert_eq!(
+            mesh_normals_fingerprint(&base_normals),
+            mesh_normals_fingerprint(&base_normals)
+        );
+        assert_ne!(
+            mesh_normals_fingerprint(&base_normals),
+            mesh_normals_fingerprint(&rotated_normals)
+        );
+
+        let base_lighting = MeshLighting {
+            uv2: vec![[0.25, 0.5], [0.75, 0.25]],
+            colors: vec![[1.0, 0.9, 0.8, 1.0], [0.5, 0.5, 0.5, 1.0]],
+            atlas: None,
+            mode: lhr_render::LightingMode::VertexColors { modulate_2x: true },
+        };
+        let mut changed_color = MeshLighting {
+            uv2: base_lighting.uv2.clone(),
+            colors: base_lighting.colors.clone(),
+            atlas: None,
+            mode: base_lighting.mode,
+        };
+        changed_color.colors[0][0] = 0.75;
+        assert_eq!(
+            mesh_lighting_fingerprint(&base_lighting),
+            mesh_lighting_fingerprint(&base_lighting)
+        );
+        assert_ne!(
+            mesh_lighting_fingerprint(&base_lighting),
+            mesh_lighting_fingerprint(&changed_color)
+        );
+    }
+
+    #[test]
     fn validate_mission_name_allows_internal_spaces_and_rejects_unsafe_names() {
         for valid in [
             "MISE01",
@@ -7454,7 +7655,8 @@ mod tests {
             &mut renderer,
             vec![make_tri(-0.8, [200, 40, 40]), make_tri(0.6, [40, 200, 40])],
             &[None, None],
-            &[],
+            &[None, None],
+            &[(0.0, [1.0; 3]); 2],
         )
         .unwrap();
         sync.sync_hud_overlay(&mut renderer, [128, 128], &telemetry, None)
@@ -7470,7 +7672,8 @@ mod tests {
                 make_tri(0.6, [40, 200, 40]),
             ],
             &[None, None, None],
-            &[],
+            &[None, None, None],
+            &[(0.0, [1.0; 3]); 3],
         )
         .unwrap();
         sync.sync_hud_overlay(&mut renderer, [128, 128], &telemetry, None)
@@ -7481,7 +7684,8 @@ mod tests {
             &mut renderer,
             vec![make_tri(-0.8, [200, 40, 40])],
             &[None],
-            &[],
+            &[None],
+            &[(0.0, [1.0; 3]); 1],
         )
         .unwrap();
         sync.sync_hud_overlay(&mut renderer, [160, 120], &telemetry, None)

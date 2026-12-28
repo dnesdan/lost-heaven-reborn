@@ -1459,22 +1459,21 @@ pub fn build_session_world_fx(
         let lookup = ModelFrameLookup::borrow(arena, true);
         let max_tram_sq = MAX_TRAM_SHADOW_DIST_M * MAX_TRAM_SHADOW_DIST_M;
         let tram_sun_off = sun_shadow_offset_xz(sun_dir_pc, 0.55);
-        let mut seen_railways = Vec::new();
+        let mut seen_railways = std::collections::HashSet::new();
         for source in [ActorSource::Primary, ActorSource::Static] {
             for slot in world.source(source) {
                 let Some(actor) = *slot else {
                     continue;
                 };
-                if seen_railways.contains(&actor) {
-                    continue;
-                }
                 let Ok(base) = world.state(actor) else {
                     continue;
                 };
                 if base.vtable != ActorVtable::Railway {
                     continue;
                 }
-                seen_railways.push(actor);
+                if !seen_railways.insert(actor) {
+                    continue;
+                }
 
                 let mut pos_dir: Option<([f32; 3], [f32; 3])> = None;
                 if let Some(frame_ref) = base.frame_id() {

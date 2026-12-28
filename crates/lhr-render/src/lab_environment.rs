@@ -47,6 +47,7 @@ pub struct LabEnvironment {
     pub layered_fog_top_y: f32,
     pub layered_fog_density: f32,
     pub water_uv_scroll: [f32; 2],
+    pub dynamic_mesh_lighting: bool,
 }
 impl Default for LabEnvironment {
     fn default() -> Self {
@@ -74,6 +75,7 @@ impl Default for LabEnvironment {
             layered_fog_top_y: 15.,
             layered_fog_density: 0.02,
             water_uv_scroll: [0.0, 0.0],
+            dynamic_mesh_lighting: false,
         }
     }
 }
@@ -261,7 +263,7 @@ impl Renderer {
                 e.water_uv_scroll[1],
                 u8::from(active && (e.water_uv_scroll[0] != 0.0 || e.water_uv_scroll[1] != 0.0))
                     as f32,
-                0.0,
+                u8::from(active && e.dynamic_mesh_lighting) as f32,
             ],
         }
     }
@@ -357,6 +359,7 @@ mod tests {
         let defaults = LabEnvironment::default();
         defaults.validate().unwrap();
         assert!(!defaults.enabled);
+        assert!(!defaults.dynamic_mesh_lighting);
         for value in [f32::NAN, f32::INFINITY, -1., 4.1] {
             assert!(LabEnvironment {
                 exposure: value,
@@ -743,5 +746,160 @@ mod gpu_tests {
         let custom_srgb = srgb.readback(64, 64, &view).unwrap();
         close(center(&custom_unorm), [51, 102, 153, 255]);
         close(center(&custom_srgb), [51, 102, 153, 255]);
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan or Metal adapter; run with --ignored"]
+    fn smooth_normals_and_dynamic_mesh_lighting_shade_unlightmapped_meshes_and_preserve_defaults() {
+        let scene = Scene {
+            meshes: vec![quad([220, 220, 220, 255], 1.2)],
+        };
+        let view = camera();
+        for format in [
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        ] {
+            let mut renderer = renderer(&scene, format);
+            let baseline = renderer.readback(64, 64, &view).unwrap();
+            close(center(&baseline), [220, 220, 220, 255]);
+
+            // Validation rejects bad index, wrong length, and nonfinite normals.
+            assert!(renderer.set_mesh_normals(99, &[[0., 0., 1.]; 4]).is_err());
+            assert!(renderer.clear_mesh_normals(99).is_err());
+            assert!(renderer.set_mesh_normals(0, &[[0., 0., 1.]; 3]).is_err());
+            assert!(renderer
+                .set_mesh_normals(0, &[[f32::NAN, 0., 1.]; 4])
+                .is_err());
+            assert!(renderer
+                .set_mesh_normals(0, &[[0., f32::INFINITY, 1.]; 4])
+                .is_err());
+            assert_eq!(renderer.readback(64, 64, &view).unwrap(), baseline);
+
+            // Setting smooth normals while dynamic_mesh_lighting is false keeps output bit-identical.
+            let sunlit_n = [0.0, 0.707_106_77, 0.707_106_77];
+            renderer.set_mesh_normals(0, &[sunlit_n; 4]).unwrap();
+            assert_eq!(renderer.readback(64, 64, &view).unwrap(), baseline);
+            // Calling set_mesh_normals again with identical bytes is a no-op dirty hit.
+            renderer.set_mesh_normals(0, &[sunlit_n; 4]).unwrap();
+            assert_eq!(renderer.readback(64, 64, &view).unwrap(), baseline);
+
+            // Enabling dynamic_mesh_lighting shades the quad according to smooth normals + sun/hemisphere.
+            let day_env = LabEnvironment {
+                enabled: true,
+                ambient: 0.6,
+                sun_intensity: 1.2,
+                sun_azimuth_degrees: 0.0,
+                sun_elevation_degrees: 45.0,
+                sun_color: [1.0, 0.92, 0.80],
+                dynamic_mesh_lighting: true,
+                ..Default::default()
+            };
+            renderer
+                .set_lab_environment(day_env, view.eye.to_array(), 0.0)
+                .unwrap();
+            let sunlit = renderer.readback(64, 64, &view).unwrap();
+            let sunlit_px = center(&sunlit);
+
+            // Flip normal away from sun + downward: must become much darker than sunlit side.
+            renderer
+                .set_mesh_normals(0, &[[0.0, -0.707_106_77, -0.707_106_77]; 4])
+                .unwrap();
+            let shaded = renderer.readback(64, 64, &view).unwrap();
+            let shaded_px = center(&shaded);
+            assert!(
+                sunlit_px[0] > shaded_px[0].saturating_add(90)
+                    && sunlit_px[1] > shaded_px[1].saturating_add(80),
+                "expected directional sun shading contrast ({format:?}): sunlit={sunlit_px:?}, shaded={shaded_px:?}"
+            );
+
+            // Pure hemisphere test (sun_intensity = 0): sky-facing normal brighter than ground-facing.
+            renderer
+                .set_lab_environment(
+                    LabEnvironment {
+                        sun_intensity: 0.0,
+                        ..day_env
+                    },
+                    view.eye.to_array(),
+                    0.0,
+                )
+                .unwrap();
+            renderer.set_mesh_normals(0, &[[0.0, 1.0, 0.0]; 4]).unwrap();
+            let sky_px: [u8; 4] = center(&renderer.readback(64, 64, &view).unwrap())
+                .try_into()
+                .unwrap();
+            renderer
+                .set_mesh_normals(0, &[[0.0, -1.0, 0.0]; 4])
+                .unwrap();
+            let ground_px: [u8; 4] = center(&renderer.readback(64, 64, &view).unwrap())
+                .try_into()
+                .unwrap();
+            assert!(
+                sky_px[2] > ground_px[2].saturating_add(45) && sky_px[2] > sky_px[0],
+                "expected cool sky hemisphere brighter than warm ground ({format:?}): sky={sky_px:?}, ground={ground_px:?}"
+            );
+
+            // Nighttime dynamic mesh responds cleanly to dark ambient + dynamic point light.
+            renderer
+                .set_lab_environment(
+                    LabEnvironment {
+                        ambient: 0.18,
+                        sun_intensity: 0.15,
+                        sun_color: [0.5, 0.6, 0.75],
+                        ..day_env
+                    },
+                    view.eye.to_array(),
+                    0.0,
+                )
+                .unwrap();
+            renderer.set_mesh_normals(0, &[[0.0, 0.0, 1.0]; 4]).unwrap();
+            let night_dark: [u8; 4] = center(&renderer.readback(64, 64, &view).unwrap())
+                .try_into()
+                .unwrap();
+            assert!(
+                night_dark[0] < 75,
+                "night dynamic mesh should not glow full-bright ({format:?}): {night_dark:?}"
+            );
+            renderer
+                .set_dynamic_lights(&[DynamicLight::point(
+                    [0.0, 0.0, 1.2],
+                    6.0,
+                    [1.0, 0.95, 0.85],
+                    1.8,
+                )])
+                .unwrap();
+            let night_headlight: [u8; 4] = center(&renderer.readback(64, 64, &view).unwrap())
+                .try_into()
+                .unwrap();
+            assert!(
+                night_headlight[0] > night_dark[0].saturating_add(50),
+                "dynamic light should brighten night dynamic mesh ({format:?}): dark={night_dark:?}, lit={night_headlight:?}"
+            );
+            renderer.set_dynamic_lights(&[]).unwrap();
+
+            // Baked VertexColors (lighting_mode == 2) bypasses dynamic_mesh_lighting.
+            renderer
+                .set_mesh_lighting(
+                    0,
+                    &MeshLighting {
+                        uv2: vec![[0.5, 0.5]; 4],
+                        colors: vec![[1.0, 1.0, 1.0, 1.0]; 4],
+                        atlas: None,
+                        mode: LightingMode::VertexColors { modulate_2x: false },
+                    },
+                )
+                .unwrap();
+            let vc_px: [u8; 4] = center(&renderer.readback(64, 64, &view).unwrap())
+                .try_into()
+                .unwrap();
+            close(&vc_px, [220, 220, 220, 255]);
+            renderer.clear_mesh_lighting(0).unwrap();
+
+            // Clearing smooth normals skips dynamic_mesh_lighting and restores baseline.
+            renderer.clear_mesh_normals(0).unwrap();
+            close(
+                center(&renderer.readback(64, 64, &view).unwrap()),
+                [220, 220, 220, 255],
+            );
+        }
     }
 }
