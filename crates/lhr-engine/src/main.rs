@@ -4037,6 +4037,91 @@ impl MenuMusicPlayer {
     }
 }
 
+/// Pure, finite-guarded 3D `00menu` office camera framing target for the
+/// highlighted Czech Main Menu item (`selected_index`), with subtle ambient
+/// breathing (`sin(t * 0.45)`).
+pub(crate) fn menu_camera_target_for_selection(
+    base_eye: [f32; 3],
+    base_dir: [f32; 3],
+    selected_index: usize,
+    elapsed_sec: f32,
+) -> ([f32; 3], [f32; 3]) {
+    let eye0 = Vec3::from_array(base_eye.map(|v| if v.is_finite() { v } else { 0.0 }));
+    let raw_dir = Vec3::from_array(base_dir.map(|v| if v.is_finite() { v } else { 0.0 }));
+    let forward = if raw_dir.length_squared() > 1e-8 {
+        raw_dir.normalize()
+    } else {
+        Vec3::Z
+    };
+    let world_up = if forward.y.abs() > 0.98 {
+        Vec3::X
+    } else {
+        Vec3::Y
+    };
+    let right_raw = forward.cross(world_up);
+    let right = if right_raw.length_squared() > 1e-8 {
+        right_raw.normalize()
+    } else {
+        Vec3::X
+    };
+    let up_raw = right.cross(forward);
+    let up = if up_raw.length_squared() > 1e-8 {
+        up_raw.normalize()
+    } else {
+        Vec3::Y
+    };
+
+    // (right_m, up_m, forward_m, yaw_rad, pitch_rad) in local camera space.
+    const FRAMING_PRESETS: [(f32, f32, f32, f32, f32); 8] = [
+        // 0: Nová hra — classic authored `intro_pos` desk framing.
+        (0.00, 0.00, 0.00, 0.00, 0.00),
+        // 1: Nahrát hru — slight left pan over the desk dossier / cabinet.
+        (-0.28, 0.06, 0.14, 0.09, -0.02),
+        // 2: Volná jízda — angled right toward the Lost Heaven office window.
+        (0.34, 0.10, 0.18, -0.14, 0.03),
+        // 3: Závodní šampionát — lower dynamic angle over the projector & desk.
+        (-0.18, -0.09, 0.30, 0.06, 0.04),
+        // 4: Výběr scény — close framing over the desk map & projector.
+        (0.22, -0.06, 0.34, -0.10, -0.04),
+        // 5: Nastavení — elevated framing over the office lamp & bookshelf.
+        (-0.36, 0.14, -0.12, 0.15, -0.05),
+        // 6: Autoři / Profil — gentle right-side framing over the character file.
+        (0.14, 0.08, 0.24, -0.07, -0.03),
+        // 7: Konec — pulled-back wide framing toward the office exit.
+        (0.04, 0.16, -0.32, 0.04, -0.06),
+    ];
+    let (rx, ry, rz, yaw, pitch) = FRAMING_PRESETS[selected_index % FRAMING_PRESETS.len()];
+
+    let t = if elapsed_sec.is_finite() {
+        elapsed_sec
+    } else {
+        0.0
+    };
+    let breath_sin = (t * 0.45).sin();
+    let breath_cos = (t * 0.45 * 0.7).cos();
+
+    let target_eye_vec =
+        eye0 + right * (rx + breath_cos * 0.025) + up * (ry + breath_sin * 0.018) + forward * rz;
+    let target_eye = target_eye_vec
+        .to_array()
+        .map(|v| if v.is_finite() { v } else { 0.0 });
+
+    let total_yaw = yaw + breath_cos * 0.008;
+    let total_pitch = (pitch + breath_sin * 0.006).clamp(-0.45, 0.45);
+    let dir_yaw = forward * total_yaw.cos() + right * total_yaw.sin();
+    let dir_pitched = dir_yaw * total_pitch.cos() + up * total_pitch.sin();
+    let target_dir_vec = if dir_pitched.is_finite() && dir_pitched.length_squared() > 1e-8 {
+        dir_pitched.normalize()
+    } else {
+        forward
+    };
+    let target_dir = target_dir_vec
+        .to_array()
+        .map(|v| if v.is_finite() { v } else { 0.0 });
+
+    (target_eye, target_dir)
+}
+
 /// Single-`EventLoop` host shell that seamlessly switches the active window
 /// between the Czech Main Menu (`App`) and full live playable gameplay
 /// (`LiveGameplaySessionController`) without process restarts or nested loops.
@@ -4063,6 +4148,13 @@ struct MainShellApp {
     freeride_preset_index: usize,
     active_launch: Option<MenuGameplayLaunch>,
     gameplay_window_focused: bool,
+    menu_camera_base_eye: [f32; 3],
+    menu_camera_base_dir: [f32; 3],
+    menu_camera_focus_dist: f32,
+    menu_camera_current_eye: [f32; 3],
+    menu_camera_current_dir: [f32; 3],
+    menu_camera_started_at: std::time::Instant,
+    menu_camera_last_tick: Option<std::time::Instant>,
 }
 
 impl MainShellApp {
@@ -4107,6 +4199,22 @@ impl MainShellApp {
                 .set_volume_levels(options.music_volume, options.sfx_volume);
         }
         let freeride_preset_index = options.freeride_preset_index % FREERIDE_PRESETS.len();
+        let menu_camera_base_eye =
+            app.camera
+                .eye
+                .to_array()
+                .map(|v| if v.is_finite() { v } else { 0.0 });
+        let raw_focus = app.camera.target - app.camera.eye;
+        let menu_camera_focus_dist = if raw_focus.is_finite() && raw_focus.length() > 0.05 {
+            raw_focus.length()
+        } else {
+            5.0
+        };
+        let menu_camera_base_dir = if raw_focus.is_finite() && raw_focus.length_squared() > 1e-8 {
+            raw_focus.normalize().to_array()
+        } else {
+            [0.0, 0.0, 1.0]
+        };
         Self {
             app,
             state: MenuGameplayStateMachine::default(),
@@ -4130,6 +4238,92 @@ impl MainShellApp {
             freeride_preset_index,
             active_launch: None,
             gameplay_window_focused: true,
+            menu_camera_base_eye,
+            menu_camera_base_dir,
+            menu_camera_focus_dist,
+            menu_camera_current_eye: menu_camera_base_eye,
+            menu_camera_current_dir: menu_camera_base_dir,
+            menu_camera_started_at: std::time::Instant::now(),
+            menu_camera_last_tick: None,
+        }
+    }
+
+    fn menu_camera_selection_index(&self) -> usize {
+        if self.scene_selector_open {
+            return 4;
+        }
+        if self.options_open {
+            return 5;
+        }
+        if self.credits_screen.is_some() || self.profile_select.is_some() {
+            return 6;
+        }
+        match self.app.ui.as_ref().map(|ui| ui.activate()) {
+            Some(menu::Action::NewGame | menu::Action::Intro) | None => 0,
+            Some(menu::Action::LoadGame | menu::Action::Tutorial) => 1,
+            Some(menu::Action::FreeRide | menu::Action::Extreme) => 2,
+            Some(
+                menu::Action::Racing | menu::Action::Carcyclopedia | menu::Action::Multiplayer,
+            ) => 3,
+            Some(menu::Action::Options) => 5,
+            Some(menu::Action::Credits | menu::Action::Profile) => 6,
+            Some(menu::Action::Quit) => 7,
+            Some(menu::Action::Unsupported(id)) => (id as usize) % 8,
+        }
+    }
+
+    fn update_animated_menu_camera(&mut self) {
+        if !self.interactive_menu_active()
+            || self.app.options.headless
+            || self.app.options.frames > 0
+        {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let dt = self
+            .menu_camera_last_tick
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+            .unwrap_or(1.0 / 60.0)
+            .clamp(0.0, 0.1);
+        self.menu_camera_last_tick = Some(now);
+        let elapsed_sec = now
+            .saturating_duration_since(self.menu_camera_started_at)
+            .as_secs_f32();
+        let selected_index = self.menu_camera_selection_index();
+        let (target_eye, target_dir) = menu_camera_target_for_selection(
+            self.menu_camera_base_eye,
+            self.menu_camera_base_dir,
+            selected_index,
+            elapsed_sec,
+        );
+        let alpha = (1.0 - (-dt * 4.5).exp()).clamp(0.0, 1.0);
+        for axis in 0..3 {
+            let next_eye = self.menu_camera_current_eye[axis]
+                + (target_eye[axis] - self.menu_camera_current_eye[axis]) * alpha;
+            self.menu_camera_current_eye[axis] = if next_eye.is_finite() {
+                next_eye
+            } else {
+                target_eye[axis]
+            };
+            let next_dir = self.menu_camera_current_dir[axis]
+                + (target_dir[axis] - self.menu_camera_current_dir[axis]) * alpha;
+            self.menu_camera_current_dir[axis] = if next_dir.is_finite() {
+                next_dir
+            } else {
+                target_dir[axis]
+            };
+        }
+        let dir_vec = Vec3::from_array(self.menu_camera_current_dir);
+        let unit_dir = if dir_vec.is_finite() && dir_vec.length_squared() > 1e-8 {
+            dir_vec.normalize()
+        } else {
+            Vec3::from_array(target_dir)
+        };
+        self.menu_camera_current_dir = unit_dir.to_array();
+        let eye_vec = Vec3::from_array(self.menu_camera_current_eye);
+        if eye_vec.is_finite() && unit_dir.is_finite() {
+            self.app.camera.eye = eye_vec;
+            self.app.camera.target = eye_vec + unit_dir * self.menu_camera_focus_dist;
         }
     }
 
@@ -4662,6 +4856,7 @@ impl MainShellApp {
         self.app.menu_shift = false;
         self.app.pointer.leave();
         self.menu_pointer_physical = None;
+        self.menu_camera_last_tick = None;
         self.app
             .runtime_engine
             .reset_clock(&mut self.app.clock_backend);
@@ -5319,6 +5514,7 @@ impl ApplicationHandler for MainShellApp {
             return;
         }
         if self.interactive_menu_active() {
+            self.update_animated_menu_camera();
             if let Some(music) = self.menu_music.as_mut() {
                 music.pump();
             }
@@ -5776,7 +5972,7 @@ fn run_play_video_capture(
 }
 
 struct VideoPlayerApp {
-    playback: lhr_engine::video_player::VideoPlaybackState,
+    playback: lhr_engine::video_player::InteractiveVideoPlayback,
     rect: lhr_engine::video_player::VideoRect,
     linear: bool,
     initial_scene: Option<Scene>,
@@ -5794,6 +5990,7 @@ impl VideoPlayerApp {
         if self.error.is_none() {
             self.error = Some(message.into());
         }
+        self.playback.skip();
         event_loop.exit();
     }
 }
@@ -5909,8 +6106,8 @@ impl ApplicationHandler for VideoPlayerApp {
                     .unwrap_or(0);
                 self.last_tick = Some(now);
 
-                let src_w = self.playback.video().width;
-                let src_h = self.playback.video().height;
+                let src_w = self.playback.width();
+                let src_h = self.playback.height();
                 let rect = self.rect;
                 let next_rgba = {
                     if self.playback.advance(dt_ms).is_none() {
@@ -5985,24 +6182,20 @@ fn run_play_video_interactive(
     linear: bool,
 ) -> Result<(), String> {
     let resolved = resolve_cli_video_path(root, target)?;
-    let decoded = lhr_engine::video_player::decode_video_file(
-        &resolved,
-        lhr_engine::video_player::MAX_DECODED_FRAMES,
-    )?;
+    let playback = lhr_engine::video_player::InteractiveVideoPlayback::open(&resolved)?;
+    let width = playback.width();
+    let height = playback.height();
+    let fps = playback.fps();
+    let streaming = playback.is_streaming();
     let [dst_w, dst_h] = VIDEO_CAPTURE_SIZE;
-    let rect = lhr_engine::video_player::compute_play_logo_rect(
-        dst_w,
-        dst_h,
-        decoded.width as f32,
-        decoded.height as f32,
-    );
+    let rect =
+        lhr_engine::video_player::compute_play_logo_rect(dst_w, dst_h, width as f32, height as f32);
     let first_rgba = lhr_engine::video_player::blit_video_frame_letterboxed(
-        decoded
-            .frames_rgba
-            .first()
+        playback
+            .current_frame()
             .ok_or_else(|| format!("Decoded video {} contained no frames", resolved.display()))?,
-        decoded.width,
-        decoded.height,
+        width,
+        height,
         dst_w,
         dst_h,
         rect,
@@ -6015,11 +6208,6 @@ fn run_play_video_interactive(
             repeat: [false; 2],
         })],
     };
-    let width = decoded.width;
-    let height = decoded.height;
-    let fps = decoded.fps;
-    let total_frames = decoded.frames_rgba.len();
-    let playback = lhr_engine::video_player::VideoPlaybackState::new(decoded);
     let event_loop = EventLoop::new().map_err(|_| "Cannot initialize video playback event loop")?;
     let mut app = VideoPlayerApp {
         playback,
@@ -6037,6 +6225,9 @@ fn run_play_video_interactive(
     let event_result = event_loop
         .run_app(&mut app)
         .map_err(|_| "Video playback event loop failed");
+    if !app.playback.finished && !app.playback.skipped {
+        app.playback.skip();
+    }
     if let Some(renderer) = &app.renderer {
         renderer.device.poll(wgpu::Maintain::Wait);
     }
@@ -6045,12 +6236,13 @@ fn run_play_video_interactive(
         return Err(error);
     }
     println!(
-        "Video playback complete: source={} {}x{} @{:.2}fps frames={} skipped={}",
+        "Video playback complete: source={} {}x{} @{:.2}fps streaming={} frame={} skipped={}",
         resolved.display(),
         width,
         height,
         fps,
-        total_frames,
+        streaming,
+        app.playback.current_frame_index(),
         app.playback.skipped,
     );
     Ok(())
@@ -8120,17 +8312,17 @@ mod menu_live_gameplay_state_machine_tests {
         let overlay = build_options_menu_overlay(&options, idx);
         assert_eq!(overlay.title, "NASTAVENÍ");
         assert_eq!(overlay.items.len(), options.menu_items().len());
-        assert_eq!(overlay.items.len(), 9);
+        assert_eq!(overlay.items.len(), 12);
         assert_eq!(overlay.selected_index, 2);
         assert_eq!(overlay.items[2], "Jednotky rychlosti: MPH");
 
-        // Wrap ArrowUp from 0 -> 8 ("Zpět"), then Enter closes modal.
+        // Wrap ArrowUp from 0 -> 11 ("Zpět"), then Enter closes modal.
         idx = 0;
         assert_eq!(
             handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::ArrowUp),
             OptionsMenuKeyOutcome::RefreshOverlay { save: false }
         );
-        assert_eq!(idx, 8);
+        assert_eq!(idx, 11);
         assert_eq!(
             handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::Enter),
             OptionsMenuKeyOutcome::RefreshOverlay { save: true }
@@ -8325,5 +8517,70 @@ mod menu_live_gameplay_state_machine_tests {
         assert!(selector.create_new_profile(&tmp_dir).is_err());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn menu_camera_target_for_selection_produces_distinct_finite_poses() {
+        let base_eye = [1.5, 1.65, -2.4];
+        let base_dir = [0.0, -0.05, 1.0];
+
+        let mut poses = Vec::new();
+        for idx in 0..8 {
+            let (eye, dir) = menu_camera_target_for_selection(base_eye, base_dir, idx, 0.0);
+            assert!(
+                eye.iter().all(|v| v.is_finite()),
+                "eye non-finite for idx {idx}"
+            );
+            assert!(
+                dir.iter().all(|v| v.is_finite()),
+                "dir non-finite for idx {idx}"
+            );
+            let dir_len = Vec3::from_array(dir).length();
+            assert!(
+                (dir_len - 1.0).abs() < 1e-4,
+                "dir must be unit-length for idx {idx}, got {dir_len}"
+            );
+            poses.push((eye, dir));
+        }
+
+        // Verify different menu indices produce distinct framing poses.
+        for i in 0..poses.len() {
+            for j in (i + 1)..poses.len() {
+                let eye_diff =
+                    (Vec3::from_array(poses[i].0) - Vec3::from_array(poses[j].0)).length();
+                let dir_diff =
+                    (Vec3::from_array(poses[i].1) - Vec3::from_array(poses[j].1)).length();
+                assert!(
+                    eye_diff > 1e-3 || dir_diff > 1e-3,
+                    "menu indices {i} and {j} produced identical camera poses"
+                );
+            }
+        }
+
+        // Subtle ambient breathing moves the camera smoothly over time.
+        let (eye_t0, dir_t0) = menu_camera_target_for_selection(base_eye, base_dir, 0, 0.0);
+        let (eye_t1, dir_t1) = menu_camera_target_for_selection(base_eye, base_dir, 0, 3.5);
+        assert!(
+            (Vec3::from_array(eye_t1) - Vec3::from_array(eye_t0)).length() > 1e-4
+                || (Vec3::from_array(dir_t1) - Vec3::from_array(dir_t0)).length() > 1e-4,
+            "ambient breathing should subtly animate the camera over time"
+        );
+
+        // NaN / Infinity elapsed time and non-finite inputs must remain finite.
+        for bad_t in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let (eye, dir) = menu_camera_target_for_selection(base_eye, base_dir, 2, bad_t);
+            assert!(eye.iter().all(|v| v.is_finite()));
+            assert!(dir.iter().all(|v| v.is_finite()));
+            assert!((Vec3::from_array(dir).length() - 1.0).abs() < 1e-4);
+        }
+        let (eye_bad, dir_bad) = menu_camera_target_for_selection(
+            [f32::NAN, 0.0, f32::INFINITY],
+            [0.0, 0.0, 0.0],
+            3,
+            f32::NAN,
+        );
+        assert!(eye_bad.iter().all(|v| v.is_finite()));
+        assert!(dir_bad.iter().all(|v| v.is_finite()));
+        assert!((Vec3::from_array(dir_bad).length() - 1.0).abs() < 1e-4);
     }
 }

@@ -1623,6 +1623,7 @@ pub struct InteractiveInputTracker {
     pending_reload: bool,
     pending_use_medkit: bool,
     pending_retry: bool,
+    pending_manual_shift_delta: i8,
     pending_screenshot: bool,
     pending_mouse_yaw_delta: f32,
     pending_mouse_pitch_delta: f32,
@@ -1687,6 +1688,18 @@ impl InteractiveInputTracker {
                 KeyCode::KeyB => self.pending_radio_delta = -1,
                 KeyCode::KeyF => self.pending_fire_weapon = true,
                 KeyCode::KeyG => self.pending_use_medkit = true,
+                KeyCode::KeyX | KeyCode::PageUp => {
+                    self.pending_manual_shift_delta = self
+                        .pending_manual_shift_delta
+                        .saturating_add(1)
+                        .clamp(-1, 1);
+                }
+                KeyCode::KeyV | KeyCode::PageDown => {
+                    self.pending_manual_shift_delta = self
+                        .pending_manual_shift_delta
+                        .saturating_sub(1)
+                        .clamp(-1, 1);
+                }
                 KeyCode::KeyR => {
                     self.pending_reload = true;
                     self.pending_retry = true;
@@ -1778,6 +1791,7 @@ impl InteractiveInputTracker {
         self.pending_reload = false;
         self.pending_use_medkit = false;
         self.pending_retry = false;
+        self.pending_manual_shift_delta = 0;
         self.pending_screenshot = false;
         self.pending_mouse_yaw_delta = 0.0;
         self.pending_mouse_pitch_delta = 0.0;
@@ -1785,11 +1799,20 @@ impl InteractiveInputTracker {
         self.last_cursor_pos = None;
     }
 
-    /// Consume input for one fixed 16 ms gameplay tick. Held movement and
-    /// camera orbit keys persist until released; edge-triggered keys (`E`,
-    /// `C`, `L`, `F5`, `1`/`2`/`3`/`4`, `Q`, `F`/LMB, `R`) and pending
-    /// mouse-look deltas fire for a single tick only.
+    /// Consume input for one fixed 16 ms gameplay tick using default control
+    /// options. Held movement and camera orbit keys persist until released;
+    /// edge-triggered keys (`E`, `C`, `L`, `F5`, `1`/`2`/`3`/`4`, `Q`, `F`/LMB,
+    /// `R`, `X`/`PageUp`, `V`/`PageDown`) and pending mouse-look deltas fire
+    /// for a single tick only.
+    #[cfg(test)]
     pub fn take_tick_input(&mut self) -> GameplayInputState {
+        self.take_tick_input_with_options(&GameOptions::default())
+    }
+
+    /// Consume input for one fixed 16 ms gameplay tick, applying persistent
+    /// player control options (`mouse_sensitivity`, `invert_mouse_y`,
+    /// `manual_transmission`).
+    pub fn take_tick_input_with_options(&mut self, options: &GameOptions) -> GameplayInputState {
         let forward = f32::from(u8::from(self.held.contains(&KeyCode::KeyW)));
         let backward = f32::from(u8::from(self.held.contains(&KeyCode::KeyS)));
         let left = f32::from(u8::from(self.held.contains(&KeyCode::KeyA)));
@@ -1816,15 +1839,30 @@ impl InteractiveInputTracker {
         let reload_weapon = std::mem::take(&mut self.pending_reload);
         let use_medkit_pressed = std::mem::take(&mut self.pending_use_medkit);
         let retry_game_over = std::mem::take(&mut self.pending_retry);
+        let manual_shift_delta = std::mem::take(&mut self.pending_manual_shift_delta).clamp(-1, 1);
+
+        let sensitivity =
+            if options.mouse_sensitivity.is_finite() && options.mouse_sensitivity > 0.0 {
+                options.mouse_sensitivity
+            } else {
+                1.0
+            };
         let raw_mouse_yaw = std::mem::take(&mut self.pending_mouse_yaw_delta);
-        let mouse_yaw_delta = if raw_mouse_yaw.is_finite() {
-            raw_mouse_yaw.clamp(-MAX_MOUSE_LOOK_DELTA_RAD, MAX_MOUSE_LOOK_DELTA_RAD)
+        let scaled_mouse_yaw = raw_mouse_yaw * sensitivity;
+        let mouse_yaw_delta = if scaled_mouse_yaw.is_finite() {
+            scaled_mouse_yaw.clamp(-MAX_MOUSE_LOOK_DELTA_RAD, MAX_MOUSE_LOOK_DELTA_RAD)
         } else {
             0.0
         };
         let raw_mouse_pitch = std::mem::take(&mut self.pending_mouse_pitch_delta);
-        let mouse_pitch_delta = if raw_mouse_pitch.is_finite() {
-            raw_mouse_pitch.clamp(-MAX_MOUSE_LOOK_DELTA_RAD, MAX_MOUSE_LOOK_DELTA_RAD)
+        let oriented_mouse_pitch = if options.invert_mouse_y {
+            -raw_mouse_pitch
+        } else {
+            raw_mouse_pitch
+        };
+        let scaled_mouse_pitch = oriented_mouse_pitch * sensitivity;
+        let mouse_pitch_delta = if scaled_mouse_pitch.is_finite() {
+            scaled_mouse_pitch.clamp(-MAX_MOUSE_LOOK_DELTA_RAD, MAX_MOUSE_LOOK_DELTA_RAD)
         } else {
             0.0
         };
@@ -1851,6 +1889,8 @@ impl InteractiveInputTracker {
             reload_weapon,
             use_medkit_pressed,
             retry_game_over,
+            manual_transmission: options.manual_transmission,
+            manual_shift_delta,
             look_yaw_delta: yaw_dir * CAMERA_ORBIT_YAW_STEP_RAD + mouse_yaw_delta,
             look_pitch_delta: pitch_dir * CAMERA_ORBIT_PITCH_STEP_RAD + mouse_pitch_delta,
         }
@@ -5259,7 +5299,7 @@ impl LiveGameplaySessionController {
                             .combat
                             .set_toast(format!("RÁDIO: {track_title}"), 2600);
                     }
-                    let input = self.input.take_tick_input();
+                    let input = self.input.take_tick_input_with_options(&self.options);
                     let report = self
                         .session
                         .tick_gameplay(FIXED_TICK_MS, &input)
@@ -7677,7 +7717,7 @@ mod tests {
         );
         assert!((options.music_volume - initial_music).abs() < 1e-6);
 
-        // ArrowUp wraps 0 -> 8 ("Zpět"); ArrowDown wraps 8 -> 0 -> 1 -> 2 (speedometer_mph).
+        // ArrowUp wraps 0 -> 11 ("Zpět"); ArrowDown wraps 11 -> 0 -> 1 -> 2 (speedometer_mph).
         assert_eq!(
             handle_options_menu_key(
                 &mut open,
@@ -7694,7 +7734,7 @@ mod tests {
                 changed_or_closed: false,
             }
         );
-        assert_eq!(selected, 8);
+        assert_eq!(selected, 11);
         for expected in [0, 1, 2] {
             let res = handle_options_menu_key(
                 &mut open,
@@ -7731,8 +7771,8 @@ mod tests {
         assert!(options.speedometer_mph);
         assert!(open);
 
-        // Navigate to row 8 ("Zpět") and press Enter to close.
-        for expected in [3, 4, 5, 6, 7, 8] {
+        // Navigate to row 11 ("Zpět") and press Enter to close.
+        for expected in [3, 4, 5, 6, 7, 8, 9, 10, 11] {
             handle_options_menu_key(
                 &mut open,
                 &mut selected,
@@ -7832,9 +7872,9 @@ mod tests {
         };
         assert_eq!(overlay.title, "NASTAVENÍ");
         assert_eq!(overlay.items.len(), options.menu_items().len());
-        assert_eq!(overlay.items.len(), 9);
+        assert_eq!(overlay.items.len(), 12);
         assert_eq!(overlay.items[2], "Jednotky rychlosti: MPH");
-        assert_eq!(overlay.items[8], "Zpět");
+        assert_eq!(overlay.items[11], "Zpět");
     }
 
     #[test]
@@ -8756,5 +8796,189 @@ mod tests {
         let cfg = InteractiveGameplayConfig::new(PathBuf::from("game"), "mise06-autodrom");
         assert!(!cfg.championship_mode);
         assert!(cfg.pending_binary_save.is_none());
+    }
+
+    #[test]
+    fn manual_shift_delta_edge_triggers_on_x_pageup_v_pagedown_and_consumes() {
+        let mut tracker = InteractiveInputTracker::default();
+
+        // KeyX triggers +1 once, then resets to 0 on the following tick.
+        assert!(!tracker.on_key(KeyCode::KeyX, ElementState::Pressed, false, false));
+        assert_eq!(tracker.take_tick_input().manual_shift_delta, 1);
+        assert_eq!(tracker.take_tick_input().manual_shift_delta, 0);
+
+        // Repeat and synthetic presses do not trigger shifts.
+        assert!(!tracker.on_key(KeyCode::KeyX, ElementState::Pressed, true, false));
+        assert!(!tracker.on_key(KeyCode::PageUp, ElementState::Pressed, false, true));
+        assert!(!tracker.on_key(KeyCode::KeyV, ElementState::Pressed, true, false));
+        assert!(!tracker.on_key(KeyCode::PageDown, ElementState::Pressed, false, true));
+        assert_eq!(tracker.take_tick_input().manual_shift_delta, 0);
+
+        // PageUp triggers +1; KeyV and PageDown each trigger -1.
+        assert!(!tracker.on_key(KeyCode::PageUp, ElementState::Pressed, false, false));
+        assert_eq!(tracker.take_tick_input().manual_shift_delta, 1);
+        assert_eq!(tracker.take_tick_input().manual_shift_delta, 0);
+
+        assert!(!tracker.on_key(KeyCode::KeyV, ElementState::Pressed, false, false));
+        assert_eq!(tracker.take_tick_input().manual_shift_delta, -1);
+        assert_eq!(tracker.take_tick_input().manual_shift_delta, 0);
+
+        assert!(!tracker.on_key(KeyCode::PageDown, ElementState::Pressed, false, false));
+        assert_eq!(tracker.take_tick_input().manual_shift_delta, -1);
+        assert_eq!(tracker.take_tick_input().manual_shift_delta, 0);
+
+        // Multiple upshifts or downshifts within one tick clamp to -1..=1.
+        assert!(!tracker.on_key(KeyCode::KeyX, ElementState::Pressed, false, false));
+        assert!(!tracker.on_key(KeyCode::PageUp, ElementState::Pressed, false, false));
+        assert_eq!(tracker.take_tick_input().manual_shift_delta, 1);
+
+        assert!(!tracker.on_key(KeyCode::KeyV, ElementState::Pressed, false, false));
+        assert!(!tracker.on_key(KeyCode::PageDown, ElementState::Pressed, false, false));
+        assert_eq!(tracker.take_tick_input().manual_shift_delta, -1);
+
+        // Focus loss clears any unconsumed pending manual shift.
+        assert!(!tracker.on_key(KeyCode::KeyX, ElementState::Pressed, false, false));
+        tracker.on_focus_lost();
+        assert_eq!(tracker.take_tick_input().manual_shift_delta, 0);
+    }
+
+    #[test]
+    fn mouse_look_applies_mouse_sensitivity_invert_y_and_guards_non_finite() {
+        let mut tracker = InteractiveInputTracker::default();
+        tracker.on_mouse_button(MouseButton::Right, ElementState::Pressed);
+
+        // 2.0x sensitivity without Y inversion scales both axes cleanly.
+        let high_sens = GameOptions {
+            mouse_sensitivity: 2.0,
+            invert_mouse_y: false,
+            ..GameOptions::default()
+        };
+        tracker.on_raw_mouse_motion(10.0, -5.0, true);
+        let tick_high = tracker.take_tick_input_with_options(&high_sens);
+        assert!((tick_high.look_yaw_delta - (20.0 * MOUSE_LOOK_RAD_PER_PX)).abs() < 1e-6);
+        assert!((tick_high.look_pitch_delta - (-10.0 * MOUSE_LOOK_RAD_PER_PX)).abs() < 1e-6);
+
+        // 0.5x sensitivity with invert_mouse_y flips pitch sign and scales both axes.
+        let low_inverted = GameOptions {
+            mouse_sensitivity: 0.5,
+            invert_mouse_y: true,
+            ..GameOptions::default()
+        };
+        tracker.on_cursor_moved(100.0, 200.0, true);
+        tracker.on_cursor_moved(120.0, 180.0, true);
+        let tick_inv = tracker.take_tick_input_with_options(&low_inverted);
+        assert!((tick_inv.look_yaw_delta - (10.0 * MOUSE_LOOK_RAD_PER_PX)).abs() < 1e-6);
+        assert!((tick_inv.look_pitch_delta - (10.0 * MOUSE_LOOK_RAD_PER_PX)).abs() < 1e-6);
+
+        // Non-finite or non-positive sensitivity safely falls back to 1.0x.
+        for bad_sens in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.5] {
+            let bad_opts = GameOptions {
+                mouse_sensitivity: bad_sens,
+                invert_mouse_y: true,
+                ..GameOptions::default()
+            };
+            tracker.on_raw_mouse_motion(10.0, 4.0, true);
+            let tick_safe = tracker.take_tick_input_with_options(&bad_opts);
+            assert!(tick_safe.look_yaw_delta.is_finite());
+            assert!(tick_safe.look_pitch_delta.is_finite());
+            assert!((tick_safe.look_yaw_delta - (10.0 * MOUSE_LOOK_RAD_PER_PX)).abs() < 1e-6);
+            assert!((tick_safe.look_pitch_delta - (-4.0 * MOUSE_LOOK_RAD_PER_PX)).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn manual_transmission_forwarded_through_gameplay_input_into_vehicle_drive_step() {
+        use lhr_engine::session_vehicle_audio_bridge::{
+            step_vehicle_drive_with_input, VehicleDriveInput, VehicleDriveParams, VehicleDriveState,
+        };
+
+        let mut tracker = InteractiveInputTracker::default();
+        let manual_opts = GameOptions {
+            manual_transmission: true,
+            ..GameOptions::default()
+        };
+        assert!(!tracker.on_key(KeyCode::KeyW, ElementState::Pressed, false, false));
+
+        let params = VehicleDriveParams::default();
+        let mut drive_state = VehicleDriveState::default();
+
+        // Shift from neutral (0) to 1st gear via KeyX and accelerate hard.
+        assert!(!tracker.on_key(KeyCode::KeyX, ElementState::Pressed, false, false));
+        let shift1_input = tracker.take_tick_input_with_options(&manual_opts);
+        assert!(shift1_input.manual_transmission);
+        assert_eq!(shift1_input.manual_shift_delta, 1);
+
+        let out1 = step_vehicle_drive_with_input(
+            &mut drive_state,
+            &params,
+            VehicleDriveInput {
+                throttle: shift1_input.forward,
+                brake: shift1_input.backward,
+                handbrake: shift1_input.handbrake,
+                steer: shift1_input.right - shift1_input.left,
+                manual_transmission: shift1_input.manual_transmission,
+                manual_shift_delta: shift1_input.manual_shift_delta,
+            },
+            1.0 / 60.0,
+        );
+        assert_eq!(out1.gear, 1);
+
+        // Hold full throttle for 3 seconds without shifting: manual transmission holds gear 1.
+        for _ in 0..180 {
+            let hold_input = tracker.take_tick_input_with_options(&manual_opts);
+            assert!(hold_input.manual_transmission);
+            assert_eq!(hold_input.manual_shift_delta, 0);
+            let out = step_vehicle_drive_with_input(
+                &mut drive_state,
+                &params,
+                VehicleDriveInput {
+                    throttle: hold_input.forward,
+                    brake: hold_input.backward,
+                    handbrake: hold_input.handbrake,
+                    steer: hold_input.right - hold_input.left,
+                    manual_transmission: hold_input.manual_transmission,
+                    manual_shift_delta: hold_input.manual_shift_delta,
+                },
+                1.0 / 60.0,
+            );
+            assert_eq!(out.gear, 1);
+        }
+
+        // Shift up to 2nd gear via PageUp, then down back to 1st gear via KeyV.
+        assert!(!tracker.on_key(KeyCode::PageUp, ElementState::Pressed, false, false));
+        let up_input = tracker.take_tick_input_with_options(&manual_opts);
+        assert_eq!(up_input.manual_shift_delta, 1);
+        let out_up = step_vehicle_drive_with_input(
+            &mut drive_state,
+            &params,
+            VehicleDriveInput {
+                throttle: up_input.forward,
+                brake: up_input.backward,
+                handbrake: up_input.handbrake,
+                steer: up_input.right - up_input.left,
+                manual_transmission: up_input.manual_transmission,
+                manual_shift_delta: up_input.manual_shift_delta,
+            },
+            1.0 / 60.0,
+        );
+        assert_eq!(out_up.gear, 2);
+
+        assert!(!tracker.on_key(KeyCode::KeyV, ElementState::Pressed, false, false));
+        let down_input = tracker.take_tick_input_with_options(&manual_opts);
+        assert_eq!(down_input.manual_shift_delta, -1);
+        let out_down = step_vehicle_drive_with_input(
+            &mut drive_state,
+            &params,
+            VehicleDriveInput {
+                throttle: down_input.forward,
+                brake: down_input.backward,
+                handbrake: down_input.handbrake,
+                steer: down_input.right - down_input.left,
+                manual_transmission: down_input.manual_transmission,
+                manual_shift_delta: down_input.manual_shift_delta,
+            },
+            1.0 / 60.0,
+        );
+        assert_eq!(out_down.gear, 1);
     }
 }

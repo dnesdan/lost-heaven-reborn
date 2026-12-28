@@ -11,9 +11,11 @@
 //! - Frame-timed playback state with pause, finish, and user skip support.
 
 use std::fs;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, ChildStdout, Command, Stdio};
+
+use crate::runtime_audio::DeviceAudioOutput;
 
 /// Startup logo sequence from `game/Main.cpp:1199-1203`.
 pub const STARTUP_LOGO_VIDEOS: [(&str, f32, f32); 3] = [
@@ -39,6 +41,19 @@ pub const MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
 
 /// Maximum file size read into memory for the pure-Rust uncompressed AVI path (128 MiB).
 pub const MAX_AVI_FILE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Canonical decoded video audio sample rate in Hz (44.1 kHz stereo interleaved `f32`).
+pub const VIDEO_AUDIO_SAMPLE_RATE: u32 = 44_100;
+
+/// Canonical decoded video audio channel count (stereo).
+pub const VIDEO_AUDIO_CHANNELS: usize = 2;
+
+/// Maximum decoded audio track length in interleaved `f32` samples (10 minutes @ 44.1 kHz stereo).
+pub const MAX_VIDEO_AUDIO_SAMPLES: usize =
+    VIDEO_AUDIO_SAMPLE_RATE as usize * VIDEO_AUDIO_CHANNELS * 600;
+
+const VIDEO_AUDIO_CHUNK_FRAMES: usize = 4_410;
+const VIDEO_AUDIO_TARGET_QUEUED_FRAMES: usize = 22_050;
 
 /// Video presentation rectangle matching Mafia's `IShow::SetRect` (`IShow.cpp:784-785`,
 /// `tools.cpp:85-100`).
@@ -257,13 +272,16 @@ fn candidate_video_dirs(root: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// Decoded in-memory video frames in tightly packed RGBA8 format (`width * height * 4` bytes each).
+/// Decoded in-memory video frames in tightly packed RGBA8 format (`width * height * 4` bytes each)
+/// plus an optional interleaved 44.1 kHz stereo `f32` audio track.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecodedVideo {
     pub width: u32,
     pub height: u32,
     pub fps: f32,
     pub frames_rgba: Vec<Vec<u8>>,
+    /// Interleaved 44.1 kHz stereo `f32` PCM samples, empty when no audio track or `ffmpeg` absent.
+    pub audio_pcm: Vec<f32>,
 }
 
 /// Decodes a video file into RGBA8 frames, bounded by `max_frames` (clamped to
@@ -644,6 +662,7 @@ fn decode_uncompressed_avi(bytes: &[u8], max_frames: usize) -> Result<DecodedVid
         height: info.height,
         fps,
         frames_rgba,
+        audio_pcm: Vec::new(),
     })
 }
 
@@ -729,6 +748,83 @@ fn probe_video_via_ffprobe(path: &Path) -> Result<(u32, u32, f32), String> {
     Ok((w, h, fps))
 }
 
+/// Decodes a video file's audio track via `ffmpeg` into interleaved 44.1 kHz stereo `f32` PCM,
+/// safely capped at [`MAX_VIDEO_AUDIO_SAMPLES`] (10 minutes).
+///
+/// Returns an empty vector if `ffmpeg` is absent, the container has no audio stream, or decoding
+/// fails.
+fn decode_audio_track_via_ffmpeg(path: &Path) -> Vec<f32> {
+    let mut child = match Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-vn",
+            "-acodec",
+            "pcm_f32le",
+            "-f",
+            "f32le",
+            "-ac",
+            "2",
+            "-ar",
+            "44100",
+            "-t",
+            "600",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return Vec::new(),
+    };
+
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Vec::new();
+    };
+
+    let max_bytes = MAX_VIDEO_AUDIO_SAMPLES.saturating_mul(4);
+    let mut raw = Vec::new();
+    let read_ok = (&mut stdout)
+        .take(max_bytes as u64)
+        .read_to_end(&mut raw)
+        .is_ok();
+    drop(stdout);
+
+    // Ensure the child process is reaped cleanly even if we hit the cap early.
+    let status = match child.try_wait() {
+        Ok(Some(status)) => Some(status),
+        _ => {
+            if raw.len() >= max_bytes {
+                let _ = child.kill();
+            }
+            child.wait().ok()
+        }
+    };
+
+    if !read_ok || raw.len() < 8 {
+        return Vec::new();
+    }
+    if raw.len() < max_bytes && !status.is_some_and(|s| s.success()) {
+        return Vec::new();
+    }
+
+    let sample_count = (raw.len() / 4).min(MAX_VIDEO_AUDIO_SAMPLES) & !1;
+    let mut pcm = Vec::with_capacity(sample_count);
+    for &chunk in raw[..sample_count * 4].as_chunks::<4>().0 {
+        let sample = f32::from_le_bytes(chunk);
+        pcm.push(if sample.is_finite() {
+            sample.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        });
+    }
+    pcm
+}
+
 fn decode_via_ffmpeg(path: &Path, max_frames: usize) -> Result<DecodedVideo, String> {
     let (width, height, fps) = probe_video_via_ffprobe(path)?;
     let frame_bytes = (width as usize)
@@ -779,12 +875,418 @@ fn decode_via_ffmpeg(path: &Path, max_frames: usize) -> Result<DecodedVideo, Str
         return Err("ffmpeg produced no complete RGBA frames".to_string());
     }
 
+    let audio_pcm = decode_audio_track_via_ffmpeg(path);
+
     Ok(DecodedVideo {
         width,
         height,
         fps,
         frames_rgba,
+        audio_pcm,
     })
+}
+
+/// On-demand streaming RGBA8 video decoder backed by a spawned `ffmpeg` stdout pipe.
+///
+/// Unlike [`DecodedVideo`], which buffers frames in RAM up to [`MAX_DECODED_FRAMES`], this
+/// streams frames incrementally so multi-minute retail FMVs (`.bik`, Indeo `.avi`, `.mp4`) play
+/// end-to-end without RAM truncation. Dropping the player kills and waits on the child process
+/// cleanly so skipping or closing never leaves zombie processes.
+pub struct StreamingVideoPlayer {
+    width: u32,
+    height: u32,
+    fps: f32,
+    frame_bytes: usize,
+    child: Option<Child>,
+    stdout: Option<ChildStdout>,
+    audio_pcm: Vec<f32>,
+    eof: bool,
+}
+
+impl StreamingVideoPlayer {
+    /// Opens a video file for on-demand RGBA8 streaming via `ffprobe` + `ffmpeg`.
+    pub fn open(path: &Path) -> Result<Self, String> {
+        if !path.is_file() {
+            return Err(format!("video file does not exist: {}", path.display()));
+        }
+
+        let (width, height, fps) = probe_video_via_ffprobe(path)?;
+        let frame_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| "streaming video frame byte size overflow".to_string())?;
+
+        let audio_pcm = decode_audio_track_via_ffmpeg(path);
+
+        let mut child = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args(["-an", "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| format!("failed to spawn ffmpeg streaming decoder: {err}"))?;
+
+        let stdout = child.stdout.take().ok_or_else(|| {
+            let _ = child.kill();
+            let _ = child.wait();
+            "failed to capture ffmpeg stdout pipe".to_string()
+        })?;
+
+        Ok(Self {
+            width,
+            height,
+            fps,
+            frame_bytes,
+            child: Some(child),
+            stdout: Some(stdout),
+            audio_pcm,
+            eof: false,
+        })
+    }
+
+    /// Video frame width in pixels.
+    #[must_use]
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Video frame height in pixels.
+    #[must_use]
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Video frame rate in frames per second.
+    #[must_use]
+    pub const fn fps(&self) -> f32 {
+        self.fps
+    }
+
+    /// Decoded interleaved 44.1 kHz stereo `f32` audio track (empty if absent).
+    #[must_use]
+    pub fn audio_pcm(&self) -> &[f32] {
+        &self.audio_pcm
+    }
+
+    /// Reads the next tightly packed RGBA8 frame (`width * height * 4` bytes) from the `ffmpeg`
+    /// pipe, returning `Ok(None)` cleanly at end-of-stream.
+    pub fn next_frame(&mut self) -> Result<Option<Vec<u8>>, String> {
+        if self.eof {
+            return Ok(None);
+        }
+        let Some(stdout) = self.stdout.as_mut() else {
+            self.eof = true;
+            return Ok(None);
+        };
+
+        let mut buf = vec![0_u8; self.frame_bytes];
+        let mut total_read = 0_usize;
+        while total_read < self.frame_bytes {
+            match stdout.read(&mut buf[total_read..]) {
+                Ok(0) => {
+                    self.eof = true;
+                    self.stdout.take();
+                    if let Some(mut child) = self.child.take() {
+                        let _ = child.wait();
+                    }
+                    return Ok(None);
+                }
+                Ok(n) => {
+                    total_read += n;
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    self.eof = true;
+                    self.stop_child();
+                    return Err(format!("failed to read streaming video frame: {err}"));
+                }
+            }
+        }
+
+        Ok(Some(buf))
+    }
+
+    fn stop_child(&mut self) {
+        self.stdout.take();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for StreamingVideoPlayer {
+    fn drop(&mut self) {
+        self.stop_child();
+    }
+}
+
+/// Lightweight CPAL audio player for video audio tracks (`44.1 kHz` interleaved stereo `f32`).
+///
+/// Gracefully stays silent when `audio_pcm` is empty or no native audio output device is present.
+pub struct VideoAudioPlayer {
+    pcm: Vec<f32>,
+    cursor: usize,
+    output: Option<DeviceAudioOutput>,
+}
+
+impl VideoAudioPlayer {
+    /// Starts playing `audio_pcm` on the default native audio device if available.
+    #[must_use]
+    pub fn start(audio_pcm: Vec<f32>) -> Self {
+        let mut player = Self {
+            pcm: audio_pcm,
+            cursor: 0,
+            output: None,
+        };
+        if player.pcm.len() >= 2 {
+            if let Ok(output) = DeviceAudioOutput::open_default(VIDEO_AUDIO_SAMPLE_RATE) {
+                player.output = Some(output);
+                player.pump();
+            }
+        }
+        player
+    }
+
+    /// Returns `true` when an active native audio device is attached and still has queued or
+    /// remaining samples.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.output.is_some()
+    }
+
+    /// Feeds additional stereo PCM chunks into the native audio device queue.
+    pub fn pump(&mut self) {
+        let Some(output) = self.output.as_mut() else {
+            return;
+        };
+        let mut queued = output.status().map(|st| st.queued_frames).unwrap_or(0);
+        let chunk_samples = VIDEO_AUDIO_CHUNK_FRAMES * VIDEO_AUDIO_CHANNELS;
+        while queued < VIDEO_AUDIO_TARGET_QUEUED_FRAMES && self.cursor + 2 <= self.pcm.len() {
+            let end = (self.cursor + chunk_samples).min(self.pcm.len() & !1);
+            let slice = &self.pcm[self.cursor..end];
+            if slice.is_empty() {
+                break;
+            }
+            if output.push(slice).is_err() {
+                let _ = output.clear_queue();
+                self.output = None;
+                break;
+            }
+            self.cursor = end;
+            queued = queued.saturating_add(slice.len() / VIDEO_AUDIO_CHANNELS);
+        }
+    }
+
+    /// Stops playback immediately and releases the native audio device.
+    pub fn stop(&mut self) {
+        if let Some(mut output) = self.output.take() {
+            let _ = output.clear_queue();
+            drop(output);
+        }
+    }
+}
+
+impl Drop for VideoAudioPlayer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+enum InteractiveVideoSource {
+    Streaming {
+        player: StreamingVideoPlayer,
+        current_frame: Option<Vec<u8>>,
+    },
+    Buffered(DecodedVideo),
+}
+
+/// Interactive video + audio playback controller that prefers [`StreamingVideoPlayer`] (for
+/// unbounded multi-minute `.bik`/`.avi`/`.mp4` FMVs) and falls back to [`DecodedVideo`] for
+/// pure-Rust uncompressed RIFF/AVI files, while playing `audio_pcm` via [`VideoAudioPlayer`].
+pub struct InteractiveVideoPlayback {
+    source: InteractiveVideoSource,
+    audio: VideoAudioPlayer,
+    current_frame_index: usize,
+    elapsed_ms: f64,
+    pub paused: bool,
+    pub finished: bool,
+    pub skipped: bool,
+}
+
+impl InteractiveVideoPlayback {
+    /// Opens `path` using [`StreamingVideoPlayer`] when available, falling back to
+    /// [`decode_video_file`] for pure-Rust uncompressed RIFF/AVI playback.
+    pub fn open(path: &Path) -> Result<Self, String> {
+        if let Ok(mut player) = StreamingVideoPlayer::open(path) {
+            if let Ok(Some(first_frame)) = player.next_frame() {
+                let audio = VideoAudioPlayer::start(player.audio_pcm().to_vec());
+                return Ok(Self {
+                    source: InteractiveVideoSource::Streaming {
+                        player,
+                        current_frame: Some(first_frame),
+                    },
+                    audio,
+                    current_frame_index: 0,
+                    elapsed_ms: 0.0,
+                    paused: false,
+                    finished: false,
+                    skipped: false,
+                });
+            }
+        }
+
+        let decoded = decode_video_file(path, MAX_DECODED_FRAMES)?;
+        let finished = decoded.frames_rgba.is_empty();
+        let audio = VideoAudioPlayer::start(decoded.audio_pcm.clone());
+        Ok(Self {
+            source: InteractiveVideoSource::Buffered(decoded),
+            audio,
+            current_frame_index: 0,
+            elapsed_ms: 0.0,
+            paused: false,
+            finished,
+            skipped: false,
+        })
+    }
+
+    /// Returns `true` when backed by [`StreamingVideoPlayer`].
+    #[must_use]
+    pub const fn is_streaming(&self) -> bool {
+        matches!(self.source, InteractiveVideoSource::Streaming { .. })
+    }
+
+    /// Video frame width in pixels.
+    #[must_use]
+    pub fn width(&self) -> u32 {
+        match &self.source {
+            InteractiveVideoSource::Streaming { player, .. } => player.width(),
+            InteractiveVideoSource::Buffered(video) => video.width,
+        }
+    }
+
+    /// Video frame height in pixels.
+    #[must_use]
+    pub fn height(&self) -> u32 {
+        match &self.source {
+            InteractiveVideoSource::Streaming { player, .. } => player.height(),
+            InteractiveVideoSource::Buffered(video) => video.height,
+        }
+    }
+
+    /// Video frame rate in frames per second.
+    #[must_use]
+    pub fn fps(&self) -> f32 {
+        match &self.source {
+            InteractiveVideoSource::Streaming { player, .. } => player.fps(),
+            InteractiveVideoSource::Buffered(video) => video.fps,
+        }
+    }
+
+    /// Returns the current frame index.
+    #[must_use]
+    pub const fn current_frame_index(&self) -> usize {
+        self.current_frame_index
+    }
+
+    /// Returns the current RGBA8 frame if playback is active.
+    #[must_use]
+    pub fn current_frame(&self) -> Option<&[u8]> {
+        if self.finished || self.skipped {
+            return None;
+        }
+        match &self.source {
+            InteractiveVideoSource::Streaming { current_frame, .. } => current_frame.as_deref(),
+            InteractiveVideoSource::Buffered(video) => video
+                .frames_rgba
+                .get(self.current_frame_index)
+                .map(Vec::as_slice),
+        }
+    }
+
+    /// Marks playback as skipped and stops audio immediately.
+    pub fn skip(&mut self) {
+        self.skipped = true;
+        self.finished = true;
+        self.audio.stop();
+        if let InteractiveVideoSource::Streaming {
+            player,
+            current_frame,
+        } = &mut self.source
+        {
+            player.stop_child();
+            current_frame.take();
+        }
+    }
+
+    /// Pauses playback.
+    pub fn pause(&mut self) {
+        self.paused = true;
+    }
+
+    /// Resumes playback.
+    pub fn resume(&mut self) {
+        self.paused = false;
+    }
+
+    /// Advances playback by `dt_ms` milliseconds, pumps audio output, and returns the active RGBA8
+    /// frame or `None` once finished/skipped.
+    pub fn advance(&mut self, dt_ms: u32) -> Option<&[u8]> {
+        if self.finished || self.skipped {
+            return None;
+        }
+        if self.paused {
+            return self.current_frame();
+        }
+
+        self.audio.pump();
+        self.elapsed_ms += f64::from(dt_ms);
+
+        let raw_fps = self.fps();
+        let fps = if raw_fps.is_finite() && raw_fps > 0.0 {
+            f64::from(raw_fps)
+        } else {
+            30.0
+        };
+        let target_frame = (self.elapsed_ms / (1000.0 / fps)).floor() as usize;
+
+        match &mut self.source {
+            InteractiveVideoSource::Streaming {
+                player,
+                current_frame,
+            } => {
+                while self.current_frame_index < target_frame {
+                    match player.next_frame() {
+                        Ok(Some(frame)) => {
+                            *current_frame = Some(frame);
+                            self.current_frame_index += 1;
+                        }
+                        Ok(None) | Err(_) => {
+                            self.finished = true;
+                            current_frame.take();
+                            self.audio.stop();
+                            return None;
+                        }
+                    }
+                }
+                current_frame.as_deref()
+            }
+            InteractiveVideoSource::Buffered(video) => {
+                if video.frames_rgba.is_empty() || target_frame >= video.frames_rgba.len() {
+                    self.finished = true;
+                    if !video.frames_rgba.is_empty() {
+                        self.current_frame_index = video.frames_rgba.len() - 1;
+                    }
+                    self.audio.stop();
+                    return None;
+                }
+                self.current_frame_index = target_frame;
+                Some(video.frames_rgba[self.current_frame_index].as_slice())
+            }
+        }
+    }
 }
 
 /// Blits an RGBA8 video frame (`src_w x src_h`) into an opaque black RGBA8 canvas of
@@ -1233,6 +1735,7 @@ mod tests {
         assert_eq!(decoded.height, 12);
         assert!((decoded.fps - 10.0).abs() < 0.01);
         assert_eq!(decoded.frames_rgba.len(), 2);
+        assert!(decoded.audio_pcm.is_empty());
         assert_eq!(decoded.frames_rgba[0].len(), 16 * 12 * 4);
         assert_eq!(&decoded.frames_rgba[0][0..4], &[220, 20, 40, 255]);
         assert_eq!(&decoded.frames_rgba[1][0..4], &[30, 210, 50, 255]);
@@ -1299,6 +1802,57 @@ mod tests {
         assert!(skippable.skipped);
         assert!(skippable.finished);
         assert!(skippable.advance(10).is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn streaming_video_player_missing_file_error_and_clean_drop() {
+        let root = unique_temp_dir("streaming_missing");
+        let missing = root.join("does_not_exist.bik");
+        let err = StreamingVideoPlayer::open(&missing)
+            .err()
+            .expect("missing video should return Err");
+        assert!(err.contains("does not exist"), "unexpected error: {err}");
+
+        // Verify empty audio player stays gracefully silent and drops cleanly.
+        let mut silent_audio = VideoAudioPlayer::start(Vec::new());
+        assert!(!silent_audio.is_active());
+        silent_audio.pump();
+        silent_audio.stop();
+
+        // Verify InteractiveVideoPlayback works on synthetic uncompressed AVI (either via
+        // StreamingVideoPlayer if ffmpeg is on PATH or pure-Rust AVI fallback) and drops cleanly.
+        let avi_path = root.join("synthetic_stream.avi");
+        let avi_bytes = build_uncompressed_avi_24(16, 12, 10, &[[200, 40, 60], [50, 190, 70]]);
+        fs::write(&avi_path, &avi_bytes).expect("write synthetic avi");
+
+        let mut playback =
+            InteractiveVideoPlayback::open(&avi_path).expect("open interactive video playback");
+        assert_eq!(playback.width(), 16);
+        assert_eq!(playback.height(), 12);
+        assert!((playback.fps() - 10.0).abs() < 0.01);
+        assert!(playback.current_frame().is_some());
+        assert!(playback.advance(110).is_some());
+        assert_eq!(playback.current_frame_index(), 1);
+        playback.skip();
+        assert!(playback.skipped);
+        assert!(playback.finished);
+        assert!(playback.current_frame().is_none());
+
+        // If ffmpeg/ffprobe is installed on the host, also exercise StreamingVideoPlayer directly
+        // including early drop after 1 frame to verify clean process teardown.
+        if let Ok(mut streamer) = StreamingVideoPlayer::open(&avi_path) {
+            assert_eq!(streamer.width(), 16);
+            assert_eq!(streamer.height(), 12);
+            assert!(streamer.audio_pcm().is_empty());
+            let f0 = streamer
+                .next_frame()
+                .expect("read frame 0")
+                .expect("frame 0 present");
+            assert_eq!(f0.len(), 16 * 12 * 4);
+            drop(streamer);
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

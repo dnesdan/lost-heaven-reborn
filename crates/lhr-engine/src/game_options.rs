@@ -12,11 +12,13 @@ const OPTIONS_FILENAME: &str = "options.lhropt";
 
 const DEFAULT_MUSIC_VOLUME: f32 = 0.75;
 const DEFAULT_SFX_VOLUME: f32 = 0.85;
+const DEFAULT_MOUSE_SENSITIVITY: f32 = 1.0;
 const VOLUME_STEP: f32 = 0.1;
 const ANISOTROPY_STEPS: [u16; 3] = [1, 4, 16];
 const DRAW_DISTANCE_STEPS: [f32; 3] = [0.75, 1.0, 1.5];
+const MOUSE_SENSITIVITY_STEPS: [f32; 5] = [0.5, 0.75, 1.0, 1.5, 2.0];
 
-/// Persistent player preferences for audio, HUD units, driving assists, effects, and graphics.
+/// Persistent player preferences for audio, HUD units, driving assists, effects, graphics, and controls.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GameOptions {
     pub music_volume: f32,
@@ -28,6 +30,9 @@ pub struct GameOptions {
     pub msaa_samples: u32,
     pub anisotropy: u16,
     pub draw_distance_multiplier: f32,
+    pub mouse_sensitivity: f32,
+    pub invert_mouse_y: bool,
+    pub manual_transmission: bool,
 }
 
 impl Default for GameOptions {
@@ -42,6 +47,9 @@ impl Default for GameOptions {
             msaa_samples: 1,
             anisotropy: 1,
             draw_distance_multiplier: 1.0,
+            mouse_sensitivity: DEFAULT_MOUSE_SENSITIVITY,
+            invert_mouse_y: false,
+            manual_transmission: false,
         }
     }
 }
@@ -75,6 +83,25 @@ fn sanitize_draw_distance(mult: f32) -> f32 {
     }
 }
 
+/// Sanitizes mouse sensitivity to one of the allowed discrete steps
+/// `[0.5, 0.75, 1.0, 1.5, 2.0]`, falling back to `1.0` for non-finite values.
+#[must_use]
+pub fn sanitize_mouse_sensitivity(value: f32) -> f32 {
+    if !value.is_finite() {
+        return DEFAULT_MOUSE_SENSITIVITY;
+    }
+    let mut best = MOUSE_SENSITIVITY_STEPS[0];
+    let mut best_dist = (value - best).abs();
+    for &step in &MOUSE_SENSITIVITY_STEPS[1..] {
+        let dist = (value - step).abs();
+        if dist < best_dist {
+            best = step;
+            best_dist = dist;
+        }
+    }
+    best
+}
+
 fn cycle_index(current: usize, len: usize, delta: i32) -> usize {
     let step = if delta < 0 { -1 } else { 1 };
     (current as isize + step).rem_euclid(len as isize) as usize
@@ -95,13 +122,14 @@ fn step_volume(current: f32, fallback: f32, delta: i32) -> f32 {
 }
 
 impl GameOptions {
-    /// Returns the 9 Czech options menu rows in display order.
+    /// Returns the 12 Czech options menu rows in display order.
     pub fn menu_items(&self) -> Vec<String> {
         let music = sanitize_volume(self.music_volume, DEFAULT_MUSIC_VOLUME);
         let sfx = sanitize_volume(self.sfx_volume, DEFAULT_SFX_VOLUME);
         let msaa = sanitize_msaa(self.msaa_samples);
         let aniso = sanitize_anisotropy(self.anisotropy);
         let draw_dist = sanitize_draw_distance(self.draw_distance_multiplier);
+        let mouse_sens = sanitize_mouse_sensitivity(self.mouse_sensitivity);
         vec![
             format!("Hlasitost hudby: {} %", (music * 100.0).round() as u32),
             format!("Hlasitost zvuků: {} %", (sfx * 100.0).round() as u32),
@@ -138,13 +166,30 @@ impl GameOptions {
                 }
             ),
             format!("Dohlednost: {} %", (draw_dist * 100.0).round() as u32),
+            format!("Citlivost myši: {} %", (mouse_sens * 100.0).round() as u32),
+            format!(
+                "Invertovat osu Y: {}",
+                if self.invert_mouse_y {
+                    "Zapnuto"
+                } else {
+                    "Vypnuto"
+                }
+            ),
+            format!(
+                "Převodovka: {}",
+                if self.manual_transmission {
+                    "Manuální"
+                } else {
+                    "Automatická"
+                }
+            ),
             "Zpět".to_string(),
         ]
     }
 
     /// Adjusts the selected options row.
     ///
-    /// Returns `true` only when row `8` (`"Zpět"`) is confirmed with `delta == 0`.
+    /// Returns `true` only when row `11` (`"Zpět"`) is confirmed with `delta == 0`.
     pub fn adjust_item(&mut self, index: usize, delta: i32) -> bool {
         match index {
             0 => {
@@ -194,7 +239,25 @@ impl GameOptions {
                     DRAW_DISTANCE_STEPS[cycle_index(current, DRAW_DISTANCE_STEPS.len(), delta)];
                 false
             }
-            8 => delta == 0,
+            8 => {
+                let snapped = sanitize_mouse_sensitivity(self.mouse_sensitivity);
+                let current = MOUSE_SENSITIVITY_STEPS
+                    .iter()
+                    .position(|&v| (v - snapped).abs() < 1e-4)
+                    .unwrap_or(2);
+                self.mouse_sensitivity = MOUSE_SENSITIVITY_STEPS
+                    [cycle_index(current, MOUSE_SENSITIVITY_STEPS.len(), delta)];
+                false
+            }
+            9 => {
+                self.invert_mouse_y = !self.invert_mouse_y;
+                false
+            }
+            10 => {
+                self.manual_transmission = !self.manual_transmission;
+                false
+            }
+            11 => delta == 0,
             _ => false,
         }
     }
@@ -206,7 +269,8 @@ impl GameOptions {
         let msaa = sanitize_msaa(self.msaa_samples);
         let aniso = sanitize_anisotropy(self.anisotropy);
         let draw_dist = sanitize_draw_distance(self.draw_distance_multiplier);
-        let mut out = String::with_capacity(256);
+        let mouse_sens = sanitize_mouse_sensitivity(self.mouse_sensitivity);
+        let mut out = String::with_capacity(320);
         let _ = writeln!(out, "{OPTIONS_HEADER_V2}");
         let _ = writeln!(out, "music_volume={music:.4}");
         let _ = writeln!(out, "sfx_volume={sfx:.4}");
@@ -217,6 +281,9 @@ impl GameOptions {
         let _ = writeln!(out, "msaa_samples={msaa}");
         let _ = writeln!(out, "anisotropy={aniso}");
         let _ = writeln!(out, "draw_distance_multiplier={draw_dist:.2}");
+        let _ = writeln!(out, "mouse_sensitivity={mouse_sens:.2}");
+        let _ = writeln!(out, "invert_mouse_y={}", self.invert_mouse_y);
+        let _ = writeln!(out, "manual_transmission={}", self.manual_transmission);
         out
     }
 
@@ -316,6 +383,22 @@ impl GameOptions {
                     }
                     options.draw_distance_multiplier = sanitize_draw_distance(parsed);
                 }
+                "mouse_sensitivity" => {
+                    let parsed = value
+                        .parse::<f32>()
+                        .map_err(|e| format!("invalid mouse_sensitivity '{value}': {e}"))?;
+                    options.mouse_sensitivity = sanitize_mouse_sensitivity(parsed);
+                }
+                "invert_mouse_y" => {
+                    options.invert_mouse_y = value
+                        .parse::<bool>()
+                        .map_err(|e| format!("invalid invert_mouse_y '{value}': {e}"))?;
+                }
+                "manual_transmission" => {
+                    options.manual_transmission = value
+                        .parse::<bool>()
+                        .map_err(|e| format!("invalid manual_transmission '{value}': {e}"))?;
+                }
                 _ => {}
             }
         }
@@ -371,9 +454,12 @@ mod tests {
         assert_eq!(opts.msaa_samples, 1);
         assert_eq!(opts.anisotropy, 1);
         assert_eq!(opts.draw_distance_multiplier, 1.0);
+        assert_eq!(opts.mouse_sensitivity, 1.0);
+        assert!(!opts.invert_mouse_y);
+        assert!(!opts.manual_transmission);
 
         let items = opts.menu_items();
-        assert_eq!(items.len(), 9);
+        assert_eq!(items.len(), 12);
         assert_eq!(
             items,
             vec![
@@ -385,13 +471,16 @@ mod tests {
                 "Vyhlazování (MSAA): VYPNUTO",
                 "Anizotropní filtrování: VYPNUTO",
                 "Dohlednost: 100 %",
+                "Citlivost myši: 100 %",
+                "Invertovat osu Y: Vypnuto",
+                "Převodovka: Automatická",
                 "Zpět",
             ]
         );
     }
 
     #[test]
-    fn adjust_item_updates_volumes_toggles_graphics_and_back_action() {
+    fn adjust_item_updates_volumes_toggles_graphics_controls_and_back_action() {
         let mut opts = GameOptions::default();
 
         assert!(!opts.adjust_item(0, 1));
@@ -435,9 +524,38 @@ mod tests {
         assert!(!opts.adjust_item(7, -1));
         assert_eq!(opts.draw_distance_multiplier, 1.5);
 
+        // Mouse sensitivity cycle 1.0 -> 1.5 -> 2.0 -> 0.5 -> 0.75 -> 1.0
         assert!(!opts.adjust_item(8, 1));
+        assert_eq!(opts.mouse_sensitivity, 1.5);
+        assert!(!opts.adjust_item(8, 1));
+        assert_eq!(opts.mouse_sensitivity, 2.0);
+        assert!(!opts.adjust_item(8, 1));
+        assert_eq!(opts.mouse_sensitivity, 0.5);
+        assert!(!opts.adjust_item(8, 1));
+        assert_eq!(opts.mouse_sensitivity, 0.75);
         assert!(!opts.adjust_item(8, -1));
-        assert!(opts.adjust_item(8, 0));
+        assert_eq!(opts.mouse_sensitivity, 0.5);
+
+        // Invert mouse Y toggle
+        assert!(!opts.adjust_item(9, 1));
+        assert!(opts.invert_mouse_y);
+        assert!(!opts.adjust_item(9, 0));
+        assert!(!opts.invert_mouse_y);
+        assert!(!opts.adjust_item(9, -1));
+        assert!(opts.invert_mouse_y);
+
+        // Transmission toggle
+        assert!(!opts.adjust_item(10, 1));
+        assert!(opts.manual_transmission);
+        assert!(!opts.adjust_item(10, 0));
+        assert!(!opts.manual_transmission);
+        assert!(!opts.adjust_item(10, -1));
+        assert!(opts.manual_transmission);
+
+        // Back row at index 11
+        assert!(!opts.adjust_item(11, 1));
+        assert!(!opts.adjust_item(11, -1));
+        assert!(opts.adjust_item(11, 0));
         assert!(!opts.adjust_item(99, 0));
 
         let items = opts.menu_items();
@@ -447,6 +565,10 @@ mod tests {
         assert_eq!(items[5], "Vyhlazování (MSAA): 4x");
         assert_eq!(items[6], "Anizotropní filtrování: 4x");
         assert_eq!(items[7], "Dohlednost: 150 %");
+        assert_eq!(items[8], "Citlivost myši: 50 %");
+        assert_eq!(items[9], "Invertovat osu Y: Zapnuto");
+        assert_eq!(items[10], "Převodovka: Manuální");
+        assert_eq!(items[11], "Zpět");
     }
 
     #[test]
@@ -461,13 +583,16 @@ mod tests {
             msaa_samples: 4,
             anisotropy: 16,
             draw_distance_multiplier: 1.5,
+            mouse_sensitivity: 1.5,
+            invert_mouse_y: true,
+            manual_transmission: true,
         };
         let raw = opts.serialize();
         assert!(raw.starts_with("LHR_OPTIONS_V2\n"));
         let parsed = GameOptions::parse(&raw).expect("valid V2 options should parse");
         assert_eq!(parsed, opts);
 
-        // V1 backward compatibility: missing graphics fields default cleanly.
+        // V1 backward compatibility: missing graphics/control/transmission fields default cleanly.
         let v1_raw = "LHR_OPTIONS_V1\nmusic_volume=0.5\nspeedometer_mph=true\n";
         let v1_parsed = GameOptions::parse(v1_raw).expect("V1 options should remain readable");
         assert_eq!(v1_parsed.music_volume, 0.5);
@@ -475,6 +600,43 @@ mod tests {
         assert_eq!(v1_parsed.msaa_samples, 1);
         assert_eq!(v1_parsed.anisotropy, 1);
         assert_eq!(v1_parsed.draw_distance_multiplier, 1.0);
+        assert_eq!(v1_parsed.mouse_sensitivity, 1.0);
+        assert!(!v1_parsed.invert_mouse_y);
+        assert!(!v1_parsed.manual_transmission);
+
+        // Earlier V2 files without the 3 new keys also default cleanly.
+        let old_v2_raw =
+            "LHR_OPTIONS_V2\nmsaa_samples=4\nanisotropy=16\ndraw_distance_multiplier=1.50\n";
+        let old_v2_parsed =
+            GameOptions::parse(old_v2_raw).expect("legacy V2 options should remain readable");
+        assert_eq!(old_v2_parsed.msaa_samples, 4);
+        assert_eq!(old_v2_parsed.anisotropy, 16);
+        assert_eq!(old_v2_parsed.draw_distance_multiplier, 1.5);
+        assert_eq!(old_v2_parsed.mouse_sensitivity, 1.0);
+        assert!(!old_v2_parsed.invert_mouse_y);
+        assert!(!old_v2_parsed.manual_transmission);
+
+        // NaN and out-of-range mouse_sensitivity sanitize cleanly to valid steps.
+        assert_eq!(sanitize_mouse_sensitivity(f32::NAN), 1.0);
+        assert_eq!(sanitize_mouse_sensitivity(f32::INFINITY), 1.0);
+        assert_eq!(sanitize_mouse_sensitivity(f32::NEG_INFINITY), 1.0);
+        assert_eq!(sanitize_mouse_sensitivity(-5.0), 0.5);
+        assert_eq!(sanitize_mouse_sensitivity(0.0), 0.5);
+        assert_eq!(sanitize_mouse_sensitivity(0.6), 0.5);
+        assert_eq!(sanitize_mouse_sensitivity(0.8), 0.75);
+        assert_eq!(sanitize_mouse_sensitivity(1.1), 1.0);
+        assert_eq!(sanitize_mouse_sensitivity(1.6), 1.5);
+        assert_eq!(sanitize_mouse_sensitivity(99.0), 2.0);
+
+        let sanitized_parse = GameOptions::parse("LHR_OPTIONS_V2\nmouse_sensitivity=NaN\n")
+            .expect("NaN mouse_sensitivity should sanitize to default");
+        assert_eq!(sanitized_parse.mouse_sensitivity, 1.0);
+        let high_parse = GameOptions::parse("LHR_OPTIONS_V2\nmouse_sensitivity=10.0\n")
+            .expect("out-of-range high mouse_sensitivity should sanitize to 2.0");
+        assert_eq!(high_parse.mouse_sensitivity, 2.0);
+        let low_parse = GameOptions::parse("LHR_OPTIONS_V2\nmouse_sensitivity=-2.0\n")
+            .expect("out-of-range low mouse_sensitivity should sanitize to 0.5");
+        assert_eq!(low_parse.mouse_sensitivity, 0.5);
 
         // Out-of-range finite volumes clamp to 0.0..=1.0.
         let clamped = GameOptions::parse("LHR_OPTIONS_V1\nmusic_volume=2.5\nsfx_volume=-0.5\n")
@@ -509,6 +671,9 @@ mod tests {
             msaa_samples: 4,
             anisotropy: 4,
             draw_distance_multiplier: 0.75,
+            mouse_sensitivity: 2.0,
+            invert_mouse_y: true,
+            manual_transmission: true,
         };
         let path = expected.save_to_dir(&dir).expect("save should succeed");
         assert_eq!(path, dir.join("options.lhropt"));

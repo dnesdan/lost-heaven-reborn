@@ -52,8 +52,9 @@ use crate::session_hud_overlay::PoliceAlertKind;
 use crate::session_vehicle_audio_bridge::speech::{Speaker, SpeechOwner, SpeechPlayback};
 use crate::session_vehicle_audio_bridge::{
     chassis_direction_and_roll, collect_car_wheel_frames, release_gameplay_audio_bridge,
-    step_vehicle_drive, sync_gameplay_audio, wheel_local_rotation_quat, AudioCueInput,
-    GameplayAudioBridge, VehicleDriveParams, VehicleDriveState, VehicleDriveStepOutput,
+    step_vehicle_drive_with_input, sync_gameplay_audio, wheel_local_rotation_quat, AudioCueInput,
+    GameplayAudioBridge, VehicleDriveInput, VehicleDriveParams, VehicleDriveState,
+    VehicleDriveStepOutput,
 };
 use crate::visual_resources::MeshLevelKey;
 use crate::weapon_models;
@@ -807,6 +808,10 @@ pub struct GameplayInputState {
     /// Press `G` to use a nearby wall Medkit station (`+50 HP`).
     pub use_medkit_pressed: bool,
     pub retry_game_over: bool,
+    /// When `true`, enables manual transmission (disables automatic shifting).
+    pub manual_transmission: bool,
+    /// One-shot manual gear shift request (`+1` upshift, `-1` downshift, `0` hold).
+    pub manual_shift_delta: i8,
     pub look_yaw_delta: f32,
     pub look_pitch_delta: f32,
 }
@@ -9967,13 +9972,17 @@ impl MissionLoadSession {
             self.gameplay_tick.prev_car_speed_mps = 0.0;
             self.gameplay_tick.vehicle_drive.speed_mps = 0.0;
         }
-        let drive = step_vehicle_drive(
+        let drive = step_vehicle_drive_with_input(
             &mut self.gameplay_tick.vehicle_drive,
             &params,
-            throttle,
-            brake_or_rev,
-            handbrake,
-            steer_input,
+            VehicleDriveInput {
+                throttle,
+                brake: brake_or_rev,
+                handbrake,
+                steer: steer_input,
+                manual_transmission: input.manual_transmission,
+                manual_shift_delta: input.manual_shift_delta,
+            },
             dt_sec,
         );
         let mut speed = if championship_hold_grid {

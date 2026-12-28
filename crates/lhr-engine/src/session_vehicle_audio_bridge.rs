@@ -887,8 +887,27 @@ pub struct VehicleDriveStepOutput {
     pub skid_intensity: f32,
 }
 
+/// Per-frame control inputs for [`step_vehicle_drive_with_input`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VehicleDriveInput {
+    /// Accelerator pedal (`0.0..=1.0`).
+    pub throttle: f32,
+    /// Brake / reverse pedal (`0.0..=1.0`).
+    pub brake: f32,
+    /// Handbrake / rear-wheel lockup toggle.
+    pub handbrake: bool,
+    /// Steering wheel input (`-1.0` full left .. `+1.0` full right).
+    pub steer: f32,
+    /// When `true`, disables automatic upshift/downshift and holds the
+    /// player's selected gear (`-1` Reverse, `0` Neutral, `1..=max_gear`).
+    pub manual_transmission: bool,
+    /// One-shot manual shift request (`+1` shift up, `-1` shift down, `0` hold).
+    pub manual_shift_delta: i8,
+}
+
 /// Step one frame of authentic `C_Vehicle`-grounded drivetrain, braking,
-/// handbrake drift, spring-damper suspension, and wheel rolling/steering.
+/// handbrake drift, spring-damper suspension, and wheel rolling/steering
+/// using Mafia's automatic gearbox (`manual_transmission = false`).
 ///
 /// Control mapping matches Mafia's automatic gearbox (`C_Vehicle::SetPower` /
 /// `SetBrake` with `auto_gearing = true`):
@@ -907,9 +926,36 @@ pub fn step_vehicle_drive(
     steer: f32,
     dt_s: f32,
 ) -> VehicleDriveStepOutput {
-    let throttle = clamp01(throttle);
-    let brake = clamp01(brake);
-    let steer_input = clamp_signed(steer);
+    step_vehicle_drive_with_input(
+        state,
+        params,
+        VehicleDriveInput {
+            throttle,
+            brake,
+            handbrake,
+            steer,
+            manual_transmission: false,
+            manual_shift_delta: 0,
+        },
+        dt_s,
+    )
+}
+
+/// Step one frame of authentic `C_Vehicle`-grounded drivetrain, braking,
+/// handbrake drift, spring-damper suspension, and wheel rolling/steering with
+/// full [`VehicleDriveInput`] support (including manual transmission).
+pub fn step_vehicle_drive_with_input(
+    state: &mut VehicleDriveState,
+    params: &VehicleDriveParams,
+    input: VehicleDriveInput,
+    dt_s: f32,
+) -> VehicleDriveStepOutput {
+    let throttle = clamp01(input.throttle);
+    let brake = clamp01(input.brake);
+    let handbrake = input.handbrake;
+    let steer_input = clamp_signed(input.steer);
+    let manual_transmission = input.manual_transmission;
+    let manual_shift_delta = input.manual_shift_delta.signum() as i32;
     let dt = if dt_s.is_finite() && dt_s > 0.0 {
         dt_s.min(0.1)
     } else {
@@ -964,8 +1010,25 @@ pub fn step_vehicle_drive(
     let prev_speed = flush_normal(state.speed_mps);
     let mut just_shifted = false;
 
-    // 1. Automatic gear selection & clutch transition.
-    if state.shift_timer_s > 0.0 {
+    // 1. Gear selection & clutch transition (manual or automatic).
+    if manual_transmission {
+        state.shift_timer_s = 0.0;
+        state.reverse_hold_s = 0.0;
+        state.gear = state.gear.clamp(-1, max_gear);
+        state.target_gear = state.gear;
+        if manual_shift_delta != 0 {
+            let next_gear = (state.gear + manual_shift_delta).clamp(-1, max_gear);
+            if next_gear != state.gear {
+                state.gear = next_gear;
+                state.target_gear = next_gear;
+                state.clutch_engagement = 0.25;
+                state.shift_cooldown_s = 0.0;
+                just_shifted = true;
+            }
+        } else {
+            state.clutch_engagement = move_toward(state.clutch_engagement, 1.0, 5.5 * dt);
+        }
+    } else if state.shift_timer_s > 0.0 {
         state.shift_timer_s = (state.shift_timer_s - dt).max(0.0);
         // First half disengages clutch, midpoint commits new gear, second half re-engages.
         const SHIFT_TOTAL_S: f32 = 0.18;
@@ -1057,8 +1120,12 @@ pub fn step_vehicle_drive(
     }
 
     // 2. Resolve effective engine throttle & service braking for current gear.
-    let (engine_throttle, service_brake) = if state.gear < 0 {
-        // In reverse: `brake` pedal drives backward, `throttle` pedal brakes forward.
+    let (engine_throttle, service_brake) = if manual_transmission {
+        // In manual mode: accelerator always drives the selected gear (including Reverse),
+        // and brake pedal always applies service brakes without auto-reversing.
+        (throttle, brake)
+    } else if state.gear < 0 {
+        // In automatic reverse: `brake` pedal drives backward, `throttle` pedal brakes forward.
         (brake, throttle)
     } else {
         (throttle, brake)
@@ -1138,7 +1205,18 @@ pub fn step_vehicle_drive(
         0.0_f32
     };
 
-    let speed_cap_reached = (state.gear > 0 && prev_speed >= params.max_forward_speed_mps)
+    let gear_redline_speed_mps = if gear_ratio > 0.0 {
+        (redline_rpm / 60.0) * circumference / gear_ratio
+    } else {
+        0.0
+    };
+    let active_forward_cap = if manual_transmission && state.gear > 0 {
+        params.max_forward_speed_mps.min(gear_redline_speed_mps)
+    } else {
+        params.max_forward_speed_mps
+    };
+
+    let speed_cap_reached = (state.gear > 0 && prev_speed >= active_forward_cap)
         || (state.gear < 0 && prev_speed <= -params.max_reverse_speed_mps);
 
     let mut wheel_drive_force = if state.gear != 0 && !handbrake && service_brake <= 0.05 {
@@ -1168,6 +1246,14 @@ pub fn step_vehicle_drive(
     let roll_resist_force = params.rolling_resistance_coef * mass * GRAVITY_MPS2;
 
     let mut next_speed = prev_speed + (wheel_drive_force / mass) * dt;
+    if manual_transmission
+        && state.gear > 0
+        && wheel_drive_force > 0.0
+        && prev_speed <= active_forward_cap
+        && next_speed > active_forward_cap
+    {
+        next_speed = active_forward_cap;
+    }
 
     // Apply opposing drag & rolling resistance smoothly without crossing zero.
     let passive_decel = (aero_drag_force + roll_resist_force) / mass;
@@ -6286,6 +6372,215 @@ pub(crate) mod tests {
         assert_eq!(
             session.owned_counts().unwrap(),
             MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn manual_transmission_holds_selected_gear_and_shifts_on_delta() {
+        let mut params = VehicleDriveParams::bolt_taxi_defaults();
+        params.max_gear = 4;
+        let mut state = VehicleDriveState::new(&params);
+        let dt = 1.0 / 60.0;
+
+        let default_input = VehicleDriveInput::default();
+        assert!(!default_input.manual_transmission);
+        assert_eq!(default_input.manual_shift_delta, 0);
+
+        // 1. In Neutral (gear 0) with manual_transmission=true, pressing brake or throttle
+        //    must NOT auto-shift into 1st or Reverse.
+        for _ in 0..30 {
+            let out = step_vehicle_drive_with_input(
+                &mut state,
+                &params,
+                VehicleDriveInput {
+                    throttle: 1.0,
+                    manual_transmission: true,
+                    ..VehicleDriveInput::default()
+                },
+                dt,
+            );
+            assert_eq!(out.gear, 0);
+            assert!(!out.just_shifted);
+            assert!(out.speed_mps.abs() < 1e-4);
+        }
+        assert!(state.rpm > params.idle_rpm + 500.0);
+
+        for _ in 0..30 {
+            let out = step_vehicle_drive_with_input(
+                &mut state,
+                &params,
+                VehicleDriveInput {
+                    brake: 1.0,
+                    manual_transmission: true,
+                    ..VehicleDriveInput::default()
+                },
+                dt,
+            );
+            assert_eq!(out.gear, 0);
+            assert!(!out.just_shifted);
+            assert!(
+                out.speed_mps >= -1e-4,
+                "manual neutral must not drive backward on brake"
+            );
+        }
+
+        // 2. Shift up into 1st gear -> emits just_shifted=true.
+        let shift_1 = step_vehicle_drive_with_input(
+            &mut state,
+            &params,
+            VehicleDriveInput {
+                throttle: 1.0,
+                manual_transmission: true,
+                manual_shift_delta: 1,
+                ..VehicleDriveInput::default()
+            },
+            dt,
+        );
+        assert_eq!(shift_1.gear, 1);
+        assert!(shift_1.just_shifted);
+
+        // 3. Hold full throttle in 1st gear for 8 seconds -> must hold 1st (no auto-upshift),
+        //    cap speed at 1st gear's speed band, and rev RPM up to redline.
+        let gear1_cap_mps =
+            (params.redline_rpm / 60.0) * params.wheel_circumference_m() / params.gear_ratio(1);
+        let mut last = shift_1;
+        for _ in 0..(8 * 60) {
+            last = step_vehicle_drive_with_input(
+                &mut state,
+                &params,
+                VehicleDriveInput {
+                    throttle: 1.0,
+                    manual_transmission: true,
+                    ..VehicleDriveInput::default()
+                },
+                dt,
+            );
+            assert_eq!(last.gear, 1, "manual transmission must not auto-upshift");
+            assert!(!last.just_shifted);
+        }
+        assert!(
+            last.speed_mps > gear1_cap_mps * 0.90 && last.speed_mps <= gear1_cap_mps + 0.05,
+            "1st gear speed should saturate near {gear1_cap_mps:.2} m/s, got {:.2}",
+            last.speed_mps
+        );
+        assert!(
+            last.rpm > params.redline_rpm * 0.92,
+            "1st gear should rev near redline {}, got {}",
+            params.redline_rpm,
+            last.rpm
+        );
+
+        // 4. Manual upshift 1 -> 2 -> 3 -> 4 (and clamp at 4th).
+        for expected_gear in 2..=4 {
+            let shifted = step_vehicle_drive_with_input(
+                &mut state,
+                &params,
+                VehicleDriveInput {
+                    throttle: 1.0,
+                    manual_transmission: true,
+                    manual_shift_delta: 1,
+                    ..VehicleDriveInput::default()
+                },
+                dt,
+            );
+            assert_eq!(shifted.gear, expected_gear);
+            assert!(shifted.just_shifted);
+        }
+        let clamped_top = step_vehicle_drive_with_input(
+            &mut state,
+            &params,
+            VehicleDriveInput {
+                throttle: 1.0,
+                manual_transmission: true,
+                manual_shift_delta: 1,
+                ..VehicleDriveInput::default()
+            },
+            dt,
+        );
+        assert_eq!(clamped_top.gear, 4);
+        assert!(!clamped_top.just_shifted);
+
+        // Speed climbs well past 1st gear's speed band in higher gear.
+        let mut high_speed = clamped_top;
+        for _ in 0..(4 * 60) {
+            high_speed = step_vehicle_drive_with_input(
+                &mut state,
+                &params,
+                VehicleDriveInput {
+                    throttle: 1.0,
+                    manual_transmission: true,
+                    ..VehicleDriveInput::default()
+                },
+                dt,
+            );
+            assert_eq!(high_speed.gear, 4);
+        }
+        assert!(high_speed.speed_mps > gear1_cap_mps + 2.0);
+
+        // 5. Brake to standstill in 4th -> must still hold 4th (no auto-downshift or auto-reverse).
+        let mut stopped = high_speed;
+        for _ in 0..(4 * 60) {
+            stopped = step_vehicle_drive_with_input(
+                &mut state,
+                &params,
+                VehicleDriveInput {
+                    brake: 1.0,
+                    manual_transmission: true,
+                    ..VehicleDriveInput::default()
+                },
+                dt,
+            );
+            assert_eq!(stopped.gear, 4);
+        }
+        assert!(stopped.speed_mps.abs() < 0.05);
+
+        // 6. Manual downshift 4 -> 3 -> 2 -> 1 -> 0 -> -1 (Reverse) and clamp at -1.
+        for expected_gear in [3, 2, 1, 0, -1] {
+            let shifted = step_vehicle_drive_with_input(
+                &mut state,
+                &params,
+                VehicleDriveInput {
+                    manual_transmission: true,
+                    manual_shift_delta: -1,
+                    ..VehicleDriveInput::default()
+                },
+                dt,
+            );
+            assert_eq!(shifted.gear, expected_gear);
+            assert!(shifted.just_shifted);
+        }
+        let clamped_rev = step_vehicle_drive_with_input(
+            &mut state,
+            &params,
+            VehicleDriveInput {
+                manual_transmission: true,
+                manual_shift_delta: -1,
+                ..VehicleDriveInput::default()
+            },
+            dt,
+        );
+        assert_eq!(clamped_rev.gear, -1);
+        assert!(!clamped_rev.just_shifted);
+
+        // 7. In Reverse (-1), throttle drives backward.
+        let mut rev = clamped_rev;
+        for _ in 0..90 {
+            rev = step_vehicle_drive_with_input(
+                &mut state,
+                &params,
+                VehicleDriveInput {
+                    throttle: 1.0,
+                    manual_transmission: true,
+                    ..VehicleDriveInput::default()
+                },
+                dt,
+            );
+            assert_eq!(rev.gear, -1);
+        }
+        assert!(
+            rev.speed_mps < -2.0,
+            "Reverse gear with throttle must drive backward, got {}",
+            rev.speed_mps
         );
     }
 }
