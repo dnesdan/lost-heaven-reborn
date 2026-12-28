@@ -191,7 +191,7 @@ const CAR_SLOPE_HALF_SPAN_M: f32 = 1.4;
 const DRIVER_SEAT_LOCAL_OFFSET: [f32; 3] = [-0.38, 0.28, 0.05];
 
 /// Incremental city `cache.bin` streaming radius & per-tick activation budget.
-const BASE_BLOCK_STREAM_RADIUS_M: f32 = 170.0;
+pub(in crate::mission_load_session) const BASE_BLOCK_STREAM_RADIUS_M: f32 = 170.0;
 const BASE_BLOCK_MAX_PER_TICK: usize = 2;
 
 /// Ground raycast vertical envelope (`pos.y + 1.2` down to `pos.y - 3.0`).
@@ -1064,6 +1064,10 @@ pub struct GameplaySessionState {
     /// Original facing directions of `C_pumper` gas attendants oriented toward Tommy's car,
     /// restored cleanly on teardown.
     saved_pumper_dirs: Vec<(FrameKey, [f32; 3])>,
+    /// Live player input sampled on the current gameplay frame (for `CTRL_READ` / `CTRL_READEX`).
+    pub current_input: GameplayInputState,
+    /// Previous gameplay frame's player input (for `CTRL_READEX` rising-edge detection).
+    pub prev_input: GameplayInputState,
     pub initialized_from_scene: bool,
 }
 
@@ -1219,6 +1223,8 @@ impl PartialEq for GameplaySessionState {
             player_turn_signal,
             player_death_anim_code,
             saved_pumper_dirs,
+            current_input,
+            prev_input,
             initialized_from_scene,
         } = self;
 
@@ -1347,6 +1353,8 @@ impl PartialEq for GameplaySessionState {
             && *player_turn_signal == other.player_turn_signal
             && *player_death_anim_code == other.player_death_anim_code
             && *saved_pumper_dirs == other.saved_pumper_dirs
+            && *current_input == other.current_input
+            && *prev_input == other.prev_input
             && *initialized_from_scene == other.initialized_from_scene
     }
 }
@@ -1479,6 +1487,8 @@ impl Default for GameplaySessionState {
             player_turn_signal: 0,
             player_death_anim_code: None,
             saved_pumper_dirs: Vec::new(),
+            current_input: GameplayInputState::default(),
+            prev_input: GameplayInputState::default(),
             initialized_from_scene: false,
         }
     }
@@ -1506,11 +1516,10 @@ impl GameplaySessionState {
             start_pos,
             start_yaw,
         );
-        self.mise14_parnik = crate::campaign_missions::Mise14ParnikState::for_mission(
-            mission_name,
-            start_pos,
-            start_yaw,
-        );
+        // All 20/20 story chapters (including `mise14-parnik`) are natively owned by `scene2.bin` VM.
+        // The synthetic `Mise14ParnikState` host controller is only activated when explicitly invoked
+        // via `enable_synthetic_parnik_mission` (e.g. `--gameplay-script parnik-mission`).
+        self.mise14_parnik = crate::campaign_missions::Mise14ParnikState::default();
         self.campaign_chapter = crate::campaign_missions::CampaignChapterState::for_mission(
             mission_name,
             start_pos,
@@ -1521,6 +1530,18 @@ impl GameplaySessionState {
         self.weather_particles =
             crate::weather_particles::WeatherParticleState::for_mission(mission_name);
         self.enable_freeride_economy(mission_name, start_pos, start_yaw);
+    }
+
+    /// Explicitly activate the synthetic host `Mise14ParnikState` harness (used
+    /// only for `--gameplay-script parnik-mission` and synthetic parnik tests).
+    pub fn enable_synthetic_parnik_mission(&mut self, start_pos: [f32; 3], start_yaw: f32) {
+        self.enable_mise01_mission("mise14-parnik", start_pos, start_yaw);
+        self.mise14_parnik = crate::campaign_missions::Mise14ParnikState::for_mission(
+            "mise14-parnik",
+            start_pos,
+            start_yaw,
+        );
+        self.register_mission_hostiles(finite_or_zero(start_pos[1]));
     }
 
     /// Clear and register all active mission/chapter hostile combatants into
@@ -2809,6 +2830,24 @@ impl MissionLoadSession {
             .enable_mise01_mission(mission_name, start_pos, start_yaw);
         self.ground_mission_hostiles(start_pos[1]);
         self.bind_chapter_inventory();
+    }
+
+    /// Explicitly activate the synthetic host `Mise14ParnikState` fallback
+    /// (for `--gameplay-script parnik-mission` and synthetic parnik tests).
+    pub fn enable_synthetic_parnik_mission(&mut self, start_pos: [f32; 3], start_yaw: f32) {
+        self.gameplay_tick.weapon_visual.inventory_owner = None;
+        self.gameplay_tick.weapons = LiveWeaponInventory::default();
+        self.gameplay_tick
+            .enable_synthetic_parnik_mission(start_pos, start_yaw);
+        self.ground_mission_hostiles(start_pos[1]);
+    }
+
+    /// Query ground hit elevation and optional KLZ material byte at `pos`.
+    pub(in crate::mission_load_session) fn query_ground_material_at(
+        &self,
+        pos: [f32; 3],
+    ) -> Option<(f32, Option<u8>)> {
+        on_foot::query_ground_hit_y_and_material(&self.collision, pos)
     }
 
     /// Ground all newly registered `campaign_chapter` and `mise14_parnik` hostiles onto
@@ -6261,6 +6300,10 @@ impl MissionLoadSession {
         if self.script_menu.blocks_player_input() || self.player_controls_locked()? {
             effective_input = GameplayInputState::default();
         }
+        self.gameplay_tick.prev_input = std::mem::replace(
+            &mut self.gameplay_tick.current_input,
+            effective_input.clone(),
+        );
         let input = &effective_input;
         self.reset_race_grid_if_requested()?;
         self.bind_chapter_inventory();
@@ -6878,6 +6921,7 @@ impl MissionLoadSession {
                 in_car_now,
             )
         {
+            self.fire_player_wfall_event();
             self.trigger_water_drowning(in_car_now);
         }
 
@@ -12743,7 +12787,7 @@ impl MissionLoadSession {
             (cam_pos, cam_target)
         };
 
-        let shake_offset = if self.gameplay_tick.crash_shake_ms > 0 {
+        let mut shake_offset = if self.gameplay_tick.crash_shake_ms > 0 {
             let intensity = clamp01(self.gameplay_tick.crash_shake_intensity);
             let decay = (self.gameplay_tick.crash_shake_ms as f32 / 280.0).clamp(0.0, 1.0);
             let amp = 0.14 * intensity * decay;
@@ -12759,6 +12803,17 @@ impl MissionLoadSession {
         } else {
             [0.0; 3]
         };
+
+        let swing = self.gameplay_tick.mission_scripts.m62.camera_swing;
+        if swing.enabled && swing.amplitude.is_finite() && swing.amplitude > 0.0 {
+            let amp = (swing.amplitude * 0.35).min(0.6);
+            let sw_x = flush_pc24(amp * swing.phase_rad.sin());
+            let sw_y = flush_pc24(amp * 0.5 * (swing.phase_rad * 0.85).cos());
+            if sw_x.is_finite() && sw_y.is_finite() {
+                shake_offset[0] = flush_pc24(shake_offset[0] + sw_x);
+                shake_offset[1] = flush_pc24(shake_offset[1] + sw_y);
+            }
+        }
 
         let shaken_target = [
             flush_pc24(target[0] + shake_offset[0] * 0.5),
@@ -17972,7 +18027,8 @@ pub(super) mod tests {
             );
         }
 
-        // The steamship still has a host-owned combat objective.
+        // Story `mise14-parnik` is natively owned by `scene2.bin` VM; the synthetic host
+        // steamship fallback activates only when explicitly opted into.
         {
             let fixture = TestFixture::new("m33-mise14-parnik");
             let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
@@ -17981,6 +18037,11 @@ pub(super) mod tests {
             session.game_inline.set_player(Some(player));
 
             session.enable_mise01_mission("mise14-parnik", [0.0, 0.0, 0.0], 0.0);
+            assert!(
+                !session.gameplay_tick_state().mise14_parnik.active,
+                "story mise14-parnik must default to native VM ownership"
+            );
+            session.enable_synthetic_parnik_mission([0.0, 0.0, 0.0], 0.0);
             assert!(session.gameplay_tick_state().mise14_parnik.active);
             assert!(!session.gameplay_tick_state().mise01.active);
             assert_eq!(
@@ -18795,7 +18856,7 @@ pub(super) mod tests {
             );
         }
 
-        // --- Part 2: campaign_chapter (MISE07B-CHULIGANI) hostile return-fire, headshot multiplier, Medkit heal, completion ---
+        // --- Part 2: campaign_chapter (EXTREME + TUTORIAL) hostile return-fire, headshot multiplier, Medkit heal, completion ---
         {
             let fixture = TestFixture::new("m35-campaign-chapter");
             let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
@@ -18803,14 +18864,37 @@ pub(super) mod tests {
                 spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
             session.game_inline.set_player(Some(player));
 
-            session.enable_mise01_mission("MISE07B-CHULIGANI", [0.0, 0.0, 0.0], 0.0);
+            session.enable_mise01_mission("EXTREME", [0.0, 0.0, 0.0], 0.0);
             assert!(session.gameplay_tick_state().campaign_chapter.active);
             assert_eq!(
                 session.gameplay_tick_state().campaign_chapter.enemy_count,
-                4
+                3
             );
-            assert_eq!(session.gameplay_tick_state().hostile_ai.active_count(), 4);
+            assert_eq!(session.gameplay_tick_state().hostile_ai.active_count(), 3);
             assert_eq!(session.next_campaign_transition_target(), None);
+
+            // Accept the first Extreme waving-man beacon so target_xz becomes the combat zone.
+            let beacon = session
+                .gameplay_tick_state()
+                .campaign_chapter
+                .extreme
+                .waving_man_beacon_xz()
+                .expect("EXTREME waving-man beacon");
+            session
+                .arena
+                .set_frame_position(player_frame, [beacon[0], 0.0, beacon[1]])
+                .unwrap();
+            session.arena.update_frame(player_frame).unwrap();
+            session
+                .tick_gameplay(16, &GameplayInputState::default())
+                .unwrap();
+            assert!(
+                session
+                    .gameplay_tick_state()
+                    .campaign_chapter
+                    .extreme
+                    .challenge_accepted
+            );
 
             // Step into engagement range (< 32 m) and let hostile AI open return fire.
             let mut saw_enemy_tracer = false;
@@ -18861,7 +18945,7 @@ pub(super) mod tests {
                 .gameplay_tick_state()
                 .campaign_chapter
                 .medkit_blip()
-                .expect("MISE04-MOTOREST has wall Medkit");
+                .expect("EXTREME has wall Medkit");
             session.restore_player_lives(35, 100);
             session
                 .arena
@@ -18913,7 +18997,7 @@ pub(super) mod tests {
                     .gameplay_tick_state()
                     .campaign_chapter
                     .alive_enemy_count(),
-                4
+                3
             );
             assert!(
                 session
@@ -18945,11 +19029,11 @@ pub(super) mod tests {
                     .gameplay_tick_state()
                     .campaign_chapter
                     .alive_enemy_count(),
-                3
+                2
             );
-            assert_eq!(session.gameplay_tick_state().hostile_ai.active_count(), 3);
+            assert_eq!(session.gameplay_tick_state().hostile_ai.active_count(), 2);
 
-            // Finish remaining 3 hostiles with a Frag Grenade blast at the objective -> ReachExit!
+            // Finish remaining 2 hostiles with a Frag Grenade blast at the objective -> ReachExit!
             session.gameplay_tick.grenade_explosions.throw_projectile(
                 ThrowableKind::FragGrenade,
                 [target_xz[0], 0.5, target_xz[1]],
@@ -18983,7 +19067,7 @@ pub(super) mod tests {
                 ChapterPhase::ReachExit
             );
 
-            // Reach exit waypoint -> Complete -> next_campaign_transition_target == Some("mise08-hotel").
+            // Reach exit waypoint -> completes challenge 0 and unlocks Crazy Horse prototype.
             let exit_xz = session.gameplay_tick_state().campaign_chapter.exit_xz;
             session
                 .arena
@@ -18993,14 +19077,42 @@ pub(super) mod tests {
             session
                 .tick_gameplay(16, &GameplayInputState::default())
                 .unwrap();
+            assert!(session
+                .gameplay_tick_state()
+                .campaign_chapter
+                .extreme
+                .is_completed(0));
+
+            // Also verify TUTORIAL host fallback advances cleanly to MISE01 on completion.
+            session.enable_mise01_mission("TUTORIAL", [0.0, 0.0, 0.0], 0.0);
+            assert!(session.gameplay_tick_state().campaign_chapter.active);
+            let tut_target = session.gameplay_tick_state().campaign_chapter.target_xz;
+            session
+                .arena
+                .set_frame_position(player_frame, [tut_target[0], 0.0, tut_target[1]])
+                .unwrap();
+            session.arena.update_frame(player_frame).unwrap();
+            session
+                .tick_gameplay(16, &GameplayInputState::default())
+                .unwrap();
+            session
+                .gameplay_tick
+                .campaign_chapter
+                .apply_explosion_damage([tut_target[0], 0.0, tut_target[1]], 15.0, 250.0);
+            let tut_exit = session.gameplay_tick_state().campaign_chapter.exit_xz;
+            session
+                .arena
+                .set_frame_position(player_frame, [tut_exit[0], 0.0, tut_exit[1]])
+                .unwrap();
+            session.arena.update_frame(player_frame).unwrap();
+            session
+                .tick_gameplay(16, &GameplayInputState::default())
+                .unwrap();
             assert_eq!(
                 session.gameplay_tick_state().campaign_chapter.phase,
                 ChapterPhase::Complete
             );
-            assert_eq!(
-                session.next_campaign_transition_target(),
-                Some("mise08-hotel")
-            );
+            assert_eq!(session.next_campaign_transition_target(), Some("MISE01"));
 
             // Retry from game over clears grenade_explosions and resets chapter cleanly.
             session.gameplay_tick.combat.game_over = true;
@@ -20390,7 +20502,7 @@ pub(super) mod tests {
                 spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
             session.game_inline.set_player(Some(player));
 
-            session.enable_mise01_mission("mise14-parnik", [0.0, 0.0, 0.0], 0.0);
+            session.enable_synthetic_parnik_mission([0.0, 0.0, 0.0], 0.0);
             let councilman_xz = session.gameplay_tick_state().mise14_parnik.councilman_xz;
             let boat_xz = session.gameplay_tick_state().mise14_parnik.boat_xz;
             // Stand 18m south of councilman (outside 12m spot/eliminate proximity radius!)
@@ -20537,7 +20649,7 @@ pub(super) mod tests {
             );
 
             // 3b: Chapter enemy reconciliation gates out non-chapter hits and restores mismatched `prev_idx`.
-            session.enable_mise01_mission("MISE07B-CHULIGANI", [0.0, 0.0, 0.0], 0.0);
+            session.enable_mise01_mission("EXTREME", [0.0, 0.0, 0.0], 0.0);
             assert!(session.gameplay_tick.campaign_chapter.active);
             let enemy0_xz = session.gameplay_tick.campaign_chapter.enemies_slice()[0].pos_xz;
             let enemy0_hp_before = session.gameplay_tick.campaign_chapter.enemies_slice()[0].hp;

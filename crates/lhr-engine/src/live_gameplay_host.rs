@@ -39,7 +39,7 @@ use lhr_engine::{
     game_init_order::{InitStep, PresentedFrame},
     game_loadsave_controls::profile_bindings_after_load_save_init,
     game_loadsave_lifecycle::{FreerideProfile, FreerideState, ProfileFileIntake},
-    game_options::GameOptions,
+    game_options::{BindableAction, DisplayMode, GameOptions, KeyBindings, ResolutionPreset},
     host_message_pump::HostMessagePumpMode,
     host_scene_adapters::InspectionScreen,
     indicators::IndicatorsState,
@@ -2101,6 +2101,144 @@ impl InteractiveGameplayConfig {
     }
 }
 
+/// Map a `winit::keyboard::KeyCode` onto its deterministic `KeyBindings` token string.
+#[must_use]
+pub(crate) fn key_code_to_token(code: KeyCode) -> Option<&'static str> {
+    match code {
+        KeyCode::KeyA => Some("KeyA"),
+        KeyCode::KeyB => Some("KeyB"),
+        KeyCode::KeyC => Some("KeyC"),
+        KeyCode::KeyD => Some("KeyD"),
+        KeyCode::KeyE => Some("KeyE"),
+        KeyCode::KeyF => Some("KeyF"),
+        KeyCode::KeyG => Some("KeyG"),
+        KeyCode::KeyH => Some("KeyH"),
+        KeyCode::KeyI => Some("KeyI"),
+        KeyCode::KeyJ => Some("KeyJ"),
+        KeyCode::KeyK => Some("KeyK"),
+        KeyCode::KeyL => Some("KeyL"),
+        KeyCode::KeyM => Some("KeyM"),
+        KeyCode::KeyN => Some("KeyN"),
+        KeyCode::KeyO => Some("KeyO"),
+        KeyCode::KeyP => Some("KeyP"),
+        KeyCode::KeyQ => Some("KeyQ"),
+        KeyCode::KeyR => Some("KeyR"),
+        KeyCode::KeyS => Some("KeyS"),
+        KeyCode::KeyT => Some("KeyT"),
+        KeyCode::KeyU => Some("KeyU"),
+        KeyCode::KeyV => Some("KeyV"),
+        KeyCode::KeyW => Some("KeyW"),
+        KeyCode::KeyX => Some("KeyX"),
+        KeyCode::KeyY => Some("KeyY"),
+        KeyCode::KeyZ => Some("KeyZ"),
+        KeyCode::Digit0 => Some("Digit0"),
+        KeyCode::Digit1 => Some("Digit1"),
+        KeyCode::Digit2 => Some("Digit2"),
+        KeyCode::Digit3 => Some("Digit3"),
+        KeyCode::Digit4 => Some("Digit4"),
+        KeyCode::Digit5 => Some("Digit5"),
+        KeyCode::Digit6 => Some("Digit6"),
+        KeyCode::Digit7 => Some("Digit7"),
+        KeyCode::Digit8 => Some("Digit8"),
+        KeyCode::Digit9 => Some("Digit9"),
+        KeyCode::Numpad0 => Some("Numpad0"),
+        KeyCode::Numpad1 => Some("Numpad1"),
+        KeyCode::Numpad2 => Some("Numpad2"),
+        KeyCode::Numpad3 => Some("Numpad3"),
+        KeyCode::Numpad4 => Some("Numpad4"),
+        KeyCode::Numpad5 => Some("Numpad5"),
+        KeyCode::Numpad6 => Some("Numpad6"),
+        KeyCode::Numpad7 => Some("Numpad7"),
+        KeyCode::Numpad8 => Some("Numpad8"),
+        KeyCode::Numpad9 => Some("Numpad9"),
+        KeyCode::Space => Some("Space"),
+        KeyCode::ControlLeft => Some("ControlLeft"),
+        KeyCode::ControlRight => Some("ControlRight"),
+        KeyCode::ShiftLeft => Some("ShiftLeft"),
+        KeyCode::ShiftRight => Some("ShiftRight"),
+        KeyCode::AltLeft => Some("AltLeft"),
+        KeyCode::AltRight => Some("AltRight"),
+        KeyCode::PageUp => Some("PageUp"),
+        KeyCode::PageDown => Some("PageDown"),
+        KeyCode::F1 => Some("F1"),
+        KeyCode::F2 => Some("F2"),
+        KeyCode::F3 => Some("F3"),
+        KeyCode::F4 => Some("F4"),
+        KeyCode::F5 => Some("F5"),
+        KeyCode::F6 => Some("F6"),
+        KeyCode::F7 => Some("F7"),
+        KeyCode::F8 => Some("F8"),
+        KeyCode::F9 => Some("F9"),
+        KeyCode::F10 => Some("F10"),
+        KeyCode::F11 => Some("F11"),
+        KeyCode::F12 => Some("F12"),
+        KeyCode::Tab => Some("Tab"),
+        KeyCode::Comma => Some("Comma"),
+        KeyCode::Period => Some("Period"),
+        KeyCode::BracketLeft => Some("BracketLeft"),
+        KeyCode::BracketRight => Some("BracketRight"),
+        KeyCode::ArrowUp => Some("ArrowUp"),
+        KeyCode::ArrowDown => Some("ArrowDown"),
+        KeyCode::ArrowLeft => Some("ArrowLeft"),
+        KeyCode::ArrowRight => Some("ArrowRight"),
+        KeyCode::Backspace => Some("Backspace"),
+        KeyCode::Delete => Some("Delete"),
+        KeyCode::Insert => Some("Insert"),
+        KeyCode::Home => Some("Home"),
+        KeyCode::End => Some("End"),
+        KeyCode::Slash => Some("Slash"),
+        KeyCode::Backslash => Some("Backslash"),
+        KeyCode::Semicolon => Some("Semicolon"),
+        KeyCode::Quote => Some("Quote"),
+        KeyCode::Minus => Some("Minus"),
+        KeyCode::Equal => Some("Equal"),
+        KeyCode::Backquote => Some("Backquote"),
+        KeyCode::Enter => Some("Enter"),
+        KeyCode::NumpadEnter => Some("NumpadEnter"),
+        KeyCode::Escape => Some("Escape"),
+        _ => None,
+    }
+}
+
+/// Returns `true` when `code` matches the configured binding for `action`.
+#[must_use]
+pub(crate) fn matches_key_binding(
+    bindings: &KeyBindings,
+    action: BindableAction,
+    code: KeyCode,
+) -> bool {
+    key_code_to_token(code).is_some_and(|token| bindings.matches_token(action, token))
+}
+
+/// Map the persisted `vsync` preference onto a safe `wgpu::PresentMode`.
+#[must_use]
+pub(crate) fn present_mode_for_vsync(vsync: bool) -> wgpu::PresentMode {
+    if vsync {
+        wgpu::PresentMode::AutoVsync
+    } else {
+        wgpu::PresentMode::AutoNoVsync
+    }
+}
+
+/// Apply `DisplayMode` and `ResolutionPreset` from `options` to an active `winit::window::Window`.
+pub(crate) fn apply_window_display_options(window: &Window, options: &GameOptions) {
+    match options.display_mode {
+        DisplayMode::Windowed => {
+            window.set_fullscreen(None);
+            let [w, h] = options.resolution_preset.dimensions();
+            let _ = window.request_inner_size(PhysicalSize::new(w, h));
+        }
+        DisplayMode::Borderless => {
+            window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+        }
+        DisplayMode::Fullscreen => {
+            window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(
+                window.current_monitor(),
+            )));
+        }
+    }
+}
+
 /// Tracks held movement/orbit/crouch keys, mouse-look camera deltas, and single-tick
 /// edge-triggered actions (`Space` jump, `E` enter/exit car, `C` cycle camera, `L` headlights,
 /// `F4` mouse-look lock, `F5` speed limiter, `1`..`6`/`Q`/`F`/LMB/`R`/`G`
@@ -2150,14 +2288,27 @@ impl InteractiveInputTracker {
         }
     }
 
-    /// Process one keyboard event. Returns `true` when `Esc` is newly pressed
-    /// to request a clean exit.
+    /// Process one keyboard event using classic default key bindings.
+    /// Returns `true` when `Esc` is newly pressed to request a clean exit.
     pub fn on_key(
         &mut self,
         code: KeyCode,
         state: ElementState,
         repeat: bool,
         is_synthetic: bool,
+    ) -> bool {
+        self.on_key_with_bindings(code, state, repeat, is_synthetic, &KeyBindings::default())
+    }
+
+    /// Process one keyboard event honoring remappable `bindings`.
+    /// Returns `true` when `Esc` is newly pressed to request a clean exit.
+    pub fn on_key_with_bindings(
+        &mut self,
+        code: KeyCode,
+        state: ElementState,
+        repeat: bool,
+        is_synthetic: bool,
+        bindings: &KeyBindings,
     ) -> bool {
         if state == ElementState::Released {
             self.held.remove(&code);
@@ -2168,52 +2319,103 @@ impl InteractiveInputTracker {
         }
         self.held.insert(code);
         if !repeat {
-            match code {
-                KeyCode::Space => self.pending_jump = true,
-                KeyCode::KeyE => self.pending_enter_exit_car = true,
-                KeyCode::KeyC => self.pending_camera_cycle = true,
-                KeyCode::KeyL => self.pending_toggle_headlights = true,
-                KeyCode::F4 => self.mouse_look_locked = !self.mouse_look_locked,
-                KeyCode::F5 => self.pending_toggle_speed_limiter = true,
-                KeyCode::Digit1 => self.pending_select_weapon = Some(1),
-                KeyCode::Digit2 => self.pending_select_weapon = Some(2),
-                KeyCode::Digit3 => self.pending_select_weapon = Some(3),
-                KeyCode::Digit4 => self.pending_select_weapon = Some(4),
-                KeyCode::Digit5 => self.pending_select_weapon = Some(5),
-                KeyCode::Digit6 => self.pending_select_weapon = Some(6),
-                KeyCode::BracketLeft => self.pending_cycle_weapon_delta = -1,
-                KeyCode::BracketRight => self.pending_cycle_weapon_delta = 1,
-                KeyCode::KeyQ => self.pending_toggle_holster = true,
-                KeyCode::KeyZ => self.pending_toggle_sniper_scope = true,
-                KeyCode::KeyN => self.pending_radio_delta = 1,
-                KeyCode::KeyB => self.pending_radio_delta = -1,
-                KeyCode::KeyK => self.pending_siren_toggle = true,
-                KeyCode::Comma => self.pending_turn_signal_delta = -1,
-                KeyCode::Period => self.pending_turn_signal_delta = 1,
-                KeyCode::KeyF => self.pending_fire_weapon = true,
-                KeyCode::KeyG => self.pending_use_medkit = true,
-                KeyCode::KeyX | KeyCode::PageUp => {
-                    self.pending_manual_shift_delta = self
-                        .pending_manual_shift_delta
-                        .saturating_add(1)
-                        .clamp(-1, 1);
+            let mut matched_bindable = false;
+            if matches_key_binding(bindings, BindableAction::HandbrakeJump, code) {
+                self.pending_jump = true;
+                matched_bindable = true;
+            }
+            if matches_key_binding(bindings, BindableAction::Interact, code) {
+                self.pending_enter_exit_car = true;
+                matched_bindable = true;
+            }
+            if matches_key_binding(bindings, BindableAction::Reload, code) {
+                self.pending_reload = true;
+                self.pending_retry = true;
+                matched_bindable = true;
+            }
+            if matches_key_binding(bindings, BindableAction::SniperScope, code) {
+                self.pending_toggle_sniper_scope = true;
+                matched_bindable = true;
+            }
+            if matches_key_binding(bindings, BindableAction::PoliceSiren, code) {
+                self.pending_siren_toggle = true;
+                matched_bindable = true;
+            }
+            if matches_key_binding(bindings, BindableAction::RadioNext, code) {
+                self.pending_radio_delta = 1;
+                matched_bindable = true;
+            }
+            if matches_key_binding(bindings, BindableAction::RadioPrev, code) {
+                self.pending_radio_delta = -1;
+                matched_bindable = true;
+            }
+            let shift_up_is_default = bindings.matches_token(
+                BindableAction::ShiftUp,
+                BindableAction::ShiftUp.default_key(),
+            );
+            let shift_down_is_default = bindings.matches_token(
+                BindableAction::ShiftDown,
+                BindableAction::ShiftDown.default_key(),
+            );
+            let shift_up_hit = matches_key_binding(bindings, BindableAction::ShiftUp, code)
+                || (shift_up_is_default
+                    && code == KeyCode::PageUp
+                    && !matches_key_binding(bindings, BindableAction::ShiftDown, code));
+            let shift_down_hit = matches_key_binding(bindings, BindableAction::ShiftDown, code)
+                || (shift_down_is_default
+                    && code == KeyCode::PageDown
+                    && !matches_key_binding(bindings, BindableAction::ShiftUp, code));
+            if shift_up_hit {
+                self.pending_manual_shift_delta = self
+                    .pending_manual_shift_delta
+                    .saturating_add(1)
+                    .clamp(-1, 1);
+                matched_bindable = true;
+            }
+            if shift_down_hit {
+                self.pending_manual_shift_delta = self
+                    .pending_manual_shift_delta
+                    .saturating_sub(1)
+                    .clamp(-1, 1);
+                matched_bindable = true;
+            }
+            if code == KeyCode::Escape {
+                return true;
+            }
+            if code == KeyCode::F12 {
+                self.pending_screenshot = true;
+                return false;
+            }
+            if !matched_bindable {
+                match code {
+                    KeyCode::KeyC => self.pending_camera_cycle = true,
+                    KeyCode::KeyL => self.pending_toggle_headlights = true,
+                    KeyCode::F4 => self.mouse_look_locked = !self.mouse_look_locked,
+                    KeyCode::F5 => self.pending_toggle_speed_limiter = true,
+                    KeyCode::Digit1 => self.pending_select_weapon = Some(1),
+                    KeyCode::Digit2 => self.pending_select_weapon = Some(2),
+                    KeyCode::Digit3 => self.pending_select_weapon = Some(3),
+                    KeyCode::Digit4 => self.pending_select_weapon = Some(4),
+                    KeyCode::Digit5 => self.pending_select_weapon = Some(5),
+                    KeyCode::Digit6 => self.pending_select_weapon = Some(6),
+                    KeyCode::BracketLeft => self.pending_cycle_weapon_delta = -1,
+                    KeyCode::BracketRight => self.pending_cycle_weapon_delta = 1,
+                    KeyCode::KeyQ => self.pending_toggle_holster = true,
+                    KeyCode::Comma => self.pending_turn_signal_delta = -1,
+                    KeyCode::Period => self.pending_turn_signal_delta = 1,
+                    KeyCode::KeyF => self.pending_fire_weapon = true,
+                    KeyCode::KeyG => self.pending_use_medkit = true,
+                    _ => {}
                 }
-                KeyCode::KeyV | KeyCode::PageDown => {
-                    self.pending_manual_shift_delta = self
-                        .pending_manual_shift_delta
-                        .saturating_sub(1)
-                        .clamp(-1, 1);
-                }
-                KeyCode::KeyR => {
-                    self.pending_reload = true;
-                    self.pending_retry = true;
-                }
-                KeyCode::F12 => self.pending_screenshot = true,
-                KeyCode::Escape => return true,
-                _ => {}
             }
         }
         false
+    }
+
+    fn is_action_held(&self, bindings: &KeyBindings, action: BindableAction) -> bool {
+        self.held
+            .iter()
+            .any(|&code| matches_key_binding(bindings, action, code))
     }
 
     /// Process a mouse button event. Left-click triggers weapon fire; holding
@@ -2325,9 +2527,12 @@ impl InteractiveInputTracker {
         let right = f32::from(u8::from(self.held.contains(&KeyCode::KeyD)));
         let sprint_or_handbrake =
             self.held.contains(&KeyCode::ShiftLeft) || self.held.contains(&KeyCode::ShiftRight);
-        let handbrake = self.held.contains(&KeyCode::Space);
-        let crouch =
-            self.held.contains(&KeyCode::ControlLeft) || self.held.contains(&KeyCode::ControlRight);
+        let handbrake = self.is_action_held(&options.key_bindings, BindableAction::HandbrakeJump);
+        let crouch_is_default = options
+            .key_bindings
+            .matches_token(BindableAction::Crouch, BindableAction::Crouch.default_key());
+        let crouch = self.is_action_held(&options.key_bindings, BindableAction::Crouch)
+            || (crouch_is_default && self.held.contains(&KeyCode::ControlRight));
         let jump_pressed = std::mem::take(&mut self.pending_jump);
         let yaw_dir = f32::from(u8::from(self.held.contains(&KeyCode::ArrowRight)))
             - f32::from(u8::from(self.held.contains(&KeyCode::ArrowLeft)));
@@ -2348,7 +2553,9 @@ impl InteractiveInputTracker {
         let manual_shift_delta = std::mem::take(&mut self.pending_manual_shift_delta).clamp(-1, 1);
         let siren_toggle_pressed = std::mem::take(&mut self.pending_siren_toggle);
         let turn_signal_delta = std::mem::take(&mut self.pending_turn_signal_delta).clamp(-1, 1);
-        let melee_block_held = self.held.contains(&KeyCode::KeyB) || self.right_mouse_held;
+        let melee_block_held = self
+            .is_action_held(&options.key_bindings, BindableAction::MeleeBlock)
+            || self.right_mouse_held;
 
         let sensitivity =
             if options.mouse_sensitivity.is_finite() && options.mouse_sensitivity > 0.0 {
@@ -4376,6 +4583,16 @@ enum CityServiceKind {
     YellowPeteGunshop,
 }
 
+fn resolve_city_service_hotkey(bindings: &KeyBindings, code: KeyCode) -> Option<CityServiceKind> {
+    if matches_key_binding(bindings, BindableAction::Garage, code) {
+        Some(CityServiceKind::SalieriGarage)
+    } else if matches_key_binding(bindings, BindableAction::Gunshop, code) {
+        Some(CityServiceKind::YellowPeteGunshop)
+    } else {
+        None
+    }
+}
+
 fn is_city_service_map(mission: &str) -> bool {
     let lower = mission.trim().to_ascii_lowercase();
     if lower.is_empty() || lower.contains("krajina") {
@@ -4791,6 +5008,9 @@ pub struct LiveGameplaySessionController {
         std::collections::BTreeMap<String, Option<Arc<lhr_assets::Texture>>>,
     pending_pause_action: Option<PauseMenuAction>,
     options: GameOptions,
+    applied_display_mode: DisplayMode,
+    applied_resolution_preset: ResolutionPreset,
+    applied_vsync: bool,
     options_menu_open: bool,
     options_selected_index: usize,
     active_radio_track: Option<String>,
@@ -4992,9 +5212,9 @@ impl LiveGameplaySessionController {
     fn finish_boot(
         config: InteractiveGameplayConfig,
         surface_config: wgpu::SurfaceConfiguration,
+        options: GameOptions,
         mut bundle: LiveSessionBootBundle,
     ) -> Self {
-        let options = GameOptions::load_from_dir(&save_profile::default_save_dir());
         apply_renderer_graphics_options(&mut bundle.renderer, &options, &config.mission);
         let _ = apply_session_visual_environment_with_draw_distance(
             &mut bundle.renderer,
@@ -5136,6 +5356,9 @@ impl LiveGameplaySessionController {
             save_slot_entries: Vec::new(),
             cutscene_overlay_texture_cache: std::collections::BTreeMap::new(),
             pending_pause_action: None,
+            applied_display_mode: options.display_mode,
+            applied_resolution_preset: options.resolution_preset,
+            applied_vsync: options.vsync,
             options,
             options_menu_open: false,
             options_selected_index: 0,
@@ -5163,9 +5386,11 @@ impl LiveGameplaySessionController {
         if !surface.get_capabilities(adapter).formats.contains(&format) {
             return Err("Canonical Scene requires an unorm presentation target".into());
         }
+        let options = GameOptions::load_from_dir(&save_profile::default_save_dir());
         surface_config.format = format;
         surface_config.width = surface_config.width.max(1);
         surface_config.height = surface_config.height.max(1);
+        surface_config.present_mode = present_mode_for_vsync(options.vsync);
 
         let mut bundle = Self::boot_bundle(
             &config,
@@ -5184,7 +5409,7 @@ impl LiveGameplaySessionController {
             return Err(error);
         }
 
-        let controller = Self::finish_boot(config, surface_config, bundle);
+        let controller = Self::finish_boot(config, surface_config, options, bundle);
         Ok((controller, swapchain))
     }
 
@@ -5217,9 +5442,11 @@ impl LiveGameplaySessionController {
         if !swapchain.supports_format(adapter, format) {
             return Err("Canonical Scene requires an unorm presentation target".into());
         }
+        let options = GameOptions::load_from_dir(&save_profile::default_save_dir());
         surface_config.format = format;
         surface_config.width = surface_config.width.max(1);
         surface_config.height = surface_config.height.max(1);
+        surface_config.present_mode = present_mode_for_vsync(options.vsync);
 
         let mut bundle = Self::boot_bundle(
             &config,
@@ -5238,7 +5465,37 @@ impl LiveGameplaySessionController {
             return Err(error);
         }
 
-        Ok(Self::finish_boot(config, surface_config, bundle))
+        Ok(Self::finish_boot(config, surface_config, options, bundle))
+    }
+
+    /// Current live game options held by this session controller.
+    pub fn options(&self) -> &GameOptions {
+        &self.options
+    }
+
+    /// Re-apply `DisplayMode`, `ResolutionPreset`, and `VSync` to `window` and
+    /// `swapchain` whenever they change in the in-game Options menu.
+    pub fn sync_display_options(
+        &mut self,
+        window: &Window,
+        swapchain: &LoadingSwapchain<'static>,
+    ) -> Result<(), String> {
+        if self.options.display_mode != self.applied_display_mode
+            || self.options.resolution_preset != self.applied_resolution_preset
+        {
+            apply_window_display_options(window, &self.options);
+            self.applied_display_mode = self.options.display_mode;
+            self.applied_resolution_preset = self.options.resolution_preset;
+        }
+        let desired_present_mode = present_mode_for_vsync(self.options.vsync);
+        if self.options.vsync != self.applied_vsync
+            || self.surface_config.present_mode != desired_present_mode
+        {
+            self.surface_config.present_mode = desired_present_mode;
+            swapchain.configure(&self.surface_config)?;
+            self.applied_vsync = self.options.vsync;
+        }
+        Ok(())
     }
 
     /// Suggested window title for the active live gameplay mission.
@@ -5711,76 +5968,80 @@ impl LiveGameplaySessionController {
             .gameplay_tick_state()
             .cutscene_host
             .is_playing();
-        // F6: Salieri's Garage modal; F7: Yellow Pete's Gunshop modal.
+        // City service hotkeys (default F6: Salieri's Garage; default F7: Yellow Pete's Gunshop).
         if !self.pause_menu_open && !self.options_menu_open && !championship_modal_open {
             if !cutscene_playing && state == ElementState::Pressed && !repeat && !is_synthetic {
-                if code == KeyCode::F6 {
-                    let already_open = self.session.gameplay_tick_state().salieri_garage.modal_open;
-                    if already_open {
-                        self.session
-                            .gameplay_tick_state_mut()
-                            .salieri_garage
-                            .close();
-                        self.last_redraw = Some(Instant::now());
-                        self.accumulated_ms = 0;
-                    } else {
-                        match check_city_service_access(
-                            &self.config.mission,
-                            self.summary.player_pos,
-                            CityServiceKind::SalieriGarage,
-                        ) {
-                            Ok(()) => {
-                                let tick_state = self.session.gameplay_tick_state_mut();
-                                tick_state.yellow_pete_gunshop.close();
-                                tick_state.salieri_garage.open();
-                                self.full_map_open = false;
-                                self.input.on_focus_lost();
-                            }
-                            Err(toast) => {
-                                self.session
-                                    .gameplay_tick_state_mut()
-                                    .combat
-                                    .set_toast(toast, 3000);
+                match resolve_city_service_hotkey(&self.options.key_bindings, code) {
+                    Some(CityServiceKind::SalieriGarage) => {
+                        let already_open =
+                            self.session.gameplay_tick_state().salieri_garage.modal_open;
+                        if already_open {
+                            self.session
+                                .gameplay_tick_state_mut()
+                                .salieri_garage
+                                .close();
+                            self.last_redraw = Some(Instant::now());
+                            self.accumulated_ms = 0;
+                        } else {
+                            match check_city_service_access(
+                                &self.config.mission,
+                                self.summary.player_pos,
+                                CityServiceKind::SalieriGarage,
+                            ) {
+                                Ok(()) => {
+                                    let tick_state = self.session.gameplay_tick_state_mut();
+                                    tick_state.yellow_pete_gunshop.close();
+                                    tick_state.salieri_garage.open();
+                                    self.full_map_open = false;
+                                    self.input.on_focus_lost();
+                                }
+                                Err(toast) => {
+                                    self.session
+                                        .gameplay_tick_state_mut()
+                                        .combat
+                                        .set_toast(toast, 3000);
+                                }
                             }
                         }
+                        return GameplayKeyOutcome::Continue;
                     }
-                    return GameplayKeyOutcome::Continue;
-                }
-                if code == KeyCode::F7 {
-                    let already_open = self
-                        .session
-                        .gameplay_tick_state()
-                        .yellow_pete_gunshop
-                        .modal_open;
-                    if already_open {
-                        self.session
-                            .gameplay_tick_state_mut()
+                    Some(CityServiceKind::YellowPeteGunshop) => {
+                        let already_open = self
+                            .session
+                            .gameplay_tick_state()
                             .yellow_pete_gunshop
-                            .close();
-                        self.last_redraw = Some(Instant::now());
-                        self.accumulated_ms = 0;
-                    } else {
-                        match check_city_service_access(
-                            &self.config.mission,
-                            self.summary.player_pos,
-                            CityServiceKind::YellowPeteGunshop,
-                        ) {
-                            Ok(()) => {
-                                let tick_state = self.session.gameplay_tick_state_mut();
-                                tick_state.salieri_garage.close();
-                                tick_state.yellow_pete_gunshop.open();
-                                self.full_map_open = false;
-                                self.input.on_focus_lost();
-                            }
-                            Err(toast) => {
-                                self.session
-                                    .gameplay_tick_state_mut()
-                                    .combat
-                                    .set_toast(toast, 3000);
+                            .modal_open;
+                        if already_open {
+                            self.session
+                                .gameplay_tick_state_mut()
+                                .yellow_pete_gunshop
+                                .close();
+                            self.last_redraw = Some(Instant::now());
+                            self.accumulated_ms = 0;
+                        } else {
+                            match check_city_service_access(
+                                &self.config.mission,
+                                self.summary.player_pos,
+                                CityServiceKind::YellowPeteGunshop,
+                            ) {
+                                Ok(()) => {
+                                    let tick_state = self.session.gameplay_tick_state_mut();
+                                    tick_state.salieri_garage.close();
+                                    tick_state.yellow_pete_gunshop.open();
+                                    self.full_map_open = false;
+                                    self.input.on_focus_lost();
+                                }
+                                Err(toast) => {
+                                    self.session
+                                        .gameplay_tick_state_mut()
+                                        .combat
+                                        .set_toast(toast, 3000);
+                                }
                             }
                         }
+                        return GameplayKeyOutcome::Continue;
                     }
-                    return GameplayKeyOutcome::Continue;
+                    None => {}
                 }
             }
 
@@ -6167,7 +6428,8 @@ impl LiveGameplaySessionController {
         }
         // A story retry replaces the session even when the map is open.
         // Never leak that R into the per-tick restart for standalone races.
-        if code == KeyCode::KeyR
+        if (code == KeyCode::KeyR
+            || matches_key_binding(&self.options.key_bindings, BindableAction::Reload, code))
             && state == ElementState::Pressed
             && !repeat
             && !is_synthetic
@@ -6192,7 +6454,13 @@ impl LiveGameplaySessionController {
         ) {
             return GameplayKeyOutcome::Continue;
         }
-        let _ = self.input.on_key(code, state, repeat, is_synthetic);
+        let _ = self.input.on_key_with_bindings(
+            code,
+            state,
+            repeat,
+            is_synthetic,
+            &self.options.key_bindings,
+        );
         GameplayKeyOutcome::Continue
     }
 
@@ -6358,6 +6626,7 @@ impl LiveGameplaySessionController {
             self.next_frame_at = Instant::now() + Duration::from_millis(u64::from(FIXED_TICK_MS));
             return Ok(());
         }
+        self.sync_display_options(window, swapchain)?;
         if self.fmv.is_active() {
             self.step_and_present_active_fmv(window, swapchain)?;
             self.next_frame_at = Instant::now() + Duration::from_millis(u64::from(FIXED_TICK_MS));
@@ -6887,6 +7156,15 @@ impl InteractiveGameplayApp {
             return;
         };
         let _ = controller.handle_key(code, state, repeat, is_synthetic);
+        if let (Some(window), Some(swapchain)) = (self.window.as_ref(), self.swapchain.as_ref()) {
+            if let Err(error) = controller.sync_display_options(window, swapchain) {
+                self.fail(event_loop, error);
+                return;
+            }
+            if let Some(surface) = self.surface_config.as_mut() {
+                surface.present_mode = present_mode_for_vsync(controller.options().vsync);
+            }
+        }
         match controller.take_pause_action() {
             Some(PauseMenuAction::ReturnToMainMenu | PauseMenuAction::QuitApp) => {
                 self.exit_requested = true;
@@ -6949,6 +7227,7 @@ impl InteractiveGameplayApp {
             self.swapchain.as_ref().ok_or("no gameplay swapchain")?,
             surface.clone(),
         )?;
+        surface.present_mode = present_mode_for_vsync(fresh.options().vsync);
         window.set_title(&fresh.window_title());
         self.controller = Some(fresh);
         window.request_redraw();
@@ -6993,6 +7272,7 @@ impl InteractiveGameplayApp {
             self.swapchain.as_ref().ok_or("no gameplay swapchain")?,
             surface.clone(),
         )?;
+        surface.present_mode = present_mode_for_vsync(fresh.options().vsync);
         window.set_title(&fresh.window_title());
         self.controller = Some(fresh);
         window.request_redraw();
@@ -7003,19 +7283,19 @@ impl InteractiveGameplayApp {
         &mut self,
         event_loop: &ActiveEventLoop,
     ) -> Result<(), String> {
+        let initial_options = GameOptions::load_from_dir(&save_profile::default_save_dir());
+        let initial_dims = initial_options.resolution_preset.dimensions();
         let title = format!("Lost Heaven Reborn — {}", self.config.mission);
         let window = Arc::new(
             event_loop
                 .create_window(
                     Window::default_attributes()
                         .with_title(title)
-                        .with_inner_size(PhysicalSize::new(
-                            self.config.viewport[0],
-                            self.config.viewport[1],
-                        )),
+                        .with_inner_size(PhysicalSize::new(initial_dims[0], initial_dims[1])),
                 )
                 .map_err(|error| format!("Gameplay window creation failed: {error}"))?,
         );
+        apply_window_display_options(&window, &initial_options);
         let instance = lhr_render::instance();
         let surface = instance
             .create_surface(window.clone())
@@ -7028,9 +7308,10 @@ impl InteractiveGameplayApp {
         let size = window.inner_size();
         let width = size.width.max(1);
         let height = size.height.max(1);
-        let surface_config = surface
+        let mut surface_config = surface
             .get_default_config(&adapter, width, height)
             .ok_or("Gameplay window has no presentation configuration")?;
+        surface_config.present_mode = present_mode_for_vsync(initial_options.vsync);
 
         let (controller, swapchain) = LiveGameplaySessionController::start_with_surface(
             self.config.clone(),
@@ -9008,7 +9289,7 @@ mod tests {
         );
         assert!((options.music_volume - initial_music).abs() < 1e-6);
 
-        // ArrowUp wraps 0 -> 13 ("Zpět"); ArrowDown wraps 13 -> 0 -> 1 -> 2 (speedometer_mph).
+        // ArrowUp wraps 0 -> 17 ("Zpět"); ArrowDown wraps 17 -> 0 -> 1 -> 2 (speedometer_mph).
         assert_eq!(
             handle_options_menu_key(
                 &mut open,
@@ -9025,7 +9306,7 @@ mod tests {
                 changed_or_closed: false,
             }
         );
-        assert_eq!(selected, 13);
+        assert_eq!(selected, 17);
         for expected in [0, 1, 2] {
             let res = handle_options_menu_key(
                 &mut open,
@@ -9119,7 +9400,7 @@ mod tests {
         );
         assert_eq!(options.planar_reflections, !initial_reflections);
 
-        // Navigate to row 13 ("Zpět") and press Enter to close.
+        // Advance through rows 13..=16 (display_mode, resolution_preset, vsync, key_bindings).
         handle_options_menu_key(
             &mut open,
             &mut selected,
@@ -9131,6 +9412,103 @@ mod tests {
             false,
         );
         assert_eq!(selected, 13);
+        let initial_display_mode = options.display_mode;
+        handle_options_menu_key(
+            &mut open,
+            &mut selected,
+            &mut options,
+            &mut input,
+            KeyCode::ArrowRight,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert_ne!(options.display_mode, initial_display_mode);
+
+        handle_options_menu_key(
+            &mut open,
+            &mut selected,
+            &mut options,
+            &mut input,
+            KeyCode::ArrowDown,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert_eq!(selected, 14);
+        let initial_res = options.resolution_preset;
+        handle_options_menu_key(
+            &mut open,
+            &mut selected,
+            &mut options,
+            &mut input,
+            KeyCode::ArrowRight,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert_ne!(options.resolution_preset, initial_res);
+
+        handle_options_menu_key(
+            &mut open,
+            &mut selected,
+            &mut options,
+            &mut input,
+            KeyCode::ArrowDown,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert_eq!(selected, 15);
+        let initial_vsync = options.vsync;
+        handle_options_menu_key(
+            &mut open,
+            &mut selected,
+            &mut options,
+            &mut input,
+            KeyCode::Enter,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert_eq!(options.vsync, !initial_vsync);
+
+        handle_options_menu_key(
+            &mut open,
+            &mut selected,
+            &mut options,
+            &mut input,
+            KeyCode::ArrowDown,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert_eq!(selected, 16);
+        let initial_preset = options.key_bindings.preset_label();
+        handle_options_menu_key(
+            &mut open,
+            &mut selected,
+            &mut options,
+            &mut input,
+            KeyCode::ArrowRight,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert_ne!(options.key_bindings.preset_label(), initial_preset);
+
+        // Navigate to row 17 ("Zpět") and press Enter to close.
+        handle_options_menu_key(
+            &mut open,
+            &mut selected,
+            &mut options,
+            &mut input,
+            KeyCode::ArrowDown,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert_eq!(selected, 17);
         assert_eq!(
             handle_options_menu_key(
                 &mut open,
@@ -9149,7 +9527,7 @@ mod tests {
         );
         assert!(!open);
 
-        // Re-open with KeyO, verify KeyW wraps 0 -> 13, and close with Escape.
+        // Re-open with KeyO, verify KeyW wraps 0 -> 17, and close with Escape.
         handle_options_menu_key(
             &mut open,
             &mut selected,
@@ -9171,7 +9549,7 @@ mod tests {
             false,
             false,
         );
-        assert_eq!(selected, 13);
+        assert_eq!(selected, 17);
         assert_eq!(
             handle_options_menu_key(
                 &mut open,
@@ -9229,9 +9607,9 @@ mod tests {
         };
         assert_eq!(overlay.title, "NASTAVENÍ");
         assert_eq!(overlay.items.len(), options.menu_items().len());
-        assert_eq!(overlay.items.len(), 14);
+        assert_eq!(overlay.items.len(), 18);
         assert_eq!(overlay.items[2], "Jednotky rychlosti: MPH");
-        assert_eq!(overlay.items[13], "Zpět");
+        assert_eq!(overlay.items[17], "Zpět");
     }
 
     #[test]
@@ -10766,5 +11144,235 @@ mod tests {
         assert!(!after_blur.siren_toggle_pressed);
         assert_eq!(after_blur.turn_signal_delta, 0);
         assert!(!after_blur.melee_block_held);
+    }
+
+    #[test]
+    fn present_mode_for_vsync_maps_to_auto_vsync_and_no_vsync() {
+        assert_eq!(present_mode_for_vsync(true), wgpu::PresentMode::AutoVsync);
+        assert_eq!(
+            present_mode_for_vsync(false),
+            wgpu::PresentMode::AutoNoVsync
+        );
+    }
+
+    #[test]
+    fn key_code_to_token_covers_standard_and_preset_keys() {
+        assert_eq!(key_code_to_token(KeyCode::KeyA), Some("KeyA"));
+        assert_eq!(key_code_to_token(KeyCode::KeyE), Some("KeyE"));
+        assert_eq!(key_code_to_token(KeyCode::KeyZ), Some("KeyZ"));
+        assert_eq!(key_code_to_token(KeyCode::Digit0), Some("Digit0"));
+        assert_eq!(key_code_to_token(KeyCode::Digit9), Some("Digit9"));
+        assert_eq!(key_code_to_token(KeyCode::Space), Some("Space"));
+        assert_eq!(key_code_to_token(KeyCode::ControlLeft), Some("ControlLeft"));
+        assert_eq!(
+            key_code_to_token(KeyCode::ControlRight),
+            Some("ControlRight")
+        );
+        assert_eq!(key_code_to_token(KeyCode::ShiftLeft), Some("ShiftLeft"));
+        assert_eq!(key_code_to_token(KeyCode::ShiftRight), Some("ShiftRight"));
+        assert_eq!(key_code_to_token(KeyCode::PageUp), Some("PageUp"));
+        assert_eq!(key_code_to_token(KeyCode::PageDown), Some("PageDown"));
+        assert_eq!(key_code_to_token(KeyCode::F1), Some("F1"));
+        assert_eq!(key_code_to_token(KeyCode::F6), Some("F6"));
+        assert_eq!(key_code_to_token(KeyCode::F7), Some("F7"));
+        assert_eq!(key_code_to_token(KeyCode::F12), Some("F12"));
+        assert_eq!(key_code_to_token(KeyCode::Tab), Some("Tab"));
+        assert_eq!(key_code_to_token(KeyCode::Comma), Some("Comma"));
+        assert_eq!(key_code_to_token(KeyCode::Period), Some("Period"));
+        assert_eq!(key_code_to_token(KeyCode::BracketLeft), Some("BracketLeft"));
+        assert_eq!(
+            key_code_to_token(KeyCode::BracketRight),
+            Some("BracketRight")
+        );
+        assert_eq!(key_code_to_token(KeyCode::ArrowUp), Some("ArrowUp"));
+        assert_eq!(key_code_to_token(KeyCode::ArrowDown), Some("ArrowDown"));
+        assert_eq!(key_code_to_token(KeyCode::ArrowLeft), Some("ArrowLeft"));
+        assert_eq!(key_code_to_token(KeyCode::ArrowRight), Some("ArrowRight"));
+        assert_eq!(key_code_to_token(KeyCode::Numpad0), Some("Numpad0"));
+        assert_eq!(key_code_to_token(KeyCode::Backspace), Some("Backspace"));
+        assert_eq!(key_code_to_token(KeyCode::Slash), Some("Slash"));
+        assert_eq!(key_code_to_token(KeyCode::Semicolon), Some("Semicolon"));
+        assert_eq!(key_code_to_token(KeyCode::Quote), Some("Quote"));
+    }
+
+    #[test]
+    fn custom_rebound_key_bindings_trigger_gameplay_and_city_service_actions() {
+        let mut options = GameOptions::default();
+        assert!(options
+            .key_bindings
+            .rebind(BindableAction::Interact, "KeyF"));
+        assert!(options.key_bindings.rebind(BindableAction::Reload, "KeyT"));
+        assert!(options
+            .key_bindings
+            .rebind(BindableAction::SniperScope, "KeyY"));
+        assert!(options
+            .key_bindings
+            .rebind(BindableAction::HandbrakeJump, "KeyJ"));
+        assert!(options.key_bindings.rebind(BindableAction::Crouch, "KeyC"));
+        assert!(options
+            .key_bindings
+            .rebind(BindableAction::PoliceSiren, "KeyP"));
+        assert!(options
+            .key_bindings
+            .rebind(BindableAction::MeleeBlock, "KeyM"));
+        assert!(options.key_bindings.rebind(BindableAction::ShiftUp, "KeyU"));
+        assert!(options
+            .key_bindings
+            .rebind(BindableAction::ShiftDown, "KeyI"));
+        assert!(options
+            .key_bindings
+            .rebind(BindableAction::RadioNext, "Digit8"));
+        assert!(options
+            .key_bindings
+            .rebind(BindableAction::RadioPrev, "Digit7"));
+        assert!(options.key_bindings.rebind(BindableAction::Garage, "F9"));
+        assert!(options.key_bindings.rebind(BindableAction::Gunshop, "F10"));
+
+        let mut tracker = InteractiveInputTracker::default();
+
+        // Old classic keys no longer trigger rebound actions.
+        assert!(!tracker.on_key_with_bindings(
+            KeyCode::KeyE,
+            ElementState::Pressed,
+            false,
+            false,
+            &options.key_bindings,
+        ));
+        assert!(!tracker.on_key_with_bindings(
+            KeyCode::KeyR,
+            ElementState::Pressed,
+            false,
+            false,
+            &options.key_bindings,
+        ));
+        assert!(!tracker.on_key_with_bindings(
+            KeyCode::KeyK,
+            ElementState::Pressed,
+            false,
+            false,
+            &options.key_bindings,
+        ));
+        assert!(!tracker.on_key_with_bindings(
+            KeyCode::KeyX,
+            ElementState::Pressed,
+            false,
+            false,
+            &options.key_bindings,
+        ));
+        assert!(!tracker.on_key_with_bindings(
+            KeyCode::Space,
+            ElementState::Pressed,
+            false,
+            false,
+            &options.key_bindings,
+        ));
+        assert!(!tracker.on_key_with_bindings(
+            KeyCode::ControlLeft,
+            ElementState::Pressed,
+            false,
+            false,
+            &options.key_bindings,
+        ));
+        assert!(!tracker.on_key_with_bindings(
+            KeyCode::KeyB,
+            ElementState::Pressed,
+            false,
+            false,
+            &options.key_bindings,
+        ));
+        let ignored = tracker.take_tick_input_with_options(&options);
+        assert!(!ignored.enter_exit_car_pressed);
+        assert!(!ignored.reload_weapon);
+        assert!(!ignored.siren_toggle_pressed);
+        assert_eq!(ignored.manual_shift_delta, 0);
+        assert!(!ignored.jump_pressed);
+        assert!(!ignored.handbrake);
+        assert!(!ignored.crouch);
+        assert!(!ignored.melee_block_held);
+        assert_eq!(tracker.take_radio_delta(), 0);
+        tracker.on_focus_lost();
+
+        // Custom rebound keys trigger Interact, Reload, SniperScope, PoliceSiren, ShiftUp,
+        // HandbrakeJump, Crouch, MeleeBlock, and RadioNext cleanly without leaking fixed defaults.
+        for key in [
+            KeyCode::KeyF,
+            KeyCode::KeyT,
+            KeyCode::KeyY,
+            KeyCode::KeyP,
+            KeyCode::KeyU,
+            KeyCode::KeyJ,
+            KeyCode::KeyC,
+            KeyCode::KeyM,
+            KeyCode::Digit8,
+        ] {
+            assert!(!tracker.on_key_with_bindings(
+                key,
+                ElementState::Pressed,
+                false,
+                false,
+                &options.key_bindings,
+            ));
+        }
+        let custom = tracker.take_tick_input_with_options(&options);
+        assert!(custom.enter_exit_car_pressed);
+        assert!(
+            !custom.fire_weapon,
+            "rebound Interact on KeyF must not double-fire fixed KeyF weapon fire"
+        );
+        assert!(custom.reload_weapon);
+        assert!(custom.retry_game_over);
+        assert!(custom.toggle_sniper_scope_pressed);
+        assert!(custom.siren_toggle_pressed);
+        assert_eq!(custom.manual_shift_delta, 1);
+        assert!(custom.jump_pressed);
+        assert!(custom.handbrake);
+        assert!(custom.crouch);
+        assert!(custom.melee_block_held);
+        assert_eq!(tracker.take_radio_delta(), 1);
+
+        // ShiftDown and RadioPrev custom bindings.
+        assert!(!tracker.on_key_with_bindings(
+            KeyCode::KeyI,
+            ElementState::Pressed,
+            false,
+            false,
+            &options.key_bindings,
+        ));
+        assert!(!tracker.on_key_with_bindings(
+            KeyCode::Digit7,
+            ElementState::Pressed,
+            false,
+            false,
+            &options.key_bindings,
+        ));
+        let down = tracker.take_tick_input_with_options(&options);
+        assert_eq!(down.manual_shift_delta, -1);
+        assert_eq!(tracker.take_radio_delta(), -1);
+
+        // City service hotkeys Garage (rebound to F9) and Gunshop (rebound to F10).
+        assert_eq!(
+            resolve_city_service_hotkey(&options.key_bindings, KeyCode::F6),
+            None
+        );
+        assert_eq!(
+            resolve_city_service_hotkey(&options.key_bindings, KeyCode::F7),
+            None
+        );
+        assert_eq!(
+            resolve_city_service_hotkey(&options.key_bindings, KeyCode::F9),
+            Some(CityServiceKind::SalieriGarage)
+        );
+        assert_eq!(
+            resolve_city_service_hotkey(&options.key_bindings, KeyCode::F10),
+            Some(CityServiceKind::YellowPeteGunshop)
+        );
+        assert_eq!(
+            resolve_city_service_hotkey(&KeyBindings::default(), KeyCode::F6),
+            Some(CityServiceKind::SalieriGarage)
+        );
+        assert_eq!(
+            resolve_city_service_hotkey(&KeyBindings::default(), KeyCode::F7),
+            Some(CityServiceKind::YellowPeteGunshop)
+        );
     }
 }

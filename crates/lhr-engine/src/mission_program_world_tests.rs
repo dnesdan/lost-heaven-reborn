@@ -1627,6 +1627,7 @@ fn lookup_world_maps_type_mismatch_silently_and_propagates_stale() {
         },
         vehicle_sectors: None,
         freeride_traffic: None,
+        m62_bridge: None,
     };
     // A detector is not human: the native type-break maps to a silent
     // no-op success, while act-state writes land.
@@ -2413,6 +2414,7 @@ fn detector_collision_calls_without_session_can_only_erase_empty_storage() {
         },
         vehicle_sectors: None,
         freeride_traffic: None,
+        m62_bridge: None,
     };
     // Empty registry: native EraseColls over num_colls == 0 / NULL arrays is
     // a no-op success, so the live erase succeeds vacuously here.
@@ -2481,6 +2483,7 @@ fn frame_switch_applies_arena_store_and_rejects_unbound_sound_frames() {
         },
         vehicle_sectors: None,
         freeride_traffic: None,
+        m62_bridge: None,
     };
     // Ordinary frames run the core arena on/off store; the device side
     // effects report as deferred, never applied.

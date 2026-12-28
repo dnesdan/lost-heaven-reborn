@@ -194,8 +194,10 @@ pub use quad_parameters::{
     QuadParameterBackend, QuadParameterSlot,
 };
 pub use remaining_parameters::{
-    supports_remaining_opcode, AsciiRemainingParameterBackend, RemainingDecodeError,
-    RemainingParameter, RemainingParameterBackend, RemainingParameterSlot, REMAINING_OPCODE_IDS,
+    ctrl_read_type, find_near_actor_type, supports_remaining_opcode,
+    AsciiRemainingParameterBackend, RemainingDecodeError, RemainingParameter,
+    RemainingParameterBackend, RemainingParameterSlot, CTRL_READ_TYPES, FINDNEARACTOR_ACTOR_TYPES,
+    REMAINING_OPCODE_IDS,
 };
 
 fn read_game_clock(clock: &Option<GameClockSource>) -> Result<u32, RuntimeError> {
@@ -741,6 +743,30 @@ pub enum ExtendedParameter {
         int_value: i32,
         float_value: f32,
     },
+    /// `CMD_CAMERA_SETSWING` (`53`, `C_program.cpp:1452-1462`):
+    /// `S_float_int_params { value1 = on, value = swing, value2 = frame_reg }`.
+    CameraSetSwing {
+        on: i32,
+        swing: f32,
+        frame_reg: i32,
+    },
+    /// `CMD_AIRPLANE_START` (`54`) and `CMD_CAR_SETDOOROPEN` (`141`)
+    /// (`C_program.cpp:1463-1472`):
+    /// `S_float_int_params { value1, value2, value }`.
+    IntIntFloat {
+        value1: i32,
+        value2: i32,
+        value: f32,
+    },
+    /// `CMD_SETNPCKILLEVENT` (`342`, `C_program.cpp:1214-1231`):
+    /// `S_event_params { value1 = actor_reg, value2 = event_id, name }`
+    /// with raw third token `<= 31` bytes and quoted string extraction.
+    SetNpcKillEvent {
+        actor_reg: i32,
+        event_id: i32,
+        name: [u8; 32],
+        name_len: u8,
+    },
 }
 
 fn supports_extended_opcode(opcode: u32) -> bool {
@@ -749,6 +775,8 @@ fn supports_extended_opcode(opcode: u32) -> bool {
         21 | 22
             | 36
             | 49
+            | 53
+            | 54
             | 56
             | 72
             | 76
@@ -761,6 +789,7 @@ fn supports_extended_opcode(opcode: u32) -> bool {
             | 128
             | 135
             | 138
+            | 141
             | 144
             | 148
             | 175
@@ -775,6 +804,7 @@ fn supports_extended_opcode(opcode: u32) -> bool {
             | 308
             | 310
             | 326
+            | 342
             | 358
             | 363
             | 365
@@ -1104,6 +1134,38 @@ fn decode_extended_parameter(
                 float_value: operand.value,
             }
         }
+        // mafia-re game/mission/C_program.cpp:1452-1462.
+        (53, 3) => ExtendedParameter::CameraSetSwing {
+            on: args.integer(0)?,
+            swing: args.float(1)?,
+            frame_reg: args.integer(2)?,
+        },
+        // mafia-re game/mission/C_program.cpp:1463-1472.
+        (54 | 141, 3) => ExtendedParameter::IntIntFloat {
+            value1: args.integer(0)?,
+            value2: args.integer(1)?,
+            value: args.float(2)?,
+        },
+        // mafia-re game/mission/C_program.cpp:1214-1231.
+        // Raw third token must be <= 31 bytes (including quotes) and quoted.
+        (342, 3) => {
+            if args.token(2)?.len() > 31 {
+                return Ok(None);
+            }
+            let actor_reg = args.integer(0)?;
+            let event_id = args.integer(1)?;
+            let Some(bytes) = args.quoted_name(opcode, 2)? else {
+                return Ok(None);
+            };
+            let mut name = [0u8; 32];
+            name[..bytes.len()].copy_from_slice(bytes);
+            ExtendedParameter::SetNpcKillEvent {
+                actor_reg,
+                event_id,
+                name,
+                name_len: bytes.len() as u8,
+            }
+        }
         _ if supports_extended_opcode(opcode) => return Ok(None),
         _ => return Err(RuntimeError::UnsupportedParameters(opcode)),
     };
@@ -1305,6 +1367,98 @@ pub enum ScriptFilmCommand {
     SetPosition { handle: i32, position_ms: u32 },
     GetPosition { handle: i32, register: usize },
     Credits,
+}
+
+/// Compact setpiece, chapter, and mode script action tag carried by
+/// [`RuntimeEffect::SetpieceOp`]. Keeps `size_of::<RuntimeEffect>() <= 80`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetpieceOpKind {
+    /// `CMD_CAMERA_SETSWING` (`53`, `C_program.cpp:3848-3859`):
+    /// `target` = `Frame(frm)` or `None`; `arg0` = `on` (0/1);
+    /// `arg2_bits` = `(swing * 0.01f32).to_bits()`.
+    CameraSetSwing,
+    /// `CMD_AIRPLANE_START` (`54`, `C_program.cpp:3860-3872`):
+    /// `target` = `Actor(plane)`; `arg0` = mode/path;
+    /// `arg2_bits` = `(speed_kmh / 3.6f32).to_bits()` (m/s).
+    AirplaneStart,
+    /// `CMD_AIRPLANE_START2` (`55`, `C_program.cpp:5540-5547`):
+    /// `target` = `Actor(plane)`.
+    AirplaneStart2,
+    /// `CMD_AIRPLANESHOWDAMAGE` (`341`, `C_program.cpp:7895-7902`):
+    /// `target` = `Actor(plane)`; `arg0` = `show` (0/1).
+    AirplaneShowDamage,
+    /// `CMD_WAGON_SETEVENT` (`160`, `C_program.cpp:5548-5555`):
+    /// `target` = `ActorPair(wagon, owner)` when the issuing program has an
+    /// owner actor else `Actor(wagon)`; `arg0` = `event_id`.
+    WagonSetEvent,
+    /// `CMD_CAR_SETDOOROPEN` (`141`, `C_program.cpp:5337-5355`):
+    /// `target` = `Actor(car)`; `arg0` = `seat` (`>= 0`);
+    /// `arg2_bits` = `(open_percent * 0.01f32).clamp(0.0, 1.0).to_bits()`.
+    CarSetDoorOpen,
+    /// `CMD_CAR_SETSPECCOLL` (`162`, `C_program.cpp:5565-5590`):
+    /// `target` = `Actor(car)`; `arg0` = `enable` (0/1).
+    CarSetSpecColl,
+    /// `CMD_SETMODELTOCAR` (`173`, `C_program.cpp:5679-5697`):
+    /// `target` = `Frame(model_frame)`.
+    SetModelToCar,
+    /// `CMD_HUMAN_ENTERTOTRUCK` (`338`, `C_program.cpp:7859-7878`):
+    /// `target` = `ActorPair(human, truck)`; `arg0` = `enter` (0/1).
+    HumanEnterToTruck,
+    /// `CMD_SETPLAYERWFALLEVENT` (`302`, `C_program.cpp:4993-5006`):
+    /// `target` = `Actor(recipient)` to register or `None` to clear `(NULL, 0)`;
+    /// `arg0` = `event_id` (`0` when clearing).
+    SetPlayerWFallEvent,
+    /// `CMD_BRIDGE_SHUTDOWN` (`316`, `C_program.cpp:7573-7580`):
+    /// `target` = `Actor(bridge)`; `arg0` = `shut_down` (0/1).
+    BridgeShutdown,
+    /// `CMD_ACTOR_DELETE` (`220`, `C_program.cpp:6301-6308`):
+    /// `target` = `Actor(temp_actor)`.
+    ActorDelete,
+    /// `CMD_CITYCACHING_TICK` (`328`, `C_program.cpp:7711-7718`):
+    /// `target` = `None`.
+    CityCachingTick,
+    /// `CMD_TAXIDRIVER_ENABLE` (`368`, `C_program.cpp:8228-8234`):
+    /// `target` = `None`; `arg0` = `enable` (0/1).
+    TaxiDriverEnable,
+    /// `CMD_M7_ZASTAVZKURVENEPOLISE` (`393`, `C_program.cpp:8642-8645`):
+    /// `target` = `None`. Stops motorized police units (`ZastavMotorizovaneJednotky`).
+    M7StopMotorizedPolice,
+    /// `CMD_ENTITY_USE_RAILWAY` (`0x1015`, `jp_ai_entity.cpp:8454, 10590-10719`):
+    /// `target` = `Actor(entity)`; `arg2_bits` = `radius_sq.to_bits()`
+    /// where `radius_sq = (d * d) as f32`.
+    EntityUseRailway,
+    /// `CMD_ENTITY_EXIT_RAILWAY` (`0x101b`, `jp_ai_entity.cpp:8560, 10862-10921`):
+    /// `target` = `Actor(entity)`.
+    EntityExitRailway,
+    /// `CMD_ENTITY_BOX_GOTO` (`0x101e`, `jp_ai_entity.cpp:8598, 10983-11016`):
+    /// `target` = `Actor(entity)`; `arg0` = `box_group_id`;
+    /// `arg2_bits` = `stop_dist.to_bits()` (defaults to `2.0f32` when omitted).
+    EntityBoxGoto,
+    /// `CMD_ENTITY_BOX_TAKE` (`0x101f`, `jp_ai_entity.cpp:8618, 11017-11035`):
+    /// `target` = `Actor(entity)`; `arg0` = `box_group_id`.
+    EntityBoxTake,
+    /// `CMD_ENTITY_BOX_PUT` (`0x1020`, `jp_ai_entity.cpp:8631, 11036-11050`):
+    /// `target` = `Actor(entity)`.
+    EntityBoxPut,
+}
+
+/// Typed actor/frame reference payload for [`RuntimeEffect::SetpieceOp`],
+/// preserving live [`ActorReferenceId`] and [`FrameReferenceId`] incarnations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetpieceTarget {
+    None,
+    Actor(ActorReferenceId),
+    Frame(FrameReferenceId),
+    ActorPair(ActorReferenceId, ActorReferenceId),
+}
+
+/// Value payload for [`RuntimeEffect::RemoteRegisterWrite`]
+/// (`SET_REMOTE_FLOAT` 230, `SET_REMOTE_FRAME` 231, `SET_REMOTE_ACTOR` 232).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteRegisterValue {
+    Float(u32),
+    Frame(Option<FrameReferenceId>),
+    Actor(Option<ActorReferenceId>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1913,6 +2067,30 @@ pub enum RuntimeEffect {
         group_id: u32,
         target: ActorReferenceId,
     },
+    /// Grouped setpiece, chapter, and mode script action (M62-A).
+    SetpieceOp {
+        op: SetpieceOpKind,
+        target: SetpieceTarget,
+        arg0: i32,
+        arg1: i32,
+        arg2_bits: u32,
+    },
+    /// Register an NPC kill event listener (`CMD_SETNPCKILLEVENT` 342,
+    /// `C_program.cpp:1214-1231, 7903-7915`). `name[..name_len]` holds the
+    /// unquoted ASCII pattern (raw token <= 31 bytes, zero truncation).
+    SetNpcKillEvent {
+        actor: ActorReferenceId,
+        event_id: i32,
+        name: [u8; 32],
+        name_len: u8,
+    },
+    /// Cross-script register write (`SET_REMOTE_FLOAT` 230,
+    /// `SET_REMOTE_FRAME` 231, `SET_REMOTE_ACTOR` 232; `C_program.cpp:6457-6517`).
+    RemoteRegisterWrite {
+        target: ActorReferenceId,
+        remote_reg: i32,
+        value: RemoteRegisterValue,
+    },
 }
 /// Required external allocation boundary, borrowing actual fields at the call.
 /// The runtime itself owns actual Rust allocations and performs release only
@@ -2422,6 +2600,96 @@ pub trait RuntimeBackend {
         _max_dist: f32,
         _fov_cos: f32,
     ) -> Result<bool, RuntimeError> {
+        Ok(false)
+    }
+    /// `CMD_FRM_ISON` (`16`, `C_program.cpp:8602-8612`).
+    fn script_frame_is_on(&mut self, _frame: FrameReferenceId) -> Result<bool, RuntimeError> {
+        Ok(false)
+    }
+    /// `CMD_AIRPLANE_ISDESTROYED` (`145`, `C_program.cpp:5383-5390`).
+    /// Returns `Some(destroyed)` when `actor` is `ACTOR_AIRPLANE`, or `None`
+    /// to preserve the destination float register.
+    fn script_airplane_is_destroyed(
+        &mut self,
+        _actor: ActorReferenceId,
+    ) -> Result<Option<bool>, RuntimeError> {
+        Ok(None)
+    }
+    /// `CMD_WAGON_GETLASTNODE` (`161`, `C_program.cpp:5556-5564`).
+    /// Returns `Some(last_node)` when `actor` is `ACTOR_WAGON`, or `None`
+    /// to preserve the destination float register.
+    fn script_wagon_last_node(
+        &mut self,
+        _actor: ActorReferenceId,
+    ) -> Result<Option<i32>, RuntimeError> {
+        Ok(None)
+    }
+    /// `CMD_CAR_INWATER` (`203`, `C_program.cpp:6010-6018`).
+    /// Returns `Some(in_water)` when `actor` is `ACTOR_CAR`, or `None`
+    /// to preserve the destination float register.
+    fn script_car_in_water(
+        &mut self,
+        _actor: ActorReferenceId,
+    ) -> Result<Option<bool>, RuntimeError> {
+        Ok(None)
+    }
+    /// `CMD_ACTOR_DUPLICATE` (`219`, `C_program.cpp:6246-6300`).
+    /// Duplicates a model actor (with `"D"` suffix) into a temporary actor
+    /// (`ACTOR_ACTOR` when `plain_actor`, else the source actor's type).
+    fn script_actor_duplicate(
+        &mut self,
+        _source: ActorReferenceId,
+        _plain_actor: bool,
+    ) -> Result<Option<ActorReferenceId>, RuntimeError> {
+        Ok(None)
+    }
+    /// `CMD_HUMAN_HAVEBOX` (`222`, `C_program.cpp:6335-6359`).
+    /// Returns `None` for non-humans (preserving float registers), `Some(None)`
+    /// for a human carrying no box, or `Some(Some(box_index))` when carrying.
+    fn script_human_have_box(
+        &mut self,
+        _actor: ActorReferenceId,
+    ) -> Result<Option<Option<i32>>, RuntimeError> {
+        Ok(None)
+    }
+    /// `CMD_CTRL_READ` (`297`, `pressed = false`) and `CMD_CTRL_READEX` (`298`,
+    /// `pressed = true`, `CONTROLS_PRESSED`) (`C_program.cpp:7379-7406`).
+    fn script_ctrl_read(&mut self, _control_id: i32, _pressed: bool) -> Result<f32, RuntimeError> {
+        Ok(0.0)
+    }
+    /// `CMD_FRAMEISTELEPHONE` (`314`, `C_program.cpp:7556-7563`).
+    fn script_frame_is_telephone(
+        &mut self,
+        _frame: FrameReferenceId,
+    ) -> Result<bool, RuntimeError> {
+        Ok(false)
+    }
+    /// `CMD_PUMPER_CANWORK` (`384`, `C_program.cpp:8504-8511`, `C_pumper::ScriptCanPump`):
+    /// returns `1` (can pump), `0` (in panic), or `-1` (no pumper with `pumper_id`).
+    fn script_pumper_can_work(&mut self, _pumper_id: u32) -> Result<i32, RuntimeError> {
+        Ok(-1)
+    }
+    /// `CMD_POCZKURVENYCHBEDENCAR` (`390`, `C_program.cpp:8552-8564`).
+    /// Returns `Some(count)` when `car` is `ACTOR_CAR`, or `None` to preserve
+    /// the destination float register.
+    fn script_car_box_count(
+        &mut self,
+        _car: ActorReferenceId,
+        _group_id: i32,
+    ) -> Result<Option<i32>, RuntimeError> {
+        Ok(None)
+    }
+    /// `CMD_HUMAN_GETACTANIMID` (`391`, `C_program.cpp:8580-8593`).
+    /// Returns `Some(anim_id)` for `ACTOR_PLAYER | ACTOR_ENTITY`, or `None` to
+    /// preserve the destination float register.
+    fn script_human_act_anim_id(
+        &mut self,
+        _actor: ActorReferenceId,
+    ) -> Result<Option<i32>, RuntimeError> {
+        Ok(None)
+    }
+    /// `CMD_ISVALIDTAXIPASSENGER` (`394`, `C_program.cpp:8646-8653`).
+    fn script_is_valid_taxi_passenger(&mut self) -> Result<bool, RuntimeError> {
         Ok(false)
     }
     fn freeride_traffic_setup(&mut self) -> Result<(), RuntimeError> {
@@ -5951,6 +6219,63 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 }
                 return Ok(Advance::Next);
             }
+            0x1015 => {
+                // ENEMY_USE_RAILWAY / ENTITY_USE_RAILWAY
+                // (mafia-re game/ai/jp_ai_entity.cpp:8454-8467, 10590-10719):
+                // word(0) = search radius float; DecodeParams stores `d * d`.
+                let radius = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(|parameter| parameter.entity_parameter())
+                    .and_then(|parameter| parameter.word(0))
+                    .map(trim_ascii_whitespace)
+                    .and_then(|w| ascii_float_prefix(w).ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0);
+                let radius_sq = (f64::from(radius) * f64::from(radius)) as f32;
+                self.backend
+                    .lookup_world()
+                    .map_err(RuntimeError::Lookup)?
+                    .store_entity_process_state(owner, &process)
+                    .map_err(RuntimeError::Lookup)?;
+                if let Some(actor) = owner {
+                    self.effect(
+                        state,
+                        RuntimeEffect::SetpieceOp {
+                            op: SetpieceOpKind::EntityUseRailway,
+                            target: SetpieceTarget::Actor(actor),
+                            arg0: 0,
+                            arg1: 0,
+                            arg2_bits: radius_sq.to_bits(),
+                        },
+                    )?;
+                }
+                return Ok(Advance::Next);
+            }
+            0x101b => {
+                // ENEMY_EXIT_RAILWAY / ENTITY_EXIT_RAILWAY
+                // (mafia-re game/ai/jp_ai_entity.cpp:8560-8561, 10862-10921).
+                self.backend
+                    .lookup_world()
+                    .map_err(RuntimeError::Lookup)?
+                    .store_entity_process_state(owner, &process)
+                    .map_err(RuntimeError::Lookup)?;
+                if let Some(actor) = owner {
+                    self.effect(
+                        state,
+                        RuntimeEffect::SetpieceOp {
+                            op: SetpieceOpKind::EntityExitRailway,
+                            target: SetpieceTarget::Actor(actor),
+                            arg0: 0,
+                            arg1: 0,
+                            arg2_bits: 0,
+                        },
+                    )?;
+                }
+                return Ok(Advance::Next);
+            }
             0x101c => {
                 // ENEMY_MOVE_TO_FRAME (mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:8562,10922):
                 // word(0) = frame reg, word(1) = stop distance, word(2) = optional "run".
@@ -6037,6 +6362,106 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     }
                 }
                 Advance::Next
+            }
+            0x101e => {
+                // ENEMY_BOX_GOTO / ENTITY_BOX_GOTO
+                // (mafia-re game/ai/jp_ai_entity.cpp:8598-8617, 10983-11016):
+                // word(0) = box group id, optional word(1) = stop distance (default 2.0).
+                let param = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(|parameter| parameter.entity_parameter())
+                    .ok_or(RuntimeError::Domain("current entity parameter unavailable"))?;
+                let box_group = param
+                    .word(0)
+                    .map(trim_ascii_whitespace)
+                    .and_then(|w| ascii_integer_prefix(w).ok())
+                    .unwrap_or(0);
+                let stop_dist = if param.count() >= 2 {
+                    param
+                        .word(1)
+                        .map(trim_ascii_whitespace)
+                        .and_then(|w| ascii_float_prefix(w).ok())
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(0.0)
+                } else {
+                    2.0
+                };
+                self.backend
+                    .lookup_world()
+                    .map_err(RuntimeError::Lookup)?
+                    .store_entity_process_state(owner, &process)
+                    .map_err(RuntimeError::Lookup)?;
+                if let Some(actor) = owner {
+                    self.effect(
+                        state,
+                        RuntimeEffect::SetpieceOp {
+                            op: SetpieceOpKind::EntityBoxGoto,
+                            target: SetpieceTarget::Actor(actor),
+                            arg0: box_group,
+                            arg1: 0,
+                            arg2_bits: stop_dist.to_bits(),
+                        },
+                    )?;
+                }
+                return Ok(Advance::Next);
+            }
+            0x101f => {
+                // ENEMY_BOX_TAKE / ENTITY_BOX_TAKE
+                // (mafia-re game/ai/jp_ai_entity.cpp:8618-8630, 11017-11035):
+                // word(0) = box group id.
+                let box_group = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(|parameter| parameter.entity_parameter())
+                    .and_then(|parameter| parameter.word(0))
+                    .map(trim_ascii_whitespace)
+                    .and_then(|w| ascii_integer_prefix(w).ok())
+                    .unwrap_or(0);
+                self.backend
+                    .lookup_world()
+                    .map_err(RuntimeError::Lookup)?
+                    .store_entity_process_state(owner, &process)
+                    .map_err(RuntimeError::Lookup)?;
+                if let Some(actor) = owner {
+                    self.effect(
+                        state,
+                        RuntimeEffect::SetpieceOp {
+                            op: SetpieceOpKind::EntityBoxTake,
+                            target: SetpieceTarget::Actor(actor),
+                            arg0: box_group,
+                            arg1: 0,
+                            arg2_bits: 0,
+                        },
+                    )?;
+                }
+                return Ok(Advance::Next);
+            }
+            0x1020 => {
+                // ENEMY_BOX_PUT / ENTITY_BOX_PUT
+                // (mafia-re game/ai/jp_ai_entity.cpp:8631-8633, 11036-11050).
+                self.backend
+                    .lookup_world()
+                    .map_err(RuntimeError::Lookup)?
+                    .store_entity_process_state(owner, &process)
+                    .map_err(RuntimeError::Lookup)?;
+                if let Some(actor) = owner {
+                    self.effect(
+                        state,
+                        RuntimeEffect::SetpieceOp {
+                            op: SetpieceOpKind::EntityBoxPut,
+                            target: SetpieceTarget::Actor(actor),
+                            arg0: 0,
+                            arg1: 0,
+                            arg2_bits: 0,
+                        },
+                    )?;
+                }
+                return Ok(Advance::Next);
             }
             0x1021 => {
                 // ENEMY_ACTION_STEPAWAY (mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:8634,11051):
@@ -7180,6 +7605,11 @@ impl<B: RuntimeBackend> Process<'_, B> {
             }
             13 | 18 => self.dispatch_lookup(state, opcode == 18)?,
             227 => self.get_remote_float(state)?,
+            228 => self.get_remote_frame(state)?,
+            229 => self.get_remote_actor(state)?,
+            230 => self.set_remote_float(state)?,
+            231 => self.set_remote_frame(state)?,
+            232 => self.set_remote_actor(state)?,
             261 | 295 => self.dispatch_vector(state, opcode)?,
             59..=66 | 99 | 118 | 156 | 386 => self.dispatch_inventory(state, opcode)?,
             153..=155 | 157..=159 => self.dispatch_boxes(state, opcode)?,
@@ -10080,15 +10510,671 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     self.effect(state, RuntimeEffect::GroupDisband { group_id })?;
                 }
             }
+            16 => {
+                // FRM_ISON (mafia-re game/mission/C_program.cpp:8602-8612):
+                // p[0] = frame reg, p[1] = float reg (null frame leaves dst untouched).
+                let [frame_reg, float_reg] = self.pair_ints(state)?;
+                if let Some(frame) = self.frame_operand("FRM_ISON", frame_reg)? {
+                    if float_reg >= 0 && (*self.float_count as i32) > float_reg {
+                        let on = self.backend.script_frame_is_on(frame)?;
+                        let slot = self
+                            .floats
+                            .as_deref_mut()
+                            .and_then(|bank| bank.get_mut(float_reg as usize))
+                            .ok_or(RuntimeError::Domain("FRM_ISON float bank unavailable"))?;
+                        *slot = if on { 1.0 } else { 0.0 };
+                    }
+                }
+            }
+            53 => {
+                // CAMERA_SETSWING (mafia-re game/mission/C_program.cpp:1452-1462, 3848-3859):
+                // on != 0 requires frame_reg in bounds; on == 0 needs no frame.
+                let Some(&ExtendedParameter::CameraSetSwing {
+                    on,
+                    swing,
+                    frame_reg,
+                }) = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(InstructionParameter::extended_parameter)
+                else {
+                    return Err(RuntimeError::Domain(
+                        "current camera_setswing parameter unavailable",
+                    ));
+                };
+                let frame_in_range = frame_reg >= 0 && (*self.frame_count as i32) > frame_reg;
+                if frame_in_range || on == 0 {
+                    let target = if frame_in_range {
+                        self.frame_register(frame_reg)
+                            .map_or(SetpieceTarget::None, SetpieceTarget::Frame)
+                    } else {
+                        SetpieceTarget::None
+                    };
+                    self.effect(
+                        state,
+                        RuntimeEffect::SetpieceOp {
+                            op: SetpieceOpKind::CameraSetSwing,
+                            target,
+                            arg0: i32::from(on != 0),
+                            arg1: 0,
+                            arg2_bits: (swing * 0.01f32).to_bits(),
+                        },
+                    )?;
+                }
+            }
+            54 => {
+                // AIRPLANE_START (mafia-re game/mission/C_program.cpp:1463-1472, 3860-3872):
+                // value1 = actor reg, value2 = mode, value = speed in km/h (converted to m/s).
+                let Some(&ExtendedParameter::IntIntFloat {
+                    value1: actor_reg,
+                    value2: mode,
+                    value: speed_kmh,
+                }) = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(InstructionParameter::extended_parameter)
+                else {
+                    return Err(RuntimeError::Domain(
+                        "current airplane_start parameter unavailable",
+                    ));
+                };
+                if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
+                    if let Some(plane) = self.actor_register(actor_reg) {
+                        self.effect(
+                            state,
+                            RuntimeEffect::SetpieceOp {
+                                op: SetpieceOpKind::AirplaneStart,
+                                target: SetpieceTarget::Actor(plane),
+                                arg0: mode,
+                                arg1: 0,
+                                arg2_bits: (speed_kmh / 3.6f32).to_bits(),
+                            },
+                        )?;
+                    }
+                }
+            }
+            55 => {
+                // AIRPLANE_START2 (mafia-re game/mission/C_program.cpp:5540-5547):
+                // scalar actor reg -> ((C_airplane *)actor)->Start2().
+                let reg = self.value_at(state)?;
+                if reg >= 0 && (*self.actor_count as i32) > reg {
+                    if let Some(plane) = self.actor_register(reg) {
+                        self.effect(
+                            state,
+                            RuntimeEffect::SetpieceOp {
+                                op: SetpieceOpKind::AirplaneStart2,
+                                target: SetpieceTarget::Actor(plane),
+                                arg0: 0,
+                                arg1: 0,
+                                arg2_bits: 0,
+                            },
+                        )?;
+                    }
+                }
+            }
+            141 => {
+                // CAR_SETDOOROPEN (mafia-re game/mission/C_program.cpp:1463-1472, 5337-5355):
+                // value1 = car actor reg, value2 = seat index (>= 0),
+                // value = open percentage (* 0.01f, clamped to [0.0, 1.0]).
+                let Some(&ExtendedParameter::IntIntFloat {
+                    value1: actor_reg,
+                    value2: seat,
+                    value: open_pct,
+                }) = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(InstructionParameter::extended_parameter)
+                else {
+                    return Err(RuntimeError::Domain(
+                        "current car_setdooropen parameter unavailable",
+                    ));
+                };
+                if seat >= 0 && actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
+                    if let Some(car) = self.actor_register(actor_reg) {
+                        let open = (open_pct * 0.01f32).clamp(0.0, 1.0);
+                        self.effect(
+                            state,
+                            RuntimeEffect::SetpieceOp {
+                                op: SetpieceOpKind::CarSetDoorOpen,
+                                target: SetpieceTarget::Actor(car),
+                                arg0: seat,
+                                arg1: 0,
+                                arg2_bits: open.to_bits(),
+                            },
+                        )?;
+                    }
+                }
+            }
+            145 => {
+                // AIRPLANE_ISDESTROYED (mafia-re game/mission/C_program.cpp:5383-5390):
+                // p[0] = airplane actor reg, p[1] = float reg.
+                let [actor_reg, float_reg] = self.pair_ints(state)?;
+                if actor_reg >= 0
+                    && (*self.actor_count as i32) > actor_reg
+                    && float_reg >= 0
+                    && (*self.float_count as i32) > float_reg
+                {
+                    if let Some(actor) = self.actor_register(actor_reg) {
+                        if let Some(destroyed) = self.backend.script_airplane_is_destroyed(actor)? {
+                            let slot = self
+                                .floats
+                                .as_deref_mut()
+                                .and_then(|bank| bank.get_mut(float_reg as usize))
+                                .ok_or(RuntimeError::Domain(
+                                    "AIRPLANE_ISDESTROYED float bank unavailable",
+                                ))?;
+                            *slot = if destroyed { 1.0 } else { 0.0 };
+                        }
+                    }
+                }
+            }
+            160 => {
+                // WAGON_SETEVENT (mafia-re game/mission/C_program.cpp:5548-5555):
+                // p[0] = wagon actor reg, p[1] = event id; binds to calling program `this`.
+                let [actor_reg, event_id] = self.pair_ints(state)?;
+                if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
+                    if let Some(wagon) = self.actor_register(actor_reg) {
+                        let target = match *self.owner {
+                            Some(owner) => SetpieceTarget::ActorPair(wagon, owner),
+                            None => SetpieceTarget::Actor(wagon),
+                        };
+                        self.effect(
+                            state,
+                            RuntimeEffect::SetpieceOp {
+                                op: SetpieceOpKind::WagonSetEvent,
+                                target,
+                                arg0: event_id,
+                                arg1: 0,
+                                arg2_bits: 0,
+                            },
+                        )?;
+                    }
+                }
+            }
+            161 => {
+                // WAGON_GETLASTNODE (mafia-re game/mission/C_program.cpp:5556-5564):
+                // p[0] = wagon actor reg, p[1] = float reg.
+                let [actor_reg, float_reg] = self.pair_ints(state)?;
+                if actor_reg >= 0
+                    && (*self.actor_count as i32) > actor_reg
+                    && float_reg >= 0
+                    && (*self.float_count as i32) > float_reg
+                {
+                    if let Some(actor) = self.actor_register(actor_reg) {
+                        if let Some(node) = self.backend.script_wagon_last_node(actor)? {
+                            let slot = self
+                                .floats
+                                .as_deref_mut()
+                                .and_then(|bank| bank.get_mut(float_reg as usize))
+                                .ok_or(RuntimeError::Domain(
+                                    "WAGON_GETLASTNODE float bank unavailable",
+                                ))?;
+                            *slot = node as f32;
+                        }
+                    }
+                }
+            }
+            162 => {
+                // CAR_SETSPECCOLL (mafia-re game/mission/C_program.cpp:5565-5590):
+                // p[0] = car actor reg, p[1] = enable flag.
+                let [actor_reg, enable] = self.pair_ints(state)?;
+                if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
+                    if let Some(car) = self.actor_register(actor_reg) {
+                        self.effect(
+                            state,
+                            RuntimeEffect::SetpieceOp {
+                                op: SetpieceOpKind::CarSetSpecColl,
+                                target: SetpieceTarget::Actor(car),
+                                arg0: i32::from(enable != 0),
+                                arg1: 0,
+                                arg2_bits: 0,
+                            },
+                        )?;
+                    }
+                }
+            }
+            173 => {
+                // SETMODELTOCAR (mafia-re game/mission/C_program.cpp:5679-5697):
+                // scalar frame reg identifying a FRAME_MODEL parented to a car model.
+                let reg = self.value_at(state)?;
+                if let Some(frame) = self.frame_operand("SETMODELTOCAR", reg)? {
+                    self.effect(
+                        state,
+                        RuntimeEffect::SetpieceOp {
+                            op: SetpieceOpKind::SetModelToCar,
+                            target: SetpieceTarget::Frame(frame),
+                            arg0: 0,
+                            arg1: 0,
+                            arg2_bits: 0,
+                        },
+                    )?;
+                }
+            }
+            203 => {
+                // CAR_INWATER (mafia-re game/mission/C_program.cpp:6010-6018):
+                // p[0] = car actor reg, p[1] = float reg.
+                let [actor_reg, float_reg] = self.pair_ints(state)?;
+                if actor_reg >= 0
+                    && (*self.actor_count as i32) > actor_reg
+                    && float_reg >= 0
+                    && (*self.float_count as i32) > float_reg
+                {
+                    if let Some(car) = self.actor_register(actor_reg) {
+                        if let Some(in_water) = self.backend.script_car_in_water(car)? {
+                            let slot = self
+                                .floats
+                                .as_deref_mut()
+                                .and_then(|bank| bank.get_mut(float_reg as usize))
+                                .ok_or(RuntimeError::Domain(
+                                    "CAR_INWATER float bank unavailable",
+                                ))?;
+                            *slot = if in_water { 1.0 } else { 0.0 };
+                        }
+                    }
+                }
+            }
+            219 => {
+                // ACTOR_DUPLICATE (mafia-re game/mission/C_program.cpp:6246-6300):
+                // p[0] = src actor reg, p[1] = dst actor reg, p[2] = plain_actor flag.
+                let words = self.current_remaining_words(state)?;
+                let [Some(src_reg), Some(dst_reg), Some(plain_flag)] = words[..] else {
+                    return Err(RuntimeError::Domain(
+                        "ACTOR_DUPLICATE requires three parameters",
+                    ));
+                };
+                let act_count = *self.actor_count as i32;
+                if src_reg >= 0 && src_reg < act_count && dst_reg >= 0 && dst_reg < act_count {
+                    if let Some(source) = self.actor_register(src_reg) {
+                        // Clear destination to NULL first, matching `actor_regs[p[1]] = NULL`.
+                        {
+                            let slot = self
+                                .actors
+                                .as_deref_mut()
+                                .and_then(|bank| bank.get_mut(dst_reg as usize))
+                                .ok_or(RuntimeError::Domain(
+                                    "ACTOR_DUPLICATE destination actor bank unavailable",
+                                ))?;
+                            *slot = RuntimeReferenceSlot::Empty;
+                        }
+                        let duplicated = self
+                            .backend
+                            .script_actor_duplicate(source, plain_flag != 0)?;
+                        if let Some(new_actor) = duplicated {
+                            let slot = self
+                                .actors
+                                .as_deref_mut()
+                                .and_then(|bank| bank.get_mut(dst_reg as usize))
+                                .ok_or(RuntimeError::Domain(
+                                    "ACTOR_DUPLICATE destination actor bank unavailable",
+                                ))?;
+                            *slot = RuntimeReferenceSlot::Reference(new_actor);
+                        }
+                    }
+                }
+            }
+            220 => {
+                // ACTOR_DELETE (mafia-re game/mission/C_program.cpp:6301-6308):
+                // scalar actor reg -> RemoveTemporaryActor(actor).
+                let reg = self.value_at(state)?;
+                if reg >= 0 && (*self.actor_count as i32) > reg {
+                    if let Some(actor) = self.actor_register(reg) {
+                        self.effect(
+                            state,
+                            RuntimeEffect::SetpieceOp {
+                                op: SetpieceOpKind::ActorDelete,
+                                target: SetpieceTarget::Actor(actor),
+                                arg0: 0,
+                                arg1: 0,
+                                arg2_bits: 0,
+                            },
+                        )?;
+                    }
+                }
+            }
+            222 => {
+                // HUMAN_HAVEBOX (mafia-re game/mission/C_program.cpp:1040-1052, 6335-6359):
+                // p[0] = human actor reg, p[1] = has_box float reg, p[2] = box_index float reg (-1 if omitted).
+                let words = self.current_remaining_words(state)?;
+                let [Some(actor_reg), Some(has_box_reg), Some(box_idx_reg)] = words[..] else {
+                    return Err(RuntimeError::Domain(
+                        "HUMAN_HAVEBOX requires three decoded slots",
+                    ));
+                };
+                if actor_reg >= 0
+                    && (*self.actor_count as i32) > actor_reg
+                    && has_box_reg >= 0
+                    && (*self.float_count as i32) > has_box_reg
+                {
+                    if let Some(actor) = self.actor_register(actor_reg) {
+                        if let Some(carried) = self.backend.script_human_have_box(actor)? {
+                            let flt_count = *self.float_count as i32;
+                            let bank = self.floats.as_deref_mut().ok_or(RuntimeError::Domain(
+                                "HUMAN_HAVEBOX float bank unavailable",
+                            ))?;
+                            let slot =
+                                bank.get_mut(has_box_reg as usize)
+                                    .ok_or(RuntimeError::Domain(
+                                        "HUMAN_HAVEBOX float register unavailable",
+                                    ))?;
+                            *slot = if carried.is_some() { 1.0 } else { 0.0 };
+                            if box_idx_reg >= 0 && box_idx_reg < flt_count {
+                                let idx_slot = bank.get_mut(box_idx_reg as usize).ok_or(
+                                    RuntimeError::Domain(
+                                        "HUMAN_HAVEBOX index register unavailable",
+                                    ),
+                                )?;
+                                *idx_slot = carried.map_or(-1.0, |idx| idx as f32);
+                            }
+                        }
+                    }
+                }
+            }
+            297 | 298 => {
+                // CTRL_READ (297) / CTRL_READEX (298, CONTROLS_PRESSED)
+                // (mafia-re game/mission/C_program.cpp:1232-1250, 7379-7406).
+                let words = self.current_remaining_words(state)?;
+                let [Some(float_reg), Some(ctrl_id)] = words[..] else {
+                    return Err(RuntimeError::Domain("CTRL_READ requires two parameters"));
+                };
+                if float_reg >= 0 && (*self.float_count as i32) > float_reg && ctrl_id >= 0 {
+                    let val = self.backend.script_ctrl_read(ctrl_id, opcode == 298)?;
+                    let slot = self
+                        .floats
+                        .as_deref_mut()
+                        .and_then(|bank| bank.get_mut(float_reg as usize))
+                        .ok_or(RuntimeError::Domain("CTRL_READ float bank unavailable"))?;
+                    *slot = val;
+                }
+            }
+            302 => {
+                // SETPLAYERWFALLEVENT (mafia-re game/mission/C_program.cpp:4993-5006):
+                // p[0] = actor reg, p[1] = event id; null/OOB clears with (NULL, 0).
+                let [actor_reg, event_id] = self.pair_ints(state)?;
+                let (target, arg0) = if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
+                    match self.actor_register(actor_reg) {
+                        Some(actor) => (SetpieceTarget::Actor(actor), event_id),
+                        None => (SetpieceTarget::None, 0),
+                    }
+                } else {
+                    (SetpieceTarget::None, 0)
+                };
+                self.effect(
+                    state,
+                    RuntimeEffect::SetpieceOp {
+                        op: SetpieceOpKind::SetPlayerWFallEvent,
+                        target,
+                        arg0,
+                        arg1: 0,
+                        arg2_bits: 0,
+                    },
+                )?;
+            }
+            314 => {
+                // FRAMEISTELEPHONE (mafia-re game/mission/C_program.cpp:7556-7563):
+                // p[0] = frame reg, p[1] = float reg (null frame writes 0.0).
+                let [frame_reg, float_reg] = self.pair_ints(state)?;
+                if frame_reg >= 0
+                    && (*self.frame_count as i32) > frame_reg
+                    && float_reg >= 0
+                    && (*self.float_count as i32) > float_reg
+                {
+                    let is_phone = match self.frame_operand("FRAMEISTELEPHONE", frame_reg)? {
+                        Some(frame) => self.backend.script_frame_is_telephone(frame)?,
+                        None => false,
+                    };
+                    let slot = self
+                        .floats
+                        .as_deref_mut()
+                        .and_then(|bank| bank.get_mut(float_reg as usize))
+                        .ok_or(RuntimeError::Domain(
+                            "FRAMEISTELEPHONE float bank unavailable",
+                        ))?;
+                    *slot = if is_phone { 1.0 } else { 0.0 };
+                }
+            }
+            316 => {
+                // BRIDGE_SHUTDOWN (mafia-re game/mission/C_program.cpp:7573-7580):
+                // p[0] = bridge actor reg, p[1] = shut_down flag.
+                let [actor_reg, shut_down] = self.pair_ints(state)?;
+                if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
+                    if let Some(bridge) = self.actor_register(actor_reg) {
+                        self.effect(
+                            state,
+                            RuntimeEffect::SetpieceOp {
+                                op: SetpieceOpKind::BridgeShutdown,
+                                target: SetpieceTarget::Actor(bridge),
+                                arg0: i32::from(shut_down != 0),
+                                arg1: 0,
+                                arg2_bits: 0,
+                            },
+                        )?;
+                    }
+                }
+            }
+            328 => {
+                // CITYCACHING_TICK (mafia-re game/mission/C_program.cpp:7711-7718).
+                self.effect(
+                    state,
+                    RuntimeEffect::SetpieceOp {
+                        op: SetpieceOpKind::CityCachingTick,
+                        target: SetpieceTarget::None,
+                        arg0: 0,
+                        arg1: 0,
+                        arg2_bits: 0,
+                    },
+                )?;
+            }
+            338 => {
+                // HUMAN_ENTERTOTRUCK (mafia-re game/mission/C_program.cpp:7859-7878):
+                // p[0] = human actor reg, p[1] = truck actor reg, p[2] = enter flag.
+                let words = self.current_remaining_words(state)?;
+                let [Some(human_reg), Some(truck_reg), Some(enter)] = words[..] else {
+                    return Err(RuntimeError::Domain(
+                        "HUMAN_ENTERTOTRUCK requires three parameters",
+                    ));
+                };
+                let act_count = *self.actor_count as i32;
+                if human_reg >= 0
+                    && human_reg < act_count
+                    && truck_reg >= 0
+                    && truck_reg < act_count
+                {
+                    if let (Some(human), Some(truck)) = (
+                        self.actor_register(human_reg),
+                        self.actor_register(truck_reg),
+                    ) {
+                        self.effect(
+                            state,
+                            RuntimeEffect::SetpieceOp {
+                                op: SetpieceOpKind::HumanEnterToTruck,
+                                target: SetpieceTarget::ActorPair(human, truck),
+                                arg0: i32::from(enter != 0),
+                                arg1: 0,
+                                arg2_bits: 0,
+                            },
+                        )?;
+                    }
+                }
+            }
+            341 => {
+                // AIRPLANESHOWDAMAGE (mafia-re game/mission/C_program.cpp:7895-7902):
+                // p[0] = airplane actor reg, p[1] = show flag.
+                let [actor_reg, show] = self.pair_ints(state)?;
+                if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
+                    if let Some(plane) = self.actor_register(actor_reg) {
+                        self.effect(
+                            state,
+                            RuntimeEffect::SetpieceOp {
+                                op: SetpieceOpKind::AirplaneShowDamage,
+                                target: SetpieceTarget::Actor(plane),
+                                arg0: i32::from(show != 0),
+                                arg1: 0,
+                                arg2_bits: 0,
+                            },
+                        )?;
+                    }
+                }
+            }
+            342 => {
+                // SETNPCKILLEVENT (mafia-re game/mission/C_program.cpp:1214-1231, 7903-7915):
+                // S_event_params: actor_reg, event_id, quoted NPC name pattern.
+                let Some(&ExtendedParameter::SetNpcKillEvent {
+                    actor_reg,
+                    event_id,
+                    name,
+                    name_len,
+                }) = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(InstructionParameter::extended_parameter)
+                else {
+                    return Err(RuntimeError::Domain(
+                        "current setnpckillevent parameter unavailable",
+                    ));
+                };
+                if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
+                    if let Some(actor) = self.actor_register(actor_reg) {
+                        self.effect(
+                            state,
+                            RuntimeEffect::SetNpcKillEvent {
+                                actor,
+                                event_id,
+                                name,
+                                name_len,
+                            },
+                        )?;
+                    }
+                }
+            }
+            368 => {
+                // TAXIDRIVER_ENABLE (mafia-re game/mission/C_program.cpp:8228-8234).
+                let on = self.value_at(state)?;
+                self.effect(
+                    state,
+                    RuntimeEffect::SetpieceOp {
+                        op: SetpieceOpKind::TaxiDriverEnable,
+                        target: SetpieceTarget::None,
+                        arg0: i32::from(on != 0),
+                        arg1: 0,
+                        arg2_bits: 0,
+                    },
+                )?;
+            }
+            384 => {
+                // PUMPER_CANWORK (mafia-re game/mission/C_program.cpp:8504-8511,
+                // C_pumper::ScriptCanPump GAME 0x481840): p[0] = pumper id, p[1] = float reg.
+                let [pumper_id, float_reg] = self.pair_ints(state)?;
+                if float_reg >= 0 && (*self.float_count as i32) > float_reg {
+                    let status = self.backend.script_pumper_can_work(pumper_id as u32)?;
+                    let slot = self
+                        .floats
+                        .as_deref_mut()
+                        .and_then(|bank| bank.get_mut(float_reg as usize))
+                        .ok_or(RuntimeError::Domain(
+                            "PUMPER_CANWORK float bank unavailable",
+                        ))?;
+                    *slot = status as f32;
+                }
+            }
+            390 => {
+                // POCZKURVENYCHBEDENCAR (mafia-re game/mission/C_program.cpp:8552-8564):
+                // p[0] = car actor reg, p[1] = float reg, p[2] = box group id.
+                let words = self.current_remaining_words(state)?;
+                let [Some(car_reg), Some(float_reg), Some(group_id)] = words[..] else {
+                    return Err(RuntimeError::Domain(
+                        "POCZKURVENYCHBEDENCAR requires three parameters",
+                    ));
+                };
+                if float_reg >= 0
+                    && (*self.float_count as i32) > float_reg
+                    && car_reg >= 0
+                    && (*self.actor_count as i32) > car_reg
+                {
+                    if let Some(car) = self.actor_register(car_reg) {
+                        if let Some(count) = self.backend.script_car_box_count(car, group_id)? {
+                            let slot = self
+                                .floats
+                                .as_deref_mut()
+                                .and_then(|bank| bank.get_mut(float_reg as usize))
+                                .ok_or(RuntimeError::Domain(
+                                    "POCZKURVENYCHBEDENCAR float bank unavailable",
+                                ))?;
+                            *slot = count as f32;
+                        }
+                    }
+                }
+            }
+            391 => {
+                // HUMAN_GETACTANIMID (mafia-re game/mission/C_program.cpp:8580-8593):
+                // p[0] = human actor reg, p[1] = float reg.
+                let [actor_reg, float_reg] = self.pair_ints(state)?;
+                if actor_reg >= 0
+                    && (*self.actor_count as i32) > actor_reg
+                    && float_reg >= 0
+                    && (*self.float_count as i32) > float_reg
+                {
+                    if let Some(actor) = self.actor_register(actor_reg) {
+                        if let Some(anim_id) = self.backend.script_human_act_anim_id(actor)? {
+                            let slot = self
+                                .floats
+                                .as_deref_mut()
+                                .and_then(|bank| bank.get_mut(float_reg as usize))
+                                .ok_or(RuntimeError::Domain(
+                                    "HUMAN_GETACTANIMID float bank unavailable",
+                                ))?;
+                            *slot = anim_id as f32;
+                        }
+                    }
+                }
+            }
+            393 => {
+                // M7_ZASTAVZKURVENEPOLISE (mafia-re game/mission/C_program.cpp:8642-8645):
+                // AIManager.police.ZastavMotorizovaneJednotky().
+                self.effect(
+                    state,
+                    RuntimeEffect::SetpieceOp {
+                        op: SetpieceOpKind::M7StopMotorizedPolice,
+                        target: SetpieceTarget::None,
+                        arg0: 0,
+                        arg1: 0,
+                        arg2_bits: 0,
+                    },
+                )?;
+            }
+            394 => {
+                // ISVALIDTAXIPASSENGER (mafia-re game/mission/C_program.cpp:8646-8653):
+                // scalar float reg <- IsValidTaxiPassenger() ? 1.0f : 0.0f.
+                let reg = self.value_at(state)?;
+                if reg >= 0 && (*self.float_count as i32) > reg {
+                    let valid = self.backend.script_is_valid_taxi_passenger()?;
+                    let slot = self
+                        .floats
+                        .as_deref_mut()
+                        .and_then(|bank| bank.get_mut(reg as usize))
+                        .ok_or(RuntimeError::Domain(
+                            "ISVALIDTAXIPASSENGER float bank unavailable",
+                        ))?;
+                    *slot = if valid { 1.0 } else { 0.0 };
+                }
+            }
             0x1000 | 0x100b | 0x1012 | 0x1014 | 0x1016 => {
                 advance = self.dispatch_entity_job(state, opcode)?;
             }
             0x1005..=0x1009 | 0x102f => {
                 advance = self.dispatch_entity_action(state, opcode)?;
             }
-            0x1001 | 0x1003 | 0x1004 | 0x100d | 0x1013 | 0x1019 | 0x101a | 0x101c | 0x101d
-            | 0x1021 | 0x1022 | 0x1023 | 0x1025 | 0x1026 | 0x102a | 0x102b | 0x1030 | 0x1031
-            | 0x1034 | 0x1035 | 0x1036 | 0x1037 | 0x103a | 0x103b | 0x103f => {
+            0x1001 | 0x1003 | 0x1004 | 0x100d | 0x1013 | 0x1015 | 0x1019 | 0x101a | 0x101b
+            | 0x101c | 0x101d | 0x101e | 0x101f | 0x1020 | 0x1021 | 0x1022 | 0x1023 | 0x1025
+            | 0x1026 | 0x102a | 0x102b | 0x1030 | 0x1031 | 0x1034 | 0x1035 | 0x1036 | 0x1037
+            | 0x103a | 0x103b | 0x103f => {
                 advance = self.dispatch_entity(state, opcode)?;
             }
             0x1000..=0x103f => return Err(RuntimeError::UnsupportedCommand(opcode)),
@@ -10109,6 +11195,294 @@ impl<B: RuntimeBackend> Process<'_, B> {
         }
         advance.apply(state, self.last_pc, self.elapsed, self.command_time, delta);
         Ok(None)
+    }
+
+    /// Helper reading a remote reference bank (`frames` or `actors`) matching
+    /// `C_program::GetFrameReg` / `GetActorReg` (mafia-re `C_program.cpp:2658-2672`).
+    fn read_remote_ref<T: Copy>(
+        index: i32,
+        count: u32,
+        bank: Option<&[RuntimeReferenceSlot<T>]>,
+        err: &'static str,
+    ) -> Result<Option<T>, RuntimeError> {
+        if !(0..count as i32).contains(&index) {
+            return Ok(None);
+        }
+        bank.and_then(|slots| slots.get(index as usize))
+            .ok_or(RuntimeError::Domain(err))?
+            .reference()
+            .map(|value| value.copied())
+            .map_err(|_| RuntimeError::Domain(err))
+    }
+
+    /// `CMD_GET_REMOTE_FRAME` (`228`, `C_program.cpp:6415-6435`).
+    fn get_remote_frame(&mut self, state: &ResetState) -> Result<(), RuntimeError> {
+        let words = self.current_remaining_words(state)?;
+        let [Some(dst), Some(actor_reg), Some(src)] = words[..] else {
+            return Err(RuntimeError::Domain(
+                "GET_REMOTE_FRAME requires three registers",
+            ));
+        };
+        if !(0..*self.frame_count as i32).contains(&dst) {
+            return Ok(());
+        }
+        let Some(actor) =
+            presentation::reference(actor_reg, *self.actor_count, self.actors.as_deref())?
+        else {
+            return Ok(());
+        };
+        let suspended = self.backend.suspended_session_command(actor);
+        let value = match self.backend.script_register_source(actor)? {
+            ScriptRegisterSource::Unscripted => return Ok(()),
+            ScriptRegisterSource::Stored(program) => {
+                if suspended.is_none() && program.fresh_init_admitted() {
+                    None
+                } else {
+                    let runtime = program
+                        .runtime()
+                        .filter(|runtime| {
+                            program.phase() == ProgramPhase::Source
+                                && match suspended {
+                                    Some(call) => call.validate(program).is_ok(),
+                                    None => matches!(
+                                        runtime.stage,
+                                        RuntimeStage::Ready | RuntimeStage::Done
+                                    ),
+                                }
+                        })
+                        .ok_or(RuntimeError::Domain(
+                            "GET_REMOTE_FRAME source runtime unavailable",
+                        ))?;
+                    Self::read_remote_ref(
+                        src,
+                        runtime.fields.frame_count,
+                        runtime.fields.frames.as_deref(),
+                        "GET_REMOTE_FRAME source storage unavailable",
+                    )?
+                }
+            }
+            ScriptRegisterSource::Leased(kind) => {
+                if *self.owner != Some(actor) || self.vtable != kind {
+                    return Err(RuntimeError::Domain(
+                        "GET_REMOTE_FRAME foreign dispatch lease",
+                    ));
+                }
+                Self::read_remote_ref(
+                    src,
+                    *self.frame_count,
+                    self.frames.as_deref(),
+                    "GET_REMOTE_FRAME source storage unavailable",
+                )?
+            }
+        };
+        let destination = self
+            .frames
+            .as_deref_mut()
+            .and_then(|slots| slots.get_mut(dst as usize))
+            .ok_or(RuntimeError::Domain(
+                "GET_REMOTE_FRAME destination storage unavailable",
+            ))?;
+        *destination = value.map_or(RuntimeReferenceSlot::Empty, RuntimeReferenceSlot::Reference);
+        Ok(())
+    }
+
+    /// `CMD_GET_REMOTE_ACTOR` (`229`, `C_program.cpp:6436-6456`).
+    fn get_remote_actor(&mut self, state: &ResetState) -> Result<(), RuntimeError> {
+        let words = self.current_remaining_words(state)?;
+        let [Some(dst), Some(actor_reg), Some(src)] = words[..] else {
+            return Err(RuntimeError::Domain(
+                "GET_REMOTE_ACTOR requires three registers",
+            ));
+        };
+        if !(0..*self.actor_count as i32).contains(&dst) {
+            return Ok(());
+        }
+        let Some(actor) =
+            presentation::reference(actor_reg, *self.actor_count, self.actors.as_deref())?
+        else {
+            return Ok(());
+        };
+        let suspended = self.backend.suspended_session_command(actor);
+        let value = match self.backend.script_register_source(actor)? {
+            ScriptRegisterSource::Unscripted => return Ok(()),
+            ScriptRegisterSource::Stored(program) => {
+                if suspended.is_none() && program.fresh_init_admitted() {
+                    None
+                } else {
+                    let runtime = program
+                        .runtime()
+                        .filter(|runtime| {
+                            program.phase() == ProgramPhase::Source
+                                && match suspended {
+                                    Some(call) => call.validate(program).is_ok(),
+                                    None => matches!(
+                                        runtime.stage,
+                                        RuntimeStage::Ready | RuntimeStage::Done
+                                    ),
+                                }
+                        })
+                        .ok_or(RuntimeError::Domain(
+                            "GET_REMOTE_ACTOR source runtime unavailable",
+                        ))?;
+                    Self::read_remote_ref(
+                        src,
+                        runtime.fields.actor_count,
+                        runtime.fields.actors.as_deref(),
+                        "GET_REMOTE_ACTOR source storage unavailable",
+                    )?
+                }
+            }
+            ScriptRegisterSource::Leased(kind) => {
+                if *self.owner != Some(actor) || self.vtable != kind {
+                    return Err(RuntimeError::Domain(
+                        "GET_REMOTE_ACTOR foreign dispatch lease",
+                    ));
+                }
+                Self::read_remote_ref(
+                    src,
+                    *self.actor_count,
+                    self.actors.as_deref(),
+                    "GET_REMOTE_ACTOR source storage unavailable",
+                )?
+            }
+        };
+        let destination = self
+            .actors
+            .as_deref_mut()
+            .and_then(|slots| slots.get_mut(dst as usize))
+            .ok_or(RuntimeError::Domain(
+                "GET_REMOTE_ACTOR destination storage unavailable",
+            ))?;
+        *destination = value.map_or(RuntimeReferenceSlot::Empty, RuntimeReferenceSlot::Reference);
+        Ok(())
+    }
+
+    /// `CMD_SET_REMOTE_FLOAT` (`230`, `C_program.cpp:6457-6476`).
+    fn set_remote_float(&mut self, state: &mut ResetState) -> Result<(), RuntimeError> {
+        let words = self.current_remaining_words(state)?;
+        let [Some(src_local), Some(actor_reg), Some(dst_remote)] = words[..] else {
+            return Err(RuntimeError::Domain(
+                "SET_REMOTE_FLOAT requires three registers",
+            ));
+        };
+        if !(0..*self.float_count as i32).contains(&src_local) {
+            return Ok(());
+        }
+        let Some(target) =
+            presentation::reference(actor_reg, *self.actor_count, self.actors.as_deref())?
+        else {
+            return Ok(());
+        };
+        let value = self
+            .floats
+            .as_deref()
+            .and_then(|bank| bank.get(src_local as usize).copied())
+            .ok_or(RuntimeError::Domain(
+                "SET_REMOTE_FLOAT source storage unavailable",
+            ))?;
+        if *self.owner == Some(target) {
+            if (0..*self.float_count as i32).contains(&dst_remote) {
+                let dst = self
+                    .floats
+                    .as_deref_mut()
+                    .and_then(|bank| bank.get_mut(dst_remote as usize))
+                    .ok_or(RuntimeError::Domain(
+                        "SET_REMOTE_FLOAT self destination storage unavailable",
+                    ))?;
+                *dst = value;
+            }
+            return Ok(());
+        }
+        self.effect(
+            state,
+            RuntimeEffect::RemoteRegisterWrite {
+                target,
+                remote_reg: dst_remote,
+                value: RemoteRegisterValue::Float(value.to_bits()),
+            },
+        )
+    }
+
+    /// `CMD_SET_REMOTE_FRAME` (`231`, `C_program.cpp:6477-6496`).
+    fn set_remote_frame(&mut self, state: &mut ResetState) -> Result<(), RuntimeError> {
+        let words = self.current_remaining_words(state)?;
+        let [Some(src_local), Some(actor_reg), Some(dst_remote)] = words[..] else {
+            return Err(RuntimeError::Domain(
+                "SET_REMOTE_FRAME requires three registers",
+            ));
+        };
+        if !(0..*self.frame_count as i32).contains(&src_local) {
+            return Ok(());
+        }
+        let Some(target) =
+            presentation::reference(actor_reg, *self.actor_count, self.actors.as_deref())?
+        else {
+            return Ok(());
+        };
+        let frame = presentation::reference(src_local, *self.frame_count, self.frames.as_deref())?;
+        if *self.owner == Some(target) {
+            if (0..*self.frame_count as i32).contains(&dst_remote) {
+                let dst = self
+                    .frames
+                    .as_deref_mut()
+                    .and_then(|bank| bank.get_mut(dst_remote as usize))
+                    .ok_or(RuntimeError::Domain(
+                        "SET_REMOTE_FRAME self destination storage unavailable",
+                    ))?;
+                *dst = frame.map_or(RuntimeReferenceSlot::Empty, RuntimeReferenceSlot::Reference);
+            }
+            return Ok(());
+        }
+        self.effect(
+            state,
+            RuntimeEffect::RemoteRegisterWrite {
+                target,
+                remote_reg: dst_remote,
+                value: RemoteRegisterValue::Frame(frame),
+            },
+        )
+    }
+
+    /// `CMD_SET_REMOTE_ACTOR` (`232`, `C_program.cpp:6497-6517`).
+    fn set_remote_actor(&mut self, state: &mut ResetState) -> Result<(), RuntimeError> {
+        let words = self.current_remaining_words(state)?;
+        let [Some(src_local), Some(actor_reg), Some(dst_remote)] = words[..] else {
+            return Err(RuntimeError::Domain(
+                "SET_REMOTE_ACTOR requires three registers",
+            ));
+        };
+        if !(0..*self.actor_count as i32).contains(&src_local) {
+            return Ok(());
+        }
+        let Some(target) =
+            presentation::reference(actor_reg, *self.actor_count, self.actors.as_deref())?
+        else {
+            return Ok(());
+        };
+        let actor_val =
+            presentation::reference(src_local, *self.actor_count, self.actors.as_deref())?;
+        if *self.owner == Some(target) {
+            if (0..*self.actor_count as i32).contains(&dst_remote) {
+                let dst = self
+                    .actors
+                    .as_deref_mut()
+                    .and_then(|bank| bank.get_mut(dst_remote as usize))
+                    .ok_or(RuntimeError::Domain(
+                        "SET_REMOTE_ACTOR self destination storage unavailable",
+                    ))?;
+                *dst =
+                    actor_val.map_or(RuntimeReferenceSlot::Empty, RuntimeReferenceSlot::Reference);
+            }
+            return Ok(());
+        }
+        self.effect(
+            state,
+            RuntimeEffect::RemoteRegisterWrite {
+                target,
+                remote_reg: dst_remote,
+                value: RemoteRegisterValue::Actor(actor_val),
+            },
+        )
     }
 }
 
@@ -11287,6 +12661,748 @@ mod m59a_tests {
         assert_eq!(floats[0], 3.0);
         assert_eq!(floats[1], 1.0);
         assert_eq!(backend.watch_calls, vec![(watcher, target, 35.0, 0.65)]);
+        p.discard_runtime_host().unwrap();
+    }
+
+    #[derive(Default)]
+    struct M62aBackend {
+        next: u64,
+        world: M59aWorld,
+        events: Vec<RuntimeEffect>,
+        frame_on: HashMap<FrameReferenceId, bool>,
+        airplane_destroyed: HashMap<ActorReferenceId, Option<bool>>,
+        wagon_last_node: HashMap<ActorReferenceId, Option<i32>>,
+        car_in_water: HashMap<ActorReferenceId, Option<bool>>,
+        duplicate_result: HashMap<(ActorReferenceId, bool), Option<ActorReferenceId>>,
+        duplicate_calls: Vec<(ActorReferenceId, bool)>,
+        human_box: HashMap<ActorReferenceId, Option<Option<i32>>>,
+        ctrl_values: HashMap<(i32, bool), f32>,
+        ctrl_calls: Vec<(i32, bool)>,
+        telephone_frames: HashSet<FrameReferenceId>,
+        pumper_status: HashMap<u32, i32>,
+        car_boxes: HashMap<(ActorReferenceId, i32), Option<i32>>,
+        human_anim_id: HashMap<ActorReferenceId, Option<i32>>,
+        valid_taxi_passenger: bool,
+        remote_programs: HashMap<ActorReferenceId, CProgram>,
+        leased_actors: HashMap<ActorReferenceId, ProgramVtable>,
+    }
+
+    impl ProgramBackend for M62aBackend {
+        fn allocate(
+            &mut self,
+            _: &CProgram,
+            _: ProgramBuffer,
+            _: u32,
+        ) -> Result<ProgramAllocation, String> {
+            self.next += 1;
+            Ok(ProgramAllocation(self.next))
+        }
+        fn free(
+            &mut self,
+            _: &CProgram,
+            _: ProgramBuffer,
+            _: Option<ProgramAllocation>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    impl RuntimeBackend for M62aBackend {
+        fn effect(
+            &mut self,
+            _: RuntimeView<'_>,
+            effect: RuntimeEffect,
+            _: Option<&ScalarParameter>,
+        ) -> Result<(), String> {
+            self.events.push(effect);
+            Ok(())
+        }
+        fn lookup_world(&mut self) -> Result<&mut dyn LookupWorldBackend, LookupError> {
+            Ok(&mut self.world)
+        }
+        fn script_register_source(
+            &mut self,
+            actor: ActorReferenceId,
+        ) -> Result<ScriptRegisterSource<'_>, RuntimeError> {
+            if let Some(&vtable) = self.leased_actors.get(&actor) {
+                return Ok(ScriptRegisterSource::Leased(vtable));
+            }
+            if let Some(program) = self.remote_programs.get(&actor) {
+                return Ok(ScriptRegisterSource::Stored(program));
+            }
+            Ok(ScriptRegisterSource::Unscripted)
+        }
+        fn script_frame_is_on(&mut self, frame: FrameReferenceId) -> Result<bool, RuntimeError> {
+            Ok(self.frame_on.get(&frame).copied().unwrap_or(false))
+        }
+        fn script_airplane_is_destroyed(
+            &mut self,
+            actor: ActorReferenceId,
+        ) -> Result<Option<bool>, RuntimeError> {
+            Ok(self.airplane_destroyed.get(&actor).copied().flatten())
+        }
+        fn script_wagon_last_node(
+            &mut self,
+            actor: ActorReferenceId,
+        ) -> Result<Option<i32>, RuntimeError> {
+            Ok(self.wagon_last_node.get(&actor).copied().flatten())
+        }
+        fn script_car_in_water(
+            &mut self,
+            actor: ActorReferenceId,
+        ) -> Result<Option<bool>, RuntimeError> {
+            Ok(self.car_in_water.get(&actor).copied().flatten())
+        }
+        fn script_actor_duplicate(
+            &mut self,
+            source: ActorReferenceId,
+            plain_actor: bool,
+        ) -> Result<Option<ActorReferenceId>, RuntimeError> {
+            self.duplicate_calls.push((source, plain_actor));
+            Ok(self
+                .duplicate_result
+                .get(&(source, plain_actor))
+                .copied()
+                .flatten())
+        }
+        fn script_human_have_box(
+            &mut self,
+            actor: ActorReferenceId,
+        ) -> Result<Option<Option<i32>>, RuntimeError> {
+            Ok(self.human_box.get(&actor).copied().flatten())
+        }
+        fn script_ctrl_read(
+            &mut self,
+            control_id: i32,
+            pressed: bool,
+        ) -> Result<f32, RuntimeError> {
+            self.ctrl_calls.push((control_id, pressed));
+            Ok(self
+                .ctrl_values
+                .get(&(control_id, pressed))
+                .copied()
+                .unwrap_or(0.0))
+        }
+        fn script_frame_is_telephone(
+            &mut self,
+            frame: FrameReferenceId,
+        ) -> Result<bool, RuntimeError> {
+            Ok(self.telephone_frames.contains(&frame))
+        }
+        fn script_pumper_can_work(&mut self, pumper_id: u32) -> Result<i32, RuntimeError> {
+            Ok(self.pumper_status.get(&pumper_id).copied().unwrap_or(-1))
+        }
+        fn script_car_box_count(
+            &mut self,
+            car: ActorReferenceId,
+            group_id: i32,
+        ) -> Result<Option<i32>, RuntimeError> {
+            Ok(self.car_boxes.get(&(car, group_id)).copied().flatten())
+        }
+        fn script_human_act_anim_id(
+            &mut self,
+            actor: ActorReferenceId,
+        ) -> Result<Option<i32>, RuntimeError> {
+            Ok(self.human_anim_id.get(&actor).copied().flatten())
+        }
+        fn script_is_valid_taxi_passenger(&mut self) -> Result<bool, RuntimeError> {
+            Ok(self.valid_taxi_passenger)
+        }
+    }
+
+    fn build_m62a_program(source: &[u8], backend: &mut M62aBackend) -> CProgram {
+        let mut p = CProgram::construct(ProgramSeed {
+            address_high_byte: 0x81,
+            padding_0d: [5; 3],
+            words_1c_2c: [0xdeadbeef; 5],
+            padding_31: [7; 3],
+            word_40: 0x12345678,
+            bytes_64: [0xff; 4],
+        });
+        p.set_source_code(Some(source), backend).unwrap();
+        p
+    }
+
+    #[test]
+    fn m62a_runtime_effect_size_remains_within_80_bytes() {
+        assert!(
+            std::mem::size_of::<RuntimeEffect>() <= 80,
+            "RuntimeEffect grew to {} bytes (limit 80)",
+            std::mem::size_of::<RuntimeEffect>()
+        );
+    }
+
+    #[test]
+    fn m62a_setpiece_chapter_and_mode_base_opcodes_compile_and_execute() {
+        let mut backend = M62aBackend::default();
+        let owner = ActorReferenceId::from_existing(1000);
+        let plane = ActorReferenceId::from_existing(1001);
+        let wagon = ActorReferenceId::from_existing(1002);
+        let car = ActorReferenceId::from_existing(1003);
+        let human = ActorReferenceId::from_existing(1004);
+        let bridge = ActorReferenceId::from_existing(1005);
+        let dup_out = ActorReferenceId::from_existing(1006);
+        let frm_on = FrameReferenceId::from_existing(2001);
+        let frm_off = FrameReferenceId::from_existing(2002);
+        let frm_phone = FrameReferenceId::from_existing(2003);
+        let frm_swing = FrameReferenceId::from_existing(2004);
+
+        backend.frame_on.insert(frm_on, true);
+        backend.frame_on.insert(frm_off, false);
+        backend.airplane_destroyed.insert(plane, Some(true));
+        backend.airplane_destroyed.insert(car, None);
+        backend.wagon_last_node.insert(wagon, Some(14));
+        backend.car_in_water.insert(car, Some(true));
+        backend.duplicate_result.insert((car, false), Some(dup_out));
+        backend.duplicate_result.insert((plane, true), None);
+        backend.human_box.insert(human, Some(Some(5)));
+        backend.human_box.insert(car, None);
+        backend.ctrl_values.insert((0x0c, false), 0.75); // FIRE
+        backend.ctrl_values.insert((0x29, true), 1.0); // HANDBRAKE
+        backend.telephone_frames.insert(frm_phone);
+        backend.pumper_status.insert(7, 1);
+        backend.pumper_status.insert(8, 0);
+        backend.car_boxes.insert((car, 3), Some(6));
+        backend.human_anim_id.insert(human, Some(42));
+        backend.valid_taxi_passenger = true;
+
+        let source = concat!(
+            "commandblock 1\n",
+            "dim_flt 20\n",
+            "let flt[2] = 99.0\n",
+            "let flt[4] = 99.0\n",
+            "let flt[7] = 99.0\n",
+            "let flt[13] = 99.0\n",
+            // Airplanes: 54, 55, 145, 341
+            "airplane_start 0, 2, 180.0\n",
+            "airplane_start2 0\n",
+            "airplane_isdestroyed 0, 0\n",
+            "airplane_isdestroyed 2, 2\n",
+            "airplaneshowdamage 0, 1\n",
+            // Frame / Wagons: 16, 160, 161
+            "frm_ison 0, 1\n",
+            "frm_ison 1, 3\n",
+            "frm_ison 4, 4\n",
+            "wagon_setevent 1, 77\n",
+            "wagon_getlastnode 1, 5\n",
+            // Crates / Trucks / Car Props: 141, 162, 173, 222, 338, 390
+            "car_setdooropen 2, 1, 150.0\n",
+            "car_setdooropen 2, 0, -25.0\n",
+            "car_setdooropen 2, -1, 50.0\n",
+            "car_setspeccoll 2, 1\n",
+            "setmodeltocar 0\n",
+            "human_havebox 3, 6\n",
+            "human_havebox 2, 7\n",
+            "human_havebox 3, 8, 9\n",
+            "human_entertotruck 3, 2, 1\n",
+            "poczkurvenychbedencar 2, 10, 3\n",
+            // Steamboat / Bridge / Camera Swing: 53, 302, 316
+            "camera_setswing 1, 45.0, 3\n",
+            "camera_setswing 0, 0.0, 99\n",
+            "setplayerwfallevent 3, 55\n",
+            "setplayerwfallevent 99, 55\n",
+            "bridge_shutdown 4, 1\n",
+            // Actor Dup / Del / NPC Kill / M7 Police: 219, 220, 342, 393
+            "actor_duplicate 2, 5, 0\n",
+            "actor_duplicate 0, 6, 1\n",
+            "actor_delete 5\n",
+            "setnpckillevent 3, 88, \"enemy_guard\"\n",
+            "m7_zastavzkurvenepolise\n",
+            // Tutorial / Freeride / Extreme: 203, 297, 298, 314, 328, 368, 384, 391, 394
+            "car_inwater 2, 11\n",
+            "ctrl_read 12, FIRE\n",
+            "ctrl_read 13, UNKNOWN_CTRL\n",
+            "ctrl_readex 14, handbrake\n",
+            "frameistelephone 2, 15\n",
+            "frameistelephone 4, 16\n",
+            "citycaching_tick\n",
+            "taxidriver_enable 1\n",
+            "pumper_canwork 7, 17\n",
+            "pumper_canwork 8, 18\n",
+            "human_getactanimid 3, 19\n",
+            "isvalidtaxipassenger 9\n",
+            "commandblock 0"
+        );
+
+        let mut p = build_m62a_program(source.as_bytes(), &mut backend);
+        p.set_owner(Some(owner)).unwrap();
+        let progress = p.init_fresh_runtime(&mut backend).unwrap();
+        assert_eq!(progress.errors, 0);
+        {
+            let fields = &mut p.runtime.as_mut().unwrap().fields;
+            fields.actor_count = 7;
+            fields.actors = Some(
+                vec![
+                    RuntimeReferenceSlot::Reference(plane),
+                    RuntimeReferenceSlot::Reference(wagon),
+                    RuntimeReferenceSlot::Reference(car),
+                    RuntimeReferenceSlot::Reference(human),
+                    RuntimeReferenceSlot::Reference(bridge),
+                    RuntimeReferenceSlot::Empty,
+                    RuntimeReferenceSlot::Reference(car), // cleared by ACTOR_DUPLICATE miss
+                ]
+                .into_boxed_slice(),
+            );
+            fields.frame_count = 5;
+            fields.frames = Some(
+                vec![
+                    RuntimeReferenceSlot::Reference(frm_on),
+                    RuntimeReferenceSlot::Reference(frm_off),
+                    RuntimeReferenceSlot::Reference(frm_phone),
+                    RuntimeReferenceSlot::Reference(frm_swing),
+                    RuntimeReferenceSlot::Empty,
+                ]
+                .into_boxed_slice(),
+            );
+        }
+
+        p.call_owned_process(16, &mut DispatchBudget::new(128).unwrap(), &mut backend)
+            .unwrap();
+
+        let fields = &p.runtime().unwrap().fields;
+        let flts = fields.floats.as_deref().unwrap();
+        // AIRPLANE_ISDESTROYED: airplane -> 1.0, non-airplane preserves 99.0.
+        assert_eq!(flts[0], 1.0);
+        assert_eq!(flts[2], 99.0);
+        // FRM_ISON: on -> 1.0, off -> 0.0, null frame preserves 99.0.
+        assert_eq!(flts[1], 1.0);
+        assert_eq!(flts[3], 0.0);
+        assert_eq!(flts[4], 99.0);
+        // WAGON_GETLASTNODE: 14.0.
+        assert_eq!(flts[5], 14.0);
+        // HUMAN_HAVEBOX: 2-arg -> 1.0, non-human preserves 99.0, 3-arg quirk writes box_index (5.0) to flt[8].
+        assert_eq!(flts[6], 1.0);
+        assert_eq!(flts[7], 99.0);
+        assert_eq!(flts[8], 5.0);
+        // ISVALIDTAXIPASSENGER -> flt[9] = 1.0.
+        assert_eq!(flts[9], 1.0);
+        // POCZKURVENYCHBEDENCAR -> 6.0.
+        assert_eq!(flts[10], 6.0);
+        // CAR_INWATER -> 1.0.
+        assert_eq!(flts[11], 1.0);
+        // CTRL_READ / CTRL_READEX: FIRE -> 0.75, unknown (-1) preserves 99.0, HANDBRAKE -> 1.0.
+        assert_eq!(flts[12], 0.75);
+        assert_eq!(flts[13], 99.0);
+        assert_eq!(flts[14], 1.0);
+        assert_eq!(backend.ctrl_calls, vec![(0x0c, false), (0x29, true)]);
+        // FRAMEISTELEPHONE: phone -> 1.0, null frame -> 0.0.
+        assert_eq!(flts[15], 1.0);
+        assert_eq!(flts[16], 0.0);
+        // PUMPER_CANWORK: id 7 -> 1.0, id 8 -> 0.0.
+        assert_eq!(flts[17], 1.0);
+        assert_eq!(flts[18], 0.0);
+        // HUMAN_GETACTANIMID: 42.0.
+        assert_eq!(flts[19], 42.0);
+
+        // ACTOR_DUPLICATE: reg 5 receives dup_out, reg 6 cleared to Empty on miss.
+        assert_eq!(fields.get_actor_reg(5), Some(dup_out));
+        assert_eq!(fields.get_actor_reg(6), None);
+        assert_eq!(backend.duplicate_calls, vec![(car, false), (plane, true)]);
+
+        // Verify all emitted SetpieceOp and SetNpcKillEvent effects.
+        assert!(backend.events.contains(&RuntimeEffect::SetpieceOp {
+            op: SetpieceOpKind::AirplaneStart,
+            target: SetpieceTarget::Actor(plane),
+            arg0: 2,
+            arg1: 0,
+            arg2_bits: (180.0f32 / 3.6).to_bits(),
+        }));
+        assert!(backend.events.contains(&RuntimeEffect::SetpieceOp {
+            op: SetpieceOpKind::AirplaneStart2,
+            target: SetpieceTarget::Actor(plane),
+            arg0: 0,
+            arg1: 0,
+            arg2_bits: 0,
+        }));
+        assert!(backend.events.contains(&RuntimeEffect::SetpieceOp {
+            op: SetpieceOpKind::AirplaneShowDamage,
+            target: SetpieceTarget::Actor(plane),
+            arg0: 1,
+            arg1: 0,
+            arg2_bits: 0,
+        }));
+        assert!(backend.events.contains(&RuntimeEffect::SetpieceOp {
+            op: SetpieceOpKind::WagonSetEvent,
+            target: SetpieceTarget::ActorPair(wagon, owner),
+            arg0: 77,
+            arg1: 0,
+            arg2_bits: 0,
+        }));
+        assert!(backend.events.contains(&RuntimeEffect::SetpieceOp {
+            op: SetpieceOpKind::CarSetDoorOpen,
+            target: SetpieceTarget::Actor(car),
+            arg0: 1,
+            arg1: 0,
+            arg2_bits: 1.0f32.to_bits(),
+        }));
+        assert!(backend.events.contains(&RuntimeEffect::SetpieceOp {
+            op: SetpieceOpKind::CarSetDoorOpen,
+            target: SetpieceTarget::Actor(car),
+            arg0: 0,
+            arg1: 0,
+            arg2_bits: 0.0f32.to_bits(),
+        }));
+        // Negative seat must NOT emit CarSetDoorOpen.
+        assert!(!backend.events.iter().any(|e| matches!(
+            e,
+            RuntimeEffect::SetpieceOp {
+                op: SetpieceOpKind::CarSetDoorOpen,
+                arg0: -1,
+                ..
+            }
+        )));
+        assert!(backend.events.contains(&RuntimeEffect::SetpieceOp {
+            op: SetpieceOpKind::CarSetSpecColl,
+            target: SetpieceTarget::Actor(car),
+            arg0: 1,
+            arg1: 0,
+            arg2_bits: 0,
+        }));
+        assert!(backend.events.contains(&RuntimeEffect::SetpieceOp {
+            op: SetpieceOpKind::SetModelToCar,
+            target: SetpieceTarget::Frame(frm_on),
+            arg0: 0,
+            arg1: 0,
+            arg2_bits: 0,
+        }));
+        assert!(backend.events.contains(&RuntimeEffect::SetpieceOp {
+            op: SetpieceOpKind::HumanEnterToTruck,
+            target: SetpieceTarget::ActorPair(human, car),
+            arg0: 1,
+            arg1: 0,
+            arg2_bits: 0,
+        }));
+        assert!(backend.events.contains(&RuntimeEffect::SetpieceOp {
+            op: SetpieceOpKind::CameraSetSwing,
+            target: SetpieceTarget::Frame(frm_swing),
+            arg0: 1,
+            arg1: 0,
+            arg2_bits: (45.0f32 * 0.01).to_bits(),
+        }));
+        assert!(backend.events.contains(&RuntimeEffect::SetpieceOp {
+            op: SetpieceOpKind::CameraSetSwing,
+            target: SetpieceTarget::None,
+            arg0: 0,
+            arg1: 0,
+            arg2_bits: 0.0f32.to_bits(),
+        }));
+        assert!(backend.events.contains(&RuntimeEffect::SetpieceOp {
+            op: SetpieceOpKind::SetPlayerWFallEvent,
+            target: SetpieceTarget::Actor(human),
+            arg0: 55,
+            arg1: 0,
+            arg2_bits: 0,
+        }));
+        assert!(backend.events.contains(&RuntimeEffect::SetpieceOp {
+            op: SetpieceOpKind::SetPlayerWFallEvent,
+            target: SetpieceTarget::None,
+            arg0: 0,
+            arg1: 0,
+            arg2_bits: 0,
+        }));
+        assert!(backend.events.contains(&RuntimeEffect::SetpieceOp {
+            op: SetpieceOpKind::BridgeShutdown,
+            target: SetpieceTarget::Actor(bridge),
+            arg0: 1,
+            arg1: 0,
+            arg2_bits: 0,
+        }));
+        assert!(backend.events.contains(&RuntimeEffect::SetpieceOp {
+            op: SetpieceOpKind::ActorDelete,
+            target: SetpieceTarget::Actor(dup_out),
+            arg0: 0,
+            arg1: 0,
+            arg2_bits: 0,
+        }));
+        let mut expected_kill_name = [0u8; 32];
+        expected_kill_name[..11].copy_from_slice(b"enemy_guard");
+        assert!(backend.events.contains(&RuntimeEffect::SetNpcKillEvent {
+            actor: human,
+            event_id: 88,
+            name: expected_kill_name,
+            name_len: 11,
+        }));
+        assert!(backend.events.contains(&RuntimeEffect::SetpieceOp {
+            op: SetpieceOpKind::M7StopMotorizedPolice,
+            target: SetpieceTarget::None,
+            arg0: 0,
+            arg1: 0,
+            arg2_bits: 0,
+        }));
+        assert!(backend.events.contains(&RuntimeEffect::SetpieceOp {
+            op: SetpieceOpKind::CityCachingTick,
+            target: SetpieceTarget::None,
+            arg0: 0,
+            arg1: 0,
+            arg2_bits: 0,
+        }));
+        assert!(backend.events.contains(&RuntimeEffect::SetpieceOp {
+            op: SetpieceOpKind::TaxiDriverEnable,
+            target: SetpieceTarget::None,
+            arg0: 1,
+            arg1: 0,
+            arg2_bits: 0,
+        }));
+
+        p.discard_runtime_host().unwrap();
+    }
+
+    #[test]
+    fn m62a_remote_register_reads_and_writes_cover_stored_self_and_unscripted() {
+        let mut backend = M62aBackend::default();
+        let owner = ActorReferenceId::from_existing(3000);
+        let peer = ActorReferenceId::from_existing(3001);
+        let unscripted = ActorReferenceId::from_existing(3002);
+        let remote_actor_val = ActorReferenceId::from_existing(3003);
+        let local_actor_val = ActorReferenceId::from_existing(3004);
+        let remote_frame_val = FrameReferenceId::from_existing(4001);
+        let local_frame_val = FrameReferenceId::from_existing(4002);
+
+        // Prepare stored peer CProgram with populated registers.
+        let mut peer_prog = build_m62a_program(b"end", &mut backend);
+        peer_prog.set_owner(Some(peer)).unwrap();
+        peer_prog.init_fresh_runtime(&mut backend).unwrap();
+        {
+            let fields = &mut peer_prog.runtime.as_mut().unwrap().fields;
+            fields.frame_count = 2;
+            fields.frames = Some(
+                vec![
+                    RuntimeReferenceSlot::Reference(remote_frame_val),
+                    RuntimeReferenceSlot::Empty,
+                ]
+                .into_boxed_slice(),
+            );
+            fields.actor_count = 2;
+            fields.actors = Some(
+                vec![
+                    RuntimeReferenceSlot::Reference(remote_actor_val),
+                    RuntimeReferenceSlot::Empty,
+                ]
+                .into_boxed_slice(),
+            );
+        }
+        backend.remote_programs.insert(peer, peer_prog);
+        backend.leased_actors.insert(owner, ProgramVtable::Base);
+
+        let source = concat!(
+            "commandblock 1\n",
+            "dim_flt 3\n",
+            "let flt[0] = 12.5\n",
+            // GET_REMOTE_FRAME / GET_REMOTE_ACTOR from peer, unscripted, and self (leased)
+            "get_remote_frame 1, 1, 0\n",
+            "get_remote_frame 2, 2, 0\n",
+            "get_remote_frame 3, 0, 0\n",
+            "get_remote_actor 4, 1, 0\n",
+            "get_remote_actor 5, 2, 0\n",
+            "get_remote_actor 6, 0, 3\n",
+            // SET_REMOTE_FLOAT/FRAME/ACTOR to peer (emits effect) and self (direct mutation)
+            "set_remote_float 0, 1, 4\n",
+            "set_remote_float 0, 0, 2\n",
+            "set_remote_frame 0, 1, 5\n",
+            "set_remote_frame 4, 1, 6\n",
+            "set_remote_frame 0, 0, 4\n",
+            "set_remote_actor 3, 1, 7\n",
+            "set_remote_actor 7, 1, 8\n",
+            "set_remote_actor 3, 0, 7\n",
+            "commandblock 0"
+        );
+
+        let mut p = build_m62a_program(source.as_bytes(), &mut backend);
+        p.set_owner(Some(owner)).unwrap();
+        let progress = p.init_fresh_runtime(&mut backend).unwrap();
+        assert_eq!(progress.errors, 0);
+        {
+            let fields = &mut p.runtime.as_mut().unwrap().fields;
+            fields.actor_count = 8;
+            fields.actors = Some(
+                vec![
+                    RuntimeReferenceSlot::Reference(owner),      // act[0] = self
+                    RuntimeReferenceSlot::Reference(peer),       // act[1] = peer
+                    RuntimeReferenceSlot::Reference(unscripted), // act[2] = unscripted
+                    RuntimeReferenceSlot::Reference(local_actor_val), // act[3]
+                    RuntimeReferenceSlot::Empty,                 // act[4] <- peer.act[0]
+                    RuntimeReferenceSlot::Reference(local_actor_val), // act[5] preserved by unscripted
+                    RuntimeReferenceSlot::Empty,                      // act[6] <- self.act[3]
+                    RuntimeReferenceSlot::Empty, // act[7] null src, then self-written
+                ]
+                .into_boxed_slice(),
+            );
+            fields.frame_count = 5;
+            fields.frames = Some(
+                vec![
+                    RuntimeReferenceSlot::Reference(local_frame_val), // frm[0]
+                    RuntimeReferenceSlot::Empty,                      // frm[1] <- peer.frm[0]
+                    RuntimeReferenceSlot::Reference(local_frame_val), // frm[2] preserved by unscripted
+                    RuntimeReferenceSlot::Empty,                      // frm[3] <- self.frm[0]
+                    RuntimeReferenceSlot::Empty, // frm[4] null src, then self-written
+                ]
+                .into_boxed_slice(),
+            );
+        }
+
+        p.call_owned_process(16, &mut DispatchBudget::new(64).unwrap(), &mut backend)
+            .unwrap();
+
+        let fields = &p.runtime().unwrap().fields;
+        // Remote reads:
+        assert_eq!(fields.get_frame_reg(1), Some(remote_frame_val));
+        assert_eq!(fields.get_frame_reg(2), Some(local_frame_val));
+        assert_eq!(fields.get_frame_reg(3), Some(local_frame_val));
+        assert_eq!(fields.get_actor_reg(4), Some(remote_actor_val));
+        assert_eq!(fields.get_actor_reg(5), Some(local_actor_val));
+        assert_eq!(fields.get_actor_reg(6), Some(local_actor_val));
+        // Self writes via SET_REMOTE_*:
+        assert_eq!(fields.floats.as_deref().unwrap()[2], 12.5);
+        assert_eq!(fields.get_frame_reg(4), Some(local_frame_val));
+        assert_eq!(fields.get_actor_reg(7), Some(local_actor_val));
+
+        // Emitted cross-script writes to peer (not for self!):
+        let writes: Vec<RuntimeEffect> = backend
+            .events
+            .iter()
+            .copied()
+            .filter(|e| matches!(e, RuntimeEffect::RemoteRegisterWrite { .. }))
+            .collect();
+        assert_eq!(
+            writes,
+            vec![
+                RuntimeEffect::RemoteRegisterWrite {
+                    target: peer,
+                    remote_reg: 4,
+                    value: RemoteRegisterValue::Float(12.5f32.to_bits()),
+                },
+                RuntimeEffect::RemoteRegisterWrite {
+                    target: peer,
+                    remote_reg: 5,
+                    value: RemoteRegisterValue::Frame(Some(local_frame_val)),
+                },
+                RuntimeEffect::RemoteRegisterWrite {
+                    target: peer,
+                    remote_reg: 6,
+                    value: RemoteRegisterValue::Frame(None),
+                },
+                RuntimeEffect::RemoteRegisterWrite {
+                    target: peer,
+                    remote_reg: 7,
+                    value: RemoteRegisterValue::Actor(Some(local_actor_val)),
+                },
+                RuntimeEffect::RemoteRegisterWrite {
+                    target: peer,
+                    remote_reg: 8,
+                    value: RemoteRegisterValue::Actor(None),
+                },
+            ]
+        );
+
+        p.discard_runtime_host().unwrap();
+        for mut rp in backend.remote_programs.into_values() {
+            rp.discard_runtime_host().unwrap();
+        }
+    }
+
+    #[test]
+    fn m62a_entity_railway_and_box_opcodes_and_malformed_rejections() {
+        // Verify malformed parameter rejection for all moved ExtendedParameter opcodes.
+        for invalid in [
+            "camera_setswing 1, 20.0",
+            "camera_setswing 1, 20.0, 0, extra",
+            "airplane_start 0, 1",
+            "airplane_start 0, 1, 100.0, extra",
+            "car_setdooropen 0, 1",
+            "car_setdooropen 0, 1, 50.0, extra",
+            "setnpckillevent 0, 1",
+            "setnpckillevent 0, 1, unquoted",
+            "setnpckillevent 0, 1, \"1234567890123456789012345678901\"",
+            "setnpckillevent 0, 1, \"ok\", extra",
+        ] {
+            let mut backend = M62aBackend::default();
+            let src = format!("{invalid}\nend");
+            let mut p = build_m62a_program(src.as_bytes(), &mut backend);
+            let progress = p.init_fresh_runtime(&mut backend).unwrap();
+            assert_eq!((progress.accepted, progress.errors), (1, 1), "{invalid}");
+            p.discard_runtime_host().unwrap();
+        }
+
+        // Verify all 5 entity railway/box opcodes (0x1015, 0x101b, 0x101e, 0x101f, 0x1020).
+        let mut backend = M62aBackend::default();
+        let owner = ActorReferenceId::from_existing(5000);
+        backend
+            .world
+            .states
+            .insert(owner, EntityProcessState::default());
+
+        let source = concat!(
+            "commandblock 1\n",
+            "enemy_use_railway 12.5\n",
+            "enemy_exit_railway\n",
+            "enemy_box_goto 3\n",
+            "entity_box_goto 4, 1.25\n",
+            "enemy_box_take 4\n",
+            "enemy_box_put\n",
+            "commandblock 0"
+        );
+        let mut p = build_m62a_program(source.as_bytes(), &mut backend);
+        p.set_entity_vtable();
+        p.set_owner(Some(owner)).unwrap();
+        let progress = p.init_fresh_runtime(&mut backend).unwrap();
+        assert_eq!(progress.errors, 0);
+
+        p.call_owned_process(16, &mut DispatchBudget::new(64).unwrap(), &mut backend)
+            .unwrap();
+
+        let ops: Vec<RuntimeEffect> = backend
+            .events
+            .iter()
+            .copied()
+            .filter(|e| matches!(e, RuntimeEffect::SetpieceOp { .. }))
+            .collect();
+        assert_eq!(
+            ops,
+            vec![
+                RuntimeEffect::SetpieceOp {
+                    op: SetpieceOpKind::EntityUseRailway,
+                    target: SetpieceTarget::Actor(owner),
+                    arg0: 0,
+                    arg1: 0,
+                    arg2_bits: (12.5f32 * 12.5).to_bits(),
+                },
+                RuntimeEffect::SetpieceOp {
+                    op: SetpieceOpKind::EntityExitRailway,
+                    target: SetpieceTarget::Actor(owner),
+                    arg0: 0,
+                    arg1: 0,
+                    arg2_bits: 0,
+                },
+                RuntimeEffect::SetpieceOp {
+                    op: SetpieceOpKind::EntityBoxGoto,
+                    target: SetpieceTarget::Actor(owner),
+                    arg0: 3,
+                    arg1: 0,
+                    arg2_bits: 2.0f32.to_bits(),
+                },
+                RuntimeEffect::SetpieceOp {
+                    op: SetpieceOpKind::EntityBoxGoto,
+                    target: SetpieceTarget::Actor(owner),
+                    arg0: 4,
+                    arg1: 0,
+                    arg2_bits: 1.25f32.to_bits(),
+                },
+                RuntimeEffect::SetpieceOp {
+                    op: SetpieceOpKind::EntityBoxTake,
+                    target: SetpieceTarget::Actor(owner),
+                    arg0: 4,
+                    arg1: 0,
+                    arg2_bits: 0,
+                },
+                RuntimeEffect::SetpieceOp {
+                    op: SetpieceOpKind::EntityBoxPut,
+                    target: SetpieceTarget::Actor(owner),
+                    arg0: 0,
+                    arg1: 0,
+                    arg2_bits: 0,
+                },
+            ]
+        );
         p.discard_runtime_host().unwrap();
     }
 }

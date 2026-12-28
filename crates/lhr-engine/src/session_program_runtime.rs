@@ -30,6 +30,7 @@ pub struct SessionProgramEffects<'a> {
     mission_counters: &'a mut crate::mission_actor_lists::MissionCounterState,
     vehicles: ScriptVehicleOwners<'a>,
     actions: ActionOwners<'a>,
+    m62_bridge: Option<super::mission_script_tick::m62_setpieces::SharedM62LookupBridge>,
 }
 
 impl SessionProgramEffects<'_> {
@@ -792,6 +793,21 @@ impl RuntimeBackend for SessionProgramEffects<'_> {
                     }
                 }
             }
+            effect @ (SetpieceOp { .. } | SetNpcKillEvent { .. } | RemoteRegisterWrite { .. }) => {
+                let mut scripts = std::mem::take(&mut self.vehicles.gameplay.mission_scripts);
+                let result = super::mission_script_tick::m62_setpieces::handle_m62_effect(
+                    effect,
+                    &mut scripts.m62,
+                    &mut scripts.pending_m62,
+                    self.m62_bridge.as_ref(),
+                    &mut self.vehicles,
+                    self.game,
+                    self.ai_police,
+                    self.indicators.as_deref_mut(),
+                );
+                self.vehicles.gameplay.mission_scripts = scripts;
+                result?;
+            }
             // Exhaustive storage-only list: adding another gameplay effect
             // requires an explicit owner decision here at compile time.
             AllocateWorkingSource(_)
@@ -1227,6 +1243,7 @@ impl MissionLoadSession {
             mission_counters: &mut self.mission_counters,
             vehicles: super::game_tick::script_vehicle::borrow_vehicles!(self),
             actions: borrow_actions!(self),
+            m62_bridge: None,
         };
         if let Some(chunk) = chunk {
             while chunk.size() != 0 {
@@ -1272,6 +1289,7 @@ impl MissionLoadSession {
             mission_counters: &mut self.mission_counters,
             vehicles: super::game_tick::script_vehicle::borrow_vehicles!(self),
             actions: borrow_actions!(self),
+            m62_bridge: None,
         };
         self.loader
             .as_mut()
@@ -1311,6 +1329,7 @@ impl MissionLoadSession {
             mission_counters: &mut self.mission_counters,
             vehicles: super::game_tick::script_vehicle::borrow_vehicles!(self),
             actions: borrow_actions!(self),
+            m62_bridge: None,
         };
         self.loader
             .as_mut()
@@ -1322,12 +1341,15 @@ impl MissionLoadSession {
     }
 
     fn flush_pending_session_m59_effects(&mut self) {
-        if self.gameplay_tick.mission_scripts.pending_m59.is_empty() {
+        if self.gameplay_tick.mission_scripts.pending_m59.is_empty()
+            && self.gameplay_tick.mission_scripts.pending_m62.is_empty()
+        {
             return;
         }
         let mut scripts = std::mem::take(&mut self.gameplay_tick.mission_scripts);
         let mut report = super::MissionScriptTickReport::default();
         self.apply_pending_m59_world_effects(&mut scripts, &mut report);
+        self.apply_pending_m62_world_effects(&mut scripts);
         self.gameplay_tick.mission_scripts = scripts;
     }
 
@@ -1346,6 +1368,12 @@ impl MissionLoadSession {
             self,
             |session| &mut session.precision,
             |session| {
+                let m62_snapshot = session.gameplay_tick.mission_scripts.m62.clone();
+                let m62_bridge =
+                    super::mission_script_tick::m62_setpieces::M62LookupBridge::from_session_and_state(
+                        session,
+                        &m62_snapshot,
+                    );
                 let out = {
                     let scene = session.scene.as_mut().ok_or_else(|| {
                         SessionActorProgramError::SourceUnavailable(
@@ -1365,6 +1393,7 @@ impl MissionLoadSession {
                         mission_counters: &mut session.mission_counters,
                         vehicles: super::game_tick::script_vehicle::borrow_vehicles!(session),
                         actions: borrow_actions!(session),
+                        m62_bridge: Some(std::rc::Rc::clone(&m62_bridge)),
                     };
                     let (world, factory) = loader.content.script_actor_owners();
                     operation(
@@ -1379,6 +1408,7 @@ impl MissionLoadSession {
                         .with_vehicle_sectors(&mut session.vehicle_sectors)
                         .with_actor_factory(factory)
                         .with_inventory_definitions(&session.definition_tables)
+                        .with_m62_bridge(std::rc::Rc::clone(&m62_bridge))
                         .with_session_progress(
                             super::garage::borrow_garage!(session),
                             &session.freeride,
@@ -1386,6 +1416,10 @@ impl MissionLoadSession {
                         ),
                     )
                 };
+                super::mission_script_tick::m62_setpieces::M62LookupBridge::merge_into_state(
+                    &m62_bridge,
+                    &mut session.gameplay_tick.mission_scripts.m62,
+                );
                 session.flush_pending_session_m59_effects();
                 out
             },
@@ -1420,6 +1454,7 @@ impl MissionLoadSession {
                         mission_counters: &mut session.mission_counters,
                         vehicles: super::game_tick::script_vehicle::borrow_vehicles!(session),
                         actions: borrow_actions!(session),
+                        m62_bridge: None,
                     })
             },
         )
@@ -1446,41 +1481,55 @@ impl MissionLoadSession {
         // A recorder event inside tick_gameplay_core already owns this
         // session's PC24 scope. Re-entering would reload a stale status word.
         let mut dispatch = |session: &mut Self| {
-            let scene = session.scene.as_mut().ok_or_else(|| {
-                NamedGlobalProgramError::SourceUnavailable("session Scene unavailable".into())
-            })?;
-            let loader = session.loader.as_mut().unwrap();
-            let mut effects = SessionProgramEffects {
-                objects: super::script_objects::borrow_objects!(session),
-                presentation: presentation::borrow_presentation!(session)
-                    .with_animation_models(&mut loader.anim_models),
-                game: &mut session.game_inline,
-                police: &mut session.police_init,
-                police_arrival: session.incoming_change.as_deref(),
-                ai_police: &mut session.ai_manager.police,
-                indicators: session.indicators.as_mut(),
-                mission_counters: &mut session.mission_counters,
-                vehicles: super::game_tick::script_vehicle::borrow_vehicles!(session),
-                actions: borrow_actions!(session),
-            };
-            let out = loader.content.global_program_run_in_world(
-                name,
-                game,
-                budget,
-                &mut MissionProgramWorldContext::new(
-                    &mut session.arena,
-                    scene,
-                    &mut effects,
-                    diagnostic,
-                    locales,
+            let m62_snapshot = session.gameplay_tick.mission_scripts.m62.clone();
+            let m62_bridge =
+                super::mission_script_tick::m62_setpieces::M62LookupBridge::from_session_and_state(
+                    session,
+                    &m62_snapshot,
+                );
+            let out = {
+                let scene = session.scene.as_mut().ok_or_else(|| {
+                    NamedGlobalProgramError::SourceUnavailable("session Scene unavailable".into())
+                })?;
+                let loader = session.loader.as_mut().unwrap();
+                let mut effects = SessionProgramEffects {
+                    objects: super::script_objects::borrow_objects!(session),
+                    presentation: presentation::borrow_presentation!(session)
+                        .with_animation_models(&mut loader.anim_models),
+                    game: &mut session.game_inline,
+                    police: &mut session.police_init,
+                    police_arrival: session.incoming_change.as_deref(),
+                    ai_police: &mut session.ai_manager.police,
+                    indicators: session.indicators.as_mut(),
+                    mission_counters: &mut session.mission_counters,
+                    vehicles: super::game_tick::script_vehicle::borrow_vehicles!(session),
+                    actions: borrow_actions!(session),
+                    m62_bridge: Some(std::rc::Rc::clone(&m62_bridge)),
+                };
+                loader.content.global_program_run_in_world(
+                    name,
+                    game,
+                    budget,
+                    &mut MissionProgramWorldContext::new(
+                        &mut session.arena,
+                        scene,
+                        &mut effects,
+                        diagnostic,
+                        locales,
+                    )
+                    .with_vehicle_sectors(&mut session.vehicle_sectors)
+                    .with_inventory_definitions(&session.definition_tables)
+                    .with_m62_bridge(std::rc::Rc::clone(&m62_bridge))
+                    .with_session_progress(
+                        super::garage::borrow_garage!(session),
+                        &session.freeride,
+                        &mut session.traffic_ratios,
+                    ),
                 )
-                .with_vehicle_sectors(&mut session.vehicle_sectors)
-                .with_inventory_definitions(&session.definition_tables)
-                .with_session_progress(
-                    super::garage::borrow_garage!(session),
-                    &session.freeride,
-                    &mut session.traffic_ratios,
-                ),
+            };
+            super::mission_script_tick::m62_setpieces::M62LookupBridge::merge_into_state(
+                &m62_bridge,
+                &mut session.gameplay_tick.mission_scripts.m62,
             );
             session.flush_pending_session_m59_effects();
             out
@@ -1513,6 +1562,12 @@ impl MissionLoadSession {
             self,
             |session| &mut session.precision,
             |session| loop {
+                let m62_snapshot = session.gameplay_tick.mission_scripts.m62.clone();
+                let m62_bridge =
+                    super::mission_script_tick::m62_setpieces::M62LookupBridge::from_session_and_state(
+                        session,
+                        &m62_snapshot,
+                    );
                 let result = {
                     let scene = session.scene.as_mut().ok_or_else(|| {
                         MissionGlobalProgramError::SourceUnavailable(
@@ -1532,6 +1587,7 @@ impl MissionLoadSession {
                         mission_counters: &mut session.mission_counters,
                         vehicles: super::game_tick::script_vehicle::borrow_vehicles!(session),
                         actions: borrow_actions!(session),
+                        m62_bridge: Some(std::rc::Rc::clone(&m62_bridge)),
                     };
                     loader.content.process_program_in_world(
                         index,
@@ -1546,6 +1602,7 @@ impl MissionLoadSession {
                         )
                         .with_vehicle_sectors(&mut session.vehicle_sectors)
                         .with_inventory_definitions(&session.definition_tables)
+                        .with_m62_bridge(std::rc::Rc::clone(&m62_bridge))
                         .with_session_progress(
                             super::garage::borrow_garage!(session),
                             &session.freeride,
@@ -1553,6 +1610,10 @@ impl MissionLoadSession {
                         ),
                     )
                 };
+                super::mission_script_tick::m62_setpieces::M62LookupBridge::merge_into_state(
+                    &m62_bridge,
+                    &mut session.gameplay_tick.mission_scripts.m62,
+                );
                 match result {
                     Err(MissionGlobalProgramError::Runtime(
                         crate::original_program::RuntimeError::CarExplosionRequiresSession {

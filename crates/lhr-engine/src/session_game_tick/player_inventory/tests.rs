@@ -243,7 +243,7 @@ fn all_script_chapters_bind_an_empty_hand_before_the_first_input() {
         });
         tested += 1;
     }
-    assert_eq!(tested, 30);
+    assert_eq!(tested, 63);
 }
 
 #[test]

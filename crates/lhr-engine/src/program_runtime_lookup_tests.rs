@@ -684,3 +684,239 @@ fn lookup_runtime_backend_forwards_m59a_queries_to_runtime_lookup_world() {
 
     finish(&mut program, &mut memory);
 }
+
+#[test]
+fn lookup_runtime_backend_forwards_m62a_queries_and_remote_writes_to_runtime_lookup_world() {
+    struct M62aQueryWorld {
+        base: World,
+        duplicated: ActorLifetime,
+        frame_on: bool,
+        plane_destroyed: Option<bool>,
+        wagon_node: Option<i32>,
+        car_water: Option<bool>,
+        human_box: Option<Option<i32>>,
+        ctrl_calls: Vec<(i32, bool)>,
+        is_phone: bool,
+        pumper: i32,
+        car_boxes: Option<i32>,
+        anim_id: Option<i32>,
+        valid_taxi: bool,
+        remote_writes: Vec<(ActorReferenceId, i32, super::super::RemoteRegisterValue)>,
+    }
+
+    impl LookupWorldBackend for M62aQueryWorld {
+        fn diagnostic_default_c_locale(&self) -> bool {
+            self.base.diagnostic_default_c_locale()
+        }
+        fn owner(&self) -> Result<Option<ActorReferenceId>, LookupError> {
+            Ok(Some(self.base.actor.reference()))
+        }
+        fn actor_frame(
+            &self,
+            actor: ActorReferenceId,
+        ) -> Result<Option<FrameReferenceId>, LookupError> {
+            self.base.actor_frame(actor)
+        }
+        fn primary(&self) -> Result<&[Option<ActorReferenceId>], LookupError> {
+            self.base.primary()
+        }
+        fn players(&self) -> Result<[Option<ActorReferenceId>; 2], LookupError> {
+            self.base.players()
+        }
+        fn secondary(&self) -> Result<&[Option<ActorReferenceId>], LookupError> {
+            self.base.secondary()
+        }
+        fn frames(&self) -> Result<&dyn FrameLookupBackend, LookupError> {
+            self.base.frames()
+        }
+        fn scene(&self) -> Result<SceneRoots, LookupError> {
+            self.base.scene()
+        }
+        fn message_beep(&mut self, arg: i32) -> Result<(), LookupError> {
+            self.base.message_beep(arg)
+        }
+    }
+
+    impl RuntimeLookupWorld for M62aQueryWorld {
+        fn frame_is_on(&mut self, _: FrameReferenceId) -> Result<bool, RuntimeError> {
+            Ok(self.frame_on)
+        }
+        fn airplane_is_destroyed(
+            &mut self,
+            _: ActorReferenceId,
+        ) -> Result<Option<bool>, RuntimeError> {
+            Ok(self.plane_destroyed)
+        }
+        fn wagon_last_node(&mut self, _: ActorReferenceId) -> Result<Option<i32>, RuntimeError> {
+            Ok(self.wagon_node)
+        }
+        fn car_in_water(&mut self, _: ActorReferenceId) -> Result<Option<bool>, RuntimeError> {
+            Ok(self.car_water)
+        }
+        fn actor_duplicate(
+            &mut self,
+            _: ActorReferenceId,
+            plain_actor: bool,
+        ) -> Result<Option<ActorReferenceId>, RuntimeError> {
+            assert!(plain_actor);
+            Ok(Some(self.duplicated.reference()))
+        }
+        fn human_have_box(
+            &mut self,
+            _: ActorReferenceId,
+        ) -> Result<Option<Option<i32>>, RuntimeError> {
+            Ok(self.human_box)
+        }
+        fn set_remote_register(
+            &mut self,
+            target: ActorReferenceId,
+            remote_reg: i32,
+            value: super::super::RemoteRegisterValue,
+        ) -> Result<bool, String> {
+            self.remote_writes.push((target, remote_reg, value));
+            Ok(true)
+        }
+        fn ctrl_read(&mut self, control_id: i32, pressed: bool) -> Result<f32, RuntimeError> {
+            self.ctrl_calls.push((control_id, pressed));
+            Ok(if pressed { 1.0 } else { 0.5 })
+        }
+        fn frame_is_telephone(&mut self, _: FrameReferenceId) -> Result<bool, RuntimeError> {
+            Ok(self.is_phone)
+        }
+        fn pumper_can_work(&mut self, pumper_id: u32) -> Result<i32, RuntimeError> {
+            assert_eq!(pumper_id, 4);
+            Ok(self.pumper)
+        }
+        fn car_box_count(
+            &mut self,
+            _: ActorReferenceId,
+            group_id: i32,
+        ) -> Result<Option<i32>, RuntimeError> {
+            assert_eq!(group_id, 2);
+            Ok(self.car_boxes)
+        }
+        fn human_act_anim_id(&mut self, _: ActorReferenceId) -> Result<Option<i32>, RuntimeError> {
+            Ok(self.anim_id)
+        }
+        fn is_valid_taxi_passenger(&mut self) -> Result<bool, RuntimeError> {
+            Ok(self.valid_taxi)
+        }
+        fn runtime_message_beep(
+            &mut self,
+            fields: RuntimeView<'_>,
+            owner: &mut Option<ActorReferenceId>,
+            value: i32,
+        ) -> Result<(), LookupError> {
+            self.base.runtime_message_beep(fields, owner, value)
+        }
+    }
+
+    let mut memory = Memory::default();
+    let base = World::new(b"alpha");
+    let owner = base.actor.reference();
+    let other = base.other_actor.reference();
+    let frame = base.frame.reference();
+    let duplicated = ActorLifetime::for_existing(19);
+    let dup_ref = duplicated.reference();
+    let mut world = M62aQueryWorld {
+        base,
+        duplicated,
+        frame_on: true,
+        plane_destroyed: Some(true),
+        wagon_node: Some(9),
+        car_water: Some(true),
+        human_box: Some(Some(3)),
+        ctrl_calls: Vec::new(),
+        is_phone: true,
+        pumper: 1,
+        car_boxes: Some(5),
+        anim_id: Some(77),
+        valid_taxi: true,
+        remote_writes: Vec::new(),
+    };
+
+    let source = concat!(
+        "commandblock 1\n",
+        "dim_flt 12\n",
+        "let flt[11] = 3.25\n",
+        "frm_ison 0, 0\n",
+        "airplane_isdestroyed 1, 1\n",
+        "wagon_getlastnode 1, 2\n",
+        "car_inwater 1, 3\n",
+        "human_havebox 1, 4\n",
+        "ctrl_read 5, ACTION\n",
+        "ctrl_readex 6, HORN\n",
+        "frameistelephone 0, 7\n",
+        "pumper_canwork 4, 8\n",
+        "poczkurvenychbedencar 1, 9, 2\n",
+        "human_getactanimid 1, 10\n",
+        "isvalidtaxipassenger 11\n",
+        "actor_duplicate 1, 2, 1\n",
+        "set_remote_float 2, 1, 3\n",
+        "set_remote_frame 0, 1, 4\n",
+        "set_remote_actor 2, 1, 5\n",
+        "commandblock 0"
+    );
+    let mut program = compiled_with_owner(source.as_bytes(), &mut memory, Some(owner));
+    {
+        let fields = &mut program.runtime.as_mut().unwrap().fields;
+        fields.actor_count = 3;
+        fields.actors = Some(
+            vec![
+                RuntimeReferenceSlot::Reference(owner),
+                RuntimeReferenceSlot::Reference(other),
+                RuntimeReferenceSlot::Empty,
+            ]
+            .into_boxed_slice(),
+        );
+        fields.frame_count = 1;
+        fields.frames = Some(vec![RuntimeReferenceSlot::Reference(frame)].into_boxed_slice());
+    }
+
+    program
+        .call_owned_process(
+            16,
+            &mut DispatchBudget::new(64).unwrap(),
+            &mut LookupRuntimeBackend::new(&mut memory, &mut world),
+        )
+        .unwrap();
+
+    let fields = &program.runtime().unwrap().fields;
+    assert_eq!(fields.get_actor_reg(2), Some(dup_ref));
+    let floats = fields.floats.as_deref().unwrap();
+    assert_eq!(floats[0], 1.0); // FRM_ISON
+    assert_eq!(floats[1], 1.0); // AIRPLANE_ISDESTROYED
+    assert_eq!(floats[2], 9.0); // WAGON_GETLASTNODE
+    assert_eq!(floats[3], 1.0); // CAR_INWATER
+    assert_eq!(floats[4], 1.0); // HUMAN_HAVEBOX
+    assert_eq!(floats[5], 0.5); // CTRL_READ ACTION
+    assert_eq!(floats[6], 1.0); // CTRL_READEX HORN
+    assert_eq!(floats[7], 1.0); // FRAMEISTELEPHONE
+    assert_eq!(floats[8], 1.0); // PUMPER_CANWORK
+    assert_eq!(floats[9], 5.0); // POCZKURVENYCHBEDENCAR
+    assert_eq!(floats[10], 77.0); // HUMAN_GETACTANIMID
+    assert_eq!(floats[11], 1.0); // ISVALIDTAXIPASSENGER
+    assert_eq!(world.ctrl_calls, vec![(0x0a, false), (0x31, true)]);
+    assert_eq!(
+        world.remote_writes,
+        vec![
+            (
+                other,
+                3,
+                super::super::RemoteRegisterValue::Float(9.0f32.to_bits())
+            ),
+            (
+                other,
+                4,
+                super::super::RemoteRegisterValue::Frame(Some(frame))
+            ),
+            (
+                other,
+                5,
+                super::super::RemoteRegisterValue::Actor(Some(dup_ref))
+            ),
+        ]
+    );
+
+    finish(&mut program, &mut memory);
+}

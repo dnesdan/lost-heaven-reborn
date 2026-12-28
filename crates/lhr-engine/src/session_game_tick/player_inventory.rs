@@ -252,7 +252,7 @@ impl MissionLoadSession {
         if gt.story_race() {
             return true;
         }
-        if gt.autodrom_race.active {
+        if gt.autodrom_race.active || gt.mise14_parnik.active {
             return false;
         }
         if !gt.active_mission_name.is_empty() {

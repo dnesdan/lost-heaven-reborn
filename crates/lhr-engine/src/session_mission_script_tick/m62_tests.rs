@@ -1,0 +1,955 @@
+// Live gameplay integration tests for M62-D:
+// - All 20 `SetpieceOpKind` variants wired into live gameplay
+// - `SetNpcKillEvent` wildcard NPC death event listeners
+// - `RemoteRegisterWrite` + synchronous `set_remote_register` / `get_remote_*`
+// - All 11 M62-A `RuntimeLookupWorld` queries on `MissionLookupWorld`
+// - 20 / 20 Story Chapters native `scene2.bin` VM ownership (63/63 scenes) +
+//   retail intermezzo progression chain (`intermezzo02`, `intermezzo03`,
+//   `intermezzo4`, `fmv intermezzo05`) + `mise14-parnik` native VM default
+// - Zero-leak teardown verified across all 44 `MissionOwnedCounts` fields.
+
+use super::*;
+use crate::actor_world::ActorProgramKind;
+use crate::airplane_actor::{AIRPLANE_ACTOR_TYPE, AIRPLANE_INDF_REFULLING, AIRPLANE_STATE_FLYING};
+use crate::campaign_missions::{
+    is_dedicated_campaign_mission, is_story_intermezzo, next_campaign_scene, script_owns_chapter,
+    CAMPAIGN_CHAPTERS, STORY_INTERMEZZO_LINKS,
+};
+use crate::human_actor::{
+    ACTOR_CAR, HUMAN_PROPERTY_ENERGY, HUMAN_PROPERTY_ENERGY_LEG_R, HUMAN_PROPERTY_SPEED,
+};
+use crate::pumper_actor::PUMPER_STATE_PANIC;
+
+const M62_ACTOR_RAILWAY: u32 = 8;
+const M62_ACTOR_BRIDGE: u32 = 20;
+const M62_ACTOR_AIRPLANE: u32 = AIRPLANE_ACTOR_TYPE as u32;
+const M62_ACTOR_PUMPER: u32 = 25;
+const M62_ACTOR_WAGON: u32 = 30;
+
+fn m62_prepare_human(m: &mut TestMission, actor: ActorReferenceId) {
+    m.world_mut()
+        .state_mut_inner(actor)
+        .unwrap()
+        .set_alive(true);
+    let human = m.world_mut().human_mut(actor).unwrap();
+    human.set_alive(true);
+    human.set_wingman(-1, 0);
+    human.runtime.car_action_time = -1;
+    human
+        .properties
+        .set_component_bits(HUMAN_PROPERTY_SPEED, 1.0f32.to_bits());
+    human
+        .current_properties
+        .set_component_bits(HUMAN_PROPERTY_SPEED, 1.0f32.to_bits());
+    for prop in HUMAN_PROPERTY_ENERGY..=HUMAN_PROPERTY_ENERGY_LEG_R {
+        human
+            .properties
+            .set_component_bits(prop, 100.0f32.to_bits());
+        human
+            .current_properties
+            .set_component_bits(prop, 100.0f32.to_bits());
+    }
+}
+
+fn m62_spawn_named(
+    m: &mut TestMission,
+    actor_type: u32,
+    name: &[u8],
+    pos: [f32; 3],
+    dir: [f32; 3],
+) -> (ActorReferenceId, FrameKey) {
+    let (actor, frame) = spawn_dummy_actor(&mut m.session, m.scene, actor_type, pos, dir);
+    m.session.arena.set_frame_name(frame, Some(name)).unwrap();
+    let primary = m
+        .session
+        .arena
+        .scene_primary_sector(m.scene)
+        .unwrap()
+        .frame();
+    m.session.arena.link_frame(frame, Some(primary), 0).unwrap();
+    m.session.arena.update_frame(frame).unwrap();
+    if matches!(actor_type, ACTOR_ENTITY | ACTOR_PLAYER) {
+        m62_prepare_human(m, actor);
+    } else {
+        m.world_mut()
+            .state_mut_inner(actor)
+            .unwrap()
+            .set_alive(true);
+    }
+    (actor, frame)
+}
+
+fn m62_attach_entity_program(m: &mut TestMission, actor: ActorReferenceId, source: &[u8]) {
+    let (world, memory) = m
+        .session
+        .loader
+        .as_mut()
+        .unwrap()
+        .content
+        .script_actor_owners();
+    world
+        .with_program_dispatch_lease(actor, ActorProgramKind::Entity, |_, program| {
+            program.set_owner(Some(actor)).unwrap();
+            program
+                .set_source_code(Some(source), memory.unwrap())
+                .unwrap();
+        })
+        .unwrap();
+    world
+        .set_actor_act_state(actor, ACTSTATE_ACTIVE, None)
+        .unwrap();
+    m.session.actor_lists.active_actors.push(actor);
+}
+
+fn m62_spawn_child_frame(
+    m: &mut TestMission,
+    parent: FrameKey,
+    name: &[u8],
+    local_pos: [f32; 3],
+) -> FrameKey {
+    let child = m.session.arena.create_dummy_frame().unwrap();
+    m.session.arena.set_frame_name(child, Some(name)).unwrap();
+    m.session.arena.link_frame(child, Some(parent), 0).unwrap();
+    m.session
+        .arena
+        .set_frame_position(child, local_pos)
+        .unwrap();
+    m.session.arena.update_frame(child).unwrap();
+    m.session.arena.scene_add_frame(m.scene, child).unwrap();
+    m.session.arena.release(child).unwrap();
+    child
+}
+
+#[test]
+fn m62d_airplane_start_flight_damage_hud_and_destroyed_query() {
+    let source = concat!(
+        "commandblock 1\n",
+        "dim_act 1\n",
+        "dim_flt 3\n",
+        "findactor 0, \"morello_plane\"\n",
+        "airplane_start 0, 2, 180.0\n",
+        "airplane_start2 0\n",
+        "airplaneshowdamage 0, 1\n",
+        "airplane_isdestroyed 0, 0\n",
+        "commandblock 0\n",
+        "wait 100\n",
+        "commandblock 1\n",
+        "airplane_isdestroyed 0, 1\n",
+        "airplaneshowdamage 0, 0\n",
+        "commandblock 0\n",
+        "end\n",
+    );
+    let mut m = TestMission::open("m62d-airplane", source.as_bytes());
+    m.session.set_permissive_original_data(true);
+    m.world_mut().set_permissive_original_data(true);
+    let (plane, plane_frame) = m62_spawn_named(
+        &mut m,
+        M62_ACTOR_AIRPLANE,
+        b"morello_plane",
+        [0.0, 20.0, 0.0],
+        [0.0, 0.0, 1.0],
+    );
+    let prop_frame = m62_spawn_child_frame(&mut m, plane_frame, b"vrtule_01", [0.0, 0.0, 3.0]);
+
+    m.tick(false);
+    let plane_st = m
+        .session
+        .gameplay_tick
+        .mission_scripts
+        .m62
+        .airplanes
+        .get(&plane.identity())
+        .expect("airplane state created");
+    assert_eq!(plane_st.state, AIRPLANE_STATE_FLYING);
+    assert!(plane_st.show_damage);
+    assert!(!plane_st.destroyed);
+    assert!(m
+        .session
+        .indicators()
+        .unwrap()
+        .is_shown(AIRPLANE_INDF_REFULLING));
+    assert_eq!(m.fields().floats.as_deref().unwrap()[0], 0.0);
+
+    // Advance flight a few ticks -> airplane moves along +Z and propeller spins.
+    for _ in 0..4 {
+        m.tick(false);
+    }
+    let pos_after = m.session.arena.frame_world_position(plane_frame).unwrap();
+    assert!(
+        pos_after[2] > 0.5,
+        "flying airplane must advance forward, got {pos_after:?}"
+    );
+    let prop_angle = m
+        .session
+        .gameplay_tick
+        .mission_scripts
+        .m62
+        .airplanes
+        .get(&plane.identity())
+        .unwrap()
+        .propeller_angle_rad;
+    assert!(prop_angle > 0.0, "propeller must spin while flying");
+    assert!(m.session.arena.frame(prop_frame).is_ok());
+
+    // Destroy both engines -> tick marks airplane destroyed and script reads 1.0.
+    {
+        let st = m
+            .session
+            .gameplay_tick
+            .mission_scripts
+            .m62
+            .airplanes
+            .get_mut(&plane.identity())
+            .unwrap();
+        st.engine_energy_left = 0.0;
+        st.engine_energy_right = 0.0;
+    }
+    for _ in 0..8 {
+        m.tick(false);
+    }
+    assert_eq!(m.fields().floats.as_deref().unwrap()[1], 1.0);
+    assert!(!m
+        .session
+        .indicators()
+        .unwrap()
+        .is_shown(AIRPLANE_INDF_REFULLING));
+
+    m.finish();
+}
+
+#[test]
+fn m62d_wagon_setevent_and_getlastnode_fire_on_node_reach() {
+    let source = concat!(
+        "commandblock 1\n",
+        "dim_act 1\n",
+        "dim_flt 2\n",
+        "findactor 0, \"cisterna\"\n",
+        "wagon_setevent 0, 77\n",
+        "wagon_getlastnode 0, 0\n",
+        "commandblock 0\n",
+        "wait 500\n",
+        "end\n",
+        "event 77\n",
+        "commandblock 1\n",
+        "wagon_getlastnode 0, 1\n",
+        "commandblock 0\n",
+        "end\n",
+    );
+    let fixture = ScriptTestFixture::new("m62d-wagon");
+    fixture.write(
+        "missions/detector_lab/check.bin",
+        &action_tests::script_web(&[(14, [12.0, 0.0, 24.0])], &[]),
+    );
+    let mut m = TestMission::open_in(fixture, source.as_bytes(), None);
+    m.session.set_permissive_original_data(true);
+    m.world_mut().set_permissive_original_data(true);
+    let (wagon, wagon_frame) = m62_spawn_named(
+        &mut m,
+        M62_ACTOR_WAGON,
+        b"cisterna",
+        [100.0, 0.0, 100.0],
+        [0.0, 0.0, 1.0],
+    );
+
+    // First tick registers WAGON_SETEVENT while wagon is far from node 14 -> last_node == -1.
+    m.tick(false);
+    assert_eq!(m.fields().floats.as_deref().unwrap()[0], -1.0);
+    let w = m
+        .session
+        .gameplay_tick
+        .mission_scripts
+        .m62
+        .wagons
+        .get(&wagon.identity())
+        .expect("wagon tracked");
+    assert_eq!(w.event_id, 77);
+    assert!(!w.event_fired);
+
+    // Move wagon onto web node 14 -> tick 2 detects node 14 and fires event 77;
+    // ticks 3-4 step past the `event 77` header and run its handler block.
+    m.session
+        .arena
+        .set_frame_position(wagon_frame, [12.0, 0.0, 24.0])
+        .unwrap();
+    m.session.arena.update_frame(wagon_frame).unwrap();
+    m.tick(false);
+    m.tick(false);
+    m.tick(false);
+    assert!(
+        m.session
+            .gameplay_tick
+            .mission_scripts
+            .m62
+            .wagons
+            .get(&wagon.identity())
+            .unwrap()
+            .event_fired
+    );
+    assert_eq!(m.fields().floats.as_deref().unwrap()[1], 14.0);
+
+    m.finish();
+}
+
+#[test]
+fn m62d_entity_use_and_exit_railway_board_and_restore_cleanly() {
+    let mut m = TestMission::open("m62d-railway", b"end\n");
+    let (tram, tram_frame) = m62_spawn_named(
+        &mut m,
+        M62_ACTOR_RAILWAY,
+        b"tram_01",
+        [5.0, 0.0, 5.0],
+        [0.0, 0.0, 1.0],
+    );
+    let (npc, npc_frame) = m62_spawn_named(
+        &mut m,
+        ACTOR_ENTITY,
+        b"commuter",
+        [6.0, 0.0, 5.0],
+        [0.0, 0.0, 1.0],
+    );
+    m62_attach_entity_program(
+        &mut m,
+        npc,
+        b"enemy_use_railway 25.0\nwait 40\nenemy_exit_railway\nend\n",
+    );
+
+    m.tick(false);
+    assert!(m
+        .session
+        .gameplay_tick
+        .mission_scripts
+        .m62
+        .railway_riders
+        .contains_key(&npc.identity()));
+    assert_eq!(m.world().human(npc).unwrap().car(), Some(tram));
+    assert_eq!(
+        m.session.arena.links(npc_frame).unwrap().parent,
+        Some(tram_frame)
+    );
+
+    // Wait past 40 ms so entity disembarks cleanly.
+    for _ in 0..4 {
+        m.tick(false);
+    }
+    assert!(!m
+        .session
+        .gameplay_tick
+        .mission_scripts
+        .m62
+        .railway_riders
+        .contains_key(&npc.identity()));
+    assert_eq!(m.world().human(npc).unwrap().car(), None);
+    assert_ne!(
+        m.session.arena.links(npc_frame).unwrap().parent,
+        Some(tram_frame)
+    );
+
+    m.finish();
+}
+
+#[test]
+fn m62d_entity_box_goto_take_put_human_havebox_and_car_box_count() {
+    let source = concat!(
+        "commandblock 1\n",
+        "dim_act 2\n",
+        "dim_flt 5\n",
+        "findactor 0, \"loader_npc\"\n",
+        "findactor 1, \"cargo_truck\"\n",
+        "commandblock 0\n",
+        "wait 10\n",
+        "commandblock 1\n",
+        "human_havebox 0, 0\n",
+        "human_havebox 0, 1, 2\n",
+        "commandblock 0\n",
+        "wait 80\n",
+        "commandblock 1\n",
+        "human_havebox 0, 3\n",
+        "poczkurvenychbedencar 1, 4, 3\n",
+        "commandblock 0\n",
+        "end\n",
+    );
+    let mut m = TestMission::open("m62d-boxes", source.as_bytes());
+    let (truck, _truck_frame) = m62_spawn_named(
+        &mut m,
+        ACTOR_CAR,
+        b"cargo_truck",
+        [4.0, 0.0, 4.0],
+        [0.0, 0.0, 1.0],
+    );
+    let (npc, _npc_frame) = m62_spawn_named(
+        &mut m,
+        ACTOR_ENTITY,
+        b"loader_npc",
+        [2.0, 0.0, 4.0],
+        [1.0, 0.0, 0.0],
+    );
+
+    m62_attach_entity_program(
+        &mut m,
+        npc,
+        b"commandblock 1\nenemy_box_goto 3\nenemy_box_take 3\ncommandblock 0\nwait 50\ncommandblock 1\nenemy_box_put\ncommandblock 0\nend\n",
+    );
+
+    // Tick 1: NPC runs enemy_box_goto + enemy_box_take (carrying group 3).
+    m.tick(false);
+    assert_eq!(
+        m.session
+            .gameplay_tick
+            .mission_scripts
+            .m62
+            .entity_carried_boxes
+            .get(&npc.identity()),
+        Some(&Some(3))
+    );
+
+    // Tick 2-3: Detector reads HUMAN_HAVEBOX while NPC carries crate 3.
+    m.tick(false);
+    m.tick(false);
+    let flts = m.fields().floats.as_deref().unwrap();
+    assert_eq!(flts[0], 1.0, "2-arg HUMAN_HAVEBOX must report carrying");
+    assert_eq!(flts[1], 3.0, "3-arg HUMAN_HAVEBOX must report group id 3");
+
+    // Subsequent ticks: NPC runs ENEMY_BOX_PUT into cargo_truck -> detector reads 0 carried and 1 crate on truck!
+    for _ in 0..8 {
+        m.tick(false);
+    }
+    let flts = m.fields().floats.as_deref().unwrap();
+    assert_eq!(flts[3], 0.0, "after ENEMY_BOX_PUT human must carry no box");
+    assert_eq!(
+        flts[4], 1.0,
+        "POCZKURVENYCHBEDENCAR must report 1 crate loaded on truck"
+    );
+    assert_eq!(
+        m.session
+            .gameplay_tick
+            .mission_scripts
+            .m62
+            .car_box_counts
+            .get(&(truck.identity(), 3)),
+        Some(&1)
+    );
+
+    m.finish();
+}
+
+#[test]
+fn m62d_car_door_open_spec_coll_model_to_car_and_human_enter_truck() {
+    let source = concat!(
+        "commandblock 1\n",
+        "dim_act 2\n",
+        "dim_frm 1\n",
+        "findactor 0, \"truck_01\"\n",
+        "findactor 1, \"sam_npc\"\n",
+        "findframe 0, \"cargo_prop\"\n",
+        "car_setdooropen 0, 1, 100.0\n",
+        "car_setspeccoll 0, 1\n",
+        "setmodeltocar 0\n",
+        "human_entertotruck 1, 0, 1\n",
+        "commandblock 0\n",
+        "wait 40\n",
+        "commandblock 1\n",
+        "human_entertotruck 1, 0, 0\n",
+        "commandblock 0\n",
+        "end\n",
+    );
+    let mut m = TestMission::open("m62d-car-truck", source.as_bytes());
+    let (truck, truck_frame) = m62_spawn_named(
+        &mut m,
+        ACTOR_CAR,
+        b"truck_01",
+        [10.0, 0.0, 10.0],
+        [0.0, 0.0, 1.0],
+    );
+    let door_frame = m62_spawn_child_frame(&mut m, truck_frame, b"DOOR1_R", [0.8, 0.5, 0.0]);
+    let orig_door_rot = m.session.arena.graph.frame_rotation(door_frame).unwrap();
+    let (sam, sam_frame) = m62_spawn_named(
+        &mut m,
+        ACTOR_ENTITY,
+        b"sam_npc",
+        [11.0, 0.0, 10.0],
+        [0.0, 0.0, 1.0],
+    );
+    let primary = m
+        .session
+        .arena
+        .scene_primary_sector(m.scene)
+        .unwrap()
+        .frame();
+    let prop_frame = m62_spawn_child_frame(&mut m, primary, b"cargo_prop", [10.0, 1.0, 9.5]);
+
+    m.tick(false);
+    let m62 = &m.session.gameplay_tick.mission_scripts.m62;
+    assert_eq!(m62.car_door_open.get(&(truck.identity(), 1)), Some(&1.0));
+    assert_eq!(m62.car_spec_colls.get(&truck.identity()), Some(&true));
+    assert!(m.world().car(truck).unwrap().special_dynamic_colls());
+    assert_ne!(
+        m.session.arena.graph.frame_rotation(door_frame).unwrap(),
+        orig_door_rot,
+        "door frame must rotate when CAR_SETDOOROPEN opens it"
+    );
+    assert_eq!(
+        m.session.arena.links(prop_frame).unwrap().parent,
+        Some(truck_frame),
+        "SETMODELTOCAR must bind prop frame to nearest car"
+    );
+    assert!(m62.truck_riders.contains_key(&sam.identity()));
+    assert_eq!(
+        m.session.arena.links(sam_frame).unwrap().parent,
+        Some(truck_frame)
+    );
+    assert_eq!(m.world().human(sam).unwrap().car(), Some(truck));
+
+    // Wait past 40 ms -> human dismounts from truck cargo bed.
+    for _ in 0..4 {
+        m.tick(false);
+    }
+    assert!(!m
+        .session
+        .gameplay_tick
+        .mission_scripts
+        .m62
+        .truck_riders
+        .contains_key(&sam.identity()));
+    assert_eq!(m.world().human(sam).unwrap().car(), None);
+
+    m.finish();
+}
+
+#[test]
+fn m62d_camera_swing_player_wfall_event_and_bridge_shutdown() {
+    let source = concat!(
+        "commandblock 1\n",
+        "dim_act 2\n",
+        "dim_frm 1\n",
+        "dim_flt 2\n",
+        "findactor 0, \"drawbridge\"\n",
+        "findactor 1, \"device\"\n",
+        "findframe 0, \"device\"\n",
+        "camera_setswing 1, 50.0, 0\n",
+        "setplayerwfallevent 1, 55\n",
+        "bridge_shutdown 0, 1\n",
+        "commandblock 0\n",
+        "wait 200\n",
+        "commandblock 1\n",
+        "camera_setswing 0, 0.0, 0\n",
+        "commandblock 0\n",
+        "end\n",
+        "event 55\n",
+        "commandblock 1\n",
+        "let flt[0] = 1\n",
+        "commandblock 0\n",
+        "end\n",
+    );
+    let mut m = TestMission::open("m62d-swing-bridge", source.as_bytes());
+    let (bridge, _bridge_frame) = m62_spawn_named(
+        &mut m,
+        M62_ACTOR_BRIDGE,
+        b"drawbridge",
+        [30.0, 0.0, 30.0],
+        [0.0, 0.0, 1.0],
+    );
+
+    m.tick(false);
+    let swing = m.session.gameplay_tick.mission_scripts.m62.camera_swing;
+    assert!(swing.enabled);
+    assert!((swing.amplitude - 0.5).abs() < 1e-4);
+    assert!(swing.phase_rad > 0.0, "camera swing phase must advance");
+    assert_eq!(
+        m.session
+            .gameplay_tick
+            .mission_scripts
+            .m62
+            .shutdown_bridges
+            .get(&bridge.identity()),
+        Some(&true)
+    );
+    assert_eq!(
+        m.session
+            .gameplay_tick
+            .mission_scripts
+            .m62
+            .player_wfall_event,
+        Some((m.detector, 55))
+    );
+
+    // Simulate player falling below water plane -> fires SETPLAYERWFALLEVENT (55) cleanly!
+    m.session.gameplay_tick.detected_water_plane_y = Some(5.0);
+    m.session
+        .arena
+        .set_frame_position(m.player_frame, [0.0, 0.0, 0.0])
+        .unwrap();
+    m.session.arena.update_frame(m.player_frame).unwrap();
+    m.tick(false);
+    m.tick(false);
+    assert_eq!(
+        m.session
+            .gameplay_tick
+            .mission_scripts
+            .m62
+            .player_wfall_fired_count,
+        1
+    );
+    assert_eq!(m.fields().floats.as_deref().unwrap()[0], 1.0);
+
+    m.finish();
+}
+
+#[test]
+fn m62d_actor_duplicate_delete_npc_kill_event_and_m7_stop_police() {
+    let source = concat!(
+        "commandblock 1\n",
+        "dim_act 4\n",
+        "dim_flt 2\n",
+        "findactor 0, \"target_car\"\n",
+        "findactor 1, \"device\"\n",
+        "actor_duplicate 0, 2, 0\n",
+        "actor_delete 2\n",
+        "setnpckillevent 1, 88, \"guard_*\"\n",
+        "m7_zastavzkurvenepolise\n",
+        "commandblock 0\n",
+        "wait 500\n",
+        "end\n",
+        "event 88\n",
+        "commandblock 1\n",
+        "let flt[0] = 42\n",
+        "commandblock 0\n",
+        "end\n",
+    );
+    let mut m = TestMission::open("m62d-dup-del-kill", source.as_bytes());
+    let (car, _car_frame) = m62_spawn_named(
+        &mut m,
+        ACTOR_CAR,
+        b"target_car",
+        [10.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+    );
+    let (car_dup, car_dup_frame) = m62_spawn_named(
+        &mut m,
+        ACTOR_CAR,
+        b"target_carD",
+        [15.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+    );
+    let (guard, _guard_frame) = m62_spawn_named(
+        &mut m,
+        ACTOR_ENTITY,
+        b"guard_south",
+        [4.0, 0.0, 4.0],
+        [0.0, 0.0, 1.0],
+    );
+
+    m.tick(false);
+    // ACTOR_DUPLICATE resolved target_carD, then ACTOR_DELETE hid & deactivated it.
+    assert_eq!(m.fields().get_actor_reg(2), Some(car_dup));
+    assert!(m
+        .session
+        .gameplay_tick
+        .mission_scripts
+        .m62
+        .duplicated_actors
+        .iter()
+        .any(|&(src, dst, _)| src == car && dst == car_dup));
+    assert!(m
+        .session
+        .gameplay_tick
+        .mission_scripts
+        .m62
+        .deleted_actors
+        .contains(&car_dup.identity()));
+    assert!(!m.session.arena.graph.frame_is_on(car_dup_frame).unwrap());
+    assert!(m.world().actor_dead(car_dup).unwrap());
+
+    // M7_ZASTAVZKURVENEPOLISE disables motorized police immediately.
+    assert!(
+        m.session
+            .gameplay_tick
+            .mission_scripts
+            .m62
+            .m7_police_stopped
+    );
+    assert!(!m.session.police_enabled());
+
+    // Killing guard_south triggers SETNPCKILLEVENT ("guard_*" -> event 88).
+    let mut scripts = std::mem::take(&mut m.session.gameplay_tick.mission_scripts);
+    let mut report = MissionScriptTickReport::default();
+    m.session
+        .finish_human_death(&mut scripts, &mut report, guard)
+        .unwrap();
+    m.session.gameplay_tick.mission_scripts = scripts;
+    m.tick(false);
+    m.tick(false);
+    assert_eq!(m.fields().floats.as_deref().unwrap()[0], 42.0);
+    assert!(m
+        .session
+        .gameplay_tick
+        .mission_scripts
+        .m62
+        .fired_npc_kill_events
+        .iter()
+        .any(|&(listener, ev, victim)| listener == m.detector && ev == 88 && victim == guard));
+
+    m.finish();
+}
+
+#[test]
+fn m62d_remote_register_set_and_get_float_frame_actor() {
+    let source = concat!(
+        "wait 10\n",
+        "commandblock 1\n",
+        "dim_act 3\n",
+        "dim_frm 2\n",
+        "dim_flt 3\n",
+        "findactor 0, \"peer_entity\"\n",
+        "findactor 1, \"device\"\n",
+        "findframe 0, \"device\"\n",
+        "let flt[0] = 33.5\n",
+        "set_remote_float 0, 0, 0\n",
+        "set_remote_frame 0, 0, 0\n",
+        "set_remote_actor 1, 0, 0\n",
+        "get_remote_float 1, 0, 0\n",
+        "get_remote_frame 1, 0, 0\n",
+        "get_remote_actor 2, 0, 0\n",
+        "commandblock 0\n",
+        "end\n",
+    );
+    let mut m = TestMission::open("m62d-remote-regs", source.as_bytes());
+    let (peer, _peer_frame) = m62_spawn_named(
+        &mut m,
+        ACTOR_ENTITY,
+        b"peer_entity",
+        [3.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+    );
+    // Peer allocates 1 float, 1 frame, 1 actor register on tick 1 and parks on wait.
+    m62_attach_entity_program(
+        &mut m,
+        peer,
+        b"commandblock 1\ndim_flt 1\ndim_frm 1\ndim_act 1\ncommandblock 0\nwait 1000\nend\n",
+    );
+
+    // Tick 1: peer allocates its register banks while detector waits 10ms.
+    // Tick 2: detector wakes and runs SET_REMOTE_* + GET_REMOTE_* synchronously!
+    m.tick(false);
+    m.tick(false);
+
+    let device_frame_ref = m.session.arena.lookup_reference(m.frame);
+    let peer_fields = &m
+        .world()
+        .entity(peer)
+        .unwrap()
+        .program()
+        .unwrap()
+        .runtime()
+        .unwrap()
+        .fields;
+    assert_eq!(peer_fields.floats.as_deref().unwrap()[0], 33.5);
+    assert_eq!(peer_fields.get_frame_reg(0), Some(device_frame_ref));
+    assert_eq!(peer_fields.get_actor_reg(0), Some(m.detector));
+
+    // Detector read back the exact values written to peer!
+    assert_eq!(m.fields().floats.as_deref().unwrap()[1], 33.5);
+    assert_eq!(m.fields().get_frame_reg(1), Some(device_frame_ref));
+    assert_eq!(m.fields().get_actor_reg(2), Some(m.detector));
+
+    m.finish();
+}
+
+#[test]
+fn m62d_tutorial_freeride_extreme_opcodes_ctrl_taxi_pumper_water_phone_cache() {
+    let source = concat!(
+        "commandblock 1\n",
+        "dim_act 2\n",
+        "dim_frm 2\n",
+        "dim_flt 12\n",
+        "findactor 0, \"wet_car\"\n",
+        "findactor 1, \"dry_car\"\n",
+        "findframe 0, \"telbudka_01\"\n",
+        "findframe 1, \"device\"\n",
+        "car_inwater 0, 0\n",
+        "car_inwater 1, 1\n",
+        "frameistelephone 0, 2\n",
+        "frameistelephone 1, 3\n",
+        "pumper_canwork 7, 4\n",
+        "pumper_canwork 8, 5\n",
+        "pumper_canwork 99, 6\n",
+        "taxidriver_enable 0\n",
+        "isvalidtaxipassenger 7\n",
+        "taxidriver_enable 1\n",
+        "isvalidtaxipassenger 8\n",
+        "citycaching_tick\n",
+        "ctrl_read 9, FIRE\n",
+        "ctrl_readex 10, FIRE\n",
+        "commandblock 0\n",
+        "ctrl_readex 11, FIRE\n",
+        "end\n",
+    );
+    let mut m = TestMission::open("m62d-freeride-extreme", source.as_bytes());
+    m.session.gameplay_tick.detected_water_plane_y = Some(2.0);
+
+    let (_wet_car, _) = m62_spawn_named(
+        &mut m,
+        ACTOR_CAR,
+        b"wet_car",
+        [0.0, 0.5, 10.0],
+        [0.0, 0.0, 1.0],
+    );
+    let (_dry_car, _) = m62_spawn_named(
+        &mut m,
+        ACTOR_CAR,
+        b"dry_car",
+        [0.0, 5.0, 10.0],
+        [0.0, 0.0, 1.0],
+    );
+    let primary = m
+        .session
+        .arena
+        .scene_primary_sector(m.scene)
+        .unwrap()
+        .frame();
+    let _phone_frame = m62_spawn_child_frame(&mut m, primary, b"telbudka_01", [5.0, 0.0, 5.0]);
+
+    // Spawn 2 pumpers: id 7 available, id 8 panicked; plus 1 taxi passenger NPC.
+    let (pumper_ok, _) = m62_spawn_named(
+        &mut m,
+        M62_ACTOR_PUMPER,
+        b"pumper_7",
+        [20.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+    );
+    m.world_mut().pumper_mut(pumper_ok).unwrap().id = 7;
+
+    let (pumper_panic, _) = m62_spawn_named(
+        &mut m,
+        M62_ACTOR_PUMPER,
+        b"pumper_8",
+        [22.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+    );
+    {
+        let p = m.world_mut().pumper_mut(pumper_panic).unwrap();
+        p.id = 8;
+        p.state = PUMPER_STATE_PANIC;
+    }
+
+    let (_passenger, _) = m62_spawn_named(
+        &mut m,
+        ACTOR_ENTITY,
+        b"taxi_fare",
+        [3.0, 0.0, 3.0],
+        [0.0, 0.0, 1.0],
+    );
+
+    // Tick 1: press FIRE (rising edge -> CTRL_READ == 1.0, CTRL_READEX == 1.0).
+    let fire_held = GameplayInputState {
+        fire_weapon: true,
+        ..Default::default()
+    };
+    let r1 = m.session.tick_gameplay(16, &fire_held).unwrap();
+    assert_eq!(r1.mission_scripts.total_isolated_actors, 0);
+
+    // Tick 2: hold FIRE again (no rising edge -> CTRL_READEX == 0.0).
+    let r2 = m.session.tick_gameplay(16, &fire_held).unwrap();
+    assert_eq!(r2.mission_scripts.total_isolated_actors, 0);
+
+    let flts = m.fields().floats.as_deref().unwrap();
+    assert_eq!(flts[0], 1.0, "wet_car below water plane must be in water");
+    assert_eq!(flts[1], 0.0, "dry_car above water plane must be dry");
+    assert_eq!(flts[2], 1.0, "telbudka_01 must be detected as telephone");
+    assert_eq!(flts[3], 0.0, "device frame is not a telephone");
+    assert_eq!(flts[4], 1.0, "pumper 7 is available");
+    assert_eq!(flts[5], 0.0, "pumper 8 is panicked");
+    assert_eq!(flts[6], -1.0, "pumper 99 is missing");
+    assert_eq!(flts[7], 0.0, "taxi passenger invalid while mode disabled");
+    assert_eq!(
+        flts[8], 1.0,
+        "taxi passenger valid once taxidriver_enable 1"
+    );
+    assert_eq!(flts[9], 1.0, "CTRL_READ FIRE held");
+    assert_eq!(flts[10], 1.0, "CTRL_READEX FIRE rising edge on tick 1");
+    assert_eq!(flts[11], 0.0, "CTRL_READEX FIRE held on tick 2 must be 0");
+    assert!(
+        m.session
+            .gameplay_tick
+            .mission_scripts
+            .m62
+            .taxi_driver_enabled
+    );
+    assert_eq!(
+        m.session
+            .gameplay_tick
+            .mission_scripts
+            .m62
+            .city_caching_ticks,
+        1
+    );
+    assert_eq!(
+        m.session
+            .gameplay_tick
+            .mission_scripts
+            .m62
+            .pending_city_caching_steps,
+        0,
+        "CITYCACHING_TICK must drain cleanly outside PC24 scope"
+    );
+
+    m.finish();
+}
+
+#[test]
+fn m62d_all_twenty_story_chapters_native_vm_and_intermezzo_chain() {
+    let mut story_chapters = std::collections::BTreeSet::new();
+    let mut story_scene_count = 0usize;
+    for desc in CAMPAIGN_CHAPTERS {
+        if (1..=20).contains(&desc.chapter_number) {
+            story_chapters.insert(desc.chapter_number);
+            story_scene_count += 1;
+            assert!(
+                script_owns_chapter(desc.scene_id),
+                "story scene {} (Ch {}) must be native VM owned",
+                desc.scene_id,
+                desc.chapter_number
+            );
+            assert!(is_dedicated_campaign_mission(desc.scene_id));
+        } else {
+            assert!(
+                matches!(desc.chapter_number, 0 | 99),
+                "only TUTORIAL (0) and EXTREME (99) remain host fallbacks"
+            );
+            assert!(!script_owns_chapter(desc.scene_id));
+            assert!(!is_dedicated_campaign_mission(desc.scene_id));
+        }
+    }
+    assert_eq!(story_chapters.len(), 20, "all 20/20 story chapters native");
+    assert_eq!(story_scene_count, 63, "all 63/63 story scenes native");
+
+    // Verify authentic retail intermezzo progression chain between chapters.
+    assert_eq!(STORY_INTERMEZZO_LINKS.len(), 4);
+    assert_eq!(next_campaign_scene("mise06-oslava"), Some("intermezzo02"));
+    assert_eq!(next_campaign_scene("intermezzo02"), Some("MISE07-SALIERY"));
+    assert_eq!(next_campaign_scene("MISE10-LETISTE"), Some("intermezzo03"));
+    assert_eq!(next_campaign_scene("intermezzo03"), Some("MISE11-SALIERY"));
+    assert_eq!(next_campaign_scene("mise14-parnik"), Some("intermezzo4"));
+    assert_eq!(next_campaign_scene("intermezzo4"), Some("mise15-saliery"));
+    assert_eq!(
+        next_campaign_scene("mise18-pristav"),
+        Some("fmv intermezzo05")
+    );
+    assert_eq!(
+        next_campaign_scene("fmv intermezzo05"),
+        Some("MISE19-PAULI")
+    );
+    for &(intermezzo, _) in STORY_INTERMEZZO_LINKS {
+        assert!(is_story_intermezzo(intermezzo));
+    }
+
+    // Verify `mise14-parnik` defaults to native VM ownership and only activates
+    // `Mise14ParnikState` when explicitly invoked via `enable_synthetic_parnik_mission`.
+    let mut m = TestMission::open("m62d-parnik-native", b"end\n");
+    m.session
+        .enable_mise01_mission("mise14-parnik", [0.0; 3], 0.0);
+    assert!(!m.session.gameplay_tick.mise14_parnik.active);
+    assert!(!m.session.gameplay_tick.campaign_chapter.active);
+    m.session.enable_synthetic_parnik_mission([0.0; 3], 0.0);
+    assert!(m.session.gameplay_tick.mise14_parnik.active);
+    m.finish();
+}

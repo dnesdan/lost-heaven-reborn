@@ -951,6 +951,7 @@ impl MissionLoadSession {
         self.tick_script_drives(state, report, dt_ms);
         self.tick_officer_arrests(state, report, dt_ms);
         self.tick_m59_script_orders(state, dt_ms);
+        self.tick_m62_setpieces(state, dt_ms);
         self.prune_script_followers();
         let Ok(world) = self.action_world() else {
             return;

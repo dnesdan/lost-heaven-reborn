@@ -164,13 +164,15 @@ impl RemainingParameterSlot {
             .as_mut()
             .ok_or(RemainingDecodeError::NullAllocation)?;
         for i in 0..params.count {
-            let s = params.offsets[i].unwrap();
+            let source_index = if opcode == 222 && i == 2 { 1 } else { i };
+            let s = params.offsets[source_index].unwrap();
             let l = c_length(&source[s..]).map_err(RemainingDecodeError::Parser)?;
             let token = &source[s..s + l];
             let v = match (opcode, i) {
                 (86, 2) => i32::from(token.eq_ignore_ascii_case(b"LEFT")),
                 (86, 3) => i32::from(token.eq_ignore_ascii_case(b"DONT_MOVE")),
                 (116, 2) => find_near_actor_type(token),
+                (297 | 298, 1) => ctrl_read_type(token),
                 _ => backend
                     .convert_remaining(i, token, p)
                     .map_err(|e| RemainingDecodeError::Conversion { index: i, error: e })?,
@@ -187,9 +189,11 @@ impl RemainingParameterSlot {
                     p.values[2..words].fill(Some(0));
                 }
                 // EMITPARTICLE publishes -1 before an explicit conversion.
-                // POLICEMANAGER_FORCEARREST writes zero only for an omitted
-                // alert (mafia-re 2a0d9f5 game/mission/C_program.cpp:1293-1306).
-                if let Some(default) = third_default.filter(|_| opcode != 139 || params.count == 2)
+                // POLICEMANAGER_FORCEARREST (139) and HUMAN_HAVEBOX (222) write
+                // their defaults only for an omitted third argument
+                // (mafia-re 2a0d9f5 game/mission/C_program.cpp:1040-1052,1293-1306).
+                if let Some(default) =
+                    third_default.filter(|_| !matches!(opcode, 139 | 222) || params.count == 2)
                 {
                     p.values[2] = Some(default);
                 }
@@ -217,15 +221,87 @@ fn optional_second_default(opcode: u32) -> Option<i32> {
 }
 
 /// Selectors whose DecodeParams arm admits exactly this many words:
-/// HUMAN_CANADDWEAPON, HUMAN_ISWEAPON, HUMAN_FORCE_SETTOCAR, FINDNEARACTOR,
-/// WINGMAN_SETINDICATOR, GETANGLEACTORTOACTOR, GET_REMOTE_FLOAT,
-/// ISPOINTINAREA, CAR_DISABLE_UO
-/// (mafia-re 2a0d9f5 game/mission/C_program.cpp:1251-1270,1307-1325).
+/// - 2 words: CTRL_READ (297), CTRL_READEX (298) (`C_program.cpp:1232-1250`).
+/// - 3 words: HUMAN_CANADDWEAPON (60), HUMAN_ISWEAPON (62),
+///   HUMAN_FORCE_SETTOCAR (106), FINDNEARACTOR (116), WINGMAN_SETINDICATOR (122),
+///   GETANGLEACTORTOACTOR (212), ACTOR_DUPLICATE (219), GET_REMOTE_FLOAT (227),
+///   GET_REMOTE_FRAME (228), GET_REMOTE_ACTOR (229), SET_REMOTE_FLOAT (230),
+///   SET_REMOTE_FRAME (231), SET_REMOTE_ACTOR (232), ISPOINTINAREA (323),
+///   HUMAN_ENTERTOTRUCK (338), CAR_DISABLE_UO (387), POCZKURVENYCHBEDENCAR (390)
+///   (mafia-re 2a0d9f5 game/mission/C_program.cpp:1251-1270,1307-1325).
 fn exact_word_count(opcode: u32) -> Option<usize> {
     match opcode {
-        60 | 62 | 106 | 116 | 122 | 212 | 227 | 323 | 387 => Some(3),
+        297 | 298 => Some(2),
+        60 | 62 | 106 | 116 | 122 | 212 | 219 | 227 | 228 | 229 | 230 | 231 | 232 | 323 | 338
+        | 387 | 390 => Some(3),
         _ => None,
     }
+}
+
+/// Exact `_ctrls_type_` table for `CMD_CTRL_READ` (297) and `CMD_CTRL_READEX` (298)
+/// (mafia-re `game/mission/C_program.cpp:643-693,1232-1250`,
+/// `game/ui/g_loadsave.h:14-50`). The trailing three zero-initialized slots in
+/// `_ctrls_type_[50]` match `""` with `0`; unknown non-empty names decode to `-1`.
+pub const CTRL_READ_TYPES: [(&[u8], i32); 47] = [
+    (b"UP", 0x00),
+    (b"UP1", 0x01),
+    (b"DOWN", 0x02),
+    (b"DOWN1", 0x03),
+    (b"LEFT", 0x04),
+    (b"LEFT1", 0x05),
+    (b"RIGHT", 0x06),
+    (b"RIGHT1", 0x07),
+    (b"RUN", 0x08),
+    (b"RUN1", 0x09),
+    (b"ACTION", 0x0a),
+    (b"ACTION1", 0x0b),
+    (b"FIRE", 0x0c),
+    (b"FIRE1", 0x0d),
+    (b"CROUCH", 0x0e),
+    (b"CROUCH1", 0x0f),
+    (b"JUMP", 0x10),
+    (b"JUMP1", 0x11),
+    (b"DRVUP", 0x00),
+    (b"DRVUP1", 0x01),
+    (b"DRVDOWN", 0x02),
+    (b"DRVDOWN1", 0x03),
+    (b"DRVLEFT", 0x04),
+    (b"DRVLEFT1", 0x05),
+    (b"DRVRIGHT", 0x06),
+    (b"DRVRIGHT1", 0x07),
+    (b"HANDBRAKE", 0x29),
+    (b"HANDBRAKE1", 0x2a),
+    (b"MOTORSWITCH", 0x39),
+    (b"GEARUP", 0x2d),
+    (b"GEARUP1", 0x2e),
+    (b"GEARDOWN", 0x2f),
+    (b"GEARDOWN1", 0x30),
+    (b"HORN", 0x31),
+    (b"HORN1", 0x32),
+    (b"CLUTCH", 0x37),
+    (b"CLUTCH1", 0x38),
+    (b"INVENTORY", 0x18),
+    (b"HOLSTER", 0x19),
+    (b"WEAPONDROP", 0x1a),
+    (b"RUNSWITCH", 0x1b),
+    (b"RELOAD", 0x1c),
+    (b"SNIPERMODE", 0x1d),
+    (b"OBJECTIVES", 0x1e),
+    (b"MAP", 0x1f),
+    (b"SPEEDLIMIT", 0x2b),
+    (b"SPEEDLIMIT1", 0x2c),
+];
+
+pub fn ctrl_read_type(token: &[u8]) -> i32 {
+    if token.is_empty() {
+        return 0;
+    }
+    for &(name, value) in &CTRL_READ_TYPES {
+        if token.eq_ignore_ascii_case(name) {
+            return value;
+        }
+    }
+    -1
 }
 
 /// Exact `_actor_type_` table for `CMD_FINDNEARACTOR` (116)
@@ -261,17 +337,16 @@ pub fn find_near_actor_type(token: &[u8]) -> i32 {
 
 fn optional_third_default(opcode: u32) -> Option<i32> {
     match opcode {
-        113 => Some(-1),
+        113 | 222 => Some(-1),
         139 => Some(0),
         _ => None,
     }
 }
 
-pub const REMAINING_OPCODE_IDS: [u32; 62] = [
-    5, 29, 32, 53, 54, 60, 62, 82, 83, 86, 87, 88, 90, 106, 113, 116, 122, 126, 129, 130, 139, 141,
-    142, 171, 199, 208, 212, 219, 222, 227, 228, 229, 230, 231, 232, 234, 237, 263, 273, 274, 275,
-    282, 283, 284, 289, 291, 297, 298, 305, 320, 322, 323, 338, 342, 345, 349, 356, 373, 385, 387,
-    390, 395,
+pub const REMAINING_OPCODE_IDS: [u32; 58] = [
+    5, 29, 32, 60, 62, 82, 83, 86, 87, 88, 90, 106, 113, 116, 122, 126, 129, 130, 139, 142, 171,
+    199, 208, 212, 219, 222, 227, 228, 229, 230, 231, 232, 234, 237, 263, 273, 274, 275, 282, 283,
+    284, 289, 291, 297, 298, 305, 320, 322, 323, 338, 345, 349, 356, 373, 385, 387, 390, 395,
 ];
 
 pub fn supports_remaining_opcode(opcode: u32) -> bool {
@@ -321,10 +396,123 @@ mod tests {
             slot.decode(57, &mut buf, &mut AsciiRemainingParameterBackend),
             Err(RemainingDecodeError::UnsupportedOpcode(57))
         );
-        // Opcodes 128 (HUMAN_CHANGEMODEL) and 148 (CAR_SETSPEED) moved to
-        // ExtendedParameter so they never hit the legacy integer fallback.
-        assert!(!supports_remaining_opcode(128));
-        assert!(!supports_remaining_opcode(148));
+        // Opcodes 53, 54, 128, 141, 148, 342 moved to ExtendedParameter so
+        // they never hit the legacy integer fallback.
+        for opcode in [53, 54, 128, 141, 148, 342] {
+            assert!(!supports_remaining_opcode(opcode), "opcode {opcode}");
+        }
+    }
+
+    #[test]
+    fn m62a_remaining_opcodes_use_exact_layouts() {
+        // Exact 3-word integer opcodes: ACTOR_DUPLICATE (219),
+        // GET_REMOTE_FRAME/ACTOR (228..=229), SET_REMOTE_FLOAT/FRAME/ACTOR (230..=232),
+        // HUMAN_ENTERTOTRUCK (338), POCZKURVENYCHBEDENCAR (390).
+        for opcode in [219, 228, 229, 230, 231, 232, 338, 390] {
+            let mut slot = RemainingParameterSlot::default();
+            assert_eq!(
+                slot.decode(
+                    opcode,
+                    &mut b"1, 2, -3\0".to_vec(),
+                    &mut AsciiRemainingParameterBackend
+                ),
+                Ok(true),
+                "opcode {opcode}"
+            );
+            assert_eq!(
+                slot.parameter().unwrap().values(),
+                &[Some(1), Some(2), Some(-3)]
+            );
+            for bad in [b"\0".as_slice(), b"1\0", b"1, 2\0", b"1, 2, 3, 4\0"] {
+                let mut slot = RemainingParameterSlot::default();
+                assert_eq!(
+                    slot.decode(
+                        opcode,
+                        &mut bad.to_vec(),
+                        &mut AsciiRemainingParameterBackend
+                    ),
+                    Ok(false),
+                    "opcode {opcode} bad {bad:?}"
+                );
+            }
+        }
+
+        // HUMAN_HAVEBOX (222): 2 args -> [p0, p1, -1]; 3 args -> [p0, p1, p1]
+        // (faithful to mafia-re C_program.cpp:1040-1052).
+        let mut slot = RemainingParameterSlot::default();
+        assert_eq!(
+            slot.decode(
+                222,
+                &mut b"0, 4\0".to_vec(),
+                &mut AsciiRemainingParameterBackend
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            slot.parameter().unwrap().values(),
+            &[Some(0), Some(4), Some(-1)]
+        );
+        let mut slot = RemainingParameterSlot::default();
+        assert_eq!(
+            slot.decode(
+                222,
+                &mut b"0, 4, 7\0".to_vec(),
+                &mut AsciiRemainingParameterBackend
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            slot.parameter().unwrap().values(),
+            &[Some(0), Some(4), Some(4)]
+        );
+        for bad in [b"\0".as_slice(), b"0\0", b"0, 1, 2, 3\0"] {
+            let mut slot = RemainingParameterSlot::default();
+            assert_eq!(
+                slot.decode(222, &mut bad.to_vec(), &mut AsciiRemainingParameterBackend),
+                Ok(false)
+            );
+        }
+
+        // CTRL_READ (297) and CTRL_READEX (298): exact 2 words, second maps _ctrls_type_.
+        for opcode in [297, 298] {
+            for (name, expected) in [
+                (b"UP".as_slice(), 0x00),
+                (b"fire", 0x0c),
+                (b"FIRE1", 0x0d),
+                (b"DRVUP", 0x00),
+                (b"handbrake", 0x29),
+                (b"MOTORSWITCH", 0x39),
+                (b"HORN1", 0x32),
+                (b"SNIPERMODE", 0x1d),
+                (b"SPEEDLIMIT1", 0x2c),
+                (b"NotAControl", -1),
+            ] {
+                let mut buf = Vec::new();
+                buf.extend_from_slice(b"3, ");
+                buf.extend_from_slice(name);
+                buf.push(0);
+                let mut slot = RemainingParameterSlot::default();
+                assert_eq!(
+                    slot.decode(opcode, &mut buf, &mut AsciiRemainingParameterBackend),
+                    Ok(true)
+                );
+                assert_eq!(
+                    slot.parameter().unwrap().values(),
+                    &[Some(3), Some(expected)]
+                );
+            }
+            for bad in [b"\0".as_slice(), b"0\0", b"0, UP, extra\0"] {
+                let mut slot = RemainingParameterSlot::default();
+                assert_eq!(
+                    slot.decode(
+                        opcode,
+                        &mut bad.to_vec(),
+                        &mut AsciiRemainingParameterBackend
+                    ),
+                    Ok(false)
+                );
+            }
+        }
     }
 
     #[test]

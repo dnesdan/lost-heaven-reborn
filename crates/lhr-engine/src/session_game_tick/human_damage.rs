@@ -939,6 +939,7 @@ impl MissionLoadSession {
         }
         let drive = self.stop_dying_script_drives(actor);
         let callback = mission_script_tick::dispatch_death_event(self, state, report, actor);
+        self.notify_m62_npc_kill_events(state, actor);
         self.release_actor_script_activity(actor);
         let shadow = self.remove_human_shadow(actor, self.resolve_live_actor_frame(actor));
         let world = &mut self

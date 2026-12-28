@@ -3602,6 +3602,9 @@ pub fn composite_hud_rgba8_with_assets(
     }
     if championship.is_none() {
         draw_cash_badge(&mut canvas, &layout, telemetry, assets);
+        if !telemetry.full_map_open {
+            draw_compass_dial(&mut canvas, &layout, telemetry, assets);
+        }
         draw_health_card(&mut canvas, &layout, telemetry, assets);
         draw_weapon_card(&mut canvas, &layout, telemetry, assets);
         draw_crouch_stance_badge(&mut canvas, &layout, telemetry, assets);
@@ -8463,6 +8466,289 @@ fn draw_cash_badge(
         };
         canvas.draw_hud_text(tx, ty, &label, font, line_h, 1, COL_CASH_GOLD, true);
     }
+}
+
+/// Screen-space bounds for the dedicated 50×50 Mafia 1 compass dial (`g_indicators.cpp:3248-3315`).
+#[derive(Clone, Copy, Debug)]
+struct CompassDialGeometry {
+    x: f32,
+    y: f32,
+    size: f32,
+    cx: f32,
+    cy: f32,
+    outer_r: f32,
+    inner_r: f32,
+}
+
+fn active_compass_target_xz(telemetry: &LiveHudTelemetry) -> Option<[f32; 2]> {
+    telemetry
+        .traffic_blips
+        .iter()
+        .find(|blip| {
+            blip.kind == RadarBlipKind::Objective
+                && blip.world_xz[0].is_finite()
+                && blip.world_xz[1].is_finite()
+        })
+        .map(|blip| blip.world_xz)
+}
+
+fn compass_dial_geometry(
+    width: u32,
+    height: u32,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+) -> Option<CompassDialGeometry> {
+    if width == 0 || height == 0 || telemetry.championship_hud.is_some() || telemetry.full_map_open
+    {
+        return None;
+    }
+    active_compass_target_xz(telemetry)?;
+    let w = width as f32;
+    let h = height as f32;
+    let sc = layout.scale;
+    let size = (50.0 * sc).min(w.min(h) * 0.45).max(8.0);
+    let outer_r = size * 0.5;
+    let bezel = (3.5 * sc).max(1.0).min(outer_r * 0.30);
+    let inner_r = (outer_r - bezel).max(2.0);
+    let gap = (8.0 * sc).max(2.0);
+    let cash_offset = if telemetry.cash_usd.is_some() {
+        let cash_gap = (7.0 * sc).max(2.0);
+        let cash_h = (22.0 * sc).min((h * 0.14).max(6.0)).max(5.0);
+        cash_gap + cash_h + gap
+    } else {
+        gap
+    };
+    let max_x = (w - size).max(0.0);
+    let min_x = (2.0 * sc).min(max_x);
+    let x = (layout.radar_cx - outer_r).clamp(min_x, max_x);
+    let top_y = layout.radar_cy + layout.radar_outer_r + cash_offset;
+    let max_y = (h - size).max(0.0);
+    let y = top_y.clamp(0.0, max_y);
+    Some(CompassDialGeometry {
+        x,
+        y,
+        size,
+        cx: x + outer_r,
+        cy: y + outer_r,
+        outer_r,
+        inner_r,
+    })
+}
+
+/// Exact Mafia 1 compass dial sub-rect from `maps/2int.tga` / `maps/2intnoc.tga`
+/// (`G_IndicatorsClass::DrawAll` `INDF_COMPASS`, `g_indicators.cpp:3248-3288`:
+/// `u = 187..255/256`, `v = 172..241/256` -> `[187, 172, 68, 69]` on a 256×256 atlas).
+fn compass_dial_src_rect(dial: &lhr_assets::Texture) -> [u32; 4] {
+    if dial.width >= 256 && dial.height >= 256 {
+        let sx = (dial.width as f32 * (187.0 / 256.0)).round() as u32;
+        let sy = (dial.height as f32 * (172.0 / 256.0)).round() as u32;
+        let ex = (dial.width as f32 * (255.0 / 256.0)).round() as u32;
+        let ey = (dial.height as f32 * (241.0 / 256.0)).round() as u32;
+        let sx = sx.min(dial.width.saturating_sub(1));
+        let sy = sy.min(dial.height.saturating_sub(1));
+        let sw = ex.saturating_sub(sx).max(1).min(dial.width - sx);
+        let sh = ey.saturating_sub(sy).max(1).min(dial.height - sy);
+        [sx, sy, sw, sh]
+    } else {
+        [0, 0, dial.width, dial.height]
+    }
+}
+
+fn select_compass_dial(
+    assets: Option<&MafiaHudAssets>,
+    is_night: bool,
+) -> Option<&lhr_assets::Texture> {
+    let a = assets?;
+    if is_night {
+        a.tachometer_night
+            .as_ref()
+            .or(a.tachometer_day.as_ref())
+            .or(a.tachometer_night_mph.as_ref())
+            .or(a.tachometer_day_mph.as_ref())
+    } else {
+        a.tachometer_day
+            .as_ref()
+            .or(a.tachometer_night.as_ref())
+            .or(a.tachometer_day_mph.as_ref())
+            .or(a.tachometer_night_mph.as_ref())
+    }
+}
+
+/// Authentic dedicated 50×50 Mafia 1 Compass dial (`g_indicators.cpp:3248-3315`)
+/// sliced from `2int.tga` / `2intnoc.tga` (`u = 187..255/256, v = 172..241/256`,
+/// with procedural 1930s brass-bezel fallback) pointing toward the active
+/// mission objective / taxi waypoint with a rotating crimson/gold needle and `N` tick.
+fn draw_compass_dial(
+    canvas: &mut Canvas<'_>,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&MafiaHudAssets>,
+) {
+    if canvas.width <= 0 || canvas.height <= 0 {
+        return;
+    }
+    let Some(target_xz) = active_compass_target_xz(telemetry) else {
+        return;
+    };
+    let Some(geom) =
+        compass_dial_geometry(canvas.width as u32, canvas.height as u32, layout, telemetry)
+    else {
+        return;
+    };
+
+    let sc = layout.scale;
+    let cx = geom.cx;
+    let cy = geom.cy;
+    let r_out = geom.outer_r;
+    let r_in = geom.inner_r;
+    let yaw = sanitize_finite(telemetry.player_yaw_rad);
+
+    // 1. Compass face: authentic `2int.tga` / `2intnoc.tga` slice or procedural brass bezel.
+    if let Some(dial) = select_compass_dial(assets, telemetry.is_night_mission) {
+        let src_rect = compass_dial_src_rect(dial);
+        let dx0 = geom.x.round() as i32;
+        let dy0 = geom.y.round() as i32;
+        let dim = geom.size.round().max(1.0) as i32;
+        blit_texture_region(
+            canvas.rgba,
+            canvas.width as u32,
+            canvas.height as u32,
+            dial,
+            src_rect,
+            [dx0, dy0, dim, dim],
+            true,
+            0.96,
+        );
+    } else {
+        canvas.fill_circle_aa(
+            cx + 1.2 * sc,
+            cy + 1.5 * sc,
+            r_out + 1.0 * sc,
+            [0, 0, 0, 118],
+        );
+        let face_col = if telemetry.is_night_mission {
+            [28, 25, 17, 238]
+        } else {
+            [20, 18, 15, 234]
+        };
+        canvas.fill_circle_aa(cx, cy, r_in + 0.5, face_col);
+        canvas.stroke_ring_aa(
+            cx,
+            cy,
+            (r_in * 0.72 - 0.5 * sc).max(0.5),
+            r_in * 0.72 + 0.5 * sc,
+            COL_RADAR_RING,
+        );
+        for step in 0..8 {
+            let tick_angle = -yaw + (step as f32) * std::f32::consts::FRAC_PI_4;
+            let (tdx, tdy) = dial_dir(tick_angle);
+            let is_cardinal = step % 2 == 0;
+            let t_out = r_in - 1.2 * sc;
+            let t_in = r_in - if is_cardinal { 4.8 * sc } else { 3.0 * sc };
+            let t_col = if step == 0 {
+                COL_CRIMSON_BRIGHT
+            } else if is_cardinal {
+                COL_BRASS_HIGHLIGHT
+            } else {
+                COL_CREAM_MUTED
+            };
+            canvas.draw_tapered_segment_aa(
+                [cx + tdx * t_in, cy + tdy * t_in],
+                [cx + tdx * t_out, cy + tdy * t_out],
+                (0.75 * sc).max(0.4),
+                (0.75 * sc).max(0.4),
+                t_col,
+                Some((cx, cy, r_in)),
+            );
+        }
+        let mid_r = r_in + (r_out - r_in) * 0.40;
+        let hi_r = r_in + (r_out - r_in) * 0.75;
+        canvas.stroke_ring_aa(cx, cy, r_in, mid_r, COL_BRASS_SHADOW);
+        canvas.stroke_ring_aa(cx, cy, mid_r, hi_r, COL_BRASS_OUTER);
+        canvas.stroke_ring_aa(cx, cy, hi_r, r_out, COL_BRASS_HIGHLIGHT);
+    }
+
+    // 2. Tiny rotating North tick & "N" marker on the dial rim.
+    let (n_dx, n_dy) = dial_dir(-yaw);
+    let n_tick_in = (r_in * 0.74).max(1.0);
+    let n_tick_out = (r_in * 0.98).max(1.5);
+    canvas.draw_tapered_segment_aa(
+        [cx + n_dx * n_tick_in, cy + n_dy * n_tick_in],
+        [cx + n_dx * n_tick_out, cy + n_dy * n_tick_out],
+        (1.05 * sc).max(0.45),
+        (1.05 * sc).max(0.45),
+        COL_CRIMSON_BRIGHT,
+        Some((cx, cy, r_out)),
+    );
+    if sc >= 0.75 {
+        let n_pos_r = (r_in * 0.58).max(2.0);
+        let tx = (cx + n_dx * n_pos_r - 2.5).round() as i32;
+        let ty = (cy + n_dy * n_pos_r - 3.5).round() as i32;
+        canvas.draw_text(tx, ty, "N", 1, COL_IVORY_BRIGHT, true);
+    }
+
+    // 3. Rotating crimson/gold objective needle (`atan2(dx, dz) - player_yaw`).
+    let dx = target_xz[0] - sanitize_finite(telemetry.player_pos[0]);
+    let dz = target_xz[1] - sanitize_finite(telemetry.player_pos[2]);
+    let rel_bearing = if dx * dx + dz * dz > 1e-6 {
+        dx.atan2(dz) - yaw
+    } else {
+        0.0
+    };
+    let (dir_x, dir_y) = dial_dir(rel_bearing);
+    let tip_len = (r_in * 0.84).max(3.0);
+    let tail_len = (r_in * 0.56).max(2.0);
+    let tip = [cx + dir_x * tip_len, cy + dir_y * tip_len];
+    let tail = [cx - dir_x * tail_len, cy - dir_y * tail_len];
+    let hub_r = (2.3 * sc).max(0.8);
+    let tip_r = (0.65 * sc).max(0.35);
+    let tail_r = (0.9 * sc).max(0.4);
+
+    // Subtle shadow underneath the needle.
+    canvas.draw_tapered_segment_aa(
+        [tail[0] + 1.0 * sc, tail[1] + 1.2 * sc],
+        [tip[0] + 1.0 * sc, tip[1] + 1.2 * sc],
+        hub_r,
+        tip_r + 0.2,
+        [0, 0, 0, 140],
+        Some((cx, cy, r_in)),
+    );
+    // Gold counterweight tail.
+    canvas.draw_tapered_segment_aa(
+        [cx, cy],
+        tail,
+        hub_r * 0.85,
+        tail_r,
+        COL_BRASS_HIGHLIGHT,
+        Some((cx, cy, r_in)),
+    );
+    // Crimson pointer half with gold highlight spine.
+    let needle_crimson = if telemetry.is_night_mission {
+        [244, 52, 40, 255]
+    } else {
+        [224, 34, 26, 255]
+    };
+    canvas.draw_tapered_segment_aa(
+        [cx, cy],
+        tip,
+        hub_r,
+        tip_r,
+        needle_crimson,
+        Some((cx, cy, r_in)),
+    );
+    canvas.draw_tapered_segment_aa(
+        [cx + dir_x * (hub_r * 0.5), cy + dir_y * (hub_r * 0.5)],
+        [cx + dir_x * (tip_len * 0.70), cy + dir_y * (tip_len * 0.70)],
+        (0.8 * sc).max(0.35),
+        (0.4 * sc).max(0.25),
+        COL_RADAR_OBJECTIVE_GOLD,
+        Some((cx, cy, r_in)),
+    );
+
+    // Center brass pivot cap.
+    let cap_r = (2.9 * sc).max(1.0);
+    canvas.fill_circle_aa(cx, cy, cap_r, COL_BRASS_SHADOW);
+    canvas.fill_circle_aa(cx, cy, cap_r * 0.65, COL_BRASS_HIGHLIGHT);
 }
 
 /// Compute the lowest occupied Y coordinate among top-center status widgets
@@ -16870,7 +17156,7 @@ mod tests {
 
         {
             let gs = session.gameplay_tick_state_mut();
-            gs.enable_mise01_mission("MISE15-PRISTAV", [0.0, 0.0, 0.0], 0.0);
+            gs.enable_mise01_mission("TUTORIAL", [0.0, 0.0, 0.0], 0.0);
             gs.elapsed_ms = 1_500;
             gs.weapons.select_and_draw((SLOT_MOLOTOV + 1) as u8);
             gs.combat.blood_splash_ms = 180;
@@ -16899,7 +17185,7 @@ mod tests {
             .gameplay_tick_state()
             .campaign_chapter
             .medkit_blip()
-            .expect("MISE15-PRISTAV must have a medkit blip");
+            .expect("TUTORIAL must have a medkit blip");
 
         let tel_open = telemetry_from_session_with_text(
             &session,
@@ -16910,7 +17196,7 @@ mod tests {
             0.0,
             [0.0, 0.0, 0.0],
             0.0,
-            "MISE15-PRISTAV",
+            "TUTORIAL",
             "FOLLOW",
             10,
         );
@@ -16941,7 +17227,7 @@ mod tests {
             tel_open
                 .chapter_banner
                 .as_deref()
-                .is_some_and(|b| b.contains("KAPITOLA 15")),
+                .is_some_and(|b| b.contains("Výuka")),
             "opening <4s must display chapter banner, got {:?}",
             tel_open.chapter_banner
         );
@@ -16961,7 +17247,7 @@ mod tests {
             0.0,
             [medkit_xz[0] + 1.5, 0.0, medkit_xz[1]],
             0.0,
-            "MISE15-PRISTAV",
+            "TUTORIAL",
             "FOLLOW",
             320,
         );
@@ -16990,7 +17276,7 @@ mod tests {
             0.0,
             [0.0, 0.0, 0.0],
             0.0,
-            "MISE15-PRISTAV",
+            "TUTORIAL",
             "FOLLOW",
             400,
         );
@@ -17310,7 +17596,7 @@ mod tests {
             MissionLoadSession::new(installation, Pc24PrecisionState::new(false)).unwrap();
         {
             let gs = session.gameplay_tick_state_mut();
-            gs.enable_mise01_mission("EXTREME", [0.0, 0.0, 0.0], 0.0);
+            gs.enable_mise01_mission("TUTORIAL", [0.0, 0.0, 0.0], 0.0);
             gs.elapsed_ms = 500;
         }
         let extreme_tel = telemetry_from_session_with_text(
@@ -18683,6 +18969,155 @@ mod tests {
                 && px_dim[3] == 255,
             "expected 50% black fade tint over opaque crimson texture, got {:?}",
             px_dim
+        );
+    }
+
+    #[test]
+    fn m62b_compass_dial_renders_2int_slice_and_rotates_needle_with_player_yaw() {
+        let (w, h) = (1280u32, 720u32);
+        let layout = HudLayout::for_viewport(w, h);
+
+        // 1. Without an active objective blip, compass geometry is None and the box stays empty.
+        let mut base = sample_telemetry(false);
+        base.traffic_blips.clear();
+        base.cash_usd = None;
+        assert!(compass_dial_geometry(w, h, &layout, &base).is_none());
+
+        // 2. Activate a due-North objective waypoint (`dx = 0, dz = +200`).
+        let mut with_obj = base.clone();
+        with_obj.player_pos = [0.0, 0.0, 0.0];
+        with_obj.player_yaw_rad = 0.0;
+        with_obj.traffic_blips.push(RadarBlip {
+            world_xz: [0.0, 200.0],
+            kind: RadarBlipKind::Objective,
+        });
+        let geom = compass_dial_geometry(w, h, &layout, &with_obj)
+            .expect("compass dial geometry should be active when objective is set");
+        assert!((geom.size - 50.0).abs() < 1e-4);
+        assert!(
+            geom.y >= layout.radar_cy + layout.radar_outer_r + 6.0,
+            "compass dial must sit cleanly below top-left radar without overlap"
+        );
+
+        let x0 = geom.x.floor() as u32;
+        let y0 = geom.y.floor() as u32;
+        let x1 = (geom.x + geom.size).ceil() as u32;
+        let y1 = (geom.y + geom.size).ceil() as u32;
+
+        let mut rgba_none = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_north = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_none, w, h, &base);
+        composite_hud_rgba8(&mut rgba_north, w, h, &with_obj);
+        assert_eq!(count_nonzero_alpha(&rgba_none, w, x0, y0, x1, y1), 0);
+        let dial_px = count_nonzero_alpha(&rgba_north, w, x0, y0, x1, y1);
+        assert!(
+            dial_px >= 1200,
+            "expected rich compass dial pixels inside 50x50 box, got {dial_px}"
+        );
+
+        // 3. Rotating player_yaw_rad rotates the crimson needle cleanly across quadrants:
+        //    yaw = 0 (facing North)     -> objective North is UP    (12 o'clock)
+        //    yaw = +PI/2 (facing East)  -> objective North is LEFT  (9 o'clock)
+        //    yaw = -PI/2 (facing West)  -> objective North is RIGHT (3 o'clock)
+        let mut yaw_east = with_obj.clone();
+        yaw_east.player_yaw_rad = FRAC_PI_2;
+        let mut yaw_west = with_obj.clone();
+        yaw_west.player_yaw_rad = -FRAC_PI_2;
+        let mut rgba_east = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_west = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_east, w, h, &yaw_east);
+        composite_hud_rgba8(&mut rgba_west, w, h, &yaw_west);
+        assert_ne!(rgba_north, rgba_east);
+        assert_ne!(rgba_east, rgba_west);
+
+        let count_crimson_in = |buf: &[u8], rx0: u32, ry0: u32, rx1: u32, ry1: u32| -> usize {
+            let mut hits = 0usize;
+            for py in ry0..ry1 {
+                for px in rx0..rx1 {
+                    let idx = ((py as usize) * (w as usize) + (px as usize)) * 4;
+                    if buf[idx + 3] > 200
+                        && buf[idx] >= 200
+                        && buf[idx + 1] <= 80
+                        && buf[idx + 2] <= 65
+                    {
+                        hits += 1;
+                    }
+                }
+            }
+            hits
+        };
+        let cx = geom.cx.round() as u32;
+        let cy = geom.cy.round() as u32;
+        // North needle -> crimson along upper vertical ray (`cy - 18 .. cy - 5`).
+        assert!(
+            count_crimson_in(&rgba_north, cx - 3, cy - 19, cx + 4, cy - 5) >= 8,
+            "expected crimson compass needle pointing UP at yaw=0"
+        );
+        // Facing East -> North objective is LEFT (`cx - 19 .. cx - 5`).
+        assert!(
+            count_crimson_in(&rgba_east, cx - 19, cy - 3, cx - 5, cy + 4) >= 8,
+            "expected crimson compass needle pointing LEFT at yaw=+PI/2"
+        );
+        // Facing West -> North objective is RIGHT (`cx + 5 .. cx + 19`).
+        assert!(
+            count_crimson_in(&rgba_west, cx + 5, cy - 3, cx + 19, cy + 4) >= 8,
+            "expected crimson compass needle pointing RIGHT at yaw=-PI/2"
+        );
+
+        // 4. Asset-backed `2int.tga` slices strictly `[187..255, 172..241]` with zero bleed.
+        let mut atlas_day = lhr_assets::Texture {
+            width: 256,
+            height: 256,
+            rgba: [20, 240, 30, 255].repeat(256 * 256),
+        };
+        for py in 172..241 {
+            for px in 187..255 {
+                let i = (py * 256 + px) * 4;
+                atlas_day.rgba[i..i + 4].copy_from_slice(&[188, 152, 92, 255]);
+            }
+        }
+        let mut atlas_night = atlas_day.clone();
+        for py in 172..241 {
+            for px in 187..255 {
+                let i = (py * 256 + px) * 4;
+                atlas_night.rgba[i..i + 4].copy_from_slice(&[52, 118, 86, 255]);
+            }
+        }
+        let assets = MafiaHudAssets {
+            tachometer_day: Some(atlas_day),
+            tachometer_night: Some(atlas_night),
+            ..Default::default()
+        };
+        let mut rgba_day_asset = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_night_asset = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut night_obj = with_obj.clone();
+        night_obj.is_night_mission = true;
+        composite_hud_rgba8_with_assets(&mut rgba_day_asset, w, h, &with_obj, Some(&assets));
+        composite_hud_rgba8_with_assets(&mut rgba_night_asset, w, h, &night_obj, Some(&assets));
+        assert_ne!(rgba_day_asset, rgba_night_asset);
+        // Verify zero bright-green sentinel bleed inside compass box.
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let idx = ((py as usize) * (w as usize) + (px as usize)) * 4;
+                assert!(
+                    !(rgba_day_asset[idx + 3] > 100
+                        && rgba_day_asset[idx + 1] > 210
+                        && rgba_day_asset[idx] < 60),
+                    "2int.tga compass slice bled outside [187..255, 172..241] at ({px},{py})"
+                );
+            }
+        }
+
+        // 5. With `$cash` badge active, compass shifts cleanly below cash with zero overlap.
+        let mut with_cash = with_obj.clone();
+        with_cash.cash_usd = Some(500);
+        let geom_cash = compass_dial_geometry(w, h, &layout, &with_cash)
+            .expect("compass dial should remain active alongside cash badge");
+        let cash_bottom = layout.radar_cy + layout.radar_outer_r + 7.0 + 22.0;
+        assert!(
+            geom_cash.y >= cash_bottom + 6.0,
+            "compass y={} must sit cleanly below cash badge bottom={cash_bottom}",
+            geom_cash.y
         );
     }
 }

@@ -50,10 +50,15 @@ use crate::script_scheduler::{ActorReferenceId, DispatchBudget, FrameReferenceId
 pub(super) mod differences;
 #[path = "session_mission_script_tick/m59_effects.rs"]
 pub(crate) mod m59_effects;
+#[path = "session_mission_script_tick/m62_setpieces.rs"]
+pub(crate) mod m62_setpieces;
 #[path = "session_mission_script_tick/presentation.rs"]
 pub(super) mod presentation;
 
 pub use m59_effects::{ScriptCarEscapeOrder, ScriptWeatherOverride, TacticalMoveOrder};
+pub use m62_setpieces::{
+    CameraSwingState, M62SetpieceState, NpcKillEventListener, ScriptAirplaneState, ScriptWagonState,
+};
 
 /// Native Mafia frame-step clamp matching `C_game::Tick` (`1..=83` ms).
 const SCRIPT_TICK_MIN_MS: u32 = 1;
@@ -303,6 +308,10 @@ pub struct MissionScriptTickState {
     pub active_console_toast_id: Option<(u32, u32)>,
     /// Deferred world/arena mutations queued during VM dispatch and drained immediately after.
     pub(crate) pending_m59: m59_effects::PendingM59WorldEffects,
+    /// Persistent M62-D setpiece, chapter, and mode runtime state.
+    pub m62: m62_setpieces::M62SetpieceState,
+    /// Deferred M62-D world/arena mutations queued during VM dispatch and drained immediately after.
+    pub(crate) pending_m62: m62_setpieces::PendingM62WorldEffects,
 }
 
 impl MissionScriptTickState {
@@ -532,6 +541,8 @@ struct ScriptEffectCollectors {
     pending_console_toast_ids: std::collections::VecDeque<u32>,
     active_console_toast_id: Option<(u32, u32)>,
     pending_m59: m59_effects::PendingM59WorldEffects,
+    m62: m62_setpieces::M62SetpieceState,
+    pending_m62: m62_setpieces::PendingM62WorldEffects,
 }
 
 impl ScriptEffectCollectors {
@@ -610,6 +621,8 @@ impl ScriptEffectCollectors {
             pending_console_toast_ids: std::mem::take(&mut state.pending_console_toast_ids),
             active_console_toast_id: state.active_console_toast_id,
             pending_m59: std::mem::take(&mut state.pending_m59),
+            m62: std::mem::take(&mut state.m62),
+            pending_m62: std::mem::take(&mut state.pending_m62),
         }
     }
 
@@ -656,6 +669,8 @@ impl ScriptEffectCollectors {
         state.pending_console_toast_ids = self.pending_console_toast_ids;
         state.active_console_toast_id = self.active_console_toast_id;
         state.pending_m59 = self.pending_m59;
+        state.m62 = self.m62;
+        state.pending_m62 = self.pending_m62;
     }
 }
 
@@ -673,6 +688,7 @@ struct LiveScriptProgramEffects<'a> {
     indicators: Option<&'a mut crate::indicators::IndicatorsState>,
     mission_counters: &'a mut crate::mission_actor_lists::MissionCounterState,
     collectors: &'a mut ScriptEffectCollectors,
+    m62_bridge: Option<m62_setpieces::SharedM62LookupBridge>,
 }
 
 impl LiveScriptProgramEffects<'_> {
@@ -1783,6 +1799,18 @@ impl RuntimeBackend for LiveScriptProgramEffects<'_> {
                     CutsceneScriptCommand::DialogCamSwitch { actor, mode },
                 );
             }
+            effect @ (SetpieceOp { .. } | SetNpcKillEvent { .. } | RemoteRegisterWrite { .. }) => {
+                m62_setpieces::handle_m62_effect(
+                    effect,
+                    &mut self.collectors.m62,
+                    &mut self.collectors.pending_m62,
+                    self.m62_bridge.as_ref(),
+                    &mut self.vehicles,
+                    self.game,
+                    self.ai_police,
+                    self.indicators.as_deref_mut(),
+                )?;
+            }
             // Exhaustive storage-only list matching `SessionProgramEffects`.
             AllocateWorkingSource(_)
             | ReleaseWorkingSource
@@ -1940,6 +1968,7 @@ pub fn tick_mission_scripts_in_gameplay(
     dt_ms: u32,
 ) -> Result<MissionScriptTickReport, String> {
     let (report, elapsed) = tick_mission_script_actors(session, state, dt_ms, None)?;
+    session.drain_pending_city_caching_ticks(state);
     if let Some(elapsed) = elapsed {
         finish_script_tick(session, elapsed)?;
     }
@@ -2021,6 +2050,7 @@ pub(super) fn tick_mission_script_actors(
         state.pending_play_video = Some(video);
     }
     state.absorb_global_init_m59(&mut session.gameplay_tick.mission_scripts);
+    state.absorb_global_init_m62(&mut session.gameplay_tick.mission_scripts);
     if session.script_menu.is_open() {
         report.total_isolated_actors = state.frontiers.len();
         report.game_time_ms = session.game_inline.get_game_time();
@@ -2439,6 +2469,7 @@ fn dispatch_actor_segment(
     cursor: &mut ScriptPassCursor,
 ) -> Result<Option<SessionCaller>, String> {
     let player_energy = session.script_player_energy();
+    let m62_bridge = m62_setpieces::M62LookupBridge::from_session_and_state(session, &state.m62);
     let scene_ref = session
         .scene
         .as_mut()
@@ -2464,6 +2495,7 @@ fn dispatch_actor_segment(
             indicators: session.indicators.as_mut(),
             mission_counters: &mut session.mission_counters,
             collectors: &mut collectors,
+            m62_bridge: Some(std::rc::Rc::clone(&m62_bridge)),
         };
         let mut context = MissionProgramWorldContext::new(
             &mut session.arena,
@@ -2475,6 +2507,7 @@ fn dispatch_actor_segment(
         .with_vehicle_sectors(&mut session.vehicle_sectors)
         .with_actor_factory(factory)
         .with_inventory_definitions(&session.definition_tables)
+        .with_m62_bridge(std::rc::Rc::clone(&m62_bridge))
         .with_session_progress(
             super::garage::borrow_garage!(session),
             &session.freeride,
@@ -2549,7 +2582,9 @@ fn dispatch_actor_segment(
     }
 
     collectors.restore_into(state);
+    m62_setpieces::M62LookupBridge::merge_into_state(&m62_bridge, &mut state.m62);
     session.apply_pending_m59_world_effects(state, report);
+    session.apply_pending_m62_world_effects(state);
     state.compass_target = session.player_statics.navi_frame();
     session.sync_script_player_energy(player_energy);
     report.budget_remaining = remaining_budget;
@@ -2604,6 +2639,7 @@ fn bootstrap_actor_programs(
         indicators: session.indicators.as_mut(),
         mission_counters: &mut session.mission_counters,
         collectors: &mut scratch_collectors,
+        m62_bridge: None,
     };
 
     for kind in [ActorProgramKind::Entity, ActorProgramKind::Detector] {
@@ -3036,6 +3072,7 @@ pub fn release_mission_script_tick_state(
         session.discard.phase,
         MissionDiscardPhase::NotStarted | MissionDiscardPhase::GameplayTickRelease
     ) {
+        session.restore_m62_setpiece_frames(&mut state.m62);
         session.release_script_actions();
         for entry in &state.waiting_for_use {
             session.gameplay_tick.retire_detector_prompt(entry.actor);
@@ -3183,6 +3220,10 @@ mod tests {
 
         mod m59_tests {
             include!("session_mission_script_tick/m59_tests.rs");
+        }
+
+        mod m62_tests {
+            include!("session_mission_script_tick/m62_tests.rs");
         }
     }
 

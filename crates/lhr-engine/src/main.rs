@@ -478,10 +478,11 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
         {
             return Err("--probe-window-pc24-layout excludes --probe-render-capture and --probe-refuse-loading-present".into());
         }
-        mission_load_probe::validate_inputs(
-            result.mission.as_deref().unwrap(),
-            &result.probe_model_directories,
-        )?;
+        let mission = result
+            .mission
+            .as_deref()
+            .ok_or("--mission-load-probe requires --root and --mission")?;
+        mission_load_probe::validate_inputs(mission, &result.probe_model_directories)?;
         return Ok(result);
     }
     if !result.probe_model_directories.is_empty() {
@@ -894,8 +895,8 @@ fn load_with_installation(
         let animation = Arc::new(animation);
         if options.skeletal_animation {
             skeletal_source = Some(animation);
-        } else {
-            animation_sample = Some((animation, options.sample_animation_ms.unwrap()));
+        } else if let Some(sample_ms) = options.sample_animation_ms {
+            animation_sample = Some((animation, sample_ms));
         }
         (Arc::new(model), None)
     } else if let Some(animation_path) = &options.animation {
@@ -1321,7 +1322,9 @@ impl App {
         if self.mode != AppMode::Menu {
             return;
         }
-        let action = self.ui.as_ref().unwrap().activate();
+        let Some(action) = self.ui.as_ref().map(menu::MenuUi::activate) else {
+            return;
+        };
         println!("Menu activate: {action:?}");
         match action {
             menu::Action::NewGame => {
@@ -1397,9 +1400,8 @@ impl App {
             }
         };
         if mode == AppMode::Menu {
-            scene
-                .meshes
-                .push(menu::quad(self.ui.as_ref().unwrap().pixels()));
+            let ui = self.ui.as_ref().ok_or("Menu UI absent")?;
+            scene.meshes.push(menu::quad(ui.pixels()));
         }
         // Stage the scene, target format and lighting before touching active
         // owners. Unsupported source content leaves the current view usable.
@@ -1494,14 +1496,16 @@ impl App {
                 "{error}; new car cleanup: {cleanup:?}; new material cleanup: {material_cleanup:?}"
             ));
         }
-        self.native_lab = self.lab.as_ref().map(|_| {
-            let window = self.window.as_ref().unwrap();
-            let format = config.format;
-            match &self.native_lab {
-                Some(previous) => previous.recreate(window, &renderer, format),
-                None => engine_lab::NativeLab::new(window, &renderer, format),
+        self.native_lab = match (&self.lab, &self.window) {
+            (Some(_), Some(window)) => {
+                let format = config.format;
+                Some(match &self.native_lab {
+                    Some(previous) => previous.recreate(window, &renderer, format),
+                    None => engine_lab::NativeLab::new(window, &renderer, format),
+                })
             }
-        });
+            _ => None,
+        };
         self.config = Some(config);
         self.renderer = Some(renderer);
         self.snapshots = snapshots;
@@ -2287,11 +2291,11 @@ impl ApplicationHandler for App {
                     if event.state == ElementState::Pressed {
                         if self.mode == AppMode::Menu {
                             if let Some(navigation) = menu_navigation(code, self.menu_shift) {
-                                if self.ui.as_mut().unwrap().navigate(navigation) {
-                                    println!(
-                                        "Menu focus: {}",
-                                        self.ui.as_ref().unwrap().focus_id()
-                                    );
+                                let navigated_focus = self.ui.as_mut().and_then(|ui| {
+                                    ui.navigate(navigation).then(|| ui.focus_id().to_string())
+                                });
+                                if let Some(focus_id) = navigated_focus {
+                                    println!("Menu focus: {focus_id}");
                                     if let Err(error) = self.refresh_menu() {
                                         self.fail(event_loop, &error);
                                     }
@@ -2430,15 +2434,12 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::CursorMoved { .. } if self.mode == AppMode::Menu => {
-                let size = self.window.as_ref().unwrap().inner_size();
-                if self
-                    .pointer
-                    .hover(self.ui.as_mut().unwrap(), [size.width, size.height])
-                {
-                    println!(
-                        "Menu pointer focus: {}",
-                        self.ui.as_ref().unwrap().focus_id()
-                    );
+                let (Some(window), Some(ui)) = (&self.window, &mut self.ui) else {
+                    return;
+                };
+                let size = window.inner_size();
+                if self.pointer.hover(ui, [size.width, size.height]) {
+                    println!("Menu pointer focus: {}", ui.focus_id());
                     if let Err(error) = self.refresh_menu() {
                         self.fail(event_loop, &error);
                     }
@@ -2449,11 +2450,11 @@ impl ApplicationHandler for App {
                 button: MouseButton::Left,
                 ..
             } if self.mode == AppMode::Menu => {
-                let size = self.window.as_ref().unwrap().inner_size();
-                if self
-                    .pointer
-                    .select_for_click(self.ui.as_mut().unwrap(), [size.width, size.height])
-                {
+                let (Some(window), Some(ui)) = (&self.window, &mut self.ui) else {
+                    return;
+                };
+                let size = window.inner_size();
+                if self.pointer.select_for_click(ui, [size.width, size.height]) {
                     self.activate(event_loop);
                 }
             }
@@ -2484,17 +2485,23 @@ impl ApplicationHandler for App {
                             return;
                         }
                     };
-                    let (commands, frame) = self.native_lab.as_mut().unwrap().run(
-                        self.window.as_ref().unwrap(),
-                        self.lab.as_ref().unwrap(),
-                        &diagnostics,
-                    );
-                    let was_paused = self.lab.as_ref().unwrap().playback.paused();
-                    if let Err(error) = self.lab.as_mut().unwrap().apply(&commands) {
-                        self.fail(event_loop, &error);
-                        return;
-                    }
-                    let paused = self.lab.as_ref().unwrap().playback.paused();
+                    let (commands, frame) = match (&mut self.native_lab, &self.window, &self.lab) {
+                        (Some(native), Some(window), Some(lab)) => {
+                            native.run(window, lab, &diagnostics)
+                        }
+                        _ => return,
+                    };
+                    let (was_paused, paused) = {
+                        let Some(lab) = self.lab.as_mut() else {
+                            return;
+                        };
+                        let was_paused = lab.playback.paused();
+                        if let Err(error) = lab.apply(&commands) {
+                            self.fail(event_loop, &error);
+                            return;
+                        }
+                        (was_paused, lab.playback.paused())
+                    };
                     if (paused && !was_paused) || commands.step {
                         if let Err(error) = self.clear_lab_audio_queue() {
                             self.fail(event_loop, &error);
@@ -2520,13 +2527,10 @@ impl ApplicationHandler for App {
                         }
                         Err(error) => self.lab_status(format!("Action failed: {error}")),
                     }
-                    if self
-                        .native_lab
-                        .as_ref()
-                        .unwrap()
-                        .wants_keyboard_input(self.lab.as_ref().unwrap().visible)
-                    {
-                        self.keys.clear();
+                    if let (Some(native), Some(lab)) = (&self.native_lab, &self.lab) {
+                        if native.wants_keyboard_input(lab.visible) {
+                            self.keys.clear();
+                        }
                     }
                     lab_frame = Some(frame);
                 }
@@ -2771,13 +2775,18 @@ impl ApplicationHandler for App {
                         }
                     }
                 }
-                if let (Some(native), Some(ui)) = (&mut self.native_lab, lab_frame) {
-                    native.finish(self.renderer.as_ref().unwrap(), ui);
+                if let (Some(native), Some(renderer), Some(ui)) =
+                    (&mut self.native_lab, &self.renderer, lab_frame)
+                {
+                    native.finish(renderer, ui);
                 }
                 if self.options.frames > 0 && self.count >= self.options.frames {
                     if let Some(path) = &self.options.capture {
-                        let renderer = self.renderer.as_ref().unwrap();
-                        let size = self.window.as_ref().unwrap().inner_size();
+                        let (Some(renderer), Some(window)) = (&self.renderer, &self.window) else {
+                            self.fail(event_loop, "Capture renderer or window absent");
+                            return;
+                        };
+                        let size = window.inner_size();
                         let result = if let Some(frame) = &self.scene_frame {
                             if self.mode == AppMode::Menu {
                                 renderer.capture_scene_frame_with_overlay(
@@ -3865,6 +3874,116 @@ fn write_native_profile_sav(
     lhr_engine::binary_savegame::profile::ensure_profile(base_dir, profile_number, profile_name)
 }
 
+fn sanitize_profile_name_text(raw: &str) -> String {
+    let max_bytes = lhr_engine::load_save_ui::PROFILE_NAME_LENGTH;
+    let mut out = String::new();
+    for ch in raw.trim().chars() {
+        if !is_allowed_profile_name_char(ch) {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out.trim().to_string()
+}
+
+fn is_allowed_profile_name_char(ch: char) -> bool {
+    !ch.is_control() && (ch.is_alphanumeric() || matches!(ch, ' ' | '-' | '_' | '.' | '\''))
+}
+
+fn rename_native_profile_sav(
+    base_dir: &std::path::Path,
+    profile_number: u32,
+    new_name: &str,
+) -> Result<PathBuf, String> {
+    use lhr_engine::load_save_ui::{
+        GStream, ProfileFileHead, PROFILE_HEAD_BYTES, PROFILE_MAGIC, PROFILE_NAME_LENGTH,
+        PROFILE_VERSION, STREAM_HEAD_BYTES,
+    };
+
+    let clean_name = sanitize_profile_name_text(new_name);
+    if clean_name.is_empty() {
+        return Err("Název profilu nesmí být prázdný".into());
+    }
+    let path = lhr_engine::binary_savegame::binary_profile_path(base_dir, profile_number)?;
+    if !path.exists() {
+        return write_native_profile_sav(base_dir, profile_number, &clean_name);
+    }
+    let raw = std::fs::read(&path)
+        .map_err(|err| format!("Nepodařilo se přečíst profil '{}': {err}", path.display()))?;
+    if raw.len() < STREAM_HEAD_BYTES + PROFILE_HEAD_BYTES
+        || !(raw.len() - STREAM_HEAD_BYTES).is_multiple_of(4)
+    {
+        return Err(format!("Poškozený soubor profilu '{}'", path.display()));
+    }
+    let mut header = [0u8; STREAM_HEAD_BYTES];
+    header.copy_from_slice(&raw[..STREAM_HEAD_BYTES]);
+    let mut dec_stream = GStream::new();
+    dec_stream.set_params(PROFILE_MAGIC, true, false);
+    let mut payload = raw[STREAM_HEAD_BYTES..].to_vec();
+    dec_stream.decrypt_in_place(&mut payload);
+
+    let mut head = ProfileFileHead::from_bytes(&payload)
+        .ok_or_else(|| format!("Neplatná hlavička profilu '{}'", path.display()))?;
+    if head.magic != PROFILE_MAGIC
+        || head.version != PROFILE_VERSION
+        || head.number != profile_number
+    {
+        return Err(format!("Neplatná hlavička profilu '{}'", path.display()));
+    }
+    head.name.fill(0);
+    let name_bytes = clean_name.as_bytes();
+    let copy_len = name_bytes.len().min(PROFILE_NAME_LENGTH);
+    head.name[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
+    payload[..PROFILE_HEAD_BYTES].copy_from_slice(&head.to_bytes());
+
+    let mut enc_stream = GStream::new();
+    enc_stream.set_params(PROFILE_MAGIC, true, false);
+    let _ = enc_stream.open_write();
+    enc_stream.crypt_in_place(&mut payload);
+
+    let mut out = Vec::with_capacity(STREAM_HEAD_BYTES + payload.len());
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&payload);
+    std::fs::write(&path, &out)
+        .map_err(|err| format!("Nepodařilo se uložit profil '{}': {err}", path.display()))?;
+    Ok(path)
+}
+
+fn remove_file_if_present(path: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("Nepodařilo se smazat '{}': {err}", path.display())),
+    }
+}
+
+fn delete_native_profile_files(
+    base_dir: &std::path::Path,
+    profile_number: u32,
+) -> Result<(), String> {
+    let sav_path = lhr_engine::binary_savegame::binary_profile_path(base_dir, profile_number)?;
+    remove_file_if_present(&sav_path)?;
+    for slot in 0..lhr_engine::load_save_ui::PROFILE_SAVE_FILES as u32 {
+        let _ = lhr_engine::save_profile::delete_profile_save_slot(base_dir, profile_number, slot)?;
+        let slot_path =
+            lhr_engine::binary_savegame::binary_slot_path(base_dir, profile_number, slot)?;
+        remove_file_if_present(&slot_path.with_added_extension("lhrsave"))?;
+    }
+    let legacy_profile_txt = base_dir.join(format!("profile_{profile_number:03}.txt"));
+    remove_file_if_present(&legacy_profile_txt)?;
+    let profile_txt = base_dir.join("profile.txt");
+    if let Ok(contents) = std::fs::read_to_string(&profile_txt) {
+        let first_line = contents.lines().next().map(str::trim).unwrap_or("");
+        if first_line == profile_number.to_string() {
+            remove_file_if_present(&profile_txt)?;
+        }
+    }
+    Ok(())
+}
+
 fn read_native_profile_sav(
     base_dir: &std::path::Path,
     profile_number: u32,
@@ -4040,6 +4159,18 @@ fn handle_credits_key(credits: &mut CreditsScreenState, code: KeyCode) -> Credit
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ProfileNameEditKind {
+    Create,
+    Rename { profile_index: usize },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ProfileNameEdit {
+    kind: ProfileNameEditKind,
+    buffer: String,
+}
+
 /// Interactive Main Menu Profile Selector (`GM_ProfileSelect`) backed by native
 /// encrypted `savegame/mafiaNNN.sav` binary files.
 #[derive(Clone, Debug)]
@@ -4048,6 +4179,8 @@ struct ProfileSelectState {
     selected_index: usize,
     active_profile_number: u32,
     active_profile_name: String,
+    name_edit: Option<ProfileNameEdit>,
+    status_message: Option<String>,
 }
 
 impl ProfileSelectState {
@@ -4116,6 +4249,8 @@ impl ProfileSelectState {
             selected_index,
             active_profile_number,
             active_profile_name,
+            name_edit: None,
+            status_message: None,
         }
     }
 
@@ -4128,10 +4263,91 @@ impl ProfileSelectState {
     }
 
     fn row_count(&self) -> usize {
-        self.profiles.len() + 1 // +1 for "+ Nový profil"
+        self.profiles.len() + 1 // +1 for "+ Nový profil..."
+    }
+
+    fn is_editing_name(&self) -> bool {
+        self.name_edit.is_some()
+    }
+
+    fn begin_create_profile(&mut self) {
+        let max_profiles = lhr_engine::load_save_ui::MAX_PROFILES;
+        if self.profiles.len() >= max_profiles {
+            self.status_message = Some(format!("Maximální počet profilů ({max_profiles}) dosažen"));
+            return;
+        }
+        self.status_message = None;
+        self.name_edit = Some(ProfileNameEdit {
+            kind: ProfileNameEditKind::Create,
+            buffer: String::new(),
+        });
+    }
+
+    fn begin_rename_selected(&mut self) {
+        let Some((_, current_name)) = self.profiles.get(self.selected_index) else {
+            self.status_message = Some("Vyber profil k přejmenování".to_string());
+            return;
+        };
+        self.status_message = None;
+        self.name_edit = Some(ProfileNameEdit {
+            kind: ProfileNameEditKind::Rename {
+                profile_index: self.selected_index,
+            },
+            buffer: current_name.clone(),
+        });
+    }
+
+    fn push_name_text(&mut self, text: &str) -> bool {
+        let Some(edit) = self.name_edit.as_mut() else {
+            return false;
+        };
+        let max_bytes = lhr_engine::load_save_ui::PROFILE_NAME_LENGTH;
+        let mut changed = false;
+        for ch in text.chars() {
+            if !is_allowed_profile_name_char(ch) {
+                continue;
+            }
+            if edit.buffer.len() + ch.len_utf8() > max_bytes {
+                break;
+            }
+            edit.buffer.push(ch);
+            changed = true;
+        }
+        if changed {
+            self.status_message = None;
+        }
+        changed
+    }
+
+    fn pop_name_char(&mut self) -> bool {
+        let Some(edit) = self.name_edit.as_mut() else {
+            return false;
+        };
+        let popped = edit.buffer.pop().is_some();
+        if popped {
+            self.status_message = None;
+        }
+        popped
+    }
+
+    fn cancel_name_edit(&mut self) {
+        if let Some(edit) = self.name_edit.take() {
+            self.status_message = Some(match edit.kind {
+                ProfileNameEditKind::Create => "Vytváření profilu zrušeno".to_string(),
+                ProfileNameEditKind::Rename { .. } => "Přejmenování profilu zrušeno".to_string(),
+            });
+        }
     }
 
     fn create_new_profile(&mut self, save_dir: &std::path::Path) -> Result<(u32, String), String> {
+        self.create_new_profile_with_name(save_dir, "")
+    }
+
+    fn create_new_profile_with_name(
+        &mut self,
+        save_dir: &std::path::Path,
+        raw_name: &str,
+    ) -> Result<(u32, String), String> {
         let max_profiles = lhr_engine::load_save_ui::MAX_PROFILES;
         if self.profiles.len() >= max_profiles {
             return Err(format!("Maximální počet profilů ({max_profiles}) dosažen"));
@@ -4140,14 +4356,108 @@ impl ProfileSelectState {
         if number as usize >= max_profiles {
             return Err(format!("Maximální počet profilů ({max_profiles}) dosažen"));
         }
-        let name = format!("Mafián {}", number + 1);
+        let cleaned = sanitize_profile_name_text(raw_name);
+        let name = if cleaned.is_empty() {
+            format!("Mafián {}", number + 1)
+        } else {
+            cleaned
+        };
+        if self
+            .profiles
+            .iter()
+            .any(|(_, existing)| existing.eq_ignore_ascii_case(&name))
+        {
+            return Err(format!("Profil '{name}' již existuje"));
+        }
         let _ = write_native_profile_sav(save_dir, number, &name)?;
         live_gameplay_host::save_active_profile(save_dir, number, &name)?;
         self.profiles.push((number, name.clone()));
         self.selected_index = self.profiles.len().saturating_sub(1);
         self.active_profile_number = number;
         self.active_profile_name = name.clone();
+        self.status_message = Some(format!("Profil '{name}' vytvořen"));
         Ok((number, name))
+    }
+
+    fn rename_profile(
+        &mut self,
+        save_dir: &std::path::Path,
+        profile_index: usize,
+        raw_name: &str,
+    ) -> Result<(u32, String), String> {
+        let Some(&(number, _)) = self.profiles.get(profile_index) else {
+            return Err("Vybraný profil neexistuje".into());
+        };
+        let name = sanitize_profile_name_text(raw_name);
+        if name.is_empty() {
+            return Err("Název profilu nesmí být prázdný".into());
+        }
+        if self
+            .profiles
+            .iter()
+            .enumerate()
+            .any(|(idx, (_, existing))| {
+                idx != profile_index && existing.eq_ignore_ascii_case(&name)
+            })
+        {
+            return Err(format!("Profil '{name}' již existuje"));
+        }
+        let _ = rename_native_profile_sav(save_dir, number, &name)?;
+        self.profiles[profile_index].1 = name.clone();
+        if number == self.active_profile_number {
+            self.active_profile_name = name.clone();
+            let _ = live_gameplay_host::save_active_profile(save_dir, number, &name)?;
+        }
+        self.status_message = Some(format!("Profil přejmenován na '{name}'"));
+        Ok((number, name))
+    }
+
+    fn delete_selected_profile(
+        &mut self,
+        save_dir: &std::path::Path,
+    ) -> Result<(u32, String), String> {
+        if self.selected_index >= self.profiles.len() {
+            return Err("Vyber profil ke smazání".into());
+        }
+        if self.profiles.len() <= 1 {
+            return Err("Poslední profil nelze smazat".into());
+        }
+        let (number, name) = self.profiles[self.selected_index].clone();
+        delete_native_profile_files(save_dir, number)?;
+        self.profiles.remove(self.selected_index);
+        self.selected_index = self
+            .selected_index
+            .min(self.profiles.len().saturating_sub(1));
+        if number == self.active_profile_number
+            || live_gameplay_host::load_active_profile(save_dir)
+                .is_some_and(|(active_num, _)| active_num == number)
+        {
+            if let Some((next_num, next_name)) = self.profiles.get(self.selected_index).cloned() {
+                self.active_profile_number = next_num;
+                self.active_profile_name = next_name.clone();
+                let _ = live_gameplay_host::save_active_profile(save_dir, next_num, &next_name);
+            }
+        }
+        self.status_message = Some(format!("Profil '{name}' smazán"));
+        Ok((number, name))
+    }
+
+    fn confirm_name_edit(&mut self, save_dir: &std::path::Path) {
+        let Some(edit) = self.name_edit.take() else {
+            return;
+        };
+        let result = match edit.kind {
+            ProfileNameEditKind::Create => {
+                self.create_new_profile_with_name(save_dir, &edit.buffer)
+            }
+            ProfileNameEditKind::Rename { profile_index } => {
+                self.rename_profile(save_dir, profile_index, &edit.buffer)
+            }
+        };
+        if let Err(err) = result {
+            self.status_message = Some(err);
+            self.name_edit = Some(edit);
+        }
     }
 
     fn select_current(&mut self, save_dir: &std::path::Path) -> Result<(u32, String), String> {
@@ -4159,10 +4469,45 @@ impl ProfileSelectState {
         live_gameplay_host::save_active_profile(save_dir, number, &name)?;
         self.active_profile_number = number;
         self.active_profile_name = name.clone();
+        self.status_message = None;
         Ok((number, name))
     }
 
     fn to_overlay(&self) -> lhr_engine::session_hud_overlay::PauseMenuOverlay {
+        if let Some(edit) = &self.name_edit {
+            let (title, input_row, confirm_row) = match edit.kind {
+                ProfileNameEditKind::Create => {
+                    let preview = if edit.buffer.is_empty() {
+                        let next_num = Self::next_free_number(&self.profiles) + 1;
+                        format!("Název: _ (Enter = Mafián {next_num})")
+                    } else {
+                        format!("Název: {}_", edit.buffer)
+                    };
+                    (
+                        "NOVÝ PROFIL — ZADEJTE NÁZEV".to_string(),
+                        preview,
+                        "[Enter] Vytvořit profil".to_string(),
+                    )
+                }
+                ProfileNameEditKind::Rename { .. } => (
+                    "PŘEJMENOVAT PROFIL".to_string(),
+                    format!("Nový název: {}_", edit.buffer),
+                    "[Enter] Uložit název".to_string(),
+                ),
+            };
+            let base_hint = "Pište název (ASCII/ČJ)  |  Backspace: Smazat znak  |  Enter: Potvrdit  |  Esc: Zrušit";
+            let footer_hint = if let Some(msg) = &self.status_message {
+                format!("{msg}  |  {base_hint}")
+            } else {
+                base_hint.to_string()
+            };
+            return lhr_engine::session_hud_overlay::PauseMenuOverlay {
+                title,
+                selected_index: 0,
+                items: vec![input_row, confirm_row, "[Esc] Zrušit".to_string()],
+                footer_hint,
+            };
+        }
         let mut items: Vec<String> = self
             .profiles
             .iter()
@@ -4174,12 +4519,19 @@ impl ProfileSelectState {
                 }
             })
             .collect();
-        items.push("+ Vytvořit nový profil".to_string());
+        items.push("Nový profil...".to_string());
+        let base_hint =
+            "Šipky: Výběr  |  Enter: Aktivovat  |  N: Nový  |  F2: Přejmenovat  |  Del: Smazat  |  Esc: Zpět";
+        let footer_hint = if let Some(msg) = &self.status_message {
+            format!("{msg}  |  {base_hint}")
+        } else {
+            base_hint.to_string()
+        };
         lhr_engine::session_hud_overlay::PauseMenuOverlay {
             title: "VÝBĚR PROFILU".to_string(),
             selected_index: self.selected_index.min(items.len().saturating_sub(1)),
             items,
-            footer_hint: "Šipky: Výběr  |  Enter: Aktivovat / Vytvořit  |  Esc: Zpět".to_string(),
+            footer_hint,
         }
     }
 }
@@ -4192,33 +4544,116 @@ enum ProfileSelectKeyOutcome {
     CloseToMainMenu,
 }
 
-fn handle_profile_select_key(
+fn fallback_char_for_profile_keycode(code: KeyCode) -> Option<char> {
+    match code {
+        KeyCode::KeyA => Some('a'),
+        KeyCode::KeyB => Some('b'),
+        KeyCode::KeyC => Some('c'),
+        KeyCode::KeyD => Some('d'),
+        KeyCode::KeyE => Some('e'),
+        KeyCode::KeyF => Some('f'),
+        KeyCode::KeyG => Some('g'),
+        KeyCode::KeyH => Some('h'),
+        KeyCode::KeyI => Some('i'),
+        KeyCode::KeyJ => Some('j'),
+        KeyCode::KeyK => Some('k'),
+        KeyCode::KeyL => Some('l'),
+        KeyCode::KeyM => Some('m'),
+        KeyCode::KeyN => Some('n'),
+        KeyCode::KeyO => Some('o'),
+        KeyCode::KeyP => Some('p'),
+        KeyCode::KeyQ => Some('q'),
+        KeyCode::KeyR => Some('r'),
+        KeyCode::KeyS => Some('s'),
+        KeyCode::KeyT => Some('t'),
+        KeyCode::KeyU => Some('u'),
+        KeyCode::KeyV => Some('v'),
+        KeyCode::KeyW => Some('w'),
+        KeyCode::KeyX => Some('x'),
+        KeyCode::KeyY => Some('y'),
+        KeyCode::KeyZ => Some('z'),
+        KeyCode::Digit0 => Some('0'),
+        KeyCode::Digit1 => Some('1'),
+        KeyCode::Digit2 => Some('2'),
+        KeyCode::Digit3 => Some('3'),
+        KeyCode::Digit4 => Some('4'),
+        KeyCode::Digit5 => Some('5'),
+        KeyCode::Digit6 => Some('6'),
+        KeyCode::Digit7 => Some('7'),
+        KeyCode::Digit8 => Some('8'),
+        KeyCode::Digit9 => Some('9'),
+        KeyCode::Space => Some(' '),
+        KeyCode::Minus => Some('-'),
+        KeyCode::Period => Some('.'),
+        _ => None,
+    }
+}
+
+fn handle_profile_select_key_input(
     profile_state: &mut ProfileSelectState,
     save_dir: &std::path::Path,
     code: KeyCode,
+    typed_text: Option<&str>,
 ) -> ProfileSelectKeyOutcome {
+    if profile_state.is_editing_name() {
+        match code {
+            KeyCode::Escape => {
+                profile_state.cancel_name_edit();
+            }
+            KeyCode::Enter | KeyCode::NumpadEnter => {
+                profile_state.confirm_name_edit(save_dir);
+            }
+            KeyCode::Backspace => {
+                let _ = profile_state.pop_name_char();
+            }
+            _ => {
+                if let Some(text) = typed_text {
+                    let _ = profile_state.push_name_text(text);
+                } else if let Some(ch) = fallback_char_for_profile_keycode(code) {
+                    let mut buf = [0u8; 4];
+                    let _ = profile_state.push_name_text(ch.encode_utf8(&mut buf));
+                }
+            }
+        }
+        return ProfileSelectKeyOutcome::RefreshOverlay;
+    }
+
     let count = profile_state.row_count().max(1);
     match code {
         KeyCode::ArrowUp | KeyCode::KeyW => {
             profile_state.selected_index = (profile_state.selected_index + count - 1) % count;
+            profile_state.status_message = None;
             ProfileSelectKeyOutcome::RefreshOverlay
         }
         KeyCode::ArrowDown | KeyCode::KeyS => {
             profile_state.selected_index = (profile_state.selected_index + 1) % count;
+            profile_state.status_message = None;
+            ProfileSelectKeyOutcome::RefreshOverlay
+        }
+        KeyCode::KeyN => {
+            profile_state.begin_create_profile();
+            ProfileSelectKeyOutcome::RefreshOverlay
+        }
+        KeyCode::F2 | KeyCode::KeyR => {
+            profile_state.begin_rename_selected();
+            ProfileSelectKeyOutcome::RefreshOverlay
+        }
+        KeyCode::Delete => {
+            if let Err(error) = profile_state.delete_selected_profile(save_dir) {
+                profile_state.status_message = Some(error);
+            }
             ProfileSelectKeyOutcome::RefreshOverlay
         }
         KeyCode::Enter | KeyCode::NumpadEnter => {
-            let is_create_row = profile_state.selected_index >= profile_state.profiles.len();
+            if profile_state.selected_index >= profile_state.profiles.len() {
+                profile_state.begin_create_profile();
+                return ProfileSelectKeyOutcome::RefreshOverlay;
+            }
             match profile_state.select_current(save_dir) {
-                Ok((number, name)) => {
-                    if is_create_row {
-                        ProfileSelectKeyOutcome::RefreshOverlay
-                    } else {
-                        ProfileSelectKeyOutcome::Selected { number, name }
-                    }
-                }
+                Ok((number, name)) => ProfileSelectKeyOutcome::Selected { number, name },
                 Err(error) => {
                     eprintln!("Nepodařilo se uložit profil: {error}");
+                    profile_state.status_message = Some(error);
                     ProfileSelectKeyOutcome::RefreshOverlay
                 }
             }
@@ -4228,6 +4663,15 @@ fn handle_profile_select_key(
         }
         _ => ProfileSelectKeyOutcome::RefreshOverlay,
     }
+}
+
+#[cfg(test)]
+fn handle_profile_select_key(
+    profile_state: &mut ProfileSelectState,
+    save_dir: &std::path::Path,
+    code: KeyCode,
+) -> ProfileSelectKeyOutcome {
+    handle_profile_select_key_input(profile_state, save_dir, code, None)
 }
 
 const MENU_MUSIC_SAMPLE_RATE: u32 =
@@ -4803,6 +5247,7 @@ impl MainShellApp {
             .ok_or("Menu surface configuration absent")?;
         config.width = size.width.max(1);
         config.height = size.height.max(1);
+        config.present_mode = live_gameplay_host::present_mode_for_vsync(self.options.vsync);
         let renderer = self.app.renderer.as_ref().ok_or("Menu renderer absent")?;
         let swapchain = self.app.swapchain.as_mut().ok_or("Menu swapchain absent")?;
         swapchain.configure_for_device(&renderer.device, config)
@@ -4959,14 +5404,14 @@ impl MainShellApp {
             return;
         };
         if let Some(window) = self.app.window.as_ref() {
-            let current = window.inner_size();
-            if current.width < live_gameplay_host::DEFAULT_WINDOW_VIEWPORT[0]
-                && current.height < live_gameplay_host::DEFAULT_WINDOW_VIEWPORT[1]
-            {
-                let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(
-                    live_gameplay_host::DEFAULT_WINDOW_VIEWPORT[0],
-                    live_gameplay_host::DEFAULT_WINDOW_VIEWPORT[1],
-                ));
+            if self.options.display_mode == lhr_engine::game_options::DisplayMode::Windowed {
+                let current = window.inner_size();
+                let [target_w, target_h] = self.options.resolution_preset.dimensions();
+                if current.width < target_w && current.height < target_h {
+                    live_gameplay_host::apply_window_display_options(window, &self.options);
+                }
+            } else {
+                live_gameplay_host::apply_window_display_options(window, &self.options);
             }
         }
         let Some(menu_renderer) = &self.app.renderer else {
@@ -4990,6 +5435,8 @@ impl MainShellApp {
         };
         surface_config.width = width;
         surface_config.height = height;
+        surface_config.present_mode =
+            live_gameplay_host::present_mode_for_vsync(self.options.vsync);
         let mut gameplay_config =
             launch.build_config(root, [width, height], self.app.options.linear);
         gameplay_config.active_profile_number = self.active_profile_number;
@@ -5197,6 +5644,9 @@ impl MainShellApp {
                 return;
             }
         }
+        self.options = lhr_engine::game_options::GameOptions::load_from_dir(
+            &lhr_engine::save_profile::default_save_dir(),
+        );
         if let Err(error) = self.reconfigure_menu_swapchain() {
             self.app.fail(event_loop, &error);
             return;
@@ -5213,9 +5663,6 @@ impl MainShellApp {
             self.app.fail(event_loop, &error);
             return;
         }
-        self.options = lhr_engine::game_options::GameOptions::load_from_dir(
-            &lhr_engine::save_profile::default_save_dir(),
-        );
         let next_frame_at = std::time::Instant::now() + std::time::Duration::from_millis(16);
         APP_NEXT_FRAME_AT.with(|slot| slot.set(Some(next_frame_at)));
         event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(next_frame_at));
@@ -5264,6 +5711,20 @@ impl MainShellApp {
 impl ApplicationHandler for MainShellApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         self.app.resumed(event_loop);
+        if self.app.mode == AppMode::Menu
+            && !self.app.options.headless
+            && self.app.options.frames == 0
+            && self.app.lab.is_none()
+            && self.app.window.is_some()
+        {
+            if let Some(window) = self.app.window.as_ref() {
+                live_gameplay_host::apply_window_display_options(window, &self.options);
+            }
+            if let Err(error) = self.reconfigure_menu_swapchain() {
+                self.app.fail(event_loop, &error);
+                return;
+            }
+        }
         if std::mem::take(&mut self.pending_intro_logos) {
             for &(name, sx, sy) in &lhr_engine::video_player::STARTUP_LOGO_VIDEOS {
                 self.fmv.enqueue(name, Some((sx, sy)));
@@ -5352,15 +5813,40 @@ impl ApplicationHandler for MainShellApp {
                     ..
                 } => {
                     if let PhysicalKey::Code(code) = event.physical_key {
-                        let pause_action = self.state.active_mut().and_then(|controller| {
-                            let _ = controller.handle_key(
-                                code,
-                                event.state,
-                                event.repeat,
-                                is_synthetic,
-                            );
-                            controller.take_pause_action()
-                        });
+                        let (pause_action, display_sync_result) =
+                            if let Some(controller) = self.state.active_mut() {
+                                let _ = controller.handle_key(
+                                    code,
+                                    event.state,
+                                    event.repeat,
+                                    is_synthetic,
+                                );
+                                let sync_res =
+                                    match (self.app.window.as_ref(), self.app.swapchain.as_ref()) {
+                                        (Some(window), Some(swapchain)) => {
+                                            let res =
+                                                controller.sync_display_options(window, swapchain);
+                                            if res.is_ok() {
+                                                if let Some(cfg) = self.app.config.as_mut() {
+                                                    cfg.present_mode =
+                                                        live_gameplay_host::present_mode_for_vsync(
+                                                            controller.options().vsync,
+                                                        );
+                                                }
+                                            }
+                                            res
+                                        }
+                                        _ => Ok(()),
+                                    };
+                                (controller.take_pause_action(), sync_res)
+                            } else {
+                                (None, Ok(()))
+                            };
+                        if let Err(error) = display_sync_result {
+                            self.teardown_live_gameplay_for_exit();
+                            self.app.fail(event_loop, &error);
+                            return;
+                        }
                         match pause_action {
                             Some(live_gameplay_host::PauseMenuAction::RestartMission) => {
                                 self.restart_live_gameplay(event_loop);
@@ -5639,47 +6125,72 @@ impl ApplicationHandler for MainShellApp {
                 } = &event
                 {
                     if key_event.state == ElementState::Pressed && !*is_synthetic {
-                        if let PhysicalKey::Code(code) = key_event.physical_key {
-                            let allow_repeat = matches!(
-                                code,
-                                KeyCode::ArrowUp
-                                    | KeyCode::ArrowDown
-                                    | KeyCode::KeyW
-                                    | KeyCode::KeyS
-                            );
-                            if !key_event.repeat || allow_repeat {
-                                let save_dir = lhr_engine::save_profile::default_save_dir();
-                                match handle_profile_select_key(profile_state, &save_dir, code) {
-                                    ProfileSelectKeyOutcome::RefreshOverlay => {
-                                        self.active_profile_number =
-                                            profile_state.active_profile_number;
-                                        self.active_profile_name =
-                                            profile_state.active_profile_name.clone();
-                                        if let Err(error) = self.refresh_menu_overlay() {
-                                            self.app.fail(event_loop, &error);
-                                        }
-                                        if let Some(window) = self.app.window.as_ref() {
-                                            window.request_redraw();
-                                        }
+                        let outcome = match key_event.physical_key {
+                            PhysicalKey::Code(code) => {
+                                let allow_repeat = if profile_state.is_editing_name() {
+                                    !matches!(
+                                        code,
+                                        KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Escape
+                                    )
+                                } else {
+                                    matches!(
+                                        code,
+                                        KeyCode::ArrowUp
+                                            | KeyCode::ArrowDown
+                                            | KeyCode::KeyW
+                                            | KeyCode::KeyS
+                                    )
+                                };
+                                if !key_event.repeat || allow_repeat {
+                                    let save_dir = lhr_engine::save_profile::default_save_dir();
+                                    Some(handle_profile_select_key_input(
+                                        profile_state,
+                                        &save_dir,
+                                        code,
+                                        key_event.text.as_deref(),
+                                    ))
+                                } else {
+                                    None
+                                }
+                            }
+                            _ if profile_state.is_editing_name() => key_event
+                                .text
+                                .as_deref()
+                                .filter(|text| profile_state.push_name_text(text))
+                                .map(|_| ProfileSelectKeyOutcome::RefreshOverlay),
+                            _ => None,
+                        };
+                        if let Some(outcome) = outcome {
+                            match outcome {
+                                ProfileSelectKeyOutcome::RefreshOverlay => {
+                                    self.active_profile_number =
+                                        profile_state.active_profile_number;
+                                    self.active_profile_name =
+                                        profile_state.active_profile_name.clone();
+                                    if let Err(error) = self.refresh_menu_overlay() {
+                                        self.app.fail(event_loop, &error);
                                     }
-                                    ProfileSelectKeyOutcome::Selected { number, name } => {
-                                        println!(
-                                            "Active profile selected: '{}' (savegame/mafia{:03}.sav)",
-                                            name, number
-                                        );
-                                        self.active_profile_number = number;
-                                        self.active_profile_name = name;
-                                        self.dispatch_menu_transition(
-                                            event_loop,
-                                            MenuShellTransition::ReturnToMainMenu,
-                                        );
+                                    if let Some(window) = self.app.window.as_ref() {
+                                        window.request_redraw();
                                     }
-                                    ProfileSelectKeyOutcome::CloseToMainMenu => {
-                                        self.dispatch_menu_transition(
-                                            event_loop,
-                                            MenuShellTransition::ReturnToMainMenu,
-                                        );
-                                    }
+                                }
+                                ProfileSelectKeyOutcome::Selected { number, name } => {
+                                    println!(
+                                        "Active profile selected: '{}' (savegame/mafia{:03}.sav)",
+                                        name, number
+                                    );
+                                    self.active_profile_number = number;
+                                    self.active_profile_name = name;
+                                    self.dispatch_menu_transition(
+                                        event_loop,
+                                        MenuShellTransition::ReturnToMainMenu,
+                                    );
+                                }
+                                ProfileSelectKeyOutcome::CloseToMainMenu => {
+                                    self.dispatch_menu_transition(
+                                        event_loop,
+                                        MenuShellTransition::ReturnToMainMenu,
+                                    );
                                 }
                             }
                         }
@@ -5777,6 +6288,9 @@ impl ApplicationHandler for MainShellApp {
                                     | KeyCode::KeyD
                             );
                             if !key_event.repeat || allow_repeat {
+                                let prev_display_mode = self.options.display_mode;
+                                let prev_resolution = self.options.resolution_preset;
+                                let prev_vsync = self.options.vsync;
                                 if let OptionsMenuKeyOutcome::RefreshOverlay { save } =
                                     handle_options_menu_key(
                                         &mut self.options_open,
@@ -5791,6 +6305,23 @@ impl ApplicationHandler for MainShellApp {
                                                 self.options.music_volume,
                                                 self.options.sfx_volume,
                                             );
+                                        }
+                                        if self.options.display_mode != prev_display_mode
+                                            || self.options.resolution_preset != prev_resolution
+                                        {
+                                            if let Some(window) = self.app.window.as_ref() {
+                                                live_gameplay_host::apply_window_display_options(
+                                                    window,
+                                                    &self.options,
+                                                );
+                                            }
+                                        }
+                                        if self.options.vsync != prev_vsync {
+                                            if let Err(error) = self.reconfigure_menu_swapchain() {
+                                                eprintln!(
+                                                    "Nepodařilo se aplikovat nastavení VSync: {error}"
+                                                );
+                                            }
                                         }
                                         if let Err(error) = self.options.save_to_dir(
                                             &lhr_engine::save_profile::default_save_dir(),
@@ -5914,7 +6445,10 @@ impl ApplicationHandler for MainShellApp {
                         }
                         match code {
                             KeyCode::Enter | KeyCode::NumpadEnter => {
-                                let action = self.app.ui.as_ref().unwrap().activate();
+                                let Some(action) = self.app.ui.as_ref().map(menu::MenuUi::activate)
+                                else {
+                                    return;
+                                };
                                 println!("Menu activate: {action:?}");
                                 let transition = resolve_menu_shell_transition(
                                     &self.state.phase(),
@@ -5969,14 +6503,18 @@ impl ApplicationHandler for MainShellApp {
                     {
                         return;
                     }
-                    let size = self.app.window.as_ref().unwrap().inner_size();
+                    let Some(window) = self.app.window.as_ref() else {
+                        return;
+                    };
+                    let size = window.inner_size();
                     let viewport = [size.width, size.height];
-                    if self
-                        .app
-                        .pointer
-                        .select_for_click(self.app.ui.as_mut().unwrap(), viewport)
-                    {
-                        let action = self.app.ui.as_ref().unwrap().activate();
+                    let clicked_action = self.app.ui.as_mut().and_then(|ui| {
+                        self.app
+                            .pointer
+                            .select_for_click(ui, viewport)
+                            .then(|| ui.activate())
+                    });
+                    if let Some(action) = clicked_action {
                         println!("Menu activate: {action:?}");
                         let transition = resolve_menu_shell_transition(
                             &self.current_shell_phase(),
@@ -6956,8 +7494,14 @@ fn run() -> Result<(), String> {
         );
     }
     if options.mission_load_probe {
-        let root = options.root.as_deref().unwrap();
-        let mission = options.mission.as_deref().unwrap();
+        let root = options
+            .root
+            .as_deref()
+            .ok_or("--mission-load-probe requires --root")?;
+        let mission = options
+            .mission
+            .as_deref()
+            .ok_or("--mission-load-probe requires --mission")?;
         if let Some(layout) = options.probe_window_layout {
             return freeride_window::run("Mission start diagnostic", |host| {
                 mission_load_probe::run(
@@ -7137,20 +7681,24 @@ fn run() -> Result<(), String> {
                     )?;
                 }
                 let frame = scene_frame.as_ref().ok_or("Canonical Scene frame absent")?;
+                let capture_path = options
+                    .capture
+                    .as_deref()
+                    .ok_or("Headless capture path absent")?;
                 if mode == AppMode::Menu {
                     renderer.capture_scene_frame_with_overlay(
                         INITIAL_CAR_VIEWPORT[0],
                         INITIAL_CAR_VIEWPORT[1],
                         frame,
                         menu::DESIGN,
-                        options.capture.as_deref().unwrap(),
+                        capture_path,
                     )
                 } else {
                     renderer.capture_scene_frame(
                         INITIAL_CAR_VIEWPORT[0],
                         INITIAL_CAR_VIEWPORT[1],
                         frame,
-                        options.capture.as_deref().unwrap(),
+                        capture_path,
                     )
                 }
             })();
@@ -7195,11 +7743,15 @@ fn run() -> Result<(), String> {
                         renderer.clear_mesh_lighting(i)?;
                     }
                 }
+                let capture_path = options
+                    .capture
+                    .as_deref()
+                    .ok_or("Headless capture path absent")?;
                 let result = renderer.capture_scene_frame(
                     INITIAL_CAR_VIEWPORT[0],
                     INITIAL_CAR_VIEWPORT[1],
                     &snapshot.frame,
-                    options.capture.as_deref().unwrap(),
+                    capture_path,
                 );
                 renderer.device.poll(wgpu::Maintain::Wait);
                 result
@@ -7269,20 +7821,18 @@ fn run() -> Result<(), String> {
                 &mut renderer,
                 runtime_engine.driver_time(),
             )?;
+            let capture_path = options
+                .capture
+                .as_deref()
+                .ok_or("Headless capture path absent")?;
             if mode == AppMode::Menu {
-                renderer.capture_with_overlay(
-                    640,
-                    480,
-                    &camera,
-                    menu::DESIGN,
-                    options.capture.as_deref().unwrap(),
-                )?;
+                renderer.capture_with_overlay(640, 480, &camera, menu::DESIGN, capture_path)?;
             } else {
                 renderer.capture(
                     INITIAL_CAR_VIEWPORT[0],
                     INITIAL_CAR_VIEWPORT[1],
                     &camera,
-                    options.capture.as_deref().unwrap(),
+                    capture_path,
                 )?;
             }
             println!("GPU readback capture complete");
@@ -8921,10 +9471,10 @@ mod menu_live_gameplay_state_machine_tests {
         let overlay = build_options_menu_overlay(&options, idx);
         assert_eq!(overlay.title, "NASTAVENÍ");
         assert_eq!(overlay.items.len(), options.menu_items().len());
-        assert_eq!(overlay.items.len(), 14);
+        assert_eq!(overlay.items.len(), 18);
         assert_eq!(overlay.selected_index, 2);
         assert_eq!(overlay.items[2], "Jednotky rychlosti: MPH");
-        assert_eq!(overlay.items[13], "Zpět");
+        assert_eq!(overlay.items[17], "Zpět");
 
         // Toggle row 11 (sun_shadows) and row 12 (planar_reflections) via KeyD / Enter.
         idx = 11;
@@ -8944,13 +9494,43 @@ mod menu_live_gameplay_state_machine_tests {
         assert_eq!(options.planar_reflections, !refl_before);
         assert!(open);
 
-        // Wrap ArrowUp from 0 -> 13 ("Zpět"), then Enter closes modal.
+        // Adjust rows 13..=16 (display_mode, resolution_preset, vsync, key_bindings).
+        idx = 13;
+        let mode_before = options.display_mode;
+        assert_eq!(
+            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::ArrowRight),
+            OptionsMenuKeyOutcome::RefreshOverlay { save: true }
+        );
+        assert_ne!(options.display_mode, mode_before);
+        idx = 14;
+        let res_before = options.resolution_preset;
+        assert_eq!(
+            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::ArrowRight),
+            OptionsMenuKeyOutcome::RefreshOverlay { save: true }
+        );
+        assert_ne!(options.resolution_preset, res_before);
+        idx = 15;
+        let vsync_before = options.vsync;
+        assert_eq!(
+            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::Enter),
+            OptionsMenuKeyOutcome::RefreshOverlay { save: true }
+        );
+        assert_eq!(options.vsync, !vsync_before);
+        idx = 16;
+        let preset_before = options.key_bindings.preset_label();
+        assert_eq!(
+            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::ArrowRight),
+            OptionsMenuKeyOutcome::RefreshOverlay { save: true }
+        );
+        assert_ne!(options.key_bindings.preset_label(), preset_before);
+
+        // Wrap ArrowUp from 0 -> 17 ("Zpět"), then Enter closes modal.
         idx = 0;
         assert_eq!(
             handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::ArrowUp),
             OptionsMenuKeyOutcome::RefreshOverlay { save: false }
         );
-        assert_eq!(idx, 13);
+        assert_eq!(idx, 17);
         assert_eq!(
             handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::Enter),
             OptionsMenuKeyOutcome::RefreshOverlay { save: true }
@@ -9150,12 +9730,19 @@ mod menu_live_gameplay_state_machine_tests {
             other => panic!("expected Selected for Salieri, got {other:?}"),
         }
 
-        // Select the "+ Vytvořit nový profil" row and create a 4th binary profile.
+        // Select the "Nový profil..." row: first Enter enters text-input mode,
+        // second Enter with blank buffer confirms default "Mafián N".
         selector.selected_index = selector.profiles.len();
         assert_eq!(
             handle_profile_select_key(&mut selector, &tmp_dir, KeyCode::Enter),
             ProfileSelectKeyOutcome::RefreshOverlay
         );
+        assert!(selector.is_editing_name());
+        assert_eq!(
+            handle_profile_select_key(&mut selector, &tmp_dir, KeyCode::Enter),
+            ProfileSelectKeyOutcome::RefreshOverlay
+        );
+        assert!(!selector.is_editing_name());
         assert_eq!(selector.profiles.len(), 4);
         assert!(discover_native_profiles(&tmp_dir).len() >= 3);
         assert_eq!(
@@ -9175,6 +9762,127 @@ mod menu_live_gameplay_state_machine_tests {
             lhr_engine::load_save_ui::MAX_PROFILES
         );
         assert!(selector.create_new_profile(&tmp_dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn profile_select_custom_czech_name_rename_and_safe_deletion_state_machine() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lhr-profile-create-rename-delete-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let _ = write_native_profile_sav(&tmp_dir, 0, "Tommy").unwrap();
+        let _ = live_gameplay_host::save_active_profile(&tmp_dir, 0, "Tommy").unwrap();
+
+        let mut selector = ProfileSelectState::open(&tmp_dir, None);
+        assert_eq!(selector.profiles.len(), 3);
+
+        // Press 'N' -> enters text-input mode, type custom Czech name with Backspace edit, Esc cancels.
+        assert_eq!(
+            handle_profile_select_key_input(&mut selector, &tmp_dir, KeyCode::KeyN, Some("n")),
+            ProfileSelectKeyOutcome::RefreshOverlay
+        );
+        assert!(selector.is_editing_name());
+        let _ =
+            handle_profile_select_key_input(&mut selector, &tmp_dir, KeyCode::KeyT, Some("Tomáš!"));
+        let _ = handle_profile_select_key_input(&mut selector, &tmp_dir, KeyCode::Backspace, None);
+        let _ = handle_profile_select_key_input(&mut selector, &tmp_dir, KeyCode::Escape, None);
+        assert!(!selector.is_editing_name());
+        assert_eq!(selector.profiles.len(), 3);
+
+        // Enter create mode via 'N', type "Lukáš Říha", edit with Backspace + retype, Enter confirms.
+        let _ = handle_profile_select_key_input(&mut selector, &tmp_dir, KeyCode::KeyN, Some("n"));
+        assert!(selector.is_editing_name());
+        let _ = handle_profile_select_key_input(
+            &mut selector,
+            &tmp_dir,
+            KeyCode::KeyL,
+            Some("Lukáš Říhx"),
+        );
+        let _ = handle_profile_select_key_input(&mut selector, &tmp_dir, KeyCode::Backspace, None);
+        let _ = handle_profile_select_key_input(&mut selector, &tmp_dir, KeyCode::KeyA, Some("a"));
+        let edit_overlay = selector.to_overlay();
+        assert!(edit_overlay.items[0].contains("Lukáš Říha"));
+        let _ = handle_profile_select_key_input(&mut selector, &tmp_dir, KeyCode::Enter, None);
+        assert!(!selector.is_editing_name());
+        assert_eq!(selector.profiles.len(), 4);
+        let (created_num, created_name) = selector.profiles.last().cloned().unwrap();
+        assert_eq!(created_name, "Lukáš Říha");
+        let decoded = read_native_profile_sav(&tmp_dir, created_num).expect("created .sav");
+        assert_eq!(decoded.name_str(), "Lukáš Říha");
+
+        // Create another profile with blank input -> defaults to "Mafián N".
+        selector.selected_index = selector.profiles.len(); // "Nový profil..."
+        let _ = handle_profile_select_key(&mut selector, &tmp_dir, KeyCode::Enter);
+        assert!(selector.is_editing_name());
+        let _ = handle_profile_select_key(&mut selector, &tmp_dir, KeyCode::Enter);
+        assert!(!selector.is_editing_name());
+        assert_eq!(selector.profiles.len(), 5);
+        assert!(selector.profiles[4].1.starts_with("Mafián "));
+
+        // Rename the newly created default profile via F2.
+        let rename_num = selector.profiles[4].0;
+        let _ = handle_profile_select_key(&mut selector, &tmp_dir, KeyCode::F2);
+        assert!(selector.is_editing_name());
+        for _ in 0..24 {
+            let _ = handle_profile_select_key(&mut selector, &tmp_dir, KeyCode::Backspace);
+        }
+        let _ = handle_profile_select_key_input(
+            &mut selector,
+            &tmp_dir,
+            KeyCode::KeyV,
+            Some("Vincenzo"),
+        );
+        let _ = handle_profile_select_key(&mut selector, &tmp_dir, KeyCode::Enter);
+        assert!(!selector.is_editing_name());
+        assert_eq!(selector.profiles[4].1, "Vincenzo");
+        let decoded_renamed = read_native_profile_sav(&tmp_dir, rename_num).expect("renamed .sav");
+        assert_eq!(decoded_renamed.name_str(), "Vincenzo");
+
+        // Attach a dummy binary save slot + .lhrsave mirror + legacy profile.txt to profile 4,
+        // then delete it with Delete and verify all associated files are safely cleaned up.
+        let slot0 = lhr_engine::binary_savegame::binary_slot_path(&tmp_dir, rename_num, 0).unwrap();
+        std::fs::create_dir_all(slot0.parent().unwrap()).unwrap();
+        std::fs::write(&slot0, b"slot0").unwrap();
+        let mirror0 = slot0.with_added_extension("lhrsave");
+        std::fs::write(&mirror0, b"mirror0").unwrap();
+        let legacy_profile_txt = tmp_dir.join("profile.txt");
+        std::fs::write(&legacy_profile_txt, format!("{rename_num}\nVincenzo\n")).unwrap();
+        let sav_path =
+            lhr_engine::binary_savegame::binary_profile_path(&tmp_dir, rename_num).unwrap();
+        assert!(sav_path.exists());
+
+        selector.selected_index = 4;
+        let _ = handle_profile_select_key(&mut selector, &tmp_dir, KeyCode::Delete);
+        assert_eq!(selector.profiles.len(), 4);
+        assert!(!sav_path.exists());
+        assert!(!slot0.exists());
+        assert!(!mirror0.exists());
+        assert!(!legacy_profile_txt.exists());
+
+        // Delete down to the last remaining profile, then verify deleting the last profile is refused.
+        while selector.profiles.len() > 1 {
+            selector.selected_index = selector.profiles.len() - 1;
+            let _ = handle_profile_select_key(&mut selector, &tmp_dir, KeyCode::Delete);
+        }
+        assert_eq!(selector.profiles.len(), 1);
+        selector.selected_index = 0;
+        let last_profile = selector.profiles[0].clone();
+        let _ = handle_profile_select_key(&mut selector, &tmp_dir, KeyCode::Delete);
+        assert_eq!(selector.profiles.len(), 1);
+        assert_eq!(selector.profiles[0], last_profile);
+        let refused_overlay = selector.to_overlay();
+        assert!(
+            refused_overlay
+                .footer_hint
+                .contains("Poslední profil nelze smazat"),
+            "expected Czech refusal status note, got: {}",
+            refused_overlay.footer_hint
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

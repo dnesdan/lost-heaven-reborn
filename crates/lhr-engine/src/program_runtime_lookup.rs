@@ -179,6 +179,130 @@ pub trait RuntimeLookupWorld: LookupWorldBackend {
     ) -> Result<bool, RuntimeError> {
         Ok(false)
     }
+    /// `CMD_FRM_ISON` (`16`, `C_program.cpp:8602-8612`): reports bit 0
+    /// (`FRMFLAGS_ON`) of `frame`. Reads `presentation_owners().arena` when
+    /// available; defaults to `Ok(false)` for mock worlds.
+    fn frame_is_on(&mut self, frame: FrameReferenceId) -> Result<bool, RuntimeError> {
+        if let Ok(view) = self.presentation_owners() {
+            let key = crate::actor_world::live_frame_key(view.arena, frame)
+                .map_err(|why| RuntimeError::Effect(format!("FRM_ISON: {why}")))?;
+            let state = view
+                .arena
+                .state(key)
+                .map_err(|why| RuntimeError::Effect(format!("FRM_ISON: {why:?}")))?;
+            return Ok(state.flags & 1 != 0);
+        }
+        Ok(false)
+    }
+    /// `CMD_AIRPLANE_ISDESTROYED` (`145`, `C_program.cpp:5383-5390`): returns
+    /// `Some(destroyed)` when `actor` is `ACTOR_AIRPLANE`, else `None`.
+    fn airplane_is_destroyed(
+        &mut self,
+        _actor: ActorReferenceId,
+    ) -> Result<Option<bool>, RuntimeError> {
+        Ok(None)
+    }
+    /// `CMD_WAGON_GETLASTNODE` (`161`, `C_program.cpp:5556-5564`): returns
+    /// `Some(last_node)` when `actor` is `ACTOR_WAGON`, else `None`.
+    fn wagon_last_node(&mut self, _actor: ActorReferenceId) -> Result<Option<i32>, RuntimeError> {
+        Ok(None)
+    }
+    /// `CMD_CAR_INWATER` (`203`, `C_program.cpp:6010-6018`): returns
+    /// `Some(in_water)` when `actor` is `ACTOR_CAR`, else `None`.
+    fn car_in_water(&mut self, _actor: ActorReferenceId) -> Result<Option<bool>, RuntimeError> {
+        Ok(None)
+    }
+    /// `CMD_ACTOR_DUPLICATE` (`219`, `C_program.cpp:6246-6300`): duplicates
+    /// `source`'s model frame (`"D"` suffix) into a new temporary actor.
+    fn actor_duplicate(
+        &mut self,
+        _source: ActorReferenceId,
+        _plain_actor: bool,
+    ) -> Result<Option<ActorReferenceId>, RuntimeError> {
+        Ok(None)
+    }
+    /// `CMD_HUMAN_HAVEBOX` (`222`, `C_program.cpp:6335-6359`): returns `None`
+    /// for non-humans, `Some(None)` for a human without a box, or
+    /// `Some(Some(box_index))` when carrying a box. Reads `mission_actor_owners()`
+    /// directly when available.
+    fn human_have_box(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<Option<Option<i32>>, RuntimeError> {
+        if let Ok((world, _)) = self.mission_actor_owners() {
+            use crate::human_actor::{ACTOR_ENTITY, ACTOR_PLAYER};
+            let error = |e| RuntimeError::Effect(format!("HUMAN_HAVEBOX: {e:?}"));
+            if !matches!(
+                world.actor_type_word(actor).map_err(error)?,
+                ACTOR_PLAYER | ACTOR_ENTITY
+            ) {
+                return Ok(None);
+            }
+            let human = world.human(actor).map_err(error)?;
+            if human.carried_box().is_present() {
+                return Ok(Some(Some(human.runtime.box_index)));
+            }
+            return Ok(Some(None));
+        }
+        Ok(None)
+    }
+    /// `CMD_SET_REMOTE_FLOAT` (`230`), `CMD_SET_REMOTE_FRAME` (`231`), and
+    /// `CMD_SET_REMOTE_ACTOR` (`232`) (`C_program.cpp:6457-6517`): writes into
+    /// `target`'s script register bank synchronously. Returns `Ok(true)` when
+    /// handled directly on the world, or `Ok(false)` to forward
+    /// [`RuntimeEffect::RemoteRegisterWrite`] to the effects backend.
+    fn set_remote_register(
+        &mut self,
+        _target: ActorReferenceId,
+        _remote_reg: i32,
+        _value: super::RemoteRegisterValue,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
+    /// `CMD_CTRL_READ` (`297`, `pressed = false`) and `CMD_CTRL_READEX` (`298`,
+    /// `pressed = true`) (`C_program.cpp:7379-7406`).
+    fn ctrl_read(&mut self, _control_id: i32, _pressed: bool) -> Result<f32, RuntimeError> {
+        Ok(0.0)
+    }
+    /// `CMD_FRAMEISTELEPHONE` (`314`, `C_program.cpp:7556-7563`).
+    fn frame_is_telephone(&mut self, _frame: FrameReferenceId) -> Result<bool, RuntimeError> {
+        Ok(false)
+    }
+    /// `CMD_PUMPER_CANWORK` (`384`, `C_program.cpp:8504-8511`,
+    /// `C_pumper::ScriptCanPump`): `1` (can pump), `0` (panic), or `-1` (missing).
+    fn pumper_can_work(&mut self, _pumper_id: u32) -> Result<i32, RuntimeError> {
+        Ok(-1)
+    }
+    /// `CMD_POCZKURVENYCHBEDENCAR` (`390`, `C_program.cpp:8552-8564`): returns
+    /// `Some(count)` when `car` is `ACTOR_CAR`, else `None`.
+    fn car_box_count(
+        &mut self,
+        _car: ActorReferenceId,
+        _group_id: i32,
+    ) -> Result<Option<i32>, RuntimeError> {
+        Ok(None)
+    }
+    /// `CMD_HUMAN_GETACTANIMID` (`391`, `C_program.cpp:8580-8593`): reads
+    /// `C_human::anim_id` directly from `mission_actor_owners()` when available.
+    fn human_act_anim_id(&mut self, actor: ActorReferenceId) -> Result<Option<i32>, RuntimeError> {
+        if let Ok((world, _)) = self.mission_actor_owners() {
+            use crate::human_actor::{ACTOR_ENTITY, ACTOR_PLAYER};
+            let error = |e| RuntimeError::Effect(format!("HUMAN_GETACTANIMID: {e:?}"));
+            if !matches!(
+                world.actor_type_word(actor).map_err(error)?,
+                ACTOR_PLAYER | ACTOR_ENTITY
+            ) {
+                return Ok(None);
+            }
+            let human = world.human(actor).map_err(error)?;
+            return Ok(Some(human.anim_id()));
+        }
+        Ok(None)
+    }
+    /// `CMD_ISVALIDTAXIPASSENGER` (`394`, `C_program.cpp:8646-8653`).
+    fn is_valid_taxi_passenger(&mut self) -> Result<bool, RuntimeError> {
+        Ok(false)
+    }
     fn runtime_message_beep(
         &mut self,
         fields: RuntimeView<'_>,
@@ -536,6 +660,65 @@ impl<B: RuntimeBackend, W: RuntimeLookupWorld> RuntimeBackend for LookupRuntimeB
         self.world
             .enemy_can_see(observer, target, max_dist, fov_cos, collision)
     }
+    fn script_frame_is_on(&mut self, frame: FrameReferenceId) -> Result<bool, RuntimeError> {
+        self.world.frame_is_on(frame)
+    }
+    fn script_airplane_is_destroyed(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<Option<bool>, RuntimeError> {
+        self.world.airplane_is_destroyed(actor)
+    }
+    fn script_wagon_last_node(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<Option<i32>, RuntimeError> {
+        self.world.wagon_last_node(actor)
+    }
+    fn script_car_in_water(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<Option<bool>, RuntimeError> {
+        self.world.car_in_water(actor)
+    }
+    fn script_actor_duplicate(
+        &mut self,
+        source: ActorReferenceId,
+        plain_actor: bool,
+    ) -> Result<Option<ActorReferenceId>, RuntimeError> {
+        self.world.actor_duplicate(source, plain_actor)
+    }
+    fn script_human_have_box(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<Option<Option<i32>>, RuntimeError> {
+        self.world.human_have_box(actor)
+    }
+    fn script_ctrl_read(&mut self, control_id: i32, pressed: bool) -> Result<f32, RuntimeError> {
+        self.world.ctrl_read(control_id, pressed)
+    }
+    fn script_frame_is_telephone(&mut self, frame: FrameReferenceId) -> Result<bool, RuntimeError> {
+        self.world.frame_is_telephone(frame)
+    }
+    fn script_pumper_can_work(&mut self, pumper_id: u32) -> Result<i32, RuntimeError> {
+        self.world.pumper_can_work(pumper_id)
+    }
+    fn script_car_box_count(
+        &mut self,
+        car: ActorReferenceId,
+        group_id: i32,
+    ) -> Result<Option<i32>, RuntimeError> {
+        self.world.car_box_count(car, group_id)
+    }
+    fn script_human_act_anim_id(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<Option<i32>, RuntimeError> {
+        self.world.human_act_anim_id(actor)
+    }
+    fn script_is_valid_taxi_passenger(&mut self) -> Result<bool, RuntimeError> {
+        self.world.is_valid_taxi_passenger()
+    }
     fn random_source(&self) -> Option<crate::game_housekeeping::GameRandomSource> {
         self.effects.random_source()
     }
@@ -695,6 +878,16 @@ impl<B: RuntimeBackend, W: RuntimeLookupWorld> RuntimeBackend for LookupRuntimeB
                 }
             }
             return Ok(());
+        }
+        if let RuntimeEffect::RemoteRegisterWrite {
+            target,
+            remote_reg,
+            value,
+        } = effect
+        {
+            if self.world.set_remote_register(target, remote_reg, value)? {
+                return Ok(());
+            }
         }
         self.effects.effect(fields, effect, published)
     }

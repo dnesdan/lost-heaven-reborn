@@ -2,6 +2,8 @@
 name = "lhr-engine"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
+license.workspace = true
 [dependencies]
 lhr-assets = { path = "../lhr-assets" }
 lhr-render = { path = "../lhr-render" }

@@ -505,7 +505,10 @@ impl MissionLoadSession {
     /// C_shvestky::Tick skips crime evaluation when inactive (mafia-re
     /// 2a0d9f5 game/ai/C_shvestky.cpp:225-228). Freeride uses its selected
     /// density. An Open-only controller need not have selected a chapter.
-    pub(super) fn police_enabled(&self) -> bool {
+    pub(in crate::mission_load_session) fn police_enabled(&self) -> bool {
+        if self.gameplay_tick.mission_scripts.m62.m7_police_stopped {
+            return false;
+        }
         if !self.allows_police_response() {
             return false;
         }

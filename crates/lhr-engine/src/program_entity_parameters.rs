@@ -349,4 +349,71 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn m62a_railway_and_box_entity_opcodes_match_original_arities() {
+        // 0x1015 ENEMY_USE_RAILWAY: exact 1 word (search radius).
+        assert_eq!(
+            decode(0x1015, &mut b"25.5\0".to_vec())
+                .unwrap()
+                .parameter()
+                .unwrap()
+                .word(0),
+            Some(b"25.5".as_slice())
+        );
+        assert!(decode(0x1015, &mut b"\0".to_vec()).is_err());
+        assert!(decode(0x1015, &mut b"10, 20\0".to_vec()).is_err());
+
+        // 0x101b ENEMY_EXIT_RAILWAY: any count (0 args normal).
+        assert_eq!(
+            decode(0x101b, &mut b"\0".to_vec())
+                .unwrap()
+                .parameter()
+                .unwrap()
+                .count(),
+            0
+        );
+
+        // 0x101e ENEMY_BOX_GOTO: 1 or 2 words (group id, optional stop dist).
+        assert_eq!(
+            decode(0x101e, &mut b"2\0".to_vec())
+                .unwrap()
+                .parameter()
+                .unwrap()
+                .count(),
+            1
+        );
+        assert_eq!(
+            decode(0x101e, &mut b"2, 1.5\0".to_vec())
+                .unwrap()
+                .parameter()
+                .unwrap()
+                .word(1),
+            Some(b"1.5".as_slice())
+        );
+        assert!(decode(0x101e, &mut b"\0".to_vec()).is_err());
+        assert!(decode(0x101e, &mut b"1, 2, 3\0".to_vec()).is_err());
+
+        // 0x101f ENEMY_BOX_TAKE: exact 1 word (group id).
+        assert_eq!(
+            decode(0x101f, &mut b"4\0".to_vec())
+                .unwrap()
+                .parameter()
+                .unwrap()
+                .word(0),
+            Some(b"4".as_slice())
+        );
+        assert!(decode(0x101f, &mut b"\0".to_vec()).is_err());
+        assert!(decode(0x101f, &mut b"4, 5\0".to_vec()).is_err());
+
+        // 0x1020 ENEMY_BOX_PUT: any count (0 args normal).
+        assert_eq!(
+            decode(0x1020, &mut b"\0".to_vec())
+                .unwrap()
+                .parameter()
+                .unwrap()
+                .count(),
+            0
+        );
+    }
 }

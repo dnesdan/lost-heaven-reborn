@@ -64,6 +64,9 @@ pub struct MissionProgramWorldContext<'a, B, D> {
     vehicle_sectors: Option<&'a mut VehicleSectorStatics>,
     freeride_traffic: Option<FreerideTraffic<'a>>,
     inventory_definitions: Option<InventoryDefinitions<'a>>,
+    m62_bridge: Option<
+        crate::mission_load_session::mission_script_tick::m62_setpieces::SharedM62LookupBridge,
+    >,
 }
 
 /// One lazy projection per program pass. Only the immutable item table is
@@ -140,7 +143,15 @@ impl<'a, B: RuntimeBackend, D: MissionProgramDiagnostic> MissionProgramWorldCont
             vehicle_sectors: None,
             freeride_traffic: None,
             inventory_definitions: None,
+            m62_bridge: None,
         }
+    }
+    pub(crate) fn with_m62_bridge(
+        mut self,
+        bridge: crate::mission_load_session::mission_script_tick::m62_setpieces::SharedM62LookupBridge,
+    ) -> Self {
+        self.m62_bridge = Some(bridge);
+        self
     }
     pub(crate) fn with_actor_factory(
         mut self,
@@ -474,6 +485,7 @@ impl<'a, B: RuntimeBackend, D: MissionProgramDiagnostic> MissionProgramWorldCont
                     .freeride_traffic
                     .as_mut()
                     .map(FreerideTraffic::reborrow),
+                m62_bridge: self.m62_bridge.clone(),
             },
             self.actor_factory.as_deref_mut(),
         )
@@ -512,6 +524,9 @@ struct MissionLookupWorld<'a, D> {
     locales: ProgramWorldLocales,
     vehicle_sectors: Option<&'a mut VehicleSectorStatics>,
     freeride_traffic: Option<FreerideTraffic<'a>>,
+    m62_bridge: Option<
+        crate::mission_load_session::mission_script_tick::m62_setpieces::SharedM62LookupBridge,
+    >,
 }
 impl<D> MissionLookupWorld<'_, D> {
     // Both the manager and the detector borrow the same C_game lists.
@@ -1279,6 +1294,364 @@ impl<D: MissionProgramDiagnostic> RuntimeLookupWorld for MissionLookupWorld<'_, 
         }
         Ok(true)
     }
+    fn airplane_is_destroyed(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<Option<bool>, RuntimeError> {
+        const ACTOR_AIRPLANE: u32 = crate::airplane_actor::AIRPLANE_ACTOR_TYPE as u32;
+        let error = |e| match e {
+            crate::actor_world::ActorWorldError::StaleActor(id) => {
+                RuntimeError::Lookup(LookupError::StaleActor(id))
+            }
+            other => RuntimeError::Effect(format!("AIRPLANE_ISDESTROYED: {other:?}")),
+        };
+        if self.world.actor_type_word(actor).map_err(error)? != ACTOR_AIRPLANE {
+            return Ok(None);
+        }
+        let bridge_destroyed = self
+            .m62_bridge
+            .as_ref()
+            .and_then(|b| {
+                b.borrow()
+                    .airplanes_destroyed
+                    .get(&actor.identity())
+                    .copied()
+            })
+            .unwrap_or(false);
+        let dead = self.world.actor_dead(actor).unwrap_or(false);
+        Ok(Some(bridge_destroyed || dead))
+    }
+
+    fn wagon_last_node(&mut self, actor: ActorReferenceId) -> Result<Option<i32>, RuntimeError> {
+        const ACTOR_WAGON: u32 = 30;
+        let error = |e| match e {
+            crate::actor_world::ActorWorldError::StaleActor(id) => {
+                RuntimeError::Lookup(LookupError::StaleActor(id))
+            }
+            other => RuntimeError::Effect(format!("WAGON_GETLASTNODE: {other:?}")),
+        };
+        if self.world.actor_type_word(actor).map_err(error)? != ACTOR_WAGON {
+            return Ok(None);
+        }
+        let last_node = self
+            .m62_bridge
+            .as_ref()
+            .and_then(|b| b.borrow().wagons_last_node.get(&actor.identity()).copied())
+            .unwrap_or(-1);
+        Ok(Some(last_node))
+    }
+
+    fn car_in_water(&mut self, actor: ActorReferenceId) -> Result<Option<bool>, RuntimeError> {
+        let error = |e| match e {
+            crate::actor_world::ActorWorldError::StaleActor(id) => {
+                RuntimeError::Lookup(LookupError::StaleActor(id))
+            }
+            other => RuntimeError::Effect(format!("CAR_INWATER: {other:?}")),
+        };
+        if self.world.actor_type_word(actor).map_err(error)? != crate::human_actor::ACTOR_CAR {
+            return Ok(None);
+        }
+        if let Some(bridge) = self.m62_bridge.as_ref() {
+            let guard = bridge.borrow();
+            if guard.cars_over_water_material.contains(&actor.identity()) {
+                return Ok(Some(true));
+            }
+            if let Some(water_y) = guard.detected_water_plane_y {
+                if let Some(pos) = resolve_lookup_actor_pos(self.world, self.arena, actor) {
+                    if pos[1].is_finite() && water_y.is_finite() && pos[1] < water_y - 0.1 {
+                        return Ok(Some(true));
+                    }
+                }
+            }
+        }
+        Ok(Some(false))
+    }
+
+    fn actor_duplicate(
+        &mut self,
+        source: ActorReferenceId,
+        plain_actor: bool,
+    ) -> Result<Option<ActorReferenceId>, RuntimeError> {
+        if self.world.phase(source) != Ok(ActorPhase::Ready) {
+            return Ok(None);
+        }
+        let source_name = self
+            .world
+            .lookup_actor_frame(source)
+            .ok()
+            .flatten()
+            .and_then(|f| crate::actor_world::live_frame_key(self.arena, f).ok())
+            .and_then(|k| self.arena.frame_name_or_empty(k).ok())
+            .map(|raw| {
+                let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                String::from_utf8_lossy(&raw[..end]).into_owned()
+            })
+            .unwrap_or_default();
+
+        let mut resolved = None;
+        if !source_name.is_empty() {
+            let dup_name = format!("{source_name}D");
+            for candidate in self.world.owned_actor_references() {
+                if candidate == source || self.world.phase(candidate) != Ok(ActorPhase::Ready) {
+                    continue;
+                }
+                if self
+                    .m62_bridge
+                    .as_ref()
+                    .is_some_and(|b| b.borrow().deleted_actors.contains(&candidate.identity()))
+                {
+                    continue;
+                }
+                if self.world.actor_dead(candidate).unwrap_or(false) {
+                    continue;
+                }
+                let Some(f) = self.world.lookup_actor_frame(candidate).ok().flatten() else {
+                    continue;
+                };
+                let Ok(k) = crate::actor_world::live_frame_key(self.arena, f) else {
+                    continue;
+                };
+                let Ok(raw) = self.arena.frame_name_or_empty(k) else {
+                    continue;
+                };
+                let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                if raw[..end].eq_ignore_ascii_case(dup_name.as_bytes()) {
+                    resolved = Some(candidate);
+                    break;
+                }
+            }
+        }
+        let dup_handle = resolved.unwrap_or(source);
+        if let Some(bridge) = self.m62_bridge.as_ref() {
+            bridge
+                .borrow_mut()
+                .duplicated_actors
+                .push((source, dup_handle, plain_actor));
+        }
+        Ok(Some(dup_handle))
+    }
+
+    fn human_have_box(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<Option<Option<i32>>, RuntimeError> {
+        use crate::human_actor::{ACTOR_ENTITY, ACTOR_PLAYER};
+        let error = |e| match e {
+            crate::actor_world::ActorWorldError::StaleActor(id) => {
+                RuntimeError::Lookup(LookupError::StaleActor(id))
+            }
+            other => RuntimeError::Effect(format!("HUMAN_HAVEBOX: {other:?}")),
+        };
+        if !matches!(
+            self.world.actor_type_word(actor).map_err(error)?,
+            ACTOR_PLAYER | ACTOR_ENTITY
+        ) {
+            return Ok(None);
+        }
+        if let Some(bridge) = self.m62_bridge.as_ref() {
+            if let Some(&override_box) = bridge.borrow().entity_carried_boxes.get(&actor.identity())
+            {
+                return Ok(Some(override_box));
+            }
+        }
+        let human = self.world.human(actor).map_err(error)?;
+        if human.carried_box().is_present() {
+            Ok(Some(Some(human.runtime.box_index)))
+        } else {
+            Ok(Some(None))
+        }
+    }
+
+    fn set_remote_register(
+        &mut self,
+        target: ActorReferenceId,
+        remote_reg: i32,
+        value: crate::original_program::RemoteRegisterValue,
+    ) -> Result<bool, String> {
+        let Ok(base) = self.world.state(target) else {
+            return Ok(true);
+        };
+        let kind = match base.vtable {
+            crate::actor_world::ActorVtable::Entity => ActorProgramKind::Entity,
+            crate::actor_world::ActorVtable::Detector => ActorProgramKind::Detector,
+            _ => return Ok(true),
+        };
+        match self
+            .world
+            .with_program_dispatch_lease(target, kind, |_, program| {
+                crate::mission_load_session::mission_script_tick::m62_setpieces::apply_remote_register_to_program(
+                    program,
+                    remote_reg,
+                    value,
+                )
+            }) {
+            Ok(applied) => Ok(applied),
+            Err(_) => Ok(false),
+        }
+    }
+
+    fn ctrl_read(&mut self, control_id: i32, pressed: bool) -> Result<f32, RuntimeError> {
+        let Some(bridge) = self.m62_bridge.as_ref() else {
+            return Ok(0.0);
+        };
+        let guard = bridge.borrow();
+        let now =
+            crate::mission_load_session::mission_script_tick::m62_setpieces::read_control_value(
+                &guard.current_input,
+                control_id,
+            );
+        if !pressed {
+            return Ok(now);
+        }
+        let prev =
+            crate::mission_load_session::mission_script_tick::m62_setpieces::read_control_value(
+                &guard.prev_input,
+                control_id,
+            );
+        Ok(if now > 0.5 && prev <= 0.5 { now } else { 0.0 })
+    }
+
+    fn frame_is_telephone(&mut self, frame: FrameReferenceId) -> Result<bool, RuntimeError> {
+        if let Some(bridge) = self.m62_bridge.as_ref() {
+            if bridge.borrow().telephone_frames.contains(&frame.identity()) {
+                return Ok(true);
+            }
+        }
+        let Ok(mut cursor) = crate::actor_world::live_frame_key(self.arena, frame) else {
+            return Ok(false);
+        };
+        for _ in 0..4 {
+            if let Ok(name) = self.arena.frame_name_or_empty(cursor) {
+                if crate::mission_load_session::mission_script_tick::m62_setpieces::frame_name_is_telephone(
+                    name,
+                ) {
+                    return Ok(true);
+                }
+            }
+            let Some(parent) = self.arena.links(cursor).ok().and_then(|l| l.parent) else {
+                break;
+            };
+            cursor = parent;
+        }
+        Ok(false)
+    }
+
+    fn pumper_can_work(&mut self, pumper_id: u32) -> Result<i32, RuntimeError> {
+        for actor in self.world.owned_actor_references() {
+            if self.world.phase(actor) != Ok(ActorPhase::Ready) {
+                continue;
+            }
+            let Ok(pumper) = self.world.pumper(actor) else {
+                continue;
+            };
+            if pumper.id < 0 || pumper.id as u32 != pumper_id {
+                continue;
+            }
+            let dead = self.world.actor_dead(actor).unwrap_or(false);
+            let deleted = self
+                .m62_bridge
+                .as_ref()
+                .is_some_and(|b| b.borrow().deleted_actors.contains(&actor.identity()));
+            if dead
+                || deleted
+                || pumper.state == crate::pumper_actor::PUMPER_STATE_PANIC
+                || pumper.pumping
+                || pumper.car.is_some()
+            {
+                return Ok(0);
+            }
+            return Ok(1);
+        }
+        Ok(-1)
+    }
+
+    fn car_box_count(
+        &mut self,
+        car: ActorReferenceId,
+        group_id: i32,
+    ) -> Result<Option<i32>, RuntimeError> {
+        let error = |e| match e {
+            crate::actor_world::ActorWorldError::StaleActor(id) => {
+                RuntimeError::Lookup(LookupError::StaleActor(id))
+            }
+            other => RuntimeError::Effect(format!("POCZKURVENYCHBEDENCAR: {other:?}")),
+        };
+        if self.world.actor_type_word(car).map_err(error)? != crate::human_actor::ACTOR_CAR {
+            return Ok(None);
+        }
+        let mut count = 0i32;
+        if let Some(car_frame_ref) = self.world.lookup_actor_frame(car).ok().flatten() {
+            if let Ok(car_key) = crate::actor_world::live_frame_key(self.arena, car_frame_ref) {
+                for (&box_key, placed) in &self.world.placed_boxes {
+                    if !placed.on || (group_id >= 0 && placed.id != group_id) {
+                        continue;
+                    }
+                    let Ok(mut cur) =
+                        crate::actor_world::live_frame_key(self.arena, box_key.frame())
+                    else {
+                        continue;
+                    };
+                    for _ in 0..16 {
+                        if cur == car_key {
+                            count = count.saturating_add(1);
+                            break;
+                        }
+                        let Some(p) = self.arena.links(cur).ok().and_then(|l| l.parent) else {
+                            break;
+                        };
+                        cur = p;
+                    }
+                }
+            }
+        }
+        if let Some(bridge) = self.m62_bridge.as_ref() {
+            let guard = bridge.borrow();
+            if group_id < 0 {
+                for (&(cid, _), &n) in &guard.car_box_counts {
+                    if cid == car.identity() {
+                        count = count.saturating_add(n);
+                    }
+                }
+            } else if let Some(&n) = guard.car_box_counts.get(&(car.identity(), group_id)) {
+                count = count.saturating_add(n);
+            }
+        }
+        Ok(Some(count))
+    }
+
+    fn is_valid_taxi_passenger(&mut self) -> Result<bool, RuntimeError> {
+        let Some(bridge) = self.m62_bridge.as_ref() else {
+            return Ok(false);
+        };
+        let guard = bridge.borrow();
+        if !guard.taxi_driver_enabled {
+            return Ok(false);
+        }
+        if guard.has_taxi_passenger_candidate {
+            return Ok(true);
+        }
+        for actor in self.world.owned_actor_references() {
+            if self.world.phase(actor) != Ok(ActorPhase::Ready) {
+                continue;
+            }
+            if guard.deleted_actors.contains(&actor.identity()) {
+                continue;
+            }
+            let Ok(base) = self.world.state(actor) else {
+                continue;
+            };
+            if !base.get_dead()
+                && matches!(
+                    base.actor_type(),
+                    crate::human_actor::ACTOR_ENTITY | crate::human_actor::ACTOR_HUMAN
+                )
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn runtime_message_beep(
         &mut self,
         fields: RuntimeView<'_>,

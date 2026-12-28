@@ -224,7 +224,7 @@ fn every_script_chapter_waits_for_the_vm_without_host_targets_or_shortcuts() {
             MissionOwnedCounts::default()
         );
     }
-    assert_eq!(tested, 30);
+    assert_eq!(tested, 63);
 }
 
 #[test]
