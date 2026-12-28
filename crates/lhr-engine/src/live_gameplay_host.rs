@@ -3060,6 +3060,15 @@ fn capture_frame_with_hud(
             ripple_strength: 0.012,
             scale_divisor: 2,
         });
+    } else if is_planar_reflection_mission(mission_label) {
+        renderer.set_planar_reflection(PlanarReflectionConfig {
+            enabled: true,
+            plane_y: -4.8,
+            ripple_strength: 0.012,
+            scale_divisor: 2,
+        });
+    } else {
+        renderer.set_planar_reflection(PlanarReflectionConfig::default());
     }
     gpu_sync.sync(
         renderer,
@@ -5412,6 +5421,16 @@ impl LiveGameplaySessionController {
                 ripple_strength: 0.012,
                 scale_divisor: 2,
             });
+        } else if is_planar_reflection_mission(&self.config.mission) {
+            self.renderer.set_planar_reflection(PlanarReflectionConfig {
+                enabled: true,
+                plane_y: -4.8,
+                ripple_strength: 0.012,
+                scale_divisor: 2,
+            });
+        } else {
+            self.renderer
+                .set_planar_reflection(PlanarReflectionConfig::default());
         }
         self.gpu_sync.sync(
             &mut self.renderer,

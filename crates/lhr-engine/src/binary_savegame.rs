@@ -154,7 +154,7 @@ pub struct BinarySaveExtensions {
     pub item_ammo: [Option<(u16, u16)>; 15],
     /// Whether the active chapter's wall medkit has been consumed (`AMO1`).
     pub medkit_used: bool,
-    /// Active `mise14-parnik` chapter phase (`0..=4`) (`AMO1`).
+    /// Active `mise14-parnik` chapter phase (`0..=3`) (`AMO1`).
     pub parnik_phase: u8,
     /// Live `C_program` VM execution states (`VMS1`).
     pub vm_programs: Vec<BinaryVmProgramState>,
@@ -326,9 +326,9 @@ fn validate_snapshot(snapshot: &BinarySaveSnapshot) -> Result<(), String> {
         }
     }
     validate_slot_weapon_ids(snapshot.extensions.slot_weapon_ids)?;
-    if snapshot.extensions.parnik_phase > 4 {
+    if snapshot.extensions.parnik_phase > 3 {
         return Err(format!(
-            "invalid parnik_phase {} (expected 0..=4)",
+            "invalid parnik_phase {} (expected 0..=3)",
             snapshot.extensions.parnik_phase
         ));
     }
@@ -776,9 +776,9 @@ fn decode_ammo_and_chapter_state(bytes: &[u8]) -> Result<DecodedAmmoAndChapterSt
     }
     let medkit_used = c.read_bool("amo1.medkit_used")?;
     let parnik_phase = c.read_u8("amo1.parnik_phase")?;
-    if parnik_phase > 4 {
+    if parnik_phase > 3 {
         return Err(format!(
-            "invalid parnik_phase {parnik_phase} in AMO1 (expected 0..=4)"
+            "invalid parnik_phase {parnik_phase} in AMO1 (expected 0..=3)"
         ));
     }
     if c.remaining() != 0 {
@@ -799,6 +799,12 @@ fn validate_vm_programs(vm_programs: &[BinaryVmProgramState]) -> Result<(), Stri
             return Err(format!(
                 "invalid vm_program kind {} (expected 0..=2)",
                 entry.kind
+            ));
+        }
+        if entry.continuation > 1 {
+            return Err(format!(
+                "invalid vm_program continuation {} (expected 0..=1)",
+                entry.continuation
             ));
         }
         if entry.floats.len() > MAX_VM_FLOATS {
@@ -853,6 +859,11 @@ fn decode_vm_programs(bytes: &[u8]) -> Result<Vec<BinaryVmProgramState>, String>
         let elapsed = c.read_u32("vms1.elapsed")?;
         let command_time = c.read_u32("vms1.command_time")?;
         let continuation = c.read_u8("vms1.continuation")?;
+        if continuation > 1 {
+            return Err(format!(
+                "invalid vm_program continuation {continuation} in VMS1 (expected 0..=1)"
+            ));
+        }
         let float_count = c.read_u32("vms1.float_count")? as usize;
         if float_count > MAX_VM_FLOATS {
             return Err(format!(
@@ -2331,16 +2342,16 @@ mod tests {
         assert!(loaded.extensions.medkit_used);
         assert_eq!(loaded.extensions.parnik_phase, 3);
 
-        // 3. parnik_phase > 4 is rejected on both save and decode.
+        // 3. parnik_phase > 3 is rejected on both save and decode.
         let mut bad_phase = snap.clone();
-        bad_phase.extensions.parnik_phase = 5;
+        bad_phase.extensions.parnik_phase = 4;
         assert!(save_binary_slot(&dir, 0, "Tommy", 5, &bad_phase).is_err());
 
-        let bad_amo1 = encode_ammo_and_chapter_state([None; 15], false, 5);
+        let bad_amo1 = encode_ammo_and_chapter_state([None; 15], false, 4);
         assert!(decode_ammo_and_chapter_state(&bad_amo1).is_err());
 
         // 4. Truncated and trailing AMO1 payloads are rejected cleanly.
-        let valid_amo1 = encode_ammo_and_chapter_state(snap.extensions.item_ammo, true, 4);
+        let valid_amo1 = encode_ammo_and_chapter_state(snap.extensions.item_ammo, true, 3);
         assert!(decode_ammo_and_chapter_state(&valid_amo1).is_ok());
         for cut in 0..valid_amo1.len() {
             assert!(decode_ammo_and_chapter_state(&valid_amo1[..cut]).is_err());
@@ -2422,12 +2433,18 @@ mod tests {
         let bad_count_bytes = encode_vm_programs(&too_many.extensions.vm_programs);
         assert!(decode_vm_programs(&bad_count_bytes).is_err());
 
-        // 4. Reject kind > 2 on both save and decode.
+        // 4. Reject kind > 2 and continuation > 1 on both save and decode.
         let mut bad_kind = snap.clone();
         bad_kind.extensions.vm_programs[0].kind = 3;
         assert!(save_binary_slot(&dir, 0, "Tommy", 7, &bad_kind).is_err());
         let bad_kind_bytes = encode_vm_programs(&bad_kind.extensions.vm_programs);
         assert!(decode_vm_programs(&bad_kind_bytes).is_err());
+
+        let mut bad_cont = snap.clone();
+        bad_cont.extensions.vm_programs[0].continuation = 2;
+        assert!(save_binary_slot(&dir, 0, "Tommy", 7, &bad_cont).is_err());
+        let bad_cont_bytes = encode_vm_programs(&bad_cont.extensions.vm_programs);
+        assert!(decode_vm_programs(&bad_cont_bytes).is_err());
 
         // 5. Reject floats.len() > 1024 on both save and decode.
         let mut too_many_floats = snap.clone();

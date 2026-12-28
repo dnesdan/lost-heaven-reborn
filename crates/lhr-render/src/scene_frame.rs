@@ -113,11 +113,8 @@ impl Renderer {
                     let casts_shadow = match draw.policy {
                         RenderMaterial::Legacy | RenderMaterial::OriginalNull { .. } => true,
                         RenderMaterial::Original(m) => {
-                            matches!(m.alpha, AlphaMode::Opaque | AlphaMode::ColorKey)
-                                && matches!(
-                                    m.queue,
-                                    MaterialQueue::Opaque | MaterialQueue::ColorKey
-                                )
+                            matches!(m.alpha, AlphaMode::Opaque)
+                                && matches!(m.queue, MaterialQueue::Opaque)
                         }
                     };
                     if !casts_shadow {

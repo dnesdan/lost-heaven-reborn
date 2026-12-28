@@ -180,7 +180,7 @@ struct MaterialParameters { color: vec4<f32>, cutoff: vec4<f32>, reflection: vec
 // keep their separately selected presentation policy.
 fn original_color(input: Output, normal: vec3<f32>) -> vec4<f32> {
  var uv = input.uv;
- if lab.water_uv_scroll.z > 0.5 && material.reflection.w > 0.5 && abs(normal.y) > 0.85 {
+ if lab.water_uv_scroll.z > 0.5 && lab.planar_reflection.x > 0.5 && material.reflection.w > 0.5 && abs(normal.y) > 0.85 && abs(input.world.y - lab.planar_reflection.y) < 1.5 {
    uv += lab.water_uv_scroll.xy;
  }
  let base = textureSample(color_texture, color_sampler, uv);

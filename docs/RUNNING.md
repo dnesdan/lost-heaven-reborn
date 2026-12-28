@@ -35,33 +35,50 @@ Use WASD to walk or drive, Shift to sprint, Ctrl to crouch and Space to
 jump or apply the handbrake. Press E to interact. When stealing a car, the
 vehicle and the player's permissions determine whether the attempt can
 start and how long it takes. Press E again to enter after opening the lock.
-Use H for the horn, L for headlights, F5 for the speed limiter, and N / B
-to switch across the 14-track Lost Heaven city radio.
+Use H for the horn, L for headlights, F5 for the speed limiter, X / PageUp
+and V / PageDown to shift gears up/down when manual transmission is enabled
+in Options (`gear1.wav` SFX, redline speed cap, Reverse `-1`), and N / B to
+switch across the 14-track Lost Heaven city radio.
 
 Select a weapon family with 1–6, or cycle across the full 15-weapon
 `predmety.def` arsenal with `[` / `]` or the mouse wheel. Press the same
 number key again to cycle through weapons in that family. Scripted chapters
 use the character's inventory, so a slot may be empty. Press Q to holster or
 draw, F or the left mouse button to attack, R to reload, and Z to toggle the
-Mosin-Nagant telescopic sniper scope (FOV zoom and reticle overlay). Use E
-near a searchable body, a first-aid cabinet, a door or a movable box. Press Q
-while carrying a box to put it down. Press G to refuel at a Gas Station
-(`$25`) or to use a nearby host medkit where available. In Freeride, press F6
-for Salieri's Garage (up to 25 stored cars plus 19 Extreme prototypes) and F7
-for Yellow Pete's Gunshop (Freeride cash economy).
+Mosin-Nagant telescopic sniper scope (FOV zoom and `sqrt`-free reticle
+overlay). Use E near a searchable body, a first-aid cabinet, a door or a
+movable box. Press Q while carrying a box to put it down. Press G to refuel
+at a Gas Station (`$25`) or to use a nearby host medkit where available. In
+Freeride, `GasStation`, `Garage` and `Gunshop` locations appear as radar and
+full-map blips; press F6 for Salieri's Garage (up to 25 stored cars plus 19
+Extreme prototypes, with real 3D `.4ds` vehicle spawning and zero-leak
+teardown) and F7 for Yellow Pete's Gunshop (Freeride cash economy).
 
 Hold the right mouse button or press F4 for mouse look. Use the arrow keys
 to orbit the camera, C to change view, Tab or M for the map and F12 for a
 screenshot. Esc closes the map, skips an active recording or opens the
-pause menu. R retries after a mission failure or arrest. In script-driven
-chapters, the mission requests each transition. Enter does not skip an
-objective. Other chapters can still prompt for Enter.
+7-item Czech pause menu (including a 3-slot *Načíst hru* picker and
+*Nastavení*). R retries after a mission failure or arrest. In the main menu,
+an animated `00menu` 3D office camera smoothly frames each menu selection.
+In script-driven chapters, the mission requests each transition. Enter does
+not skip an objective. Other chapters can still prompt for Enter.
 
-The 9-item Options menu (`LHR_OPTIONS_V2`) configures MSAA 4×, anisotropic
-filtering (1×/4×/16×), draw-distance multiplier, and opt-in half-res planar
-mirror/water reflections (bit-identical when disabled). HUD layout scales
-responsively across 1080p, 1440p, 4K and ultrawide viewports with
-objective-card clearance, and audio uses constant-power 3D stereo panning.
+The 12-item Czech Options menu (`LHR_OPTIONS_V2`) configures MSAA 4×,
+anisotropic filtering (1×/4×/16×), draw-distance multiplier, opt-in 1-pass
+`Depth32Float` directional sun shadow maps (2×2 PCF via
+`textureSampleCompareLevel`, bit-identical when disabled), opt-in half-res
+planar mirror/water reflections (with `C_tshift` water UV scrolling and
+dynamic median horizontal water plane elevation detection),
+`mouse_sensitivity`, `invert_mouse_y`, and `manual_transmission`. WorldFX
+lensflares use `TestLineV` LOS occlusion. HUD layout scales responsively
+across 1080p, 1440p, 4K and ultrawide viewports with 4K rasterization
+optimization (`1x1` empty HUD texture + `>1080p` cap) and objective-card
+clearance. Audio plays full-length OGG music (`MAX_MUSIC_SECONDS = 300.0`),
+per-weapon gunshot WAV pools with pitch differentiation, `Reload` / `CarCrash`
+(`c1_1.wav`/`c2_1.wav`) SFX, and constant-power 3D stereo panning. Video
+playback (`--play-video`) uses streaming `ffmpeg` RGBA8 decoding
+(`StreamingVideoPlayer`, no 600-frame cap) with CPAL 44.1 kHz stereo FMV
+audio (`VideoAudioPlayer`, `InteractiveVideoPlayback`).
 
 In story mode, reach Fairplay through the preceding scene for the
 five-lap race on the installed Autodrom circuit against twelve 3D opponents.
@@ -69,15 +86,18 @@ The script handles the result. Starting `mise06-autodrom` directly selects
 the standalone race with three opponents. Use Enter when its results screen
 offers a continuation.
 
-The pause menu saves to the first slot of the active profile under
-`lost-heaven-reborn/saves` in the user's data directory (with backwards-compatible
-binary save v3 extensions `GAR1`/`ARS1` and `LHR_SAVE_V2`, preserving vehicle
-damage/destruction, garage storage and arsenal state). On Windows this
-is under `%LOCALAPPDATA%`. Keep backups of existing profiles. The host can
-restore an active story race. Elsewhere in script-driven chapters, a
-manual save is refused because it cannot yet restore a running program,
-its actors and pending work. A script checkpoint records progress without
-providing a general mid-mission snapshot.
+The pause menu saves to the active profile under `lost-heaven-reborn/saves`
+in the user's data directory (with backwards-compatible binary save v3
+extensions `GAR1`/`ARS1`/`AMO1`/`VMS1` and `LHR_SAVE_V2`, preserving vehicle
+damage/destruction, garage storage, arsenal/`item_ammo[15]`/`medkit_used`/
+`parnik_phase` state, and live Entity/Detector/Global VM `pc`/`elapsed`/
+`command_time`/`continuation`/`floats`) and loads from its 3-slot *Načíst hru*
+picker. On Windows this is under `%LOCALAPPDATA%`. Keep backups of existing
+profiles. The host can restore an active story race. Elsewhere in
+script-driven chapters, a manual save is refused because it cannot yet
+restore arbitrary original `Game.exe` mid-mission snapshots. A script
+checkpoint records progress without providing a general original-binary
+mid-mission snapshot.
 
 #### Main menu shortcuts
 
@@ -1048,27 +1068,40 @@ These commands follow the current CLI and dependency configuration. Initial
 native Windows baseline results at `5d22891` (Rust 1.99.1 MSVC + VS Build
 Tools, RX 6700 XT) verified `cargo check`/`cargo test`/`cargo build`, the
 MISE01 CPU `--mission-load-probe` (`3183` objects / `293` actors,
-`PrefixComplete`), and headless captures. Subsequent Milestones 22–49 verified
+`PrefixComplete`), and headless captures. Subsequent Milestones 22–54 verified
 native Windows Vulkan / Direct3D 12 (`WGPU_BACKEND=dx12`) interactive gameplay,
-Czech Main Menu, 79/79 retail scenes, live `.rep` cutscenes, 3D shadows &
-deformation, opt-in half-res planar reflections, WorldFX projectors & height fog,
-MSAA 4× / anisotropic / draw-distance options, responsive 1080p–4K/ultrawide HUD,
-full 15-weapon arsenal & city services, active 3D police pursuits, installed
-Autodrom circuit racing, 19/19 Extreme challenges, Racing Championship,
-primary binary saves (v3 `GAR1`/`ARS1` & `LHR_SAVE_V2`), 3D stereo panning &
-14-track city radio, synthetic + retail E2E smoke harness, and `zero_leaks=true`
-teardown.
+Czech Main Menu with animated `00menu` 3D office camera, 79/79 retail scenes,
+live `.rep` cutscenes, streaming `ffmpeg` RGBA8 FMV video + CPAL 44.1 kHz
+stereo audio, 3D shadows & deformation, opt-in 1-pass `Depth32Float`
+directional sun shadow maps (2×2 PCF), opt-in half-res planar reflections with
+`C_tshift` water UV scrolling and dynamic water plane detection, WorldFX
+projectors (`TestLineV` LOS-occluded lensflares) & height fog, 12-item Czech
+Options menu (`mouse_sensitivity`, `invert_mouse_y`, `manual_transmission`,
+MSAA 4×, anisotropic, draw distance), 7-item Czech Pause menu (3-slot load
+picker + Settings), responsive 1080p–4K/ultrawide HUD with 4K rasterization
+optimization, full 15-weapon arsenal & city services (with real 3D `.4ds`
+garage spawning and radar/map blips), active 3D police pursuits, installed
+Autodrom circuit racing, 19/19 Extreme challenges, Racing Championship, 17
+additional MISE04–MISE19 native `scene2.bin` opcodes, primary binary saves (v3
+`GAR1`/`ARS1`/`AMO1`/`VMS1` & `LHR_SAVE_V2`), full-length OGG music, per-weapon
+gunshot & crash SFX, 3D stereo panning & 14-track city radio, synthetic +
+retail E2E smoke harness (`LHR_GAME_ROOT`), `#![forbid(unsafe_code)]` on
+`lhr-assets` & `lhr-render`, native Windows Python progress test compatibility,
+and `zero_leaks=true` teardown.
 `cargo +1.99.1 test --workspace --locked` runs the Rust tests, but does not
 replace all checks in `scripts/test.sh`.
 
 ### Full test suite on Windows (Git Bash + WSL)
 
 Run `scripts/test.sh` from Git Bash. The fmt/check/test/clippy steps use the
-native MSVC toolchain from `scripts/common.sh`. The Python suites test Linux
-behaviour (`/proc`, `prctl`, process groups, POSIX modes and symlinks), so they
-always run in WSL. No native Windows Python fallback exists. The WSL,
-distribution, tool and line-ending checks run before the cargo steps and stop
-the run with an error if anything is missing.
+native MSVC toolchain from `scripts/common.sh`. Portable Python progress
+checks (`python scripts/progress.py --check`,
+`python scripts/rewrite_progress.py --check`, and
+`python -m unittest tests/test_progress.py`) also run natively on Windows
+Python. The remaining Python suites test Linux behaviour (`/proc`, `prctl`,
+process groups, POSIX modes and symlinks), so `scripts/test.sh` runs the full
+Python suite in WSL. The WSL, distribution, tool and line-ending checks run
+before the cargo steps and stop the run with an error if anything is missing.
 
 - The distribution is selected explicitly, because the WSL default may be
   `docker-desktop`. The default is `Debian`; override it with

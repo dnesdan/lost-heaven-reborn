@@ -1,6 +1,6 @@
 # Progress
 
-## Current state (Milestones 36–49)
+## Current state (Milestones 36–54)
 
 The standalone Rust engine is playable today on Vulkan / Direct3D 12
 (`WGPU_BACKEND=dx12`) / Metal (defaults to Vulkan on Windows) across **all 79/79 retail
@@ -113,12 +113,47 @@ with **zero stubs**.
   radio switching (`N`/`B`), upstream `mafia-re` parity verified at `2a0d9f5`
   (0 new upstream commits), and automated synthetic + retail E2E smoke harness
   (`crates/lhr-engine/tests/e2e_smoke_harness.rs`).
+- **M51 (`f54fc64` — 3D Garage Spawning, Map Blips, Full-Length Music,
+  Weapon/Crash SFX, 4K HUD, Pause Menu & `AMO1`):** real 3D `.4ds` vehicle
+  spawning from Salieri's Garage (`F6`) with zero-leak teardown; `GasStation` /
+  `Garage` / `Gunshop` radar & full-map blips; full-length OGG music playback
+  (`MAX_MUSIC_SECONDS = 300.0`); per-weapon gunshot WAV pool with pitch
+  differentiation plus `Reload` & `CarCrash` (`c1_1.wav`/`c2_1.wav`) SFX; 4K
+  HUD rasterization optimization (`1x1` empty HUD texture + `>1080p` cap) and
+  `sqrt`-free sniper scope overlay; 7-item Czech Pause menu (`Načíst hru`
+  3-slot picker + `Nastavení`); `AMO1` binary save extension (`item_ammo[15]`,
+  `medkit_used`, `parnik_phase`); crate-root `#![forbid(unsafe_code)]` on
+  `lhr-assets` & `lhr-render`; `LHR_GAME_ROOT` alignment in
+  `e2e_smoke_harness.rs`; and native Windows Python test compatibility.
+- **M52 (`5945172` — Directional Sun Shadow Maps, Water UV Scrolling, LOS
+  Lensflares & Dynamic Water Plane):** opt-in 1-pass `Depth32Float` directional
+  sun shadow map in `lhr-render` (`ShadowMapConfig`, `vs_shadow`, 2×2 PCF via
+  `textureSampleCompareLevel`, bit-identical when disabled); `C_tshift` water
+  UV scrolling (`water_uv_scroll`); `TestLineV` LOS occlusion for
+  `I3D_lensflare`; and dynamic median horizontal water plane elevation
+  detection (`detected_water_plane_y`).
+- **M53 (`41bbfcc` — MISE04–MISE19 Native `scene2.bin` Opcodes & `VMS1` Live VM
+  Save Extension):** 17 high-impact native `scene2.bin` opcodes for
+  MISE04–MISE19 (`207`, `208`, `233`, `299`, `343`, `348`, `360`, `376`,
+  `0x1013`, `0x1019`, `0x101c`, `0x101d`, `0x1021`, `0x1022`, `0x1023`,
+  `0x1035`, `0x103f`); and `VMS1` binary save extension capturing & restoring
+  live Entity/Detector/Global VM `pc`, `elapsed`, `command_time`,
+  `continuation`, and `floats`.
+- **M54 (`dcb1821` — Streaming FMV Video + Stereo Audio, 12-Item Options,
+  Manual Transmission & Animated `00menu` Camera):** streaming `ffmpeg` RGBA8
+  video playback (`StreamingVideoPlayer` without 600-frame cap) + CPAL 44.1 kHz
+  stereo FMV audio (`VideoAudioPlayer`, `InteractiveVideoPlayback`) wired into
+  `--play-video`; 12-item Czech Options menu adding `mouse_sensitivity`,
+  `invert_mouse_y`, and `manual_transmission` (with `X`/`PageUp` shift up,
+  `V`/`PageDown` shift down, `gear1.wav` shift SFX, redline speed cap, Reverse
+  `-1`); and animated `00menu` 3D office camera smoothly framing each menu
+  selection.
 
 **Remaining long-term native parity work** (detailed in [GOALS](GOALS.md) and
 [COVERAGE](../COVERAGE.md)): full native-script-only campaign execution without
-Rust host helpers, dynamic D3D8 shadow maps, binary cross-compatibility with
-arbitrary retail `Game.exe` mid-mission VM/script save snapshots, and
-macOS/Linux interactive audio verification.
+Rust host helpers, multi-light/cascaded D3D8 shadow parity, binary
+cross-compatibility with arbitrary retail `Game.exe` mid-mission VM/script save
+snapshots, and macOS/Linux interactive audio verification.
 
 The live function rewrite dashboard is generated into [README.md](../README.md)
 by `scripts/rewrite_progress.py`. Full commit history lives in `git log`; the

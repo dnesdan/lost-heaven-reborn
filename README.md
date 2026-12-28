@@ -15,7 +15,10 @@ previous scene.
 
 - **Story.** The original `scene2.bin` programs drive objectives, checkpoints,
   failure and scene changes in 17 scenes across chapters 1, 2, 3, 6, 8 and
-  20, including native `CARLIGHT` (193–197), `EMITPARTICLE`/`STOPPARTICLE`,
+  20, plus 17 additional high-impact native opcodes for MISE04–MISE19 (`207`,
+  `208`, `233`, `299`, `343`, `348`, `360`, `376`, `0x1013`, `0x1019`,
+  `0x101c`, `0x101d`, `0x1021`, `0x1022`, `0x1023`, `0x1035`, `0x103f`),
+  alongside native `CARLIGHT` (193–197), `EMITPARTICLE`/`STOPPARTICLE`,
   synchronous `CAR_EXPLOSION` with occupant death, `VECT_SET`/`COLL_TESTLINE`,
   traffic visibility, door/office waypoint pathing, garage and inventory
   chapter transitions, and repeated-time 5DS sampling. The engine executes
@@ -24,24 +27,37 @@ previous scene.
   menu choices. A change of scene requires the mission to reach its own
   transition.
 - **City and races.** Traffic, pedestrians, active 3D police vehicle pursuits,
-  vehicle damage and destruction (preserved across saves), and engine fires
-  operate in the same gameplay session. Freeride includes city services
-  (Gas Station refueling `[G]` for `$25`, Salieri's Garage `F6` holding up to
-  25 stored cars plus 19 Extreme prototypes, and Yellow Pete's Gunshop `F7`
-  with the Freeride cash economy), the full 15-weapon `predmety.def` arsenal
-  with rifle stance (`0x0800`) and Mosin-Nagant telescopic scope (`Z`), and
-  14-track city radio switching (`N`/`B`). In the story, Fairplay starts a
-  five-lap race on the installed Autodrom circuit with 3D rivals (twelve
-  opponents). A direct start at `mise06-autodrom` and the separate championship
-  use three opponents.
+  vehicle damage and destruction (preserved across saves), engine fires, and
+  optional manual transmission (`X`/`PageUp` shift up, `V`/`PageDown` shift
+  down, `gear1.wav` SFX, redline speed cap, Reverse `-1`) operate in the same
+  gameplay session. Freeride includes city services with `GasStation` /
+  `Garage` / `Gunshop` radar and full-map blips (Gas Station refueling `[G]`
+  for `$25`, Salieri's Garage `F6` holding up to 25 stored cars plus 19 Extreme
+  prototypes with real 3D `.4ds` vehicle spawning and zero-leak teardown, and
+  Yellow Pete's Gunshop `F7` with the Freeride cash economy), the full
+  15-weapon `predmety.def` arsenal with rifle stance (`0x0800`) and
+  Mosin-Nagant telescopic scope (`Z`, `sqrt`-free overlay), and 14-track city
+  radio switching (`N`/`B`). In the story, Fairplay starts a five-lap race on
+  the installed Autodrom circuit with 3D rivals (twelve opponents). A direct
+  start at `mise06-autodrom` and the separate championship use three opponents.
 - **Presentation.** The wgpu renderer draws the installation's scenes and
-  animated models, with opt-in half-res planar mirror/water reflections
-  (bit-identical when disabled), depth-biased ground-projected headlight cones,
-  scorch decals, lensflares, `I3DLIGHT_LAYEREDFOG` height fog, MSAA 4× /
-  anisotropic filtering (1×/4×/16×) / draw-distance options (`LHR_OPTIONS_V2`),
-  and responsive 1080p/1440p/4K/ultrawide HUD scaling. The host plays recorded
-  sequences, speech, effects, and constant-power 3D stereo-panned audio from
-  local data. Language and asset availability depend on the installation.
+  animated models (with an animated `00menu` 3D office camera smoothly framing
+  each menu selection), opt-in 1-pass `Depth32Float` directional sun shadow
+  maps (2×2 PCF via `textureSampleCompareLevel`, bit-identical when disabled),
+  opt-in half-res planar mirror/water reflections with `C_tshift` water UV
+  scrolling and dynamic median horizontal water plane detection, depth-biased
+  ground-projected headlight cones, scorch decals, `TestLineV` LOS-occluded
+  `I3D_lensflare`, `I3DLIGHT_LAYEREDFOG` height fog, a 12-item Czech Options
+  menu (`LHR_OPTIONS_V2`: MSAA 4×, anisotropic filtering 1×/4×/16×, draw
+  distance, `mouse_sensitivity`, `invert_mouse_y`, `manual_transmission`), and
+  responsive 1080p/1440p/4K/ultrawide HUD scaling with 4K rasterization
+  optimization (`1x1` empty HUD texture + `>1080p` cap). The host plays
+  streaming `ffmpeg` RGBA8 FMV video (no 600-frame cap) with CPAL 44.1 kHz
+  stereo audio (`--play-video`), recorded sequences, speech, full-length OGG
+  music (`MAX_MUSIC_SECONDS = 300.0`), per-weapon gunshot WAV pools with pitch
+  differentiation, `Reload` / `CarCrash` SFX, and constant-power 3D
+  stereo-panned audio from local data. Language and asset availability depend
+  on the installation.
 
 ## How to read the evidence
 
@@ -131,6 +147,7 @@ on Linux, Metal on macOS, and Vulkan by default on Windows (set
 | Fire or strike, reload, sniper scope (Mosin-Nagant) | Left mouse button or F, R, Z |
 | Look around, lock mouse look, cycle camera | Hold right mouse button, F4, C |
 | Map, headlights, horn, speed limiter | Tab or M, L, H, F5 |
+| Manual transmission shift up / shift down (when enabled in Options) | X / PageUp, V / PageDown |
 | Gas station refuel (`$25`), Salieri's Garage, Yellow Pete's Gunshop | G, F6, F7 |
 | City radio next / previous track (14 tracks) | N, B |
 | Skip a recording, close the map or pause | Esc |
@@ -138,10 +155,12 @@ on Linux, Metal on macOS, and Vulkan by default on Windows (set
 
 Weapon selection depends on what the character holds. A scripted medicine
 cabinet, a shop or a vehicle can require a particular objective or a key.
-The pause menu can restart the scene or save a game. Rust saves use the
+The 7-item Czech pause menu can restart the scene, save a game, load from a
+3-slot picker (*Načíst hru*) or open *Nastavení*. Rust saves use the
 `savegame/mafiaNNN.NNN` naming convention with backwards-compatible binary
-save v3 extensions (`GAR1`/`ARS1`) and `LHR_SAVE_V2` (preserving vehicle
-damage/destruction, garage storage and arsenal state). Keep separate backups
+save v3 extensions (`GAR1`/`ARS1`/`AMO1`/`VMS1`, preserving vehicle
+damage/destruction, garage storage, arsenal/ammo/medkit/parnik state, and live
+Entity/Detector/Global VM state) and `LHR_SAVE_V2`. Keep separate backups
 of original profiles and saves. Arbitrary original mid-mission snapshots
 remain outside the supported restore path.
 

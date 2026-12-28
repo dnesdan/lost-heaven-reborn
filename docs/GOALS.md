@@ -11,10 +11,10 @@ interactive application and the tests.
 | --- | --- | --- |
 | First mission | New game, escape the pursuers, deliver the passengers, enter the next scene, fail and retry | Full interactive runs across supported platforms |
 | Story | Read the installed programs, carry the player and vehicles across scenes, respect locks, choices, failures and saves | All branches in a continuous campaign |
-| Freeride | Choose a preset, enter a vehicle, drive with traffic and active 3D police pursuit, use city services (gas stations, garage, gunshop) and radio, exit, restart and close | Original menu ownership, all setup flags and remaining actor classes |
+| Freeride | Choose a preset, enter a vehicle (with optional manual transmission), drive with traffic and active 3D police pursuit, use city services (gas stations, 3D `.4ds` garage spawning, gunshop, radar/map blips) and radio, exit, restart and close | Original menu ownership, all setup flags and remaining actor classes |
 | Racing | Start on the installed Autodrom grid, run timed laps with 3D opponents, verify win and loss, continue the story or the championship | Full driver and vehicle simulation equivalence |
-| Presentation | Inspect animation, lighting, opt-in planar reflections, WorldFX projectors, height fog, 4K/ultrawide HUD scaling, 3D stereo panning and timing during play | Dynamic shadow maps and pixel/audio comparisons across hardware |
-| Persistence | Save, close and reload with nearby actors, player, car damage/destruction, garage/arsenal (`GAR1`/`ARS1`), options (`LHR_OPTIONS_V2`) and progression intact | Arbitrary mid-mission snapshots produced by the original executable |
+| Presentation | Inspect animation, lighting, opt-in directional sun shadow maps, opt-in planar reflections with water UV scrolling and dynamic water plane detection, LOS-occluded lensflares, WorldFX projectors, height fog, animated `00menu` office camera, 4K/ultrawide HUD scaling, streaming FMV video + stereo audio, full-length music, per-weapon/crash SFX, 3D stereo panning and timing during play | Multi-light/cascaded shadow parity and pixel/audio comparisons across hardware |
+| Persistence | Save, close and reload (including via the 3-slot pause menu picker) with nearby actors, player, car damage/destruction, garage/arsenal/ammo/VM state (`GAR1`/`ARS1`/`AMO1`/`VMS1`), 12-item options (`LHR_OPTIONS_V2`) and progression intact | Arbitrary mid-mission snapshots produced by the original executable |
 | Lifecycle | Repeat scene changes, retry, return to menu and quit with balanced owner counts | Long sessions and failure injection outside the tested paths |
 
 ## Script ownership

@@ -3596,7 +3596,11 @@ impl CProgram {
         rt.fields.elapsed = elapsed;
         rt.fields.command_time = command_time;
         rt.fields.scheduler.continuation = u8::from(continuation);
+        rt.fields.gosub_stack.clear();
+        rt.fields.event_command_time = 0;
+        rt.fields.event_time = 0;
         if let Some(bank) = rt.fields.floats.as_mut() {
+            bank.fill(0.0);
             for (dst, &src) in bank.iter_mut().zip(floats.iter()) {
                 if src.is_finite() {
                     *dst = src;
@@ -5202,7 +5206,11 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     .ok_or(RuntimeError::Domain("current entity parameter unavailable"))?;
                 let door_reg = param
                     .word(0)
-                    .and_then(|w| ascii_integer_prefix(w).ok())
+                    .map(trim_ascii_whitespace)
+                    .and_then(|trimmed| {
+                        parse_indexed(trimmed, b"act")
+                            .or_else(|| ascii_integer_prefix(trimmed).ok())
+                    })
                     .unwrap_or(-1);
                 let door = if door_reg >= 0 && (*self.actor_count as i32) > door_reg {
                     self.actor_register(door_reg)
@@ -5234,7 +5242,11 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     .ok_or(RuntimeError::Domain("current entity parameter unavailable"))?;
                 let target_reg = param
                     .word(0)
-                    .and_then(|w| ascii_integer_prefix(w).ok())
+                    .map(trim_ascii_whitespace)
+                    .and_then(|trimmed| {
+                        parse_indexed(trimmed, b"act")
+                            .or_else(|| ascii_integer_prefix(trimmed).ok())
+                    })
                     .unwrap_or(-1);
                 let target = if target_reg >= 0 && (*self.actor_count as i32) > target_reg {
                     self.actor_register(target_reg)
@@ -5281,7 +5293,11 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     .ok_or(RuntimeError::Domain("current entity parameter unavailable"))?;
                 let frame_reg = param
                     .word(0)
-                    .and_then(|w| ascii_integer_prefix(w).ok())
+                    .map(trim_ascii_whitespace)
+                    .and_then(|trimmed| {
+                        parse_indexed(trimmed, b"frm")
+                            .or_else(|| ascii_integer_prefix(trimmed).ok())
+                    })
                     .unwrap_or(-1);
                 let frame = if frame_reg >= 0 && (*self.frame_count as i32) > frame_reg {
                     self.frame_register(frame_reg)
@@ -5324,7 +5340,11 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     .and_then(|instruction| instruction.parameter.as_ref())
                     .and_then(|parameter| parameter.entity_parameter())
                     .and_then(|parameter| parameter.word(0))
-                    .and_then(|w| ascii_integer_prefix(w).ok())
+                    .map(trim_ascii_whitespace)
+                    .and_then(|trimmed| {
+                        parse_indexed(trimmed, b"flt")
+                            .or_else(|| ascii_integer_prefix(trimmed).ok())
+                    })
                     .unwrap_or(-1);
                 if float_reg >= 0 && (*self.float_count as i32) > float_reg {
                     if let Some(slot) = self
@@ -5349,7 +5369,11 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     .ok_or(RuntimeError::Domain("current entity parameter unavailable"))?;
                 let target_reg = param
                     .word(0)
-                    .and_then(|w| ascii_integer_prefix(w).ok())
+                    .map(trim_ascii_whitespace)
+                    .and_then(|trimmed| {
+                        parse_indexed(trimmed, b"act")
+                            .or_else(|| ascii_integer_prefix(trimmed).ok())
+                    })
                     .unwrap_or(-1);
                 let target = if target_reg >= 0 && (*self.actor_count as i32) > target_reg {
                     self.actor_register(target_reg)
@@ -5477,15 +5501,27 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     .ok_or(RuntimeError::Domain("current entity parameter unavailable"))?;
                 let watcher_reg = param
                     .word(0)
-                    .and_then(|w| ascii_integer_prefix(w).ok())
+                    .map(trim_ascii_whitespace)
+                    .and_then(|trimmed| {
+                        parse_indexed(trimmed, b"act")
+                            .or_else(|| ascii_integer_prefix(trimmed).ok())
+                    })
                     .unwrap_or(-1);
                 let target_reg = param
                     .word(1)
-                    .and_then(|w| ascii_integer_prefix(w).ok())
+                    .map(trim_ascii_whitespace)
+                    .and_then(|trimmed| {
+                        parse_indexed(trimmed, b"act")
+                            .or_else(|| ascii_integer_prefix(trimmed).ok())
+                    })
                     .unwrap_or(-1);
                 let result_reg = param
                     .word(2)
-                    .and_then(|w| ascii_integer_prefix(w).ok())
+                    .map(trim_ascii_whitespace)
+                    .and_then(|trimmed| {
+                        parse_indexed(trimmed, b"flt")
+                            .or_else(|| ascii_integer_prefix(trimmed).ok())
+                    })
                     .unwrap_or(-1);
                 if watcher_reg >= 0
                     && (*self.actor_count as i32) > watcher_reg
@@ -7615,7 +7651,13 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     })
                 } else if value_reg >= 0 && (*self.float_count as i32) > value_reg {
                     let f = self.resolve_float(value_reg, 0.0)?;
-                    Some(if is_float { f.to_bits() } else { f as u32 })
+                    Some(if is_float {
+                        f.to_bits()
+                    } else if f.is_finite() {
+                        (f as i32) as u32
+                    } else {
+                        0
+                    })
                 } else {
                     None
                 };
@@ -8943,3 +8985,237 @@ mod tests;
 #[cfg(test)]
 #[path = "program_runtime_name_tests.rs"]
 mod name_tests;
+
+#[cfg(test)]
+mod review_b_tests {
+    use super::*;
+    use crate::entity_actor::EntityProcessState;
+    use crate::script_lookup::{LookupError, LookupWorldBackend};
+    use std::collections::HashMap;
+
+    #[derive(Default)]
+    struct TestWorld {
+        states: HashMap<ActorReferenceId, EntityProcessState>,
+    }
+
+    impl LookupWorldBackend for TestWorld {
+        fn diagnostic_default_c_locale(&self) -> bool {
+            true
+        }
+
+        fn owner(&self) -> Result<Option<ActorReferenceId>, LookupError> {
+            Err(LookupError::UnsupportedWorldBackend)
+        }
+
+        fn actor_frame(
+            &self,
+            actor: ActorReferenceId,
+        ) -> Result<Option<FrameReferenceId>, LookupError> {
+            Err(LookupError::StaleActor(actor))
+        }
+
+        fn primary(&self) -> Result<&[Option<ActorReferenceId>], LookupError> {
+            Ok(&[])
+        }
+
+        fn players(&self) -> Result<[Option<ActorReferenceId>; 2], LookupError> {
+            Err(LookupError::UnsupportedWorldBackend)
+        }
+
+        fn secondary(&self) -> Result<&[Option<ActorReferenceId>], LookupError> {
+            Err(LookupError::UnsupportedWorldBackend)
+        }
+
+        fn frames(&self) -> Result<&dyn crate::frame_lookup::FrameLookupBackend, LookupError> {
+            Err(LookupError::UnsupportedWorldBackend)
+        }
+
+        fn scene(&self) -> Result<crate::frame_lookup::SceneRoots, LookupError> {
+            Err(LookupError::UnsupportedWorldBackend)
+        }
+
+        fn message_beep(&mut self, _: i32) -> Result<(), LookupError> {
+            Err(LookupError::UnsupportedWorldBackend)
+        }
+
+        fn load_entity_process_state(
+            &mut self,
+            owner: Option<ActorReferenceId>,
+        ) -> Result<EntityProcessState, LookupError> {
+            let actor = owner.ok_or_else(|| LookupError::Backend("missing entity owner".into()))?;
+            Ok(self.states.get(&actor).copied().unwrap_or_default())
+        }
+
+        fn store_entity_process_state(
+            &mut self,
+            owner: Option<ActorReferenceId>,
+            state: &EntityProcessState,
+        ) -> Result<(), LookupError> {
+            let actor = owner.ok_or_else(|| LookupError::Backend("missing entity owner".into()))?;
+            self.states.insert(actor, *state);
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct TestBackend {
+        next: u64,
+        events: Vec<RuntimeEffect>,
+        world: TestWorld,
+    }
+
+    impl ProgramBackend for TestBackend {
+        fn allocate(
+            &mut self,
+            _: &CProgram,
+            _: ProgramBuffer,
+            _: u32,
+        ) -> Result<ProgramAllocation, String> {
+            self.next += 1;
+            Ok(ProgramAllocation(self.next))
+        }
+
+        fn free(
+            &mut self,
+            _: &CProgram,
+            _: ProgramBuffer,
+            _: Option<ProgramAllocation>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    impl RuntimeBackend for TestBackend {
+        fn effect(
+            &mut self,
+            _: RuntimeView<'_>,
+            effect: RuntimeEffect,
+            _: Option<&ScalarParameter>,
+        ) -> Result<(), String> {
+            self.events.push(effect);
+            Ok(())
+        }
+
+        fn lookup_world(&mut self) -> Result<&mut dyn LookupWorldBackend, LookupError> {
+            Ok(&mut self.world)
+        }
+    }
+
+    fn build_program(source: &[u8], backend: &mut TestBackend) -> CProgram {
+        let mut p = CProgram::construct(ProgramSeed {
+            address_high_byte: 0x81,
+            padding_0d: [5; 3],
+            words_1c_2c: [0xdeadbeef; 5],
+            padding_31: [7; 3],
+            word_40: 0x12345678,
+            bytes_64: [0xff; 4],
+        });
+        p.set_source_code(Some(source), backend).unwrap();
+        p
+    }
+
+    #[test]
+    fn m53_entity_opcodes_accept_bracketed_register_syntax() {
+        let mut backend = TestBackend::default();
+        let owner = ActorReferenceId::from_existing(501);
+        let door = ActorReferenceId::from_existing(502);
+        let target = ActorReferenceId::from_existing(503);
+        let frame = FrameReferenceId::from_existing(601);
+        backend
+            .world
+            .states
+            .insert(owner, EntityProcessState::default());
+
+        let source = b"commandblock 1\ndim_flt 2\nlet flt[0] = 5.0\nlet flt[1] = 7.0\nenemy_enter_door act[0], CLOSE\nenemy_action_runcloserto act[1], 2.5, 6.0\nenemy_move_to_frame frm[0], 1.5, run\nenemy_getstate flt[0]\nenemy_action_stepaway act[1]\nenemy_watch act[0], act[1], flt[1], 0.5, 25.0\ncommandblock 0";
+        let mut p = build_program(source, &mut backend);
+        p.set_entity_vtable();
+        p.set_owner(Some(owner)).unwrap();
+        let progress = p.init_fresh_runtime(&mut backend).unwrap();
+        assert_eq!(progress.errors, 0);
+        {
+            let fields = &mut p.runtime.as_mut().unwrap().fields;
+            fields.actor_count = 2;
+            fields.actors = Some(
+                vec![
+                    RuntimeReferenceSlot::Reference(door),
+                    RuntimeReferenceSlot::Reference(target),
+                ]
+                .into_boxed_slice(),
+            );
+            fields.frame_count = 1;
+            fields.frames = Some(vec![RuntimeReferenceSlot::Reference(frame)].into_boxed_slice());
+        }
+        p.call_owned_process(16, &mut DispatchBudget::new(64).unwrap(), &mut backend)
+            .unwrap();
+
+        let floats = p.runtime().unwrap().fields.floats.as_deref().unwrap();
+        assert_eq!(floats[0], 0.0, "ENEMY_GETSTATE should write flt[0]");
+        assert_eq!(floats[1], 0.0, "ENEMY_WATCH should write flt[1]");
+
+        assert!(backend.events.contains(&RuntimeEffect::EntityEnterDoor {
+            actor: owner,
+            door: Some(door),
+            close: true,
+        }));
+        assert!(backend.events.contains(&RuntimeEffect::EntityRunCloserTo {
+            actor: owner,
+            target: Some(target),
+            min_dist_bits: 2.5f32.to_bits(),
+            max_dist_bits: 6.0f32.to_bits(),
+        }));
+        assert!(backend.events.contains(&RuntimeEffect::EntityMoveToFrame {
+            actor: owner,
+            frame: Some(frame),
+            distance_bits: 1.5f32.to_bits(),
+            run: true,
+        }));
+        assert!(backend.events.contains(&RuntimeEffect::EntityStepAway {
+            actor: owner,
+            target: Some(target),
+        }));
+        p.discard_runtime_host().unwrap();
+    }
+
+    #[test]
+    fn restore_vm_state_clears_stale_stack_timers_and_floats() {
+        let mut backend = TestBackend::default();
+        let source = b"dim_flt 4\nlet flt[0] = 1.0\nlet flt[1] = 2.0\nlet flt[2] = 3.0\nlet flt[3] = 4.0\nend";
+        let mut p = build_program(source, &mut backend);
+        let progress = p.init_fresh_runtime(&mut backend).unwrap();
+        assert_eq!(progress.errors, 0);
+
+        {
+            let fields = &mut p.runtime.as_mut().unwrap().fields;
+            fields.gosub_stack.push(3);
+            fields.event_command_time = 999;
+            fields.event_time = 888;
+            fields.float_count = 4;
+            fields.floats = Some(vec![10.0, 20.0, 30.0, 40.0].into_boxed_slice());
+        }
+
+        assert!(p.restore_vm_state(1, 50, 25, true, &[1.5, f32::NAN]));
+        let fields = &p.runtime().unwrap().fields;
+        assert!(fields.gosub_stack.is_empty());
+        assert_eq!(fields.event_command_time, 0);
+        assert_eq!(fields.event_time, 0);
+        assert_eq!(fields.floats.as_deref().unwrap(), &[1.5, 0.0, 0.0, 0.0]);
+        p.discard_runtime_host().unwrap();
+    }
+
+    #[test]
+    fn weather_setparam_int_param_from_negative_float_register_preserves_signed_bits() {
+        let mut backend = TestBackend::default();
+        let source = b"commandblock 1\ndim_flt 2\nlet flt[0] = -3.0\nweather_setparam ON, flt[0]\ncommandblock 0";
+        let mut p = build_program(source, &mut backend);
+        let progress = p.init_fresh_runtime(&mut backend).unwrap();
+        assert_eq!(progress.errors, 0);
+
+        p.call_owned_process(16, &mut DispatchBudget::new(64).unwrap(), &mut backend)
+            .unwrap();
+        assert!(backend.events.contains(&RuntimeEffect::WeatherSetParam {
+            param: 0,
+            value_bits: (-3i32) as u32,
+        }));
+        p.discard_runtime_host().unwrap();
+    }
+}

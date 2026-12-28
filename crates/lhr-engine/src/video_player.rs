@@ -54,6 +54,8 @@ pub const MAX_VIDEO_AUDIO_SAMPLES: usize =
 
 const VIDEO_AUDIO_CHUNK_FRAMES: usize = 4_410;
 const VIDEO_AUDIO_TARGET_QUEUED_FRAMES: usize = 22_050;
+const MAX_VIDEO_ADVANCE_DT_MS: u32 = 250;
+const MAX_VIDEO_SKIPPED_FRAMES_PER_TICK: usize = 8;
 
 /// Video presentation rectangle matching Mafia's `IShow::SetRect` (`IShow.cpp:784-785`,
 /// `tools.cpp:85-100`).
@@ -1087,6 +1089,29 @@ impl VideoAudioPlayer {
             drop(output);
         }
     }
+
+    /// Rewinds the PCM sample cursor to match `elapsed_ms` (44.1 kHz stereo).
+    pub fn rewind_to_ms(&mut self, elapsed_ms: f64) {
+        let clamped_ms = if elapsed_ms.is_finite() && elapsed_ms > 0.0 {
+            elapsed_ms
+        } else {
+            0.0
+        };
+        let frames = ((clamped_ms / 1000.0) * f64::from(VIDEO_AUDIO_SAMPLE_RATE)).round() as usize;
+        let max_even = self.pcm.len() & !1;
+        self.cursor = frames.saturating_mul(VIDEO_AUDIO_CHANNELS).min(max_even);
+    }
+
+    /// Rewinds to `elapsed_ms` and re-opens the native audio device if samples remain.
+    pub fn resume_at_ms(&mut self, elapsed_ms: f64) {
+        self.rewind_to_ms(elapsed_ms);
+        if self.output.is_none() && self.cursor + 2 <= self.pcm.len() {
+            if let Ok(output) = DeviceAudioOutput::open_default(VIDEO_AUDIO_SAMPLE_RATE) {
+                self.output = Some(output);
+                self.pump();
+            }
+        }
+    }
 }
 
 impl Drop for VideoAudioPlayer {
@@ -1108,7 +1133,8 @@ enum InteractiveVideoSource {
 /// pure-Rust uncompressed RIFF/AVI files, while playing `audio_pcm` via [`VideoAudioPlayer`].
 pub struct InteractiveVideoPlayback {
     source: InteractiveVideoSource,
-    audio: VideoAudioPlayer,
+    pending_audio_pcm: Option<Vec<f32>>,
+    audio: Option<VideoAudioPlayer>,
     current_frame_index: usize,
     elapsed_ms: f64,
     pub paused: bool,
@@ -1119,16 +1145,21 @@ pub struct InteractiveVideoPlayback {
 impl InteractiveVideoPlayback {
     /// Opens `path` using [`StreamingVideoPlayer`] when available, falling back to
     /// [`decode_video_file`] for pure-Rust uncompressed RIFF/AVI playback.
+    ///
+    /// Audio playback is deferred until the first [`InteractiveVideoPlayback::advance`] tick so
+    /// CPAL output does not start before window/GPU initialization finishes.
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Ok(mut player) = StreamingVideoPlayer::open(path) {
             if let Ok(Some(first_frame)) = player.next_frame() {
-                let audio = VideoAudioPlayer::start(player.audio_pcm().to_vec());
+                let audio_pcm = std::mem::take(&mut player.audio_pcm);
+                let pending_audio_pcm = (!audio_pcm.is_empty()).then_some(audio_pcm);
                 return Ok(Self {
                     source: InteractiveVideoSource::Streaming {
                         player,
                         current_frame: Some(first_frame),
                     },
-                    audio,
+                    pending_audio_pcm,
+                    audio: None,
                     current_frame_index: 0,
                     elapsed_ms: 0.0,
                     paused: false,
@@ -1138,12 +1169,14 @@ impl InteractiveVideoPlayback {
             }
         }
 
-        let decoded = decode_video_file(path, MAX_DECODED_FRAMES)?;
+        let mut decoded = decode_video_file(path, MAX_DECODED_FRAMES)?;
         let finished = decoded.frames_rgba.is_empty();
-        let audio = VideoAudioPlayer::start(decoded.audio_pcm.clone());
+        let audio_pcm = std::mem::take(&mut decoded.audio_pcm);
+        let pending_audio_pcm = (!finished && !audio_pcm.is_empty()).then_some(audio_pcm);
         Ok(Self {
             source: InteractiveVideoSource::Buffered(decoded),
-            audio,
+            pending_audio_pcm,
+            audio: None,
             current_frame_index: 0,
             elapsed_ms: 0.0,
             paused: false,
@@ -1210,7 +1243,10 @@ impl InteractiveVideoPlayback {
     pub fn skip(&mut self) {
         self.skipped = true;
         self.finished = true;
-        self.audio.stop();
+        self.pending_audio_pcm = None;
+        if let Some(audio) = self.audio.as_mut() {
+            audio.stop();
+        }
         if let InteractiveVideoSource::Streaming {
             player,
             current_frame,
@@ -1221,18 +1257,31 @@ impl InteractiveVideoPlayback {
         }
     }
 
-    /// Pauses playback.
+    /// Pauses playback and stops queued native audio output.
     pub fn pause(&mut self) {
         self.paused = true;
+        if let Some(audio) = self.audio.as_mut() {
+            audio.stop();
+        }
     }
 
-    /// Resumes playback.
+    /// Resumes playback, rewinding audio to match the current video timestamp.
     pub fn resume(&mut self) {
+        if !self.paused {
+            return;
+        }
         self.paused = false;
+        if self.finished || self.skipped {
+            return;
+        }
+        if let Some(audio) = self.audio.as_mut() {
+            audio.resume_at_ms(self.elapsed_ms);
+        }
     }
 
-    /// Advances playback by `dt_ms` milliseconds, pumps audio output, and returns the active RGBA8
-    /// frame or `None` once finished/skipped.
+    /// Advances playback by `dt_ms` milliseconds (clamped to [`MAX_VIDEO_ADVANCE_DT_MS`] and
+    /// bounded to [`MAX_VIDEO_SKIPPED_FRAMES_PER_TICK`] decoded frames per tick), starts/pumps
+    /// audio output, and returns the active RGBA8 frame or `None` once finished/skipped.
     pub fn advance(&mut self, dt_ms: u32) -> Option<&[u8]> {
         if self.finished || self.skipped {
             return None;
@@ -1241,8 +1290,19 @@ impl InteractiveVideoPlayback {
             return self.current_frame();
         }
 
-        self.audio.pump();
-        self.elapsed_ms += f64::from(dt_ms);
+        if let Some(audio) = self.audio.as_mut() {
+            audio.pump();
+        } else if let Some(pcm) = self.pending_audio_pcm.take() {
+            let mut audio = VideoAudioPlayer::start(pcm);
+            if self.elapsed_ms > 0.0 {
+                audio.stop();
+                audio.resume_at_ms(self.elapsed_ms);
+            }
+            self.audio = Some(audio);
+        }
+
+        let clamped_dt_ms = dt_ms.min(MAX_VIDEO_ADVANCE_DT_MS);
+        self.elapsed_ms += f64::from(clamped_dt_ms);
 
         let raw_fps = self.fps();
         let fps = if raw_fps.is_finite() && raw_fps > 0.0 {
@@ -1250,7 +1310,11 @@ impl InteractiveVideoPlayback {
         } else {
             30.0
         };
-        let target_frame = (self.elapsed_ms / (1000.0 / fps)).floor() as usize;
+        let raw_target_frame = (self.elapsed_ms / (1000.0 / fps)).floor() as usize;
+        let target_frame = raw_target_frame.min(
+            self.current_frame_index
+                .saturating_add(MAX_VIDEO_SKIPPED_FRAMES_PER_TICK),
+        );
 
         match &mut self.source {
             InteractiveVideoSource::Streaming {
@@ -1266,7 +1330,10 @@ impl InteractiveVideoPlayback {
                         Ok(None) | Err(_) => {
                             self.finished = true;
                             current_frame.take();
-                            self.audio.stop();
+                            self.pending_audio_pcm = None;
+                            if let Some(audio) = self.audio.as_mut() {
+                                audio.stop();
+                            }
                             return None;
                         }
                     }
@@ -1279,7 +1346,10 @@ impl InteractiveVideoPlayback {
                     if !video.frames_rgba.is_empty() {
                         self.current_frame_index = video.frames_rgba.len() - 1;
                     }
-                    self.audio.stop();
+                    self.pending_audio_pcm = None;
+                    if let Some(audio) = self.audio.as_mut() {
+                        audio.stop();
+                    }
                     return None;
                 }
                 self.current_frame_index = target_frame;
@@ -1855,5 +1925,70 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn interactive_video_defers_audio_clamps_hitches_and_syncs_pause_resume() {
+        let frames: Vec<Vec<u8>> = (0..30).map(|i| vec![i as u8, 0, 0, 255]).collect();
+        let pcm = vec![0.25_f32; VIDEO_AUDIO_SAMPLE_RATE as usize * VIDEO_AUDIO_CHANNELS * 2];
+        let decoded = DecodedVideo {
+            width: 1,
+            height: 1,
+            fps: 60.0,
+            frames_rgba: frames,
+            audio_pcm: pcm,
+        };
+        let mut playback = InteractiveVideoPlayback {
+            source: InteractiveVideoSource::Buffered(decoded),
+            pending_audio_pcm: None,
+            audio: None,
+            current_frame_index: 0,
+            elapsed_ms: 0.0,
+            paused: false,
+            finished: false,
+            skipped: false,
+        };
+        if let InteractiveVideoSource::Buffered(ref mut v) = playback.source {
+            let taken = std::mem::take(&mut v.audio_pcm);
+            playback.pending_audio_pcm = Some(taken);
+            assert!(
+                v.audio_pcm.is_empty(),
+                "audio_pcm ownership should be moved"
+            );
+        }
+
+        // Before first advance(), CPAL audio is deferred.
+        assert!(playback.audio.is_none());
+        assert!(playback.pending_audio_pcm.is_some());
+
+        // A huge hitch (5000ms) is clamped to 250ms and capped to 8 frames per tick.
+        assert!(playback.advance(5_000).is_some());
+        assert!(playback.pending_audio_pcm.is_none());
+        assert!(playback.audio.is_some());
+        assert_eq!(playback.elapsed_ms, f64::from(MAX_VIDEO_ADVANCE_DT_MS));
+        assert_eq!(
+            playback.current_frame_index(),
+            MAX_VIDEO_SKIPPED_FRAMES_PER_TICK
+        );
+
+        // Pause stops audio output; resume rewinds cursor to elapsed_ms (250ms = 11025 frames = 22050 samples).
+        playback.pause();
+        assert!(!playback.audio.as_ref().unwrap().is_active());
+        if let Some(audio) = playback.audio.as_mut() {
+            audio.cursor = 88_200;
+        }
+        playback.resume();
+        let expected_samples = ((250.0 / 1000.0) * f64::from(VIDEO_AUDIO_SAMPLE_RATE)).round()
+            as usize
+            * VIDEO_AUDIO_CHANNELS;
+        let audio = playback.audio.as_ref().unwrap();
+        // If no native audio device is attached, cursor equals expected_samples; if one is attached,
+        // pump() advances cursor from expected_samples forward.
+        assert!(audio.cursor >= expected_samples);
+        if !audio.is_active() {
+            assert_eq!(audio.cursor, expected_samples);
+        }
+        playback.skip();
+        assert!(!playback.audio.as_ref().unwrap().is_active());
     }
 }

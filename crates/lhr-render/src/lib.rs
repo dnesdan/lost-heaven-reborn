@@ -398,6 +398,9 @@ impl Renderer {
             config.ripple_strength = config.ripple_strength.clamp(0.0, 0.25);
         }
         config.scale_divisor = config.scale_divisor.clamp(1, 8);
+        if !config.enabled {
+            *self.planar_target.borrow_mut() = None;
+        }
         self.planar_reflection = config;
     }
 
@@ -423,7 +426,12 @@ impl Renderer {
         for c in &mut config.focus_center {
             if !c.is_finite() {
                 *c = 0.0;
+            } else {
+                *c = c.clamp(-1.0e8, 1.0e8);
             }
+        }
+        if !config.enabled {
+            *self.shadow_target.borrow_mut() = None;
         }
         self.shadow_map = config;
     }
@@ -1341,6 +1349,7 @@ impl Renderer {
         if !sun_dir.is_finite() || sun_dir.length_squared() < 1e-6 {
             sun_dir = Vec3::new(0.4, 0.85, 0.35);
         }
+        sun_dir.y = sun_dir.y.max(0.05);
         sun_dir = sun_dir.normalize();
         let center = Vec3::from_array(self.shadow_map.focus_center);
         let half_extent = self.shadow_map.half_extent;
