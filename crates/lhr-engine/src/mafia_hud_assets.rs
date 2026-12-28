@@ -328,6 +328,12 @@ pub struct MafiaHudAssets {
     pub tachometer_day: Option<Texture>,
     /// `maps/2intnoc.tga` (night illuminated speedometer).
     pub tachometer_night: Option<Texture>,
+    /// `maps/2intmph.tga` (day MPH speedometer/tachometer/fuel).
+    pub tachometer_day_mph: Option<Texture>,
+    /// `maps/2intnocmph.tga` (night illuminated MPH speedometer).
+    pub tachometer_night_mph: Option<Texture>,
+    /// `maps/2intbenal.tga` (low-fuel red warning lamp).
+    pub fuel_warning: Option<Texture>,
     /// `maps/2intauto.tga` (day dashboard gear/limiter icons).
     pub icons_day: Option<Texture>,
     /// `maps/2intauton.tga` (night dashboard gear/limiter icons).
@@ -368,6 +374,9 @@ impl MafiaHudAssets {
             int_hud: load_tga(installation, "maps/1int.tga"),
             tachometer_day: load_tga(installation, "maps/2int.tga"),
             tachometer_night: load_tga(installation, "maps/2intnoc.tga"),
+            tachometer_day_mph: load_tga(installation, "maps/2intmph.tga"),
+            tachometer_night_mph: load_tga(installation, "maps/2intnocmph.tga"),
+            fuel_warning: load_tga(installation, "maps/2intbenal.tga"),
             icons_day: load_tga(installation, "maps/2intauto.tga"),
             icons_night: load_tga(installation, "maps/2intauton.tga"),
             numbers: load_tga(installation, "maps/1numbers.tga"),
@@ -1126,5 +1135,75 @@ mod tests {
             "expected yellow rotated quadrant pixel, got {:?}",
             &dst[idx..idx + 4]
         );
+    }
+
+    fn make_uncompressed_tga_32(width: u16, height: u16, bgra: [u8; 4]) -> Vec<u8> {
+        let mut bytes = vec![0u8; 18 + (width as usize) * (height as usize) * 4];
+        bytes[2] = 2; // uncompressed true-color
+        bytes[12..14].copy_from_slice(&width.to_le_bytes());
+        bytes[14..16].copy_from_slice(&height.to_le_bytes());
+        bytes[16] = 32; // 32 bpp
+        bytes[17] = 0x20; // top-down origin
+        for px in bytes[18..].as_chunks_mut::<4>().0 {
+            *px = bgra;
+        }
+        bytes
+    }
+
+    #[test]
+    fn load_optional_mph_tachometers_and_fuel_warning_when_present_or_absent() {
+        let root =
+            std::env::temp_dir().join(format!("lhr_hud_assets_mph_fuel_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("maps")).unwrap();
+
+        // When absent, optional MPH & low-fuel textures stay None cleanly.
+        let empty_inst = Installation::open(&root).unwrap();
+        let empty_assets = MafiaHudAssets::load(&empty_inst);
+        assert!(empty_assets.tachometer_day_mph.is_none());
+        assert!(empty_assets.tachometer_night_mph.is_none());
+        assert!(empty_assets.fuel_warning.is_none());
+
+        // When present, all three optional TGAs decode into MafiaHudAssets.
+        std::fs::write(
+            root.join("maps/2intmph.tga"),
+            make_uncompressed_tga_32(8, 8, [10, 20, 210, 255]),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("maps/2intnocmph.tga"),
+            make_uncompressed_tga_32(8, 8, [30, 180, 40, 255]),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("maps/2intbenal.tga"),
+            make_uncompressed_tga_32(16, 16, [20, 30, 240, 255]),
+        )
+        .unwrap();
+
+        let inst = Installation::open(&root).unwrap();
+        let loaded = MafiaHudAssets::load(&inst);
+        let day_mph = loaded
+            .tachometer_day_mph
+            .as_ref()
+            .expect("maps/2intmph.tga should load");
+        assert_eq!((day_mph.width, day_mph.height), (8, 8));
+        assert_eq!(&day_mph.rgba[..4], &[210, 20, 10, 255]);
+
+        let night_mph = loaded
+            .tachometer_night_mph
+            .as_ref()
+            .expect("maps/2intnocmph.tga should load");
+        assert_eq!((night_mph.width, night_mph.height), (8, 8));
+        assert_eq!(&night_mph.rgba[..4], &[40, 180, 30, 255]);
+
+        let fuel_warn = loaded
+            .fuel_warning
+            .as_ref()
+            .expect("maps/2intbenal.tga should load");
+        assert_eq!((fuel_warn.width, fuel_warn.height), (16, 16));
+        assert_eq!(&fuel_warn.rgba[..4], &[240, 30, 20, 255]);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

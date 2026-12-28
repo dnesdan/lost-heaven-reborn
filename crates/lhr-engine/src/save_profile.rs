@@ -60,14 +60,51 @@ impl GameSaveProfile {
     }
 }
 
-/// Returns the default user-writable save directory outside the repository.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SaveDirPlatform {
+    Windows,
+    MacOs,
+    Unix,
+}
+
+fn non_empty_env_path(val: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    val.filter(|s| !s.is_empty()).map(PathBuf::from)
+}
+
+fn resolve_save_dir_for_platform(
+    platform: SaveDirPlatform,
+    local_app_data: Option<std::ffi::OsString>,
+    xdg_data_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    temp_dir: PathBuf,
+) -> PathBuf {
+    let base = match platform {
+        SaveDirPlatform::Windows => non_empty_env_path(local_app_data),
+        SaveDirPlatform::MacOs => {
+            non_empty_env_path(home).map(|h| h.join("Library").join("Application Support"))
+        }
+        SaveDirPlatform::Unix => non_empty_env_path(xdg_data_home)
+            .or_else(|| non_empty_env_path(home).map(|h| h.join(".local").join("share"))),
+    };
+    base.unwrap_or(temp_dir).join("LostHeavenReborn")
+}
+
+/// Returns the default user-writable save and options directory outside the repository.
 pub fn default_save_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("XDG_DATA_HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("lost-heaven-reborn")
-        .join("saves")
+    let platform = if cfg!(target_os = "windows") {
+        SaveDirPlatform::Windows
+    } else if cfg!(target_os = "macos") {
+        SaveDirPlatform::MacOs
+    } else {
+        SaveDirPlatform::Unix
+    };
+    resolve_save_dir_for_platform(
+        platform,
+        std::env::var_os("LOCALAPPDATA"),
+        std::env::var_os("XDG_DATA_HOME"),
+        std::env::var_os("HOME"),
+        std::env::temp_dir(),
+    )
 }
 
 /// Validates `slot` (`1..=3`) and returns the corresponding `.lhrsave` file path.
@@ -456,14 +493,95 @@ mod tests {
     #[test]
     fn default_save_dir_points_to_lost_heaven_saves() {
         let dir = default_save_dir();
-        let components: Vec<String> = dir
-            .iter()
+        let last = dir
+            .file_name()
             .map(|c| c.to_string_lossy().into_owned())
-            .collect();
-        let len = components.len();
-        assert!(len >= 2);
-        assert_eq!(components[len - 2], "lost-heaven-reborn");
-        assert_eq!(components[len - 1], "saves");
+            .unwrap_or_default();
+        assert_eq!(last, "LostHeavenReborn");
+    }
+
+    #[test]
+    fn resolve_save_dir_handles_windows_macos_linux_and_fallback() {
+        use std::ffi::OsString;
+        let temp = PathBuf::from("/tmp/fallback");
+
+        // Windows: %LOCALAPPDATA%\LostHeavenReborn
+        let win = resolve_save_dir_for_platform(
+            SaveDirPlatform::Windows,
+            Some(OsString::from("C:\\Users\\Tommy\\AppData\\Local")),
+            Some(OsString::from("/ignored/xdg")),
+            Some(OsString::from("/ignored/home")),
+            temp.clone(),
+        );
+        assert_eq!(
+            win,
+            PathBuf::from("C:\\Users\\Tommy\\AppData\\Local").join("LostHeavenReborn")
+        );
+
+        // Windows fallback when LOCALAPPDATA is missing or empty.
+        let win_fallback = resolve_save_dir_for_platform(
+            SaveDirPlatform::Windows,
+            Some(OsString::from("")),
+            Some(OsString::from("/ignored/xdg")),
+            Some(OsString::from("/ignored/home")),
+            temp.clone(),
+        );
+        assert_eq!(win_fallback, temp.join("LostHeavenReborn"));
+
+        // macOS: $HOME/Library/Application Support/LostHeavenReborn
+        let mac = resolve_save_dir_for_platform(
+            SaveDirPlatform::MacOs,
+            None,
+            Some(OsString::from("/ignored/xdg")),
+            Some(OsString::from("/Users/tommy")),
+            temp.clone(),
+        );
+        assert_eq!(
+            mac,
+            PathBuf::from("/Users/tommy")
+                .join("Library")
+                .join("Application Support")
+                .join("LostHeavenReborn")
+        );
+
+        // macOS fallback when HOME is absent.
+        let mac_fallback =
+            resolve_save_dir_for_platform(SaveDirPlatform::MacOs, None, None, None, temp.clone());
+        assert_eq!(mac_fallback, temp.join("LostHeavenReborn"));
+
+        // Linux / other Unix: prefers $XDG_DATA_HOME/LostHeavenReborn.
+        let linux_xdg = resolve_save_dir_for_platform(
+            SaveDirPlatform::Unix,
+            None,
+            Some(OsString::from("/home/tommy/.data")),
+            Some(OsString::from("/home/tommy")),
+            temp.clone(),
+        );
+        assert_eq!(
+            linux_xdg,
+            PathBuf::from("/home/tommy/.data").join("LostHeavenReborn")
+        );
+
+        // Linux / other Unix: falls back to $HOME/.local/share/LostHeavenReborn when XDG is missing/empty.
+        let linux_home = resolve_save_dir_for_platform(
+            SaveDirPlatform::Unix,
+            None,
+            Some(OsString::from("")),
+            Some(OsString::from("/home/tommy")),
+            temp.clone(),
+        );
+        assert_eq!(
+            linux_home,
+            PathBuf::from("/home/tommy")
+                .join(".local")
+                .join("share")
+                .join("LostHeavenReborn")
+        );
+
+        // Linux / other Unix: falls back to temp_dir/LostHeavenReborn only if all env vars are missing.
+        let linux_fallback =
+            resolve_save_dir_for_platform(SaveDirPlatform::Unix, None, None, None, temp.clone());
+        assert_eq!(linux_fallback, temp.join("LostHeavenReborn"));
     }
 
     #[test]

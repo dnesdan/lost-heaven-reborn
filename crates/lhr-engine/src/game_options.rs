@@ -33,6 +33,8 @@ pub struct GameOptions {
     pub mouse_sensitivity: f32,
     pub invert_mouse_y: bool,
     pub manual_transmission: bool,
+    pub sun_shadows: bool,
+    pub planar_reflections: bool,
 }
 
 impl Default for GameOptions {
@@ -50,6 +52,8 @@ impl Default for GameOptions {
             mouse_sensitivity: DEFAULT_MOUSE_SENSITIVITY,
             invert_mouse_y: false,
             manual_transmission: false,
+            sun_shadows: true,
+            planar_reflections: true,
         }
     }
 }
@@ -122,7 +126,7 @@ fn step_volume(current: f32, fallback: f32, delta: i32) -> f32 {
 }
 
 impl GameOptions {
-    /// Returns the 12 Czech options menu rows in display order.
+    /// Returns the 14 Czech options menu rows in display order.
     pub fn menu_items(&self) -> Vec<String> {
         let music = sanitize_volume(self.music_volume, DEFAULT_MUSIC_VOLUME);
         let sfx = sanitize_volume(self.sfx_volume, DEFAULT_SFX_VOLUME);
@@ -183,13 +187,29 @@ impl GameOptions {
                     "Automatická"
                 }
             ),
+            format!(
+                "Sluneční stíny: {}",
+                if self.sun_shadows {
+                    "Zapnuto"
+                } else {
+                    "Vypnuto"
+                }
+            ),
+            format!(
+                "Odrazy vody/zrcadel: {}",
+                if self.planar_reflections {
+                    "Zapnuto"
+                } else {
+                    "Vypnuto"
+                }
+            ),
             "Zpět".to_string(),
         ]
     }
 
     /// Adjusts the selected options row.
     ///
-    /// Returns `true` only when row `11` (`"Zpět"`) is confirmed with `delta == 0`.
+    /// Returns `true` only when row `13` (`"Zpět"`) is confirmed with `delta == 0`.
     pub fn adjust_item(&mut self, index: usize, delta: i32) -> bool {
         match index {
             0 => {
@@ -257,7 +277,15 @@ impl GameOptions {
                 self.manual_transmission = !self.manual_transmission;
                 false
             }
-            11 => delta == 0,
+            11 => {
+                self.sun_shadows = !self.sun_shadows;
+                false
+            }
+            12 => {
+                self.planar_reflections = !self.planar_reflections;
+                false
+            }
+            13 => delta == 0,
             _ => false,
         }
     }
@@ -270,7 +298,7 @@ impl GameOptions {
         let aniso = sanitize_anisotropy(self.anisotropy);
         let draw_dist = sanitize_draw_distance(self.draw_distance_multiplier);
         let mouse_sens = sanitize_mouse_sensitivity(self.mouse_sensitivity);
-        let mut out = String::with_capacity(320);
+        let mut out = String::with_capacity(384);
         let _ = writeln!(out, "{OPTIONS_HEADER_V2}");
         let _ = writeln!(out, "music_volume={music:.4}");
         let _ = writeln!(out, "sfx_volume={sfx:.4}");
@@ -284,6 +312,8 @@ impl GameOptions {
         let _ = writeln!(out, "mouse_sensitivity={mouse_sens:.2}");
         let _ = writeln!(out, "invert_mouse_y={}", self.invert_mouse_y);
         let _ = writeln!(out, "manual_transmission={}", self.manual_transmission);
+        let _ = writeln!(out, "sun_shadows={}", self.sun_shadows);
+        let _ = writeln!(out, "planar_reflections={}", self.planar_reflections);
         out
     }
 
@@ -399,6 +429,16 @@ impl GameOptions {
                         .parse::<bool>()
                         .map_err(|e| format!("invalid manual_transmission '{value}': {e}"))?;
                 }
+                "sun_shadows" => {
+                    options.sun_shadows = value
+                        .parse::<bool>()
+                        .map_err(|e| format!("invalid sun_shadows '{value}': {e}"))?;
+                }
+                "planar_reflections" => {
+                    options.planar_reflections = value
+                        .parse::<bool>()
+                        .map_err(|e| format!("invalid planar_reflections '{value}': {e}"))?;
+                }
                 _ => {}
             }
         }
@@ -457,9 +497,11 @@ mod tests {
         assert_eq!(opts.mouse_sensitivity, 1.0);
         assert!(!opts.invert_mouse_y);
         assert!(!opts.manual_transmission);
+        assert!(opts.sun_shadows);
+        assert!(opts.planar_reflections);
 
         let items = opts.menu_items();
-        assert_eq!(items.len(), 12);
+        assert_eq!(items.len(), 14);
         assert_eq!(
             items,
             vec![
@@ -474,6 +516,8 @@ mod tests {
                 "Citlivost myši: 100 %",
                 "Invertovat osu Y: Vypnuto",
                 "Převodovka: Automatická",
+                "Sluneční stíny: Zapnuto",
+                "Odrazy vody/zrcadel: Zapnuto",
                 "Zpět",
             ]
         );
@@ -552,13 +596,30 @@ mod tests {
         assert!(!opts.adjust_item(10, -1));
         assert!(opts.manual_transmission);
 
-        // Back row at index 11
+        // Sun shadows toggle (index 11)
         assert!(!opts.adjust_item(11, 1));
+        assert!(!opts.sun_shadows);
+        assert!(!opts.adjust_item(11, 0));
+        assert!(opts.sun_shadows);
         assert!(!opts.adjust_item(11, -1));
-        assert!(opts.adjust_item(11, 0));
+        assert!(!opts.sun_shadows);
+
+        // Planar reflections toggle (index 12)
+        assert!(!opts.adjust_item(12, 1));
+        assert!(!opts.planar_reflections);
+        assert!(!opts.adjust_item(12, 0));
+        assert!(opts.planar_reflections);
+        assert!(!opts.adjust_item(12, -1));
+        assert!(!opts.planar_reflections);
+
+        // Back row at index 13
+        assert!(!opts.adjust_item(13, 1));
+        assert!(!opts.adjust_item(13, -1));
+        assert!(opts.adjust_item(13, 0));
         assert!(!opts.adjust_item(99, 0));
 
         let items = opts.menu_items();
+        assert_eq!(items.len(), 14);
         assert_eq!(items[2], "Jednotky rychlosti: MPH");
         assert_eq!(items[3], "Omezovač rychlosti (F5): ZAPNUTO");
         assert_eq!(items[4], "Efekty počasí a částic: VYPNUTO");
@@ -568,7 +629,9 @@ mod tests {
         assert_eq!(items[8], "Citlivost myši: 50 %");
         assert_eq!(items[9], "Invertovat osu Y: Zapnuto");
         assert_eq!(items[10], "Převodovka: Manuální");
-        assert_eq!(items[11], "Zpět");
+        assert_eq!(items[11], "Sluneční stíny: Vypnuto");
+        assert_eq!(items[12], "Odrazy vody/zrcadel: Vypnuto");
+        assert_eq!(items[13], "Zpět");
     }
 
     #[test]
@@ -586,13 +649,17 @@ mod tests {
             mouse_sensitivity: 1.5,
             invert_mouse_y: true,
             manual_transmission: true,
+            sun_shadows: false,
+            planar_reflections: false,
         };
         let raw = opts.serialize();
         assert!(raw.starts_with("LHR_OPTIONS_V2\n"));
+        assert!(raw.contains("sun_shadows=false\n"));
+        assert!(raw.contains("planar_reflections=false\n"));
         let parsed = GameOptions::parse(&raw).expect("valid V2 options should parse");
         assert_eq!(parsed, opts);
 
-        // V1 backward compatibility: missing graphics/control/transmission fields default cleanly.
+        // V1 backward compatibility: missing graphics/control/transmission/shadow/reflection fields default cleanly.
         let v1_raw = "LHR_OPTIONS_V1\nmusic_volume=0.5\nspeedometer_mph=true\n";
         let v1_parsed = GameOptions::parse(v1_raw).expect("V1 options should remain readable");
         assert_eq!(v1_parsed.music_volume, 0.5);
@@ -603,10 +670,12 @@ mod tests {
         assert_eq!(v1_parsed.mouse_sensitivity, 1.0);
         assert!(!v1_parsed.invert_mouse_y);
         assert!(!v1_parsed.manual_transmission);
+        assert!(v1_parsed.sun_shadows);
+        assert!(v1_parsed.planar_reflections);
 
-        // Earlier V2 files without the 3 new keys also default cleanly.
+        // Earlier V2 files without the newer keys (including sun_shadows & planar_reflections) default cleanly.
         let old_v2_raw =
-            "LHR_OPTIONS_V2\nmsaa_samples=4\nanisotropy=16\ndraw_distance_multiplier=1.50\n";
+            "LHR_OPTIONS_V2\nmsaa_samples=4\nanisotropy=16\ndraw_distance_multiplier=1.50\nmanual_transmission=true\n";
         let old_v2_parsed =
             GameOptions::parse(old_v2_raw).expect("legacy V2 options should remain readable");
         assert_eq!(old_v2_parsed.msaa_samples, 4);
@@ -614,7 +683,9 @@ mod tests {
         assert_eq!(old_v2_parsed.draw_distance_multiplier, 1.5);
         assert_eq!(old_v2_parsed.mouse_sensitivity, 1.0);
         assert!(!old_v2_parsed.invert_mouse_y);
-        assert!(!old_v2_parsed.manual_transmission);
+        assert!(old_v2_parsed.manual_transmission);
+        assert!(old_v2_parsed.sun_shadows);
+        assert!(old_v2_parsed.planar_reflections);
 
         // NaN and out-of-range mouse_sensitivity sanitize cleanly to valid steps.
         assert_eq!(sanitize_mouse_sensitivity(f32::NAN), 1.0);
@@ -651,6 +722,8 @@ mod tests {
         assert!(GameOptions::parse("LHR_OPTIONS_V2\nanisotropy=2\n").is_err());
         assert!(GameOptions::parse("LHR_OPTIONS_V2\ndraw_distance_multiplier=NaN\n").is_err());
         assert!(GameOptions::parse("LHR_OPTIONS_V2\ndraw_distance_multiplier=-1.0\n").is_err());
+        assert!(GameOptions::parse("LHR_OPTIONS_V2\nsun_shadows=maybe\n").is_err());
+        assert!(GameOptions::parse("LHR_OPTIONS_V2\nplanar_reflections=2\n").is_err());
         assert!(GameOptions::parse("WRONG_HEADER\nmusic_volume=0.5\n").is_err());
         assert!(GameOptions::parse("LHR_OPTIONS_V1\nmalformed_line\n").is_err());
     }
@@ -674,6 +747,8 @@ mod tests {
             mouse_sensitivity: 2.0,
             invert_mouse_y: true,
             manual_transmission: true,
+            sun_shadows: false,
+            planar_reflections: true,
         };
         let path = expected.save_to_dir(&dir).expect("save should succeed");
         assert_eq!(path, dir.join("options.lhropt"));

@@ -97,7 +97,7 @@ pub enum MafiaWeaponKind {
 }
 
 /// Authentic Mafia 1 weapon specification matching retail `tables/predmety.def`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MafiaWeaponSpec {
     pub item_id: u16,
     pub czech_name: &'static str,
@@ -109,6 +109,10 @@ pub struct MafiaWeaponSpec {
     pub max_reserve: u32,
     pub damage: i32,
     pub cooldown_ms: u32,
+    pub recoil_pitch_rad: f32,
+    pub pellets: u8,
+    pub spread_rad: f32,
+    pub range_m: f32,
     pub price_usd: i32,
     pub close_range: bool,
     pub has_scope: bool,
@@ -127,6 +131,10 @@ pub const MAFIA_WEAPON_SPECS: [MafiaWeaponSpec; 15] = [
         max_reserve: 0,
         damage: 28,
         cooldown_ms: 340,
+        recoil_pitch_rad: 0.012,
+        pellets: 1,
+        spread_rad: 0.0,
+        range_m: MELEE_FIST_RANGE_M,
         price_usd: 15,
         close_range: false,
         has_scope: false,
@@ -142,6 +150,10 @@ pub const MAFIA_WEAPON_SPECS: [MafiaWeaponSpec; 15] = [
         max_reserve: 0,
         damage: 38,
         cooldown_ms: 360,
+        recoil_pitch_rad: 0.014,
+        pellets: 1,
+        spread_rad: 0.0,
+        range_m: 2.5,
         price_usd: 25,
         close_range: false,
         has_scope: false,
@@ -155,8 +167,12 @@ pub const MAFIA_WEAPON_SPECS: [MafiaWeaponSpec; 15] = [
         slot_index: SLOT_BASEBALL_BAT,
         mag_size: 0,
         max_reserve: 0,
-        damage: 45,
+        damage: BAT_DAMAGE,
         cooldown_ms: BAT_SWING_COOLDOWN_MS,
+        recoil_pitch_rad: BAT_RECOIL_PITCH_RAD,
+        pellets: 1,
+        spread_rad: 0.0,
+        range_m: BAT_MELEE_RANGE_M,
         price_usd: 30,
         close_range: false,
         has_scope: false,
@@ -172,6 +188,10 @@ pub const MAFIA_WEAPON_SPECS: [MafiaWeaponSpec; 15] = [
         max_reserve: 0,
         damage: 42,
         cooldown_ms: 400,
+        recoil_pitch_rad: 0.015,
+        pellets: 1,
+        spread_rad: 0.0,
+        range_m: 2.7,
         price_usd: 20,
         close_range: false,
         has_scope: false,
@@ -187,6 +207,10 @@ pub const MAFIA_WEAPON_SPECS: [MafiaWeaponSpec; 15] = [
         max_reserve: 30,
         damage: 30,
         cooldown_ms: 500,
+        recoil_pitch_rad: 0.042,
+        pellets: 1,
+        spread_rad: 0.008,
+        range_m: WEAPON_MAX_RANGE_M,
         price_usd: 60,
         close_range: false,
         has_scope: false,
@@ -202,6 +226,10 @@ pub const MAFIA_WEAPON_SPECS: [MafiaWeaponSpec; 15] = [
         max_reserve: 30,
         damage: 40,
         cooldown_ms: 500,
+        recoil_pitch_rad: 0.048,
+        pellets: 1,
+        spread_rad: 0.006,
+        range_m: WEAPON_MAX_RANGE_M,
         price_usd: 80,
         close_range: false,
         has_scope: false,
@@ -217,6 +245,10 @@ pub const MAFIA_WEAPON_SPECS: [MafiaWeaponSpec; 15] = [
         max_reserve: 30,
         damage: 75,
         cooldown_ms: 500,
+        recoil_pitch_rad: 0.072,
+        pellets: 1,
+        spread_rad: 0.0045,
+        range_m: WEAPON_MAX_RANGE_M,
         price_usd: 140,
         close_range: false,
         has_scope: false,
@@ -230,8 +262,12 @@ pub const MAFIA_WEAPON_SPECS: [MafiaWeaponSpec; 15] = [
         slot_index: SLOT_COLT_1911,
         mag_size: 7,
         max_reserve: 35,
-        damage: 55,
-        cooldown_ms: 250,
+        damage: COLT_DAMAGE,
+        cooldown_ms: COLT_FIRE_COOLDOWN_MS,
+        recoil_pitch_rad: COLT_RECOIL_PITCH_RAD,
+        pellets: 1,
+        spread_rad: 0.005,
+        range_m: WEAPON_MAX_RANGE_M,
         price_usd: 110,
         close_range: false,
         has_scope: false,
@@ -245,8 +281,12 @@ pub const MAFIA_WEAPON_SPECS: [MafiaWeaponSpec; 15] = [
         slot_index: SLOT_THOMPSON_1928,
         mag_size: 50,
         max_reserve: 200,
-        damage: 50,
-        cooldown_ms: 90,
+        damage: THOMPSON_DAMAGE,
+        cooldown_ms: THOMPSON_FIRE_COOLDOWN_MS,
+        recoil_pitch_rad: THOMPSON_RECOIL_PITCH_RAD,
+        pellets: 1,
+        spread_rad: 0.012,
+        range_m: WEAPON_MAX_RANGE_M,
         price_usd: 280,
         close_range: false,
         has_scope: false,
@@ -260,8 +300,12 @@ pub const MAFIA_WEAPON_SPECS: [MafiaWeaponSpec; 15] = [
         slot_index: SLOT_PUMP_SHOTGUN,
         mag_size: 8,
         max_reserve: 32,
-        damage: 65,
-        cooldown_ms: 650,
+        damage: SHOTGUN_DAMAGE,
+        cooldown_ms: SHOTGUN_FIRE_COOLDOWN_MS,
+        recoil_pitch_rad: SHOTGUN_RECOIL_PITCH_RAD,
+        pellets: 5,
+        spread_rad: 0.042,
+        range_m: SHOTGUN_MAX_RANGE_M,
         price_usd: 220,
         close_range: true,
         has_scope: false,
@@ -277,6 +321,10 @@ pub const MAFIA_WEAPON_SPECS: [MafiaWeaponSpec; 15] = [
         max_reserve: 30,
         damage: 75,
         cooldown_ms: 220,
+        recoil_pitch_rad: 0.080,
+        pellets: 6,
+        spread_rad: 0.072,
+        range_m: 20.0,
         price_usd: 240,
         close_range: true,
         has_scope: false,
@@ -292,6 +340,10 @@ pub const MAFIA_WEAPON_SPECS: [MafiaWeaponSpec; 15] = [
         max_reserve: 30,
         damage: 80,
         cooldown_ms: 950,
+        recoil_pitch_rad: 0.075,
+        pellets: 1,
+        spread_rad: 0.0018,
+        range_m: 120.0,
         price_usd: 300,
         close_range: false,
         has_scope: false,
@@ -307,6 +359,10 @@ pub const MAFIA_WEAPON_SPECS: [MafiaWeaponSpec; 15] = [
         max_reserve: 30,
         damage: 100,
         cooldown_ms: 1050,
+        recoil_pitch_rad: 0.085,
+        pellets: 1,
+        spread_rad: 0.0012,
+        range_m: 140.0,
         price_usd: 380,
         close_range: false,
         has_scope: true,
@@ -322,6 +378,10 @@ pub const MAFIA_WEAPON_SPECS: [MafiaWeaponSpec; 15] = [
         max_reserve: 0,
         damage: 0,
         cooldown_ms: MOLOTOV_COOLDOWN_MS,
+        recoil_pitch_rad: THROW_RECOIL_PITCH_RAD,
+        pellets: 1,
+        spread_rad: 0.0,
+        range_m: 25.0,
         price_usd: 40,
         close_range: false,
         has_scope: false,
@@ -337,6 +397,10 @@ pub const MAFIA_WEAPON_SPECS: [MafiaWeaponSpec; 15] = [
         max_reserve: 0,
         damage: 0,
         cooldown_ms: GRENADE_COOLDOWN_MS,
+        recoil_pitch_rad: THROW_RECOIL_PITCH_RAD,
+        pellets: 1,
+        spread_rad: 0.0,
+        range_m: 25.0,
         price_usd: 60,
         close_range: false,
         has_scope: false,
@@ -348,6 +412,21 @@ pub fn mafia_weapon_spec(item_id: u16) -> Option<&'static MafiaWeaponSpec> {
     MAFIA_WEAPON_SPECS
         .iter()
         .find(|spec| spec.item_id == item_id)
+}
+
+/// Look up an authentic Mafia 1 weapon spec by `item_id`, falling back to Colt 1911
+/// (`GAMEITEM_COLT_1911`) if `item_id` is unknown.
+pub fn weapon_spec_for_item_id(item_id: u16) -> &'static MafiaWeaponSpec {
+    mafia_weapon_spec(item_id).unwrap_or(&MAFIA_WEAPON_SPECS[7])
+}
+
+/// Returns the default retail `tables/predmety.def` `item_id` for a 0-based quick slot (`0..6`).
+pub const fn default_item_id_for_slot(slot: usize) -> u16 {
+    if slot < DEFAULT_SLOT_ITEM_IDS.len() {
+        DEFAULT_SLOT_ITEM_IDS[slot]
+    } else {
+        GAMEITEM_COLT_1911
+    }
 }
 
 /// Returns the index (`0..15`) of `item_id` inside [`MAFIA_WEAPON_SPECS`].
@@ -479,6 +558,306 @@ impl HitBodyPart {
             Self::Leg => 0.5,
             Self::Arm => 0.3,
         }
+    }
+}
+
+/// Default standing human height (meters) for 3D vertical capsule/cylinder hit tests.
+pub const DEFAULT_TARGET_HEIGHT_M: f32 = 1.80;
+
+/// Vertical 3D body-zone classification returned by [`ray_hit_test_3d`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HitZone {
+    /// Top 20% of target height (`[0.80 * height, height]`).
+    Head,
+    /// Middle 40% of target height (`[0.40 * height, 0.80 * height)`).
+    Body,
+    /// Bottom 40% of target height (`[0.0, 0.40 * height)`).
+    Legs,
+}
+
+impl HitZone {
+    /// Convert a 3D vertical hit zone to [`HitBodyPart`].
+    pub const fn to_body_part(self) -> HitBodyPart {
+        match self {
+            Self::Head => HitBodyPart::Head,
+            Self::Body => HitBodyPart::Body,
+            Self::Legs => HitBodyPart::Leg,
+        }
+    }
+
+    /// Authentic Mafia 1 damage multiplier (`Head = 1.5`, `Body = 1.0`, `Legs = 0.5`).
+    pub const fn damage_multiplier(self) -> f32 {
+        self.to_body_part().damage_multiplier()
+    }
+}
+
+/// Classify a 3D world intersection height `hit_y` against a vertical target span
+/// `[target_feet_y, target_feet_y + height]` into `Head` (top 20%), `Body` (middle 40%),
+/// or `Legs` (bottom 40%). Returns `None` if `hit_y` lies outside the vertical span.
+pub fn classify_hit_zone_3d(hit_y: f32, target_feet_y: f32, height: f32) -> Option<HitZone> {
+    if !hit_y.is_finite() || !target_feet_y.is_finite() || !height.is_finite() || height <= 0.0 {
+        return None;
+    }
+    let rel_y = hit_y - target_feet_y;
+    if !rel_y.is_finite() || rel_y < -1e-4 || rel_y > height + 1e-4 {
+        return None;
+    }
+    let frac = (rel_y / height).clamp(0.0, 1.0);
+    if frac >= 0.80 {
+        Some(HitZone::Head)
+    } else if frac >= 0.40 {
+        Some(HitZone::Body)
+    } else {
+        Some(HitZone::Legs)
+    }
+}
+
+/// True 3D ray-vs-vertical-cylinder hit test against a target standing at `target_feet_pos`
+/// spanning `[target_feet_pos[1], target_feet_pos[1] + height]` with horizontal `radius`.
+///
+/// Returns `Some((distance_m, hit_zone))` at the closest 3D entry point within `0.0..=max_range`,
+/// classifying `Head` (top 20%), `Body` (middle 40%), and `Legs` (bottom 40%) from the actual
+/// 3D intersection height `hit_y - target_feet_pos[1]`.
+pub fn ray_hit_test_3d(
+    origin: [f32; 3],
+    dir: [f32; 3],
+    target_feet_pos: [f32; 3],
+    height: f32,
+    radius: f32,
+    max_range: f32,
+) -> Option<(f32, HitZone)> {
+    if !origin.iter().all(|v| v.is_finite())
+        || !dir.iter().all(|v| v.is_finite())
+        || !target_feet_pos.iter().all(|v| v.is_finite())
+        || !height.is_finite()
+        || height <= 0.0
+        || !radius.is_finite()
+        || radius <= 0.0
+        || !max_range.is_finite()
+        || max_range <= 0.0
+    {
+        return None;
+    }
+
+    let len_sq = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+    if !len_sq.is_finite() || len_sq < 1e-10 {
+        return None;
+    }
+    let inv_len = 1.0 / len_sq.sqrt();
+    let dx = dir[0] * inv_len;
+    let dy = dir[1] * inv_len;
+    let dz = dir[2] * inv_len;
+
+    let ox = origin[0] - target_feet_pos[0];
+    let oy = origin[1] - target_feet_pos[1];
+    let oz = origin[2] - target_feet_pos[2];
+
+    // 1. Horizontal (XZ) infinite cylinder intersection: (ox + t*dx)^2 + (oz + t*dz)^2 <= r^2.
+    let a = dx * dx + dz * dz;
+    let c = ox * ox + oz * oz - radius * radius;
+    let (t_xz_min, t_xz_max) = if a < 1e-10 {
+        if c > 0.0 {
+            return None;
+        }
+        (f32::NEG_INFINITY, f32::INFINITY)
+    } else {
+        let half_b = ox * dx + oz * dz;
+        let disc = half_b * half_b - a * c;
+        if !disc.is_finite() || disc < 0.0 {
+            return None;
+        }
+        let sqrt_disc = disc.sqrt();
+        ((-half_b - sqrt_disc) / a, (-half_b + sqrt_disc) / a)
+    };
+
+    // 2. Vertical (Y) slab intersection: 0.0 <= oy + t*dy <= height.
+    let (t_y_min, t_y_max) = if dy.abs() < 1e-10 {
+        if oy < 0.0 || oy > height {
+            return None;
+        }
+        (f32::NEG_INFINITY, f32::INFINITY)
+    } else {
+        let t0 = -oy / dy;
+        let t1 = (height - oy) / dy;
+        (t0.min(t1), t0.max(t1))
+    };
+
+    // 3. Combine slab intervals against [0.0, max_range].
+    let t_near = t_xz_min.max(t_y_min).max(0.0);
+    let t_far = t_xz_max.min(t_y_max).min(max_range);
+    if !t_near.is_finite() || !t_far.is_finite() || t_near > t_far {
+        return None;
+    }
+
+    let hit_y = origin[1] + dy * t_near;
+    let zone = classify_hit_zone_3d(hit_y, target_feet_pos[1], height)?;
+    Some((t_near, zone))
+}
+
+/// Build a unit 3D camera direction vector from yaw and pitch radians matching
+/// Mafia's pitch sign convention (`pitch < 0` aims up, `pitch > 0` aims down).
+pub fn cam_dir_from_yaw_pitch(yaw_rad: f32, pitch_rad: f32) -> [f32; 3] {
+    let yaw = if yaw_rad.is_finite() { yaw_rad } else { 0.0 };
+    let pitch = if pitch_rad.is_finite() {
+        pitch_rad.clamp(-1.55, 1.55)
+    } else {
+        0.0
+    };
+    let (sin_y, cos_y) = yaw.sin_cos();
+    let (sin_p, cos_p) = pitch.sin_cos();
+    [sin_y * cos_p, -sin_p, cos_y * cos_p]
+}
+
+/// Deterministic LCG hash for reproducible ballistic spread perturbation.
+pub const fn ballistic_hash_u32(seed: u32) -> u32 {
+    seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
+}
+
+/// Computes deterministic angular ballistic spread `(yaw_offset_rad, pitch_offset_rad)`
+/// scaled by the weapon's base `spread_rad` plus dynamic `crosshair_spread` bloom.
+///
+/// For multi-pellet weapons (`spec.pellets > 1`), pellet `0` stays tight near center
+/// while pellets `1..pellets` fan out evenly around the 360° cone with deterministic jitter.
+pub fn compute_ballistic_spread_offsets(
+    item_id: u16,
+    crosshair_spread: f32,
+    shot_seq: u32,
+    pellet_index: u8,
+) -> (f32, f32) {
+    let spec = weapon_spec_for_item_id(item_id);
+    let bloom = if crosshair_spread.is_finite() {
+        crosshair_spread.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let total_spread = spec.spread_rad + bloom * 0.035;
+    if !total_spread.is_finite() || total_spread <= 1e-6 {
+        return (0.0, 0.0);
+    }
+
+    let seed = (shot_seq.wrapping_mul(0x9E37_79B9))
+        ^ (u32::from(item_id).wrapping_mul(0x85EB_CA6B))
+        ^ (u32::from(pellet_index).wrapping_mul(0xC2B2_AE35));
+    let h1 = ballistic_hash_u32(seed);
+    let h2 = ballistic_hash_u32(h1);
+    let u1 = ((h1 >> 8) as f32) * (1.0 / 16_777_216.0);
+    let u2 = ((h2 >> 8) as f32) * (1.0 / 16_777_216.0);
+
+    let pellets = spec.pellets.max(1);
+    if pellets > 1 {
+        let (angle, radius_frac) = if pellet_index == 0 {
+            // Keep center pellet tight near dead-center so aimed close-range shots reliably connect.
+            (u1 * std::f32::consts::TAU, u2 * 0.22)
+        } else {
+            let ring_count = (pellets - 1) as f32;
+            let sector = std::f32::consts::TAU / ring_count;
+            let base_angle = f32::from(pellet_index - 1) * sector;
+            let jitter_angle = (u1 - 0.5) * sector * 0.35;
+            let radius = 0.50 + u2 * 0.50;
+            (base_angle + jitter_angle, radius)
+        };
+        let (sa, ca) = angle.sin_cos();
+        let r = total_spread * radius_frac;
+        (r * ca, r * sa)
+    } else {
+        let angle = u1 * std::f32::consts::TAU;
+        // Square-root radial bias keeps hits concentrated near center of the cone.
+        let r = total_spread * u2.sqrt() * 0.75;
+        let (sa, ca) = angle.sin_cos();
+        (r * ca, r * sa)
+    }
+}
+
+/// Applies `(yaw_offset_rad, pitch_offset_rad)` angular spread around a unit 3D aim direction.
+pub fn apply_spread_to_direction(
+    dir: [f32; 3],
+    yaw_offset_rad: f32,
+    pitch_offset_rad: f32,
+) -> [f32; 3] {
+    if !dir.iter().all(|v| v.is_finite()) {
+        return [0.0, 0.0, 1.0];
+    }
+    let len_sq = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+    if !len_sq.is_finite() || len_sq < 1e-10 {
+        return [0.0, 0.0, 1.0];
+    }
+    let inv = 1.0 / len_sq.sqrt();
+    let fwd = [dir[0] * inv, dir[1] * inv, dir[2] * inv];
+    let yaw_off = if yaw_offset_rad.is_finite() {
+        yaw_offset_rad.clamp(-0.6, 0.6)
+    } else {
+        0.0
+    };
+    let pitch_off = if pitch_offset_rad.is_finite() {
+        pitch_offset_rad.clamp(-0.6, 0.6)
+    } else {
+        0.0
+    };
+    if yaw_off.abs() < 1e-7 && pitch_off.abs() < 1e-7 {
+        return fwd;
+    }
+
+    // Orthonormal right/up basis around `fwd`.
+    let ref_up = if fwd[1].abs() < 0.99 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let rx = ref_up[1] * fwd[2] - ref_up[2] * fwd[1];
+    let ry = ref_up[2] * fwd[0] - ref_up[0] * fwd[2];
+    let rz = ref_up[0] * fwd[1] - ref_up[1] * fwd[0];
+    let r_len = (rx * rx + ry * ry + rz * rz).sqrt().max(1e-6);
+    let right = [rx / r_len, ry / r_len, rz / r_len];
+
+    let ux = fwd[1] * right[2] - fwd[2] * right[1];
+    let uy = fwd[2] * right[0] - fwd[0] * right[2];
+    let uz = fwd[0] * right[1] - fwd[1] * right[0];
+    let u_len = (ux * ux + uy * uy + uz * uz).sqrt().max(1e-6);
+    let up = [ux / u_len, uy / u_len, uz / u_len];
+
+    let ty = yaw_off.tan();
+    let tp = pitch_off.tan();
+    let px = fwd[0] + right[0] * ty + up[0] * tp;
+    let py = fwd[1] + right[1] * ty + up[1] * tp;
+    let pz = fwd[2] + right[2] * ty + up[2] * tp;
+    let p_len = (px * px + py * py + pz * pz).sqrt();
+    if p_len.is_finite() && p_len > 1e-6 {
+        [px / p_len, py / p_len, pz / p_len]
+    } else {
+        fwd
+    }
+}
+
+/// Generates all outgoing 3D unit ray directions for one discharge of `item_id`
+/// (`1` ray for pistols/SMGs/rifles, `5` rays for Pump Shotgun, `6` rays for Sawed-Off).
+pub fn generate_pellet_directions(
+    item_id: u16,
+    base_dir: [f32; 3],
+    crosshair_spread: f32,
+    shot_seq: u32,
+) -> Vec<[f32; 3]> {
+    let pellets = weapon_spec_for_item_id(item_id).pellets.max(1);
+    let mut dirs = Vec::with_capacity(usize::from(pellets));
+    for p in 0..pellets {
+        let (yaw_off, pitch_off) =
+            compute_ballistic_spread_offsets(item_id, crosshair_spread, shot_seq, p);
+        dirs.push(apply_spread_to_direction(base_dir, yaw_off, pitch_off));
+    }
+    dirs
+}
+
+/// Computes the integer damage dealt when `pellets_hit` out of `total_pellets` connect
+/// on a single target (full `total_damage` when all pellets connect, proportional share otherwise).
+pub fn pellet_damage_share(total_damage: i32, pellets_hit: u8, total_pellets: u8) -> i32 {
+    if total_damage <= 0 || pellets_hit == 0 {
+        return 0;
+    }
+    let total = i32::from(total_pellets.max(1));
+    let hit = i32::from(pellets_hit).min(total);
+    if hit >= total {
+        total_damage
+    } else {
+        ((total_damage * hit) / total).max(1)
     }
 }
 
@@ -1210,6 +1589,11 @@ pub struct CombatState {
     pub morello_fire_timer_ms: u32,
     pub game_over: bool,
     pub status_toast: Option<(String, u32)>,
+    /// Active retail `predmety.def` `item_id` synced from [`WeaponLoadout::active_item_id`],
+    /// used when `step_combat` / `resolve_weapon_hit` are called via slot-based signatures.
+    pub active_weapon_item_id: Option<u16>,
+    /// Deterministic shot sequence counter driving reproducible ballistic spread.
+    pub ballistic_shot_seq: u32,
 }
 
 impl Default for CombatState {
@@ -1233,6 +1617,8 @@ impl Default for CombatState {
             morello_fire_timer_ms: 0,
             game_over: false,
             status_toast: None,
+            active_weapon_item_id: None,
+            ballistic_shot_seq: 0,
         }
     }
 }
@@ -1461,6 +1847,37 @@ impl CombatState {
         best.map(|(idx, _)| idx)
     }
 
+    /// Synchronize the currently equipped retail weapon `item_id` so both item-based
+    /// and slot-based combat dispatch resolve authentic per-weapon specs.
+    pub fn set_active_weapon_item_id(&mut self, item_id: u16) {
+        self.active_weapon_item_id = Some(item_id);
+    }
+
+    /// Advance and return the next deterministic ballistic shot sequence number.
+    pub fn next_ballistic_shot_seq(&mut self) -> u32 {
+        let seq = self.ballistic_shot_seq;
+        self.ballistic_shot_seq = self.ballistic_shot_seq.wrapping_add(1);
+        seq
+    }
+
+    fn resolve_item_id_for_slot(&self, active_slot: usize) -> u16 {
+        self.active_weapon_item_id
+            .filter(|&id| mafia_weapon_spec(id).is_some_and(|spec| spec.slot_index == active_slot))
+            .unwrap_or_else(|| default_item_id_for_slot(active_slot))
+    }
+
+    /// True 3D ray-vs-vertical-cylinder hit test convenience alias for [`ray_hit_test_3d`].
+    pub fn ray_hit_test_3d(
+        origin: [f32; 3],
+        dir: [f32; 3],
+        target_feet_pos: [f32; 3],
+        height: f32,
+        radius: f32,
+        max_range: f32,
+    ) -> Option<(f32, HitZone)> {
+        ray_hit_test_3d(origin, dir, target_feet_pos, height, radius, max_range)
+    }
+
     // A round provisionally stopped by a moving object may reach this
     // target after AI. Resolve only the hit, never the firing step twice.
     pub(crate) fn resolve_weapon_hit(
@@ -1471,18 +1888,80 @@ impl CombatState {
         targets: &mut [CombatTarget],
         output: &mut CombatTickOutput,
     ) {
-        let (damage, max_range_m) = match active_slot {
-            SLOT_THOMPSON_1928 => (THOMPSON_DAMAGE, WEAPON_MAX_RANGE_M),
-            SLOT_PUMP_SHOTGUN => (SHOTGUN_DAMAGE, SHOTGUN_MAX_RANGE_M),
-            SLOT_BASEBALL_BAT => (BAT_DAMAGE, BAT_MELEE_RANGE_M),
-            _ => (COLT_DAMAGE, WEAPON_MAX_RANGE_M),
-        };
+        let item_id = self.resolve_item_id_for_slot(active_slot);
+        self.resolve_weapon_hit_for_item(player_xz, player_yaw, item_id, targets, output);
+    }
+
+    /// Dispatch hit resolution by retail `item_id` (`weapon_spec_for_item_id`),
+    /// supporting per-weapon damage/range and multi-pellet shotgun fan-out.
+    pub(crate) fn resolve_weapon_hit_for_item(
+        &mut self,
+        player_xz: [f32; 2],
+        player_yaw: f32,
+        active_item_id: u16,
+        targets: &mut [CombatTarget],
+        output: &mut CombatTickOutput,
+    ) {
+        let spec = weapon_spec_for_item_id(active_item_id);
+        let max_range_m = spec.range_m;
+        let pellets = spec.pellets.max(1);
+
+        if pellets > 1 {
+            let shot_seq = self.next_ballistic_shot_seq();
+            let mut hit_counts: Vec<(usize, u8)> = Vec::new();
+            for p in 0..pellets {
+                let (yaw_off, _) =
+                    compute_ballistic_spread_offsets(active_item_id, 0.0, shot_seq, p);
+                if let Some(hit_idx) =
+                    Self::ray_hit_test_xz(player_xz, player_yaw + yaw_off, max_range_m, targets)
+                {
+                    if let Some((_, count)) = hit_counts.iter_mut().find(|(idx, _)| *idx == hit_idx)
+                    {
+                        *count = count.saturating_add(1);
+                    } else {
+                        hit_counts.push((hit_idx, 1));
+                    }
+                }
+            }
+            if hit_counts.is_empty() {
+                return;
+            }
+            let mut primary_target_id = None;
+            let mut any_defeated = false;
+            for (hit_idx, count) in hit_counts {
+                let dmg = pellet_damage_share(spec.damage, count, pellets);
+                let target = &mut targets[hit_idx];
+                if target.health <= 0 {
+                    continue;
+                }
+                target.health = target.health.saturating_sub(dmg).max(0);
+                if primary_target_id.is_none() {
+                    primary_target_id = Some(target.id);
+                }
+                if target.health == 0 {
+                    self.enemies_defeated = self.enemies_defeated.saturating_add(1);
+                    any_defeated = true;
+                }
+            }
+            if let Some(tid) = primary_target_id {
+                self.hits_landed = self.hits_landed.saturating_add(1);
+                output.hit_target_id = Some(tid);
+                if any_defeated {
+                    output.enemy_defeated = true;
+                    self.set_toast("NEPŘÍTEL ZNEŠKODNĚN", 2000);
+                } else {
+                    self.set_toast("ZÁSAH!", 1200);
+                }
+            }
+            return;
+        }
+
         let Some(hit_idx) = Self::ray_hit_test_xz(player_xz, player_yaw, max_range_m, targets)
         else {
             return;
         };
         let target = &mut targets[hit_idx];
-        target.health = target.health.saturating_sub(damage).max(0);
+        target.health = target.health.saturating_sub(spec.damage).max(0);
         self.hits_landed = self.hits_landed.saturating_add(1);
         output.hit_target_id = Some(target.id);
         if target.health == 0 {
@@ -1496,6 +1975,10 @@ impl CombatState {
 
     /// Advance combat timers, manual reload, weapon firing + hitscan, and
     /// hostile Morello pursuer bursts for one frame tick.
+    ///
+    /// Dispatches weapon stats via [`weapon_spec_for_item_id`] using the synced
+    /// [`Self::active_weapon_item_id`] (when matching `active_slot`) or the slot's
+    /// default retail weapon item ID.
     #[allow(clippy::too_many_arguments)]
     pub fn step_combat(
         &mut self,
@@ -1511,8 +1994,45 @@ impl CombatState {
         targets: &mut [CombatTarget],
         morello_pursuer_xz: Option<[f32; 2]>,
     ) -> CombatTickOutput {
+        let item_id = self.resolve_item_id_for_slot(active_slot);
+        self.step_combat_for_item(
+            dt_ms,
+            player_xz,
+            player_yaw,
+            vehicle,
+            fire_requested,
+            reload_requested,
+            item_id,
+            can_fire_weapon,
+            can_reload_weapon,
+            targets,
+            morello_pursuer_xz,
+        )
+    }
+
+    /// Advance combat timers, manual reload, weapon firing + hitscan, and
+    /// hostile Morello pursuer bursts dispatching explicitly by retail `active_item_id`
+    /// (`tables/predmety.def` ID via [`weapon_spec_for_item_id`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_combat_for_item(
+        &mut self,
+        dt_ms: u32,
+        player_xz: [f32; 2],
+        player_yaw: f32,
+        vehicle: impl Into<CombatVehicle>,
+        fire_requested: bool,
+        reload_requested: bool,
+        active_item_id: u16,
+        can_fire_weapon: bool,
+        can_reload_weapon: bool,
+        targets: &mut [CombatTarget],
+        morello_pursuer_xz: Option<[f32; 2]>,
+    ) -> CombatTickOutput {
         let mut output = CombatTickOutput::default();
         let was_game_over = self.game_over;
+        let spec = weapon_spec_for_item_id(active_item_id);
+        let active_slot = spec.slot_index;
+        self.active_weapon_item_id = Some(spec.item_id);
 
         // Decay visual & weapon timers.
         self.muzzle_flash_ms = self.muzzle_flash_ms.saturating_sub(dt_ms);
@@ -1547,8 +2067,8 @@ impl CombatState {
             if reload_requested
                 && !self.is_reloading()
                 && can_reload_weapon
-                && !is_melee_slot(active_slot)
-                && !is_throwable_slot(active_slot)
+                && spec.kind != MafiaWeaponKind::Melee
+                && spec.kind != MafiaWeaponKind::Thrown
             {
                 self.reload_remaining_ms = RELOAD_DURATION_MS;
                 output.reload_started = true;
@@ -1562,25 +2082,12 @@ impl CombatState {
                 && can_fire_weapon
             {
                 if let Some(throw_kind) = throwable_kind_for_slot(active_slot) {
-                    let cooldown_ms = match throw_kind {
-                        ThrowableKind::Molotov => MOLOTOV_COOLDOWN_MS,
-                        ThrowableKind::FragGrenade => GRENADE_COOLDOWN_MS,
-                    };
                     self.recoil_pitch_rad =
-                        (self.recoil_pitch_rad + THROW_RECOIL_PITCH_RAD).clamp(0.0, 0.35);
-                    self.fire_cooldown_ms = cooldown_ms;
+                        (self.recoil_pitch_rad + spec.recoil_pitch_rad).clamp(0.0, 0.35);
+                    self.fire_cooldown_ms = spec.cooldown_ms;
                     output.throwable_thrown = Some(throw_kind);
                 } else {
-                    let melee = is_melee_slot(active_slot);
-                    let (cooldown_ms, recoil_kick) = match active_slot {
-                        SLOT_THOMPSON_1928 => {
-                            (THOMPSON_FIRE_COOLDOWN_MS, THOMPSON_RECOIL_PITCH_RAD)
-                        }
-                        SLOT_PUMP_SHOTGUN => (SHOTGUN_FIRE_COOLDOWN_MS, SHOTGUN_RECOIL_PITCH_RAD),
-                        SLOT_BASEBALL_BAT => (BAT_SWING_COOLDOWN_MS, BAT_RECOIL_PITCH_RAD),
-                        _ => (COLT_FIRE_COOLDOWN_MS, COLT_RECOIL_PITCH_RAD),
-                    };
-
+                    let melee = spec.kind == MafiaWeaponKind::Melee;
                     if melee {
                         self.melee_swing_ms = MELEE_SWING_DURATION_MS;
                         output.melee_swung = true;
@@ -1589,13 +2096,14 @@ impl CombatState {
                         self.shots_fired = self.shots_fired.saturating_add(1);
                         output.shot_fired = true;
                     }
-                    self.recoil_pitch_rad = (self.recoil_pitch_rad + recoil_kick).clamp(0.0, 0.35);
-                    self.fire_cooldown_ms = cooldown_ms;
+                    self.recoil_pitch_rad =
+                        (self.recoil_pitch_rad + spec.recoil_pitch_rad).clamp(0.0, 0.35);
+                    self.fire_cooldown_ms = spec.cooldown_ms;
 
-                    self.resolve_weapon_hit(
+                    self.resolve_weapon_hit_for_item(
                         player_xz,
                         player_yaw,
-                        active_slot,
+                        spec.item_id,
                         targets,
                         &mut output,
                     );
@@ -2636,5 +3144,249 @@ mod tests {
         assert!(loadout.equip_item_id(GAMEITEM_MOSIN_NAGANT, true));
         assert_eq!(loadout.active().loaded, 5);
         assert_eq!(loadout.active().reserve, 30);
+    }
+
+    #[test]
+    fn rifle_and_revolver_dispatch_by_item_id_differs_from_thompson_and_colt() {
+        let thompson = weapon_spec_for_item_id(GAMEITEM_THOMPSON_1928);
+        let springfield = weapon_spec_for_item_id(GAMEITEM_SPRINGFIELD);
+        let mosin = weapon_spec_for_item_id(GAMEITEM_MOSIN_NAGANT);
+        let magnum = weapon_spec_for_item_id(GAMEITEM_SW_MODEL_27);
+
+        assert_eq!(thompson.slot_index, SLOT_THOMPSON_1928);
+        assert_eq!(springfield.slot_index, SLOT_THOMPSON_1928);
+        assert_eq!(mosin.slot_index, SLOT_THOMPSON_1928);
+        assert_eq!(thompson.cooldown_ms, 90);
+        assert_eq!(thompson.damage, 25);
+        assert_eq!(springfield.cooldown_ms, 950);
+        assert_eq!(springfield.damage, 80);
+        assert_eq!(mosin.cooldown_ms, 1050);
+        assert_eq!(mosin.damage, 100);
+        assert!(springfield.spread_rad < thompson.spread_rad);
+        assert!(mosin.spread_rad < springfield.spread_rad);
+        assert_eq!(magnum.damage, 75);
+        assert_eq!(magnum.cooldown_ms, 500);
+
+        // Springfield M1903 sharing SLOT_THOMPSON_1928 must fire at 950ms and deal 80 dmg (not 90ms/25).
+        let mut combat = CombatState::default();
+        let mut targets = [CombatTarget {
+            id: 701,
+            pos_xz: [0.0, 25.0],
+            radius_m: 1.0,
+            health: 100,
+        }];
+        let out_sp = combat.step_combat_for_item(
+            16,
+            [0.0, 0.0],
+            0.0,
+            false,
+            true,
+            false,
+            GAMEITEM_SPRINGFIELD,
+            true,
+            true,
+            &mut targets,
+            None,
+        );
+        assert!(out_sp.shot_fired);
+        assert_eq!(targets[0].health, 20, "Springfield must deal 80 dmg");
+        assert_eq!(combat.fire_cooldown_ms, 950);
+        // Must remain blocked after 500ms (unlike Thompson's 90ms).
+        let out_sp_blocked = combat.step_combat_for_item(
+            500,
+            [0.0, 0.0],
+            0.0,
+            false,
+            true,
+            false,
+            GAMEITEM_SPRINGFIELD,
+            true,
+            true,
+            &mut targets,
+            None,
+        );
+        assert!(!out_sp_blocked.shot_fired);
+
+        // Mosin-Nagant deals 100 dmg (one-shot kill) with 1050ms bolt-action cooldown.
+        let mut combat_m = CombatState::default();
+        let mut targets_m = [CombatTarget {
+            id: 702,
+            pos_xz: [0.0, 40.0],
+            radius_m: 1.0,
+            health: 100,
+        }];
+        let out_m = combat_m.step_combat_for_item(
+            16,
+            [0.0, 0.0],
+            0.0,
+            false,
+            true,
+            false,
+            GAMEITEM_MOSIN_NAGANT,
+            true,
+            true,
+            &mut targets_m,
+            None,
+        );
+        assert!(out_m.shot_fired);
+        assert!(out_m.enemy_defeated);
+        assert_eq!(targets_m[0].health, 0);
+        assert_eq!(combat_m.fire_cooldown_ms, 1050);
+
+        // Thompson still fires at 90ms and deals 25 dmg.
+        let mut combat_t = CombatState::default();
+        let mut targets_t = [CombatTarget {
+            id: 703,
+            pos_xz: [0.0, 20.0],
+            radius_m: 1.0,
+            health: 100,
+        }];
+        let out_t = combat_t.step_combat_for_item(
+            16,
+            [0.0, 0.0],
+            0.0,
+            false,
+            true,
+            false,
+            GAMEITEM_THOMPSON_1928,
+            true,
+            true,
+            &mut targets_t,
+            None,
+        );
+        assert!(out_t.shot_fired);
+        assert_eq!(targets_t[0].health, 75);
+        assert_eq!(combat_t.fire_cooldown_ms, 90);
+    }
+
+    #[test]
+    fn shotgun_fans_multiple_deterministic_spread_pellets() {
+        let pump = weapon_spec_for_item_id(GAMEITEM_PUMP_SHOTGUN);
+        let sawoff = weapon_spec_for_item_id(GAMEITEM_SAWED_OFF);
+        assert_eq!(pump.pellets, 5);
+        assert!(sawoff.pellets >= 5);
+        assert!(sawoff.spread_rad > pump.spread_rad);
+
+        let base_dir = [0.0, 0.0, 1.0];
+        let dirs_a = generate_pellet_directions(GAMEITEM_PUMP_SHOTGUN, base_dir, 0.1, 7);
+        let dirs_b = generate_pellet_directions(GAMEITEM_PUMP_SHOTGUN, base_dir, 0.1, 7);
+        assert_eq!(dirs_a.len(), 5);
+        assert_eq!(dirs_a, dirs_b, "pellet spread must be 100% deterministic");
+
+        // Pellets must fan out into distinct unit directions (not identical rays).
+        for (i, d) in dirs_a.iter().enumerate() {
+            let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            assert!((len - 1.0).abs() < 1e-5, "pellet {i} must be unit length");
+            for (j, other) in dirs_a.iter().enumerate() {
+                if i != j {
+                    let dot = d[0] * other[0] + d[1] * other[1] + d[2] * other[2];
+                    assert!(dot < 0.99999, "pellets {i} and {j} must fan out");
+                }
+            }
+        }
+
+        // Two targets side by side at 15m can both be struck by fanned Sawed-Off pellets in one shot.
+        let mut combat = CombatState::default();
+        let mut targets = [
+            CombatTarget {
+                id: 801,
+                pos_xz: [-0.65, 14.0],
+                radius_m: 0.45,
+                health: 100,
+            },
+            CombatTarget {
+                id: 802,
+                pos_xz: [0.65, 14.0],
+                radius_m: 0.45,
+                health: 100,
+            },
+        ];
+        let out = combat.step_combat_for_item(
+            16,
+            [0.0, 0.0],
+            0.0,
+            false,
+            true,
+            false,
+            GAMEITEM_SAWED_OFF,
+            true,
+            true,
+            &mut targets,
+            None,
+        );
+        assert!(out.shot_fired);
+        assert!(
+            targets[0].health < 100 && targets[1].health < 100,
+            "spread pellets must hit both side-by-side targets: {:?}",
+            targets
+        );
+    }
+
+    #[test]
+    fn ray_hit_test_3d_classifies_head_body_legs_and_misses_sky_and_ground() {
+        let feet = [0.0, 0.0, 12.0];
+        let height = DEFAULT_TARGET_HEIGHT_M; // 1.80m -> Head [1.44, 1.80], Body [0.72, 1.44), Legs [0.0, 0.72)
+        let radius = 0.45;
+        let origin = [0.0, 1.35, 0.0];
+
+        // 1. Aiming up into the sky (pitch = -0.45 rad -> dir.y = +0.435) misses the street target completely.
+        let sky_dir = cam_dir_from_yaw_pitch(0.0, -0.45);
+        assert_eq!(
+            ray_hit_test_3d(origin, sky_dir, feet, height, radius, 75.0),
+            None,
+            "aiming into the sky must miss street target"
+        );
+
+        // 2. Aiming steeply down into the ground (pitch = +0.45 rad) misses the street target.
+        let ground_dir = cam_dir_from_yaw_pitch(0.0, 0.45);
+        assert_eq!(
+            ray_hit_test_3d(origin, ground_dir, feet, height, radius, 75.0),
+            None,
+            "aiming into the ground must miss street target"
+        );
+
+        // 3. Aiming at head height (y = 1.65 at z = 12.0) hits HitZone::Head.
+        let head_dir = [0.0, 1.65 - origin[1], 12.0];
+        let (head_dist, head_zone) = ray_hit_test_3d(origin, head_dir, feet, height, radius, 75.0)
+            .expect("head-level shot must hit");
+        assert_eq!(head_zone, HitZone::Head);
+        assert!((head_dist - (12.0 - radius)).abs() < 0.1);
+
+        // 4. Aiming level at torso height (y = 1.10 at z = 12.0) hits HitZone::Body.
+        let body_dir = [0.0, 1.10 - origin[1], 12.0];
+        let (_, body_zone) = ray_hit_test_3d(origin, body_dir, feet, height, radius, 75.0)
+            .expect("torso-level shot must hit");
+        assert_eq!(body_zone, HitZone::Body);
+
+        // 5. Aiming at legs (y = 0.35 at z = 12.0) hits HitZone::Legs.
+        let legs_dir = [0.0, 0.35 - origin[1], 12.0];
+        let (_, legs_zone) = ray_hit_test_3d(origin, legs_dir, feet, height, radius, 75.0)
+            .expect("leg-level shot must hit");
+        assert_eq!(legs_zone, HitZone::Legs);
+
+        // 6. Elevated target on a balcony (feet_y = 4.0): level shot misses, aimed-up shot hits Head!
+        let balcony_feet = [0.0, 4.0, 12.0];
+        assert_eq!(
+            ray_hit_test_3d(origin, [0.0, 0.0, 1.0], balcony_feet, height, radius, 75.0),
+            None
+        );
+        let balcony_head_dir = [0.0, (4.0 + 1.65) - origin[1], 12.0];
+        let (_, balcony_zone) =
+            ray_hit_test_3d(origin, balcony_head_dir, balcony_feet, height, radius, 75.0)
+                .expect("aiming up at balcony target must hit");
+        assert_eq!(balcony_zone, HitZone::Head);
+
+        // 7. Non-finite inputs safely return None.
+        assert_eq!(
+            ray_hit_test_3d(
+                [f32::NAN, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                feet,
+                height,
+                radius,
+                75.0
+            ),
+            None
+        );
     }
 }

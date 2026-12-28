@@ -95,7 +95,7 @@ impl Playback {
         session: &mut MissionLoadSession,
         previous: &TickSummary,
         report: &GameTickReport,
-        root: &Path,
+        installation: &lhr_assets::Installation,
         mission: &str,
     ) -> Result<(), String> {
         if report.in_car != previous.in_car {
@@ -132,16 +132,14 @@ impl Playback {
         self.select_script_audio(session);
         if !self.scripted && current_mise01_phase != self.last_mise01_phase {
             self.last_mise01_phase = current_mise01_phase;
-            if let Ok(installation) = lhr_assets::Installation::open(root) {
-                if let Err(error) = self.bridge.load_and_play_mission_music(
-                    &installation,
-                    mission,
-                    current_mise01_phase,
-                    0.35,
-                    mafia_music::MAX_MUSIC_SECONDS,
-                ) {
-                    eprintln!("Note: mission music phase switch skipped: {error}");
-                }
+            if let Err(error) = self.bridge.load_and_play_mission_music(
+                installation,
+                mission,
+                current_mise01_phase,
+                0.35,
+                mafia_music::MAX_MUSIC_SECONDS,
+            ) {
+                eprintln!("Note: mission music phase switch skipped: {error}");
             }
         }
         {
@@ -154,11 +152,9 @@ impl Playback {
                     self.chapter_voice_elapsed_ms.saturating_add(report.dt_ms);
                 let trigger_ms = (self.next_chapter_voice_index as u32).saturating_mul(14_000);
                 if self.chapter_voice_elapsed_ms >= trigger_ms && !self.bridge.has_voice() {
-                    if let Ok(installation) = lhr_assets::Installation::open(root) {
-                        let voice_path =
-                            self.chapter_voice_tracks[self.next_chapter_voice_index].clone();
-                        self.bridge.play_voice_track(&installation, &voice_path);
-                    }
+                    let voice_path =
+                        self.chapter_voice_tracks[self.next_chapter_voice_index].clone();
+                    self.bridge.play_voice_track(installation, &voice_path);
                     self.next_chapter_voice_index += 1;
                 }
             }

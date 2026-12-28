@@ -19,14 +19,17 @@ pub const GAS_REFUEL_COST_USD: i32 = 25;
 pub const MAX_GARAGE_CARS: usize = 25;
 /// Authentic retail Salieri's Bar courtyard garage anchor (`Works Quarter` / `Little Italy`).
 pub const SALIERI_GARAGE_ANCHOR: [f32; 3] = [-1768.0, -5.0, 26.0];
-/// Interaction radius (meters) for opening Salieri's Garage menu.
-pub const SALIERI_GARAGE_INTERACT_RADIUS_M: f32 = 8.0;
+/// Authentic Little Italy spawn courtyard anchor directly outside Salieri's Bar.
+pub const SALIERI_LITTLE_ITALY_SPAWN_ANCHOR: [f32; 3] = [-1783.0, -5.5, 20.0];
+/// Interaction radius (meters) covering Salieri's Bar courtyard & Little Italy spawn
+/// for opening Salieri's Garage menu (`F6`).
+pub const SALIERI_GARAGE_INTERACT_RADIUS_M: f32 = 22.0;
 /// Cost in USD to repair the active vehicle at Salieri's Garage.
 pub const GARAGE_REPAIR_COST_USD: i32 = 50;
 
 /// Authentic retail Yellow Pete's Gunshop anchor (Hoboken Cinema basement).
 pub const YELLOW_PETE_ANCHOR: [f32; 3] = [-158.0, 8.0, -45.0];
-/// Interaction radius (meters) for opening Yellow Pete's Gunshop menu.
+/// Interaction radius (meters) for opening Yellow Pete's Gunshop menu (`F7`).
 pub const YELLOW_PETE_INTERACT_RADIUS_M: f32 = 8.0;
 
 /// Retail gas station anchor descriptor (`C_pumper`).
@@ -163,11 +166,47 @@ pub fn try_refuel_vehicle(fuel: &mut f32, cash_usd: &mut i32, charge_cash: bool)
     }
 }
 
+/// Kind of stationary Lost Heaven city service location (Salieri's Garage or Yellow Pete's Gunshop).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CityServiceLocationKind {
+    SalieriGarage,
+    YellowPeteGunshop,
+}
+
+/// Proximity and Czech HUD prompt metadata for a Lost Heaven city service anchor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CityServiceProximity {
+    pub kind: CityServiceLocationKind,
+    pub name: &'static str,
+    pub anchor: [f32; 3],
+    pub distance_m: f32,
+    pub interact_radius_m: f32,
+    pub within_range: bool,
+    pub prompt_text: &'static str,
+}
+
 /// Returns `true` when `pos` is within [`SALIERI_GARAGE_INTERACT_RADIUS_M`] of
-/// [`SALIERI_GARAGE_ANCHOR`].
+/// [`SALIERI_GARAGE_ANCHOR`] (covering Salieri's Bar courtyard and Little Italy spawn).
 pub fn is_near_salieri_garage(pos: [f32; 3]) -> bool {
-    horizontal_dist(pos, SALIERI_GARAGE_ANCHOR)
-        .is_some_and(|d| d <= SALIERI_GARAGE_INTERACT_RADIUS_M)
+    salieri_garage_proximity(pos).is_some_and(|p| p.within_range)
+}
+
+/// Computes horizontal distance and interaction prompt metadata for Salieri's Garage
+/// (covering both [`SALIERI_GARAGE_ANCHOR`] and [`SALIERI_LITTLE_ITALY_SPAWN_ANCHOR`]).
+pub fn salieri_garage_proximity(pos: [f32; 3]) -> Option<CityServiceProximity> {
+    let courtyard_dist = horizontal_dist(pos, SALIERI_GARAGE_ANCHOR)?;
+    let spawn_dist =
+        horizontal_dist(pos, SALIERI_LITTLE_ITALY_SPAWN_ANCHOR).unwrap_or(f32::INFINITY);
+    let within_range = courtyard_dist <= SALIERI_GARAGE_INTERACT_RADIUS_M || spawn_dist <= 10.0;
+    Some(CityServiceProximity {
+        kind: CityServiceLocationKind::SalieriGarage,
+        name: "Salieriho garáž",
+        anchor: SALIERI_GARAGE_ANCHOR,
+        distance_m: courtyard_dist,
+        interact_radius_m: SALIERI_GARAGE_INTERACT_RADIUS_M,
+        within_range,
+        prompt_text: "[F6] Salieriho garáž",
+    })
 }
 
 /// Action kind for an entry in Salieri's Garage modal menu.
@@ -393,7 +432,38 @@ pub fn spawn_model_candidates_for_garage_id(model_id: &str) -> Vec<String> {
 /// Returns `true` when `pos` is within [`YELLOW_PETE_INTERACT_RADIUS_M`] of
 /// [`YELLOW_PETE_ANCHOR`].
 pub fn is_near_yellow_pete(pos: [f32; 3]) -> bool {
-    horizontal_dist(pos, YELLOW_PETE_ANCHOR).is_some_and(|d| d <= YELLOW_PETE_INTERACT_RADIUS_M)
+    yellow_pete_proximity(pos).is_some_and(|p| p.within_range)
+}
+
+/// Computes horizontal distance and interaction prompt metadata for Yellow Pete's Gunshop.
+pub fn yellow_pete_proximity(pos: [f32; 3]) -> Option<CityServiceProximity> {
+    let dist = horizontal_dist(pos, YELLOW_PETE_ANCHOR)?;
+    Some(CityServiceProximity {
+        kind: CityServiceLocationKind::YellowPeteGunshop,
+        name: "Zbrojnice Yellow Pete",
+        anchor: YELLOW_PETE_ANCHOR,
+        distance_m: dist,
+        interact_radius_m: YELLOW_PETE_INTERACT_RADIUS_M,
+        within_range: dist <= YELLOW_PETE_INTERACT_RADIUS_M,
+        prompt_text: "[F7] Zbrojnice Yellow Pete",
+    })
+}
+
+/// Returns the closest interactable city service (Salieri's Garage or Yellow Pete's Gunshop)
+/// when `pos` is within its interaction radius, suitable for HUD prompts and host proximity checks.
+pub fn nearest_city_service_prompt(pos: [f32; 3]) -> Option<CityServiceProximity> {
+    let mut best: Option<CityServiceProximity> = None;
+    for candidate in [salieri_garage_proximity(pos), yellow_pete_proximity(pos)]
+        .into_iter()
+        .flatten()
+    {
+        if candidate.within_range
+            && best.is_none_or(|current| candidate.distance_m < current.distance_m)
+        {
+            best = Some(candidate);
+        }
+    }
+    best
 }
 
 /// Rendered row for Yellow Pete's Gunshop modal menu.
@@ -783,5 +853,52 @@ mod tests {
             spawn_model_candidates_for_garage_id("   "),
             vec!["models/fordt00.4ds"]
         );
+    }
+
+    #[test]
+    fn city_service_proximity_helpers_cover_salieri_courtyard_little_italy_spawn_and_yellow_pete() {
+        // Salieri's Bar courtyard anchor -> within range with F6 prompt.
+        let courtyard = salieri_garage_proximity(SALIERI_GARAGE_ANCHOR)
+            .expect("courtyard proximity must be finite");
+        assert!(courtyard.within_range);
+        assert!(courtyard.distance_m < 1e-4);
+        assert_eq!(courtyard.kind, CityServiceLocationKind::SalieriGarage);
+        assert!(courtyard.prompt_text.contains("[F6]"));
+        assert!(is_near_salieri_garage(SALIERI_GARAGE_ANCHOR));
+
+        // Little Italy spawn right outside Salieri's Bar -> also covered by is_near_salieri_garage.
+        assert!(is_near_salieri_garage(SALIERI_LITTLE_ITALY_SPAWN_ANCHOR));
+        let spawn_prompt = nearest_city_service_prompt(SALIERI_LITTLE_ITALY_SPAWN_ANCHOR)
+            .expect("Little Italy spawn must report Salieri's Garage prompt");
+        assert_eq!(spawn_prompt.kind, CityServiceLocationKind::SalieriGarage);
+        assert!(spawn_prompt.within_range);
+
+        // 100 m south of Salieri's Bar -> outside range, reports exact distance.
+        let far_south = salieri_garage_proximity([-1768.0, -5.0, -74.0]).unwrap();
+        assert!(!far_south.within_range);
+        assert!((far_south.distance_m - 100.0).abs() < 1e-3);
+        assert!(!is_near_salieri_garage([-1768.0, -5.0, -74.0]));
+        assert_eq!(nearest_city_service_prompt([-1768.0, -5.0, -74.0]), None);
+
+        // Yellow Pete's Gunshop in Hoboken -> within range with F7 prompt.
+        let pete = yellow_pete_proximity([
+            YELLOW_PETE_ANCHOR[0] + 2.0,
+            YELLOW_PETE_ANCHOR[1],
+            YELLOW_PETE_ANCHOR[2] - 1.5,
+        ])
+        .expect("Yellow Pete proximity must be finite");
+        assert!(pete.within_range);
+        assert!(pete.distance_m <= YELLOW_PETE_INTERACT_RADIUS_M);
+        assert_eq!(pete.kind, CityServiceLocationKind::YellowPeteGunshop);
+        assert!(pete.prompt_text.contains("[F7]"));
+        assert_eq!(
+            nearest_city_service_prompt(YELLOW_PETE_ANCHOR).map(|p| p.kind),
+            Some(CityServiceLocationKind::YellowPeteGunshop)
+        );
+
+        // Non-finite positions safely return None / false.
+        assert!(!is_near_salieri_garage([f32::NAN, 0.0, 0.0]));
+        assert!(!is_near_yellow_pete([0.0, 0.0, f32::INFINITY]));
+        assert_eq!(nearest_city_service_prompt([f32::NAN, 0.0, 0.0]), None);
     }
 }

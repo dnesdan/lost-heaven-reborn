@@ -29,7 +29,10 @@ use lhr_engine::binary_savegame::profile::ProfileProgress;
 use lhr_engine::load_save_ui::{ProfileFileHead, PROFILE_MAGIC, PROFILE_VERSION};
 use lhr_engine::{
     car_database::CarDatabase,
-    city_services::{SalieriGarageEntryKind, GARAGE_REPAIR_COST_USD},
+    city_services::{
+        is_near_salieri_garage, is_near_yellow_pete, SalieriGarageEntryKind,
+        GARAGE_REPAIR_COST_USD, SALIERI_GARAGE_ANCHOR, YELLOW_PETE_ANCHOR,
+    },
     cutscene_camera::CutsceneTimelineState,
     frame_transform::FrameKind,
     game_camera_projection::GameCameraProjection,
@@ -73,7 +76,8 @@ use lhr_engine::{
     session_world_fx,
 };
 use lhr_render::{
-    Mesh, MeshLighting, PlanarReflectionConfig, RenderMaterial, Renderer, Scene, Vertex,
+    Mesh, MeshLighting, PlanarReflectionConfig, RenderMaterial, Renderer, Scene, ShadowMapConfig,
+    Vertex,
 };
 use std::{
     collections::HashSet,
@@ -2979,6 +2983,7 @@ fn capture_frame_with_hud(
     menu: &script_menu::MenuController,
     text_db: Option<&lhr_assets::TextDb>,
     hud_assets: Option<&MafiaHudAssets>,
+    options: &GameOptions,
     renderer: &mut Renderer,
     gpu_sync: &mut SceneGpuSync,
     viewport: [u32; 2],
@@ -3045,6 +3050,9 @@ fn capture_frame_with_hud(
         preview_seconds,
     )
     .map_err(|error| format!("Visual environment setup failed: {error}"))?;
+    if !options.sun_shadows {
+        renderer.set_shadow_map(ShadowMapConfig::default());
+    }
     let world_fx_summary = summary.to_world_fx_summary();
     session_world_fx::apply_session_world_fx_and_lights(
         renderer,
@@ -3053,23 +3061,11 @@ fn capture_frame_with_hud(
         preview_seconds,
     )
     .map_err(|error| format!("World FX and dynamic lights setup failed: {error}"))?;
-    if let Some(plane_y) = snapshot.detected_water_plane_y {
-        renderer.set_planar_reflection(PlanarReflectionConfig {
-            enabled: true,
-            plane_y,
-            ripple_strength: 0.012,
-            scale_divisor: 2,
-        });
-    } else if is_planar_reflection_mission(mission_label) {
-        renderer.set_planar_reflection(PlanarReflectionConfig {
-            enabled: true,
-            plane_y: -4.8,
-            ripple_strength: 0.012,
-            scale_divisor: 2,
-        });
-    } else {
-        renderer.set_planar_reflection(PlanarReflectionConfig::default());
-    }
+    renderer.set_planar_reflection(resolve_planar_reflection_config(
+        options,
+        snapshot.detected_water_plane_y,
+        mission_label,
+    ));
     gpu_sync.sync(
         renderer,
         snapshot.scene.meshes,
@@ -3215,9 +3211,9 @@ fn execute_scripted_capture(
     ))
     .map_err(|error| format!("Offscreen DX12 renderer initialization failed: {error}"))?;
     let mut gpu_sync = SceneGpuSync::default();
-    let installation_opt = lhr_assets::Installation::open(&config.root).ok();
-    let text_db = installation_opt.as_ref().and_then(load_localized_text_db);
-    let hud_assets = installation_opt.as_ref().map(MafiaHudAssets::load);
+    let installation = session.installation_arc();
+    let text_db = load_localized_text_db(&installation);
+    let hud_assets = Some(MafiaHudAssets::load(&installation));
 
     let mission_label = config.mission.to_ascii_uppercase();
     let camera_mode_label = CAMERA_MODE_LABELS[0];
@@ -3229,10 +3225,7 @@ fn execute_scripted_capture(
     let mut carcyclopedia = (is_carcyclopedia_mission(&config.mission)
         || config.script == ScriptedAction::CarcyclopediaShowcase)
         .then(|| {
-            CarcyclopediaHostState::load_for_installation(
-                installation_opt.as_ref(),
-                text_db.as_ref(),
-            )
+            CarcyclopediaHostState::load_for_installation(Some(&installation), text_db.as_ref())
         });
     if let Some(cc) = carcyclopedia.as_ref() {
         if let Some(card) = cc.selected_card() {
@@ -3250,9 +3243,7 @@ fn execute_scripted_capture(
     )
     .then(|| race_capture::CaptureDriver::from_grid(session))
     .transpose()?;
-    if let Some(installation) = &installation_opt {
-        audio.attach(session, installation, &config.mission);
-    }
+    audio.attach(session, &installation, &config.mission);
     let options = GameOptions::load_from_dir(&save_profile::default_save_dir());
     audio
         .bridge
@@ -3358,7 +3349,7 @@ fn execute_scripted_capture(
                     .explosions
                     .len(),
             );
-            audio.on_gameplay_tick(session, &summary, &report, &config.root, &config.mission)?;
+            audio.on_gameplay_tick(session, &summary, &report, &installation, &config.mission)?;
             summary = TickSummary::from_report(&report);
         }
 
@@ -3381,6 +3372,7 @@ fn execute_scripted_capture(
                     &menu,
                     text_db.as_ref(),
                     hud_assets.as_ref(),
+                    &options,
                     &mut renderer,
                     &mut gpu_sync,
                     config.viewport,
@@ -3404,6 +3396,7 @@ fn execute_scripted_capture(
         &menu,
         text_db.as_ref(),
         hud_assets.as_ref(),
+        &options,
         &mut renderer,
         &mut gpu_sync,
         config.viewport,
@@ -3664,15 +3657,22 @@ fn is_planar_reflection_mission(mission: &str) -> bool {
         || lower.starts_with("freekrajina")
 }
 
-fn apply_renderer_graphics_options(renderer: &mut Renderer, options: &GameOptions, mission: &str) {
-    if let Err(err) = renderer.set_msaa_samples(options.msaa_samples) {
-        eprintln!(
-            "Note: MSAA {}x unavailable on active adapter ({err})",
-            options.msaa_samples
-        );
+fn resolve_planar_reflection_config(
+    options: &GameOptions,
+    detected_water_plane_y: Option<f32>,
+    mission: &str,
+) -> PlanarReflectionConfig {
+    if !options.planar_reflections {
+        return PlanarReflectionConfig::default();
     }
-    renderer.set_anisotropy_clamp(options.anisotropy);
-    let reflection = if is_planar_reflection_mission(mission) {
+    if let Some(plane_y) = detected_water_plane_y {
+        PlanarReflectionConfig {
+            enabled: true,
+            plane_y,
+            ripple_strength: 0.012,
+            scale_divisor: 2,
+        }
+    } else if is_planar_reflection_mission(mission) {
         PlanarReflectionConfig {
             enabled: true,
             plane_y: -4.8,
@@ -3681,8 +3681,124 @@ fn apply_renderer_graphics_options(renderer: &mut Renderer, options: &GameOption
         }
     } else {
         PlanarReflectionConfig::default()
-    };
-    renderer.set_planar_reflection(reflection);
+    }
+}
+
+fn apply_renderer_graphics_options(renderer: &mut Renderer, options: &GameOptions, mission: &str) {
+    if let Err(err) = renderer.set_msaa_samples(options.msaa_samples) {
+        eprintln!(
+            "Note: MSAA {}x unavailable on active adapter ({err})",
+            options.msaa_samples
+        );
+    }
+    renderer.set_anisotropy_clamp(options.anisotropy);
+    renderer.set_planar_reflection(resolve_planar_reflection_config(options, None, mission));
+    if !options.sun_shadows {
+        renderer.set_shadow_map(ShadowMapConfig::default());
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CityServiceKind {
+    SalieriGarage,
+    YellowPeteGunshop,
+}
+
+fn is_city_service_map(mission: &str) -> bool {
+    let lower = mission.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.contains("krajina") {
+        return false;
+    }
+    if matches!(
+        lower.as_str(),
+        "freeride"
+            | "freeridenoc"
+            | "freeitaly"
+            | "freehoboken"
+            | "extreme"
+            | "mesto"
+            | "city"
+            | "mise01"
+            | "mise02"
+            | "mise03"
+            | "mise04"
+            | "mise05"
+            | "mise07"
+            | "mise08"
+            | "mise09"
+            | "mise10"
+            | "mise11"
+            | "mise12"
+            | "mise13"
+            | "mise15"
+            | "mise17"
+            | "mise18"
+            | "mise19"
+            | "mise20"
+    ) {
+        return true;
+    }
+    lower.starts_with("free")
+        || lower.ends_with("-mesto")
+        || lower.ends_with("-mesto2")
+        || lower.contains("freeride")
+}
+
+fn czech_compass_direction(dx: f32, dz: f32) -> &'static str {
+    if !dx.is_finite() || !dz.is_finite() || (dx == 0.0 && dz == 0.0) {
+        return "S";
+    }
+    // Lost Heaven map orientation: +Z = North (S), +X = East (V).
+    let angle = dx.atan2(dz).rem_euclid(std::f32::consts::TAU);
+    let sector = ((angle / std::f32::consts::FRAC_PI_4).round() as usize) % 8;
+    const DIRS: [&str; 8] = ["S", "SV", "V", "JV", "J", "JZ", "Z", "SZ"];
+    DIRS[sector]
+}
+
+fn check_city_service_access(
+    mission: &str,
+    player_pos: [f32; 3],
+    service: CityServiceKind,
+) -> Result<(), String> {
+    let lower = mission.trim().to_ascii_lowercase();
+    match service {
+        CityServiceKind::SalieriGarage => {
+            if is_near_salieri_garage(player_pos) || lower.contains("saliery") {
+                return Ok(());
+            }
+            if is_city_service_map(mission) {
+                let dx = SALIERI_GARAGE_ANCHOR[0] - player_pos[0];
+                let dz = SALIERI_GARAGE_ANCHOR[2] - player_pos[2];
+                let dist = dx.hypot(dz);
+                if dist.is_finite() {
+                    let dir = czech_compass_direction(dx, dz);
+                    return Err(format!(
+                        "Salieriho garáž (Little Italy) je {:.0} m směrem {dir} — přibliž se.",
+                        dist.round()
+                    ));
+                }
+            }
+            Err("Salieriho garáž je dostupná pouze u Salieriho baru v Little Italy.".to_string())
+        }
+        CityServiceKind::YellowPeteGunshop => {
+            if is_near_yellow_pete(player_pos) {
+                return Ok(());
+            }
+            if is_city_service_map(mission) {
+                let dx = YELLOW_PETE_ANCHOR[0] - player_pos[0];
+                let dz = YELLOW_PETE_ANCHOR[2] - player_pos[2];
+                let dist = dx.hypot(dz);
+                if dist.is_finite() {
+                    let dir = czech_compass_direction(dx, dz);
+                    return Err(format!(
+                        "Zbrojnice Yellow Pete (Hoboken) je {:.0} m směrem {dir} — přibliž se.",
+                        dist.round()
+                    ));
+                }
+            }
+            Err("Zbrojnice Yellow Pete je dostupná pouze u kina v Hobokenu.".to_string())
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -3746,28 +3862,28 @@ fn handle_options_menu_key(
                 changed_or_closed: true,
             }
         }
-        KeyCode::ArrowUp => {
+        KeyCode::ArrowUp | KeyCode::KeyW => {
             *options_selected_index = (*options_selected_index + item_count - 1) % item_count;
             OptionsMenuKeyResult {
                 consumed: true,
                 changed_or_closed: false,
             }
         }
-        KeyCode::ArrowDown => {
+        KeyCode::ArrowDown | KeyCode::KeyS => {
             *options_selected_index = (*options_selected_index + 1) % item_count;
             OptionsMenuKeyResult {
                 consumed: true,
                 changed_or_closed: false,
             }
         }
-        KeyCode::ArrowLeft => {
+        KeyCode::ArrowLeft | KeyCode::KeyA => {
             let _ = options.adjust_item(*options_selected_index, -1);
             OptionsMenuKeyResult {
                 consumed: true,
                 changed_or_closed: true,
             }
         }
-        KeyCode::ArrowRight => {
+        KeyCode::ArrowRight | KeyCode::KeyD => {
             let _ = options.adjust_item(*options_selected_index, 1);
             OptionsMenuKeyResult {
                 consumed: true,
@@ -3956,6 +4072,7 @@ struct LiveSessionBootBundle {
     profile: ProfileProgress,
     renderer: Renderer,
     session: MissionLoadSession,
+    installation: Arc<lhr_assets::Installation>,
     boot_info: BootInfo,
     sequence: SceneSnapshotSequence,
     text_db: Option<lhr_assets::TextDb>,
@@ -3978,6 +4095,7 @@ pub struct LiveGameplaySessionController {
     surface_config: wgpu::SurfaceConfiguration,
     gpu_sync: SceneGpuSync,
     session: MissionLoadSession,
+    installation: Arc<lhr_assets::Installation>,
     text_db: Option<lhr_assets::TextDb>,
     hud_assets: Option<MafiaHudAssets>,
     audio: playback::Playback,
@@ -4082,24 +4200,14 @@ impl LiveGameplaySessionController {
             teardown_session(&mut session)?;
             return Err(format!("gameplay setup failed: {error}"));
         }
-        let mut text_db = None;
-        let mut hud_assets = None;
+        let installation = session.installation_arc();
+        let text_db = load_localized_text_db(&installation);
+        let hud_assets = Some(MafiaHudAssets::load(&installation));
         let mut audio = playback::Playback::default();
-        let mut attached_sounds = 0usize;
-        let mut carcyclopedia = None;
-        if let Ok(installation) = lhr_assets::Installation::open(&config.root) {
-            text_db = load_localized_text_db(&installation);
-            hud_assets = Some(MafiaHudAssets::load(&installation));
-            if is_carcyclopedia_mission(&config.mission) {
-                carcyclopedia = Some(CarcyclopediaHostState::load_for_installation(
-                    Some(&installation),
-                    text_db.as_ref(),
-                ));
-            }
-            attached_sounds = audio.attach(&session, &installation, &config.mission);
-        } else if is_carcyclopedia_mission(&config.mission) {
-            carcyclopedia = Some(CarcyclopediaHostState::load_for_installation(None, None));
-        }
+        let carcyclopedia = is_carcyclopedia_mission(&config.mission).then(|| {
+            CarcyclopediaHostState::load_for_installation(Some(&installation), text_db.as_ref())
+        });
+        let attached_sounds = audio.attach(&session, &installation, &config.mission);
 
         if let Some(cc) = carcyclopedia.as_ref() {
             if let Some(card) = cc.selected_card() {
@@ -4123,6 +4231,7 @@ impl LiveGameplaySessionController {
             profile,
             renderer,
             session,
+            installation,
             boot_info,
             sequence,
             text_db,
@@ -4148,6 +4257,9 @@ impl LiveGameplaySessionController {
             0.0,
             options.draw_distance_multiplier,
         );
+        if !options.sun_shadows {
+            bundle.renderer.set_shadow_map(ShadowMapConfig::default());
+        }
         bundle
             .audio
             .bridge
@@ -4222,7 +4334,7 @@ impl LiveGameplaySessionController {
             ..TickSummary::default()
         };
         println!(
-            "Lost Heaven Reborn live gameplay ready: mission={} streamed_blocks={} streamed_models={} audio={} attached_sounds={} chapter_voices={} controls=[WASD move/drive, Shift/Space sprint/handbrake, E enter/exit car, H horn, L headlights, F4 mouse-look lock, F5 speed limiter, Tab/M map, 1..6/Q/F/LMB/R/G weapons/throwables/reload/medkit/retry, Enter confirm or advance when offered, RMB/Arrows orbit, C camera, F12 screenshot, Esc skip/pause/back]",
+            "Lost Heaven Reborn live gameplay ready: mission={} streamed_blocks={} streamed_models={} audio={} attached_sounds={} chapter_voices={} controls=[WASD move/drive, Shift/Space sprint/handbrake, E enter/exit car, X/V manuální řazení, H horn, L headlights, N/B rádio, F4 mouse-look lock, F5 speed limiter, F6/F7 garáž/zbraně, Tab/M map, 1..6/Q/F/LMB/R weapons/throwables/reload/retry, Z dalekohled/optika, G tankování/lékárnička, O nastavení, Enter confirm or advance when offered, RMB/Arrows orbit, C camera, F12 screenshot, Esc skip/pause/back]",
             config.mission,
             bundle.boot_info.initial_streamed_blocks,
             bundle.boot_info.initial_streamed_models,
@@ -4241,6 +4353,7 @@ impl LiveGameplaySessionController {
             surface_config,
             gpu_sync: SceneGpuSync::default(),
             session: bundle.session,
+            installation: bundle.installation,
             text_db: bundle.text_db,
             hud_assets: bundle.hud_assets,
             audio: bundle.audio,
@@ -4595,11 +4708,14 @@ impl LiveGameplaySessionController {
     }
 
     fn build_options_menu_overlay(&self) -> PauseMenuOverlay {
+        let items = self.options.menu_items();
         PauseMenuOverlay {
             title: "NASTAVENÍ".into(),
-            items: self.options.menu_items(),
-            selected_index: self.options_selected_index,
-            footer_hint: "SIPKY: VYBER/ZMENA | ENTER: PREPNUT | ESC: ZPET".into(),
+            selected_index: self
+                .options_selected_index
+                .min(items.len().saturating_sub(1)),
+            items,
+            footer_hint: "Šipky / WASD: Výběr / Změnit  |  Enter: Potvrdit  |  Esc: Zpět".into(),
         }
     }
 
@@ -4706,30 +4822,70 @@ impl LiveGameplaySessionController {
         if !self.pause_menu_open && !self.options_menu_open && !championship_modal_open {
             if !cutscene_playing && state == ElementState::Pressed && !repeat && !is_synthetic {
                 if code == KeyCode::F6 {
-                    let tick_state = self.session.gameplay_tick_state_mut();
-                    if tick_state.salieri_garage.modal_open {
-                        tick_state.salieri_garage.close();
+                    let already_open = self.session.gameplay_tick_state().salieri_garage.modal_open;
+                    if already_open {
+                        self.session
+                            .gameplay_tick_state_mut()
+                            .salieri_garage
+                            .close();
                         self.last_redraw = Some(Instant::now());
                         self.accumulated_ms = 0;
                     } else {
-                        tick_state.yellow_pete_gunshop.close();
-                        tick_state.salieri_garage.open();
-                        self.full_map_open = false;
-                        self.input.on_focus_lost();
+                        match check_city_service_access(
+                            &self.config.mission,
+                            self.summary.player_pos,
+                            CityServiceKind::SalieriGarage,
+                        ) {
+                            Ok(()) => {
+                                let tick_state = self.session.gameplay_tick_state_mut();
+                                tick_state.yellow_pete_gunshop.close();
+                                tick_state.salieri_garage.open();
+                                self.full_map_open = false;
+                                self.input.on_focus_lost();
+                            }
+                            Err(toast) => {
+                                self.session
+                                    .gameplay_tick_state_mut()
+                                    .combat
+                                    .set_toast(toast, 3000);
+                            }
+                        }
                     }
                     return GameplayKeyOutcome::Continue;
                 }
                 if code == KeyCode::F7 {
-                    let tick_state = self.session.gameplay_tick_state_mut();
-                    if tick_state.yellow_pete_gunshop.modal_open {
-                        tick_state.yellow_pete_gunshop.close();
+                    let already_open = self
+                        .session
+                        .gameplay_tick_state()
+                        .yellow_pete_gunshop
+                        .modal_open;
+                    if already_open {
+                        self.session
+                            .gameplay_tick_state_mut()
+                            .yellow_pete_gunshop
+                            .close();
                         self.last_redraw = Some(Instant::now());
                         self.accumulated_ms = 0;
                     } else {
-                        tick_state.salieri_garage.close();
-                        tick_state.yellow_pete_gunshop.open();
-                        self.full_map_open = false;
-                        self.input.on_focus_lost();
+                        match check_city_service_access(
+                            &self.config.mission,
+                            self.summary.player_pos,
+                            CityServiceKind::YellowPeteGunshop,
+                        ) {
+                            Ok(()) => {
+                                let tick_state = self.session.gameplay_tick_state_mut();
+                                tick_state.salieri_garage.close();
+                                tick_state.yellow_pete_gunshop.open();
+                                self.full_map_open = false;
+                                self.input.on_focus_lost();
+                            }
+                            Err(toast) => {
+                                self.session
+                                    .gameplay_tick_state_mut()
+                                    .combat
+                                    .set_toast(toast, 3000);
+                            }
+                        }
                     }
                     return GameplayKeyOutcome::Continue;
                 }
@@ -5294,15 +5450,12 @@ impl LiveGameplaySessionController {
                             isize::from(radio_delta),
                         );
                         self.active_radio_track = Some(track_path.to_string());
-                        if let Ok(installation) = lhr_assets::Installation::open(&self.config.root)
-                        {
-                            let _ = self.audio.bridge.load_and_play_track_path(
-                                &installation,
-                                track_path,
-                                0.35,
-                                mafia_music::MAX_MUSIC_SECONDS,
-                            );
-                        }
+                        let _ = self.audio.bridge.load_and_play_track_path(
+                            &self.installation,
+                            track_path,
+                            0.35,
+                            mafia_music::MAX_MUSIC_SECONDS,
+                        );
                         self.session
                             .gameplay_tick_state_mut()
                             .combat
@@ -5317,7 +5470,7 @@ impl LiveGameplaySessionController {
                         &mut self.session,
                         &self.summary,
                         &report,
-                        &self.config.root,
+                        &self.installation,
                         &self.config.mission,
                     )?;
                     self.summary = TickSummary::from_report(&report);
@@ -5406,6 +5559,9 @@ impl LiveGameplaySessionController {
             self.options.draw_distance_multiplier,
         )
         .map_err(|error| format!("Visual environment update failed: {error}"))?;
+        if !self.options.sun_shadows {
+            self.renderer.set_shadow_map(ShadowMapConfig::default());
+        }
         let world_fx_summary = self.summary.to_world_fx_summary();
         session_world_fx::apply_session_world_fx_and_lights(
             &mut self.renderer,
@@ -5414,24 +5570,12 @@ impl LiveGameplaySessionController {
             preview_seconds,
         )
         .map_err(|error| format!("World FX and dynamic lights update failed: {error}"))?;
-        if let Some(plane_y) = snapshot.detected_water_plane_y {
-            self.renderer.set_planar_reflection(PlanarReflectionConfig {
-                enabled: true,
-                plane_y,
-                ripple_strength: 0.012,
-                scale_divisor: 2,
-            });
-        } else if is_planar_reflection_mission(&self.config.mission) {
-            self.renderer.set_planar_reflection(PlanarReflectionConfig {
-                enabled: true,
-                plane_y: -4.8,
-                ripple_strength: 0.012,
-                scale_divisor: 2,
-            });
-        } else {
-            self.renderer
-                .set_planar_reflection(PlanarReflectionConfig::default());
-        }
+        self.renderer
+            .set_planar_reflection(resolve_planar_reflection_config(
+                &self.options,
+                snapshot.detected_water_plane_y,
+                &self.config.mission,
+            ));
         self.gpu_sync.sync(
             &mut self.renderer,
             snapshot.scene.meshes,
@@ -7736,7 +7880,7 @@ mod tests {
         );
         assert!((options.music_volume - initial_music).abs() < 1e-6);
 
-        // ArrowUp wraps 0 -> 11 ("Zpět"); ArrowDown wraps 11 -> 0 -> 1 -> 2 (speedometer_mph).
+        // ArrowUp wraps 0 -> 13 ("Zpět"); ArrowDown wraps 13 -> 0 -> 1 -> 2 (speedometer_mph).
         assert_eq!(
             handle_options_menu_key(
                 &mut open,
@@ -7753,7 +7897,7 @@ mod tests {
                 changed_or_closed: false,
             }
         );
-        assert_eq!(selected, 11);
+        assert_eq!(selected, 13);
         for expected in [0, 1, 2] {
             let res = handle_options_menu_key(
                 &mut open,
@@ -7790,20 +7934,75 @@ mod tests {
         assert!(options.speedometer_mph);
         assert!(open);
 
-        // Navigate to row 11 ("Zpět") and press Enter to close.
+        // WASD navigation (KeyS/KeyW/KeyD/KeyA) works identically to Arrow keys.
         for expected in [3, 4, 5, 6, 7, 8, 9, 10, 11] {
             handle_options_menu_key(
                 &mut open,
                 &mut selected,
                 &mut options,
                 &mut input,
-                KeyCode::ArrowDown,
+                KeyCode::KeyS,
                 ElementState::Pressed,
                 false,
                 false,
             );
             assert_eq!(selected, expected);
         }
+        // Row 11 = sun_shadows, row 12 = planar_reflections; toggle via KeyD / KeyA.
+        let initial_shadows = options.sun_shadows;
+        assert_eq!(
+            handle_options_menu_key(
+                &mut open,
+                &mut selected,
+                &mut options,
+                &mut input,
+                KeyCode::KeyD,
+                ElementState::Pressed,
+                false,
+                false,
+            ),
+            OptionsMenuKeyResult {
+                consumed: true,
+                changed_or_closed: true,
+            }
+        );
+        assert_eq!(options.sun_shadows, !initial_shadows);
+        handle_options_menu_key(
+            &mut open,
+            &mut selected,
+            &mut options,
+            &mut input,
+            KeyCode::KeyS,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert_eq!(selected, 12);
+        let initial_reflections = options.planar_reflections;
+        handle_options_menu_key(
+            &mut open,
+            &mut selected,
+            &mut options,
+            &mut input,
+            KeyCode::KeyA,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert_eq!(options.planar_reflections, !initial_reflections);
+
+        // Navigate to row 13 ("Zpět") and press Enter to close.
+        handle_options_menu_key(
+            &mut open,
+            &mut selected,
+            &mut options,
+            &mut input,
+            KeyCode::ArrowDown,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert_eq!(selected, 13);
         assert_eq!(
             handle_options_menu_key(
                 &mut open,
@@ -7822,7 +8021,7 @@ mod tests {
         );
         assert!(!open);
 
-        // Re-open with KeyO and close with Escape.
+        // Re-open with KeyO, verify KeyW wraps 0 -> 13, and close with Escape.
         handle_options_menu_key(
             &mut open,
             &mut selected,
@@ -7834,6 +8033,17 @@ mod tests {
             false,
         );
         assert!(open);
+        handle_options_menu_key(
+            &mut open,
+            &mut selected,
+            &mut options,
+            &mut input,
+            KeyCode::KeyW,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert_eq!(selected, 13);
         assert_eq!(
             handle_options_menu_key(
                 &mut open,
@@ -7887,13 +8097,99 @@ mod tests {
             title: "NASTAVENÍ".into(),
             items: options.menu_items(),
             selected_index: selected,
-            footer_hint: "SIPKY: VYBER/ZMENA | ENTER: PREPNUT | ESC: ZPET".into(),
+            footer_hint: "Šipky / WASD: Výběr / Změnit  |  Enter: Potvrdit  |  Esc: Zpět".into(),
         };
         assert_eq!(overlay.title, "NASTAVENÍ");
         assert_eq!(overlay.items.len(), options.menu_items().len());
-        assert_eq!(overlay.items.len(), 12);
+        assert_eq!(overlay.items.len(), 14);
         assert_eq!(overlay.items[2], "Jednotky rychlosti: MPH");
-        assert_eq!(overlay.items[11], "Zpět");
+        assert_eq!(overlay.items[13], "Zpět");
+    }
+
+    #[test]
+    fn planar_reflection_option_gates_water_and_mission_reflections() {
+        let mut opts = GameOptions {
+            planar_reflections: true,
+            ..GameOptions::default()
+        };
+        let enabled = resolve_planar_reflection_config(&opts, Some(-3.2), "freeride");
+        assert!(enabled.enabled);
+        assert!((enabled.plane_y - (-3.2)).abs() < 1e-6);
+
+        let fallback = resolve_planar_reflection_config(&opts, None, "mise01");
+        assert!(fallback.enabled);
+        assert!((fallback.plane_y - (-4.8)).abs() < 1e-6);
+
+        opts.planar_reflections = false;
+        let disabled = resolve_planar_reflection_config(&opts, Some(-3.2), "freeride");
+        assert!(!disabled.enabled);
+    }
+
+    #[test]
+    fn f6_garage_and_f7_gunshop_require_proximity_with_czech_distance_toast() {
+        // Near Salieri's Garage in Little Italy -> allowed.
+        assert_eq!(
+            check_city_service_access(
+                "freeride",
+                [
+                    SALIERI_GARAGE_ANCHOR[0] + 2.0,
+                    SALIERI_GARAGE_ANCHOR[1],
+                    SALIERI_GARAGE_ANCHOR[2] - 2.0,
+                ],
+                CityServiceKind::SalieriGarage,
+            ),
+            Ok(())
+        );
+        // Inside Salieri's Bar story scene -> allowed cleanly.
+        assert_eq!(
+            check_city_service_access(
+                "MISE03-SALIERY",
+                [0.0, 0.0, 0.0],
+                CityServiceKind::SalieriGarage,
+            ),
+            Ok(())
+        );
+        // Far away on city map -> Czech toast with distance and compass direction.
+        let garage_err = check_city_service_access(
+            "freeride",
+            [-1768.0, -5.0, -74.0],
+            CityServiceKind::SalieriGarage,
+        )
+        .expect_err("garage should require proximity");
+        assert!(garage_err.contains("100 m"));
+        assert!(garage_err.contains("S"));
+
+        // Near Yellow Pete's Gunshop in Hoboken -> allowed.
+        assert_eq!(
+            check_city_service_access(
+                "freeride",
+                [
+                    YELLOW_PETE_ANCHOR[0] - 1.5,
+                    YELLOW_PETE_ANCHOR[1],
+                    YELLOW_PETE_ANCHOR[2] + 1.5,
+                ],
+                CityServiceKind::YellowPeteGunshop,
+            ),
+            Ok(())
+        );
+        // Far away in Little Italy -> Hoboken is to the East (+X = "V").
+        let gunshop_err = check_city_service_access(
+            "freeitaly",
+            SALIERI_GARAGE_ANCHOR,
+            CityServiceKind::YellowPeteGunshop,
+        )
+        .expect_err("gunshop should require proximity");
+        assert!(gunshop_err.contains("Yellow Pete"));
+        assert!(gunshop_err.contains("V"));
+
+        // Non-city interior/countryside map -> helpful Czech toast without teleporting.
+        let countryside_err = check_city_service_access(
+            "freekrajina",
+            [0.0, 0.0, 0.0],
+            CityServiceKind::SalieriGarage,
+        )
+        .expect_err("countryside has no Salieri garage");
+        assert!(countryside_err.contains("Little Italy"));
     }
 
     #[test]
@@ -8937,6 +9233,7 @@ mod tests {
                 steer: shift1_input.right - shift1_input.left,
                 manual_transmission: shift1_input.manual_transmission,
                 manual_shift_delta: shift1_input.manual_shift_delta,
+                fuel_empty: false,
             },
             1.0 / 60.0,
         );
@@ -8957,6 +9254,7 @@ mod tests {
                     steer: hold_input.right - hold_input.left,
                     manual_transmission: hold_input.manual_transmission,
                     manual_shift_delta: hold_input.manual_shift_delta,
+                    fuel_empty: false,
                 },
                 1.0 / 60.0,
             );
@@ -8977,6 +9275,7 @@ mod tests {
                 steer: up_input.right - up_input.left,
                 manual_transmission: up_input.manual_transmission,
                 manual_shift_delta: up_input.manual_shift_delta,
+                fuel_empty: false,
             },
             1.0 / 60.0,
         );
@@ -8995,6 +9294,7 @@ mod tests {
                 steer: down_input.right - down_input.left,
                 manual_transmission: down_input.manual_transmission,
                 manual_shift_delta: down_input.manual_shift_delta,
+                fuel_empty: false,
             },
             1.0 / 60.0,
         );

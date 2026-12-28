@@ -595,6 +595,15 @@ pub(super) struct PlayerGunshot {
     pub vehicle: Option<VehicleMeshHit>,
     pub pending: Option<PendingTrace>,
     pub cars: Vec<FrameKey>,
+    /// Real 3D vertical hit zone (`Head` / `Body` / `Legs`) from `ray_hit_test_3d`.
+    pub hit_zone: Option<crate::combat_gameplay::HitZone>,
+    /// Outgoing 3D unit ray directions for every pellet fired (`1` for single-shot, `5..=6` for shotguns).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub pellet_dirs: Vec<[f32; 3]>,
+    /// Per-target aggregated pellet hits `(target_id, pellets_hit, best_hit_zone)` across all fanned pellets.
+    pub pellet_target_hits: Vec<(u32, u8, crate::combat_gameplay::HitZone)>,
+    /// Total number of pellets fired by this discharge (`1` for non-shotguns, `5..=6` for shotguns).
+    pub total_pellets: u8,
 }
 
 // A live grid can acquire its first contact during the actor pass. Keep
@@ -606,6 +615,7 @@ pub(super) struct PendingTrace {
     range_end: [f32; 3],
     target_id: Option<u32>,
     chapter: Option<(usize, [f32; 2], f32)>,
+    hit_zone: Option<crate::combat_gameplay::HitZone>,
 }
 
 // Host segment/box test. Transform the finite shot into each visual's local
@@ -683,8 +693,23 @@ impl MissionLoadSession {
         range: f32,
         cone_rad: f32,
     ) -> Result<PlayerGunshot, String> {
+        use crate::combat_gameplay::{
+            apply_spread_to_direction, cam_dir_from_yaw_pitch, classify_hit_zone_3d,
+            compute_ballistic_spread_offsets, generate_pellet_directions, ray_hit_test_3d,
+            weapon_spec_for_item_id, HitZone, DEFAULT_TARGET_HEIGHT_M,
+        };
+
+        let active_item_id = self.gameplay_tick.weapons.active_item_id();
+        let spec = weapon_spec_for_item_id(active_item_id);
+        let total_pellets = spec.pellets.max(1);
+        let bloom = self.gameplay_tick.crosshair_spread();
+        let shot_seq = self.gameplay_tick.combat.next_ballistic_shot_seq();
+
         let (sin_y, cos_y) = aim_yaw.sin_cos();
-        let (sight, aim_dir) = self.gameplay_tick.shooting_line(player_pos, aim_yaw);
+        let (sight, raw_sight_dir) = self.gameplay_tick.shooting_line(player_pos, aim_yaw);
+        let (primary_yaw_off, primary_pitch_off) =
+            compute_ballistic_spread_offsets(active_item_id, bloom, shot_seq, 0);
+        let aim_dir = apply_spread_to_direction(raw_sight_dir, primary_yaw_off, primary_pitch_off);
         let right_xz = [cos_y, -sin_y];
         let mut eye_y = if self.gameplay_tick.free_camera_anchor_active {
             flush_pc24(self.gameplay_tick.free_camera_eye_height - 0.15)
@@ -732,44 +757,164 @@ impl MissionLoadSession {
         } else {
             muzzle_pos
         };
-        // Keep the existing horizontal aim assist, including chapter enemies
-        // inside the weapon cone. Trace to that target's actual torso rather
-        // than extending a second ray behind it by the muzzle offset.
-        let targets = &self.gameplay_tick.combat_targets;
-        let mut target_index = crate::combat_gameplay::CombatState::ray_hit_test_xz(
-            [player_pos[0], player_pos[2]],
-            aim_yaw,
-            range,
-            targets,
-        );
-        let mut chapter = None;
-        if self.gameplay_tick.campaign_chapter.active
-            && target_index.is_none_or(|i| {
-                (CHAPTER_ENEMY_TARGET_ID_BASE..HOSTILE_AI_TARGET_ID_BASE).contains(&targets[i].id)
-            })
-        {
-            chapter = self.aimed_chapter_enemy(player_pos, aim_yaw, cone_rad, range);
-            target_index = chapter.and_then(|(index, _, _)| {
-                let id = CHAPTER_ENEMY_TARGET_ID_BASE + index as u32;
-                targets.iter().position(|target| target.id == id)
-            });
+
+        // True 3D camera aim ray from `(aim_origin, cam_dir_from_yaw_pitch)` with
+        // deterministic weapon + crosshair ballistic spread and independent multi-pellet
+        // ray-vs-cylinder tests for shotguns.
+        let aim_eye_y = if self.gameplay_tick.free_camera_anchor_active {
+            flush_pc24(self.gameplay_tick.free_camera_eye_height - 0.15)
+        } else {
+            1.35
+        } + if self.gameplay_tick.crouching {
+            CROUCH_CAMERA_Y_OFFSET_M
+        } else {
+            0.0
+        };
+        let cam_origin = [
+            flush_pc24(player_pos[0]),
+            flush_pc24(player_pos[1] + aim_eye_y),
+            flush_pc24(player_pos[2]),
+        ];
+        let aim_pitch = finite_or_zero(self.gameplay_tick.camera_pitch)
+            .clamp(CAMERA_PITCH_MIN, CAMERA_PITCH_MAX);
+        let base_cam_dir = cam_dir_from_yaw_pitch(aim_yaw, aim_pitch);
+        let pellet_dirs = generate_pellet_directions(active_item_id, base_cam_dir, bloom, shot_seq);
+
+        let target_count = self.gameplay_tick.combat_targets.len();
+        let mut target_feet: Vec<[f32; 3]> = Vec::with_capacity(target_count);
+        for i in 0..target_count {
+            let t = self.gameplay_tick.combat_targets[i];
+            target_feet.push(self.combat_target_feet_pos(&t, player_pos[1]));
         }
+
+        let zone_rank = |z: HitZone| -> u8 {
+            match z {
+                HitZone::Head => 3,
+                HitZone::Body => 2,
+                HitZone::Legs => 1,
+            }
+        };
+
+        type PrimaryPelletPick = (usize, Option<(usize, [f32; 2], f32)>, HitZone, f32, f32);
+        let mut pellet_target_hits: Vec<(u32, u8, HitZone)> = Vec::new();
+        let mut primary_pick: Option<PrimaryPelletPick> = None;
+
+        for (pellet_idx, &p_dir) in pellet_dirs.iter().enumerate() {
+            let mut best: Option<(usize, f32, HitZone, f32)> = None;
+            for (idx, target) in self.gameplay_tick.combat_targets.iter().enumerate() {
+                if target.health <= 0 || target.radius_m <= 0.0 {
+                    continue;
+                }
+                let feet = target_feet[idx];
+                if let Some((dist, zone)) = ray_hit_test_3d(
+                    cam_origin,
+                    p_dir,
+                    feet,
+                    DEFAULT_TARGET_HEIGHT_M,
+                    target.radius_m,
+                    range,
+                ) {
+                    // Reject occluded campaign chapter enemies past close-quarters range.
+                    if (CHAPTER_ENEMY_TARGET_ID_BASE..HOSTILE_AI_TARGET_ID_BASE)
+                        .contains(&target.id)
+                        && dist > 2.5
+                        && !has_static_line_of_sight_in_collision(
+                            &self.collision,
+                            player_pos,
+                            target.pos_xz,
+                        )
+                    {
+                        continue;
+                    }
+                    let hit_y = (cam_origin[1] + p_dir[1] * dist)
+                        .clamp(feet[1], feet[1] + DEFAULT_TARGET_HEIGHT_M);
+                    if best.is_none_or(|(_, best_d, _, _)| dist < best_d) {
+                        best = Some((idx, dist, zone, hit_y));
+                    }
+                }
+            }
+
+            let mut pellet_chapter: Option<(usize, [f32; 2], f32)> = None;
+            if let Some((idx, dist, _, _)) = best {
+                let tid = self.gameplay_tick.combat_targets[idx].id;
+                if self.gameplay_tick.campaign_chapter.active
+                    && (CHAPTER_ENEMY_TARGET_ID_BASE..HOSTILE_AI_TARGET_ID_BASE).contains(&tid)
+                {
+                    let enemy_idx = (tid - CHAPTER_ENEMY_TARGET_ID_BASE) as usize;
+                    pellet_chapter = Some((
+                        enemy_idx,
+                        self.gameplay_tick.combat_targets[idx].pos_xz,
+                        dist,
+                    ));
+                }
+            } else if self.gameplay_tick.campaign_chapter.active && pellet_idx == 0 {
+                // Allow horizontal cone assist for patrolling chapter enemies ONLY when the
+                // true 3D ray elevation intersects the enemy's real vertical span `[feet_y, feet_y + height]`.
+                if let Some((enemy_idx, enemy_xz, hit_dist)) =
+                    self.aimed_chapter_enemy(player_pos, aim_yaw, cone_rad, range)
+                {
+                    let tid = CHAPTER_ENEMY_TARGET_ID_BASE + enemy_idx as u32;
+                    if let Some(idx) = self
+                        .gameplay_tick
+                        .combat_targets
+                        .iter()
+                        .position(|t| t.id == tid && t.health > 0)
+                    {
+                        let feet = target_feet[idx];
+                        let horiz = p_dir[0].hypot(p_dir[2]);
+                        if horiz > 1e-4 {
+                            let ray_y = cam_origin[1] + p_dir[1] * (hit_dist / horiz);
+                            if let Some(zone) =
+                                classify_hit_zone_3d(ray_y, feet[1], DEFAULT_TARGET_HEIGHT_M)
+                            {
+                                let clamped_y =
+                                    ray_y.clamp(feet[1], feet[1] + DEFAULT_TARGET_HEIGHT_M);
+                                best = Some((idx, hit_dist, zone, clamped_y));
+                                pellet_chapter = Some((enemy_idx, enemy_xz, hit_dist));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some((idx, dist, zone, hit_y)) = best {
+                // For secondary shotgun pellets, verify static wall geometry doesn't block this pellet.
+                if pellet_idx > 0 {
+                    let t_pos = self.gameplay_tick.combat_targets[idx].pos_xz;
+                    let p_end = [t_pos[0], hit_y, t_pos[1]];
+                    if self.raycast_static_fraction(muzzle_pos, p_end).is_some() {
+                        continue;
+                    }
+                }
+                let tid = self.gameplay_tick.combat_targets[idx].id;
+                if let Some((_, count, best_z)) =
+                    pellet_target_hits.iter_mut().find(|(id, _, _)| *id == tid)
+                {
+                    *count = count.saturating_add(1);
+                    if zone_rank(zone) > zone_rank(*best_z) {
+                        *best_z = zone;
+                    }
+                } else {
+                    pellet_target_hits.push((tid, 1, zone));
+                }
+                if primary_pick.is_none()
+                    || (pellet_idx > 0
+                        && primary_pick.is_some_and(|(_, _, _, best_d, _)| dist < best_d))
+                {
+                    primary_pick = Some((idx, pellet_chapter, zone, dist, hit_y));
+                }
+            }
+        }
+
+        let (mut target_index, mut chapter, mut hit_zone, primary_hit_y) = match primary_pick {
+            Some((idx, ch, zone, _, hit_y)) => (Some(idx), ch, Some(zone), hit_y),
+            None => (None, None, None, 0.0),
+        };
+
         let muzzle = Vec3::from_array(muzzle_pos);
         let mut intended = if let Some(i) = target_index {
-            let target = targets[i];
-            let [x, z] = target.pos_xz;
-            let base = target
-                .id
-                .checked_sub(HOSTILE_AI_TARGET_ID_BASE)
-                .and_then(|id| {
-                    self.gameplay_tick
-                        .hostile_ai
-                        .shooters()
-                        .iter()
-                        .find(|s| s.id == id)
-                })
-                .map_or([x, player_pos[1], z], |s| s.pos);
-            flush_vec3([x, self.query_ground_height(base) + 1.25, z])
+            let [x, z] = self.gameplay_tick.combat_targets[i].pos_xz;
+            flush_vec3([x, primary_hit_y, z])
         } else {
             surface
         };
@@ -786,6 +931,8 @@ impl MissionLoadSession {
             {
                 target_index = None;
                 chapter = None;
+                hit_zone = None;
+                pellet_target_hits.clear();
                 intended = contact.point;
             } else {
                 human = None;
@@ -805,6 +952,8 @@ impl MissionLoadSession {
             human = None;
             chapter = None;
             target_index = None;
+            hit_zone = None;
+            pellet_target_hits.clear();
             intended = along_aim(range);
         }
         let reject_mask = self.shot_reject_mask(muzzle_pos, intended);
@@ -819,6 +968,10 @@ impl MissionLoadSession {
             vehicle: None,
             pending: None,
             cars: Vec::new(),
+            hit_zone: None,
+            pellet_dirs,
+            pellet_target_hits: Vec::new(),
+            total_pellets,
         };
         // TickShoot runs after AI (mafia-re 2a0d9f5 game/mission/game.cpp:1987-2111,
         // GAME 0x5a5604, 0x5a5a47; REA
@@ -826,6 +979,7 @@ impl MissionLoadSession {
         // An initially clear path, a human or even a wall can acquire closer
         // cover. The preliminary contact only guards against a reused wait.
         if self.collision.dynamic_grid().is_some() {
+            self.gameplay_tick.last_shot_hit_zone = hit_zone;
             shot.pending = Some(PendingTrace {
                 previous: obstruction.and_then(|hit| hit.dynamic?.detector()),
                 reject_mask,
@@ -833,17 +987,29 @@ impl MissionLoadSession {
                 range_end: along_aim(range),
                 target_id: target_index.map(|i| self.gameplay_tick.combat_targets[i].id),
                 chapter,
+                hit_zone,
             });
         } else {
             shot.cars = cars;
             if let Some(hit) = obstruction {
                 shot.end = hit.point;
                 shot.vehicle = hit.vehicle;
+                if let Some(blocked_idx) = target_index {
+                    let blocked_id = self.gameplay_tick.combat_targets[blocked_idx].id;
+                    pellet_target_hits.retain(|(id, _, _)| *id != blocked_id);
+                }
+                shot.pellet_target_hits = pellet_target_hits;
+                self.gameplay_tick.last_shot_hit_zone = None;
             } else if target_index.is_some() || human.is_some() {
                 shot.end = intended;
                 shot.target_index = target_index;
                 shot.chapter = chapter;
                 shot.human = human;
+                shot.hit_zone = hit_zone;
+                shot.pellet_target_hits = pellet_target_hits;
+                self.gameplay_tick.last_shot_hit_zone = hit_zone;
+            } else {
+                self.gameplay_tick.last_shot_hit_zone = None;
             }
         }
         Ok(shot)
@@ -889,15 +1055,21 @@ impl MissionLoadSession {
         )? {
             shot.end = hit.point;
             shot.vehicle = hit.vehicle;
+            shot.hit_zone = None;
+            self.gameplay_tick.last_shot_hit_zone = None;
             return Ok(hit.dynamic);
         }
         if let Some(contact) = human {
             shot.human = Some(contact);
             shot.end = contact.point;
+            shot.hit_zone = None;
+            self.gameplay_tick.last_shot_hit_zone = None;
         } else if target_index.is_some() {
             shot.target_index = target_index;
             shot.chapter = trace.chapter;
+            shot.hit_zone = trace.hit_zone;
             shot.end = intended;
+            self.gameplay_tick.last_shot_hit_zone = trace.hit_zone;
         }
         Ok(None)
     }
@@ -2951,14 +3123,19 @@ mod tests {
         assert_eq!((clear.hits_landed, clear.enemies_defeated), (1, 1));
         assert!(s.gameplay_tick.hostile_ai.shooters().is_empty());
         assert_eq!(s.gameplay_tick.vehicle_health(road.car_b), 100.0);
-        assert_eq!(
-            s.gameplay_tick
-                .ballistics_fx
-                .tracers
-                .last()
-                .unwrap()
-                .world_end,
-            Some([0.0, 1.25, 8.0])
+        let clear_end = s
+            .gameplay_tick
+            .ballistics_fx
+            .tracers
+            .last()
+            .unwrap()
+            .world_end
+            .expect("clear shot must record tracer world_end");
+        assert!(
+            clear_end[0].abs() < 1e-4
+                && (clear_end[2] - 8.0).abs() < 1e-4
+                && (0.0..=crate::combat_gameplay::DEFAULT_TARGET_HEIGHT_M).contains(&clear_end[1]),
+            "clear shot tracer must terminate on the officer's 3D body at z=8.0: {clear_end:?}"
         );
         road.finish();
     }

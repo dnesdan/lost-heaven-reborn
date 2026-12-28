@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_4, PI};
 use std::ops::{Add, Neg, Sub};
 
@@ -857,13 +857,13 @@ impl EntityRng {
 // Identifiers & Subsystems
 // ============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct ActorId(pub u32);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct CornerId(pub u32);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct FrameId(pub u32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -3099,9 +3099,9 @@ pub trait AiWorldContext {
 pub struct MockWorld {
     pub time: u32,
     pub player: Option<ActorId>,
-    pub actors: HashMap<ActorId, ActorSnapshot>,
-    pub corners: HashMap<CornerId, CornerSnapshot>,
-    pub police_actions: HashMap<u32, PoliceActionSnapshot>,
+    pub actors: BTreeMap<ActorId, ActorSnapshot>,
+    pub corners: BTreeMap<CornerId, CornerSnapshot>,
+    pub police_actions: BTreeMap<u32, PoliceActionSnapshot>,
     pub child_frames: HashMap<(ActorId, String), FrameId>,
     pub telephones: Vec<Vec3>,
     pub line_hits: Vec<LineHit>,
@@ -3205,9 +3205,7 @@ impl AiWorldContext for MockWorld {
     }
 
     fn active_actor_ids(&self) -> Vec<ActorId> {
-        let mut ids: Vec<ActorId> = self.actors.keys().copied().collect();
-        ids.sort_by_key(|a| a.0);
-        ids
+        self.actors.keys().copied().collect()
     }
 
     fn car_speed(&self, car: ActorId) -> f32 {
@@ -11875,6 +11873,105 @@ mod tests {
         assert_eq!(
             ent.action_tick(&mut u2, 16, ACTIONKIND_JOB, &mut flags, &mut world),
             ACTIONRES_NONE
+        );
+    }
+
+    #[test]
+    fn mock_world_btree_maps_guarantee_deterministic_actor_corner_and_police_selection() {
+        let mut world_a = MockWorld::new(1000);
+        let mut world_b = MockWorld::new(1000);
+
+        for id in [30u32, 10, 20] {
+            world_a.insert_actor(ActorSnapshot {
+                id: ActorId(id),
+                name: "guard".to_string(),
+                ..ActorSnapshot::default()
+            });
+            world_a.corners.insert(
+                CornerId(id),
+                CornerSnapshot {
+                    id: CornerId(id),
+                    user: None,
+                    use_time: 0,
+                    hide_pos: Vec3::new(id as f32, 0.0, 0.0),
+                    hide_dir: Vec3::FORWARD,
+                    hide_side: 1,
+                    valid_hide: true,
+                },
+            );
+            world_a.police_actions.insert(
+                id,
+                PoliceActionSnapshot {
+                    id,
+                    state: 0,
+                    flags: 0,
+                    suspect: None,
+                    car: None,
+                    suspect_car: None,
+                    on_foot: false,
+                    members: vec![ActorId(99)],
+                    last_pos: Vec3::ZERO,
+                    last_dir: Vec3::FORWARD,
+                    last_pos_time: 0,
+                },
+            );
+        }
+
+        for id in [20u32, 30, 10] {
+            world_b.insert_actor(ActorSnapshot {
+                id: ActorId(id),
+                name: "guard".to_string(),
+                ..ActorSnapshot::default()
+            });
+            world_b.corners.insert(
+                CornerId(id),
+                CornerSnapshot {
+                    id: CornerId(id),
+                    user: None,
+                    use_time: 0,
+                    hide_pos: Vec3::new(id as f32, 0.0, 0.0),
+                    hide_dir: Vec3::FORWARD,
+                    hide_side: 1,
+                    valid_hide: true,
+                },
+            );
+            world_b.police_actions.insert(
+                id,
+                PoliceActionSnapshot {
+                    id,
+                    state: 0,
+                    flags: 0,
+                    suspect: None,
+                    car: None,
+                    suspect_car: None,
+                    on_foot: false,
+                    members: vec![ActorId(99)],
+                    last_pos: Vec3::ZERO,
+                    last_dir: Vec3::FORWARD,
+                    last_pos_time: 0,
+                },
+            );
+        }
+
+        assert_eq!(world_a.find_actor_by_name("guard"), Some(ActorId(10)));
+        assert_eq!(world_b.find_actor_by_name("guard"), Some(ActorId(10)));
+
+        let (_, info_a) = world_a
+            .find_way_corner_near(Vec3::ZERO, Vec3::FORWARD, 0, false)
+            .expect("corner a");
+        let (_, info_b) = world_b
+            .find_way_corner_near(Vec3::ZERO, Vec3::FORWARD, 0, false)
+            .expect("corner b");
+        assert_eq!(info_a.corner, Some(CornerId(10)));
+        assert_eq!(info_b.corner, Some(CornerId(10)));
+
+        assert_eq!(
+            world_a.police_action_for_entity(ActorId(99)).map(|a| a.id),
+            Some(10)
+        );
+        assert_eq!(
+            world_b.police_action_for_entity(ActorId(99)).map(|a| a.id),
+            Some(10)
         );
     }
 }

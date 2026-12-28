@@ -714,11 +714,22 @@ fn setup_retained_scene<P, T>(
         }
     }
 }
+#[cfg(test)]
 fn load(
     options: &Options,
     viewport: [u32; 2],
     driver_time: u32,
     patches: &lhr_engine::program_patch::ProgramPatchStartup,
+) -> Result<LoadedScene, String> {
+    load_with_installation(options, viewport, driver_time, patches, None)
+}
+
+fn load_with_installation(
+    options: &Options,
+    viewport: [u32; 2],
+    driver_time: u32,
+    patches: &lhr_engine::program_patch::ProgramPatchStartup,
+    cached_installation: Option<&lhr_assets::Installation>,
 ) -> Result<LoadedScene, String> {
     if options.synthetic {
         let scene = match lab_app::synthetic_preset(options) {
@@ -741,9 +752,9 @@ fn load(
         .root
         .as_ref()
         .ok_or("An original scene requires an installation root")?;
-    let installation = lhr_assets::Installation::open(root)
-        .map_err(|e| format!("Cannot open asset installation: {e}"))?;
     if options.car_inspection || options.car_driving {
+        let installation = lhr_assets::Installation::open(root)
+            .map_err(|e| format!("Cannot open asset installation: {e}"))?;
         return load_car(
             installation,
             options.model.as_deref().ok_or("Car model absent")?,
@@ -755,11 +766,20 @@ fn load(
             patches,
         );
     }
+    let owned_installation;
+    let installation = match cached_installation {
+        Some(existing) => existing,
+        None => {
+            owned_installation = lhr_assets::Installation::open(root)
+                .map_err(|e| format!("Cannot open asset installation: {e}"))?;
+            &owned_installation
+        }
+    };
     if options.model.is_none() {
         let mission = options.mission.as_deref().unwrap_or("00menu");
         let mut canonical =
             lhr_engine::scene_render::CanonicalSceneOwner::open_at_driver_time_and_patches(
-                &installation,
+                installation,
                 mission,
                 viewport,
                 driver_time as i32,
@@ -825,7 +845,7 @@ fn load(
         .as_deref()
         .is_some_and(|m| m.eq_ignore_ascii_case("mise01"))
     {
-        return neighborhood::load(&installation, &options.textures);
+        return neighborhood::load(installation, &options.textures);
     }
     let path = options.model.clone().unwrap_or_else(|| {
         format!(
@@ -890,7 +910,7 @@ fn load(
             model.frames.len()
         );
     }
-    let mut builder = assembly::SceneBuilder::new(&installation, &options.textures);
+    let mut builder = assembly::SceneBuilder::new(installation, &options.textures);
     builder.set_material_driver_time(driver_time as i32);
     if options.model.is_some() && animation_source.is_none() {
         builder.use_original_model_loading();
@@ -940,7 +960,7 @@ fn load(
             Camera::fit(&scene)
         } else {
             authored_camera(
-                &installation,
+                installation,
                 &scene,
                 options.mission.as_deref().unwrap_or("00menu"),
                 "intro_pos",
@@ -1171,6 +1191,40 @@ enum AppMode {
     FirstMissionScene,
     Inspection,
 }
+thread_local! {
+    static CACHED_INSTALLATION: std::cell::RefCell<Option<(PathBuf, Arc<lhr_assets::Installation>)>> =
+        const { std::cell::RefCell::new(None) };
+    static APP_NEXT_FRAME_AT: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn cached_installation_for_root(
+    root: &std::path::Path,
+) -> Result<Arc<lhr_assets::Installation>, String> {
+    if let Some(existing) = CACHED_INSTALLATION.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .filter(|(cached_root, _)| cached_root == root)
+            .map(|(_, inst)| Arc::clone(inst))
+    }) {
+        return Ok(existing);
+    }
+    let inst = Arc::new(
+        lhr_assets::Installation::open(root)
+            .map_err(|e| format!("Cannot open asset installation: {e}"))?,
+    );
+    CACHED_INSTALLATION.with(|slot| {
+        *slot.borrow_mut() = Some((root.to_path_buf(), Arc::clone(&inst)));
+    });
+    Ok(inst)
+}
+
+fn clear_cached_installation() {
+    CACHED_INSTALLATION.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
 struct App {
     snapshots: lhr_engine::scene_render::SceneSnapshotSequence,
     canonical: Option<lhr_engine::scene_render::CanonicalSceneOwner>,
@@ -1231,6 +1285,13 @@ struct App {
     error: Option<String>,
 }
 impl App {
+    fn cached_installation(&self) -> Result<Option<Arc<lhr_assets::Installation>>, String> {
+        let Some(root) = self.options.root.as_deref() else {
+            return Ok(None);
+        };
+        Ok(Some(cached_installation_for_root(root)?))
+    }
+
     fn refresh_menu(&self) -> Result<(), String> {
         if let (Some(ui), Some(renderer)) = (&self.ui, &self.renderer) {
             renderer.update_texture(self.scene.meshes.len() - 1, &ui.pixels())?;
@@ -1275,6 +1336,15 @@ impl App {
             .config
             .as_ref()
             .map_or(INITIAL_CAR_VIEWPORT, |c| [c.width, c.height]);
+        let cached_installation = if !candidate.synthetic {
+            candidate
+                .root
+                .as_deref()
+                .map(cached_installation_for_root)
+                .transpose()?
+        } else {
+            None
+        };
         let LoadedScene {
             mut snapshots,
             canonical,
@@ -1284,11 +1354,12 @@ impl App {
             mut runtime,
             mut animation,
             mut car,
-        } = load(
+        } = load_with_installation(
             &candidate,
             viewport,
             self.runtime_engine.driver_time(),
             &self.startup_patches,
+            cached_installation.as_deref(),
         )?;
         let (car_draws, world_bucket) = match live_draw_state(
             &mut car,
@@ -1545,31 +1616,37 @@ impl App {
             });
         // Real spawn positions from the MISE01 scene2 actor metadata. The
         // camera-focus fallback only runs when the metadata is absent.
-        let (spawn_xz, stand_xz) = match self.options.root.as_deref() {
-            Some(root) => match lhr_assets::Installation::open(root)
-                .map_err(|e| e.to_string())
-                .and_then(|installation| {
-                    lhr_engine::mission_play::mission_actor_spawn(&installation, "mise01")
-                }) {
-                Ok((player, taxi)) => {
-                    println!(
-                        "MISE01 actors from scene2: player [{:.1}, {:.1}, {:.1}], taxi [{:.1}, {:.1}, {:.1}]",
-                        player[0], player[1], player[2], taxi[0], taxi[1], taxi[2]
-                    );
-                    ([player[0], player[2]], [taxi[0], taxi[2]])
+        let cached_installation = self.cached_installation();
+        let (spawn_xz, stand_xz) = match &cached_installation {
+            Ok(Some(installation)) => {
+                match lhr_engine::mission_play::mission_actor_spawn(installation, "mise01") {
+                    Ok((player, taxi)) => {
+                        println!(
+                            "MISE01 actors from scene2: player [{:.1}, {:.1}, {:.1}], taxi [{:.1}, {:.1}, {:.1}]",
+                            player[0], player[1], player[2], taxi[0], taxi[1], taxi[2]
+                        );
+                        ([player[0], player[2]], [taxi[0], taxi[2]])
+                    }
+                    Err(error) => {
+                        println!("MISE01 actor metadata unavailable ({error}); focus fallback");
+                        (
+                            [focus.x, focus.z],
+                            [focus.x + forward[0] * 25.0, focus.z + forward[1] * 25.0],
+                        )
+                    }
                 }
-                Err(error) => {
-                    println!("MISE01 actor metadata unavailable ({error}); focus fallback");
-                    (
-                        [focus.x, focus.z],
-                        [focus.x + forward[0] * 25.0, focus.z + forward[1] * 25.0],
-                    )
-                }
-            },
-            None => (
+            }
+            Ok(None) => (
                 [focus.x, focus.z],
                 [focus.x + forward[0] * 25.0, focus.z + forward[1] * 25.0],
             ),
+            Err(error) => {
+                println!("MISE01 actor metadata unavailable ({error}); focus fallback");
+                (
+                    [focus.x, focus.z],
+                    [focus.x + forward[0] * 25.0, focus.z + forward[1] * 25.0],
+                )
+            }
         };
         // The scene2 actor height can sit far below the static geometry, so
         // the spawn snap casts a high ray once; per-frame probes keep the
@@ -1622,6 +1699,25 @@ impl App {
         self.last_taxi_pos = [0.0; 3];
         self.mise01
             .stage_taxi_stand([stand_xz[0], spawn_y, stand_xz[1]], 3.0);
+        if let Ok(Some(installation)) = &cached_installation {
+            // Real MISE01 road graph for the driving destination.
+            match installation.read_optional("missions/mise01/road.bin") {
+                Ok(Some(bytes)) => match lhr_engine::road_network::parse_road_network(&bytes) {
+                    Ok(network) => {
+                        println!(
+                            "MISE01 roads: {} nodes loaded for the destination",
+                            network.nodes.len()
+                        );
+                        self.roads = Some(network);
+                    }
+                    Err(error) => {
+                        println!("MISE01 roads parse stopped: {error:?}");
+                    }
+                },
+                Ok(None) => println!("MISE01 roads: road.bin absent"),
+                Err(error) => println!("MISE01 roads unavailable: {error}"),
+            }
+        }
         let taxi = self.options.root.as_ref().map(|root| {
             lhr_assets::Installation::open(root)
                 .map_err(|e| e.to_string())
@@ -1630,25 +1726,6 @@ impl App {
                         .startup_patches
                         .lease()
                         .map_err(|e| format!("Startup patch owner: {e:?}"))?;
-                    // Real MISE01 road graph for the driving destination.
-                    match installation
-                        .read_optional("missions/mise01/road.bin")
-                        .map_err(|e| e.to_string())?
-                    {
-                        Some(bytes) => match lhr_engine::road_network::parse_road_network(&bytes) {
-                            Ok(network) => {
-                                println!(
-                                    "MISE01 roads: {} nodes loaded for the destination",
-                                    network.nodes.len()
-                                );
-                                self.roads = Some(network);
-                            }
-                            Err(error) => {
-                                println!("MISE01 roads parse stopped: {error:?}");
-                            }
-                        },
-                        None => println!("MISE01 roads: road.bin absent"),
-                    }
                     lhr_engine::car_runtime::GuardedCarRuntime::open_driving_scene_with_patches(
                         installation,
                         "models/taxi00.4ds",
@@ -1697,14 +1774,13 @@ impl App {
             // the odometer threshold when the graph or metadata is
             // unavailable.
             if self.mise01.destination().is_none() {
-                let konec = self.options.root.as_deref().and_then(|root| {
-                    lhr_assets::Installation::open(root)
-                        .map_err(|e| e.to_string())
-                        .and_then(|installation| {
-                            lhr_engine::mission_play::mission_end_detector(&installation, "mise01")
-                        })
-                        .ok()
-                });
+                let konec = self
+                    .cached_installation()
+                    .ok()
+                    .flatten()
+                    .and_then(|installation| {
+                        lhr_engine::mission_play::mission_end_detector(&installation, "mise01").ok()
+                    });
                 if let (Some(network), Some(konec)) = (&self.roads, konec) {
                     let mut best: Option<(usize, [f32; 3])> = None;
                     let mut best_gap = f32::INFINITY;
@@ -2713,13 +2789,33 @@ impl ApplicationHandler for App {
                     }
                     event_loop.exit();
                 }
+                APP_NEXT_FRAME_AT.with(|slot| {
+                    slot.set(Some(
+                        std::time::Instant::now() + std::time::Duration::from_millis(16),
+                    ))
+                });
             }
             _ => {}
         }
     }
-    fn about_to_wait(&mut self, _: &ActiveEventLoop) {
-        if let Some(window) = &self.window {
-            window.request_redraw();
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.options.frames > 0 {
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+            return;
+        }
+        let now = std::time::Instant::now();
+        let target = APP_NEXT_FRAME_AT.with(|slot| slot.get()).unwrap_or(now);
+        if now >= target {
+            let next = now + std::time::Duration::from_millis(16);
+            APP_NEXT_FRAME_AT.with(|slot| slot.set(Some(next)));
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(next));
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        } else {
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(target));
         }
     }
 }
@@ -3217,7 +3313,7 @@ fn build_options_menu_overlay(
         title: "NASTAVENÍ".to_string(),
         selected_index: selected_index.min(items.len().saturating_sub(1)),
         items,
-        footer_hint: "Šipky: Výběr / Změnit  |  Enter: Potvrdit  |  Esc: Zpět".to_string(),
+        footer_hint: "Šipky / WASD: Výběr / Změnit  |  Enter: Potvrdit  |  Esc: Zpět".to_string(),
     }
 }
 
@@ -3693,14 +3789,11 @@ impl CreditsScreenState {
         }
     }
 
-    fn load_for_root(root: Option<&std::path::Path>) -> Self {
-        let Some(root_path) = root else {
+    fn load_from_installation(installation: Option<&lhr_assets::Installation>) -> Self {
+        let Some(installation) = installation else {
             return Self::fallback();
         };
-        let Ok(installation) = lhr_assets::Installation::open(root_path) else {
-            return Self::fallback();
-        };
-        let text_db = lhr_engine::session_hud_overlay::load_localized_text_db(&installation);
+        let text_db = lhr_engine::session_hud_overlay::load_localized_text_db(installation);
         match installation.read_optional("tables/credits.def") {
             Ok(Some(bytes)) if !bytes.is_empty() => Self::from_raw_bytes(&bytes, text_db.as_ref()),
             _ => Self::fallback(),
@@ -3973,10 +4066,9 @@ struct MenuMusicPlayer {
 }
 
 impl MenuMusicPlayer {
-    fn load_for_root(root: &std::path::Path) -> Option<Self> {
-        let installation = lhr_assets::Installation::open(root).ok()?;
+    fn load_from_installation(installation: &lhr_assets::Installation) -> Option<Self> {
         let mut bridge = lhr_engine::session_vehicle_audio_bridge::GameplayAudioBridge::default();
-        match bridge.load_and_play_mission_music(&installation, "00menu", None, 0.35, 90.0) {
+        match bridge.load_and_play_mission_music(installation, "00menu", None, 0.35, 90.0) {
             Ok(true) => Some(Self {
                 bridge,
                 output: None,
@@ -4122,11 +4214,54 @@ pub(crate) fn menu_camera_target_for_selection(
     (target_eye, target_dir)
 }
 
+/// Tracks mission teardown leak status across live gameplay restarts, chapter
+/// transitions, menu returns, and application exit so `!report.zero_leaks` is
+/// never silently ignored.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct TeardownLeakTracker {
+    last_teardown_leaked: bool,
+    teardown_leak_count: usize,
+}
+
+impl TeardownLeakTracker {
+    fn record_report(
+        &mut self,
+        context: &str,
+        report: &live_gameplay_host::LiveGameplayShutdownReport,
+    ) -> bool {
+        if !report.zero_leaks {
+            self.last_teardown_leaked = true;
+            self.teardown_leak_count = self.teardown_leak_count.saturating_add(1);
+            eprintln!(
+                "WARNING [LEAK]: live gameplay teardown ({context}) for '{}' leaked mission owners (ticks={}, leak_events={}, owned_counts={:?})",
+                report.mission,
+                report.ticks_executed,
+                self.teardown_leak_count,
+                report.owned_counts_after_disposal,
+            );
+            true
+        } else {
+            self.last_teardown_leaked = false;
+            false
+        }
+    }
+
+    fn record_error(&mut self, context: &str, error: &str) {
+        self.last_teardown_leaked = true;
+        self.teardown_leak_count = self.teardown_leak_count.saturating_add(1);
+        eprintln!(
+            "WARNING [LEAK/TEARDOWN]: live gameplay teardown ({context}) failed (leak_events={}): {error}",
+            self.teardown_leak_count,
+        );
+    }
+}
+
 /// Single-`EventLoop` host shell that seamlessly switches the active window
 /// between the Czech Main Menu (`App`) and full live playable gameplay
 /// (`LiveGameplaySessionController`) without process restarts or nested loops.
 struct MainShellApp {
     app: App,
+    cached_installation: Option<Arc<lhr_assets::Installation>>,
     state: MenuGameplayStateMachine<live_gameplay_host::LiveGameplaySessionController>,
     menu_freeride_rect: Option<[f32; 4]>,
     menu_loadgame_rect: Option<[f32; 4]>,
@@ -4155,12 +4290,14 @@ struct MainShellApp {
     menu_camera_current_dir: [f32; 3],
     menu_camera_started_at: std::time::Instant,
     menu_camera_last_tick: Option<std::time::Instant>,
+    leak_tracker: TeardownLeakTracker,
 }
 
 impl MainShellApp {
     #[allow(clippy::too_many_arguments)]
     fn new(
         app: App,
+        cached_installation: Option<Arc<lhr_assets::Installation>>,
         menu_freeride_rect: Option<[f32; 4]>,
         menu_loadgame_rect: Option<[f32; 4]>,
         menu_options_rect: Option<[f32; 4]>,
@@ -4186,10 +4323,9 @@ impl MainShellApp {
             && app.lab.is_none()
             && app.ui.is_some()
         {
-            app.options
-                .root
+            cached_installation
                 .as_deref()
-                .and_then(MenuMusicPlayer::load_for_root)
+                .and_then(MenuMusicPlayer::load_from_installation)
         } else {
             None
         };
@@ -4217,6 +4353,7 @@ impl MainShellApp {
         };
         Self {
             app,
+            cached_installation,
             state: MenuGameplayStateMachine::default(),
             menu_freeride_rect,
             menu_loadgame_rect,
@@ -4245,7 +4382,20 @@ impl MainShellApp {
             menu_camera_current_dir: menu_camera_base_dir,
             menu_camera_started_at: std::time::Instant::now(),
             menu_camera_last_tick: None,
+            leak_tracker: TeardownLeakTracker::default(),
         }
+    }
+
+    fn record_teardown_report(
+        &mut self,
+        context: &str,
+        report: &live_gameplay_host::LiveGameplayShutdownReport,
+    ) {
+        let _ = self.leak_tracker.record_report(context, report);
+    }
+
+    fn record_teardown_error(&mut self, context: &str, error: &str) {
+        self.leak_tracker.record_error(context, error);
     }
 
     fn menu_camera_selection_index(&self) -> usize {
@@ -4453,7 +4603,11 @@ impl MainShellApp {
                 self.scene_selector_open = false;
                 self.options_open = false;
                 self.profile_select = None;
-                let credits = CreditsScreenState::load_for_root(self.app.options.root.as_deref());
+                let cached_inst = self
+                    .cached_installation
+                    .clone()
+                    .or_else(|| self.app.cached_installation().ok().flatten());
+                let credits = CreditsScreenState::load_from_installation(cached_inst.as_deref());
                 println!(
                     "Opening Credits screen ({} authentic entries from tables/credits.def)",
                     credits.lines.len()
@@ -4767,6 +4921,7 @@ impl MainShellApp {
             .teardown_to_menu(live_gameplay_host::LiveGameplaySessionController::shutdown)
         {
             Ok(Some(report)) => {
+                self.record_teardown_report("restart", &report);
                 println!(
                     "Restarting live gameplay '{}': previous ticks={} zero_leaks={} owned_counts={:?}",
                     report.mission,
@@ -4777,6 +4932,7 @@ impl MainShellApp {
             }
             Ok(None) => return,
             Err(error) => {
+                self.record_teardown_error("restart", &error);
                 self.app.fail(event_loop, &error);
                 return;
             }
@@ -4803,6 +4959,7 @@ impl MainShellApp {
             .teardown_to_menu(live_gameplay_host::LiveGameplaySessionController::shutdown)
         {
             Ok(Some(report)) => {
+                self.record_teardown_report("next_mission", &report);
                 println!(
                     "Campaign chapter complete ('{}', ticks={}, zero_leaks={}, owned_counts={:?}) -> transitioning directly to '{}'",
                     report.mission,
@@ -4814,6 +4971,7 @@ impl MainShellApp {
             }
             Ok(None) => return,
             Err(error) => {
+                self.record_teardown_error("next_mission", &error);
                 self.app.fail(event_loop, &error);
                 return;
             }
@@ -4834,6 +4992,7 @@ impl MainShellApp {
             .teardown_to_menu(live_gameplay_host::LiveGameplaySessionController::shutdown)
         {
             Ok(Some(report)) => {
+                self.record_teardown_report("return_to_main_menu", &report);
                 println!(
                     "Returned to Czech Main Menu from '{}': ticks={} zero_leaks={} owned_counts={:?}",
                     report.mission,
@@ -4844,6 +5003,7 @@ impl MainShellApp {
             }
             Ok(None) => return,
             Err(error) => {
+                self.record_teardown_error("return_to_main_menu", &error);
                 self.app.fail(event_loop, &error);
                 return;
             }
@@ -4867,7 +5027,9 @@ impl MainShellApp {
         self.options = lhr_engine::game_options::GameOptions::load_from_dir(
             &lhr_engine::save_profile::default_save_dir(),
         );
-        event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
+        let next_frame_at = std::time::Instant::now() + std::time::Duration::from_millis(16);
+        APP_NEXT_FRAME_AT.with(|slot| slot.set(Some(next_frame_at)));
+        event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(next_frame_at));
         if let Some(music) = self.menu_music.as_mut() {
             music
                 .bridge
@@ -4884,12 +5046,25 @@ impl MainShellApp {
         if let Some(music) = self.menu_music.as_mut() {
             music.stop_output();
         }
-        if let Err(error) = self
+        match self
             .state
             .teardown_to_menu(live_gameplay_host::LiveGameplaySessionController::shutdown)
         {
-            if self.app.error.is_none() {
-                self.app.error = Some(error);
+            Ok(Some(report)) => {
+                self.record_teardown_report("exit", &report);
+                if !report.zero_leaks && self.app.error.is_none() {
+                    self.app.error = Some(format!(
+                        "Live gameplay '{}' leaked session owners on exit: {:?}",
+                        report.mission, report.owned_counts_after_disposal
+                    ));
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.record_teardown_error("exit", &error);
+                if self.app.error.is_none() {
+                    self.app.error = Some(error);
+                }
             }
         }
     }
@@ -6380,14 +6555,18 @@ fn run() -> Result<(), String> {
         );
     }
     // These optional startup files are read once, before any Scene/source owner.
-    // Keep their actual table across App transitions and inspection reloads.
+    // Keep their actual table across App transitions and inspection reloads, and
+    // retain one Arc<Installation> across menu UI, music, credits, and reloads.
     let mut startup_patches = lhr_engine::program_patch::ProgramPatchStartup::default();
-    if let Some(root) = &options.root {
-        let installation = lhr_assets::Installation::open(root).map_err(|e| e.to_string())?;
+    let cached_installation = if let Some(root) = &options.root {
+        let installation = cached_installation_for_root(root)?;
         startup_patches
             .initialize(&installation)
             .map_err(|e| format!("Startup program patches: {e:?}"))?;
-    }
+        Some(installation)
+    } else {
+        None
+    };
     let startup_settings = options
         .lab_preset
         .as_deref()
@@ -6402,7 +6581,13 @@ fn run() -> Result<(), String> {
         mut runtime,
         mut animation,
         mut car,
-    } = load(&options, INITIAL_CAR_VIEWPORT, 0, &startup_patches)?;
+    } = load_with_installation(
+        &options,
+        INITIAL_CAR_VIEWPORT,
+        0,
+        &startup_patches,
+        cached_installation.as_deref(),
+    )?;
     if let Some(settings) = startup_settings {
         camera.vertical_fov_radians = settings.fov_degrees.to_radians();
         camera.validate()?;
@@ -6421,30 +6606,25 @@ fn run() -> Result<(), String> {
         menu_credits_rect,
         menu_profile_rect,
         menu_hud_assets,
-    ) = match &options.root {
-        Some(root)
+    ) = match cached_installation.as_deref() {
+        Some(installation)
             if !options.synthetic && options.model.is_none() && options.mission.is_none() =>
         {
-            let installation = lhr_assets::Installation::open(root).map_err(|e| e.to_string())?;
-            let mut ui = menu::MenuUi::load(&installation)?;
+            let mut ui = menu::MenuUi::load(installation)?;
             ui.set_extreme_enabled(true);
-            let freeride_rect = load_menu_item_rect(
-                &installation,
-                lhr_engine::main_menu::MAINMENU_ITEM_FREE_RIDE,
-            );
-            let loadgame_rect = load_menu_item_rect(
-                &installation,
-                lhr_engine::main_menu::MAINMENU_ITEM_LOAD_GAME,
-            );
+            let freeride_rect =
+                load_menu_item_rect(installation, lhr_engine::main_menu::MAINMENU_ITEM_FREE_RIDE);
+            let loadgame_rect =
+                load_menu_item_rect(installation, lhr_engine::main_menu::MAINMENU_ITEM_LOAD_GAME);
             let options_rect =
-                load_menu_item_rect(&installation, lhr_engine::main_menu::MAINMENU_ITEM_OPTIONS);
+                load_menu_item_rect(installation, lhr_engine::main_menu::MAINMENU_ITEM_OPTIONS);
             let credits_rect =
-                load_menu_item_rect(&installation, lhr_engine::main_menu::MAINMENU_ITEM_CREDITS);
+                load_menu_item_rect(installation, lhr_engine::main_menu::MAINMENU_ITEM_CREDITS);
             let profile_rect = load_menu_item_rect(
-                &installation,
+                installation,
                 lhr_engine::main_menu::MAINMENU_ITEM_CHANGE_PROFILE,
             );
-            let hud_assets = lhr_engine::mafia_hud_assets::MafiaHudAssets::load(&installation);
+            let hud_assets = lhr_engine::mafia_hud_assets::MafiaHudAssets::load(installation);
             (
                 Some(ui),
                 freeride_rect,
@@ -6848,6 +7028,7 @@ fn run() -> Result<(), String> {
     };
     let mut shell = MainShellApp::new(
         app,
+        cached_installation,
         menu_freeride_rect,
         menu_loadgame_rect,
         menu_options_rect,
@@ -6859,6 +7040,7 @@ fn run() -> Result<(), String> {
         .run_app(&mut shell)
         .map_err(|_| "Window event loop failed");
     shell.teardown_live_gameplay_for_exit();
+    clear_cached_installation();
     let mut app = shell.app;
     if let Some(renderer) = &app.renderer {
         renderer.device.poll(wgpu::Maintain::Wait);
@@ -8312,17 +8494,36 @@ mod menu_live_gameplay_state_machine_tests {
         let overlay = build_options_menu_overlay(&options, idx);
         assert_eq!(overlay.title, "NASTAVENÍ");
         assert_eq!(overlay.items.len(), options.menu_items().len());
-        assert_eq!(overlay.items.len(), 12);
+        assert_eq!(overlay.items.len(), 14);
         assert_eq!(overlay.selected_index, 2);
         assert_eq!(overlay.items[2], "Jednotky rychlosti: MPH");
+        assert_eq!(overlay.items[13], "Zpět");
 
-        // Wrap ArrowUp from 0 -> 11 ("Zpět"), then Enter closes modal.
+        // Toggle row 11 (sun_shadows) and row 12 (planar_reflections) via KeyD / Enter.
+        idx = 11;
+        let shadows_before = options.sun_shadows;
+        assert_eq!(
+            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::KeyD),
+            OptionsMenuKeyOutcome::RefreshOverlay { save: true }
+        );
+        assert_eq!(options.sun_shadows, !shadows_before);
+        assert!(open);
+        idx = 12;
+        let refl_before = options.planar_reflections;
+        assert_eq!(
+            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::Enter),
+            OptionsMenuKeyOutcome::RefreshOverlay { save: true }
+        );
+        assert_eq!(options.planar_reflections, !refl_before);
+        assert!(open);
+
+        // Wrap ArrowUp from 0 -> 13 ("Zpět"), then Enter closes modal.
         idx = 0;
         assert_eq!(
             handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::ArrowUp),
             OptionsMenuKeyOutcome::RefreshOverlay { save: false }
         );
-        assert_eq!(idx, 11);
+        assert_eq!(idx, 13);
         assert_eq!(
             handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::Enter),
             OptionsMenuKeyOutcome::RefreshOverlay { save: true }
@@ -8340,6 +8541,38 @@ mod menu_live_gameplay_state_machine_tests {
             OptionsMenuKeyOutcome::RefreshOverlay { save: true }
         );
         assert!(!open);
+    }
+
+    #[test]
+    fn teardown_leak_tracker_flags_nonzero_leaks_and_resets_after_clean_teardown() {
+        let mut tracker = TeardownLeakTracker::default();
+        let clean = live_gameplay_host::LiveGameplayShutdownReport {
+            mission: "MISE01".to_string(),
+            ticks_executed: 120,
+            owned_counts_after_disposal: Default::default(),
+            zero_leaks: true,
+        };
+        assert!(!tracker.record_report("return_to_main_menu", &clean));
+        assert!(!tracker.last_teardown_leaked);
+        assert_eq!(tracker.teardown_leak_count, 0);
+
+        let leaked = live_gameplay_host::LiveGameplayShutdownReport {
+            mission: "freeride".to_string(),
+            ticks_executed: 45,
+            owned_counts_after_disposal: Default::default(),
+            zero_leaks: false,
+        };
+        assert!(tracker.record_report("restart", &leaked));
+        assert!(tracker.last_teardown_leaked);
+        assert_eq!(tracker.teardown_leak_count, 1);
+
+        tracker.record_error("exit", "simulated leak error");
+        assert!(tracker.last_teardown_leaked);
+        assert_eq!(tracker.teardown_leak_count, 2);
+
+        assert!(!tracker.record_report("next_mission", &clean));
+        assert!(!tracker.last_teardown_leaked);
+        assert_eq!(tracker.teardown_leak_count, 2);
     }
 
     #[test]

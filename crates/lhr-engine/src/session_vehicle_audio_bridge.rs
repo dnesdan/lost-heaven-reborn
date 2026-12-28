@@ -903,6 +903,9 @@ pub struct VehicleDriveInput {
     pub manual_transmission: bool,
     /// One-shot manual shift request (`+1` shift up, `-1` shift down, `0` hold).
     pub manual_shift_delta: i8,
+    /// When `true`, the fuel tank is empty: engine drive power is cut and engine RPM stalls to `0.0`,
+    /// while coasting drag, service braking, handbrake, and steering continue to work cleanly.
+    pub fuel_empty: bool,
 }
 
 /// Step one frame of authentic `C_Vehicle`-grounded drivetrain, braking,
@@ -936,6 +939,7 @@ pub fn step_vehicle_drive(
             steer,
             manual_transmission: false,
             manual_shift_delta: 0,
+            fuel_empty: false,
         },
         dt_s,
     )
@@ -956,6 +960,7 @@ pub fn step_vehicle_drive_with_input(
     let steer_input = clamp_signed(input.steer);
     let manual_transmission = input.manual_transmission;
     let manual_shift_delta = input.manual_shift_delta.signum() as i32;
+    let fuel_empty = input.fuel_empty;
     let dt = if dt_s.is_finite() && dt_s > 0.0 {
         dt_s.min(0.1)
     } else {
@@ -978,21 +983,36 @@ pub fn step_vehicle_drive_with_input(
     let circumference = TAU * wheel_radius;
     let wheelbase = params.wheelbase_m.max(1.2);
 
-    if !state.rpm.is_finite() {
+    if fuel_empty {
+        state.rpm = 0.0;
+        state.engine_load = 0.0;
+    } else if !state.rpm.is_finite() || state.rpm < idle_rpm {
         state.rpm = idle_rpm;
     }
 
     if dt <= 0.0 {
-        let rpm_norm = clamp01((state.rpm - idle_rpm) / (redline_rpm - idle_rpm));
+        let (rpm_out, rpm_norm) = if fuel_empty {
+            (0.0, 0.0)
+        } else {
+            let clamped = flush_normal(state.rpm.clamp(idle_rpm, redline_rpm));
+            (
+                clamped,
+                clamp01((clamped - idle_rpm) / (redline_rpm - idle_rpm)),
+            )
+        };
         return VehicleDriveStepOutput {
             speed_mps: flush_normal(state.speed_mps),
             applied_throttle: 0.0,
             speed_kmh: flush_normal(state.speed_mps.abs() * 3.6),
             yaw_rate_rad_s: 0.0,
             gear: state.gear,
-            rpm: flush_normal(state.rpm.clamp(idle_rpm, redline_rpm)),
+            rpm: rpm_out,
             rpm_norm,
-            engine_load: clamp01(state.engine_load),
+            engine_load: if fuel_empty {
+                0.0
+            } else {
+                clamp01(state.engine_load)
+            },
             clutch_engagement: clamp01(state.clutch_engagement),
             just_shifted: false,
             long_accel_mps2: 0.0,
@@ -1046,7 +1066,9 @@ pub fn step_vehicle_drive_with_input(
     } else {
         state.clutch_engagement = move_toward(state.clutch_engagement, 1.0, 5.5 * dt);
 
-        if state.gear == 0 {
+        if fuel_empty {
+            state.reverse_hold_s = 0.0;
+        } else if state.gear == 0 {
             // Neutral: rev freely if handbrake is held, otherwise engage gear 1 or Reverse.
             if !handbrake {
                 if throttle > 0.05 && prev_speed >= -0.35 {
@@ -1120,7 +1142,17 @@ pub fn step_vehicle_drive_with_input(
     }
 
     // 2. Resolve effective engine throttle & service braking for current gear.
-    let (engine_throttle, service_brake) = if manual_transmission {
+    let (engine_throttle, service_brake) = if fuel_empty {
+        // Empty tank cuts both forward and reverse drive power while preserving braking.
+        let effective_brake = if manual_transmission {
+            brake
+        } else if prev_speed < -0.05 {
+            throttle.max(brake)
+        } else {
+            brake
+        };
+        (0.0, effective_brake)
+    } else if manual_transmission {
         // In manual mode: accelerator always drives the selected gear (including Reverse),
         // and brake pedal always applies service brakes without auto-reversing.
         (throttle, brake)
@@ -1132,29 +1164,39 @@ pub fn step_vehicle_drive_with_input(
     };
 
     // 3. Engine torque & RPM integration with clutch / rev-match smoothing.
-    let active_throttle = if handbrake && state.gear != 0 {
+    let active_throttle = if fuel_empty {
+        0.0
+    } else if handbrake && state.gear != 0 {
         params.idle_throttle()
     } else {
         engine_throttle.max(params.idle_throttle())
     };
-    let torque_nm = params.compute_engine_torque_nm(state.rpm, active_throttle);
+    let torque_nm = if fuel_empty {
+        0.0
+    } else {
+        params.compute_engine_torque_nm(state.rpm, active_throttle)
+    };
 
     // Smooth engine load (0..1) for audio modulation.
-    let target_load = if state.gear == 0 {
-        engine_throttle * 0.75
-    } else if torque_nm > 0.0 {
-        (engine_throttle * 0.75
-            + (torque_nm / params.torque_peak_nm.max(1.0)).clamp(0.0, 1.0) * 0.25)
-            .clamp(0.0, 1.0)
+    if fuel_empty {
+        state.engine_load = 0.0;
     } else {
-        0.0
-    };
-    let load_rate = if target_load > state.engine_load {
-        6.5
-    } else {
-        4.5
-    };
-    state.engine_load = move_toward(state.engine_load, target_load, load_rate * dt);
+        let target_load = if state.gear == 0 {
+            engine_throttle * 0.75
+        } else if torque_nm > 0.0 {
+            (engine_throttle * 0.75
+                + (torque_nm / params.torque_peak_nm.max(1.0)).clamp(0.0, 1.0) * 0.25)
+                .clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let load_rate = if target_load > state.engine_load {
+            6.5
+        } else {
+            4.5
+        };
+        state.engine_load = move_toward(state.engine_load, target_load, load_rate * dt);
+    }
 
     let gear_ratio = params.gear_ratio(state.gear);
     let wheel_coupled_rpm = if state.gear == 0 {
@@ -1163,7 +1205,10 @@ pub fn step_vehicle_drive_with_input(
         ((prev_speed.abs() / circumference) * gear_ratio * 60.0).clamp(idle_rpm, redline_rpm)
     };
 
-    if state.gear == 0 || (handbrake && prev_speed.abs() < 0.2) {
+    if fuel_empty {
+        // Stalled engine: RPM drops to 0.0 cleanly.
+        state.rpm = 0.0;
+    } else if state.gear == 0 || (handbrake && prev_speed.abs() < 0.2) {
         // Free-revving in Neutral or held stationary by handbrake.
         let free_accel_rpm_s = (torque_nm / (params.engine_inertia.max(0.05) * TAU)) * 18.0;
         let target_free = (idle_rpm + engine_throttle * (redline_rpm - idle_rpm) * 0.92)
@@ -1219,22 +1264,23 @@ pub fn step_vehicle_drive_with_input(
     let speed_cap_reached = (state.gear > 0 && prev_speed >= active_forward_cap)
         || (state.gear < 0 && prev_speed <= -params.max_reverse_speed_mps);
 
-    let mut wheel_drive_force = if state.gear != 0 && !handbrake && service_brake <= 0.05 {
-        let raw_force = (torque_nm * gear_ratio * state.clutch_engagement) / wheel_radius;
-        let clamped_force = if speed_cap_reached && raw_force > 0.0 {
-            0.0
+    let mut wheel_drive_force =
+        if !fuel_empty && state.gear != 0 && !handbrake && service_brake <= 0.05 {
+            let raw_force = (torque_nm * gear_ratio * state.clutch_engagement) / wheel_radius;
+            let clamped_force = if speed_cap_reached && raw_force > 0.0 {
+                0.0
+            } else {
+                raw_force.clamp(-max_grip_force * 0.45, max_grip_force)
+            };
+            // Engine braking should not push a stopped car backward.
+            if clamped_force < 0.0 && prev_speed.abs() < 0.15 {
+                0.0
+            } else {
+                drive_sign * clamped_force
+            }
         } else {
-            raw_force.clamp(-max_grip_force * 0.45, max_grip_force)
+            0.0
         };
-        // Engine braking should not push a stopped car backward.
-        if clamped_force < 0.0 && prev_speed.abs() < 0.15 {
-            0.0
-        } else {
-            drive_sign * clamped_force
-        }
-    } else {
-        0.0
-    };
 
     // If reversing with forward pedal or moving forward with brake pedal, cut drive force.
     if service_brake > 0.05 && prev_speed.abs() > 0.05 {
@@ -1405,11 +1451,15 @@ pub fn step_vehicle_drive_with_input(
         .max(state.drift_slip * 0.9)
         .clamp(0.0, 1.0);
 
-    let rpm_norm = clamp01((state.rpm - idle_rpm) / (redline_rpm - idle_rpm));
+    let rpm_norm = if fuel_empty {
+        0.0
+    } else {
+        clamp01((state.rpm - idle_rpm) / (redline_rpm - idle_rpm))
+    };
 
     VehicleDriveStepOutput {
         speed_mps: state.speed_mps,
-        applied_throttle: if wheel_drive_force * drive_sign > 0.0 {
+        applied_throttle: if !fuel_empty && wheel_drive_force * drive_sign > 0.0 {
             drive_sign * engine_throttle
         } else {
             0.0
@@ -6582,5 +6632,113 @@ pub(crate) mod tests {
             "Reverse gear with throttle must drive backward, got {}",
             rev.speed_mps
         );
+    }
+
+    #[test]
+    fn fuel_empty_stalls_engine_blocks_acceleration_and_preserves_coasting_and_braking() {
+        let params = VehicleDriveParams::bolt_taxi_defaults();
+        let mut state = VehicleDriveState::new(&params);
+        let dt = 1.0 / 60.0;
+
+        // Default input keeps fuel_empty = false.
+        assert!(!VehicleDriveInput::default().fuel_empty);
+
+        // 1. Stationary car with empty fuel must NOT accelerate under full forward throttle or reverse.
+        for _ in 0..90 {
+            let out = step_vehicle_drive_with_input(
+                &mut state,
+                &params,
+                VehicleDriveInput {
+                    throttle: 1.0,
+                    fuel_empty: true,
+                    ..VehicleDriveInput::default()
+                },
+                dt,
+            );
+            assert_eq!(out.speed_mps, 0.0, "empty fuel must not accelerate forward");
+            assert_eq!(out.rpm, 0.0, "empty fuel must stall engine RPM to 0.0");
+            assert_eq!(out.rpm_norm, 0.0);
+            assert_eq!(out.engine_load, 0.0);
+            assert_eq!(out.applied_throttle, 0.0);
+        }
+        for _ in 0..45 {
+            let out = step_vehicle_drive_with_input(
+                &mut state,
+                &params,
+                VehicleDriveInput {
+                    brake: 1.0,
+                    fuel_empty: true,
+                    ..VehicleDriveInput::default()
+                },
+                dt,
+            );
+            assert_eq!(out.speed_mps, 0.0, "empty fuel must not drive in reverse");
+            assert_eq!(out.rpm, 0.0);
+        }
+
+        // 2. Moving car that runs out of fuel coasts cleanly without accelerating, and brakes faster when braking.
+        let mut coast_state = VehicleDriveState::new(&params);
+        coast_state.speed_mps = 12.0;
+        coast_state.gear = 2;
+        let mut brake_state = coast_state.clone();
+
+        for _ in 0..30 {
+            let coast = step_vehicle_drive_with_input(
+                &mut coast_state,
+                &params,
+                VehicleDriveInput {
+                    throttle: 1.0,
+                    fuel_empty: true,
+                    ..VehicleDriveInput::default()
+                },
+                dt,
+            );
+            assert_eq!(coast.rpm, 0.0);
+            assert_eq!(coast.applied_throttle, 0.0);
+
+            let braked = step_vehicle_drive_with_input(
+                &mut brake_state,
+                &params,
+                VehicleDriveInput {
+                    brake: 1.0,
+                    fuel_empty: true,
+                    ..VehicleDriveInput::default()
+                },
+                dt,
+            );
+            assert_eq!(braked.rpm, 0.0);
+        }
+        assert!(
+            coast_state.speed_mps < 12.0 && coast_state.speed_mps > 9.0,
+            "coasting car should slow gently via drag, got {}",
+            coast_state.speed_mps
+        );
+        assert!(
+            brake_state.speed_mps < coast_state.speed_mps - 3.0,
+            "service braking must remain effective with empty fuel (brake={}, coast={})",
+            brake_state.speed_mps,
+            coast_state.speed_mps
+        );
+
+        // 3. Once refueled (fuel_empty: false), engine restarts cleanly and accelerates under throttle.
+        let mut refueled_out = VehicleDriveStepOutput::default();
+        for _ in 0..90 {
+            refueled_out = step_vehicle_drive_with_input(
+                &mut state,
+                &params,
+                VehicleDriveInput {
+                    throttle: 1.0,
+                    fuel_empty: false,
+                    ..VehicleDriveInput::default()
+                },
+                dt,
+            );
+        }
+        assert!(
+            refueled_out.speed_mps > 3.0,
+            "refueled car must accelerate normally, got {}",
+            refueled_out.speed_mps
+        );
+        assert!(refueled_out.rpm >= params.idle_rpm);
     }
 }

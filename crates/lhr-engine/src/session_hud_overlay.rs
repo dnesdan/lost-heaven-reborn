@@ -3189,10 +3189,13 @@ impl HudLayout {
     fn for_viewport(width: u32, height: u32) -> Self {
         let w = width as f32;
         let h = height as f32;
-        let scale = if w >= 1280.0 && h >= 720.0 {
-            (h / 720.0).min(w / 1280.0).clamp(1.0, 3.0)
+        let hi_scale = (w / 1280.0).min(h / 720.0);
+        let scale = if hi_scale >= 1.0 {
+            hi_scale.clamp(1.0, 3.0)
         } else {
-            (w / 360.0).min(h / 260.0).clamp(0.14, 1.0)
+            // Scale uniformly down below 640x360 while preserving exact 1.0 proportions
+            // across 640x360..1280x720 (4:3 800x600 / 1024x768 and 16:9 1280x720).
+            (w / 640.0).min(h / 360.0).clamp(0.14, 1.0)
         };
         Self::at_scale(width, height, scale)
     }
@@ -4562,6 +4565,53 @@ fn draw_radar_widget(
     );
 }
 
+/// Exact Tommy health plate sub-rect from `maps/1int.tga`
+/// (`G_IndicatorsClass::_PridejWingPodklad`, `g_indicators.cpp:526-548`:
+/// `u = 0..204/256`, `v = 73/256..96/256`).
+///
+/// On retail `64×256` `1int.tga` this slices `[0, 73, 51, 23]` (Tommy's portrait
+/// and crimson health bar without bleeding into wingmen or gear digits); on a
+/// synthetic `256×256` atlas it slices `[0, 73, 204, 23]`. Smaller placeholder
+/// textures fall back to the full texture.
+fn int_hud_health_src_rect(int_hud: &lhr_assets::Texture) -> [u32; 4] {
+    if int_hud.width >= 64 && int_hud.height >= 256 {
+        let sy = (int_hud.height as f32 * (73.0 / 256.0)).round() as u32;
+        let sw = (int_hud.width as f32 * (204.0 / 256.0)).round().max(1.0) as u32;
+        let sh = (int_hud.height as f32 * (23.0 / 256.0)).round().max(1.0) as u32;
+        [
+            0,
+            sy.min(int_hud.height.saturating_sub(1)),
+            sw.min(int_hud.width),
+            sh.min(int_hud.height.saturating_sub(sy)).max(1),
+        ]
+    } else {
+        [0, 0, int_hud.width, int_hud.height]
+    }
+}
+
+/// Exact ammo/weapon plate sub-rect from `maps/1int.tga`
+/// (`G_IndicatorsClass::_PridejAmmoPodklad`, `g_indicators.cpp:551-573`:
+/// `u = 0..252/256`, `v = 1/256..24/256`).
+///
+/// On retail `64×256` `1int.tga` this slices `[0, 1, 63, 23]`; on a synthetic
+/// `256×256` atlas it slices `[0, 1, 252, 23]`. Smaller placeholder textures
+/// fall back to the full texture.
+fn int_hud_ammo_src_rect(int_hud: &lhr_assets::Texture) -> [u32; 4] {
+    if int_hud.width >= 64 && int_hud.height >= 256 {
+        let sy = (int_hud.height as f32 * (1.0 / 256.0)).round() as u32;
+        let sw = (int_hud.width as f32 * (252.0 / 256.0)).round().max(1.0) as u32;
+        let sh = (int_hud.height as f32 * (23.0 / 256.0)).round().max(1.0) as u32;
+        [
+            0,
+            sy.min(int_hud.height.saturating_sub(1)),
+            sw.min(int_hud.width),
+            sh.min(int_hud.height.saturating_sub(sy)).max(1),
+        ]
+    } else {
+        [0, 0, int_hud.width, int_hud.height]
+    }
+}
+
 fn draw_health_card(
     canvas: &mut Canvas<'_>,
     layout: &HudLayout,
@@ -4570,7 +4620,8 @@ fn draw_health_card(
 ) {
     let sc = layout.scale;
 
-    // Real Mafia 1 bottom-left health plate (`maps/1int.tga`, `src_rect = [0, 73, 204, 23]`)
+    // Real Mafia 1 bottom-left health plate (`maps/1int.tga`, normalized
+    // `u = 0..204/256, v = 73/256..96/256` -> `[0, 73, 51, 23]` on retail `64x256`)
     // + authentic `maps/1numbers.tga` health digits (`digit * 11, 0, 11, 16`, ITC_ALPHA).
     if let Some(int_hud) = assets.and_then(|a| a.int_hud.as_ref()) {
         let w = canvas.width as f32;
@@ -4591,11 +4642,7 @@ fn draw_health_card(
         );
         canvas.fill_rect(px, py, plate_w, plate_h, [14, 11, 9, 172]);
 
-        let health_src = if int_hud.width >= 256 && int_hud.height >= 256 {
-            [0, 73, 204, 23]
-        } else {
-            [0, 0, int_hud.width, int_hud.height]
-        };
+        let health_src = int_hud_health_src_rect(int_hud);
         blit_texture_region(
             canvas.rgba,
             canvas.width as u32,
@@ -4612,11 +4659,11 @@ fn draw_health_card(
             0.96,
         );
 
-        // Red health fill bar inside Tommy's health plate.
+        // Red health fill bar positioned to the right of Tommy's portrait and left of the digits.
         let frac = health_fraction(telemetry.health, telemetry.max_health);
-        let bar_x = px + plate_w * 0.06;
+        let bar_x = px + plate_w * 0.30;
         let bar_y = py + plate_h * 0.66;
-        let bar_w = (plate_w * 0.56).max(4.0);
+        let bar_w = (plate_w * 0.44).max(4.0);
         let bar_h = (plate_h * 0.22).max(2.5);
         canvas.fill_rect(bar_x, bar_y, bar_w, bar_h, [18, 8, 8, 215]);
         canvas.stroke_rect(
@@ -4861,6 +4908,48 @@ fn draw_health_card(
     }
 }
 
+/// Select the best available retail speedometer texture (`2int*.tga`) for the
+/// current day/night lighting and KM/H vs MPH unit setting, returning
+/// `(texture, using_mph_dial)` where `using_mph_dial` is `true` iff an MPH dial
+/// (`0..160 mph`) texture was selected.
+fn select_speedometer_dial(
+    assets: Option<&MafiaHudAssets>,
+    is_night_mission: bool,
+    speedometer_mph: bool,
+) -> Option<(&lhr_assets::Texture, bool)> {
+    let a = assets?;
+    match (is_night_mission, speedometer_mph) {
+        (true, true) => a
+            .tachometer_night_mph
+            .as_ref()
+            .map(|t| (t, true))
+            .or_else(|| a.tachometer_day_mph.as_ref().map(|t| (t, true)))
+            .or_else(|| a.tachometer_night.as_ref().map(|t| (t, false)))
+            .or_else(|| a.tachometer_day.as_ref().map(|t| (t, false))),
+        (false, true) => a
+            .tachometer_day_mph
+            .as_ref()
+            .map(|t| (t, true))
+            .or_else(|| a.tachometer_night_mph.as_ref().map(|t| (t, true)))
+            .or_else(|| a.tachometer_day.as_ref().map(|t| (t, false)))
+            .or_else(|| a.tachometer_night.as_ref().map(|t| (t, false))),
+        (true, false) => a
+            .tachometer_night
+            .as_ref()
+            .map(|t| (t, false))
+            .or_else(|| a.tachometer_day.as_ref().map(|t| (t, false)))
+            .or_else(|| a.tachometer_night_mph.as_ref().map(|t| (t, true)))
+            .or_else(|| a.tachometer_day_mph.as_ref().map(|t| (t, true))),
+        (false, false) => a
+            .tachometer_day
+            .as_ref()
+            .map(|t| (t, false))
+            .or_else(|| a.tachometer_night.as_ref().map(|t| (t, false)))
+            .or_else(|| a.tachometer_day_mph.as_ref().map(|t| (t, true)))
+            .or_else(|| a.tachometer_night_mph.as_ref().map(|t| (t, true))),
+    }
+}
+
 fn draw_speedometer_dial(
     canvas: &mut Canvas<'_>,
     layout: &HudLayout,
@@ -4874,15 +4963,14 @@ fn draw_speedometer_dial(
     let sc = layout.scale;
     let px = sc.round().max(1.0) as i32;
 
-    // Real Mafia 1 speedometer (`maps/2int.tga` day / `maps/2intnoc.tga` night).
-    let dial_tex = assets.and_then(|a| {
-        if telemetry.is_night_mission {
-            a.tachometer_night.as_ref().or(a.tachometer_day.as_ref())
-        } else {
-            a.tachometer_day.as_ref().or(a.tachometer_night.as_ref())
-        }
-    });
-    if let Some(dial) = dial_tex {
+    // Real Mafia 1 speedometer (`maps/2int.tga`, `2intnoc.tga`, `2intmph.tga`, `2intnocmph.tga`).
+    if let Some((dial, using_mph_dial)) = select_speedometer_dial(
+        assets,
+        telemetry.is_night_mission,
+        telemetry.speedometer_mph,
+    ) {
+        let vw = canvas.width as f32;
+        let vh = canvas.height as f32;
         let dx0 = (cx - r_out).round() as i32;
         let dy0 = (cy - r_out).round() as i32;
         let dw = (r_out * 2.0).round().max(1.0) as i32;
@@ -4907,13 +4995,28 @@ fn draw_speedometer_dial(
         );
 
         // Use the same pivot and full sweep as the scene instruments.
+        // Retail `2intmph.tga` / `2intnocmph.tga` print `0..160 MPH` across the same
+        // 306° sweep as `2int.tga` / `2intnoc.tga` (`0..240 KM/H`).
         let unit = dw as f32 / 180.0;
-        let def = &crate::indicators::TACHOMETER_DEF_SPEED;
-        let cx = dx0 as f32 + def.x * unit;
-        let cy = dy0 as f32 + def.y * unit;
+        let (speed_def, speed_val) = if using_mph_dial {
+            (
+                crate::indicators::NeedleDef {
+                    range: 160.0,
+                    ..crate::indicators::TACHOMETER_DEF_SPEED
+                },
+                displayed_speed(telemetry.speed_kmh, true),
+            )
+        } else {
+            (
+                crate::indicators::TACHOMETER_DEF_SPEED,
+                sanitize_non_negative(telemetry.speed_kmh),
+            )
+        };
+        let speed_cx = dx0 as f32 + speed_def.x * unit;
+        let speed_cy = dy0 as f32 + speed_def.y * unit;
         let needle = crate::indicators::compute_needle_corners(
-            def,
-            sanitize_non_negative(telemetry.speed_kmh),
+            &speed_def,
+            speed_val,
             [dx0 as f32, dy0 as f32],
             [unit; 2],
         );
@@ -4933,12 +5036,255 @@ fn draw_speedometer_dial(
             tail_r + 0.3,
             tip_r + 0.2,
             [0, 0, 0, 145],
-            Some((cx, cy, r_out)),
+            Some((speed_cx, speed_cy, r_out)),
         );
-        canvas.draw_tapered_segment_aa(tail, tip, tail_r, tip_r, needle_col, Some((cx, cy, r_out)));
+        canvas.draw_tapered_segment_aa(
+            tail,
+            tip,
+            tail_r,
+            tip_r,
+            needle_col,
+            Some((speed_cx, speed_cy, r_out)),
+        );
         let cap_r = (4.5 * sc).max(1.5);
-        canvas.fill_circle_aa(cx, cy, cap_r, COL_BRASS_SHADOW);
-        canvas.fill_circle_aa(cx, cy, cap_r * 0.68, COL_BRASS_HIGHLIGHT);
+        canvas.fill_circle_aa(speed_cx, speed_cy, cap_r, COL_BRASS_SHADOW);
+        canvas.fill_circle_aa(speed_cx, speed_cy, cap_r * 0.68, COL_BRASS_HIGHLIGHT);
+
+        // Analog Fuel needle inside the bottom `1/4  1/2  3/4` fuel arc of `2int.tga`
+        // (`TACHOMETER_DEF_FUEL`: pivot `(90.5, 163.5)` in 180-unit dial coords, -45°..+45°).
+        let fuel_norm = sanitize_unit(telemetry.car_fuel);
+        let fuel_def = &crate::indicators::TACHOMETER_DEF_FUEL;
+        let fuel_needle = crate::indicators::compute_needle_corners(
+            fuel_def,
+            fuel_norm,
+            [dx0 as f32, dy0 as f32],
+            [unit; 2],
+        );
+        let fuel_tail = midpoint(fuel_needle.tail_left, fuel_needle.tail_right);
+        let fuel_tip = midpoint(fuel_needle.tip_left, fuel_needle.tip_right);
+        let fuel_tail_r = (1.5 * sc).max(0.6);
+        let fuel_tip_r = (0.65 * sc).max(0.35);
+        canvas.draw_tapered_segment_aa(
+            [fuel_tail[0] + 0.8 * sc, fuel_tail[1] + 1.0 * sc],
+            [fuel_tip[0] + 0.8 * sc, fuel_tip[1] + 1.0 * sc],
+            fuel_tail_r + 0.2,
+            fuel_tip_r + 0.15,
+            [0, 0, 0, 130],
+            Some((speed_cx, speed_cy, r_out)),
+        );
+        canvas.draw_tapered_segment_aa(
+            fuel_tail,
+            fuel_tip,
+            fuel_tail_r,
+            fuel_tip_r,
+            needle_col,
+            Some((speed_cx, speed_cy, r_out)),
+        );
+        let fuel_cap_x = dx0 as f32 + fuel_def.x * unit;
+        let fuel_cap_y = dy0 as f32 + fuel_def.y * unit;
+        let fuel_cap_r = (2.3 * sc).max(1.0);
+        canvas.fill_circle_aa(fuel_cap_x, fuel_cap_y, fuel_cap_r, COL_BRASS_SHADOW);
+        canvas.fill_circle_aa(
+            fuel_cap_x,
+            fuel_cap_y,
+            fuel_cap_r * 0.65,
+            COL_BRASS_HIGHLIGHT,
+        );
+
+        // Low-fuel warning lamp when fuel <= 15% (`maps/2intbenal.tga` or glowing crimson fallback).
+        if fuel_norm <= 0.15 {
+            let warn_size = (16.0 * unit).max(4.0);
+            let warn_x = (dx0 as f32 + 57.0 * unit).clamp(0.0, (vw - warn_size).max(0.0));
+            let warn_y = (dy0 as f32 + 148.0 * unit).clamp(0.0, (vh - warn_size).max(0.0));
+            let pulse_alpha = if (telemetry.fps_or_tick / 15).is_multiple_of(2) {
+                1.0_f32
+            } else {
+                0.72_f32
+            };
+            if let Some(fuel_lamp) = assets.and_then(|a| a.fuel_warning.as_ref()) {
+                blit_texture_region(
+                    canvas.rgba,
+                    canvas.width as u32,
+                    canvas.height as u32,
+                    fuel_lamp,
+                    [0, 0, fuel_lamp.width, fuel_lamp.height],
+                    [
+                        warn_x.round() as i32,
+                        warn_y.round() as i32,
+                        warn_size.round().max(1.0) as i32,
+                        warn_size.round().max(1.0) as i32,
+                    ],
+                    true,
+                    pulse_alpha,
+                );
+            } else {
+                let lcx = warn_x + warn_size * 0.5;
+                let lcy = warn_y + warn_size * 0.5;
+                let lr = (warn_size * 0.42).max(1.5);
+                let a_halo = (110.0 * pulse_alpha).round() as u8;
+                let a_core = (248.0 * pulse_alpha).round() as u8;
+                canvas.fill_circle_aa(lcx, lcy, lr * 1.45, [224, 34, 24, a_halo]);
+                canvas.fill_circle_aa(lcx, lcy, lr, [242, 46, 32, a_core]);
+                canvas.fill_circle_aa(lcx, lcy, lr * 0.45, [255, 198, 130, a_core]);
+            }
+        }
+
+        // Analog RPM tachometer sub-dial cleanly docked above-left of the main speedometer
+        // (`TACHOMETER_DEF_REVS`: 200°..520° sweep, zero overlap with left pills or main dial).
+        let rpm_r_out = (26.0 * sc).max(4.0);
+        let rpm_bezel = (2.8 * sc).max(0.8);
+        let rpm_r_in = (rpm_r_out - rpm_bezel).max(2.0);
+        let rpm_cx = cx - r_out * 0.44;
+        let rpm_cy = cy - r_out - rpm_r_out - 6.0 * sc;
+        if rpm_cx - rpm_r_out >= 0.0
+            && rpm_cx + rpm_r_out <= vw
+            && rpm_cy - rpm_r_out >= 0.0
+            && rpm_cy + rpm_r_out <= cy - r_out
+        {
+            let rpm_norm = sanitize_unit(telemetry.car_rpm_norm);
+            let rpm_face_col = if telemetry.is_night_mission {
+                [30, 26, 17, 238]
+            } else {
+                [22, 20, 17, 232]
+            };
+            canvas.fill_circle_aa(
+                rpm_cx + 1.5 * sc,
+                rpm_cy + 1.8 * sc,
+                rpm_r_out + 1.0 * sc,
+                [0, 0, 0, 120],
+            );
+            canvas.fill_circle_aa(rpm_cx, rpm_cy, rpm_r_in + 0.5, rpm_face_col);
+            let rpm_mid_r = rpm_r_in + rpm_bezel * 0.42;
+            canvas.stroke_ring_aa(rpm_cx, rpm_cy, rpm_r_in, rpm_mid_r, COL_BRASS_SHADOW);
+            canvas.stroke_ring_aa(rpm_cx, rpm_cy, rpm_mid_r, rpm_r_out, COL_BRASS_OUTER);
+
+            // 9 radial RPM tick marks across TACHOMETER_DEF_REVS sweep (redline >= 75%).
+            let revs_def = &crate::indicators::TACHOMETER_DEF_REVS;
+            for step in 0..=8 {
+                let t = step as f32 / 8.0;
+                let angle = revs_def.angle + t * revs_def.angle_range;
+                let (dx, dy) = dial_dir(angle);
+                let t_out = rpm_r_in - 1.5 * sc;
+                let t_in = rpm_r_in - if step % 2 == 0 { 5.2 * sc } else { 3.5 * sc };
+                let t_col = if step >= 6 {
+                    COL_CRIMSON_BRIGHT
+                } else {
+                    COL_IVORY
+                };
+                canvas.draw_tapered_segment_aa(
+                    [rpm_cx + dx * t_in, rpm_cy + dy * t_in],
+                    [rpm_cx + dx * t_out, rpm_cy + dy * t_out],
+                    (0.75 * sc).max(0.4),
+                    (0.75 * sc).max(0.4),
+                    t_col,
+                    Some((rpm_cx, rpm_cy, rpm_r_in)),
+                );
+            }
+
+            let rpm_x0 = rpm_cx - rpm_r_out;
+            let rpm_y0 = rpm_cy - rpm_r_out;
+            let rpm_unit = (rpm_r_out * 2.0) / 76.0;
+            let rpm_needle = crate::indicators::compute_needle_corners(
+                revs_def,
+                rpm_norm,
+                [rpm_x0, rpm_y0],
+                [rpm_unit; 2],
+            );
+            let rpm_tail = midpoint(rpm_needle.tail_left, rpm_needle.tail_right);
+            let rpm_tip = midpoint(rpm_needle.tip_left, rpm_needle.tip_right);
+            let rpm_needle_col = if rpm_norm >= 0.78 || telemetry.car_gear < 0 {
+                COL_CRIMSON_BRIGHT
+            } else {
+                needle_col
+            };
+            canvas.draw_tapered_segment_aa(
+                [rpm_tail[0] + 0.9 * sc, rpm_tail[1] + 1.1 * sc],
+                [rpm_tip[0] + 0.9 * sc, rpm_tip[1] + 1.1 * sc],
+                (1.5 * sc).max(0.6),
+                (0.65 * sc).max(0.35),
+                [0, 0, 0, 130],
+                Some((rpm_cx, rpm_cy, rpm_r_in)),
+            );
+            canvas.draw_tapered_segment_aa(
+                rpm_tail,
+                rpm_tip,
+                (1.4 * sc).max(0.6),
+                (0.6 * sc).max(0.35),
+                rpm_needle_col,
+                Some((rpm_cx, rpm_cy, rpm_r_in)),
+            );
+            let rpm_cap_r = (2.6 * sc).max(1.0);
+            canvas.fill_circle_aa(rpm_cx, rpm_cy, rpm_cap_r, COL_BRASS_SHADOW);
+            canvas.fill_circle_aa(rpm_cx, rpm_cy, rpm_cap_r * 0.68, COL_BRASS_HIGHLIGHT);
+        }
+
+        // Authentic Mafia 1 top-right amber diamond speed-limiter lamp (`60` km/h / `40` mph)
+        // when the speed limiter is engaged (`INDF_SPEED_LIMITER`, `g_indicators.cpp:3588`).
+        if telemetry.speed_limiter_on {
+            let lim_r = (13.5 * sc).max(3.0);
+            let lim_cx = cx + r_out * 0.54;
+            let lim_cy = cy - r_out - lim_r - 7.0 * sc;
+            if lim_cx - lim_r >= 0.0
+                && lim_cx + lim_r <= vw
+                && lim_cy - lim_r >= 0.0
+                && lim_cy + lim_r <= cy - r_out
+            {
+                canvas.fill_diamond_clipped_aa(
+                    lim_cx + 1.2 * sc,
+                    lim_cy + 1.5 * sc,
+                    lim_r + 1.2 * sc,
+                    [0, 0, 0, 125],
+                    lim_cx + 1.2 * sc,
+                    lim_cy + 1.5 * sc,
+                    lim_r + 4.0 * sc,
+                );
+                canvas.fill_circle_aa(lim_cx, lim_cy, lim_r * 1.12, [244, 176, 44, 62]);
+                canvas.fill_diamond_clipped_aa(
+                    lim_cx,
+                    lim_cy,
+                    lim_r,
+                    [44, 30, 10, 245],
+                    lim_cx,
+                    lim_cy,
+                    lim_r + 2.0 * sc,
+                );
+                canvas.fill_diamond_clipped_aa(
+                    lim_cx,
+                    lim_cy,
+                    (lim_r - (1.8 * sc).max(0.8)).max(1.0),
+                    [232, 166, 46, 250],
+                    lim_cx,
+                    lim_cy,
+                    lim_r + 2.0 * sc,
+                );
+                if sc >= 0.55 {
+                    let lim_label = if telemetry.speedometer_mph {
+                        "40"
+                    } else {
+                        "60"
+                    };
+                    let font = hud_font(assets);
+                    let lim_line_h = (10.5 * sc).max(7.5);
+                    let lw = measure_hud_text(lim_label, font, lim_line_h, 1);
+                    let lx = lim_cx - lw * 0.5;
+                    let ly = if font.is_some() {
+                        lim_cy - lim_line_h * 0.5
+                    } else {
+                        lim_cy - 3.5
+                    };
+                    canvas.draw_hud_text(
+                        lx,
+                        ly,
+                        lim_label,
+                        font,
+                        lim_line_h,
+                        1,
+                        [24, 16, 8, 255],
+                        false,
+                    );
+                }
+            }
+        }
 
         if sc >= 0.55 {
             let font = hud_font(assets);
@@ -4947,7 +5293,7 @@ fn draw_speedometer_dial(
             let gear_h = (14.0 * unit).max(7.0);
             let gear_str = format_gear_badge(telemetry.car_gear);
             let gw = measure_hud_text(gear_str, font, gear_h, px);
-            let gx = cx - gw * 0.5;
+            let gx = speed_cx - gw * 0.5;
             let glyph_h = if font.is_some() {
                 gear_h
             } else {
@@ -4961,9 +5307,7 @@ fn draw_speedometer_dial(
             };
             canvas.draw_hud_text(gx, gy, gear_str, font, gear_h, px, gear_col, true);
 
-            // Sleek Czech `KM/H` readout pill cleanly to the left of the dial (no overlap).
-            let vw = canvas.width as f32;
-            let vh = canvas.height as f32;
+            // Sleek Czech `KM/H` or `MPH` readout pill cleanly to the left of the dial (no overlap).
             let pill_w = (84.0 * sc).min((vw * 0.26).max(12.0)).max(8.0);
             let pill_h = (20.0 * sc).min((vh * 0.14).max(6.0)).max(4.0);
             let gap = (8.0 * sc).max(2.0);
@@ -4987,10 +5331,7 @@ fn draw_speedometer_dial(
                 COL_BRASS_OUTER,
             );
 
-            let kmh_val = sanitize_non_negative(telemetry.speed_kmh)
-                .round()
-                .clamp(0.0, 999.0) as u32;
-            let speed_str = format!("{kmh_val} KM/H");
+            let speed_str = format_speed_readout(telemetry.speed_kmh, telemetry.speedometer_mph);
             let line_h = (11.5 * sc).max(8.5);
             let sw = measure_hud_text(&speed_str, font, line_h, px);
             let sx = pill_x + (pill_w - sw) * 0.5;
@@ -5822,6 +6163,52 @@ fn police_alert_geometry(
     })
 }
 
+/// Exact police alert icon sub-rect from `maps/0textura.tga`
+/// (`G_IndicatorsClass::DrawAll` `INDF_SYMBOL`, `g_indicators.cpp:2138-2258` and
+/// `C_shvestky.cpp:715-745`):
+/// - Speeding / Ticket (`symbol 1`): `u = 48/256..206/256`, `v = 149/256..219/256`
+///   (`128×256` retail: `[24, 149, 79, 70]`).
+/// - Wanted / Arrest / Handcuffs (`symbol 2`): `u = 0..234/256`, `v = 0..59/256`
+///   (`128×256` retail: `[0, 0, 117, 59]`).
+/// - Shootout / Gun (`symbol 3`): `u = 0..128/256`, `v = 61/256..132/256`
+///   (`128×256` retail: `[0, 61, 64, 71]`).
+///
+/// Smaller placeholder textures fall back to the full texture.
+fn police_icon_src_rect(
+    police_tex: &lhr_assets::Texture,
+    alert: PoliceAlertKind,
+    police_tier: u8,
+) -> [u32; 4] {
+    if police_tex.width < 128 || police_tex.height < 256 {
+        return [0, 0, police_tex.width, police_tex.height];
+    }
+    let (u0, v0, u1, v1) = if police_tier >= 3 {
+        // Symbol 3: Colt 1911 pistol (Shootout / Kill)
+        (0.0_f32, 61.0 / 256.0, 128.0 / 256.0, 132.0 / 256.0)
+    } else if police_tier == 2 || alert == PoliceAlertKind::Wanted {
+        // Symbol 2: Handcuffs (Wanted / Arrest)
+        (0.0_f32, 0.0_f32, 234.0 / 256.0, 59.0 / 256.0)
+    } else {
+        // Symbol 1: Citation ticket pad (Speeding / Fine)
+        (48.0 / 256.0, 149.0 / 256.0, 206.0 / 256.0, 219.0 / 256.0)
+    };
+    let w = police_tex.width as f32;
+    let h = police_tex.height as f32;
+    let sx = (u0 * w).round() as u32;
+    let sy = (v0 * h).round() as u32;
+    let ex = (u1 * w).round() as u32;
+    let ey = (v1 * h).round() as u32;
+    let sw = ex
+        .saturating_sub(sx)
+        .max(1)
+        .min(police_tex.width.saturating_sub(sx));
+    let sh = ey
+        .saturating_sub(sy)
+        .max(1)
+        .min(police_tex.height.saturating_sub(sy));
+    [sx, sy, sw, sh]
+}
+
 fn draw_police_alert_badge(
     canvas: &mut Canvas<'_>,
     layout: &HudLayout,
@@ -5878,19 +6265,26 @@ fn draw_police_alert_badge(
     }
 
     // Authentic PC Mafia 1 police badge icon (`maps/0textura.tga`, ITC_ALPHA)
-    // when loaded, flanked alongside the header text.
+    // sliced to the active pursuit symbol (Ticket / Handcuffs / Gun).
     if let Some(police_tex) = assets.and_then(|a| a.police_icons.as_ref()) {
-        let max_s = (26.0 * sc).max(1.0);
-        let icon_s = (geom.h - 6.0 * sc).clamp(max_s.min(8.0), max_s).round() as i32;
-        let icon_x = (geom.x - icon_s as f32 - 4.0 * sc).max(2.0).round() as i32;
-        let icon_y = (geom.y + (geom.h - icon_s as f32) * 0.5).round() as i32;
+        let src_rect = police_icon_src_rect(police_tex, geom.kind, telemetry.police_tier);
+        let max_h = (26.0 * sc).max(1.0);
+        let icon_h = (geom.h - 4.0 * sc).clamp(max_h.min(8.0), max_h);
+        let aspect = (src_rect[2] as f32 / src_rect[3].max(1) as f32).clamp(0.5, 2.2);
+        let radar_right = layout.radar_cx + layout.radar_outer_r;
+        let max_w = (geom.x - radar_right - 8.0 * sc).max(icon_h).min(54.0 * sc);
+        let icon_w = (icon_h * aspect).clamp(1.0, max_w.max(1.0));
+        let icon_w_i = icon_w.round().max(1.0) as i32;
+        let icon_h_i = icon_h.round().max(1.0) as i32;
+        let icon_x = (geom.x - icon_w - 4.0 * sc).max(2.0).round() as i32;
+        let icon_y = (geom.y + (geom.h - icon_h) * 0.5).round() as i32;
         blit_texture_region(
             canvas.rgba,
             canvas.width as u32,
             canvas.height as u32,
             police_tex,
-            [0, 0, police_tex.width, police_tex.height],
-            [icon_x, icon_y, icon_s, icon_s],
+            src_rect,
+            [icon_x, icon_y, icon_w_i, icon_h_i],
             false,
             0.96,
         );
@@ -6607,11 +7001,7 @@ fn draw_weapon_card(
         );
         canvas.fill_rect(px, py, plate_w, plate_h, [18, 13, 10, 188]);
 
-        let ammo_src = if int_hud.width >= 256 && int_hud.height >= 256 {
-            [0, 1, 252, 23]
-        } else {
-            [0, 0, int_hud.width, int_hud.height]
-        };
+        let ammo_src = int_hud_ammo_src_rect(int_hud);
         blit_texture_region(
             canvas.rgba,
             canvas.width as u32,
@@ -7046,8 +7436,12 @@ fn car_condition_color(norm: f32) -> [u8; 4] {
 }
 
 /// Host rasterization of the two INDF_CAR_DAMAGE strips in
-/// IndicatorsState::draw_all. Clip only the destination and the atlas crop.
+/// IndicatorsState::draw_all. Uses uniform scaling so 16:9 and ultrawide
+/// viewports preserve the authentic 63:23 bar aspect ratio without stretching.
 fn draw_car_damage_bar(canvas: &mut Canvas<'_>, damage: f32, assets: Option<&MafiaHudAssets>) {
+    if canvas.width <= 0 || canvas.height <= 0 {
+        return;
+    }
     let w = canvas.width as f32;
     let h = canvas.height as f32;
     let screens = if w > h * 3.0 {
@@ -7057,12 +7451,13 @@ fn draw_car_damage_bar(canvas: &mut Canvas<'_>, damage: f32, assets: Option<&Maf
     } else {
         1.0
     };
-    let sx = w / (800.0 * screens);
-    let sy = h / 600.0;
-    let x = (w * 0.5 - sx * 32.0).round();
-    let y = (h - sy * 32.0).round();
-    let width = (sx * 63.0).round().max(1.0);
-    let height = (sy * 23.0).round().max(1.0);
+    let scale = (w / (800.0 * screens)).min(h / 600.0);
+    let width = (scale * 63.0).round().max(1.0);
+    let height = (scale * 23.0).round().max(1.0);
+    let x = (w * 0.5 - scale * 32.0)
+        .round()
+        .clamp(0.0, (w - width).max(0.0));
+    let y = (h - scale * 32.0).round().clamp(0.0, (h - height).max(0.0));
     let fill = crate::indicators::car_damage_bar_fraction(damage).clamp(0.0, 1.0);
     if let Some(atlas) = assets
         .and_then(|assets| assets.int_hud.as_ref())
@@ -7097,7 +7492,7 @@ fn draw_car_damage_bar(canvas: &mut Canvas<'_>, damage: f32, assets: Option<&Maf
     } else {
         canvas.fill_rect(x, y, width, height, COL_PANEL_RECESS);
         canvas.fill_rect(x, y, width * fill, height, COL_CRIMSON_BRIGHT);
-        canvas.stroke_rect(x, y, width, height, sy.max(1.0), COL_BRASS_OUTER);
+        canvas.stroke_rect(x, y, width, height, scale.max(1.0), COL_BRASS_OUTER);
     }
 }
 
@@ -13888,6 +14283,9 @@ mod tests {
             int_hud: Some(make_solid_texture(16, 16, [180, 150, 90, 255])),
             tachometer_day: Some(make_solid_texture(32, 32, [214, 198, 164, 255])),
             tachometer_night: Some(make_solid_texture(32, 32, [34, 78, 56, 255])),
+            tachometer_day_mph: None,
+            tachometer_night_mph: None,
+            fuel_warning: None,
             icons_day: None,
             icons_night: None,
             numbers: None,
@@ -16816,5 +17214,416 @@ mod tests {
         let cx_off = (w / 2) + 35;
         let cy_off = cy - 35;
         assert_eq!(pixel(cx_off, cy_off), [220, 220, 220, 255]);
+    }
+
+    #[test]
+    fn m56a_retail_64x256_1int_slices_health_and_weapon_without_full_height_stretch() {
+        // Verify exact UV-derived sub-rects on retail 64x256, synthetic 256x256, and small placeholder.
+        let sentinel = [10, 240, 245, 255]; // Bright cyan outside valid health/ammo sub-rects.
+        let mut retail = make_solid_texture(64, 256, sentinel);
+        // Ammo plate: [0, 1, 63, 23] -> warm bronze.
+        for y in 1..24 {
+            for x in 0..63 {
+                let idx = (y * 64 + x) * 4;
+                retail.rgba[idx..idx + 4].copy_from_slice(&[192, 138, 62, 255]);
+            }
+        }
+        // Tommy health plate: [0, 73, 51, 23] -> olive-gold.
+        for y in 73..96 {
+            for x in 0..51 {
+                let idx = (y * 64 + x) * 4;
+                retail.rgba[idx..idx + 4].copy_from_slice(&[132, 168, 86, 255]);
+            }
+        }
+
+        let health_rect = int_hud_health_src_rect(&retail);
+        let ammo_rect = int_hud_ammo_src_rect(&retail);
+        assert_eq!(health_rect, [0, 73, 51, 23]);
+        assert_eq!(ammo_rect, [0, 1, 63, 23]);
+        assert_ne!(
+            health_rect[3], 256,
+            "health slice must NOT stretch full 256 height"
+        );
+        assert_ne!(
+            ammo_rect[3], 256,
+            "ammo slice must NOT stretch full 256 height"
+        );
+
+        let synth_256 = make_solid_texture(256, 256, [120, 120, 120, 255]);
+        assert_eq!(int_hud_health_src_rect(&synth_256), [0, 73, 204, 23]);
+        assert_eq!(int_hud_ammo_src_rect(&synth_256), [0, 1, 252, 23]);
+
+        let tiny = make_solid_texture(16, 16, [120, 120, 120, 255]);
+        assert_eq!(int_hud_health_src_rect(&tiny), [0, 0, 16, 16]);
+        assert_eq!(int_hud_ammo_src_rect(&tiny), [0, 0, 16, 16]);
+
+        let mut assets = synthetic_hud_assets();
+        assets.int_hud = Some(retail);
+        let mut hud = sample_telemetry(false);
+        hud.health = 80;
+        hud.weapon_label = Some("COLT 1911".into());
+        hud.weapon_ammo = Some((7, 21));
+        hud.weapon_holstered = false;
+
+        let (w, h) = (1280u32, 720u32);
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8_with_assets(&mut rgba, w, h, &hud, Some(&assets));
+
+        let mut sentinel_leaks = 0usize;
+        let mut health_plate_px = 0usize;
+        let mut ammo_plate_px = 0usize;
+        for py in (h - 120)..(h - 12) {
+            for px in 16..245 {
+                let idx = ((py as usize) * (w as usize) + (px as usize)) * 4;
+                let [r, g, b, a] = [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]];
+                if a > 120 && r < 40 && g > 200 && b > 200 {
+                    sentinel_leaks += 1;
+                }
+                if py >= h - 60 && a > 200 && g > 140 && r > 100 && b < 110 {
+                    health_plate_px += 1;
+                }
+                if py < h - 60 && a > 200 && r > 160 && g > 110 && b < 90 {
+                    ammo_plate_px += 1;
+                }
+            }
+        }
+        assert_eq!(
+            sentinel_leaks, 0,
+            "retail 64x256 1int.tga must not bleed pixels outside health/ammo sub-rects"
+        );
+        assert!(
+            health_plate_px >= 400,
+            "expected olive-gold Tommy health plate pixels, got {health_plate_px}"
+        );
+        assert!(
+            ammo_plate_px >= 400,
+            "expected bronze ammo plate pixels, got {ammo_plate_px}"
+        );
+    }
+
+    #[test]
+    fn m56a_0textura_police_icons_slice_ticket_handcuffs_and_gun_per_tier() {
+        let sentinel = [20, 245, 30, 255]; // Bright green outside the 3 icon rects.
+        let mut tex = make_solid_texture(128, 256, sentinel);
+        // Symbol 2 (Handcuffs / Wanted): [0, 0, 117, 59] -> cyan-silver.
+        for y in 0..59 {
+            for x in 0..117 {
+                let idx = (y * 128 + x) * 4;
+                tex.rgba[idx..idx + 4].copy_from_slice(&[120, 220, 245, 255]);
+            }
+        }
+        // Symbol 3 (Gun / Shootout): [0, 61, 64, 71] -> orange-copper.
+        for y in 61..132 {
+            for x in 0..64 {
+                let idx = (y * 128 + x) * 4;
+                tex.rgba[idx..idx + 4].copy_from_slice(&[240, 120, 30, 255]);
+            }
+        }
+        // Symbol 1 (Ticket / Speeding): [24, 149, 79, 70] -> yellow-gold.
+        for y in 149..219 {
+            for x in 24..103 {
+                let idx = (y * 128 + x) * 4;
+                tex.rgba[idx..idx + 4].copy_from_slice(&[240, 210, 40, 255]);
+            }
+        }
+
+        assert_eq!(
+            police_icon_src_rect(&tex, PoliceAlertKind::Speeding, 1),
+            [24, 149, 79, 70]
+        );
+        assert_eq!(
+            police_icon_src_rect(&tex, PoliceAlertKind::Wanted, 2),
+            [0, 0, 117, 59]
+        );
+        assert_eq!(
+            police_icon_src_rect(&tex, PoliceAlertKind::Wanted, 3),
+            [0, 61, 64, 71]
+        );
+        let small = make_solid_texture(16, 16, [255, 255, 255, 255]);
+        assert_eq!(
+            police_icon_src_rect(&small, PoliceAlertKind::Wanted, 2),
+            [0, 0, 16, 16]
+        );
+
+        let mut assets = synthetic_hud_assets();
+        assets.police_icons = Some(tex);
+        let (w, h) = (1280u32, 720u32);
+        let layout = HudLayout::for_viewport(w, h);
+
+        let render_tier = |alert: PoliceAlertKind, tier: u8| {
+            let mut tel = sample_telemetry(true);
+            tel.police_alert = alert;
+            tel.police_tier = tier;
+            tel.police_progress = 0.6;
+            let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+            let mut canvas = Canvas {
+                rgba: &mut rgba,
+                width: w as i32,
+                height: h as i32,
+            };
+            draw_police_alert_badge(&mut canvas, &layout, &tel, Some(&assets));
+            rgba
+        };
+
+        let ticket_buf = render_tier(PoliceAlertKind::Speeding, 1);
+        let cuffs_buf = render_tier(PoliceAlertKind::Wanted, 2);
+        let gun_buf = render_tier(PoliceAlertKind::Wanted, 3);
+
+        for (label, buf) in [
+            ("ticket", &ticket_buf),
+            ("cuffs", &cuffs_buf),
+            ("gun", &gun_buf),
+        ] {
+            let green_leaks = buf
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[3] > 120 && p[1] > 210 && p[0] < 60 && p[2] < 60)
+                .count();
+            assert_eq!(
+                green_leaks, 0,
+                "0textura.tga {label} icon leaked pixels from outside its sub-rect"
+            );
+        }
+
+        // Verify each tier rendered its own unique icon color in the top-center icon area.
+        let count_matching = |buf: &[u8], pred: fn(&[u8; 4]) -> bool| -> usize {
+            buf.as_chunks::<4>().0.iter().filter(|p| pred(p)).count()
+        };
+        assert!(
+            count_matching(&ticket_buf, |p| p[3] > 200
+                && p[0] > 210
+                && p[1] > 180
+                && p[2] < 70)
+                > 150,
+            "Speeding tier must render yellow ticket icon"
+        );
+        assert!(
+            count_matching(&cuffs_buf, |p| p[3] > 200
+                && p[0] < 150
+                && p[1] > 190
+                && p[2] > 210)
+                > 250,
+            "Wanted tier must render cyan handcuffs icon"
+        );
+        assert!(
+            count_matching(&gun_buf, |p| p[3] > 200
+                && p[0] > 210
+                && p[1] > 90
+                && p[1] < 150
+                && p[2] < 60)
+                > 150,
+            "Shootout tier must render orange gun icon"
+        );
+    }
+
+    #[test]
+    fn m56a_speedometer_mph_textures_analog_rpm_fuel_low_fuel_and_limiter_lamp() {
+        let make_dial_atlas = |face_rgb: [u8; 3]| {
+            let mut tex = lhr_assets::Texture {
+                width: 256,
+                height: 256,
+                rgba: [0, 0, 0, 0].repeat(256 * 256),
+            };
+            for y in 2..162 {
+                for x in 95..255 {
+                    let i = (y * 256 + x) * 4;
+                    tex.rgba[i..i + 4].copy_from_slice(&[face_rgb[0], face_rgb[1], face_rgb[2], 0]);
+                }
+            }
+            tex
+        };
+
+        let mut assets = MafiaHudAssets {
+            tachometer_day: Some(make_dial_atlas([205, 195, 175])),
+            tachometer_night: Some(make_dial_atlas([40, 75, 55])),
+            tachometer_day_mph: Some(make_dial_atlas([165, 185, 225])),
+            tachometer_night_mph: Some(make_dial_atlas([55, 65, 120])),
+            fuel_warning: Some(make_solid_texture(16, 16, [245, 20, 180, 0])),
+            ..Default::default()
+        };
+
+        // 1. Texture selection respects speedometer_mph + night mode with clean fallback.
+        let (_, is_mph_day) = select_speedometer_dial(Some(&assets), false, true).unwrap();
+        let (_, is_mph_night) = select_speedometer_dial(Some(&assets), true, true).unwrap();
+        let (_, is_kmh_day) = select_speedometer_dial(Some(&assets), false, false).unwrap();
+        assert!(is_mph_day && is_mph_night && !is_kmh_day);
+
+        let (w, h) = (1280u32, 720u32);
+        let layout = HudLayout::for_viewport(w, h);
+
+        // 2. MPH dial face & 80 MPH (128.75 km/h) needle sweeps straight up to noon!
+        let mut tel_mph = sample_telemetry(true);
+        tel_mph.speedometer_mph = true;
+        tel_mph.is_night_mission = false;
+        tel_mph.speed_kmh = 80.0 / 0.621_371_2; // 80 MPH -> noon on 0..160 MPH dial
+        tel_mph.car_rpm_norm = 0.10;
+        tel_mph.car_fuel = 0.90;
+        tel_mph.speed_limiter_on = false;
+
+        let mut tel_kmh = tel_mph.clone();
+        tel_kmh.speedometer_mph = false;
+
+        let render = |tel: &LiveHudTelemetry, a: &MafiaHudAssets| {
+            let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+            let mut canvas = Canvas {
+                rgba: &mut rgba,
+                width: w as i32,
+                height: h as i32,
+            };
+            draw_speedometer_dial(&mut canvas, &layout, tel, Some(a));
+            rgba
+        };
+
+        let buf_mph = render(&tel_mph, &assets);
+        let buf_kmh = render(&tel_kmh, &assets);
+        assert_ne!(buf_mph, buf_kmh);
+
+        // Noon pixel above speedo center must hit the day needle color on 2intmph.tga at 80 MPH!
+        let noon_idx = ((layout.speedo_cy.round() as usize - 40) * (w as usize)
+            + layout.speedo_cx.round() as usize)
+            * 4;
+        assert_eq!(&buf_mph[noon_idx..noon_idx + 4], &[116, 19, 13, 255]);
+
+        // MPH dial background pixel uses blue-tinted 2intmph.tga instead of cream 2int.tga.
+        let face_idx = ((layout.speedo_cy.round() as usize - 16) * (w as usize)
+            + (layout.speedo_cx.round() as usize + 20))
+            * 4;
+        assert!(
+            buf_mph[face_idx + 2] > buf_kmh[face_idx + 2] + 30,
+            "expected 2intmph.tga blue-tinted face vs 2int.tga cream face"
+        );
+
+        // 3. RPM needle responds to car_rpm_norm inside the docked RPM sub-dial.
+        let mut tel_high_rpm = tel_mph.clone();
+        tel_high_rpm.car_rpm_norm = 0.90;
+        let buf_high_rpm = render(&tel_high_rpm, &assets);
+        assert_ne!(
+            buf_mph, buf_high_rpm,
+            "RPM sub-dial needle must move with car_rpm_norm"
+        );
+
+        // 4. Fuel needle responds to car_fuel, and low-fuel <= 0.15 lights `2intbenal.tga`.
+        let mut tel_low_fuel = tel_mph.clone();
+        tel_low_fuel.car_fuel = 0.10;
+        let buf_low_fuel = render(&tel_low_fuel, &assets);
+        let warn_px_high = buf_mph
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] > 200 && p[0] > 210 && p[1] < 50 && p[2] > 150)
+            .count();
+        let warn_px_low = buf_low_fuel
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] > 200 && p[0] > 210 && p[1] < 50 && p[2] > 150)
+            .count();
+        assert_eq!(warn_px_high, 0, "low-fuel lamp must stay off at 90% fuel");
+        assert!(
+            warn_px_low >= 25,
+            "low-fuel 2intbenal.tga lamp must illuminate at 10% fuel (got {warn_px_low} px)"
+        );
+
+        // Fallback glowing red low-fuel lamp when 2intbenal.tga is absent.
+        assets.fuel_warning = None;
+        let buf_low_fuel_fallback = render(&tel_low_fuel, &assets);
+        assert_ne!(
+            buf_mph, buf_low_fuel_fallback,
+            "fallback low-fuel warning lamp must still render when 2intbenal.tga is absent"
+        );
+
+        // 5. Speed-limiter diamond lamp appears above-right of dial only when speed_limiter_on.
+        let mut tel_limiter = tel_mph.clone();
+        tel_limiter.speed_limiter_on = true;
+        let buf_limiter = render(&tel_limiter, &assets);
+        let lim_y0 = (layout.speedo_cy - layout.speedo_outer_r - 40.0).max(0.0) as u32;
+        let lim_y1 = (layout.speedo_cy - layout.speedo_outer_r).max(0.0) as u32;
+        let lim_x0 = (layout.speedo_cx + layout.speedo_outer_r * 0.25) as u32;
+        let lim_x1 = (layout.speedo_cx + layout.speedo_outer_r).min(w as f32) as u32;
+        assert_eq!(
+            count_nonzero_alpha(&buf_mph, w, lim_x0, lim_y0, lim_x1, lim_y1),
+            0,
+            "speed-limiter lamp area should be empty when limiter is off"
+        );
+        assert!(
+            count_nonzero_alpha(&buf_limiter, w, lim_x0, lim_y0, lim_x1, lim_y1) >= 200,
+            "speed-limiter lamp must render above-right of speedometer when enabled"
+        );
+
+        // 6. Zero panics across degenerate, tiny, 4:3, 16:9, 21:9, and 4K viewports.
+        for (vw, vh) in [
+            (0u32, 0u32),
+            (1, 1),
+            (32, 24),
+            (64, 64),
+            (320, 200),
+            (640, 480),
+            (800, 600),
+            (1280, 720),
+            (1920, 1080),
+            (2560, 1080),
+            (3840, 2160),
+        ] {
+            let mut buf = vec![0u8; (vw as usize) * (vh as usize) * 4];
+            composite_hud_rgba8_with_assets(&mut buf, vw, vh, &tel_limiter, Some(&assets));
+        }
+    }
+
+    #[test]
+    fn m56a_car_damage_bar_preserves_aspect_on_16_9_and_hud_layout_scales_uniformly() {
+        // 1. draw_car_damage_bar preserves authentic ~63:23 (~2.74) aspect ratio on 16:9
+        //    instead of stretching horizontally by 1.33x (~3.65).
+        let expected_aspect = 63.0_f32 / 23.0_f32;
+        for (w, h) in [(800u32, 600u32), (1280, 720), (1920, 1080)] {
+            let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+            let mut canvas = Canvas {
+                rgba: &mut rgba,
+                width: w as i32,
+                height: h as i32,
+            };
+            draw_car_damage_bar(&mut canvas, 1.0, None);
+            let mut min_x = w;
+            let mut max_x = 0u32;
+            let mut min_y = h;
+            let mut max_y = 0u32;
+            for y in 0..h {
+                for x in 0..w {
+                    let a = rgba[((y as usize) * (w as usize) + (x as usize)) * 4 + 3];
+                    if a > 0 {
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            assert!(
+                max_x > min_x && max_y > min_y,
+                "{w}x{h}: car damage bar missing"
+            );
+            let rendered_w = (max_x - min_x + 1) as f32;
+            let rendered_h = (max_y - min_y + 1) as f32;
+            let aspect = rendered_w / rendered_h;
+            assert!(
+                (aspect - expected_aspect).abs() < 0.25,
+                "{w}x{h}: car damage bar aspect {aspect:.2} drifted from uniform {expected_aspect:.2}"
+            );
+            let center_x = (min_x as f32 + max_x as f32) * 0.5;
+            assert!(
+                (center_x - w as f32 * 0.5).abs() <= 4.0,
+                "{w}x{h}: car damage bar center {center_x} should be anchored near horizontal center"
+            );
+        }
+
+        // 2. HudLayout::for_viewport scales uniformly below 640x360 and above 1280x720.
+        assert!((HudLayout::for_viewport(320, 200).scale - 0.50).abs() < 1e-4);
+        assert!((HudLayout::for_viewport(480, 270).scale - 0.75).abs() < 1e-4);
+        assert!((HudLayout::for_viewport(640, 360).scale - 1.0).abs() < 1e-4);
+        assert!((HudLayout::for_viewport(800, 600).scale - 1.0).abs() < 1e-4);
+        assert!((HudLayout::for_viewport(1024, 768).scale - 1.0).abs() < 1e-4);
+        assert!((HudLayout::for_viewport(1280, 720).scale - 1.0).abs() < 1e-4);
+        assert!((HudLayout::for_viewport(1920, 1080).scale - 1.5).abs() < 1e-4);
+        assert!((HudLayout::for_viewport(3840, 2160).scale - 3.0).abs() < 1e-4);
     }
 }
