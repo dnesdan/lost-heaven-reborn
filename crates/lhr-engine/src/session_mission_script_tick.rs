@@ -48,8 +48,12 @@ use crate::script_scheduler::{ActorReferenceId, DispatchBudget, FrameReferenceId
 
 #[path = "session_mission_script_tick/differences.rs"]
 pub(super) mod differences;
+#[path = "session_mission_script_tick/m59_effects.rs"]
+pub(crate) mod m59_effects;
 #[path = "session_mission_script_tick/presentation.rs"]
 pub(super) mod presentation;
+
+pub use m59_effects::{ScriptCarEscapeOrder, ScriptWeatherOverride, TacticalMoveOrder};
 
 /// Native Mafia frame-step clamp matching `C_game::Tick` (`1..=83` ms).
 const SCRIPT_TICK_MIN_MS: u32 = 1;
@@ -173,7 +177,7 @@ impl DetectorWaitForUseEntry {
 pub use crate::original_program::ScriptSoundFade as SoundFadeRecord;
 
 /// Persistent host tracking for live in-gameplay mission script execution.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct MissionScriptTickState {
     /// Whether the first-tick bootstrap pass has completed for this session.
     pub bootstrapped: bool,
@@ -254,6 +258,47 @@ pub struct MissionScriptTickState {
     pub external_recorder: bool,
     /// Host-maintained flag polled by `RECWAITFOREND` (`46`) while a cutscene is playing.
     pub cutscene_playing_flag: bool,
+    /// Per-frame lightmap levels set by `SETLMLEVEL` (`31`), keyed by frame identity.
+    pub frame_lm_levels: std::collections::BTreeMap<u32, i32>,
+    /// Frames whose static/dynamic collisions were disabled via `DISABLECOLLS` (`104`).
+    pub disabled_coll_frames: std::collections::BTreeSet<u32>,
+    /// Model filename overrides recorded by `HUMAN_CHANGEMODEL` (`128`), keyed by actor identity.
+    pub human_model_overrides: std::collections::BTreeMap<u32, String>,
+    /// Actors killed directly by `HUMAN_DEATH` (`131`).
+    pub script_killed_actors: Vec<ActorReferenceId>,
+    /// Linear car velocities (m/s) set by `CAR_SETSPEED` (`148`), keyed by car identity.
+    pub script_car_speeds: std::collections::BTreeMap<u32, f32>,
+    /// Shootable fuel-tank hit counts `(hits_left, initial_count)` from `SETTANKHITCOUNT` (`191`).
+    pub car_tank_hit_counts: std::collections::BTreeMap<u32, (i32, i32)>,
+    /// Frames hidden/retired by `DESTROY_PHYSICALOBJECT` (`206`).
+    pub destroyed_physical_frames: std::collections::BTreeSet<u32>,
+    /// Car-damage HUD visibility latch controlled by `CARDAMAGEVISIBLE` (`235`).
+    pub car_damage_visible: bool,
+    /// Live AI squad coordinator backed by [`crate::ai_groups_follow::AiGroups`].
+    pub ai_groups_state: crate::ai_groups_follow::AiGroups,
+    /// Active fleeing-car escape orders registered by `ENEMY_CAR_ESCAPE` (`0x100d`).
+    pub active_car_escapes: Vec<ScriptCarEscapeOrder>,
+    /// Recorded AI state transitions `(state, substate, time_bits)` from `ENTITY_SETSTATE` (`0x1025`).
+    pub entity_ai_states: std::collections::BTreeMap<u32, (u32, u32, u32)>,
+    /// Web-path checkpoint node IDs blocked by `ENTITY_BLOCK_CHECKPOINT` (`0x1030`).
+    pub blocked_web_nodes: std::collections::BTreeSet<u16>,
+    /// Live weather override state driven by `WEATHER_RESET` (`207`) and `WEATHER_SETPARAM` (`208`).
+    pub script_weather: ScriptWeatherOverride,
+    /// Cars currently marked invulnerable via `CAR_UNBREAKABLE` (`348`), keyed by car identity.
+    pub unbreakable_cars: std::collections::BTreeSet<u32>,
+    /// Active tactical entity movement orders (`ENEMY_ENTER_DOOR`, `ENEMY_MOVE_TO_FRAME`,
+    /// `ENEMY_ACTION_RUNCLOSERTO`, `ENEMY_ACTION_STEPAWAY`, `ENEMY_ACTION_STRAFE`, `ENEMY_ACTION_JUMP`).
+    pub tactical_orders: Vec<(ActorReferenceId, TacticalMoveOrder)>,
+    /// Resolved localized Czech/UTF-8 console toast strings staged by `CONSOLE_ADDTEXT` (`217`).
+    pub pending_console_toasts: std::collections::VecDeque<String>,
+    /// Pending `CONSOLE_ADDTEXT` (`217`) IDs for deferred `text_db` lookup.
+    pub pending_console_toast_ids: std::collections::VecDeque<u32>,
+    /// Currently displayed pre-resolved console toast `(optional_id, text, remaining_ms)`.
+    pub active_console_toast: Option<(Option<u32>, String, u32)>,
+    /// Currently displayed `CONSOLE_ADDTEXT` ID timer `(text_id, remaining_ms)`.
+    pub active_console_toast_id: Option<(u32, u32)>,
+    /// Deferred world/arena mutations queued during VM dispatch and drained immediately after.
+    pub(crate) pending_m59: m59_effects::PendingM59WorldEffects,
 }
 
 impl MissionScriptTickState {
@@ -287,6 +332,80 @@ impl MissionScriptTickState {
     /// Consume any pending video playback request staged by `PLAY_AVI_INTRO` (`357`).
     pub fn take_pending_play_video(&mut self) -> Option<String> {
         self.pending_play_video.take()
+    }
+
+    /// Merge M59 state produced while `GameInitStart` executed against
+    /// `session.gameplay_tick.mission_scripts` into the live tick `state`.
+    pub(super) fn absorb_global_init_m59(&mut self, source: &mut Self) {
+        self.frame_lm_levels
+            .extend(std::mem::take(&mut source.frame_lm_levels));
+        self.disabled_coll_frames
+            .extend(std::mem::take(&mut source.disabled_coll_frames));
+        self.human_model_overrides
+            .extend(std::mem::take(&mut source.human_model_overrides));
+        for actor in std::mem::take(&mut source.script_killed_actors) {
+            if !self.script_killed_actors.contains(&actor) {
+                push_capped(&mut self.script_killed_actors, actor);
+            }
+        }
+        self.script_car_speeds
+            .extend(std::mem::take(&mut source.script_car_speeds));
+        self.car_tank_hit_counts
+            .extend(std::mem::take(&mut source.car_tank_hit_counts));
+        self.destroyed_physical_frames
+            .extend(std::mem::take(&mut source.destroyed_physical_frames));
+        if source.car_damage_visible {
+            self.car_damage_visible = true;
+            source.car_damage_visible = false;
+        }
+        if !source.ai_groups_state.groups.is_empty() {
+            for group in std::mem::take(&mut source.ai_groups_state.groups) {
+                if self.ai_groups_state.get_group(group.id as u32).is_none() {
+                    self.ai_groups_state.groups.push(group);
+                }
+            }
+            self.ai_groups_state.last_id = self
+                .ai_groups_state
+                .last_id
+                .max(source.ai_groups_state.last_id);
+            self.next_ai_group_id = self.next_ai_group_id.max(source.next_ai_group_id);
+        }
+        for pair in std::mem::take(&mut source.ai_groups) {
+            if !self.ai_groups.contains(&pair) {
+                push_capped(&mut self.ai_groups, pair);
+            }
+        }
+        for escape in std::mem::take(&mut source.active_car_escapes) {
+            push_capped(&mut self.active_car_escapes, escape);
+        }
+        self.entity_ai_states
+            .extend(std::mem::take(&mut source.entity_ai_states));
+        self.blocked_web_nodes
+            .extend(std::mem::take(&mut source.blocked_web_nodes));
+        if source.script_weather.active {
+            self.script_weather = source.script_weather;
+            source.script_weather = ScriptWeatherOverride::default();
+        }
+        self.unbreakable_cars
+            .extend(std::mem::take(&mut source.unbreakable_cars));
+        for order in std::mem::take(&mut source.tactical_orders) {
+            push_capped(&mut self.tactical_orders, order);
+        }
+        for id in std::mem::take(&mut source.console_text_ids) {
+            push_capped(&mut self.console_text_ids, id);
+        }
+        while let Some(toast) = source.pending_console_toasts.pop_front() {
+            self.pending_console_toasts.push_back(toast);
+        }
+        while let Some(id) = source.pending_console_toast_ids.pop_front() {
+            self.pending_console_toast_ids.push_back(id);
+        }
+        if let Some(active) = source.active_console_toast.take() {
+            self.active_console_toast = Some(active);
+        }
+        if let Some(active) = source.active_console_toast_id.take() {
+            self.active_console_toast_id = Some(active);
+        }
     }
 
     /// Record a frontier once per `(actor, kind)` pair. Returns `true` when
@@ -381,9 +500,54 @@ struct ScriptEffectCollectors {
     pending_play_video: Option<String>,
     external_recorder: bool,
     cutscene_playing_flag: bool,
+    frame_lm_levels: std::collections::BTreeMap<u32, i32>,
+    disabled_coll_frames: std::collections::BTreeSet<u32>,
+    human_model_overrides: std::collections::BTreeMap<u32, String>,
+    script_killed_actors: Vec<ActorReferenceId>,
+    script_car_speeds: std::collections::BTreeMap<u32, f32>,
+    car_tank_hit_counts: std::collections::BTreeMap<u32, (i32, i32)>,
+    destroyed_physical_frames: std::collections::BTreeSet<u32>,
+    car_damage_visible: bool,
+    ai_groups_state: crate::ai_groups_follow::AiGroups,
+    active_car_escapes: Vec<ScriptCarEscapeOrder>,
+    entity_ai_states: std::collections::BTreeMap<u32, (u32, u32, u32)>,
+    blocked_web_nodes: std::collections::BTreeSet<u16>,
+    script_weather: ScriptWeatherOverride,
+    unbreakable_cars: std::collections::BTreeSet<u32>,
+    tactical_orders: Vec<(ActorReferenceId, TacticalMoveOrder)>,
+    pending_console_toast_ids: std::collections::VecDeque<u32>,
+    active_console_toast_id: Option<(u32, u32)>,
+    pending_m59: m59_effects::PendingM59WorldEffects,
 }
 
 impl ScriptEffectCollectors {
+    fn m59_refs(&mut self) -> m59_effects::M59StateRefs<'_> {
+        m59_effects::M59StateRefs {
+            frame_lm_levels: &mut self.frame_lm_levels,
+            disabled_coll_frames: &mut self.disabled_coll_frames,
+            human_model_overrides: &mut self.human_model_overrides,
+            script_killed_actors: &mut self.script_killed_actors,
+            script_car_speeds: &mut self.script_car_speeds,
+            car_tank_hit_counts: &mut self.car_tank_hit_counts,
+            destroyed_physical_frames: &mut self.destroyed_physical_frames,
+            car_damage_visible: &mut self.car_damage_visible,
+            next_ai_group_id: &mut self.next_ai_group_id,
+            ai_groups: &mut self.ai_groups,
+            ai_groups_state: &mut self.ai_groups_state,
+            active_car_escapes: &mut self.active_car_escapes,
+            entity_ai_states: &mut self.entity_ai_states,
+            blocked_web_nodes: &mut self.blocked_web_nodes,
+            script_weather: &mut self.script_weather,
+            unbreakable_cars: &mut self.unbreakable_cars,
+            tactical_orders: &mut self.tactical_orders,
+            staged_speech_ids: &mut self.staged_speech_ids,
+            console_text_ids: &mut self.console_text_ids,
+            pending_console_toast_ids: &mut self.pending_console_toast_ids,
+            active_console_toast_id: &mut self.active_console_toast_id,
+            pending: &mut self.pending_m59,
+        }
+    }
+
     fn take_from(state: &mut MissionScriptTickState) -> Self {
         Self {
             session_calls: std::mem::take(&mut state.session_calls),
@@ -413,6 +577,24 @@ impl ScriptEffectCollectors {
             pending_play_video: state.pending_play_video.take(),
             external_recorder: state.external_recorder,
             cutscene_playing_flag: state.cutscene_playing_flag,
+            frame_lm_levels: std::mem::take(&mut state.frame_lm_levels),
+            disabled_coll_frames: std::mem::take(&mut state.disabled_coll_frames),
+            human_model_overrides: std::mem::take(&mut state.human_model_overrides),
+            script_killed_actors: std::mem::take(&mut state.script_killed_actors),
+            script_car_speeds: std::mem::take(&mut state.script_car_speeds),
+            car_tank_hit_counts: std::mem::take(&mut state.car_tank_hit_counts),
+            destroyed_physical_frames: std::mem::take(&mut state.destroyed_physical_frames),
+            car_damage_visible: state.car_damage_visible,
+            ai_groups_state: std::mem::take(&mut state.ai_groups_state),
+            active_car_escapes: std::mem::take(&mut state.active_car_escapes),
+            entity_ai_states: std::mem::take(&mut state.entity_ai_states),
+            blocked_web_nodes: std::mem::take(&mut state.blocked_web_nodes),
+            script_weather: state.script_weather,
+            unbreakable_cars: std::mem::take(&mut state.unbreakable_cars),
+            tactical_orders: std::mem::take(&mut state.tactical_orders),
+            pending_console_toast_ids: std::mem::take(&mut state.pending_console_toast_ids),
+            active_console_toast_id: state.active_console_toast_id,
+            pending_m59: std::mem::take(&mut state.pending_m59),
         }
     }
 
@@ -440,6 +622,24 @@ impl ScriptEffectCollectors {
         state.pending_cutscene_commands = self.pending_cutscene_commands;
         state.pending_play_video = self.pending_play_video;
         state.cutscene_playing_flag = self.cutscene_playing_flag;
+        state.frame_lm_levels = self.frame_lm_levels;
+        state.disabled_coll_frames = self.disabled_coll_frames;
+        state.human_model_overrides = self.human_model_overrides;
+        state.script_killed_actors = self.script_killed_actors;
+        state.script_car_speeds = self.script_car_speeds;
+        state.car_tank_hit_counts = self.car_tank_hit_counts;
+        state.destroyed_physical_frames = self.destroyed_physical_frames;
+        state.car_damage_visible = self.car_damage_visible;
+        state.ai_groups_state = self.ai_groups_state;
+        state.active_car_escapes = self.active_car_escapes;
+        state.entity_ai_states = self.entity_ai_states;
+        state.blocked_web_nodes = self.blocked_web_nodes;
+        state.script_weather = self.script_weather;
+        state.unbreakable_cars = self.unbreakable_cars;
+        state.tactical_orders = self.tactical_orders;
+        state.pending_console_toast_ids = self.pending_console_toast_ids;
+        state.active_console_toast_id = self.active_console_toast_id;
+        state.pending_m59 = self.pending_m59;
     }
 }
 
@@ -946,7 +1146,7 @@ impl RuntimeBackend for LiveScriptProgramEffects<'_> {
 
     fn effect(
         &mut self,
-        fields: RuntimeView<'_>,
+        mut fields: RuntimeView<'_>,
         effect: RuntimeEffect,
         _published: Option<&ScalarParameter>,
     ) -> Result<(), String> {
@@ -1174,7 +1374,7 @@ impl RuntimeBackend for LiveScriptProgramEffects<'_> {
             WeatherPrepareBuffer(value) => {
                 self.game.set_weather_buffer(value);
             }
-            WeatherReset
+            effect @ (WeatherReset
             | WeatherSetParam { .. }
             | CarUnbreakable { .. }
             | CarRepair { .. }
@@ -1183,7 +1383,42 @@ impl RuntimeBackend for LiveScriptProgramEffects<'_> {
             | EntityRunCloserTo { .. }
             | EntityStepAway { .. }
             | EntityStrafe { .. }
-            | EntityJump { .. } => {}
+            | EntityJump { .. }
+            | SetLmLevel { .. }
+            | DisableColls { .. }
+            | WingmanDelIndicator { .. }
+            | HumanChangeModel { .. }
+            | HumanDeath { .. }
+            | CarSetSpeed { .. }
+            | HumanFromCar { .. }
+            | GetPoliceNumPredators { .. }
+            | SetTankHitCount { .. }
+            | DestroyPhysicalObject { .. }
+            | HumanStopTalk { .. }
+            | CarDamageVisible(_)
+            | GroupDisband { .. }
+            | EntityCarEscape { .. }
+            | EntitySetState { .. }
+            | EntityBlockCheckpoint { .. }
+            | EntityGroupNew { .. }
+            | EntityGroupAdd { .. }
+            | EntityGroupAddCar { .. }
+            | EntityGroupChcipniHajzle { .. }
+            | ConsoleAddText(_)) => {
+                let mut m59 = self.collectors.m59_refs();
+                m59_effects::handle_m59_effect(
+                    &mut fields,
+                    effect,
+                    &mut m59,
+                    &mut self.presentation,
+                    &mut self.vehicles,
+                    self.game,
+                    self.police,
+                    self.ai_police,
+                    &mut self.actions,
+                    self.indicators.as_deref_mut(),
+                )?;
+            }
             FreerideScoreOn(on) => {
                 let hud = self
                     .indicators
@@ -1329,9 +1564,6 @@ impl RuntimeBackend for LiveScriptProgramEffects<'_> {
                     String::from_utf8_lossy(&text[..n]).into_owned(),
                 );
             }
-            ConsoleAddText(id) => {
-                push_capped(&mut self.collectors.console_text_ids, id);
-            }
             ModelStopAnim(frame) => {
                 self.presentation.remove_animation_model(frame)?;
                 push_capped(&mut self.collectors.stopped_model_anims, frame);
@@ -1368,20 +1600,6 @@ impl RuntimeBackend for LiveScriptProgramEffects<'_> {
                     .pending_entity_locks
                     .push((actor, state, substate, lock_mode == 2));
             }
-            EntityGroupNew {
-                actor,
-                float_register,
-            } => {
-                self.collectors.next_ai_group_id =
-                    self.collectors.next_ai_group_id.saturating_add(1).max(1);
-                let group_id = self.collectors.next_ai_group_id;
-                push_capped(&mut self.collectors.ai_groups, (group_id, actor));
-                if let Some(bank) = fields.floats.as_mut() {
-                    if let Some(slot) = bank.get_mut(float_register) {
-                        *slot = group_id as f32;
-                    }
-                }
-            }
             EntityLookTo { actor, target } => {
                 if let Some(existing) = self
                     .collectors
@@ -1395,19 +1613,6 @@ impl RuntimeBackend for LiveScriptProgramEffects<'_> {
                 }
                 if target.is_none() {
                     return Err("unresolved LOOKTO target".into());
-                }
-            }
-            EntityGroupAdd {
-                group_id, member, ..
-            } => {
-                if let Some(member_actor) = member {
-                    if !self
-                        .collectors
-                        .ai_groups
-                        .contains(&(group_id, member_actor))
-                    {
-                        push_capped(&mut self.collectors.ai_groups, (group_id, member_actor));
-                    }
                 }
             }
             EntityMoveToCar {
@@ -1761,6 +1966,7 @@ pub(super) fn tick_mission_script_actors(
     {
         state.pending_play_video = Some(video);
     }
+    state.absorb_global_init_m59(&mut session.gameplay_tick.mission_scripts);
     if session.script_menu.is_open() {
         report.total_isolated_actors = state.frontiers.len();
         report.game_time_ms = session.game_inline.get_game_time();
@@ -2289,6 +2495,7 @@ fn dispatch_actor_segment(
     }
 
     collectors.restore_into(state);
+    session.apply_pending_m59_world_effects(state, report);
     state.compass_target = session.player_statics.navi_frame();
     session.sync_script_player_energy(player_energy);
     report.budget_remaining = remaining_budget;
@@ -2918,6 +3125,10 @@ mod tests {
 
         mod hits {
             include!("session_mission_script_tick/detector_hit_tests.rs");
+        }
+
+        mod m59_tests {
+            include!("session_mission_script_tick/m59_tests.rs");
         }
     }
 

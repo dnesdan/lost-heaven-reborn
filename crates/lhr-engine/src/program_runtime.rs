@@ -314,6 +314,18 @@ impl<'a> RuntimeView<'a> {
             .and_then(InstructionParameter::extended_parameter)
     }
 
+    /// Full decoded model filename for `HUMAN_CHANGEMODEL` (`128`), preserving
+    /// up to all 63 native bytes even when exceeding the compact 48-byte inline
+    /// buffer on [`RuntimeEffect::HumanChangeModel`].
+    pub fn human_change_model_name(&self) -> Option<&'a [u8]> {
+        match self.extended() {
+            Some(ExtendedParameter::HumanChangeModel { name, name_len, .. }) => {
+                Some(&name[..usize::from(*name_len).min(name.len())])
+            }
+            _ => None,
+        }
+    }
+
     fn mission_change(&self) -> Result<(&'a [u8], &'a [u8], f32), String> {
         let p = self
             .parameter
@@ -665,6 +677,10 @@ pub enum ExtendedParameter {
         actor_reg: i32,
         percent: f32,
     },
+    CarSetSpeed {
+        actor_reg: i32,
+        speed_kmh: f32,
+    },
     CreatePhysicalObject {
         frame_reg: i32,
         impulse: i32,
@@ -681,6 +697,11 @@ pub enum ExtendedParameter {
         name_len: u8,
     },
     ModelPlayAnim {
+        register: i32,
+        name: [u8; 64],
+        name_len: u8,
+    },
+    HumanChangeModel {
         register: i32,
         name: [u8; 64],
         name_len: u8,
@@ -737,9 +758,11 @@ fn supports_extended_opcode(opcode: u32) -> bool {
             | 101
             | 111
             | 124
+            | 128
             | 135
             | 138
             | 144
+            | 148
             | 175
             | 181
             | 187
@@ -898,14 +921,21 @@ fn decode_extended_parameter(
             value4: args.float(3)?,
         },
         // mafia-re 2a0d9f5 game/mission/C_program.cpp:1339-1350.
-        (144, 2) => {
+        (144 | 148, 2) => {
             let actor_reg = args.integer(0)?;
-            let percent = args.integer(1)?;
-            let single = percent as f32;
-            crate::native_precision::record_precision(f64::from(single) != f64::from(percent));
-            ExtendedParameter::DoorSetOpenPose {
-                actor_reg,
-                percent: single,
+            let raw = args.integer(1)?;
+            let single = raw as f32;
+            crate::native_precision::record_precision(f64::from(single) != f64::from(raw));
+            if opcode == 144 {
+                ExtendedParameter::DoorSetOpenPose {
+                    actor_reg,
+                    percent: single,
+                }
+            } else {
+                ExtendedParameter::CarSetSpeed {
+                    actor_reg,
+                    speed_kmh: single,
+                }
             }
         }
         (205, 4) => ExtendedParameter::CreatePhysicalObject {
@@ -991,7 +1021,7 @@ fn decode_extended_parameter(
             args.source[start..end].make_ascii_uppercase();
             ExtendedParameter::CarPermissionLetter(args.source[start])
         }
-        (124 | 181, 2) => {
+        (124 | 128 | 181, 2) => {
             let register = args.integer(0)?;
             let Some(bytes) = args.quoted_name(opcode, 1)? else {
                 return Ok(None);
@@ -999,18 +1029,22 @@ fn decode_extended_parameter(
             let mut name = [0u8; 64];
             name[..bytes.len()].copy_from_slice(bytes);
             let name_len = bytes.len() as u8;
-            if opcode == 124 {
-                ExtendedParameter::ModelPlayAnim {
+            match opcode {
+                124 => ExtendedParameter::ModelPlayAnim {
                     register,
                     name,
                     name_len,
-                }
-            } else {
-                ExtendedParameter::StreamCreate {
+                },
+                128 => ExtendedParameter::HumanChangeModel {
                     register,
                     name,
                     name_len,
-                }
+                },
+                _ => ExtendedParameter::StreamCreate {
+                    register,
+                    name,
+                    name_len,
+                },
             }
         }
         (135, 0..=2) => ExtendedParameter::PoliceManagerOn {
@@ -1766,6 +1800,119 @@ pub enum RuntimeEffect {
         actor: Option<ActorReferenceId>,
         mode: i32,
     },
+    /// Lightmap level switch on a lit visual or sector (`SETLMLEVEL` 31,
+    /// `C_program.cpp:3600-3617`).
+    SetLmLevel {
+        frame: FrameReferenceId,
+        level: i32,
+    },
+    /// Disable all collisions bound to a frame (`DISABLECOLLS` 104,
+    /// `C_program.cpp:4675-4687`).
+    DisableColls {
+        frame: FrameReferenceId,
+    },
+    /// Remove a companion wingman HUD indicator (`WINGMAN_DELINDICATOR` 123,
+    /// `C_program.cpp:5072-5097`).
+    WingmanDelIndicator {
+        actor: ActorReferenceId,
+        slot: i32,
+    },
+    /// Swap a human actor's model / disguise (`HUMAN_CHANGEMODEL` 128,
+    /// `C_program.cpp:5164-5172`). Full 63-byte name is also available via
+    /// [`RuntimeView::human_change_model_name`].
+    HumanChangeModel {
+        actor: ActorReferenceId,
+        name: [u8; 48],
+        name_len: u8,
+    },
+    /// Queue a human actor onto the game's deferred death list (`HUMAN_DEATH`
+    /// 131, `C_program.cpp:5187-5195`, `C_game::DeathActorAdd`).
+    HumanDeath {
+        actor: ActorReferenceId,
+    },
+    /// Reset a car's linear speed in m/s (`CAR_SETSPEED` 148,
+    /// `C_program.cpp:6178-6195`; script km/h divided by `3.6`).
+    CarSetSpeed {
+        car: ActorReferenceId,
+        speed_mps_bits: u32,
+    },
+    /// Force a human out of their car at `frame` (`HUMAN_FROMCAR` 170,
+    /// `C_program.cpp:5647-5670`).
+    HumanFromCar {
+        human: ActorReferenceId,
+        frame: FrameReferenceId,
+    },
+    /// Query active police pursuer count (`GET_PM_NUMPREDATORS` 178,
+    /// `C_program.cpp:6212-6227`, `C_shvestky::PocetNasranych`).
+    GetPoliceNumPredators {
+        human: u32,
+        float_register: usize,
+    },
+    /// Set shootable fuel-tank hit count on a car (`SETTANKHITCOUNT` 191,
+    /// `C_program.cpp:5852-5859`).
+    SetTankHitCount {
+        car: ActorReferenceId,
+        count: i32,
+    },
+    /// Remove a temporary dynamic physical object by frame
+    /// (`DESTROY_PHYSICALOBJECT` 206, `C_program.cpp:7480-7497`).
+    DestroyPhysicalObject {
+        frame: FrameReferenceId,
+    },
+    /// Stop active speech/dialogue on a human (`HUMAN_STOPTALK` 224,
+    /// `C_program.cpp:6374-6384`, `C_game::DeathHumanTalk`).
+    HumanStopTalk {
+        actor: ActorReferenceId,
+    },
+    /// Toggle player car-damage HUD bar (`CARDAMAGEVISIBLE` 235,
+    /// `C_program.cpp:6542-6556`).
+    CarDamageVisible(bool),
+    /// Disband an AI squad group (`GROUP_DISBAND` 385,
+    /// `C_program.cpp:8430-8503`).
+    GroupDisband {
+        group_id: u32,
+    },
+    /// Fleeing-driver chase order (`ENEMY_CAR_ESCAPE` 0x100d,
+    /// `jp_ai_entity.cpp:8213-8263, 10213-10259`).
+    EntityCarEscape {
+        actor: ActorReferenceId,
+        car: ActorReferenceId,
+        target: ActorReferenceId,
+        destination: FrameReferenceId,
+        stop: bool,
+        speed_bits: u32,
+        dist_bits: u32,
+        factor_bits: u32,
+    },
+    /// Direct AI state transition (`ENTITY_SETSTATE` 0x1025,
+    /// `jp_ai_entity.cpp:8704-8758, 11148-11155`).
+    EntitySetState {
+        actor: ActorReferenceId,
+        state: u32,
+        substate: u32,
+        time_bits: u32,
+    },
+    /// Block a web-path checkpoint node and incoming connections
+    /// (`ENTITY_BLOCK_CHECKPOINT` 0x1030, `jp_ai_entity.cpp:8940-8952, 11350-11367`).
+    EntityBlockCheckpoint {
+        actor: ActorReferenceId,
+        node_id: u16,
+    },
+    /// Register a car with an AI squad group (`ENEMY_GROUP_ADDCAR` 0x1036,
+    /// `jp_ai_entity.cpp:9055-9076, 11583-11600`).
+    EntityGroupAddCar {
+        actor: ActorReferenceId,
+        group_id: u32,
+        car: ActorReferenceId,
+        factor_bits: u32,
+    },
+    /// Alert an entity and its AI squad group that `target` is attacking
+    /// (`ENEMY_GROUP_CHCIPNI_HAJZLE` 0x1037, `jp_ai_entity.cpp:9077-9090, 11601-11619`).
+    EntityGroupChcipniHajzle {
+        actor: ActorReferenceId,
+        group_id: u32,
+        target: ActorReferenceId,
+    },
 }
 /// Required external allocation boundary, borrowing actual fields at the call.
 /// The runtime itself owns actual Rust allocations and performs release only
@@ -2211,6 +2358,71 @@ pub trait RuntimeBackend {
         Err(RuntimeError::Domain(
             "traffic sector sound owner unavailable",
         ))
+    }
+    /// `CMD_FINDNEARACTOR` (`116`, `C_program.cpp:4895-4924`).
+    fn script_find_near_actor(
+        &mut self,
+        _source: ActorReferenceId,
+        _actor_type: i32,
+        _exclude: Option<ActorReferenceId>,
+    ) -> Result<Option<ActorReferenceId>, RuntimeError> {
+        Ok(None)
+    }
+    /// `CMD_FRM_GETPOS` (`249`, `C_program.cpp:6674-6689`).
+    fn script_frame_local_pos(
+        &mut self,
+        _frame: FrameReferenceId,
+    ) -> Result<[f32; 3], RuntimeError> {
+        Ok([0.0; 3])
+    }
+    /// `CMD_FRM_GETWORLDPOS` (`256`, `C_program.cpp:7324-7334`).
+    fn script_frame_world_pos(
+        &mut self,
+        frame: FrameReferenceId,
+    ) -> Result<[f32; 3], RuntimeError> {
+        match self.lookup_world() {
+            Ok(world) => match world.frame_world_position(frame) {
+                Ok(pos) => Ok(pos),
+                Err(crate::script_lookup::LookupError::UnsupportedWorldBackend) => Ok([0.0; 3]),
+                Err(error) => Err(RuntimeError::Lookup(error)),
+            },
+            Err(crate::script_lookup::LookupError::UnsupportedWorldBackend) => Ok([0.0; 3]),
+            Err(error) => Err(RuntimeError::Lookup(error)),
+        }
+    }
+    /// `CMD_ISPOINTINAREA` (`323`, `C_program.cpp:7637-7655`). Returns `None`
+    /// when `frame` is not `FrameKind::Area` (leaving the destination float
+    /// register untouched), or `Some(inside)` after testing.
+    fn script_is_point_in_area(
+        &mut self,
+        _frame: FrameReferenceId,
+        _point: [f32; 3],
+    ) -> Result<Option<bool>, RuntimeError> {
+        Ok(None)
+    }
+    /// `CMD_GETACTIVECAMERA` (`324`, `C_program.cpp:7598-7605`).
+    fn script_active_camera(&mut self) -> Result<Option<FrameReferenceId>, RuntimeError> {
+        Ok(None)
+    }
+    /// `CMD_ENTITY_GETSTATE` (`0x101d`, `jp_ai_entity.cpp:10957-10982`).
+    /// Defaults to querying `lookup_world().entity_ai_state(actor)` or `0`.
+    fn enemy_state(&mut self, actor: ActorReferenceId) -> Result<u32, RuntimeError> {
+        match self.lookup_world() {
+            Ok(world) => Ok(world.entity_ai_state(actor).ok().flatten().unwrap_or(0)),
+            Err(_) => Ok(0),
+        }
+    }
+    /// `CMD_ENTITY_WATCH` (`0x1035`, `jp_ai_entity.cpp:11411-11581`).
+    /// Defaults to `Ok(false)` for mock backends; wired via `RuntimeLookupWorld`
+    /// in live gameplay.
+    fn enemy_can_see(
+        &mut self,
+        _observer: ActorReferenceId,
+        _target: ActorReferenceId,
+        _max_dist: f32,
+        _fov_cos: f32,
+    ) -> Result<bool, RuntimeError> {
+        Ok(false)
     }
     fn freeride_traffic_setup(&mut self) -> Result<(), RuntimeError> {
         Err(RuntimeError::Domain(
@@ -4989,6 +5201,165 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 }
                 return Ok(Advance::Next);
             }
+            0x100d => {
+                // ENEMY_CAR_ESCAPE (mafia-re game/ai/jp_ai_entity.cpp:8213-8263, 10213-10259):
+                // count 3: car, target, frame (defaults: stop=false, speed=30, dist=1000, factor=1)
+                // count 4: car, target, frame, "stop"
+                // count 6: car, target, frame, speed, dist, factor
+                // count 7: car, target, frame, "stop", speed, dist, factor
+                let param = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(|parameter| parameter.entity_parameter())
+                    .ok_or(RuntimeError::Domain("current entity parameter unavailable"))?;
+                let car_reg = param
+                    .word(0)
+                    .map(trim_ascii_whitespace)
+                    .and_then(|trimmed| {
+                        parse_indexed(trimmed, b"act")
+                            .or_else(|| ascii_integer_prefix(trimmed).ok())
+                    })
+                    .unwrap_or(-1);
+                let target_reg = param
+                    .word(1)
+                    .map(trim_ascii_whitespace)
+                    .and_then(|trimmed| {
+                        parse_indexed(trimmed, b"act")
+                            .or_else(|| ascii_integer_prefix(trimmed).ok())
+                    })
+                    .unwrap_or(-1);
+                let frame_reg = param
+                    .word(2)
+                    .map(trim_ascii_whitespace)
+                    .and_then(|trimmed| {
+                        parse_indexed(trimmed, b"frm")
+                            .or_else(|| ascii_integer_prefix(trimmed).ok())
+                    })
+                    .unwrap_or(-1);
+                let count = param.count();
+                let stop = matches!(count, 4 | 7)
+                    && param
+                        .word(3)
+                        .map(trim_ascii_whitespace)
+                        .is_some_and(|w| w.eq_ignore_ascii_case(b"stop"));
+                let (speed, dist, factor) = match count {
+                    6 => (
+                        param
+                            .word(3)
+                            .and_then(|w| ascii_float_prefix(w).ok())
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(30.0),
+                        param
+                            .word(4)
+                            .and_then(|w| ascii_float_prefix(w).ok())
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(1000.0),
+                        param
+                            .word(5)
+                            .and_then(|w| ascii_float_prefix(w).ok())
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(1.0),
+                    ),
+                    7 => (
+                        param
+                            .word(4)
+                            .and_then(|w| ascii_float_prefix(w).ok())
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(30.0),
+                        param
+                            .word(5)
+                            .and_then(|w| ascii_float_prefix(w).ok())
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(1000.0),
+                        param
+                            .word(6)
+                            .and_then(|w| ascii_float_prefix(w).ok())
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(1.0),
+                    ),
+                    _ => (30.0, 1000.0, 1.0),
+                };
+                self.backend
+                    .lookup_world()
+                    .map_err(RuntimeError::Lookup)?
+                    .store_entity_process_state(owner, &process)
+                    .map_err(RuntimeError::Lookup)?;
+                if let Some(actor) = owner {
+                    if (car_reg as u32) < *self.actor_count
+                        && (target_reg as u32) < *self.actor_count
+                        && (frame_reg as u32) < *self.frame_count
+                    {
+                        if let (Some(car), Some(target), Some(destination)) = (
+                            self.actor_register(car_reg),
+                            self.actor_register(target_reg),
+                            self.frame_register(frame_reg),
+                        ) {
+                            self.effect(
+                                state,
+                                RuntimeEffect::EntityCarEscape {
+                                    actor,
+                                    car,
+                                    target,
+                                    destination,
+                                    stop,
+                                    speed_bits: speed.to_bits(),
+                                    dist_bits: dist.to_bits(),
+                                    factor_bits: factor.to_bits(),
+                                },
+                            )?;
+                        }
+                    }
+                }
+                return Ok(Advance::Next);
+            }
+            0x1025 => {
+                // ENTITY_SETSTATE / ENEMY_SETSTATE (mafia-re
+                // game/ai/jp_ai_entity.cpp:8704-8758, 11148-11155):
+                // word(0) = "SLEEP" | "FREEZE" | "RUNAWAY" | "HOSTILE" | "SEARCH",
+                // optional word(1) = time (only when count == 2).
+                // Calls ForceAI(state, substate, 0, time) and sets ai_flags = ENTITYF_NOSTATESWITCH.
+                let param = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(|parameter| parameter.entity_parameter())
+                    .ok_or(RuntimeError::Domain("current entity parameter unavailable"))?;
+                let (ai_state, substate) = param
+                    .word(0)
+                    .map(trim_ascii_whitespace)
+                    .map(decode_entity_setstate_keyword)
+                    .unwrap_or((0, 0));
+                let time = if param.count() == 2 {
+                    param
+                        .word(1)
+                        .and_then(|w| ascii_float_prefix(w).ok())
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                process.visibility_bits = crate::entity_actor::game_init::ENTITYF_NOSTATESWITCH;
+                self.backend
+                    .lookup_world()
+                    .map_err(RuntimeError::Lookup)?
+                    .store_entity_process_state(owner, &process)
+                    .map_err(RuntimeError::Lookup)?;
+                if let Some(actor) = owner {
+                    self.effect(
+                        state,
+                        RuntimeEffect::EntitySetState {
+                            actor,
+                            state: ai_state,
+                            substate,
+                            time_bits: time.to_bits(),
+                        },
+                    )?;
+                }
+                return Ok(Advance::Next);
+            }
             0x1026 => {
                 // ENEMY_LOCKSTATE (jp_ai_entity.cpp:8759, 11156):
                 // word(0) = state keyword, word(1) = optional time float,
@@ -5331,8 +5702,8 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 return Ok(Advance::Next);
             }
             0x101d => {
-                // ENEMY_GETSTATE (mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:8585,10957):
-                // word(0) = float register receiving current entity AI state (0 = script/idle).
+                // ENEMY_GETSTATE (mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:8585,10957-10982):
+                // word(0) = float register receiving current normalized entity AI state.
                 let float_reg = self
                     .instructions
                     .active()
@@ -5347,12 +5718,23 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     })
                     .unwrap_or(-1);
                 if float_reg >= 0 && (*self.float_count as i32) > float_reg {
+                    let mut ai_state = if let Some(actor) = owner {
+                        self.backend.enemy_state(actor)?
+                    } else {
+                        0
+                    };
+                    if ai_state >= crate::ai_entity_core::ENTITY_STATE_STOPPED {
+                        ai_state -= crate::ai_entity_core::ENTITY_STATE_STOPPED;
+                    }
+                    if ai_state >= crate::ai_entity_core::ENTITY_STATE_BLOCKED {
+                        ai_state -= crate::ai_entity_core::ENTITY_STATE_BLOCKED;
+                    }
                     if let Some(slot) = self
                         .floats
                         .as_deref_mut()
                         .and_then(|bank| bank.get_mut(float_reg as usize))
                     {
-                        *slot = 0.0;
+                        *slot = ai_state as f32;
                     }
                 }
                 Advance::Next
@@ -5488,10 +5870,49 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 }
                 return Ok(Advance::Next);
             }
+            0x1030 => {
+                // ENTITY_BLOCK_CHECKPOINT / ENEMY_BLOCK_CHECKPOINT
+                // (mafia-re game/ai/jp_ai_entity.cpp:8940-8952, 11350-11367):
+                // word(0) = web-path node ID (u16) to mark WEBF_BLOCKED.
+                let node_id = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(|parameter| parameter.entity_parameter())
+                    .and_then(|parameter| parameter.word(0))
+                    .map(trim_ascii_whitespace)
+                    .and_then(|trimmed| {
+                        if let Some(flt_reg) = parse_indexed(trimmed, b"flt") {
+                            if flt_reg >= 0 && (*self.float_count as i32) > flt_reg {
+                                self.resolve_float(flt_reg, 0.0)
+                                    .ok()
+                                    .filter(|v| v.is_finite())
+                                    .map(|v| (v as i32) as u16)
+                            } else {
+                                None
+                            }
+                        } else {
+                            ascii_integer_prefix(trimmed).ok().map(|v| v as u16)
+                        }
+                    });
+                self.backend
+                    .lookup_world()
+                    .map_err(RuntimeError::Lookup)?
+                    .store_entity_process_state(owner, &process)
+                    .map_err(RuntimeError::Lookup)?;
+                if let (Some(actor), Some(node_id)) = (owner, node_id) {
+                    self.effect(
+                        state,
+                        RuntimeEffect::EntityBlockCheckpoint { actor, node_id },
+                    )?;
+                }
+                return Ok(Advance::Next);
+            }
             0x1035 => {
-                // ENEMY_WATCH (mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:9038,11411):
+                // ENEMY_WATCH (mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:9038,11411-11581):
                 // word(0) = watcher_reg, word(1) = target_reg, word(2) = result_reg,
-                // word(3) = threshold, word(4) = range.
+                // word(3) = threshold (fov_cos), word(4) = range (max_dist).
                 let param = self
                     .instructions
                     .active()
@@ -5523,24 +5944,170 @@ impl<B: RuntimeBackend> Process<'_, B> {
                             .or_else(|| ascii_integer_prefix(trimmed).ok())
                     })
                     .unwrap_or(-1);
+                let fov_cos = param
+                    .word(3)
+                    .and_then(|w| ascii_float_prefix(w).ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0);
+                let max_dist = param
+                    .word(4)
+                    .and_then(|w| ascii_float_prefix(w).ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0);
                 if watcher_reg >= 0
                     && (*self.actor_count as i32) > watcher_reg
-                    && self.actor_register(watcher_reg).is_some()
                     && target_reg >= 0
                     && (*self.actor_count as i32) > target_reg
-                    && self.actor_register(target_reg).is_some()
                     && result_reg >= 0
                     && (*self.float_count as i32) > result_reg
                 {
-                    if let Some(slot) = self
-                        .floats
-                        .as_deref_mut()
-                        .and_then(|bank| bank.get_mut(result_reg as usize))
-                    {
-                        *slot = 0.0;
+                    if let (Some(observer), Some(target)) = (
+                        self.actor_register(watcher_reg),
+                        self.actor_register(target_reg),
+                    ) {
+                        let visible = self
+                            .backend
+                            .enemy_can_see(observer, target, max_dist, fov_cos)?;
+                        if let Some(slot) = self
+                            .floats
+                            .as_deref_mut()
+                            .and_then(|bank| bank.get_mut(result_reg as usize))
+                        {
+                            *slot = if visible { 1.0 } else { 0.0 };
+                        }
                     }
                 }
                 Advance::Next
+            }
+            0x1036 => {
+                // ENEMY_GROUP_ADDCAR / ENTITY_GROUP_ADDCAR
+                // (mafia-re game/ai/jp_ai_entity.cpp:9055-9076, 11583-11600):
+                // word(0) = group float reg, word(1) = car actor reg,
+                // optional word(2) = factor float (stored in hundredths, default 100 -> 1.0).
+                let param = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(|parameter| parameter.entity_parameter())
+                    .ok_or(RuntimeError::Domain("current entity parameter unavailable"))?;
+                let group_reg = param
+                    .word(0)
+                    .map(trim_ascii_whitespace)
+                    .and_then(|trimmed| {
+                        parse_indexed(trimmed, b"flt").or_else(|| parse_strict_int(trimmed))
+                    })
+                    .unwrap_or(-1);
+                let car_reg = param
+                    .word(1)
+                    .map(trim_ascii_whitespace)
+                    .and_then(|trimmed| {
+                        parse_indexed(trimmed, b"act").or_else(|| parse_strict_int(trimmed))
+                    })
+                    .unwrap_or(-1);
+                let factor_hundredths = match param.word(2) {
+                    Some(w) => {
+                        let raw = ascii_float_prefix(w)
+                            .ok()
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(1.0);
+                        (f64::from(raw) * 100.0) as i32
+                    }
+                    None => 100,
+                };
+                let factor = (factor_hundredths as f32) * 0.01;
+                self.backend
+                    .lookup_world()
+                    .map_err(RuntimeError::Lookup)?
+                    .store_entity_process_state(owner, &process)
+                    .map_err(RuntimeError::Lookup)?;
+                if let Some(actor) = owner {
+                    if (group_reg as u32) < *self.float_count
+                        && (car_reg as u32) < *self.actor_count
+                    {
+                        if let Some(car) = self.actor_register(car_reg) {
+                            let raw_group = self
+                                .floats
+                                .as_deref()
+                                .and_then(|bank| bank.get(group_reg as usize).copied())
+                                .unwrap_or(0.0);
+                            let group_id = if raw_group.is_finite() && raw_group >= 0.0 {
+                                raw_group as u32
+                            } else {
+                                0
+                            };
+                            self.effect(
+                                state,
+                                RuntimeEffect::EntityGroupAddCar {
+                                    actor,
+                                    group_id,
+                                    car,
+                                    factor_bits: factor.to_bits(),
+                                },
+                            )?;
+                        }
+                    }
+                }
+                return Ok(Advance::Next);
+            }
+            0x1037 => {
+                // ENEMY_GROUP_CHCIPNI_HAJZLE / ENTITY_GROUP_CHCIPNI_HAJZLE
+                // (mafia-re game/ai/jp_ai_entity.cpp:9077-9090, 11601-11619):
+                // word(0) = group float reg, word(1) = target actor reg.
+                // Fires ENTITY_EVENT_UNDER_ATTACK (damage=1000) and group->UnderAttack(owner, target, 100).
+                let param = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(|parameter| parameter.entity_parameter())
+                    .ok_or(RuntimeError::Domain("current entity parameter unavailable"))?;
+                let group_reg = param
+                    .word(0)
+                    .map(trim_ascii_whitespace)
+                    .and_then(|trimmed| {
+                        parse_indexed(trimmed, b"flt").or_else(|| parse_strict_int(trimmed))
+                    })
+                    .unwrap_or(-1);
+                let target_reg = param
+                    .word(1)
+                    .map(trim_ascii_whitespace)
+                    .and_then(|trimmed| {
+                        parse_indexed(trimmed, b"act").or_else(|| parse_strict_int(trimmed))
+                    })
+                    .unwrap_or(-1);
+                self.backend
+                    .lookup_world()
+                    .map_err(RuntimeError::Lookup)?
+                    .store_entity_process_state(owner, &process)
+                    .map_err(RuntimeError::Lookup)?;
+                if let Some(actor) = owner {
+                    if (group_reg as u32) < *self.float_count
+                        && (target_reg as u32) < *self.actor_count
+                    {
+                        if let Some(target) = self.actor_register(target_reg) {
+                            let raw_group = self
+                                .floats
+                                .as_deref()
+                                .and_then(|bank| bank.get(group_reg as usize).copied())
+                                .unwrap_or(0.0);
+                            let group_id = if raw_group.is_finite() && raw_group >= 0.0 {
+                                raw_group as u32
+                            } else {
+                                0
+                            };
+                            self.effect(
+                                state,
+                                RuntimeEffect::EntityGroupChcipniHajzle {
+                                    actor,
+                                    group_id,
+                                    target,
+                                },
+                            )?;
+                        }
+                    }
+                }
+                return Ok(Advance::Next);
             }
             0x103f => {
                 // ENEMY_BLASTFIRE (mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:11704):
@@ -6206,6 +6773,23 @@ fn parse_indexed(s: &[u8], prefix: &[u8]) -> Option<i32> {
         parse_strict_int(trim_ascii_whitespace(&s[prefix.len() + 1..s.len() - 1]))
     } else {
         None
+    }
+}
+
+/// C_entity::DecodeParams SETSTATE keyword mapping (jp_ai_entity.cpp:8708-8750).
+fn decode_entity_setstate_keyword(word: &[u8]) -> (u32, u32) {
+    if word.eq_ignore_ascii_case(b"sleep") {
+        (0, 2)
+    } else if word.eq_ignore_ascii_case(b"freeze") {
+        (4, 1)
+    } else if word.eq_ignore_ascii_case(b"runaway") {
+        (4, 0)
+    } else if word.eq_ignore_ascii_case(b"hostile") {
+        (2, 2)
+    } else if word.eq_ignore_ascii_case(b"search") {
+        (2, 0)
+    } else {
+        (0, 0)
     }
 }
 
@@ -7393,9 +7977,10 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     }
                 }
             }
-            176 | 177 => {
-                // GET_PM_CRASHTIME (176, C_program.cpp:5460-5471, GAME 0x49d3e0)
-                // and GET_PM_FIRETIME (177, C_program.cpp:5887-5899, GAME 0x49d420).
+            176..=178 => {
+                // GET_PM_CRASHTIME (176, C_program.cpp:5460-5471, GAME 0x49d3e0),
+                // GET_PM_FIRETIME (177, C_program.cpp:5887-5899, GAME 0x49d420), and
+                // GET_PM_NUMPREDATORS (178, C_program.cpp:6212-6227, PocetNasranych).
                 let [actor_reg, float_reg] = self.pair_ints(state)?;
                 if actor_reg >= 0
                     && (*self.actor_count as i32) > actor_reg
@@ -7416,16 +8001,19 @@ impl<B: RuntimeBackend> Process<'_, B> {
                             .map_err(RuntimeError::Lookup)?
                             .is_some()
                         {
-                            let effect = if opcode == 176 {
-                                RuntimeEffect::GetPoliceCrashTime {
+                            let effect = match opcode {
+                                176 => RuntimeEffect::GetPoliceCrashTime {
                                     human: actor.identity(),
                                     float_register: float_reg as usize,
-                                }
-                            } else {
-                                RuntimeEffect::GetPoliceFireTime {
+                                },
+                                177 => RuntimeEffect::GetPoliceFireTime {
                                     human: actor.identity(),
                                     float_register: float_reg as usize,
-                                }
+                                },
+                                _ => RuntimeEffect::GetPoliceNumPredators {
+                                    human: actor.identity(),
+                                    float_register: float_reg as usize,
+                                },
                             };
                             self.effect(state, effect)?;
                         }
@@ -8910,15 +9498,298 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     ),
                 )?;
             }
+            31 => {
+                // SETLMLEVEL (mafia-re game/mission/C_program.cpp:3600-3617):
+                // p[0] = frame_reg (visual lit object or sector), p[1] = lightmap level.
+                let [frame_reg, level] = self.pair_ints(state)?;
+                if let Some(frame) = self.frame_operand("SETLMLEVEL", frame_reg)? {
+                    self.effect(state, RuntimeEffect::SetLmLevel { frame, level })?;
+                }
+            }
+            104 => {
+                // DISABLECOLLS (mafia-re game/mission/C_program.cpp:4675-4687):
+                // scalar frame register whose collision headers get COLLHF_DISABLED.
+                let reg = self.value_at(state)?;
+                if let Some(frame) = self.frame_operand("DISABLECOLLS", reg)? {
+                    self.effect(state, RuntimeEffect::DisableColls { frame })?;
+                }
+            }
+            116 => {
+                // FINDNEARACTOR (mafia-re game/mission/C_program.cpp:4895-4924):
+                // p[0] = source actor reg, p[1] = dest actor reg, p[2] = ACTOR_* type code.
+                let words = self.current_remaining_words(state)?;
+                let [Some(src_reg), Some(dst_reg), Some(actor_type)] = words[..] else {
+                    return Err(RuntimeError::Domain(
+                        "FINDNEARACTOR requires three parameters",
+                    ));
+                };
+                let act_count = *self.actor_count as i32;
+                if src_reg >= 0 && src_reg < act_count && dst_reg >= 0 && dst_reg < act_count {
+                    if let Some(source) = self.actor_register(src_reg) {
+                        let found =
+                            self.backend
+                                .script_find_near_actor(source, actor_type, *self.owner)?;
+                        let slot = self
+                            .actors
+                            .as_deref_mut()
+                            .and_then(|bank| bank.get_mut(dst_reg as usize))
+                            .ok_or(RuntimeError::Domain(
+                                "FINDNEARACTOR destination actor bank unavailable",
+                            ))?;
+                        *slot = found
+                            .map_or(RuntimeReferenceSlot::Empty, RuntimeReferenceSlot::Reference);
+                    }
+                }
+            }
+            123 => {
+                // WINGMAN_DELINDICATOR (mafia-re game/mission/C_program.cpp:5072-5097):
+                // p[0] = actor reg (human), p[1] = HUD wingman slot (0..=3).
+                let [actor_reg, slot] = self.pair_ints(state)?;
+                if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
+                    if let Some(actor) = self.actor_register(actor_reg) {
+                        self.effect(state, RuntimeEffect::WingmanDelIndicator { actor, slot })?;
+                    }
+                }
+            }
+            128 => {
+                // HUMAN_CHANGEMODEL (mafia-re game/mission/C_program.cpp:5164-5172):
+                // S_name_params: actor register + quoted model filename.
+                let Some(&ExtendedParameter::HumanChangeModel {
+                    register,
+                    name: full_name,
+                    name_len: full_len,
+                }) = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(InstructionParameter::extended_parameter)
+                else {
+                    return Err(RuntimeError::Domain(
+                        "current human_changemodel parameter unavailable",
+                    ));
+                };
+                if register >= 0 && (*self.actor_count as i32) > register {
+                    if let Some(actor) = self.actor_register(register) {
+                        let mut name = [0u8; 48];
+                        let copy_len = (full_len as usize).min(name.len());
+                        name[..copy_len].copy_from_slice(&full_name[..copy_len]);
+                        self.effect(
+                            state,
+                            RuntimeEffect::HumanChangeModel {
+                                actor,
+                                name,
+                                name_len: copy_len as u8,
+                            },
+                        )?;
+                    }
+                }
+            }
+            131 => {
+                // HUMAN_DEATH (mafia-re game/mission/C_program.cpp:5187-5195):
+                // scalar actor reg -> DeathActorAdd(actor).
+                let reg = self.value_at(state)?;
+                if reg >= 0 && (*self.actor_count as i32) > reg {
+                    if let Some(actor) = self.actor_register(reg) {
+                        self.effect(state, RuntimeEffect::HumanDeath { actor })?;
+                    }
+                }
+            }
+            148 => {
+                // CAR_SETSPEED (mafia-re game/mission/C_program.cpp:6178-6195):
+                // S_int_float_params: car actor reg + speed in km/h (divided by 3.6f -> m/s).
+                let Some(&ExtendedParameter::CarSetSpeed {
+                    actor_reg,
+                    speed_kmh,
+                }) = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(InstructionParameter::extended_parameter)
+                else {
+                    return Err(RuntimeError::Domain(
+                        "current car_setspeed parameter unavailable",
+                    ));
+                };
+                if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
+                    if let Some(car) = self.actor_register(actor_reg) {
+                        self.effect(
+                            state,
+                            RuntimeEffect::CarSetSpeed {
+                                car,
+                                speed_mps_bits: (speed_kmh / 3.6).to_bits(),
+                            },
+                        )?;
+                    }
+                }
+            }
+            170 => {
+                // HUMAN_FROMCAR (mafia-re game/mission/C_program.cpp:5647-5670):
+                // p[0] = human actor reg, p[1] = destination exit frame reg.
+                let [actor_reg, frame_reg] = self.pair_ints(state)?;
+                if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
+                    if let Some(human) = self.actor_register(actor_reg) {
+                        if let Some(frame) = self.frame_operand("HUMAN_FROMCAR", frame_reg)? {
+                            self.effect(state, RuntimeEffect::HumanFromCar { human, frame })?;
+                        }
+                    }
+                }
+            }
+            191 => {
+                // SETTANKHITCOUNT (mafia-re game/mission/C_program.cpp:5852-5859):
+                // p[0] = car actor reg, p[1] = tank hit count.
+                let [actor_reg, count] = self.pair_ints(state)?;
+                if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
+                    if let Some(car) = self.actor_register(actor_reg) {
+                        self.effect(state, RuntimeEffect::SetTankHitCount { car, count })?;
+                    }
+                }
+            }
+            206 => {
+                // DESTROY_PHYSICALOBJECT (mafia-re game/mission/C_program.cpp:7480-7497):
+                // scalar frame reg identifying temporary ACTOR_PUBLIC_PHYSICS to remove.
+                let reg = self.value_at(state)?;
+                if let Some(frame) = self.frame_operand("DESTROY_PHYSICALOBJECT", reg)? {
+                    self.effect(state, RuntimeEffect::DestroyPhysicalObject { frame })?;
+                }
+            }
+            224 => {
+                // HUMAN_STOPTALK (mafia-re game/mission/C_program.cpp:6374-6384):
+                // scalar human actor reg -> DeathHumanTalk(human).
+                let reg = self.value_at(state)?;
+                if reg >= 0 && (*self.actor_count as i32) > reg {
+                    if let Some(actor) = self.actor_register(reg) {
+                        self.effect(state, RuntimeEffect::HumanStopTalk { actor })?;
+                    }
+                }
+            }
+            235 => {
+                // CARDAMAGEVISIBLE (mafia-re game/mission/C_program.cpp:6542-6556):
+                // scalar flag toggling player car damage HUD visibility.
+                let on = self.value_at(state)?;
+                self.effect(state, RuntimeEffect::CarDamageVisible(on != 0))?;
+            }
+            249 | 256 => {
+                // FRM_GETPOS (249, C_program.cpp:6674-6689) and
+                // FRM_GETWORLDPOS (256, C_program.cpp:7324-7334):
+                // p[0] = frame reg, p[1] = start of 3 consecutive float regs [x, y, z].
+                let [frame_reg, float_reg] = self.pair_ints(state)?;
+                let op_name = if opcode == 249 {
+                    "FRM_GETPOS"
+                } else {
+                    "FRM_GETWORLDPOS"
+                };
+                if let Some(frame) = self.frame_operand(op_name, frame_reg)? {
+                    if float_reg >= 0
+                        && float_reg
+                            .checked_add(2)
+                            .is_some_and(|last| last < *self.float_count as i32)
+                    {
+                        let pos = if opcode == 249 {
+                            self.backend.script_frame_local_pos(frame)?
+                        } else {
+                            self.backend.script_frame_world_pos(frame)?
+                        };
+                        let idx = float_reg as usize;
+                        let dst = self
+                            .floats
+                            .as_deref_mut()
+                            .and_then(|bank| bank.get_mut(idx..idx + 3))
+                            .ok_or(RuntimeError::Domain(
+                                "frame position float bank unavailable",
+                            ))?;
+                        dst.copy_from_slice(&pos);
+                    }
+                }
+            }
+            323 => {
+                // ISPOINTINAREA (mafia-re game/mission/C_program.cpp:7637-7655):
+                // p[0] = point float reg (3 floats), p[1] = area frame reg, p[2] = result float reg.
+                let words = self.current_remaining_words(state)?;
+                let [Some(point_reg), Some(frame_reg), Some(result_reg)] = words[..] else {
+                    return Err(RuntimeError::Domain(
+                        "ISPOINTINAREA requires three registers",
+                    ));
+                };
+                let flt_count = *self.float_count as i32;
+                if point_reg >= 0
+                    && point_reg
+                        .checked_add(2)
+                        .is_some_and(|last| last < flt_count)
+                    && result_reg >= 0
+                    && result_reg < flt_count
+                {
+                    if let Some(frame) = self.frame_operand("ISPOINTINAREA", frame_reg)? {
+                        let idx = point_reg as usize;
+                        let point = {
+                            let bank = self.floats.as_deref().ok_or(RuntimeError::Domain(
+                                "ISPOINTINAREA float bank unavailable",
+                            ))?;
+                            [bank[idx], bank[idx + 1], bank[idx + 2]]
+                        };
+                        if let Some(inside) = self.backend.script_is_point_in_area(frame, point)? {
+                            let slot = self
+                                .floats
+                                .as_deref_mut()
+                                .and_then(|bank| bank.get_mut(result_reg as usize))
+                                .ok_or(RuntimeError::Domain(
+                                    "ISPOINTINAREA result register unavailable",
+                                ))?;
+                            *slot = if inside { 1.0 } else { 0.0 };
+                        }
+                    }
+                }
+            }
+            324 => {
+                // GETACTIVECAMERA (mafia-re game/mission/C_program.cpp:7598-7605):
+                // scalar frame reg <- act_mission->GetScene()->GetActiveCamera().
+                let reg = self.value_at(state)?;
+                if reg >= 0 && (*self.frame_count as i32) > reg {
+                    let camera = self.backend.script_active_camera()?;
+                    let slot = self
+                        .frames
+                        .as_deref_mut()
+                        .and_then(|bank| bank.get_mut(reg as usize))
+                        .ok_or(RuntimeError::Domain(
+                            "GETACTIVECAMERA frame bank unavailable",
+                        ))?;
+                    *slot =
+                        camera.map_or(RuntimeReferenceSlot::Empty, RuntimeReferenceSlot::Reference);
+                }
+            }
+            385 => {
+                // GROUP_DISBAND (mafia-re game/mission/C_program.cpp:8430-8503):
+                // p[0] = float reg holding AI group ID (unsigned bounds check).
+                let words = self.current_remaining_words(state)?;
+                let Some(reg) = words.first().copied().flatten() else {
+                    return Err(RuntimeError::Domain(
+                        "GROUP_DISBAND group register unavailable",
+                    ));
+                };
+                if (reg as u32) < *self.float_count {
+                    let raw = self
+                        .floats
+                        .as_deref()
+                        .and_then(|bank| bank.get(reg as usize).copied())
+                        .unwrap_or(0.0);
+                    let group_id = if raw.is_finite() && raw >= 0.0 {
+                        raw as u32
+                    } else {
+                        0
+                    };
+                    self.effect(state, RuntimeEffect::GroupDisband { group_id })?;
+                }
+            }
             0x1000 | 0x100b | 0x1012 | 0x1014 | 0x1016 => {
                 advance = self.dispatch_entity_job(state, opcode)?;
             }
             0x1005..=0x1009 | 0x102f => {
                 advance = self.dispatch_entity_action(state, opcode)?;
             }
-            0x1001 | 0x1003 | 0x1004 | 0x1013 | 0x1019 | 0x101a | 0x101c | 0x101d | 0x1021
-            | 0x1022 | 0x1023 | 0x1026 | 0x102a | 0x102b | 0x1031 | 0x1034 | 0x1035 | 0x103a
-            | 0x103b | 0x103f => {
+            0x1001 | 0x1003 | 0x1004 | 0x100d | 0x1013 | 0x1019 | 0x101a | 0x101c | 0x101d
+            | 0x1021 | 0x1022 | 0x1023 | 0x1025 | 0x1026 | 0x102a | 0x102b | 0x1030 | 0x1031
+            | 0x1034 | 0x1035 | 0x1036 | 0x1037 | 0x103a | 0x103b | 0x103f => {
                 advance = self.dispatch_entity(state, opcode)?;
             }
             0x1000..=0x103f => return Err(RuntimeError::UnsupportedCommand(opcode)),
@@ -9216,6 +10087,738 @@ mod review_b_tests {
             param: 0,
             value_bits: (-3i32) as u32,
         }));
+        p.discard_runtime_host().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod m59a_tests {
+    use super::*;
+    use crate::entity_actor::EntityProcessState;
+    use crate::script_lookup::{LookupError, LookupWorldBackend};
+    use std::collections::{HashMap, HashSet};
+
+    #[derive(Default)]
+    struct M59aWorld {
+        states: HashMap<ActorReferenceId, EntityProcessState>,
+        humans: HashSet<ActorReferenceId>,
+        world_positions: HashMap<FrameReferenceId, [f32; 3]>,
+    }
+
+    impl LookupWorldBackend for M59aWorld {
+        fn diagnostic_default_c_locale(&self) -> bool {
+            true
+        }
+        fn owner(&self) -> Result<Option<ActorReferenceId>, LookupError> {
+            Err(LookupError::UnsupportedWorldBackend)
+        }
+        fn actor_frame(
+            &self,
+            actor: ActorReferenceId,
+        ) -> Result<Option<FrameReferenceId>, LookupError> {
+            Err(LookupError::StaleActor(actor))
+        }
+        fn primary(&self) -> Result<&[Option<ActorReferenceId>], LookupError> {
+            Ok(&[])
+        }
+        fn players(&self) -> Result<[Option<ActorReferenceId>; 2], LookupError> {
+            Err(LookupError::UnsupportedWorldBackend)
+        }
+        fn secondary(&self) -> Result<&[Option<ActorReferenceId>], LookupError> {
+            Err(LookupError::UnsupportedWorldBackend)
+        }
+        fn frames(&self) -> Result<&dyn crate::frame_lookup::FrameLookupBackend, LookupError> {
+            Err(LookupError::UnsupportedWorldBackend)
+        }
+        fn scene(&self) -> Result<crate::frame_lookup::SceneRoots, LookupError> {
+            Err(LookupError::UnsupportedWorldBackend)
+        }
+        fn message_beep(&mut self, _: i32) -> Result<(), LookupError> {
+            Err(LookupError::UnsupportedWorldBackend)
+        }
+        fn load_entity_process_state(
+            &mut self,
+            owner: Option<ActorReferenceId>,
+        ) -> Result<EntityProcessState, LookupError> {
+            let actor = owner.ok_or_else(|| LookupError::Backend("missing entity owner".into()))?;
+            Ok(self.states.get(&actor).copied().unwrap_or_default())
+        }
+        fn store_entity_process_state(
+            &mut self,
+            owner: Option<ActorReferenceId>,
+            state: &EntityProcessState,
+        ) -> Result<(), LookupError> {
+            let actor = owner.ok_or_else(|| LookupError::Backend("missing entity owner".into()))?;
+            self.states.insert(actor, *state);
+            Ok(())
+        }
+        fn human_car(
+            &self,
+            actor: ActorReferenceId,
+        ) -> Result<Option<Option<ActorReferenceId>>, LookupError> {
+            Ok(self.humans.contains(&actor).then_some(None))
+        }
+        fn frame_world_position(
+            &mut self,
+            frame: FrameReferenceId,
+        ) -> Result<[f32; 3], LookupError> {
+            self.world_positions
+                .get(&frame)
+                .copied()
+                .ok_or(LookupError::UnsupportedWorldBackend)
+        }
+    }
+
+    #[derive(Default)]
+    struct M59aBackend {
+        next: u64,
+        events: Vec<RuntimeEffect>,
+        full_model_names: Vec<Vec<u8>>,
+        world: M59aWorld,
+        near_actor_calls: Vec<(ActorReferenceId, i32, Option<ActorReferenceId>)>,
+        near_actor_results: HashMap<i32, Option<ActorReferenceId>>,
+        local_positions: HashMap<FrameReferenceId, [f32; 3]>,
+        area_results: HashMap<FrameReferenceId, Option<bool>>,
+        area_calls: Vec<(FrameReferenceId, [f32; 3])>,
+        active_camera: Option<FrameReferenceId>,
+        enemy_states: HashMap<ActorReferenceId, u32>,
+        watch_calls: Vec<(ActorReferenceId, ActorReferenceId, f32, f32)>,
+        watch_result: bool,
+    }
+
+    impl ProgramBackend for M59aBackend {
+        fn allocate(
+            &mut self,
+            _: &CProgram,
+            _: ProgramBuffer,
+            _: u32,
+        ) -> Result<ProgramAllocation, String> {
+            self.next += 1;
+            Ok(ProgramAllocation(self.next))
+        }
+        fn free(
+            &mut self,
+            _: &CProgram,
+            _: ProgramBuffer,
+            _: Option<ProgramAllocation>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    impl RuntimeBackend for M59aBackend {
+        fn effect(
+            &mut self,
+            fields: RuntimeView<'_>,
+            effect: RuntimeEffect,
+            _: Option<&ScalarParameter>,
+        ) -> Result<(), String> {
+            if matches!(effect, RuntimeEffect::HumanChangeModel { .. }) {
+                if let Some(name) = fields.human_change_model_name() {
+                    self.full_model_names.push(name.to_vec());
+                }
+            }
+            self.events.push(effect);
+            Ok(())
+        }
+
+        fn lookup_world(&mut self) -> Result<&mut dyn LookupWorldBackend, LookupError> {
+            Ok(&mut self.world)
+        }
+
+        fn script_find_near_actor(
+            &mut self,
+            source: ActorReferenceId,
+            actor_type: i32,
+            exclude: Option<ActorReferenceId>,
+        ) -> Result<Option<ActorReferenceId>, RuntimeError> {
+            self.near_actor_calls.push((source, actor_type, exclude));
+            Ok(self.near_actor_results.get(&actor_type).copied().flatten())
+        }
+
+        fn script_frame_local_pos(
+            &mut self,
+            frame: FrameReferenceId,
+        ) -> Result<[f32; 3], RuntimeError> {
+            Ok(self
+                .local_positions
+                .get(&frame)
+                .copied()
+                .unwrap_or([0.0; 3]))
+        }
+
+        fn script_is_point_in_area(
+            &mut self,
+            frame: FrameReferenceId,
+            point: [f32; 3],
+        ) -> Result<Option<bool>, RuntimeError> {
+            self.area_calls.push((frame, point));
+            Ok(self.area_results.get(&frame).copied().flatten())
+        }
+
+        fn script_active_camera(&mut self) -> Result<Option<FrameReferenceId>, RuntimeError> {
+            Ok(self.active_camera)
+        }
+
+        fn enemy_state(&mut self, actor: ActorReferenceId) -> Result<u32, RuntimeError> {
+            Ok(self.enemy_states.get(&actor).copied().unwrap_or(0))
+        }
+
+        fn enemy_can_see(
+            &mut self,
+            observer: ActorReferenceId,
+            target: ActorReferenceId,
+            max_dist: f32,
+            fov_cos: f32,
+        ) -> Result<bool, RuntimeError> {
+            self.watch_calls.push((observer, target, max_dist, fov_cos));
+            Ok(self.watch_result)
+        }
+    }
+
+    fn build_program(source: &[u8], backend: &mut M59aBackend) -> CProgram {
+        let mut p = CProgram::construct(ProgramSeed {
+            address_high_byte: 0x81,
+            padding_0d: [5; 3],
+            words_1c_2c: [0xdeadbeef; 5],
+            padding_31: [7; 3],
+            word_40: 0x12345678,
+            bytes_64: [0xff; 4],
+        });
+        p.set_source_code(Some(source), backend).unwrap();
+        p
+    }
+
+    #[test]
+    fn m59a_runtime_effect_size_within_80_bytes() {
+        assert!(
+            std::mem::size_of::<RuntimeEffect>() <= 80,
+            "RuntimeEffect grew to {} bytes (limit 80)",
+            std::mem::size_of::<RuntimeEffect>()
+        );
+    }
+
+    #[test]
+    fn m59a_top16_base_opcodes_and_group_disband_compile_and_execute() {
+        let mut backend = M59aBackend::default();
+        let owner = ActorReferenceId::from_existing(700);
+        let human = ActorReferenceId::from_existing(701);
+        let car = ActorReferenceId::from_existing(702);
+        let found_car = ActorReferenceId::from_existing(703);
+        let frm_lit = FrameReferenceId::from_existing(801);
+        let frm_exit = FrameReferenceId::from_existing(802);
+        let frm_area_in = FrameReferenceId::from_existing(803);
+        let frm_area_out = FrameReferenceId::from_existing(804);
+        let frm_non_area = FrameReferenceId::from_existing(805);
+        let frm_cam = FrameReferenceId::from_existing(806);
+
+        backend.world.humans.insert(human);
+        backend.near_actor_results.insert(4, Some(found_car)); // ACTOR_CAR
+        backend.near_actor_results.insert(0x1b, None); // ACTOR_ENTITY miss
+        backend.local_positions.insert(frm_lit, [1.5, 2.5, -3.5]);
+        backend
+            .world
+            .world_positions
+            .insert(frm_lit, [10.0, 20.0, 30.0]);
+        backend.area_results.insert(frm_area_in, Some(true));
+        backend.area_results.insert(frm_area_out, Some(false));
+        backend.area_results.insert(frm_non_area, None);
+        backend.active_camera = Some(frm_cam);
+
+        let long_model = "models/characters/very_long_disguise_model_name_54.i3d";
+        assert!(long_model.len() > 48 && long_model.len() < 64);
+
+        let source = format!(
+            concat!(
+                "commandblock 1\n",
+                "dim_flt 12\n",
+                "let flt[6] = 9.0\n",
+                "let flt[7] = 9.0\n",
+                "let flt[8] = 9.0\n",
+                "let flt[9] = 4.0\n",
+                "let flt[10] = 5.0\n",
+                "let flt[11] = 12.0\n",
+                "setlmlevel 0, 2\n",
+                "disablecolls 0\n",
+                "findnearactor 0, 2, Car\n",
+                "findnearactor 0, 3, Enemy\n",
+                "wingman_delindicator 0, 1\n",
+                "human_changemodel 0, \"TommySailor.i3d\"\n",
+                "human_changemodel 0, \"{long_model}\"\n",
+                "human_death 0\n",
+                "car_setspeed 1, 72\n",
+                "human_fromcar 0, 1\n",
+                "get_pm_numpredators 0, 9\n",
+                "get_pm_numpredators 1, 10\n",
+                "settankhitcount 1, 3\n",
+                "destroy_physicalobject 1\n",
+                "human_stoptalk 0\n",
+                "cardamagevisible 1\n",
+                "cardamagevisible 0\n",
+                "frm_getpos 0, 0\n",
+                "frm_getworldpos 0, 3\n",
+                "ispointinarea 3, 2, 6\n",
+                "ispointinarea 3, 3, 7\n",
+                "ispointinarea 3, 4, 8\n",
+                "getactivecamera 5\n",
+                "group_disband 11\n",
+                "commandblock 0"
+            ),
+            long_model = long_model
+        );
+
+        let mut p = build_program(source.as_bytes(), &mut backend);
+        p.set_owner(Some(owner)).unwrap();
+        let progress = p.init_fresh_runtime(&mut backend).unwrap();
+        assert_eq!(progress.errors, 0);
+        {
+            let fields = &mut p.runtime.as_mut().unwrap().fields;
+            fields.actor_count = 4;
+            fields.actors = Some(
+                vec![
+                    RuntimeReferenceSlot::Reference(human),
+                    RuntimeReferenceSlot::Reference(car),
+                    RuntimeReferenceSlot::Empty,
+                    RuntimeReferenceSlot::Reference(car),
+                ]
+                .into_boxed_slice(),
+            );
+            fields.frame_count = 6;
+            fields.frames = Some(
+                vec![
+                    RuntimeReferenceSlot::Reference(frm_lit),
+                    RuntimeReferenceSlot::Reference(frm_exit),
+                    RuntimeReferenceSlot::Reference(frm_area_in),
+                    RuntimeReferenceSlot::Reference(frm_area_out),
+                    RuntimeReferenceSlot::Reference(frm_non_area),
+                    RuntimeReferenceSlot::Empty,
+                ]
+                .into_boxed_slice(),
+            );
+        }
+
+        p.call_owned_process(16, &mut DispatchBudget::new(128).unwrap(), &mut backend)
+            .unwrap();
+
+        let fields = &p.runtime().unwrap().fields;
+        // FINDNEARACTOR: reg 2 receives found_car, reg 3 cleared to Empty on miss.
+        assert_eq!(fields.get_actor_reg(2), Some(found_car));
+        assert_eq!(fields.get_actor_reg(3), None);
+        assert_eq!(
+            backend.near_actor_calls,
+            vec![(human, 4, Some(owner)), (human, 0x1b, Some(owner))]
+        );
+
+        // FRM_GETPOS (local) -> flt[0..3], FRM_GETWORLDPOS (world) -> flt[3..6].
+        let floats = fields.floats.as_deref().unwrap();
+        assert_eq!(&floats[0..3], &[1.5, 2.5, -3.5]);
+        assert_eq!(&floats[3..6], &[10.0, 20.0, 30.0]);
+
+        // ISPOINTINAREA: inside -> 1.0, outside -> 0.0, non-area -> preserved (9.0).
+        assert_eq!(floats[6], 1.0);
+        assert_eq!(floats[7], 0.0);
+        assert_eq!(floats[8], 9.0);
+        assert_eq!(
+            backend.area_calls,
+            vec![
+                (frm_area_in, [10.0, 20.0, 30.0]),
+                (frm_area_out, [10.0, 20.0, 30.0]),
+                (frm_non_area, [10.0, 20.0, 30.0]),
+            ]
+        );
+
+        // GET_PM_NUMPREDATORS zeroes both before checking human type, and only emits for human.
+        assert_eq!(floats[9], 0.0);
+        assert_eq!(floats[10], 0.0);
+        assert!(backend
+            .events
+            .contains(&RuntimeEffect::GetPoliceNumPredators {
+                human: human.identity(),
+                float_register: 9,
+            }));
+        assert!(!backend
+            .events
+            .contains(&RuntimeEffect::GetPoliceNumPredators {
+                human: car.identity(),
+                float_register: 10,
+            }));
+
+        // GETACTIVECAMERA stores active camera frame in frm[5].
+        assert_eq!(fields.get_frame_reg(5), Some(frm_cam));
+
+        // Verify all emitted effects.
+        assert!(backend.events.contains(&RuntimeEffect::SetLmLevel {
+            frame: frm_lit,
+            level: 2,
+        }));
+        assert!(backend
+            .events
+            .contains(&RuntimeEffect::DisableColls { frame: frm_lit }));
+        assert!(backend
+            .events
+            .contains(&RuntimeEffect::WingmanDelIndicator {
+                actor: human,
+                slot: 1,
+            }));
+        let mut expected_name = [0u8; 48];
+        expected_name[..15].copy_from_slice(b"TommySailor.i3d");
+        assert!(backend.events.contains(&RuntimeEffect::HumanChangeModel {
+            actor: human,
+            name: expected_name,
+            name_len: 15,
+        }));
+        assert_eq!(
+            backend.full_model_names,
+            vec![b"TommySailor.i3d".to_vec(), long_model.as_bytes().to_vec()]
+        );
+        assert!(backend
+            .events
+            .contains(&RuntimeEffect::HumanDeath { actor: human }));
+        assert!(backend.events.contains(&RuntimeEffect::CarSetSpeed {
+            car,
+            speed_mps_bits: (72.0f32 / 3.6).to_bits(),
+        }));
+        assert!(backend.events.contains(&RuntimeEffect::HumanFromCar {
+            human,
+            frame: frm_exit,
+        }));
+        assert!(backend
+            .events
+            .contains(&RuntimeEffect::SetTankHitCount { car, count: 3 }));
+        assert!(backend
+            .events
+            .contains(&RuntimeEffect::DestroyPhysicalObject { frame: frm_exit }));
+        assert!(backend
+            .events
+            .contains(&RuntimeEffect::HumanStopTalk { actor: human }));
+        assert!(backend
+            .events
+            .contains(&RuntimeEffect::CarDamageVisible(true)));
+        assert!(backend
+            .events
+            .contains(&RuntimeEffect::CarDamageVisible(false)));
+        assert!(backend
+            .events
+            .contains(&RuntimeEffect::GroupDisband { group_id: 12 }));
+
+        p.discard_runtime_host().unwrap();
+    }
+
+    #[test]
+    fn m59a_base_opcodes_reject_malformed_parameters_and_handle_aliasing() {
+        for invalid in [
+            "human_changemodel 0, unquoted",
+            "human_changemodel 0",
+            "human_changemodel 0, \"a\", 1",
+            "car_setspeed 0",
+            "car_setspeed 0, 50, 1",
+            "findnearactor 0, 1",
+            "findnearactor 0, 1, Car, 2",
+            "ispointinarea 0, 1",
+            "group_disband",
+            "group_disband 0, 1",
+        ] {
+            let mut backend = M59aBackend::default();
+            let src = format!("{invalid}\nend");
+            let mut p = build_program(src.as_bytes(), &mut backend);
+            let progress = p.init_fresh_runtime(&mut backend).unwrap();
+            assert_eq!((progress.accepted, progress.errors), (1, 1), "{invalid}");
+            p.discard_runtime_host().unwrap();
+        }
+
+        // Aliasing test: ISPOINTINAREA with result_reg == point_reg reads [x, y, z] before writing result.
+        let mut backend = M59aBackend::default();
+        let area = FrameReferenceId::from_existing(810);
+        backend.area_results.insert(area, Some(true));
+        let mut p = build_program(
+            b"commandblock 1\ndim_flt 3\nlet flt[0] = 3.0\nlet flt[1] = 4.0\nlet flt[2] = 5.0\nispointinarea 0, 0, 0\ncommandblock 0",
+            &mut backend,
+        );
+        let progress = p.init_fresh_runtime(&mut backend).unwrap();
+        assert_eq!(progress.errors, 0);
+        {
+            let fields = &mut p.runtime.as_mut().unwrap().fields;
+            fields.frame_count = 1;
+            fields.frames = Some(vec![RuntimeReferenceSlot::Reference(area)].into_boxed_slice());
+        }
+        p.call_owned_process(16, &mut DispatchBudget::new(32).unwrap(), &mut backend)
+            .unwrap();
+        assert_eq!(backend.area_calls, vec![(area, [3.0, 4.0, 5.0])]);
+        assert_eq!(
+            p.runtime().unwrap().fields.floats.as_deref().unwrap(),
+            &[1.0, 4.0, 5.0]
+        );
+        p.discard_runtime_host().unwrap();
+    }
+
+    #[test]
+    fn m59a_entity_and_ai_group_opcodes_bare_and_bracketed_syntax() {
+        let mut backend = M59aBackend::default();
+        let owner = ActorReferenceId::from_existing(900);
+        let car = ActorReferenceId::from_existing(901);
+        let target = ActorReferenceId::from_existing(902);
+        let dest_frame = FrameReferenceId::from_existing(950);
+        backend.world.states.insert(
+            owner,
+            EntityProcessState {
+                process_flags: 0,
+                visibility_bits: crate::entity_actor::game_init::ENTITYF_NORETURNFROMPANIC,
+                shut_up: 0,
+            },
+        );
+
+        let source = concat!(
+            "commandblock 1\n",
+            "dim_flt 3\n",
+            "let flt[0] = 7.0\n",
+            "let flt[1] = 42.0\n",
+            "enemy_car_escape 0, 1, 0\n",
+            "entity_car_escape act[0], act[1], frm[0], stop\n",
+            "enemy_car_escape act[0], act[1], frm[0], 45.0, 500.0, 1.5\n",
+            "enemy_car_escape 0, 1, 0, STOP, 60.0, 800.0, 2.0\n",
+            "entity_setstate SLEEP\n",
+            "enemy_setstate FREEZE, 3.5\n",
+            "entity_setstate RUNAWAY\n",
+            "entity_setstate HOSTILE, 12.0\n",
+            "entity_setstate SEARCH\n",
+            "entity_block_checkpoint 123\n",
+            "enemy_block_checkpoint flt[1]\n",
+            "enemy_group_addcar 0, 0\n",
+            "entity_group_addcar flt[0], act[0], 0.75\n",
+            "enemy_group_addcar bogus, act[0]\n",
+            "enemy_group_chcipni_hajzle 0, 1\n",
+            "entity_group_chcipni_hajzle flt[0], act[1]\n",
+            "commandblock 0"
+        );
+
+        let mut p = build_program(source.as_bytes(), &mut backend);
+        p.set_entity_vtable();
+        p.set_owner(Some(owner)).unwrap();
+        let progress = p.init_fresh_runtime(&mut backend).unwrap();
+        assert_eq!(progress.errors, 0);
+        {
+            let fields = &mut p.runtime.as_mut().unwrap().fields;
+            fields.actor_count = 2;
+            fields.actors = Some(
+                vec![
+                    RuntimeReferenceSlot::Reference(car),
+                    RuntimeReferenceSlot::Reference(target),
+                ]
+                .into_boxed_slice(),
+            );
+            fields.frame_count = 1;
+            fields.frames =
+                Some(vec![RuntimeReferenceSlot::Reference(dest_frame)].into_boxed_slice());
+        }
+
+        p.call_owned_process(16, &mut DispatchBudget::new(128).unwrap(), &mut backend)
+            .unwrap();
+
+        // ENTITY_SETSTATE sets ai_flags = ENTITYF_NOSTATESWITCH (0x2).
+        assert_eq!(
+            backend.world.states[&owner].visibility_bits,
+            crate::entity_actor::game_init::ENTITYF_NOSTATESWITCH
+        );
+
+        // Verify all 4 ENEMY_CAR_ESCAPE arities.
+        let escapes: Vec<RuntimeEffect> = backend
+            .events
+            .iter()
+            .copied()
+            .filter(|e| matches!(e, RuntimeEffect::EntityCarEscape { .. }))
+            .collect();
+        assert_eq!(
+            escapes,
+            vec![
+                RuntimeEffect::EntityCarEscape {
+                    actor: owner,
+                    car,
+                    target,
+                    destination: dest_frame,
+                    stop: false,
+                    speed_bits: 30.0f32.to_bits(),
+                    dist_bits: 1000.0f32.to_bits(),
+                    factor_bits: 1.0f32.to_bits(),
+                },
+                RuntimeEffect::EntityCarEscape {
+                    actor: owner,
+                    car,
+                    target,
+                    destination: dest_frame,
+                    stop: true,
+                    speed_bits: 30.0f32.to_bits(),
+                    dist_bits: 1000.0f32.to_bits(),
+                    factor_bits: 1.0f32.to_bits(),
+                },
+                RuntimeEffect::EntityCarEscape {
+                    actor: owner,
+                    car,
+                    target,
+                    destination: dest_frame,
+                    stop: false,
+                    speed_bits: 45.0f32.to_bits(),
+                    dist_bits: 500.0f32.to_bits(),
+                    factor_bits: 1.5f32.to_bits(),
+                },
+                RuntimeEffect::EntityCarEscape {
+                    actor: owner,
+                    car,
+                    target,
+                    destination: dest_frame,
+                    stop: true,
+                    speed_bits: 60.0f32.to_bits(),
+                    dist_bits: 800.0f32.to_bits(),
+                    factor_bits: 2.0f32.to_bits(),
+                },
+            ]
+        );
+
+        // Verify all 5 ENTITY_SETSTATE keyword mappings.
+        let set_states: Vec<RuntimeEffect> = backend
+            .events
+            .iter()
+            .copied()
+            .filter(|e| matches!(e, RuntimeEffect::EntitySetState { .. }))
+            .collect();
+        assert_eq!(
+            set_states,
+            vec![
+                RuntimeEffect::EntitySetState {
+                    actor: owner,
+                    state: 0,
+                    substate: 2,
+                    time_bits: 0.0f32.to_bits(),
+                },
+                RuntimeEffect::EntitySetState {
+                    actor: owner,
+                    state: 4,
+                    substate: 1,
+                    time_bits: 3.5f32.to_bits(),
+                },
+                RuntimeEffect::EntitySetState {
+                    actor: owner,
+                    state: 4,
+                    substate: 0,
+                    time_bits: 0.0f32.to_bits(),
+                },
+                RuntimeEffect::EntitySetState {
+                    actor: owner,
+                    state: 2,
+                    substate: 2,
+                    time_bits: 12.0f32.to_bits(),
+                },
+                RuntimeEffect::EntitySetState {
+                    actor: owner,
+                    state: 2,
+                    substate: 0,
+                    time_bits: 0.0f32.to_bits(),
+                },
+            ]
+        );
+
+        // Verify ENTITY_BLOCK_CHECKPOINT literal and float-register forms.
+        let checkpoints: Vec<u16> = backend
+            .events
+            .iter()
+            .filter_map(|e| match *e {
+                RuntimeEffect::EntityBlockCheckpoint { actor, node_id } if actor == owner => {
+                    Some(node_id)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(checkpoints, vec![123, 42]);
+
+        // Verify ENEMY_GROUP_ADDCAR default + explicit factor, ignoring bogus token.
+        let add_cars: Vec<RuntimeEffect> = backend
+            .events
+            .iter()
+            .copied()
+            .filter(|e| matches!(e, RuntimeEffect::EntityGroupAddCar { .. }))
+            .collect();
+        assert_eq!(
+            add_cars,
+            vec![
+                RuntimeEffect::EntityGroupAddCar {
+                    actor: owner,
+                    group_id: 7,
+                    car,
+                    factor_bits: 1.0f32.to_bits(),
+                },
+                RuntimeEffect::EntityGroupAddCar {
+                    actor: owner,
+                    group_id: 7,
+                    car,
+                    factor_bits: 0.75f32.to_bits(),
+                },
+            ]
+        );
+
+        // Verify ENEMY_GROUP_CHCIPNI_HAJZLE bare and bracketed forms.
+        let attacks: Vec<RuntimeEffect> = backend
+            .events
+            .iter()
+            .copied()
+            .filter(|e| matches!(e, RuntimeEffect::EntityGroupChcipniHajzle { .. }))
+            .collect();
+        assert_eq!(
+            attacks,
+            vec![
+                RuntimeEffect::EntityGroupChcipniHajzle {
+                    actor: owner,
+                    group_id: 7,
+                    target,
+                },
+                RuntimeEffect::EntityGroupChcipniHajzle {
+                    actor: owner,
+                    group_id: 7,
+                    target,
+                },
+            ]
+        );
+
+        p.discard_runtime_host().unwrap();
+    }
+
+    #[test]
+    fn m59a_enemy_getstate_and_enemy_watch_query_live_lookup_methods() {
+        let mut backend = M59aBackend::default();
+        let owner = ActorReferenceId::from_existing(910);
+        let watcher = ActorReferenceId::from_existing(911);
+        let target = ActorReferenceId::from_existing(912);
+        backend
+            .world
+            .states
+            .insert(owner, EntityProcessState::default());
+        // Raw STOPPED + FIGHT (10003) should normalize to 3.0.
+        backend.enemy_states.insert(owner, 10_003);
+        backend.watch_result = true;
+
+        let source = b"commandblock 1\ndim_flt 2\nenemy_getstate flt[0]\nenemy_watch act[0], act[1], flt[1], 0.65, 35.0\ncommandblock 0";
+        let mut p = build_program(source, &mut backend);
+        p.set_entity_vtable();
+        p.set_owner(Some(owner)).unwrap();
+        let progress = p.init_fresh_runtime(&mut backend).unwrap();
+        assert_eq!(progress.errors, 0);
+        {
+            let fields = &mut p.runtime.as_mut().unwrap().fields;
+            fields.actor_count = 2;
+            fields.actors = Some(
+                vec![
+                    RuntimeReferenceSlot::Reference(watcher),
+                    RuntimeReferenceSlot::Reference(target),
+                ]
+                .into_boxed_slice(),
+            );
+        }
+
+        p.call_owned_process(16, &mut DispatchBudget::new(32).unwrap(), &mut backend)
+            .unwrap();
+
+        let floats = p.runtime().unwrap().fields.floats.as_deref().unwrap();
+        assert_eq!(floats[0], 3.0);
+        assert_eq!(floats[1], 1.0);
+        assert_eq!(backend.watch_calls, vec![(watcher, target, 35.0, 0.65)]);
         p.discard_runtime_host().unwrap();
     }
 }

@@ -250,7 +250,7 @@ impl MissionLoadSession {
             })
     }
 
-    pub(super) fn sync_driven_vehicle(&mut self) {
+    pub(in crate::mission_load_session) fn sync_driven_vehicle(&mut self) {
         let current = self
             .gameplay_tick
             .in_car
@@ -259,7 +259,7 @@ impl MissionLoadSession {
         Self::sync_vehicle_gauges(&mut self.gameplay_tick, &mut self.arena, current);
     }
 
-    pub(super) fn sync_vehicle_gauges(
+    pub(in crate::mission_load_session) fn sync_vehicle_gauges(
         gt: &mut GameplaySessionState,
         arena: &mut ModelArena,
         current: Option<FrameReferenceId>,
@@ -313,8 +313,8 @@ impl MissionLoadSession {
         gt.punctured_wheel_spark_positions.clear();
     }
 
-    /// Apply damage to a live, visible car only. Disabled vehicles cannot
-    /// restart their fuse when hit by another bullet, fire pool or explosion.
+    /// Apply damage to a live, visible car only. Disabled or `CAR_UNBREAKABLE`
+    /// vehicles cannot take damage or start their fire fuse.
     fn damage_vehicle(&mut self, frame: FrameKey, amount: f32) {
         if !amount.is_finite()
             || amount <= 0.0
@@ -324,6 +324,21 @@ impl MissionLoadSession {
         {
             return;
         }
+        if let Ok(Some(actor)) = self.hit_car_actor(frame) {
+            if self.gameplay_tick.mission_scripts.is_car_unbreakable(actor) {
+                return;
+            }
+        }
+        if let Some(in_car) = self.gameplay_tick.in_car {
+            if self.resolve_live_actor_frame(in_car) == Some(frame)
+                && self
+                    .gameplay_tick
+                    .mission_scripts
+                    .is_car_unbreakable(in_car)
+            {
+                return;
+            }
+        }
         let root = self.arena.lookup_reference(frame);
         let gt = &mut self.gameplay_tick;
         let car = gt.vehicle_damage.register(root);
@@ -331,6 +346,102 @@ impl MissionLoadSession {
             parked.health = (parked.health - amount).max(0.0);
         } else {
             gt.combat.apply_car_damage(amount, CombatVehicle::Live);
+        }
+    }
+
+    /// Full script-driven vehicle repair (`CAR_REPAIR`, opcode `376`): restores
+    /// structural health to max, clears punctured tires and shattered glass on
+    /// the target car, resets fuel-tank hit counter, and restores deformed body
+    /// meshes when repairing the player's vehicle.
+    pub(in crate::mission_load_session) fn repair_script_car(&mut self, car: ActorReferenceId) {
+        let is_player_car = self.gameplay_tick.in_car == Some(car);
+        if is_player_car {
+            self.gameplay_tick.combat.car_health = DEFAULT_CAR_HEALTH;
+            self.gameplay_tick.engine_smoke_alpha = 0.0;
+        }
+        if let Some(entry) = self
+            .gameplay_tick
+            .mission_scripts
+            .car_tank_hit_counts
+            .get_mut(&car.identity())
+        {
+            entry.0 = entry.1;
+        }
+        let frame = self.resolve_live_actor_frame(car);
+        if let Some(car_frame) = frame {
+            let root = self.arena.lookup_reference(car_frame);
+            let vehicle = self.gameplay_tick.vehicle_damage.register(root);
+            vehicle.condition = VehicleCondition::Running;
+            vehicle.dents.clear();
+            if let Some(parked) = &mut vehicle.parked {
+                parked.health = DEFAULT_CAR_HEALTH;
+            } else {
+                self.gameplay_tick.combat.car_health = DEFAULT_CAR_HEALTH;
+            }
+            vehicle.wreck_actor = None;
+
+            // Clear punctured tires for this car and restore tucked wheel frames.
+            self.gameplay_tick
+                .punctured_wheels_by_car
+                .remove(&car_frame.0);
+            let mut wheel_frames = std::collections::HashSet::new();
+            let mut glass_frames = std::collections::HashSet::new();
+            let mut stack = vec![car_frame];
+            let mut visited = 0usize;
+            while let Some(key) = stack.pop() {
+                if visited >= MAX_LOOKUP_VISITS {
+                    break;
+                }
+                visited += 1;
+                wheel_frames.insert(key.0);
+                glass_frames.insert(key.0);
+                if let Ok(links) = self.arena.links(key) {
+                    let mut child = links.child;
+                    while let Some(c) = child {
+                        stack.push(c);
+                        child = self.arena.links(c).ok().and_then(|l| l.next);
+                    }
+                }
+            }
+            let saved_wheels = std::mem::take(&mut self.gameplay_tick.saved_wheel_local_positions);
+            let mut kept_wheels = Vec::with_capacity(saved_wheels.len());
+            for (wf, orig_pos) in saved_wheels {
+                if wheel_frames.contains(&wf.0) {
+                    if self.arena.frame(wf).is_ok() {
+                        let _ = self.arena.set_frame_position(wf, orig_pos);
+                        let _ = self.arena.update_frame(wf);
+                    }
+                } else {
+                    kept_wheels.push((wf, orig_pos));
+                }
+            }
+            self.gameplay_tick.saved_wheel_local_positions = kept_wheels;
+
+            let shattered = std::mem::take(&mut self.gameplay_tick.shattered_glass_frames);
+            let mut kept_glass = Vec::with_capacity(shattered.len());
+            for (gf, orig_on) in shattered {
+                if glass_frames.contains(&gf.0) {
+                    if self.arena.frame(gf).is_ok() {
+                        let _ = self.arena.set_frame_on(gf, orig_on);
+                    }
+                } else {
+                    kept_glass.push((gf, orig_on));
+                }
+            }
+            self.gameplay_tick.shattered_glass_frames = kept_glass;
+        }
+        if is_player_car {
+            self.gameplay_tick.punctured_wheel_spark_positions.clear();
+            self.restore_vehicle_deform_backups();
+        }
+        if let Some(loader) = self.loader.as_mut() {
+            let world = &mut loader.content.actors.world;
+            if let Ok((car_state, services)) = world.car_and_services_mut(car) {
+                if car_state.game_init_entered() {
+                    let _ = car_state.repair_hit_energy(services);
+                }
+            }
+            let _ = world.set_actor_dead(car, false);
         }
     }
 
@@ -1198,6 +1309,14 @@ impl MissionLoadSession {
         damage: f32,
     ) -> Result<(), String> {
         let (root, mesh) = hit.resolve(&self.arena)?;
+        let car_actor = self.hit_car_actor(root)?.or_else(|| {
+            self.gameplay_tick
+                .in_car
+                .filter(|&car| self.resolve_live_actor_frame(car) == Some(root))
+        });
+        if car_actor.is_some_and(|a| self.gameplay_tick.mission_scripts.is_car_unbreakable(a)) {
+            return Ok(());
+        }
         if self.apply_live_vehicle_hit(
             root,
             VehicleImpact::Shot {
@@ -1206,6 +1325,43 @@ impl MissionLoadSession {
             },
         )? {
             self.damage_vehicle(root, damage);
+            if let Some(actor) = car_actor {
+                let tank_exploded = self
+                    .gameplay_tick
+                    .mission_scripts
+                    .car_tank_hit_counts
+                    .get_mut(&actor.identity())
+                    .is_some_and(|(hits_left, _)| {
+                        if *hits_left > 0 {
+                            *hits_left -= 1;
+                            *hits_left == 0
+                        } else {
+                            false
+                        }
+                    });
+                if tank_exploded && !self.gameplay_tick.vehicle_disabled(root) {
+                    let center = self
+                        .arena
+                        .frame_world_position(root)
+                        .ok()
+                        .filter(|p| p.iter().all(|v| v.is_finite()))
+                        .unwrap_or(point);
+                    let root_ref = self.arena.lookup_reference(root);
+                    let vehicle = self.gameplay_tick.vehicle_damage.register(root_ref);
+                    vehicle.condition = VehicleCondition::Wreck;
+                    if let Some(parked) = &mut vehicle.parked {
+                        parked.health = 0.0;
+                    } else {
+                        self.gameplay_tick.combat.car_health = 0.0;
+                    }
+                    self.mark_host_wreck(root)?;
+                    let event = self
+                        .gameplay_tick
+                        .grenade_explosions
+                        .trigger_car_explosion(center);
+                    self.blast_vehicle(root, event, start)?;
+                }
+            }
         }
         self.emit_crash_metal_sparks(
             point,
@@ -1213,6 +1369,28 @@ impl MissionLoadSession {
             3,
         );
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(in crate::mission_load_session) fn test_shoot_vehicle_frame(
+        &mut self,
+        car_frame: FrameKey,
+        damage: f32,
+    ) -> Result<(), String> {
+        let reference = self.arena.lookup_reference(car_frame);
+        let pos = self
+            .arena
+            .frame_world_position(car_frame)
+            .unwrap_or([0.0, 0.0, 0.0]);
+        self.damage_vehicle_on_shot(
+            VehicleMeshHit {
+                root: reference,
+                mesh: reference,
+            },
+            [pos[0], pos[1] + 1.5, pos[2] - 4.0],
+            pos,
+            damage,
+        )
     }
 
     /// NewExplosion already performed its 3D range and visibility checks.
@@ -3192,7 +3370,7 @@ mod tests {
 
         let mut road = road("m45-chapter-cover");
         let s = &mut road.session;
-        s.enable_mise01_mission("MISE04-MOTOREST", [0.0; 3], 0.0);
+        s.enable_mise01_mission("MISE07B-CHULIGANI", [0.0; 3], 0.0);
         let chapter = &mut s.gameplay_tick.campaign_chapter;
         chapter.enemy_count = 1;
         chapter.phase = ChapterPhase::EliminateHostiles;

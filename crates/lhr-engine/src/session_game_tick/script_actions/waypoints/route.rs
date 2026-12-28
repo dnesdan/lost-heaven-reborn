@@ -6,7 +6,7 @@ use super::{ActorReferenceId, MissionLoadSession, MAX_FOOT_STEP_HEIGHT_M};
 use crate::entity_actor::game_init::ScriptWalkRoute;
 use crate::mission_components::{WebPathNodeView, WebPathView, WEBF_BLOCKED, WEBF_ONEWAY};
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeSet, BinaryHeap};
 
 // mafia-re 2a0d9f5 game/ai/jp_ai_entity.h:142, game/ai/pathweb.h:26-57.
 // MOVE passes the walk, pedestrian and passage mask at Game.exe RVA 0x11fef5.
@@ -112,8 +112,14 @@ pub(super) fn doorway_exit(
     };
     let web = live_web(session)?;
     let width = node(&web, *current)?.width_meters();
+    let next_node = node(&web, *next)?;
     if super::separation(from, point(&web, *current)?)?.1 >= width * width
-        || node(&web, *next)?.flags() & WEBF_BLOCKED != 0
+        || next_node.flags() & WEBF_BLOCKED != 0
+        || session
+            .gameplay_tick
+            .mission_scripts
+            .blocked_web_nodes
+            .contains(&next_node.id())
     {
         return Ok(None);
     }
@@ -155,6 +161,7 @@ fn reachable_entry(
     session: &mut MissionLoadSession,
     from: [f32; 3],
     retrying: Option<ActorReferenceId>,
+    blocked_web_nodes: &BTreeSet<u16>,
 ) -> Result<Option<usize>, String> {
     // mafia-re 2a0d9f5 game/ai/jp_ai_checkpoints.cpp:550-600. Game.exe
     // RVA 0xfb38a tests 16 before GetNearNode. A failed line check marks
@@ -168,6 +175,10 @@ fn reachable_entry(
         let Ok(index) = usize::try_from(candidate) else {
             break;
         };
+        if blocked_web_nodes.contains(&node(&web, index)?.id()) {
+            blocked[attempt] = index;
+            continue;
+        }
         let pos = point(&web, index)?;
         if clear_leg(session, from, pos, retrying)? {
             return Ok(Some(index));
@@ -252,12 +263,16 @@ pub(super) fn plan(
     from: [f32; 3],
     target: Destination,
     retrying: bool,
+    blocked_web_nodes: &BTreeSet<u16>,
 ) -> Result<Option<ScriptWalkRoute>, String> {
     let web = live_web(session)?;
     let end = match target {
         Destination::Node(index) => {
             let goal = node(&web, index)?;
-            if goal.flags() & WEBF_BLOCKED != 0 || goal.flags() & WALK_MASK == 0 {
+            if goal.flags() & WEBF_BLOCKED != 0
+                || goal.flags() & WALK_MASK == 0
+                || blocked_web_nodes.contains(&goal.id())
+            {
                 return Ok(None);
             }
             if goal.connection_count() == 0 && !has_incoming_edge(&web, index)? {
@@ -273,10 +288,14 @@ pub(super) fn plan(
             let Ok(index) = usize::try_from(web.get_near_node(door, -1.0, WALK_MASK)?) else {
                 return Ok(None);
             };
+            if blocked_web_nodes.contains(&node(&web, index)?.id()) {
+                return Ok(None);
+            }
             index
         }
     };
-    let Some(start) = reachable_entry(session, from, retrying.then_some(actor))? else {
+    let Some(start) = reachable_entry(session, from, retrying.then_some(actor), blocked_web_nodes)?
+    else {
         return Ok(None);
     };
     if let Destination::Door(door) = target {
@@ -303,7 +322,7 @@ pub(super) fn plan(
     } else {
         Vec::new()
     };
-    let mut nodes = connected_steps(&live_web(session)?, start, end, &blocked)?;
+    let mut nodes = connected_steps(&live_web(session)?, start, end, &blocked, blocked_web_nodes)?;
     let Some(&next) = nodes.last() else {
         return Ok(None);
     };
@@ -326,6 +345,7 @@ fn connected_steps(
     start: usize,
     end: usize,
     blocked: &[(usize, usize)],
+    blocked_web_nodes: &BTreeSet<u16>,
 ) -> Result<Vec<usize>, String> {
     // Dijkstra over authored distances. Nonnegative finite binary32 costs
     // have the same ordering as their unsigned bits. Node index breaks ties.
@@ -358,8 +378,12 @@ fn connected_steps(
             if blocked.contains(&(current, next)) {
                 continue;
             }
-            let flags = node(web, next)?.flags();
-            if flags & WEBF_BLOCKED != 0 || flags & WALK_MASK == 0 {
+            let next_node = node(web, next)?;
+            let flags = next_node.flags();
+            if flags & WEBF_BLOCKED != 0
+                || flags & WALK_MASK == 0
+                || blocked_web_nodes.contains(&next_node.id())
+            {
                 continue;
             }
             let distance = edge.distance();

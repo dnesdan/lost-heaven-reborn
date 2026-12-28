@@ -856,7 +856,9 @@ impl MissionLoadSession {
         dt_ms: u32,
     ) -> Result<bool, String> {
         match job.action {
-            Action::Move { node_id, run } => self.tick_script_move(actor, node_id, run, dt_ms),
+            Action::Move { node_id, run } => {
+                self.tick_script_move(actor, node_id, run, dt_ms, &state.blocked_web_nodes)
+            }
             Action::LookTo { .. } => self.tick_script_turn(actor, dt_ms),
             Action::Follow {
                 target,
@@ -948,6 +950,7 @@ impl MissionLoadSession {
         self.retire_lost_officer_orders(state, report);
         self.tick_script_drives(state, report, dt_ms);
         self.tick_officer_arrests(state, report, dt_ms);
+        self.tick_m59_script_orders(state, dt_ms);
         self.prune_script_followers();
         let Ok(world) = self.action_world() else {
             return;

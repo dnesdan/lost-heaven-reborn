@@ -126,6 +126,14 @@ impl RemainingParameterSlot {
                 return Ok(false);
             }
             3
+        } else if opcode == 385 {
+            // CMD_GROUP_DISBAND (mafia-re game/mission/C_program.cpp:964-974):
+            // requires exactly 1 integer register and allocates 3 words
+            // [reg, 0, 0] (step counter + cached car pointer).
+            if params.count != 1 {
+                return Ok(false);
+            }
+            3
         } else if second_default.is_some() {
             if params.count != 1 && params.count != 2 {
                 return Ok(false);
@@ -162,13 +170,15 @@ impl RemainingParameterSlot {
             let v = match (opcode, i) {
                 (86, 2) => i32::from(token.eq_ignore_ascii_case(b"LEFT")),
                 (86, 3) => i32::from(token.eq_ignore_ascii_case(b"DONT_MOVE")),
+                (116, 2) => find_near_actor_type(token),
                 _ => backend
                     .convert_remaining(i, token, p)
                     .map_err(|e| RemainingDecodeError::Conversion { index: i, error: e })?,
             };
             p.values[i] = Some(v);
-            if opcode == 90 && i == 0 {
-                // Both defaults are visible before either optional atoi.
+            if matches!(opcode, 90 | 385) && i == 0 {
+                // Both defaults are visible before either optional atoi (90)
+                // or as the initial state/car words of GROUP_DISBAND (385).
                 p.values[1..3].fill(Some(0));
             }
             if i == 1 {
@@ -207,14 +217,46 @@ fn optional_second_default(opcode: u32) -> Option<i32> {
 }
 
 /// Selectors whose DecodeParams arm admits exactly this many words:
-/// HUMAN_CANADDWEAPON, HUMAN_ISWEAPON, HUMAN_FORCE_SETTOCAR,
-/// WINGMAN_SETINDICATOR, GETANGLEACTORTOACTOR, GET_REMOTE_FLOAT, CAR_DISABLE_UO
-/// (mafia-re 2a0d9f5 game/mission/C_program.cpp:1307-1325).
+/// HUMAN_CANADDWEAPON, HUMAN_ISWEAPON, HUMAN_FORCE_SETTOCAR, FINDNEARACTOR,
+/// WINGMAN_SETINDICATOR, GETANGLEACTORTOACTOR, GET_REMOTE_FLOAT,
+/// ISPOINTINAREA, CAR_DISABLE_UO
+/// (mafia-re 2a0d9f5 game/mission/C_program.cpp:1251-1270,1307-1325).
 fn exact_word_count(opcode: u32) -> Option<usize> {
     match opcode {
-        60 | 62 | 106 | 122 | 212 | 227 | 387 => Some(3),
+        60 | 62 | 106 | 116 | 122 | 212 | 227 | 323 | 387 => Some(3),
         _ => None,
     }
+}
+
+/// Exact `_actor_type_` table for `CMD_FINDNEARACTOR` (116)
+/// (mafia-re `game/mission/C_program.cpp:620-639,1251-1270`,
+/// `game/actors/C_actor.h:18-47`). Unknown names decode to `-1`.
+pub const FINDNEARACTOR_ACTOR_TYPES: [(&[u8], i32); 16] = [
+    (b"Player", 2),
+    (b"Enemy", 0x1b),
+    (b"Car", 4),
+    (b"Detector", 5),
+    (b"Door", 6),
+    (b"Railway", 8),
+    (b"Box", 9),
+    (b"Bottle", 0xa),
+    (b"Traffic_person", 0x12),
+    (b"Traffic_car", 0xc),
+    (b"Bridge", 0x14),
+    (b"Dog", 0x15),
+    (b"Airplane", 0x16),
+    (b"Turnout", 0x18),
+    (b"Pumper", 0x19),
+    (b"Race camera", 0x1c),
+];
+
+pub fn find_near_actor_type(token: &[u8]) -> i32 {
+    for &(name, value) in &FINDNEARACTOR_ACTOR_TYPES {
+        if token.eq_ignore_ascii_case(name) {
+            return value;
+        }
+    }
+    -1
 }
 
 fn optional_third_default(opcode: u32) -> Option<i32> {
@@ -225,11 +267,11 @@ fn optional_third_default(opcode: u32) -> Option<i32> {
     }
 }
 
-pub const REMAINING_OPCODE_IDS: [u32; 64] = [
-    5, 29, 32, 53, 54, 60, 62, 82, 83, 86, 87, 88, 90, 106, 113, 116, 122, 126, 128, 129, 130, 139,
-    141, 142, 148, 171, 199, 208, 212, 219, 222, 227, 228, 229, 230, 231, 232, 234, 237, 263, 273,
-    274, 275, 282, 283, 284, 289, 291, 297, 298, 305, 320, 322, 323, 338, 342, 345, 349, 356, 373,
-    385, 387, 390, 395,
+pub const REMAINING_OPCODE_IDS: [u32; 62] = [
+    5, 29, 32, 53, 54, 60, 62, 82, 83, 86, 87, 88, 90, 106, 113, 116, 122, 126, 129, 130, 139, 141,
+    142, 171, 199, 208, 212, 219, 222, 227, 228, 229, 230, 231, 232, 234, 237, 263, 273, 274, 275,
+    282, 283, 284, 289, 291, 297, 298, 305, 320, 322, 323, 338, 342, 345, 349, 356, 373, 385, 387,
+    390, 395,
 ];
 
 pub fn supports_remaining_opcode(opcode: u32) -> bool {
@@ -242,7 +284,7 @@ mod tests {
     #[test]
     fn legacy_remaining_accepts_one_to_three_ints() {
         for opcode in REMAINING_OPCODE_IDS {
-            if matches!(opcode, 32 | 86..=88)
+            if matches!(opcode, 32 | 86..=88 | 385)
                 || optional_second_default(opcode).is_some()
                 || optional_third_default(opcode).is_some()
                 || exact_word_count(opcode).is_some()
@@ -279,6 +321,88 @@ mod tests {
             slot.decode(57, &mut buf, &mut AsciiRemainingParameterBackend),
             Err(RemainingDecodeError::UnsupportedOpcode(57))
         );
+        // Opcodes 128 (HUMAN_CHANGEMODEL) and 148 (CAR_SETSPEED) moved to
+        // ExtendedParameter so they never hit the legacy integer fallback.
+        assert!(!supports_remaining_opcode(128));
+        assert!(!supports_remaining_opcode(148));
+    }
+
+    #[test]
+    fn findnearactor_ispointinarea_and_group_disband_use_exact_layouts() {
+        // FINDNEARACTOR (116): exact 3 words; word 2 maps _actor_type_ case-insensitively.
+        for (name, expected_type) in [
+            (b"Car".as_slice(), 4),
+            (b"ENEMY", 0x1b),
+            (b"player", 2),
+            (b"Race camera", 0x1c),
+            (b"Traffic_person", 0x12),
+            (b"UnknownType", -1),
+        ] {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"1, 2, ");
+            buf.extend_from_slice(name);
+            buf.push(0);
+            let mut slot = RemainingParameterSlot::default();
+            assert_eq!(
+                slot.decode(116, &mut buf, &mut AsciiRemainingParameterBackend),
+                Ok(true)
+            );
+            assert_eq!(
+                slot.parameter().unwrap().values(),
+                &[Some(1), Some(2), Some(expected_type)]
+            );
+        }
+        for bad in [b"0\0".as_slice(), b"0, 1\0", b"0, 1, Car, extra\0"] {
+            let mut slot = RemainingParameterSlot::default();
+            assert_eq!(
+                slot.decode(116, &mut bad.to_vec(), &mut AsciiRemainingParameterBackend),
+                Ok(false)
+            );
+        }
+
+        // ISPOINTINAREA (323): exact 3 integer words.
+        let mut slot = RemainingParameterSlot::default();
+        assert_eq!(
+            slot.decode(
+                323,
+                &mut b"0, 2, 5\0".to_vec(),
+                &mut AsciiRemainingParameterBackend
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            slot.parameter().unwrap().values(),
+            &[Some(0), Some(2), Some(5)]
+        );
+        for bad in [b"0\0".as_slice(), b"0, 1\0", b"0, 1, 2, 3\0"] {
+            let mut slot = RemainingParameterSlot::default();
+            assert_eq!(
+                slot.decode(323, &mut bad.to_vec(), &mut AsciiRemainingParameterBackend),
+                Ok(false)
+            );
+        }
+
+        // GROUP_DISBAND (385): exact 1 integer word, allocating [reg, 0, 0].
+        let mut slot = RemainingParameterSlot::default();
+        assert_eq!(
+            slot.decode(
+                385,
+                &mut b"4\0".to_vec(),
+                &mut AsciiRemainingParameterBackend
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            slot.parameter().unwrap().values(),
+            &[Some(4), Some(0), Some(0)]
+        );
+        for bad in [b"\0".as_slice(), b"4, 1\0", b"4, 1, 2\0"] {
+            let mut slot = RemainingParameterSlot::default();
+            assert_eq!(
+                slot.decode(385, &mut bad.to_vec(), &mut AsciiRemainingParameterBackend),
+                Ok(false)
+            );
+        }
     }
 }
 

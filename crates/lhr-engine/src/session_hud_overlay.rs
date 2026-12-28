@@ -1169,7 +1169,19 @@ pub fn telemetry_from_session_with_text(
     let mut status_toast = combat
         .active_toast()
         .or_else(|| economy.active_toast())
-        .map(str::to_string);
+        .map(str::to_string)
+        .or_else(|| {
+            tick_state
+                .mission_scripts
+                .active_console_toast_text()
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            tick_state
+                .mission_scripts
+                .active_console_toast_id()
+                .and_then(|id| text_db.and_then(|db| db.lookup_hud_text(id)))
+        });
 
     if economy.active {
         if objective_text.is_none() {
@@ -1627,7 +1639,7 @@ pub fn telemetry_from_session_with_text(
         cutscene_letterbox,
         cutscene_fade_alpha,
         cutscene_fade_color,
-        rain_intensity: 0.0,
+        rain_intensity: sanitize_unit(tick_state.weather_particles.rain_intensity),
         exhaust_smoke_alpha: 0.0,
         particle_tick: 0,
         crosshair_spread: 0.0,

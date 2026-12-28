@@ -339,10 +339,13 @@ impl MissionLoadSession {
         let starting = next.is_none() && init.script_walking == 0 && retry == 0;
         let from = self.action_position(actor)?;
         let web = self.navigation.web_path();
+        let blocked_nodes = self.gameplay_tick.mission_scripts.blocked_web_nodes.clone();
         let blocked = next.is_some_and(|index| {
             web.as_ref()
                 .and_then(|web| web.node(index))
-                .is_none_or(|node| node.flags() & WEBF_BLOCKED != 0)
+                .is_none_or(|node| {
+                    node.flags() & WEBF_BLOCKED != 0 || blocked_nodes.contains(&node.id())
+                })
         });
         let moved = next.is_some() && separation(destination, door)?.1 > REACH * REACH;
         let retrying = retry >= ROUTE_RETRY_MS && !moved && !blocked;
@@ -354,7 +357,14 @@ impl MissionLoadSession {
             {
                 Some(Default::default())
             } else {
-                route::plan(self, actor, from, route::Destination::Door(door), retrying)?
+                route::plan(
+                    self,
+                    actor,
+                    from,
+                    route::Destination::Door(door),
+                    retrying,
+                    &blocked_nodes,
+                )?
             };
             destination = door;
             let init = self
@@ -400,6 +410,7 @@ impl MissionLoadSession {
         node_id: u16,
         run: bool,
         dt_ms: u32,
+        blocked_web_nodes: &std::collections::BTreeSet<u16>,
     ) -> Result<bool, String> {
         if !self.script_on_foot_ready(actor)? {
             return Ok(false);
@@ -429,6 +440,7 @@ impl MissionLoadSession {
                 from,
                 route::Destination::Node(index),
                 pending.is_some(),
+                blocked_web_nodes,
             )?;
             let init = self
                 .action_world_mut()?
@@ -455,7 +467,7 @@ impl MissionLoadSession {
             let step = web
                 .node(index)
                 .ok_or_else(|| format!("MOVE lost web node {index}"))?;
-            if step.flags() & WEBF_BLOCKED == 0 {
+            if step.flags() & WEBF_BLOCKED == 0 && !blocked_web_nodes.contains(&step.id()) {
                 Some(route::point(&web, index)?)
             } else {
                 None

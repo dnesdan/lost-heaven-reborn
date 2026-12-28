@@ -530,7 +530,7 @@ pub struct CampaignChapterDescriptor {
 
 impl CampaignChapterDescriptor {
     fn script_owned(&self) -> bool {
-        matches!(self.chapter_number, 1..=3 | 6 | 8 | 20)
+        matches!(self.chapter_number, 1..=6 | 8 | 11 | 13 | 20)
     }
 
     fn dedicated(&self) -> bool {
@@ -584,79 +584,13 @@ pub const CAMPAIGN_CHAPTERS: &[CampaignChapterDescriptor] = &[
     script_scene(3, "mise03-morello", "Molotov Party", Some("MISE03-SALIERYKONEC")),
     script_scene(3, "MISE03-SALIERYKONEC", "Molotov Party — Návrat", Some("MISE04-SALIERY")),
     // ── Chapter 4: Běžná rutina ──────────────────────────────────────────────
-    CampaignChapterDescriptor {
-        chapter_number: 4,
-        scene_id: "MISE04-SALIERY",
-        czech_title: "Běžná rutina — Salieriho bar",
-        czech_objective: "Vyslechni pokyny k výběru výpalného a připrav se na cestu s Pauliem a Samem",
-        czech_intro_subtitle: "Don Salieri: Dneska objedete podniky a vyberete peníze za ochranu. Naposledy jedete ke Clarkovu motorestu.",
-        czech_complete_subtitle: "Paulie: Vyzvedneme si bouchačky u Vincenza a vyrazíme do města.",
-        next_scene_id: Some("mise04-mesto"),
-        target_offset_xz: [0.0, 12.0],
-        enemy_count: 0,
-        has_medkit: false,
-    },
-    CampaignChapterDescriptor {
-        chapter_number: 4,
-        scene_id: "mise04-mesto",
-        czech_title: "Běžná rutina — Město",
-        czech_objective: "Objedťe místní podniky v Lost Heaven a vyrazte ven z města ke Clarkovu motorestu",
-        czech_intro_subtitle: "Sam: První zastávka je pekařství, pak čínská prádelna a nakonec Clarkův motorest za městem.",
-        czech_complete_subtitle: "Paulie: Město máme hotové, teď už jen ten motorest na venkově.",
-        next_scene_id: Some("MISE04-MOTOREST"),
-        target_offset_xz: [0.0, 22.0],
-        enemy_count: 0,
-        has_medkit: false,
-    },
-    CampaignChapterDescriptor {
-        chapter_number: 4,
-        scene_id: "mise04-krajina",
-        czech_title: "Běžná rutina — Venkov",
-        czech_objective: "Dojeď po venkovské silnici ke Clarkovu motorestu",
-        czech_intro_subtitle: "Paulie: U motorestu je podezřelé ticho. Radši buď připravený, Tommy.",
-        czech_complete_subtitle: "Tommy: Jsme u motorestu, jdu dovnitř najít Sama.",
-        next_scene_id: Some("MISE04-MOTOREST"),
-        target_offset_xz: [0.0, 24.0],
-        enemy_count: 0,
-        has_medkit: false,
-    },
-    CampaignChapterDescriptor {
-        chapter_number: 4,
-        scene_id: "MISE04-MOTOREST",
-        czech_title: "Běžná rutina — Clarkův motorest",
-        czech_objective: "Probojuj se Clarkovým motorestem, zachraň Sama a získej peníze",
-        czech_intro_subtitle: "Paulie: Je to past! Sama drží uvnitř motorestu — prostřílej si cestu dovnitř, Tommy!",
-        czech_complete_subtitle: "Sam: Díky, Tommy, zachránil jsi mi krk. Odvez mě zpátky do města, musíme to říct Donovi.",
-        next_scene_id: Some("mise05-mesto"),
-        target_offset_xz: [0.0, 18.0],
-        enemy_count: 4,
-        has_medkit: true,
-    },
+    script_scene(4, "MISE04-SALIERY", "Běžná rutina — Salieriho bar", Some("mise04-mesto")),
+    script_scene(4, "mise04-mesto", "Běžná rutina — Město", Some("MISE04-MOTOREST")),
+    script_scene(4, "mise04-krajina", "Běžná rutina — Venkov", Some("MISE04-MOTOREST")),
+    script_scene(4, "MISE04-MOTOREST", "Běžná rutina — Clarkův motorest", Some("mise05-mesto")),
     // ── Chapter 5: Fairplay — Sabotáž ────────────────────────────────────────
-    CampaignChapterDescriptor {
-        chapter_number: 5,
-        scene_id: "MISE05-SALIERY",
-        czech_title: "Fairplay — Salieriho bar",
-        czech_objective: "Vyslechni plán Dona Salieriho na sabotáž soupeřova závodního vozu",
-        czech_intro_subtitle: "Frank: Zítra se jede velký závod na autodromu. Musíš v noci odvézt soupeřův speciál k Lucasovi.",
-        czech_complete_subtitle: "Ralph: Na autodromu tě pustí hlídač Bobby. Hlavně auto nerozbij cestou zpátky!",
-        next_scene_id: Some("mise05-mesto"),
-        target_offset_xz: [0.0, 12.0],
-        enemy_count: 0,
-        has_medkit: false,
-    },
-    CampaignChapterDescriptor {
-        chapter_number: 5,
-        scene_id: "mise05-mesto",
-        czech_title: "Fairplay — Sabotáž",
-        czech_objective: "Dostaň soupeřův závodní speciál k Lucasovi Bertonemu a vrať ho před svítáním na autodrom",
-        czech_intro_subtitle: "Lucas Bertone: Dovez mi tu evropskou raketu do garáže pod mostem, trochu jí upravím motor.",
-        czech_complete_subtitle: "Lucas Bertone: Hotovo! Zítra v posledním kole soupeři odejde motor. Teď rychle zpátky na okruh.",
-        next_scene_id: Some("mise06-autodrom"),
-        target_offset_xz: [0.0, 24.0],
-        enemy_count: 2,
-        has_medkit: false,
-    },
+    script_scene(5, "MISE05-SALIERY", "Fairplay — Salieriho bar", Some("mise05-mesto")),
+    script_scene(5, "mise05-mesto", "Fairplay — Sabotáž", Some("mise06-autodrom")),
     // ── Chapter 6: Fairplay — Závod ──────────────────────────────────────────
     script_scene(6, "MISE06-SALIERY", "Fairplay — Závod (Bar)", Some("mise06-mesto")),
     script_scene(6, "mise06-mesto", "Fairplay — Cesta na autodrom", None),
@@ -802,42 +736,9 @@ pub const CAMPAIGN_CHAPTERS: &[CampaignChapterDescriptor] = &[
         has_medkit: true,
     },
     // ── Chapter 11: Návštěva lepších lidí ────────────────────────────────────
-    CampaignChapterDescriptor {
-        chapter_number: 11,
-        scene_id: "MISE11-SALIERY",
-        czech_title: "Návštěva lepších lidí — Salieriho bar",
-        czech_objective: "Seznam se se Salvatorovým plánem na vloupání do prokurátorovy vily",
-        czech_intro_subtitle: "Don Salieri: Státní zástupce má v sejfu důkazy proti rodině. Se Salvatorem se v noci vloupejte do jeho vily.",
-        czech_complete_subtitle: "Salvatore: Dej mi pár minut u sejfu, Tommy, a otevřu ti ho jako konzervu.",
-        next_scene_id: Some("MISE11-VILA"),
-        target_offset_xz: [0.0, 12.0],
-        enemy_count: 0,
-        has_medkit: false,
-    },
-    CampaignChapterDescriptor {
-        chapter_number: 11,
-        scene_id: "mise11-mesto",
-        czech_title: "Návštěva lepších lidí — Město",
-        czech_objective: "Vyzvedni Salvatora a dojeď k vile v Oak Hill",
-        czech_intro_subtitle: "Salvatore: Nahoře v Oak Hill bydlí jen samí boháči. Zaparkuj u brány a drž se ve stínu.",
-        czech_complete_subtitle: "Tommy: Jsme u vily. Jdeme dovnitř pro ty dokumenty.",
-        next_scene_id: Some("MISE11-VILA"),
-        target_offset_xz: [0.0, 22.0],
-        enemy_count: 0,
-        has_medkit: false,
-    },
-    CampaignChapterDescriptor {
-        chapter_number: 11,
-        scene_id: "MISE11-VILA",
-        czech_title: "Návštěva lepších lidí — Vila",
-        czech_objective: "Pronikni do prokurátorovy vily v Oak Hill, otevři sejf a unikni ochrance",
-        czech_intro_subtitle: "Salvatore: V zahradě hlídají stráže se psy. Dostaň mě k pracovně se sejfem v prvním patře!",
-        czech_complete_subtitle: "Tommy: Dokumenty ze sejfu máme! Rychle k autu, než se vrátí prokurátor!",
-        next_scene_id: Some("mise12-garage"),
-        target_offset_xz: [0.0, 16.0],
-        enemy_count: 4,
-        has_medkit: true,
-    },
+    script_scene(11, "MISE11-SALIERY", "Návštěva lepších lidí — Salieriho bar", Some("MISE11-VILA")),
+    script_scene(11, "mise11-mesto", "Návštěva lepších lidí — Město", Some("MISE11-VILA")),
+    script_scene(11, "MISE11-VILA", "Návštěva lepších lidí — Vila", Some("mise12-garage")),
     // ── Chapter 12: Skvělý obchod ────────────────────────────────────────────
     CampaignChapterDescriptor {
         chapter_number: 12,
@@ -876,54 +777,10 @@ pub const CAMPAIGN_CHAPTERS: &[CampaignChapterDescriptor] = &[
         has_medkit: true,
     },
     // ── Chapter 13: Bon Appétit ──────────────────────────────────────────────
-    CampaignChapterDescriptor {
-        chapter_number: 13,
-        scene_id: "mise13-mesto",
-        czech_title: "Bon Appétit — Město",
-        czech_objective: "Odvez Dona Salieriho na oběd do Pepeho restaurace",
-        czech_intro_subtitle: "Don Salieri: Carlo dneska onemocněl, tak mě do Pepeho restaurace zavezeš ty, Tommy.",
-        czech_complete_subtitle: "Don Salieri: Pepe vaří nejlepší těstoviny v Lost Heaven. Pojď se mnou na oběd.",
-        next_scene_id: Some("MISE13-RESTAURACE"),
-        target_offset_xz: [0.0, 20.0],
-        enemy_count: 0,
-        has_medkit: false,
-    },
-    CampaignChapterDescriptor {
-        chapter_number: 13,
-        scene_id: "MISE13-RESTAURACE",
-        czech_title: "Bon Appétit — Pepeho restaurace",
-        czech_objective: "Ochraň Dona Salieriho před Morellovými atentátníky v Pepeho restauraci",
-        czech_intro_subtitle: "Don Salieri: K zemi, Tommy! Morellovi chlapi rozstříleli výlohu — jdou přímo po mně!",
-        czech_complete_subtitle: "Don Salieri: Zachránil jsi mi život, Tommy. Tohle mohl prozradit jedině zrádce Carlo!",
-        next_scene_id: Some("mise14-parnik"),
-        target_offset_xz: [0.0, 14.0],
-        enemy_count: 4,
-        has_medkit: true,
-    },
-    CampaignChapterDescriptor {
-        chapter_number: 13,
-        scene_id: "MISE13-MESTO2",
-        czech_title: "Bon Appétit — Útok",
-        czech_objective: "Dovez Dona Salieriho před byt zrádce Carla v Malé Itálii",
-        czech_intro_subtitle: "Don Salieri: Carlo zaplatí za zradu ještě dnes. Jedeme k jeho bytu!",
-        czech_complete_subtitle: "Don Salieri: Zastav tady, Tommy — a vyřiď toho hada osobně.",
-        next_scene_id: Some("MISE13-ZRADCE"),
-        target_offset_xz: [0.0, 20.0],
-        enemy_count: 2,
-        has_medkit: false,
-    },
-    CampaignChapterDescriptor {
-        chapter_number: 13,
-        scene_id: "MISE13-ZRADCE",
-        czech_title: "Bon Appétit — Zrádce Carlo",
-        czech_objective: "Dopadni a zneškodni zrádce Carla a jeho komplice na dvorku",
-        czech_intro_subtitle: "Carlo: Dostali jste mě! Ale zadarmo se nevzdám!",
-        czech_complete_subtitle: "Don Salieri: Takhle končí každý, kdo zradí rodinu Salieri. Odteď je to otevřená válka s Morellem.",
-        next_scene_id: Some("mise14-parnik"),
-        target_offset_xz: [0.0, 16.0],
-        enemy_count: 3,
-        has_medkit: true,
-    },
+    script_scene(13, "mise13-mesto", "Bon Appétit — Město", Some("MISE13-RESTAURACE")),
+    script_scene(13, "MISE13-RESTAURACE", "Bon Appétit — Pepeho restaurace", Some("mise14-parnik")),
+    script_scene(13, "MISE13-MESTO2", "Bon Appétit — Útok", Some("MISE13-ZRADCE")),
+    script_scene(13, "MISE13-ZRADCE", "Bon Appétit — Zrádce Carlo", Some("mise14-parnik")),
     // ── Chapter 14: Všechno nejlepší ─────────────────────────────────────────
     CampaignChapterDescriptor {
         chapter_number: 14,
@@ -2754,11 +2611,24 @@ mod tests {
             (3, "MISE03-SALIERY", "mise03-morello"),
             (3, "mise03-morello", "MISE03-SALIERYKONEC"),
             (3, "MISE03-SALIERYKONEC", "MISE04-SALIERY"),
+            (4, "MISE04-SALIERY", "mise04-mesto"),
+            (4, "mise04-mesto", "MISE04-MOTOREST"),
+            (4, "mise04-krajina", "MISE04-MOTOREST"),
+            (4, "MISE04-MOTOREST", "mise05-mesto"),
+            (5, "MISE05-SALIERY", "mise05-mesto"),
+            (5, "mise05-mesto", "mise06-autodrom"),
             (6, "MISE06-SALIERY", "mise06-mesto"),
             (6, "mise06-autodrom", "mise06-oslava"),
             (6, "mise06-oslava", "mise06-mesto"),
             (8, "mise08-hotel", "mise08-kostel"),
             (8, "mise08-kostel", "mise08-mesto"),
+            (11, "MISE11-SALIERY", "MISE11-VILA"),
+            (11, "mise11-mesto", "MISE11-VILA"),
+            (11, "MISE11-VILA", "mise12-garage"),
+            (13, "mise13-mesto", "MISE13-RESTAURACE"),
+            (13, "MISE13-RESTAURACE", "mise14-parnik"),
+            (13, "MISE13-MESTO2", "MISE13-ZRADCE"),
+            (13, "MISE13-ZRADCE", "mise14-parnik"),
             (20, "MISE20-PAULI", "MISE20-MESTO"),
             (20, "MISE20-MESTO", "MISE20-GALERY"),
             (20, "MISE20-GALERY", "fmv konec"),
@@ -2789,12 +2659,6 @@ mod tests {
     fn host_scene_links_preserve_the_fallback_routes() {
         for (chapter, scene, target) in [
             (0, "TUTORIAL", "MISE01"),
-            (4, "MISE04-SALIERY", "mise04-mesto"),
-            (4, "mise04-mesto", "MISE04-MOTOREST"),
-            (4, "mise04-krajina", "MISE04-MOTOREST"),
-            (4, "MISE04-MOTOREST", "mise05-mesto"),
-            (5, "MISE05-SALIERY", "mise05-mesto"),
-            (5, "mise05-mesto", "mise06-autodrom"),
             (7, "MISE07-SALIERY", "MISE07-SARA"),
             (7, "MISE07-SARA", "MISE07B-CHULIGANI"),
             (7, "MISE07B-SALIERY", "MISE07B-CHULIGANI"),
@@ -2806,16 +2670,9 @@ mod tests {
             (10, "MISE10-SALIERY", "MISE10-LETISTE"),
             (10, "MISE10-MESTO", "MISE10-LETISTE"),
             (10, "MISE10-LETISTE", "MISE11-VILA"),
-            (11, "MISE11-SALIERY", "MISE11-VILA"),
-            (11, "mise11-mesto", "MISE11-VILA"),
-            (11, "MISE11-VILA", "mise12-garage"),
             (12, "MISE12-SALIERY", "mise12-garage"),
             (12, "MISE12-MESTO", "mise12-garage"),
             (12, "mise12-garage", "MISE13-RESTAURACE"),
-            (13, "mise13-mesto", "MISE13-RESTAURACE"),
-            (13, "MISE13-RESTAURACE", "mise14-parnik"),
-            (13, "MISE13-MESTO2", "MISE13-ZRADCE"),
-            (13, "MISE13-ZRADCE", "mise14-parnik"),
             (14, "MISE14-SALIERY", "mise14-parnik"),
             (14, "mise14-mesto", "mise14-parnik"),
             (14, "mise14-parnik", "MISE15-PRISTAV"),
@@ -2895,7 +2752,7 @@ mod tests {
         for desc in CAMPAIGN_CHAPTERS {
             let scene = desc.scene_id;
             let name = format!("  {} ", scene.to_ascii_uppercase());
-            let scripted = [1, 2, 3, 6, 8, 20].contains(&desc.chapter_number);
+            let scripted = [1, 2, 3, 4, 5, 6, 8, 11, 13, 20].contains(&desc.chapter_number);
             let dedicated = scripted || scene == "mise14-parnik";
             assert_eq!(script_owns_chapter(&name), scripted, "{scene}");
             assert_eq!(is_dedicated_campaign_mission(&name), dedicated, "{scene}");
@@ -3024,13 +2881,13 @@ mod tests {
 
     #[test]
     fn campaign_chapter_state_briefing_skips_combat_phase() {
-        let mut bar = CampaignChapterState::for_mission("MISE04-SALIERY", [0.0, 0.0, 0.0], 0.0);
+        let mut bar = CampaignChapterState::for_mission("MISE07-SALIERY", [0.0, 0.0, 0.0], 0.0);
         assert!(bar.active);
         assert_eq!(bar.phase, ChapterPhase::ActiveObjective);
         assert_eq!(bar.enemy_count, 0);
         assert_eq!(bar.medkit_blip(), None);
         assert!(!bar.try_use_medkit([0.0, 0.0, 0.0]));
-        assert_eq!(bar.next_scene_id(), Some("mise04-mesto"));
+        assert_eq!(bar.next_scene_id(), Some("MISE07-SARA"));
 
         // Reach objective -> jumps directly to ReachExit since enemy_count == 0.
         let target = bar.target_xz;
@@ -3047,7 +2904,7 @@ mod tests {
     #[test]
     fn campaign_chapter_state_nan_and_inf_inputs_stay_safe() {
         let mut ch = CampaignChapterState::for_mission(
-            "MISE04-MOTOREST",
+            "MISE07B-CHULIGANI",
             [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
             f32::NAN,
         );

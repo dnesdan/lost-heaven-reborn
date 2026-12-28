@@ -487,3 +487,200 @@ fn backing_mismatch_is_checked_only_after_lookup_reaches_a_write() {
         }
     }
 }
+
+#[test]
+fn lookup_runtime_backend_forwards_m59a_queries_to_runtime_lookup_world() {
+    struct QueryWorld {
+        base: World,
+        near_actor: Option<ActorReferenceId>,
+        local_pos: [f32; 3],
+        world_pos: [f32; 3],
+        in_area: Option<bool>,
+        active_cam: Option<FrameReferenceId>,
+        ai_state: u32,
+        can_see: bool,
+        seen_args: Vec<(ActorReferenceId, ActorReferenceId, f32, f32)>,
+    }
+
+    impl LookupWorldBackend for QueryWorld {
+        fn diagnostic_default_c_locale(&self) -> bool {
+            self.base.diagnostic_default_c_locale()
+        }
+        fn owner(&self) -> Result<Option<ActorReferenceId>, LookupError> {
+            Ok(Some(self.base.actor.reference()))
+        }
+        fn actor_frame(
+            &self,
+            actor: ActorReferenceId,
+        ) -> Result<Option<FrameReferenceId>, LookupError> {
+            self.base.actor_frame(actor)
+        }
+        fn primary(&self) -> Result<&[Option<ActorReferenceId>], LookupError> {
+            self.base.primary()
+        }
+        fn players(&self) -> Result<[Option<ActorReferenceId>; 2], LookupError> {
+            self.base.players()
+        }
+        fn secondary(&self) -> Result<&[Option<ActorReferenceId>], LookupError> {
+            self.base.secondary()
+        }
+        fn frames(&self) -> Result<&dyn FrameLookupBackend, LookupError> {
+            self.base.frames()
+        }
+        fn scene(&self) -> Result<SceneRoots, LookupError> {
+            self.base.scene()
+        }
+        fn message_beep(&mut self, arg: i32) -> Result<(), LookupError> {
+            self.base.message_beep(arg)
+        }
+        fn load_entity_process_state(
+            &mut self,
+            _: Option<ActorReferenceId>,
+        ) -> Result<crate::entity_actor::EntityProcessState, LookupError> {
+            Ok(Default::default())
+        }
+        fn store_entity_process_state(
+            &mut self,
+            _: Option<ActorReferenceId>,
+            _: &crate::entity_actor::EntityProcessState,
+        ) -> Result<(), LookupError> {
+            Ok(())
+        }
+    }
+
+    impl RuntimeLookupWorld for QueryWorld {
+        fn find_near_actor(
+            &mut self,
+            _: ActorReferenceId,
+            actor_type: i32,
+            _: Option<ActorReferenceId>,
+        ) -> Result<Option<ActorReferenceId>, RuntimeError> {
+            assert_eq!(actor_type, 4);
+            Ok(self.near_actor)
+        }
+        fn frame_local_position(&mut self, _: FrameReferenceId) -> Result<[f32; 3], RuntimeError> {
+            Ok(self.local_pos)
+        }
+        fn frame_world_pos(&mut self, _: FrameReferenceId) -> Result<[f32; 3], RuntimeError> {
+            Ok(self.world_pos)
+        }
+        fn is_point_in_area(
+            &mut self,
+            _: FrameReferenceId,
+            _: [f32; 3],
+        ) -> Result<Option<bool>, RuntimeError> {
+            Ok(self.in_area)
+        }
+        fn active_camera(&mut self) -> Result<Option<FrameReferenceId>, RuntimeError> {
+            Ok(self.active_cam)
+        }
+        fn enemy_state(&mut self, _: ActorReferenceId) -> Result<u32, RuntimeError> {
+            Ok(self.ai_state)
+        }
+        fn enemy_can_see(
+            &mut self,
+            observer: ActorReferenceId,
+            target: ActorReferenceId,
+            max_dist: f32,
+            fov_cos: f32,
+            _: Option<&crate::game_collision::GameCollision>,
+        ) -> Result<bool, RuntimeError> {
+            self.seen_args.push((observer, target, max_dist, fov_cos));
+            Ok(self.can_see)
+        }
+        fn runtime_message_beep(
+            &mut self,
+            fields: RuntimeView<'_>,
+            owner: &mut Option<ActorReferenceId>,
+            value: i32,
+        ) -> Result<(), LookupError> {
+            self.base.runtime_message_beep(fields, owner, value)
+        }
+    }
+
+    let mut memory = Memory::default();
+    let base = World::new(b"alpha");
+    let owner = base.actor.reference();
+    let other = base.other_actor.reference();
+    let frame = base.frame.reference();
+    let cam = base.backdrop.reference();
+    let mut world = QueryWorld {
+        base,
+        near_actor: Some(other),
+        local_pos: [1.0, 2.0, 3.0],
+        world_pos: [4.0, 5.0, 6.0],
+        in_area: Some(true),
+        active_cam: Some(cam),
+        ai_state: 4,
+        can_see: true,
+        seen_args: Vec::new(),
+    };
+
+    let source = concat!(
+        "commandblock 1\n",
+        "dim_flt 9\n",
+        "findnearactor 0, 1, Car\n",
+        "frm_getpos 0, 0\n",
+        "frm_getworldpos 0, 3\n",
+        "ispointinarea 3, 0, 6\n",
+        "getactivecamera 1\n",
+        "enemy_getstate flt[7]\n",
+        "enemy_watch act[0], act[1], flt[8], 0.5, 20.0\n",
+        "commandblock 0"
+    );
+    let mut program = CProgram::construct(ProgramSeed {
+        address_high_byte: 0x81,
+        padding_0d: [5; 3],
+        words_1c_2c: [0xdeadbeef; 5],
+        padding_31: [7; 3],
+        word_40: 0x12345678,
+        bytes_64: [0xff; 4],
+    });
+    program
+        .set_source_code(Some(source.as_bytes()), &mut memory)
+        .unwrap();
+    program.set_entity_vtable();
+    program.set_owner(Some(owner)).unwrap();
+    let progress = program.init_fresh_runtime(&mut memory).unwrap();
+    assert_eq!(progress.errors, 0);
+    {
+        let fields = &mut program.runtime.as_mut().unwrap().fields;
+        fields.actor_count = 2;
+        fields.actors = Some(
+            vec![
+                RuntimeReferenceSlot::Reference(owner),
+                RuntimeReferenceSlot::Empty,
+            ]
+            .into_boxed_slice(),
+        );
+        fields.frame_count = 2;
+        fields.frames = Some(
+            vec![
+                RuntimeReferenceSlot::Reference(frame),
+                RuntimeReferenceSlot::Empty,
+            ]
+            .into_boxed_slice(),
+        );
+    }
+
+    program
+        .call_owned_process(
+            16,
+            &mut DispatchBudget::new(64).unwrap(),
+            &mut LookupRuntimeBackend::new(&mut memory, &mut world),
+        )
+        .unwrap();
+
+    let fields = &program.runtime().unwrap().fields;
+    assert_eq!(fields.get_actor_reg(1), Some(other));
+    assert_eq!(fields.get_frame_reg(1), Some(cam));
+    let floats = fields.floats.as_deref().unwrap();
+    assert_eq!(&floats[0..3], &[1.0, 2.0, 3.0]);
+    assert_eq!(&floats[3..6], &[4.0, 5.0, 6.0]);
+    assert_eq!(floats[6], 1.0);
+    assert_eq!(floats[7], 4.0);
+    assert_eq!(floats[8], 1.0);
+    assert_eq!(world.seen_args, vec![(owner, other, 20.0, 0.5)]);
+
+    finish(&mut program, &mut memory);
+}

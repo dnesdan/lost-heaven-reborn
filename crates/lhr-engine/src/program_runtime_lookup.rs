@@ -64,6 +64,121 @@ pub trait RuntimeLookupWorld: LookupWorldBackend {
             "traffic sector sound lookup unavailable",
         ))
     }
+    /// `CMD_FINDNEARACTOR` (`116`, `C_program.cpp:4895-4924`): nearest live
+    /// actor matching `actor_type` (excluding `exclude` and cutscene-recorded
+    /// actors) to `source`'s world position. Default returns `Ok(None)` for
+    /// mock worlds; M59-B wires live global-actor scanning.
+    fn find_near_actor(
+        &mut self,
+        _source: ActorReferenceId,
+        _actor_type: i32,
+        _exclude: Option<ActorReferenceId>,
+    ) -> Result<Option<ActorReferenceId>, RuntimeError> {
+        Ok(None)
+    }
+    /// `CMD_FRM_GETPOS` (`249`, `C_program.cpp:6674-6689`): reads the frame's
+    /// local `[x, y, z]` position. Uses `presentation_owners().arena` when
+    /// available; otherwise defaults to `[0.0; 3]` for mock worlds.
+    fn frame_local_position(&mut self, frame: FrameReferenceId) -> Result<[f32; 3], RuntimeError> {
+        if let Ok(view) = self.presentation_owners() {
+            let key = crate::actor_world::live_frame_key(view.arena, frame)
+                .map_err(|why| RuntimeError::Effect(format!("FRM_GETPOS: {why}")))?;
+            return view
+                .arena
+                .frame_local_position(key)
+                .map_err(|why| RuntimeError::Effect(format!("FRM_GETPOS: {why:?}")));
+        }
+        Ok([0.0; 3])
+    }
+    /// `CMD_FRM_GETWORLDPOS` (`256`, `C_program.cpp:7324-7334`): reads the
+    /// frame's world `[x, y, z]` position. Uses `presentation_owners().arena`
+    /// or `LookupWorldBackend::frame_world_position` when available; otherwise
+    /// defaults to `[0.0; 3]` for mock worlds.
+    fn frame_world_pos(&mut self, frame: FrameReferenceId) -> Result<[f32; 3], RuntimeError> {
+        if let Ok(view) = self.presentation_owners() {
+            let key = crate::actor_world::live_frame_key(view.arena, frame)
+                .map_err(|why| RuntimeError::Effect(format!("FRM_GETWORLDPOS: {why}")))?;
+            return view
+                .arena
+                .frame_world_position(key)
+                .map_err(|why| RuntimeError::Effect(format!("FRM_GETWORLDPOS: {why:?}")));
+        }
+        match self.frame_world_position(frame) {
+            Ok(pos) => Ok(pos),
+            Err(LookupError::UnsupportedWorldBackend) => Ok([0.0; 3]),
+            Err(error) => Err(RuntimeError::Lookup(error)),
+        }
+    }
+    /// `CMD_ISPOINTINAREA` (`323`, `C_program.cpp:7637-7655`): tests whether
+    /// `point` lies inside `frame` when `frame` is `FrameKind::Area`. Returns
+    /// `Ok(None)` when `frame` is not an area (preserving the destination
+    /// register), or `Ok(Some(inside))` when tested.
+    fn is_point_in_area(
+        &mut self,
+        frame: FrameReferenceId,
+        point: [f32; 3],
+    ) -> Result<Option<bool>, RuntimeError> {
+        if let Ok(view) = self.presentation_owners() {
+            let key = crate::actor_world::live_frame_key(view.arena, frame)
+                .map_err(|why| RuntimeError::Effect(format!("ISPOINTINAREA: {why}")))?;
+            let state = view
+                .arena
+                .state(key)
+                .map_err(|why| RuntimeError::Effect(format!("ISPOINTINAREA: {why:?}")))?;
+            if state.kind != crate::frame_transform::FrameKind::Area {
+                return Ok(None);
+            }
+            view.arena
+                .update_frame(key)
+                .map_err(|why| RuntimeError::Effect(format!("ISPOINTINAREA update: {why:?}")))?;
+            let area_key = view
+                .arena
+                .area_key(key)
+                .map_err(|why| RuntimeError::Effect(format!("ISPOINTINAREA key: {why:?}")))?;
+            let inside = view
+                .arena
+                .area(area_key)
+                .map_err(|why| RuntimeError::Effect(format!("ISPOINTINAREA area: {why:?}")))?
+                .check_point(view.arena.area_storage(), point)
+                .map_err(|why| RuntimeError::Effect(format!("ISPOINTINAREA check: {why:?}")))?;
+            return Ok(Some(inside));
+        }
+        Ok(None)
+    }
+    /// `CMD_GETACTIVECAMERA` (`324`, `C_program.cpp:7598-7605`): returns the
+    /// active camera frame of the current scene, or `None` if unavailable.
+    fn active_camera(&mut self) -> Result<Option<FrameReferenceId>, RuntimeError> {
+        if let Ok(view) = self.presentation_owners() {
+            let scene_key = crate::actor_world::live_frame_key(view.arena, view.scene)
+                .map_err(|why| RuntimeError::Effect(format!("GETACTIVECAMERA scene: {why}")))?;
+            let cam = view
+                .arena
+                .scene_active_camera(crate::scene_ownership::SceneKey(scene_key))
+                .map_err(|why| RuntimeError::Effect(format!("GETACTIVECAMERA: {why:?}")))?;
+            return Ok(cam.map(|key| view.arena.lookup_reference(key.frame())));
+        }
+        Ok(None)
+    }
+    /// `CMD_ENTITY_GETSTATE` (`0x101d`, `jp_ai_entity.cpp:10957-10982`):
+    /// returns the entity's current AI state (normalized `ENTITY_STATE_*`,
+    /// defaulting to `0` for mock worlds or non-entities).
+    fn enemy_state(&mut self, actor: ActorReferenceId) -> Result<u32, RuntimeError> {
+        Ok(self.entity_ai_state(actor).ok().flatten().unwrap_or(0))
+    }
+    /// `CMD_ENTITY_WATCH` (`0x1035`, `jp_ai_entity.cpp:11411-11581`): tests
+    /// whether `observer` has line-of-sight to `target` within `max_dist`
+    /// exceeding visibility threshold `fov_cos`. Default returns `Ok(false)`
+    /// for mock tests; M59-B wires live Neck + TestLineV visibility.
+    fn enemy_can_see(
+        &mut self,
+        _observer: ActorReferenceId,
+        _target: ActorReferenceId,
+        _max_dist: f32,
+        _fov_cos: f32,
+        _collision: Option<&crate::game_collision::GameCollision>,
+    ) -> Result<bool, RuntimeError> {
+        Ok(false)
+    }
     fn runtime_message_beep(
         &mut self,
         fields: RuntimeView<'_>,
@@ -376,6 +491,50 @@ impl<B: RuntimeBackend, W: RuntimeLookupWorld> RuntimeBackend for LookupRuntimeB
     }
     fn set_traffic_sector_sound(&mut self, name: &[u8]) -> Result<(), RuntimeError> {
         self.world.set_traffic_sector_sound(name)
+    }
+    fn script_find_near_actor(
+        &mut self,
+        source: ActorReferenceId,
+        actor_type: i32,
+        exclude: Option<ActorReferenceId>,
+    ) -> Result<Option<ActorReferenceId>, RuntimeError> {
+        self.world.find_near_actor(source, actor_type, exclude)
+    }
+    fn script_frame_local_pos(
+        &mut self,
+        frame: FrameReferenceId,
+    ) -> Result<[f32; 3], RuntimeError> {
+        self.world.frame_local_position(frame)
+    }
+    fn script_frame_world_pos(
+        &mut self,
+        frame: FrameReferenceId,
+    ) -> Result<[f32; 3], RuntimeError> {
+        self.world.frame_world_pos(frame)
+    }
+    fn script_is_point_in_area(
+        &mut self,
+        frame: FrameReferenceId,
+        point: [f32; 3],
+    ) -> Result<Option<bool>, RuntimeError> {
+        self.world.is_point_in_area(frame, point)
+    }
+    fn script_active_camera(&mut self) -> Result<Option<FrameReferenceId>, RuntimeError> {
+        self.world.active_camera()
+    }
+    fn enemy_state(&mut self, actor: ActorReferenceId) -> Result<u32, RuntimeError> {
+        self.world.enemy_state(actor)
+    }
+    fn enemy_can_see(
+        &mut self,
+        observer: ActorReferenceId,
+        target: ActorReferenceId,
+        max_dist: f32,
+        fov_cos: f32,
+    ) -> Result<bool, RuntimeError> {
+        let collision = self.effects.game_collision().map(|c| &*c);
+        self.world
+            .enemy_can_see(observer, target, max_dist, fov_cos, collision)
     }
     fn random_source(&self) -> Option<crate::game_housekeeping::GameRandomSource> {
         self.effects.random_source()

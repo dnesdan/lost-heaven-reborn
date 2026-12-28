@@ -945,7 +945,7 @@ pub struct GameplaySessionState {
     pub pending_glass_shatter_sfx: bool,
     /// Lip-sync dubbing owner driving facial morph weights (`tables/dat/{speech}.dat`).
     pub dabing_owner: DabingOwner,
-    active_speech: Option<speech::ActiveSpeech>,
+    pub(in crate::mission_load_session) active_speech: Option<speech::ActiveSpeech>,
     /// Active speaking face frame with morph regions/levels driven by `dabing_owner`.
     pub lip_sync_face_frame: Option<FrameKey>,
     /// Fallback jaw/head bone `(frame, orig_local_pos, orig_local_rot)` when no
@@ -1646,7 +1646,7 @@ pub struct GameTickReport {
 }
 
 /// Default profile camera modes for `GameCameraRuntime::set_car`.
-struct GameplayCameraSettings;
+pub(super) struct GameplayCameraSettings;
 
 impl CameraSettings for GameplayCameraSettings {
     type Error = Infallible;
@@ -5704,6 +5704,33 @@ impl MissionLoadSession {
             speed_kmh,
             self.gameplay_tick.rain_effects_enabled,
         );
+        let script_weather = self.gameplay_tick.mission_scripts.script_weather;
+        if script_weather.active {
+            self.gameplay_tick.weather_particles.rain_scene = script_weather.on;
+            if let Some(override_rain) = script_weather.rain_intensity_override {
+                self.gameplay_tick.weather_particles.rain_intensity =
+                    if self.gameplay_tick.rain_effects_enabled {
+                        override_rain.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+            }
+        }
+        self.gameplay_tick
+            .mission_scripts
+            .tick_console_toasts(dt_ms);
+        if self.gameplay_tick.mission_scripts.car_damage_visible && in_car_now {
+            if let Some(hud) = self.indicators.as_mut() {
+                let health = self.gameplay_tick.combat.car_health;
+                let dmg = if health.is_finite() {
+                    (1.0 - (health / 100.0)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                hud.add_flags(crate::indicators::INDF_CAR_DAMAGE);
+                hud.set_car_damage(dmg);
+            }
+        }
         self.gameplay_tick.ballistics_fx.tick(dt_ms);
         if self.gameplay_tick.race_grid.is_some() {
             self.tick_race_grid(dt_ms, player_pos)?;
@@ -7205,7 +7232,10 @@ impl MissionLoadSession {
         self.freeride_setup.player()
     }
 
-    fn resolve_live_actor_frame(&self, actor: ActorReferenceId) -> Option<FrameKey> {
+    pub(in crate::mission_load_session) fn resolve_live_actor_frame(
+        &self,
+        actor: ActorReferenceId,
+    ) -> Option<FrameKey> {
         let loader = self.loader.as_ref()?;
         let frame_ref = loader.content.actors.world.state(actor).ok()?.frame?;
         let key = FrameKey(frame_ref.identity());
@@ -16275,7 +16305,7 @@ pub(super) mod tests {
             );
         }
 
-        // --- Part 2: campaign_chapter (MISE04-MOTOREST) hostile return-fire, headshot multiplier, Medkit heal, completion ---
+        // --- Part 2: campaign_chapter (MISE07B-CHULIGANI) hostile return-fire, headshot multiplier, Medkit heal, completion ---
         {
             let fixture = TestFixture::new("m35-campaign-chapter");
             let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
@@ -16283,7 +16313,7 @@ pub(super) mod tests {
                 spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
             session.game_inline.set_player(Some(player));
 
-            session.enable_mise01_mission("MISE04-MOTOREST", [0.0, 0.0, 0.0], 0.0);
+            session.enable_mise01_mission("MISE07B-CHULIGANI", [0.0, 0.0, 0.0], 0.0);
             assert!(session.gameplay_tick_state().campaign_chapter.active);
             assert_eq!(
                 session.gameplay_tick_state().campaign_chapter.enemy_count,
@@ -16463,7 +16493,7 @@ pub(super) mod tests {
                 ChapterPhase::ReachExit
             );
 
-            // Reach exit waypoint -> Complete -> next_campaign_transition_target == Some("mise05-mesto").
+            // Reach exit waypoint -> Complete -> next_campaign_transition_target == Some("mise08-hotel").
             let exit_xz = session.gameplay_tick_state().campaign_chapter.exit_xz;
             session
                 .arena
@@ -16479,7 +16509,7 @@ pub(super) mod tests {
             );
             assert_eq!(
                 session.next_campaign_transition_target(),
-                Some("mise05-mesto")
+                Some("mise08-hotel")
             );
 
             // Retry from game over clears grenade_explosions and resets chapter cleanly.
@@ -18008,7 +18038,7 @@ pub(super) mod tests {
             );
 
             // 3b: Chapter enemy reconciliation gates out non-chapter hits and restores mismatched `prev_idx`.
-            session.enable_mise01_mission("MISE04-MOTOREST", [0.0, 0.0, 0.0], 0.0);
+            session.enable_mise01_mission("MISE07B-CHULIGANI", [0.0, 0.0, 0.0], 0.0);
             assert!(session.gameplay_tick.campaign_chapter.active);
             let enemy0_xz = session.gameplay_tick.campaign_chapter.enemies_slice()[0].pos_xz;
             let enemy0_hp_before = session.gameplay_tick.campaign_chapter.enemies_slice()[0].hp;

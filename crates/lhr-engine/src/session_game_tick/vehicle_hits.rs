@@ -36,7 +36,10 @@ impl VehicleMeshHit {
 impl MissionLoadSession {
     /// Roadblocks and some traffic visuals have no C_car. A resolved actor
     /// must still own this incarnation of the model, including after a retry.
-    fn hit_car_actor(&self, frame: FrameKey) -> Result<Option<ActorReferenceId>, String> {
+    pub(super) fn hit_car_actor(
+        &self,
+        frame: FrameKey,
+    ) -> Result<Option<ActorReferenceId>, String> {
         let candidate = match self
             .arena
             .user_data(frame)
@@ -305,6 +308,9 @@ impl MissionLoadSession {
         let Some(actor) = self.hit_car_actor(frame)? else {
             return Ok(true);
         };
+        if self.gameplay_tick.mission_scripts.is_car_unbreakable(actor) {
+            return Ok(false);
+        }
         let world = &mut self.loader.as_mut().unwrap().content.actors.world;
         if world.actor_dead(actor).map_err(actor_error)? {
             return Ok(false);

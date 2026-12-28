@@ -905,7 +905,7 @@ impl MissionLoadSession {
     /// mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:7957-7969,
     /// game/actors/C_human.cpp:1694-1719,4866-4871. The timer exit to
     /// ACTSTATE_NONE was checked at Game.exe RVA 0x17aba0 (REA ev_2edfd73b63).
-    pub(super) fn finish_human_death(
+    pub(in crate::mission_load_session) fn finish_human_death(
         &mut self,
         state: &mut MissionScriptTickState,
         report: &mut MissionScriptTickReport,

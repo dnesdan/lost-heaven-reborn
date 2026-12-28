@@ -19,8 +19,8 @@ use crate::session_vehicle_audio_bridge::speech::{Speaker, SpeechOwner, SpeechPl
 pub const MAX_SPEECH_CHANNELS: usize = 4;
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct ActiveSpeech {
-    pub(super) playback: SpeechPlayback,
+pub(in crate::mission_load_session) struct ActiveSpeech {
+    pub(in crate::mission_load_session) playback: SpeechPlayback,
     pub(super) channel: usize,
     pub(super) root: Option<FrameReferenceId>,
     pub(super) target: Option<FrameReferenceId>,
@@ -328,7 +328,7 @@ impl MissionLoadSession {
             .is_some_and(|frame| self.under_speaker(root, frame))
     }
 
-    pub(super) fn reconcile_speech(&mut self) {
+    pub(in crate::mission_load_session) fn reconcile_speech(&mut self) {
         let Some(active) = self.gameplay_tick.active_speech.as_ref() else {
             return;
         };

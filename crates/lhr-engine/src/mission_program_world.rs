@@ -1160,6 +1160,125 @@ impl<D: MissionProgramDiagnostic> RuntimeLookupWorld for MissionLookupWorld<'_, 
         }
         Ok(())
     }
+    fn find_near_actor(
+        &mut self,
+        source: ActorReferenceId,
+        actor_type: i32,
+        exclude: Option<ActorReferenceId>,
+    ) -> Result<Option<ActorReferenceId>, RuntimeError> {
+        const CUTSCENE_RECORDED: u32 = crate::car_actor_methods::ACTF_CUTSCENE_RECORDED as u32;
+        let Some(src_pos) = resolve_lookup_actor_pos(self.world, self.arena, source) else {
+            return Ok(None);
+        };
+        let mut best: Option<(ActorReferenceId, f32)> = None;
+        for candidate in self.world.owned_actor_references() {
+            if candidate == source || exclude == Some(candidate) {
+                continue;
+            }
+            if self.world.phase(candidate) != Ok(ActorPhase::Ready) {
+                continue;
+            }
+            let Ok(base) = self.world.state(candidate) else {
+                continue;
+            };
+            if base.get_dead()
+                || base.actor_type() as i32 != actor_type
+                || (base.act_flags() & CUTSCENE_RECORDED) != 0
+            {
+                continue;
+            }
+            let Some(pos) = resolve_lookup_actor_pos(self.world, self.arena, candidate) else {
+                continue;
+            };
+            let dx = pos[0] - src_pos[0];
+            let dy = pos[1] - src_pos[1];
+            let dz = pos[2] - src_pos[2];
+            let dist_sq = dx * dx + dy * dy + dz * dz;
+            if dist_sq.is_finite() && best.is_none_or(|(_, best_sq)| dist_sq < best_sq) {
+                best = Some((candidate, dist_sq));
+            }
+        }
+        Ok(best.map(|(actor, _)| actor))
+    }
+    fn enemy_can_see(
+        &mut self,
+        observer: ActorReferenceId,
+        target: ActorReferenceId,
+        max_dist: f32,
+        fov_cos: f32,
+        collision: Option<&crate::game_collision::GameCollision>,
+    ) -> Result<bool, RuntimeError> {
+        if observer == target || !max_dist.is_finite() || max_dist <= 0.0 || !fov_cos.is_finite() {
+            return Ok(false);
+        }
+        let Ok(obs_state) = self.world.state(observer) else {
+            return Ok(false);
+        };
+        let Ok(tgt_state) = self.world.state(target) else {
+            return Ok(false);
+        };
+        if obs_state.get_dead() || tgt_state.get_dead() {
+            return Ok(false);
+        }
+        let tgt_type = tgt_state.actor_type();
+        let Some(obs_pos) = resolve_lookup_actor_pos(self.world, self.arena, observer) else {
+            return Ok(false);
+        };
+        let Some(tgt_pos) = resolve_lookup_actor_pos(self.world, self.arena, target) else {
+            return Ok(false);
+        };
+        let Some(obs_fwd) = resolve_lookup_actor_dir(self.world, self.arena, observer) else {
+            return Ok(false);
+        };
+        let eye = [obs_pos[0], obs_pos[1] + 1.55, obs_pos[2]];
+        let tgt_y_off = if matches!(tgt_type, 2 | 3 | 27) {
+            1.55
+        } else {
+            0.85
+        };
+        let tgt_point = [tgt_pos[0], tgt_pos[1] + tgt_y_off, tgt_pos[2]];
+        let delta = [
+            tgt_point[0] - eye[0],
+            tgt_point[1] - eye[1],
+            tgt_point[2] - eye[2],
+        ];
+        let dist_sq = delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
+        if !dist_sq.is_finite() || dist_sq > max_dist * max_dist {
+            return Ok(false);
+        }
+        if dist_sq < 1e-8 {
+            return Ok(true);
+        }
+        let inv_dist = dist_sq.sqrt().recip();
+        let to_target = [
+            delta[0] * inv_dist,
+            delta[1] * inv_dist,
+            delta[2] * inv_dist,
+        ];
+        let dot = obs_fwd[0] * to_target[0] + obs_fwd[1] * to_target[1] + obs_fwd[2] * to_target[2];
+        if !dot.is_finite() || dot < fov_cos {
+            return Ok(false);
+        }
+        if let Some(collision) = collision {
+            let request = crate::collision_query::CollisionLineRequest {
+                origin: eye,
+                delta,
+                selector: -1,
+                reject_mask: 0,
+            };
+            let mut outputs = crate::collision_query::CollisionLineOutputs::default();
+            let mut traversal = crate::collision_query::CollisionTraversalState::default();
+            let mut no_dyn = crate::game_collision::NoDynamicCollisionResolver;
+            if let Ok(Some(hit)) =
+                collision.test_line_v(&request, &mut outputs, &mut traversal, &mut no_dyn)
+            {
+                if hit.fraction < 0.999 {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
     fn runtime_message_beep(
         &mut self,
         fields: RuntimeView<'_>,
@@ -1169,6 +1288,60 @@ impl<D: MissionProgramDiagnostic> RuntimeLookupWorld for MissionLookupWorld<'_, 
         self.diagnostic
             .message_beep(self.world, self.arena, fields, owner, self.scene, argument)
     }
+}
+
+fn resolve_lookup_actor_pos(
+    world: &ActorWorld,
+    arena: &mut ModelArena,
+    actor: ActorReferenceId,
+) -> Option<[f32; 3]> {
+    let base = world.state(actor).ok()?;
+    if let Some(frame) = base.frame_id() {
+        if let Ok(key) = crate::actor_world::live_frame_key(arena, frame) {
+            if let Ok(pos) = arena.frame_world_position(key) {
+                if pos.iter().all(|v| v.is_finite()) {
+                    return Some(pos);
+                }
+            }
+        }
+    }
+    let pos = base.pos();
+    pos.iter().all(|v| v.is_finite()).then_some(pos)
+}
+
+fn resolve_lookup_actor_dir(
+    world: &ActorWorld,
+    arena: &mut ModelArena,
+    actor: ActorReferenceId,
+) -> Option<[f32; 3]> {
+    let normalize = |d: [f32; 3]| -> Option<[f32; 3]> {
+        if !d.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let len_sq = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        if !len_sq.is_finite() || len_sq <= 1e-8 {
+            return None;
+        }
+        let inv = len_sq.sqrt().recip();
+        Some([d[0] * inv, d[1] * inv, d[2] * inv])
+    };
+    let base = world.state(actor).ok()?;
+    if let Some(frame) = base.frame_id() {
+        if let Ok(key) = crate::actor_world::live_frame_key(arena, frame) {
+            if let Ok(dir) = arena.frame_world_direction(key) {
+                if let Some(unit) = normalize(dir) {
+                    return Some(unit);
+                }
+            }
+        }
+    }
+    if let Some(unit) = normalize(base.dir()) {
+        return Some(unit);
+    }
+    world
+        .human(actor)
+        .ok()
+        .and_then(|human| normalize(human.dir()))
 }
 
 /// One entity init/tick pass failed at actor admission or runtime dispatch.

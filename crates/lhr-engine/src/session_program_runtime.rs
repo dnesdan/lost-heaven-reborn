@@ -373,7 +373,7 @@ impl RuntimeBackend for SessionProgramEffects<'_> {
     }
     fn effect(
         &mut self,
-        fields: RuntimeView<'_>,
+        mut fields: RuntimeView<'_>,
         effect: RuntimeEffect,
         _published: Option<&ScalarParameter>,
     ) -> Result<(), String> {
@@ -712,18 +712,9 @@ impl RuntimeBackend for SessionProgramEffects<'_> {
                 self.vehicles.gameplay.mission_scripts.compass_target = target;
             }
             ModelStopAnim(frame) => self.presentation.remove_animation_model(frame)?,
-            HumanSet8Slot { .. }
-            | ChangeMission { .. }
-            | HumanTalk { .. }
-            | DebugText { .. }
-            | ConsoleAddText(_)
-            | EntityMove { .. }
-            | EntityLockState { .. }
-            | EntityLookTo { .. }
+            effect @ (ConsoleAddText(_)
+            | EntityGroupNew { .. }
             | EntityGroupAdd { .. }
-            | EntityMoveToCar { .. }
-            | HumanCanDie { .. }
-            | HumanLookToActor { .. }
             | WeatherReset
             | WeatherSetParam { .. }
             | CarUnbreakable { .. }
@@ -733,7 +724,54 @@ impl RuntimeBackend for SessionProgramEffects<'_> {
             | EntityRunCloserTo { .. }
             | EntityStepAway { .. }
             | EntityStrafe { .. }
-            | EntityJump { .. } => {}
+            | EntityJump { .. }
+            | SetLmLevel { .. }
+            | DisableColls { .. }
+            | WingmanDelIndicator { .. }
+            | HumanChangeModel { .. }
+            | HumanDeath { .. }
+            | CarSetSpeed { .. }
+            | HumanFromCar { .. }
+            | GetPoliceNumPredators { .. }
+            | SetTankHitCount { .. }
+            | DestroyPhysicalObject { .. }
+            | HumanStopTalk { .. }
+            | CarDamageVisible(_)
+            | GroupDisband { .. }
+            | EntityCarEscape { .. }
+            | EntitySetState { .. }
+            | EntityBlockCheckpoint { .. }
+            | EntityGroupAddCar { .. }
+            | EntityGroupChcipniHajzle { .. }) => {
+                let mut scripts = std::mem::take(&mut self.vehicles.gameplay.mission_scripts);
+                let result = {
+                    let mut m59 = scripts.m59_refs();
+                    super::mission_script_tick::m59_effects::handle_m59_effect(
+                        &mut fields,
+                        effect,
+                        &mut m59,
+                        &mut self.presentation,
+                        &mut self.vehicles,
+                        self.game,
+                        self.police,
+                        self.ai_police,
+                        &mut self.actions,
+                        self.indicators.as_deref_mut(),
+                    )
+                };
+                self.vehicles.gameplay.mission_scripts = scripts;
+                result?;
+            }
+            HumanSet8Slot { .. }
+            | ChangeMission { .. }
+            | HumanTalk { .. }
+            | DebugText { .. }
+            | EntityMove { .. }
+            | EntityLockState { .. }
+            | EntityLookTo { .. }
+            | EntityMoveToCar { .. }
+            | HumanCanDie { .. }
+            | HumanLookToActor { .. } => {}
             RecClear
             | RecAddActor { .. }
             | RecLoad { .. }
@@ -746,16 +784,6 @@ impl RuntimeBackend for SessionProgramEffects<'_> {
             Vehicle(_) => return Err("script vehicle requires the mission world".into()),
             SetMissionNumber(n) => {
                 self.mission_counters.set_mission_number(n);
-            }
-            EntityGroupNew { float_register, .. } => {
-                let next = &mut self.vehicles.gameplay.mission_scripts.next_ai_group_id;
-                *next = next.saturating_add(1).max(1);
-                let group_id = *next;
-                if let Some(bank) = fields.floats.as_mut() {
-                    if let Some(slot) = bank.get_mut(float_register) {
-                        *slot = group_id as f32;
-                    }
-                }
             }
             GetMissionNumber(register) => {
                 if let Some(bank) = fields.floats.as_mut() {
@@ -1293,6 +1321,16 @@ impl MissionLoadSession {
             .detector_game_done(&mut self.arena, actor, &mut effects)
     }
 
+    fn flush_pending_session_m59_effects(&mut self) {
+        if self.gameplay_tick.mission_scripts.pending_m59.is_empty() {
+            return;
+        }
+        let mut scripts = std::mem::take(&mut self.gameplay_tick.mission_scripts);
+        let mut report = super::MissionScriptTickReport::default();
+        self.apply_pending_m59_world_effects(&mut scripts, &mut report);
+        self.gameplay_tick.mission_scripts = scripts;
+    }
+
     fn with_owned_actor_programs<D: MissionProgramDiagnostic, R>(
         &mut self,
         diagnostic: &mut D,
@@ -1308,42 +1346,48 @@ impl MissionLoadSession {
             self,
             |session| &mut session.precision,
             |session| {
-                let scene = session.scene.as_mut().ok_or_else(|| {
-                    SessionActorProgramError::SourceUnavailable("session Scene unavailable".into())
-                })?;
-                let loader = session.loader.as_mut().unwrap();
-                let mut effects = SessionProgramEffects {
-                    objects: super::script_objects::borrow_objects!(session),
-                    presentation: presentation::borrow_presentation!(session)
-                        .with_animation_models(&mut loader.anim_models),
-                    game: &mut session.game_inline,
-                    police: &mut session.police_init,
-                    police_arrival: session.incoming_change.as_deref(),
-                    ai_police: &mut session.ai_manager.police,
-                    indicators: session.indicators.as_mut(),
-                    mission_counters: &mut session.mission_counters,
-                    vehicles: super::game_tick::script_vehicle::borrow_vehicles!(session),
-                    actions: borrow_actions!(session),
-                };
-                let (world, factory) = loader.content.script_actor_owners();
-                operation(
-                    world,
-                    &mut MissionProgramWorldContext::new(
-                        &mut session.arena,
-                        scene,
-                        &mut effects,
-                        diagnostic,
-                        locales,
+                let out = {
+                    let scene = session.scene.as_mut().ok_or_else(|| {
+                        SessionActorProgramError::SourceUnavailable(
+                            "session Scene unavailable".into(),
+                        )
+                    })?;
+                    let loader = session.loader.as_mut().unwrap();
+                    let mut effects = SessionProgramEffects {
+                        objects: super::script_objects::borrow_objects!(session),
+                        presentation: presentation::borrow_presentation!(session)
+                            .with_animation_models(&mut loader.anim_models),
+                        game: &mut session.game_inline,
+                        police: &mut session.police_init,
+                        police_arrival: session.incoming_change.as_deref(),
+                        ai_police: &mut session.ai_manager.police,
+                        indicators: session.indicators.as_mut(),
+                        mission_counters: &mut session.mission_counters,
+                        vehicles: super::game_tick::script_vehicle::borrow_vehicles!(session),
+                        actions: borrow_actions!(session),
+                    };
+                    let (world, factory) = loader.content.script_actor_owners();
+                    operation(
+                        world,
+                        &mut MissionProgramWorldContext::new(
+                            &mut session.arena,
+                            scene,
+                            &mut effects,
+                            diagnostic,
+                            locales,
+                        )
+                        .with_vehicle_sectors(&mut session.vehicle_sectors)
+                        .with_actor_factory(factory)
+                        .with_inventory_definitions(&session.definition_tables)
+                        .with_session_progress(
+                            super::garage::borrow_garage!(session),
+                            &session.freeride,
+                            &mut session.traffic_ratios,
+                        ),
                     )
-                    .with_vehicle_sectors(&mut session.vehicle_sectors)
-                    .with_actor_factory(factory)
-                    .with_inventory_definitions(&session.definition_tables)
-                    .with_session_progress(
-                        super::garage::borrow_garage!(session),
-                        &session.freeride,
-                        &mut session.traffic_ratios,
-                    ),
-                )
+                };
+                session.flush_pending_session_m59_effects();
+                out
             },
         )
     }
@@ -1419,7 +1463,7 @@ impl MissionLoadSession {
                 vehicles: super::game_tick::script_vehicle::borrow_vehicles!(session),
                 actions: borrow_actions!(session),
             };
-            loader.content.global_program_run_in_world(
+            let out = loader.content.global_program_run_in_world(
                 name,
                 game,
                 budget,
@@ -1437,7 +1481,9 @@ impl MissionLoadSession {
                     &session.freeride,
                     &mut session.traffic_ratios,
                 ),
-            )
+            );
+            session.flush_pending_session_m59_effects();
+            out
         };
         if crate::native_precision::current_precision().is_some() {
             dispatch(self)
@@ -1549,7 +1595,10 @@ impl MissionLoadSession {
                             return Ok(());
                         }
                     }
-                    other => return other,
+                    other => {
+                        session.flush_pending_session_m59_effects();
+                        return other;
+                    }
                 }
             },
         )
