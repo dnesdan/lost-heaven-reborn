@@ -70,8 +70,8 @@ use lhr_engine::{
     },
     session_input::KeyboardMouseInput,
     session_vehicle_audio_bridge::{
-        mafia_music, release_gameplay_audio_bridge, select_authentic_gameplay_sound_paths,
-        sync_gameplay_audio, GameplayAudioBridge, SpatialAudioSources,
+        mafia_music, release_gameplay_audio_bridge, sync_gameplay_audio, FootstepSurface,
+        GameplayAudioBridge, SpatialAudioSources,
     },
     session_world_fx,
 };
@@ -141,6 +141,501 @@ fn camera_mode_label_for(mode: u8) -> &'static str {
 /// Returns `true` for the interactive Carcyclopedia showroom (`autosalon`).
 pub fn is_carcyclopedia_mission(mission: &str) -> bool {
     mission.trim().eq_ignore_ascii_case("autosalon")
+}
+
+/// Canonical 16:9 letterboxed presentation canvas for in-window FMV playback.
+pub(crate) const FMV_CANVAS_SIZE: [u32; 2] = [1280, 720];
+
+/// Returns candidate video stems (resolved via `.avi -> .bik -> .mp4`) for FMV
+/// mission scenes such as `"fmv konec"` and `"fmv intermezzo05"`.
+pub(crate) fn fmv_video_candidates_for_mission(mission: &str) -> Vec<String> {
+    let lower = mission.trim().to_ascii_lowercase();
+    if !lower.starts_with("fmv") {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+    let mut push_unique = |name: &str| {
+        let trimmed = name.trim();
+        if !trimmed.is_empty()
+            && !candidates
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            candidates.push(trimmed.to_string());
+        }
+    };
+    match lower.as_str() {
+        "fmv konec" => {
+            push_unique("konec");
+            push_unique("fmv konec");
+            push_unique("fmv_konec");
+            push_unique("outro");
+            push_unique("ending");
+        }
+        "fmv intermezzo05" => {
+            push_unique("intermezzo05");
+            push_unique("intermezzo5");
+            push_unique("fmv intermezzo05");
+            push_unique("fmv_intermezzo05");
+        }
+        _ => {
+            if let Some(rest) = lower.strip_prefix("fmv ") {
+                push_unique(rest);
+            } else if let Some(rest) = lower.strip_prefix("fmv_") {
+                push_unique(rest);
+            }
+            push_unique(&lower);
+            push_unique(&lower.replace(' ', "_"));
+        }
+    }
+    candidates
+}
+
+/// Resolves the first existing video file under `root` for an FMV mission scene.
+/// Returns `None` gracefully when no matching `.avi`/`.bik`/`.mp4` exists on disk.
+pub(crate) fn resolve_mission_fmv_video(root: &Path, mission: &str) -> Option<(String, PathBuf)> {
+    for candidate in fmv_video_candidates_for_mission(mission) {
+        if let Some(path) = lhr_engine::video_player::resolve_video_path(root, &candidate) {
+            return Some((candidate, path));
+        }
+    }
+    None
+}
+
+/// Fills `canvas` with opaque black (`[0, 0, 0, 255]`) at `dst_w x dst_h`,
+/// resizing in-place without reallocating when capacity is already sufficient.
+pub(crate) fn clear_fmv_canvas_opaque_black(canvas: &mut Vec<u8>, dst_w: u32, dst_h: u32) {
+    let Some(dst_len) = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .and_then(|v| v.checked_mul(4))
+    else {
+        canvas.clear();
+        return;
+    };
+    canvas.resize(dst_len, 0);
+    for px in canvas.as_chunks_mut::<4>().0 {
+        px[0] = 0;
+        px[1] = 0;
+        px[2] = 0;
+        px[3] = 255;
+    }
+}
+
+/// Blits an RGBA8 video frame (`src_w x src_h`) into a caller-reused RGBA8
+/// canvas buffer of `dst_w x dst_h` within `rect` using bilinear filtering,
+/// avoiding per-frame heap allocations during steady-state playback.
+pub(crate) fn blit_video_frame_letterboxed_into(
+    frame_rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    rect: lhr_engine::video_player::VideoRect,
+    canvas: &mut Vec<u8>,
+) {
+    if dst_w == 0 || dst_h == 0 {
+        canvas.clear();
+        return;
+    }
+    let dst_w_usize = dst_w as usize;
+    let dst_h_usize = dst_h as usize;
+    let Some(dst_len) = dst_w_usize
+        .checked_mul(dst_h_usize)
+        .and_then(|v| v.checked_mul(4))
+    else {
+        canvas.clear();
+        return;
+    };
+    if canvas.len() != dst_len {
+        clear_fmv_canvas_opaque_black(canvas, dst_w, dst_h);
+    }
+    if src_w == 0 || src_h == 0 || rect.is_empty() {
+        return;
+    }
+    let src_w_usize = src_w as usize;
+    let src_h_usize = src_h as usize;
+    let Some(src_len) = src_w_usize
+        .checked_mul(src_h_usize)
+        .and_then(|v| v.checked_mul(4))
+    else {
+        return;
+    };
+    if frame_rgba.len() < src_len {
+        return;
+    }
+
+    let dst_w_i32 = dst_w.min(i32::MAX as u32) as i32;
+    let dst_h_i32 = dst_h.min(i32::MAX as u32) as i32;
+    let x_start = rect.left.clamp(0, dst_w_i32);
+    let x_end = rect.left.saturating_add(rect.right).clamp(0, dst_w_i32);
+    let y_start = rect.top.clamp(0, dst_h_i32);
+    let y_end = rect.top.saturating_add(rect.bottom).clamp(0, dst_h_i32);
+    if x_start >= x_end || y_start >= y_end {
+        return;
+    }
+
+    let rect_w_f = rect.right as f32;
+    let rect_h_f = rect.bottom as f32;
+    let src_w_f = src_w as f32;
+    let src_h_f = src_h as f32;
+    let max_sx = (src_w - 1) as f32;
+    let max_sy = (src_h - 1) as f32;
+
+    for dy in y_start..y_end {
+        let v = ((((dy - rect.top) as f32 + 0.5) * src_h_f / rect_h_f) - 0.5).clamp(0.0, max_sy);
+        let y0 = v.floor() as usize;
+        let y1 = (y0 + 1).min(src_h_usize - 1);
+        let wy = v - (y0 as f32);
+        let inv_wy = 1.0 - wy;
+
+        let dst_row_offset = (dy as usize) * dst_w_usize * 4;
+        for dx in x_start..x_end {
+            let u =
+                ((((dx - rect.left) as f32 + 0.5) * src_w_f / rect_w_f) - 0.5).clamp(0.0, max_sx);
+            let x0 = u.floor() as usize;
+            let x1 = (x0 + 1).min(src_w_usize - 1);
+            let wx = u - (x0 as f32);
+            let inv_wx = 1.0 - wx;
+
+            let i00 = (y0 * src_w_usize + x0) * 4;
+            let i10 = (y0 * src_w_usize + x1) * 4;
+            let i01 = (y1 * src_w_usize + x0) * 4;
+            let i11 = (y1 * src_w_usize + x1) * 4;
+
+            let w00 = inv_wx * inv_wy;
+            let w10 = wx * inv_wy;
+            let w01 = inv_wx * wy;
+            let w11 = wx * wy;
+
+            let dst_idx = dst_row_offset + (dx as usize) * 4;
+            for c in 0..4 {
+                let sample = f32::from(frame_rgba[i00 + c]) * w00
+                    + f32::from(frame_rgba[i10 + c]) * w10
+                    + f32::from(frame_rgba[i01 + c]) * w01
+                    + f32::from(frame_rgba[i11 + c]) * w11;
+                canvas[dst_idx + c] = sample.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+fn build_fmv_fullscreen_quad(texture: lhr_render::Texture) -> Mesh {
+    let w = FMV_CANVAS_SIZE[0] as f32;
+    let h = FMV_CANVAS_SIZE[1] as f32;
+    Mesh {
+        material: Default::default(),
+        vertices: vec![
+            Vertex {
+                position: [0.0, 0.0, 0.0],
+                uv: [0.0, 0.0],
+            },
+            Vertex {
+                position: [w, 0.0, 0.0],
+                uv: [1.0, 0.0],
+            },
+            Vertex {
+                position: [w, h, 0.0],
+                uv: [1.0, 1.0],
+            },
+            Vertex {
+                position: [0.0, h, 0.0],
+                uv: [0.0, 1.0],
+            },
+        ],
+        indices: vec![0, 1, 2, 0, 2, 3],
+        texture: Some(Arc::new(texture)),
+    }
+}
+
+/// Input events routed to an active in-window skippable FMV player.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FmvSkipInput {
+    Key(KeyCode),
+    MouseClick,
+}
+
+impl FmvSkipInput {
+    pub(crate) fn is_skip_trigger(self) -> bool {
+        matches!(
+            self,
+            Self::Key(KeyCode::Escape | KeyCode::Space | KeyCode::Enter | KeyCode::NumpadEnter)
+                | Self::MouseClick
+        )
+    }
+}
+
+/// Observable playback phase of [`InWindowFmvStateMachine`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum InWindowFmvPhase {
+    Idle,
+    Playing { name: String },
+}
+
+/// One queued video item for in-window playback.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct QueuedFmvEntry {
+    pub(crate) name: String,
+    pub(crate) aspect_hint: Option<(f32, f32)>,
+}
+
+/// Skippable in-window FMV queue and lifecycle state machine shared by
+/// [`LiveGameplaySessionController`] and `MainShellApp`.
+pub(crate) struct InWindowFmvStateMachine<P> {
+    active: Option<(String, P)>,
+    queue: std::collections::VecDeque<QueuedFmvEntry>,
+}
+
+impl<P> Default for InWindowFmvStateMachine<P> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<P> InWindowFmvStateMachine<P> {
+    pub(crate) fn new() -> Self {
+        Self {
+            active: None,
+            queue: std::collections::VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn phase(&self) -> InWindowFmvPhase {
+        match &self.active {
+            Some((name, _)) => InWindowFmvPhase::Playing { name: name.clone() },
+            None => InWindowFmvPhase::Idle,
+        }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub(crate) fn active_mut(&mut self) -> Option<&mut P> {
+        self.active.as_mut().map(|(_, player)| player)
+    }
+
+    pub(crate) fn enqueue(&mut self, name: impl Into<String>, aspect_hint: Option<(f32, f32)>) {
+        let name = name.into();
+        if !name.trim().is_empty() {
+            self.queue.push_back(QueuedFmvEntry { name, aspect_hint });
+        }
+    }
+
+    /// Pops entries from the queue until one opens cleanly, gracefully skipping
+    /// any missing video files or unavailable decoders.
+    pub(crate) fn start_next_available(
+        &mut self,
+        mut open: impl FnMut(&QueuedFmvEntry) -> Option<P>,
+    ) -> bool {
+        if self.active.is_some() {
+            return true;
+        }
+        while let Some(entry) = self.queue.pop_front() {
+            if let Some(player) = open(&entry) {
+                self.active = Some((entry.name, player));
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Handles a skip key (`Esc`/`Space`/`Enter`) or mouse click while an FMV
+    /// is playing. Returns `true` when input was consumed by the active FMV.
+    pub(crate) fn handle_skip_input(
+        &mut self,
+        input: FmvSkipInput,
+        on_skip: impl FnOnce(&mut P),
+    ) -> bool {
+        if self.active.is_none() {
+            return false;
+        }
+        if input.is_skip_trigger() {
+            if let Some((_, mut player)) = self.active.take() {
+                on_skip(&mut player);
+            }
+            self.queue.clear();
+        }
+        true
+    }
+
+    /// Finishes the current video cleanly at natural end-of-stream and starts
+    /// the next queued video if any exists.
+    pub(crate) fn finish_current_and_advance(
+        &mut self,
+        on_finish: impl FnOnce(&mut P),
+        open: impl FnMut(&QueuedFmvEntry) -> Option<P>,
+    ) -> bool {
+        if let Some((_, mut player)) = self.active.take() {
+            on_finish(&mut player);
+        }
+        self.start_next_available(open)
+    }
+
+    /// Stops any active FMV cleanly and drops all queued entries.
+    pub(crate) fn shutdown(&mut self, on_stop: impl FnOnce(&mut P)) {
+        if let Some((_, mut player)) = self.active.take() {
+            on_stop(&mut player);
+        }
+        self.queue.clear();
+    }
+}
+
+/// Active DX12 fullscreen letterboxed FMV player backed by
+/// [`lhr_engine::video_player::InteractiveVideoPlayback`] sharing the host
+/// window's `RenderDevice` without disturbing the 3D scene renderer.
+pub(crate) struct InWindowFmvPlayer {
+    playback: lhr_engine::video_player::InteractiveVideoPlayback,
+    rect: lhr_engine::video_player::VideoRect,
+    renderer: Renderer,
+    canvas_rgba: Vec<u8>,
+    uploaded_frame_index: Option<usize>,
+    last_tick: Option<Instant>,
+}
+
+impl InWindowFmvPlayer {
+    /// Resolves `entry.name` under `root` and opens a streaming/buffered
+    /// [`lhr_engine::video_player::InteractiveVideoPlayback`]. Returns `None`
+    /// gracefully if the video file is absent or cannot be decoded (e.g. when
+    /// `ffmpeg` is not installed).
+    pub(crate) fn try_open(
+        root: &Path,
+        entry: &QueuedFmvEntry,
+        gpu: lhr_render::RenderDevice,
+        format: wgpu::TextureFormat,
+        linear: bool,
+    ) -> Option<Self> {
+        let resolved = lhr_engine::video_player::resolve_video_path(root, &entry.name)?;
+        let mut playback = match lhr_engine::video_player::InteractiveVideoPlayback::open(&resolved)
+        {
+            Ok(playback) => playback,
+            Err(error) => {
+                eprintln!(
+                    "In-window FMV '{}' skipped ({error}); resuming scene",
+                    entry.name
+                );
+                return None;
+            }
+        };
+        let src_w = playback.width();
+        let src_h = playback.height();
+        let (sx, sy) = entry.aspect_hint.unwrap_or((src_w as f32, src_h as f32));
+        let [dst_w, dst_h] = FMV_CANVAS_SIZE;
+        let rect = lhr_engine::video_player::compute_play_logo_rect(dst_w, dst_h, sx, sy);
+        let Some(first_frame) = playback.current_frame() else {
+            playback.skip();
+            return None;
+        };
+        let mut canvas_rgba = Vec::new();
+        clear_fmv_canvas_opaque_black(&mut canvas_rgba, dst_w, dst_h);
+        blit_video_frame_letterboxed_into(
+            first_frame,
+            src_w,
+            src_h,
+            dst_w,
+            dst_h,
+            rect,
+            &mut canvas_rgba,
+        );
+        let scene = Scene {
+            meshes: vec![build_fmv_fullscreen_quad(lhr_render::Texture {
+                width: dst_w,
+                height: dst_h,
+                rgba: canvas_rgba.clone(),
+                repeat: [false; 2],
+            })],
+        };
+        let renderer = match Renderer::with_device(gpu, &scene, format, linear) {
+            Ok(renderer) => renderer,
+            Err(error) => {
+                eprintln!(
+                    "In-window FMV '{}' GPU setup skipped ({error}); resuming scene",
+                    entry.name
+                );
+                playback.skip();
+                return None;
+            }
+        };
+        println!(
+            "Playing in-window FMV: {} ({}x{} @{:.2}fps streaming={})",
+            resolved.display(),
+            src_w,
+            src_h,
+            playback.fps(),
+            playback.is_streaming()
+        );
+        Some(Self {
+            playback,
+            rect,
+            renderer,
+            canvas_rgba,
+            uploaded_frame_index: Some(0),
+            last_tick: None,
+        })
+    }
+
+    /// Advances playback, uploads any new frame reusing `self.canvas_rgba` with
+    /// zero per-frame heap allocations, and presents to `swapchain`.
+    /// Returns `Ok(true)` while playing, or `Ok(false)` at natural end-of-stream.
+    pub(crate) fn step_and_present(
+        &mut self,
+        window: &Window,
+        swapchain: &LoadingSwapchain<'static>,
+        surface_config: &wgpu::SurfaceConfiguration,
+    ) -> Result<bool, String> {
+        let now = Instant::now();
+        let dt_ms = self
+            .last_tick
+            .map(|prev| now.saturating_duration_since(prev).as_millis().min(250) as u32)
+            .unwrap_or(0);
+        self.last_tick = Some(now);
+
+        let src_w = self.playback.width();
+        let src_h = self.playback.height();
+        if self.playback.advance(dt_ms).is_none() {
+            return Ok(false);
+        }
+        let idx = self.playback.current_frame_index();
+        if self.uploaded_frame_index != Some(idx) {
+            if let Some(frame) = self.playback.current_frame() {
+                let [dst_w, dst_h] = FMV_CANVAS_SIZE;
+                blit_video_frame_letterboxed_into(
+                    frame,
+                    src_w,
+                    src_h,
+                    dst_w,
+                    dst_h,
+                    self.rect,
+                    &mut self.canvas_rgba,
+                );
+                let rgba = std::mem::take(&mut self.canvas_rgba);
+                let texture = lhr_render::Texture {
+                    width: dst_w,
+                    height: dst_h,
+                    rgba,
+                    repeat: [false; 2],
+                };
+                let upload = self.renderer.update_texture(0, &texture);
+                self.canvas_rgba = texture.rgba;
+                upload?;
+                self.uploaded_frame_index = Some(idx);
+            }
+        }
+        let design = [FMV_CANVAS_SIZE[0] as f32, FMV_CANVAS_SIZE[1] as f32];
+        let renderer = &self.renderer;
+        swapchain.present_redraw(window, renderer, surface_config, |texture| {
+            let view = texture.create_view(&Default::default());
+            let encoder =
+                renderer.render_screen(&view, surface_config.width, surface_config.height, design);
+            Ok(vec![encoder.finish()])
+        })?;
+        Ok(true)
+    }
+
+    /// Immediately stops video + audio decoding and flushes pending GPU work.
+    pub(crate) fn stop(&mut self) {
+        self.playback.skip();
+        self.renderer.device.poll(wgpu::Maintain::Wait);
+    }
 }
 
 /// Single car entry loaded from `tables/carindex.def` + `tables/carcyclopedia.def`.
@@ -2037,33 +2532,17 @@ fn stereo_frames_for_ms(sample_rate: u32, dt_ms: u32, remainder: &mut u64) -> us
     (total / 1000) as usize
 }
 
-/// Discover and attach authentic seamless `A0.dta` vehicle, weapon, and footstep
-/// `.wav` sound assets from `installation` via
-/// [`select_authentic_gameplay_sound_paths`]. Never fails window startup if sound
-/// assets are absent or use an unsupported codec; returns the number of slots
-/// attached.
+/// Discover and attach authentic seamless `A0.dta` vehicle, weapon, per-surface
+/// footstep, tire-puncture, ignition, and ambient `.wav` sound assets from
+/// `installation` via [`GameplayAudioBridge::attach_authentic_sounds_from_installation`].
+/// Never fails window startup if sound assets are absent or use an unsupported
+/// codec; returns the number of owned slots attached.
 fn attach_installation_gameplay_sounds(
     session: &MissionLoadSession,
     installation: &lhr_assets::Installation,
     bridge: &mut GameplayAudioBridge,
 ) -> usize {
-    let selected = select_authentic_gameplay_sound_paths(installation);
-    let mut attached = 0usize;
-    for (slot, maybe_path) in selected.iter_slots() {
-        if bridge.has_slot(slot) {
-            continue;
-        }
-        let Some(path) = maybe_path else {
-            continue;
-        };
-        if matches!(
-            bridge.attach_owned_sound_from_installation(slot, session.audio(), installation, path),
-            Ok(true)
-        ) {
-            attached += 1;
-        }
-    }
-    attached
+    bridge.attach_authentic_sounds_from_installation(session.audio(), installation)
 }
 
 #[allow(dead_code)]
@@ -4289,6 +4768,7 @@ pub struct LiveGameplaySessionController {
     boot_scene_camera: Option<SceneCameraPose>,
     cutscene: CutsceneTimelineState,
     carcyclopedia: Option<CarcyclopediaHostState>,
+    fmv: InWindowFmvStateMachine<InWindowFmvPlayer>,
 }
 
 // Only the suspended START instruction has a restorable story race record.
@@ -4368,6 +4848,7 @@ impl LiveGameplaySessionController {
         let text_db = load_localized_text_db(&installation);
         let hud_assets = Some(MafiaHudAssets::load(&installation));
         let mut audio = playback::Playback::default();
+        audio.enable_async_music();
         let carcyclopedia = is_carcyclopedia_mission(&config.mission).then(|| {
             CarcyclopediaHostState::load_for_installation(Some(&installation), text_db.as_ref())
         });
@@ -4509,6 +4990,20 @@ impl LiveGameplaySessionController {
         let now = Instant::now();
         let mut script_menu = script_menu::MenuController::default();
         script_menu.refresh(&mut bundle.session);
+        let mut fmv = InWindowFmvStateMachine::new();
+        if let Some((candidate, _)) = resolve_mission_fmv_video(&config.root, &config.mission) {
+            fmv.enqueue(candidate, None);
+            let gpu = bundle.renderer.render_device();
+            let format = surface_config.format;
+            let linear = config.linear_filtering;
+            if fmv.start_next_available(|entry| {
+                InWindowFmvPlayer::try_open(&config.root, entry, gpu.clone(), format, linear)
+            }) {
+                if let Some(output) = audio_output.as_mut() {
+                    let _ = output.clear_queue();
+                }
+            }
+        }
         Self {
             config,
             mission_label,
@@ -4547,6 +5042,7 @@ impl LiveGameplaySessionController {
             boot_scene_camera,
             cutscene,
             carcyclopedia: bundle.carcyclopedia,
+            fmv,
         }
     }
 
@@ -4891,6 +5387,18 @@ impl LiveGameplaySessionController {
         repeat: bool,
         is_synthetic: bool,
     ) -> GameplayKeyOutcome {
+        if self.fmv.is_active() {
+            if state == ElementState::Pressed && !repeat && !is_synthetic {
+                let _ = self
+                    .fmv
+                    .handle_skip_input(FmvSkipInput::Key(code), InWindowFmvPlayer::stop);
+                if !self.fmv.is_active() {
+                    self.last_redraw = Some(Instant::now());
+                    self.accumulated_ms = 0;
+                }
+            }
+            return GameplayKeyOutcome::Continue;
+        }
         if self.script_menu_error.is_some() {
             return GameplayKeyOutcome::Continue;
         }
@@ -5454,7 +5962,8 @@ impl LiveGameplaySessionController {
 
     fn mouse_look_enabled(&self) -> bool {
         let tick = self.session.gameplay_tick_state();
-        !self.pause_menu_open
+        !self.fmv.is_active()
+            && !self.pause_menu_open
             && !self.options_menu_open
             && !self.full_map_open
             && !tick.salieri_garage.modal_open
@@ -5478,6 +5987,18 @@ impl LiveGameplaySessionController {
     /// Forward one mouse button event to the live gameplay input tracker when
     /// neither the pause menu, options submenu, nor the full-screen city map is open.
     pub fn handle_mouse_button(&mut self, button: MouseButton, state: ElementState) {
+        if self.fmv.is_active() {
+            if state == ElementState::Pressed {
+                let _ = self
+                    .fmv
+                    .handle_skip_input(FmvSkipInput::MouseClick, InWindowFmvPlayer::stop);
+                if !self.fmv.is_active() {
+                    self.last_redraw = Some(Instant::now());
+                    self.accumulated_ms = 0;
+                }
+            }
+            return;
+        }
         if !self.mouse_look_enabled() {
             if button == MouseButton::Right && state == ElementState::Released {
                 self.input.on_mouse_button(button, state);
@@ -5526,6 +6047,56 @@ impl LiveGameplaySessionController {
         Ok(())
     }
 
+    fn enqueue_in_window_fmv(&mut self, video_name: String, aspect_hint: Option<(f32, f32)>) {
+        let hint = aspect_hint.or_else(|| {
+            video_name.trim().eq_ignore_ascii_case("intro").then_some((
+                lhr_engine::video_player::INTRO_VIDEO.1,
+                lhr_engine::video_player::INTRO_VIDEO.2,
+            ))
+        });
+        self.fmv.enqueue(video_name, hint);
+        let root = &self.config.root;
+        let gpu = self.renderer.render_device();
+        let format = self.surface_config.format;
+        let linear = self.config.linear_filtering;
+        if self.fmv.start_next_available(|entry| {
+            InWindowFmvPlayer::try_open(root, entry, gpu.clone(), format, linear)
+        }) {
+            self.input.on_focus_lost();
+            if let Some(output) = self.audio_output.as_mut() {
+                let _ = output.clear_queue();
+            }
+            self.last_redraw = None;
+            self.accumulated_ms = 0;
+        }
+    }
+
+    fn step_and_present_active_fmv(
+        &mut self,
+        window: &Window,
+        swapchain: &LoadingSwapchain<'static>,
+    ) -> Result<(), String> {
+        let still_playing = match self.fmv.active_mut() {
+            Some(player) => player.step_and_present(window, swapchain, &self.surface_config)?,
+            None => false,
+        };
+        if !still_playing {
+            let root = &self.config.root;
+            let gpu = self.renderer.render_device();
+            let format = self.surface_config.format;
+            let linear = self.config.linear_filtering;
+            self.fmv
+                .finish_current_and_advance(InWindowFmvPlayer::stop, |entry| {
+                    InWindowFmvPlayer::try_open(root, entry, gpu.clone(), format, linear)
+                });
+            if !self.fmv.is_active() {
+                self.last_redraw = Some(Instant::now());
+                self.accumulated_ms = 0;
+            }
+        }
+        Ok(())
+    }
+
     /// Execute fixed 16 ms gameplay simulation ticks, mix live 44.1 kHz CPAL
     /// audio, synchronize GPU meshes + sky/fog + 1930s HUD overlay, and present
     /// one frame on `swapchain`.
@@ -5536,6 +6107,11 @@ impl LiveGameplaySessionController {
     ) -> Result<(), String> {
         let size = window.inner_size();
         if size.width == 0 || size.height == 0 {
+            self.next_frame_at = Instant::now() + Duration::from_millis(u64::from(FIXED_TICK_MS));
+            return Ok(());
+        }
+        if self.fmv.is_active() {
+            self.step_and_present_active_fmv(window, swapchain)?;
             self.next_frame_at = Instant::now() + Duration::from_millis(u64::from(FIXED_TICK_MS));
             return Ok(());
         }
@@ -5614,11 +6190,10 @@ impl LiveGameplaySessionController {
                             isize::from(radio_delta),
                         );
                         self.active_radio_track = Some(track_path.to_string());
-                        let _ = self.audio.bridge.load_and_play_track_path(
-                            &self.installation,
-                            track_path,
+                        self.audio.request_radio_track_async(
+                            Arc::clone(&self.installation),
+                            track_path.to_string(),
                             0.35,
-                            mafia_music::MAX_MUSIC_SECONDS,
                         );
                         self.session
                             .gameplay_tick_state_mut()
@@ -5647,6 +6222,18 @@ impl LiveGameplaySessionController {
                     report.dt_ms
                 };
 
+                if let Some(video_name) = self
+                    .session
+                    .gameplay_tick_state_mut()
+                    .mission_scripts
+                    .take_pending_play_video()
+                {
+                    self.enqueue_in_window_fmv(video_name, None);
+                }
+                if self.fmv.is_active() {
+                    break;
+                }
+
                 self.refresh_script_menu();
                 if self.gameplay_stopped() {
                     break;
@@ -5654,6 +6241,12 @@ impl LiveGameplaySessionController {
                 self.audio
                     .mix_tick(&mut self.session, tick_dt_ms, &mut self.audio_output)?;
             }
+        }
+
+        if self.fmv.is_active() {
+            self.step_and_present_active_fmv(window, swapchain)?;
+            self.next_frame_at = Instant::now() + Duration::from_millis(u64::from(FIXED_TICK_MS));
+            return Ok(());
         }
 
         let mut snapshot = self
@@ -5906,6 +6499,7 @@ impl LiveGameplaySessionController {
     /// Wait for GPU work to finish, drain live CPAL audio, release the host
     /// audio bridge, and run terminal disposal verifying zero leaks.
     pub fn shutdown(mut self) -> Result<LiveGameplayShutdownReport, String> {
+        self.fmv.shutdown(InWindowFmvPlayer::stop);
         self.renderer.device.poll(wgpu::Maintain::Wait);
         let counts = teardown_live_resources(
             &mut self.session,
@@ -9503,5 +10097,182 @@ mod tests {
             1.0 / 60.0,
         );
         assert_eq!(out_down.gear, 1);
+    }
+
+    #[test]
+    fn fmv_video_candidates_and_resolution_handle_konec_intermezzo05_and_missing_gracefully() {
+        let konec = fmv_video_candidates_for_mission("fmv konec");
+        assert!(konec.iter().any(|c| c == "konec"));
+        assert!(konec.iter().any(|c| c == "fmv konec"));
+
+        let inter05 = fmv_video_candidates_for_mission("FMV intermezzo05");
+        assert!(inter05.iter().any(|c| c == "intermezzo05"));
+        assert!(inter05.iter().any(|c| c == "fmv intermezzo05"));
+
+        assert!(fmv_video_candidates_for_mission("MISE01").is_empty());
+        assert!(fmv_video_candidates_for_mission("freeride").is_empty());
+
+        let tmp =
+            std::env::temp_dir().join(format!("lhr-m58-fmv-resolve-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("videos")).unwrap();
+
+        // Missing files return None cleanly so callers fall straight through to 3D scenes.
+        assert_eq!(resolve_mission_fmv_video(&tmp, "fmv konec"), None);
+        assert_eq!(resolve_mission_fmv_video(&tmp, "fmv intermezzo05"), None);
+
+        // Matching .bik / .avi files resolve automatically.
+        let konec_bik = tmp.join("videos").join("konec.bik");
+        std::fs::write(&konec_bik, b"BIKi").unwrap();
+        let resolved_konec = resolve_mission_fmv_video(&tmp, "fmv konec").unwrap();
+        assert_eq!(resolved_konec.0, "konec");
+        assert_eq!(resolved_konec.1, konec_bik);
+
+        let inter05_avi = tmp.join("videos").join("intermezzo05.avi");
+        std::fs::write(&inter05_avi, b"RIFF").unwrap();
+        let resolved_inter = resolve_mission_fmv_video(&tmp, "fmv intermezzo05").unwrap();
+        assert_eq!(resolved_inter.0, "intermezzo05");
+        assert_eq!(resolved_inter.1, inter05_avi);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn in_window_fmv_state_machine_advances_queue_and_skips_cleanly_on_all_triggers() {
+        #[derive(Debug)]
+        struct MockPlayer {
+            stopped: bool,
+        }
+
+        // Natural progression skips missing entries and advances logo1 -> logo2 -> Idle.
+        let mut sm: InWindowFmvStateMachine<MockPlayer> = InWindowFmvStateMachine::new();
+        assert_eq!(sm.phase(), InWindowFmvPhase::Idle);
+        sm.enqueue("missing_logo", None);
+        sm.enqueue("logo1", Some((800.0, 600.0)));
+        sm.enqueue("logo2", Some((704.0, 400.0)));
+
+        let open = |entry: &QueuedFmvEntry| {
+            (entry.name != "missing_logo").then_some(MockPlayer { stopped: false })
+        };
+        assert!(sm.start_next_available(open));
+        assert_eq!(
+            sm.phase(),
+            InWindowFmvPhase::Playing {
+                name: "logo1".to_string()
+            }
+        );
+
+        // Non-skip key is consumed without ending FMV playback.
+        let mut stop_calls = 0usize;
+        assert!(sm.handle_skip_input(FmvSkipInput::Key(KeyCode::KeyW), |p| {
+            p.stopped = true;
+            stop_calls += 1;
+        }));
+        assert_eq!(stop_calls, 0);
+        assert!(sm.is_active());
+
+        // Natural EOF advances cleanly from logo1 -> logo2 -> Idle.
+        assert!(sm.finish_current_and_advance(
+            |p| {
+                p.stopped = true;
+                stop_calls += 1;
+            },
+            open
+        ));
+        assert_eq!(stop_calls, 1);
+        assert_eq!(
+            sm.phase(),
+            InWindowFmvPhase::Playing {
+                name: "logo2".to_string()
+            }
+        );
+        assert!(!sm.finish_current_and_advance(
+            |p| {
+                p.stopped = true;
+                stop_calls += 1;
+            },
+            open
+        ));
+        assert_eq!(stop_calls, 2);
+        assert_eq!(sm.phase(), InWindowFmvPhase::Idle);
+
+        // Esc, Space, Enter, NumpadEnter, and MouseClick immediately skip and clear queue.
+        for trigger in [
+            FmvSkipInput::Key(KeyCode::Escape),
+            FmvSkipInput::Key(KeyCode::Space),
+            FmvSkipInput::Key(KeyCode::Enter),
+            FmvSkipInput::Key(KeyCode::NumpadEnter),
+            FmvSkipInput::MouseClick,
+        ] {
+            sm.enqueue("logo1", None);
+            sm.enqueue("logo3", None);
+            assert!(sm.start_next_available(open));
+            assert!(sm.is_active());
+            let mut skipped = false;
+            assert!(sm.handle_skip_input(trigger, |p| {
+                p.stopped = true;
+                skipped = true;
+            }));
+            assert!(skipped, "trigger {trigger:?} must invoke stop callback");
+            assert_eq!(sm.phase(), InWindowFmvPhase::Idle);
+            assert!(
+                !sm.start_next_available(open),
+                "remaining queue must be cleared on skip"
+            );
+        }
+    }
+
+    #[test]
+    fn blit_video_frame_letterboxed_into_reuses_allocation_and_matches_reference() {
+        let src_w = 4u32;
+        let src_h = 2u32;
+        let dst_w = 8u32;
+        let dst_h = 6u32;
+        let rect = lhr_engine::video_player::compute_play_logo_rect(
+            dst_w,
+            dst_h,
+            src_w as f32,
+            src_h as f32,
+        );
+        let frame_a: Vec<u8> = (0..(src_w * src_h * 4) as usize)
+            .map(|i| ((i * 19) & 0xff) as u8)
+            .collect();
+        let frame_b: Vec<u8> = (0..(src_w * src_h * 4) as usize)
+            .map(|i| ((i * 37 + 11) & 0xff) as u8)
+            .collect();
+
+        let mut reusable = Vec::new();
+        clear_fmv_canvas_opaque_black(&mut reusable, dst_w, dst_h);
+        blit_video_frame_letterboxed_into(
+            &frame_a,
+            src_w,
+            src_h,
+            dst_w,
+            dst_h,
+            rect,
+            &mut reusable,
+        );
+        let expected_a = lhr_engine::video_player::blit_video_frame_letterboxed(
+            &frame_a, src_w, src_h, dst_w, dst_h, rect,
+        );
+        assert_eq!(reusable, expected_a);
+
+        let ptr_before = reusable.as_ptr();
+        let cap_before = reusable.capacity();
+        blit_video_frame_letterboxed_into(
+            &frame_b,
+            src_w,
+            src_h,
+            dst_w,
+            dst_h,
+            rect,
+            &mut reusable,
+        );
+        assert_eq!(reusable.as_ptr(), ptr_before);
+        assert_eq!(reusable.capacity(), cap_before);
+        let expected_b = lhr_engine::video_player::blit_video_frame_letterboxed(
+            &frame_b, src_w, src_h, dst_w, dst_h, rect,
+        );
+        assert_eq!(reusable, expected_b);
     }
 }

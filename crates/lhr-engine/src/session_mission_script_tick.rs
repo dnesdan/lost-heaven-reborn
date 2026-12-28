@@ -246,6 +246,9 @@ pub struct MissionScriptTickState {
     pub forced_car_seats: Vec<(ActorReferenceId, Option<ActorReferenceId>, i32)>,
     /// Queued cutscene and dialogue script commands awaiting consumption by the host.
     pub pending_cutscene_commands: std::collections::VecDeque<CutsceneScriptCommand>,
+    /// Video name or path requested by `PLAY_AVI_INTRO` (`357`) for the live host
+    /// to present inside the active window (e.g. `"intro"`).
+    pub pending_play_video: Option<String>,
     /// Opt in only when the caller consumes recording commands and owns
     /// playback itself. The session normally executes them synchronously.
     pub external_recorder: bool,
@@ -279,6 +282,11 @@ impl MissionScriptTickState {
         if self.is_waiting_for_use(actor) && !self.pending_detector_uses.contains(&actor) {
             self.pending_detector_uses.push(actor);
         }
+    }
+
+    /// Consume any pending video playback request staged by `PLAY_AVI_INTRO` (`357`).
+    pub fn take_pending_play_video(&mut self) -> Option<String> {
+        self.pending_play_video.take()
     }
 
     /// Record a frontier once per `(actor, kind)` pair. Returns `true` when
@@ -370,6 +378,7 @@ struct ScriptEffectCollectors {
     emitted_particles: Vec<(i32, Option<FrameReferenceId>, i32)>,
     forced_car_seats: Vec<(ActorReferenceId, Option<ActorReferenceId>, i32)>,
     pending_cutscene_commands: std::collections::VecDeque<CutsceneScriptCommand>,
+    pending_play_video: Option<String>,
     external_recorder: bool,
     cutscene_playing_flag: bool,
 }
@@ -401,6 +410,7 @@ impl ScriptEffectCollectors {
             emitted_particles: std::mem::take(&mut state.emitted_particles),
             forced_car_seats: std::mem::take(&mut state.forced_car_seats),
             pending_cutscene_commands: std::mem::take(&mut state.pending_cutscene_commands),
+            pending_play_video: state.pending_play_video.take(),
             external_recorder: state.external_recorder,
             cutscene_playing_flag: state.cutscene_playing_flag,
         }
@@ -428,6 +438,7 @@ impl ScriptEffectCollectors {
         state.emitted_particles = self.emitted_particles;
         state.forced_car_seats = self.forced_car_seats;
         state.pending_cutscene_commands = self.pending_cutscene_commands;
+        state.pending_play_video = self.pending_play_video;
         state.cutscene_playing_flag = self.cutscene_playing_flag;
     }
 }
@@ -727,6 +738,14 @@ impl RuntimeBackend for LiveScriptProgramEffects<'_> {
             self.indicators.as_deref_mut(),
             self.mission_counters,
         )?;
+        if let Some(video) = self
+            .vehicles
+            .gameplay
+            .mission_scripts
+            .take_pending_play_video()
+        {
+            self.collectors.pending_play_video = Some(video);
+        }
         self.collectors.cutscene_playing_flag = self.vehicles.gameplay.cutscene_host.is_playing();
         Ok(())
     }
@@ -1445,7 +1464,9 @@ impl RuntimeBackend for LiveScriptProgramEffects<'_> {
                 }
             }
             Vehicle(_) => return Err("script vehicle requires the mission world".into()),
-            PlayAviIntro => return Err("PlayLogo requires a live video owner".into()),
+            PlayAviIntro => {
+                self.collectors.pending_play_video = Some("intro".to_string());
+            }
             RecClear => {
                 push_cutscene_command(
                     &mut self.collectors.pending_cutscene_commands,
@@ -1733,6 +1754,13 @@ pub(super) fn tick_mission_script_actors(
     session.gameplay_tick.cutscene_host.check_recording()?;
     // GameInitStart may have run while the tick state was borrowed out.
     state.compass_target = session.player_statics.navi_frame();
+    if let Some(video) = session
+        .gameplay_tick
+        .mission_scripts
+        .take_pending_play_video()
+    {
+        state.pending_play_video = Some(video);
+    }
     if session.script_menu.is_open() {
         report.total_isolated_actors = state.frontiers.len();
         report.game_time_ms = session.game_inline.get_game_time();
@@ -4998,6 +5026,57 @@ mod tests {
         );
 
         // Zero-leak teardown across all 61 MissionOwnedCounts fields.
+        release_mission_script_tick_state(&mut session, &mut script_state);
+        assert_eq!(script_state, MissionScriptTickState::default());
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn play_avi_intro_stages_pending_play_video_without_frontier_isolation() {
+        let fixture = ScriptTestFixture::new("m58-play-avi-intro-live");
+        let mut body = Vec::new();
+        let script = b"commandblock 1\nplay_avi_intro\nsetmissionnumber 19\ncommandblock 0";
+        body.extend(detector_actor_chunk(
+            b"det_intro",
+            b"det_intro_prog",
+            script,
+        ));
+        fixture.write_mission(
+            "intro",
+            &four_ds(&[dummy_frame(b"det_intro")]),
+            &scene2(&body),
+        );
+
+        let (mut session, _scene) = open_test_mission(&fixture, "intro");
+        let mut script_state = MissionScriptTickState::new();
+
+        let report = tick_mission_scripts_in_gameplay(&mut session, &mut script_state, 16).unwrap();
+        assert_eq!(report.total_isolated_actors, 0);
+        assert!(
+            script_state.frontiers.is_empty(),
+            "PLAY_AVI_INTRO must not isolate onto frontiers: {:?}",
+            script_state.frontiers
+        );
+        assert_eq!(
+            script_state.pending_play_video.as_deref(),
+            Some("intro"),
+            "PLAY_AVI_INTRO must stage pending_play_video"
+        );
+        assert_eq!(
+            script_state.take_pending_play_video().as_deref(),
+            Some("intro")
+        );
+        assert_eq!(script_state.take_pending_play_video(), None);
+        assert_eq!(
+            session.mission_counters.next_mission_number(),
+            19,
+            "commands following PLAY_AVI_INTRO must continue executing cleanly"
+        );
+
         release_mission_script_tick_state(&mut session, &mut script_state);
         assert_eq!(script_state, MissionScriptTickState::default());
         session.discard_terminal().unwrap();

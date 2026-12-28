@@ -13,7 +13,10 @@
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
 
 use crate::runtime_audio::DeviceAudioOutput;
 
@@ -54,8 +57,15 @@ pub const MAX_VIDEO_AUDIO_SAMPLES: usize =
 
 const VIDEO_AUDIO_CHUNK_FRAMES: usize = 4_410;
 const VIDEO_AUDIO_TARGET_QUEUED_FRAMES: usize = 22_050;
+/// Bounded channel capacity for background FMV audio streaming:
+/// 30 chunks × 0.1 s = ~3.0 seconds (~1.06 MiB peak RAM instead of 423 MiB).
+const VIDEO_AUDIO_STREAM_CHANNEL_CHUNKS: usize = 30;
 const MAX_VIDEO_ADVANCE_DT_MS: u32 = 250;
 const MAX_VIDEO_SKIPPED_FRAMES_PER_TICK: usize = 8;
+/// Deadband in milliseconds where tiny audio-callback jitter does not nudge video pacing.
+const AV_SYNC_DEADBAND_MS: f64 = 15.0;
+/// Maximum single-tick audio-clock correction in milliseconds for gentle A/V locking.
+const AV_SYNC_MAX_CORRECTION_MS: f64 = 80.0;
 
 /// Video presentation rectangle matching Mafia's `IShow::SetRect` (`IShow.cpp:784-785`,
 /// `tools.cpp:85-100`).
@@ -888,25 +898,230 @@ fn decode_via_ffmpeg(path: &Path, max_frames: usize) -> Result<DecodedVideo, Str
     })
 }
 
+/// Background streaming FMV audio reader backed by a spawned `ffmpeg` `f32le`
+/// stdout pipe feeding a bounded [`mpsc::sync_channel`] (~3 s of PCM chunks).
+///
+/// Dropping or stopping cleanly kills and reaps the `ffmpeg` child process and
+/// joins the background reader thread with zero zombie processes.
+struct StreamingAudioTrack {
+    path: PathBuf,
+    rx: Option<mpsc::Receiver<Vec<f32>>>,
+    stop_flag: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<Child>>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl StreamingAudioTrack {
+    fn spawn(path: PathBuf, start_ms: u64) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(VIDEO_AUDIO_STREAM_CHANNEL_CHUNKS);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+
+        let worker_path = path.clone();
+        let worker_stop = Arc::clone(&stop_flag);
+        let worker_child = Arc::clone(&child_slot);
+
+        let worker = std::thread::Builder::new()
+            .name("lhr-video-audio-stream".to_string())
+            .spawn(move || {
+                if worker_stop.load(Ordering::Acquire) {
+                    return;
+                }
+                let mut cmd = Command::new("ffmpeg");
+                cmd.args(["-v", "error"]);
+                if start_ms > 0 {
+                    let ss = format!("{:.3}", start_ms as f64 / 1000.0);
+                    cmd.args(["-ss", &ss]);
+                }
+                let mut child = match cmd
+                    .args(["-i"])
+                    .arg(&worker_path)
+                    .args([
+                        "-vn",
+                        "-acodec",
+                        "pcm_f32le",
+                        "-f",
+                        "f32le",
+                        "-ac",
+                        "2",
+                        "-ar",
+                        "44100",
+                        "-",
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    Ok(child) => child,
+                    Err(_) => return,
+                };
+
+                let Some(mut stdout) = child.stdout.take() else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                };
+
+                // Publish child handle under lock and re-check stop_flag so stop() cannot miss it.
+                let cancelled_early = {
+                    if let Ok(mut guard) = worker_child.lock() {
+                        if worker_stop.load(Ordering::Acquire) {
+                            true
+                        } else {
+                            *guard = Some(child);
+                            false
+                        }
+                    } else {
+                        true
+                    }
+                };
+                if cancelled_early {
+                    drop(stdout);
+                    if let Ok(mut guard) = worker_child.lock() {
+                        if let Some(mut c) = guard.take() {
+                            let _ = c.kill();
+                            let _ = c.wait();
+                        }
+                    }
+                    return;
+                }
+
+                let chunk_bytes = VIDEO_AUDIO_CHUNK_FRAMES * VIDEO_AUDIO_CHANNELS * 4;
+                let mut raw_buf = vec![0_u8; chunk_bytes];
+                let mut carry = [0_u8; 8];
+                let mut carry_len = 0_usize;
+                let mut eof_clean = false;
+
+                while !worker_stop.load(Ordering::Acquire) {
+                    let mut filled = 0_usize;
+                    if carry_len > 0 {
+                        raw_buf[..carry_len].copy_from_slice(&carry[..carry_len]);
+                        filled = carry_len;
+                        carry_len = 0;
+                    }
+
+                    while filled < chunk_bytes && !worker_stop.load(Ordering::Acquire) {
+                        match stdout.read(&mut raw_buf[filled..chunk_bytes]) {
+                            Ok(0) => {
+                                eof_clean = true;
+                                break;
+                            }
+                            Ok(n) => {
+                                filled += n;
+                            }
+                            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                            Err(_) => {
+                                eof_clean = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if worker_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+
+                    // Keep whole stereo frames (8 bytes = 2 × f32); carry any trailing partial frame.
+                    let aligned_bytes = filled & !7;
+                    let trailing = filled - aligned_bytes;
+                    if trailing > 0 && !eof_clean {
+                        carry[..trailing].copy_from_slice(&raw_buf[aligned_bytes..filled]);
+                        carry_len = trailing;
+                    }
+
+                    if aligned_bytes >= 8 {
+                        let sample_count = aligned_bytes / 4;
+                        let mut pcm = Vec::with_capacity(sample_count);
+                        for &bytes4 in raw_buf[..aligned_bytes].as_chunks::<4>().0 {
+                            let sample = f32::from_le_bytes(bytes4);
+                            pcm.push(if sample.is_finite() {
+                                sample.clamp(-1.0, 1.0)
+                            } else {
+                                0.0
+                            });
+                        }
+                        if tx.send(pcm).is_err() {
+                            break;
+                        }
+                    }
+
+                    if eof_clean {
+                        break;
+                    }
+                }
+
+                drop(stdout);
+                let taken_child = worker_child.lock().ok().and_then(|mut g| g.take());
+                if let Some(mut c) = taken_child {
+                    if !eof_clean || worker_stop.load(Ordering::Acquire) {
+                        let _ = c.kill();
+                    }
+                    let _ = c.wait();
+                }
+            })
+            .ok();
+
+        Self {
+            path,
+            rx: Some(rx),
+            stop_flag,
+            child: child_slot,
+            worker,
+        }
+    }
+
+    fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        // Dropping rx unblocks any bounded tx.send() immediately.
+        self.rx.take();
+        // Killing the child closes stdout immediately so a blocked stdout.read() wakes up.
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(child) = guard.as_mut() {
+                let _ = child.kill();
+            }
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+impl Drop for StreamingAudioTrack {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// On-demand streaming RGBA8 video decoder backed by a spawned `ffmpeg` stdout pipe.
 ///
 /// Unlike [`DecodedVideo`], which buffers frames in RAM up to [`MAX_DECODED_FRAMES`], this
-/// streams frames incrementally so multi-minute retail FMVs (`.bik`, Indeo `.avi`, `.mp4`) play
-/// end-to-end without RAM truncation. Dropping the player kills and waits on the child process
-/// cleanly so skipping or closing never leaves zombie processes.
+/// streams video frames incrementally and streams audio chunks on a bounded background thread so
+/// multi-minute retail FMVs (`.bik`, Indeo `.avi`, `.mp4`) open instantly and play end-to-end
+/// with bounded RAM. Dropping the player kills and waits on child processes cleanly so skipping
+/// or closing never leaves zombie processes.
 pub struct StreamingVideoPlayer {
     width: u32,
     height: u32,
     fps: f32,
     frame_bytes: usize,
     child: Option<Child>,
-    stdout: Option<ChildStdout>,
+    stdout: Option<Box<dyn Read + Send>>,
     audio_pcm: Vec<f32>,
+    audio_stream: Option<StreamingAudioTrack>,
     eof: bool,
 }
 
 impl StreamingVideoPlayer {
-    /// Opens a video file for on-demand RGBA8 streaming via `ffprobe` + `ffmpeg`.
+    /// Opens a video file for on-demand RGBA8 streaming via `ffprobe` + `ffmpeg`, spawning a
+    /// non-blocking background audio stream reader over a bounded channel instead of pre-decoding
+    /// the entire audio track into RAM.
     pub fn open(path: &Path) -> Result<Self, String> {
         if !path.is_file() {
             return Err(format!("video file does not exist: {}", path.display()));
@@ -917,8 +1132,6 @@ impl StreamingVideoPlayer {
             .checked_mul(height as usize)
             .and_then(|v| v.checked_mul(4))
             .ok_or_else(|| "streaming video frame byte size overflow".to_string())?;
-
-        let audio_pcm = decode_audio_track_via_ffmpeg(path);
 
         let mut child = Command::new("ffmpeg")
             .args(["-v", "error", "-i"])
@@ -936,16 +1149,40 @@ impl StreamingVideoPlayer {
             "failed to capture ffmpeg stdout pipe".to_string()
         })?;
 
+        let audio_stream = Some(StreamingAudioTrack::spawn(path.to_path_buf(), 0));
+
         Ok(Self {
             width,
             height,
             fps,
             frame_bytes,
             child: Some(child),
-            stdout: Some(stdout),
-            audio_pcm,
+            stdout: Some(Box::new(stdout)),
+            audio_pcm: Vec::new(),
+            audio_stream,
             eof: false,
         })
+    }
+
+    #[cfg(test)]
+    fn from_reader_for_test(
+        width: u32,
+        height: u32,
+        fps: f32,
+        reader: Box<dyn Read + Send>,
+    ) -> Self {
+        let frame_bytes = (width as usize) * (height as usize) * 4;
+        Self {
+            width,
+            height,
+            fps,
+            frame_bytes,
+            child: None,
+            stdout: Some(reader),
+            audio_pcm: Vec::new(),
+            audio_stream: None,
+            eof: false,
+        }
     }
 
     /// Video frame width in pixels.
@@ -966,24 +1203,34 @@ impl StreamingVideoPlayer {
         self.fps
     }
 
-    /// Decoded interleaved 44.1 kHz stereo `f32` audio track (empty if absent).
+    /// Pre-buffered 44.1 kHz stereo `f32` audio track (always empty for streaming playback, which
+    /// decodes FMV audio incrementally on a background thread).
     #[must_use]
     pub fn audio_pcm(&self) -> &[f32] {
         &self.audio_pcm
     }
 
-    /// Reads the next tightly packed RGBA8 frame (`width * height * 4` bytes) from the `ffmpeg`
-    /// pipe, returning `Ok(None)` cleanly at end-of-stream.
-    pub fn next_frame(&mut self) -> Result<Option<Vec<u8>>, String> {
+    fn take_audio_stream(&mut self) -> Option<StreamingAudioTrack> {
+        self.audio_stream.take()
+    }
+
+    /// Reads the next tightly packed RGBA8 frame (`width * height * 4` bytes) in place into
+    /// `buf`, reusing `buf`'s existing allocation across frames without reallocating.
+    ///
+    /// Returns:
+    /// - `Some(true)` when a complete frame was written into `buf` (`buf.len() == width * height * 4`),
+    /// - `Some(false)` at clean end-of-stream,
+    /// - `None` if an I/O error occurred while reading from the video stream.
+    pub fn next_frame_into(&mut self, buf: &mut Vec<u8>) -> Option<bool> {
         if self.eof {
-            return Ok(None);
+            return Some(false);
         }
         let Some(stdout) = self.stdout.as_mut() else {
             self.eof = true;
-            return Ok(None);
+            return Some(false);
         };
 
-        let mut buf = vec![0_u8; self.frame_bytes];
+        buf.resize(self.frame_bytes, 0);
         let mut total_read = 0_usize;
         while total_read < self.frame_bytes {
             match stdout.read(&mut buf[total_read..]) {
@@ -993,21 +1240,34 @@ impl StreamingVideoPlayer {
                     if let Some(mut child) = self.child.take() {
                         let _ = child.wait();
                     }
-                    return Ok(None);
+                    buf.clear();
+                    return Some(false);
                 }
                 Ok(n) => {
                     total_read += n;
                 }
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                Err(err) => {
+                Err(_) => {
                     self.eof = true;
                     self.stop_child();
-                    return Err(format!("failed to read streaming video frame: {err}"));
+                    buf.clear();
+                    return None;
                 }
             }
         }
 
-        Ok(Some(buf))
+        Some(true)
+    }
+
+    /// Reads the next tightly packed RGBA8 frame (`width * height * 4` bytes) from the `ffmpeg`
+    /// pipe, returning `Ok(None)` cleanly at end-of-stream.
+    pub fn next_frame(&mut self) -> Result<Option<Vec<u8>>, String> {
+        let mut buf = Vec::with_capacity(self.frame_bytes);
+        match self.next_frame_into(&mut buf) {
+            Some(true) => Ok(Some(buf)),
+            Some(false) => Ok(None),
+            None => Err("failed to read streaming video frame".to_string()),
+        }
     }
 
     fn stop_child(&mut self) {
@@ -1015,6 +1275,9 @@ impl StreamingVideoPlayer {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        if let Some(mut stream) = self.audio_stream.take() {
+            stream.stop();
         }
     }
 }
@@ -1025,89 +1288,338 @@ impl Drop for StreamingVideoPlayer {
     }
 }
 
-/// Lightweight CPAL audio player for video audio tracks (`44.1 kHz` interleaved stereo `f32`).
+enum VideoAudioSource {
+    Buffered {
+        pcm: Vec<f32>,
+        cursor: usize,
+    },
+    Streaming {
+        path: PathBuf,
+        stream: Option<StreamingAudioTrack>,
+        remainder: Vec<f32>,
+        remainder_cursor: usize,
+        eof: bool,
+    },
+}
+
+/// Lightweight CPAL audio player for video audio tracks (`44.1 kHz` interleaved stereo `f32`),
+/// supporting both in-memory PCM buffers and bounded on-demand background `ffmpeg` streaming.
 ///
-/// Gracefully stays silent when `audio_pcm` is empty or no native audio output device is present.
+/// Gracefully stays silent when no audio track or native audio output device is present.
 pub struct VideoAudioPlayer {
-    pcm: Vec<f32>,
-    cursor: usize,
+    source: VideoAudioSource,
+    base_frames: u64,
+    device_unavailable: bool,
     output: Option<DeviceAudioOutput>,
 }
 
 impl VideoAudioPlayer {
-    /// Starts playing `audio_pcm` on the default native audio device if available.
+    /// Starts playing an in-memory `audio_pcm` track on the default native audio device if
+    /// available.
     #[must_use]
     pub fn start(audio_pcm: Vec<f32>) -> Self {
+        let has_samples = audio_pcm.len() >= 2;
         let mut player = Self {
-            pcm: audio_pcm,
-            cursor: 0,
+            source: VideoAudioSource::Buffered {
+                pcm: audio_pcm,
+                cursor: 0,
+            },
+            base_frames: 0,
+            device_unavailable: false,
             output: None,
         };
-        if player.pcm.len() >= 2 {
-            if let Ok(output) = DeviceAudioOutput::open_default(VIDEO_AUDIO_SAMPLE_RATE) {
-                player.output = Some(output);
-                player.pump();
+        if has_samples {
+            match DeviceAudioOutput::open_default(VIDEO_AUDIO_SAMPLE_RATE) {
+                Ok(output) => {
+                    player.output = Some(output);
+                    player.pump();
+                }
+                Err(_) => {
+                    player.device_unavailable = true;
+                }
             }
         }
         player
     }
 
-    /// Returns `true` when an active native audio device is attached and still has queued or
-    /// remaining samples.
+    /// Starts playing a video file's audio track via a bounded background `ffmpeg` stream.
+    #[must_use]
+    pub fn start_streaming_file(path: &Path) -> Self {
+        Self::start_streaming(StreamingAudioTrack::spawn(path.to_path_buf(), 0))
+    }
+
+    fn start_streaming(stream: StreamingAudioTrack) -> Self {
+        let path = stream.path.clone();
+        let mut player = Self {
+            source: VideoAudioSource::Streaming {
+                path,
+                stream: Some(stream),
+                remainder: Vec::new(),
+                remainder_cursor: 0,
+                eof: false,
+            },
+            base_frames: 0,
+            device_unavailable: false,
+            output: None,
+        };
+        player.pump();
+        player
+    }
+
+    /// Returns `true` when an active native audio device is attached.
     #[must_use]
     pub fn is_active(&self) -> bool {
         self.output.is_some()
     }
 
-    /// Feeds additional stereo PCM chunks into the native audio device queue.
-    pub fn pump(&mut self) {
-        let Some(output) = self.output.as_mut() else {
-            return;
-        };
-        let mut queued = output.status().map(|st| st.queued_frames).unwrap_or(0);
-        let chunk_samples = VIDEO_AUDIO_CHUNK_FRAMES * VIDEO_AUDIO_CHANNELS;
-        while queued < VIDEO_AUDIO_TARGET_QUEUED_FRAMES && self.cursor + 2 <= self.pcm.len() {
-            let end = (self.cursor + chunk_samples).min(self.pcm.len() & !1);
-            let slice = &self.pcm[self.cursor..end];
-            if slice.is_empty() {
-                break;
-            }
-            if output.push(slice).is_err() {
-                let _ = output.clear_queue();
-                self.output = None;
-                break;
-            }
-            self.cursor = end;
-            queued = queued.saturating_add(slice.len() / VIDEO_AUDIO_CHANNELS);
+    fn is_source_exhausted(&self) -> bool {
+        match &self.source {
+            VideoAudioSource::Buffered { pcm, cursor } => *cursor + 2 > pcm.len(),
+            VideoAudioSource::Streaming {
+                eof,
+                remainder,
+                remainder_cursor,
+                ..
+            } => *eof && *remainder_cursor + 2 > remainder.len(),
         }
     }
 
-    /// Stops playback immediately and releases the native audio device.
+    /// Returns actual audio playback elapsed time in milliseconds based on stereo frames consumed
+    /// by CPAL, or `None` when muted, headless, unavailable, not yet playing, or exhausted.
+    #[must_use]
+    pub fn audio_elapsed_ms(&self) -> Option<u64> {
+        let output = self.output.as_ref()?;
+        let status = output.status().ok()?;
+        if status.stream_error.is_some() || status.played_frames == 0 {
+            return None;
+        }
+        if self.is_source_exhausted() && status.queued_frames == 0 {
+            return None;
+        }
+        let total_frames = self.base_frames.saturating_add(status.played_frames);
+        Some(frames_to_elapsed_ms(total_frames))
+    }
+
+    /// Feeds additional stereo PCM chunks into the native audio device queue without blocking.
+    pub fn pump(&mut self) {
+        if self.device_unavailable {
+            return;
+        }
+        let chunk_samples = VIDEO_AUDIO_CHUNK_FRAMES * VIDEO_AUDIO_CHANNELS;
+
+        match &mut self.source {
+            VideoAudioSource::Buffered { pcm, cursor } => {
+                let Some(output) = self.output.as_mut() else {
+                    return;
+                };
+                let mut queued = output.status().map(|st| st.queued_frames).unwrap_or(0);
+                while queued < VIDEO_AUDIO_TARGET_QUEUED_FRAMES && *cursor + 2 <= pcm.len() {
+                    let end = (*cursor + chunk_samples).min(pcm.len() & !1);
+                    let slice = &pcm[*cursor..end];
+                    if slice.is_empty() {
+                        break;
+                    }
+                    if output.push(slice).is_err() {
+                        let _ = output.clear_queue();
+                        self.output = None;
+                        break;
+                    }
+                    *cursor = end;
+                    queued = queued.saturating_add(slice.len() / VIDEO_AUDIO_CHANNELS);
+                }
+            }
+            VideoAudioSource::Streaming {
+                stream: stream_opt,
+                remainder,
+                remainder_cursor,
+                eof,
+                ..
+            } => {
+                // Lazily open CPAL only once at least one non-empty PCM chunk arrives from the
+                // background decoder so silent videos never open an unused audio stream.
+                if self.output.is_none() {
+                    if *remainder_cursor + 2 > remainder.len() {
+                        let Some(stream) = stream_opt.as_mut() else {
+                            *eof = true;
+                            return;
+                        };
+                        let Some(rx) = stream.rx.as_ref() else {
+                            *eof = true;
+                            stream_opt.take();
+                            return;
+                        };
+                        loop {
+                            match rx.try_recv() {
+                                Ok(chunk) if chunk.len() >= 2 => {
+                                    *remainder = chunk;
+                                    *remainder_cursor = 0;
+                                    break;
+                                }
+                                Ok(_) => continue,
+                                Err(mpsc::TryRecvError::Empty) => return,
+                                Err(mpsc::TryRecvError::Disconnected) => {
+                                    *eof = true;
+                                    stream_opt.take();
+                                    return;
+                                }
+                            }
+                        }
+                    }
+
+                    match DeviceAudioOutput::open_default(VIDEO_AUDIO_SAMPLE_RATE) {
+                        Ok(output) => {
+                            self.output = Some(output);
+                        }
+                        Err(_) => {
+                            self.device_unavailable = true;
+                            if let Some(mut stream) = stream_opt.take() {
+                                stream.stop();
+                            }
+                            remainder.clear();
+                            *remainder_cursor = 0;
+                            return;
+                        }
+                    }
+                }
+
+                let Some(output) = self.output.as_mut() else {
+                    return;
+                };
+                let mut queued = output.status().map(|st| st.queued_frames).unwrap_or(0);
+                while queued < VIDEO_AUDIO_TARGET_QUEUED_FRAMES {
+                    if *remainder_cursor + 2 <= remainder.len() {
+                        let end = (*remainder_cursor + chunk_samples).min(remainder.len() & !1);
+                        let slice = &remainder[*remainder_cursor..end];
+                        if slice.is_empty() {
+                            remainder.clear();
+                            *remainder_cursor = 0;
+                            continue;
+                        }
+                        if output.push(slice).is_err() {
+                            let _ = output.clear_queue();
+                            self.output = None;
+                            if let Some(mut stream) = stream_opt.take() {
+                                stream.stop();
+                            }
+                            remainder.clear();
+                            *remainder_cursor = 0;
+                            break;
+                        }
+                        *remainder_cursor = end;
+                        queued = queued.saturating_add(slice.len() / VIDEO_AUDIO_CHANNELS);
+                        if *remainder_cursor + 2 > remainder.len() {
+                            remainder.clear();
+                            *remainder_cursor = 0;
+                        }
+                    } else if let Some(stream) = stream_opt.as_mut() {
+                        let Some(rx) = stream.rx.as_ref() else {
+                            *eof = true;
+                            stream_opt.take();
+                            break;
+                        };
+                        match rx.try_recv() {
+                            Ok(chunk) => {
+                                if chunk.len() >= 2 {
+                                    *remainder = chunk;
+                                    *remainder_cursor = 0;
+                                }
+                            }
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                *eof = true;
+                                stream_opt.take();
+                                break;
+                            }
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Stops playback immediately, releases the native audio device, and kills/reaps any active
+    /// background streaming audio decoder.
     pub fn stop(&mut self) {
         if let Some(mut output) = self.output.take() {
             let _ = output.clear_queue();
             drop(output);
         }
+        if let VideoAudioSource::Streaming {
+            stream,
+            remainder,
+            remainder_cursor,
+            ..
+        } = &mut self.source
+        {
+            if let Some(mut s) = stream.take() {
+                s.stop();
+            }
+            remainder.clear();
+            *remainder_cursor = 0;
+        }
     }
 
-    /// Rewinds the PCM sample cursor to match `elapsed_ms` (44.1 kHz stereo).
+    /// Rewinds the PCM sample cursor (or resets the streaming decoder anchor) to match
+    /// `elapsed_ms` (44.1 kHz stereo).
     pub fn rewind_to_ms(&mut self, elapsed_ms: f64) {
         let clamped_ms = if elapsed_ms.is_finite() && elapsed_ms > 0.0 {
             elapsed_ms
         } else {
             0.0
         };
-        let frames = ((clamped_ms / 1000.0) * f64::from(VIDEO_AUDIO_SAMPLE_RATE)).round() as usize;
-        let max_even = self.pcm.len() & !1;
-        self.cursor = frames.saturating_mul(VIDEO_AUDIO_CHANNELS).min(max_even);
+        let frames = ((clamped_ms / 1000.0) * f64::from(VIDEO_AUDIO_SAMPLE_RATE)).round() as u64;
+        self.base_frames = frames;
+        match &mut self.source {
+            VideoAudioSource::Buffered { pcm, cursor } => {
+                let max_even = pcm.len() & !1;
+                *cursor = (frames as usize)
+                    .saturating_mul(VIDEO_AUDIO_CHANNELS)
+                    .min(max_even);
+            }
+            VideoAudioSource::Streaming {
+                stream,
+                remainder,
+                remainder_cursor,
+                eof,
+                ..
+            } => {
+                if let Some(mut s) = stream.take() {
+                    s.stop();
+                }
+                remainder.clear();
+                *remainder_cursor = 0;
+                *eof = false;
+            }
+        }
     }
 
-    /// Rewinds to `elapsed_ms` and re-opens the native audio device if samples remain.
+    /// Rewinds to `elapsed_ms` and resumes native audio playback if samples remain.
     pub fn resume_at_ms(&mut self, elapsed_ms: f64) {
         self.rewind_to_ms(elapsed_ms);
-        if self.output.is_none() && self.cursor + 2 <= self.pcm.len() {
-            if let Ok(output) = DeviceAudioOutput::open_default(VIDEO_AUDIO_SAMPLE_RATE) {
-                self.output = Some(output);
+        if self.device_unavailable || self.output.is_some() {
+            return;
+        }
+        match &mut self.source {
+            VideoAudioSource::Buffered { pcm, cursor } => {
+                if *cursor + 2 <= pcm.len() {
+                    if let Ok(output) = DeviceAudioOutput::open_default(VIDEO_AUDIO_SAMPLE_RATE) {
+                        self.output = Some(output);
+                        self.pump();
+                    }
+                }
+            }
+            VideoAudioSource::Streaming {
+                path, stream, eof, ..
+            } => {
+                let start_ms = if elapsed_ms.is_finite() && elapsed_ms > 0.0 {
+                    elapsed_ms.round() as u64
+                } else {
+                    0
+                };
+                *eof = false;
+                *stream = Some(StreamingAudioTrack::spawn(path.clone(), start_ms));
                 self.pump();
             }
         }
@@ -1120,20 +1632,55 @@ impl Drop for VideoAudioPlayer {
     }
 }
 
+#[inline]
+const fn frames_to_elapsed_ms(frames: u64) -> u64 {
+    frames.saturating_mul(1_000) / (VIDEO_AUDIO_SAMPLE_RATE as u64)
+}
+
+/// Computes the next video playback timestamp in milliseconds, gently locking progression toward
+/// `audio_clock_ms` when audio is actively playing while falling back cleanly to wall-clock
+/// `dt_ms` when `audio_clock_ms` is `None`.
+///
+/// Guarantees monotonic forward progression (never rewinds video) and clamps single-tick advance
+/// to [`MAX_VIDEO_ADVANCE_DT_MS`].
+fn sync_video_elapsed_ms(prev_elapsed_ms: f64, dt_ms: u32, audio_clock_ms: Option<u64>) -> f64 {
+    let clamped_dt = f64::from(dt_ms.min(MAX_VIDEO_ADVANCE_DT_MS));
+    let wall_next = prev_elapsed_ms + clamped_dt;
+    let Some(audio_ms_u64) = audio_clock_ms else {
+        return wall_next;
+    };
+    let audio_ms = audio_ms_u64 as f64;
+    let drift = audio_ms - wall_next;
+    if drift.abs() <= AV_SYNC_DEADBAND_MS {
+        return wall_next;
+    }
+    let correction = (drift * 0.5).clamp(-AV_SYNC_MAX_CORRECTION_MS, AV_SYNC_MAX_CORRECTION_MS);
+    let synced = wall_next + correction;
+    let max_next = prev_elapsed_ms + f64::from(MAX_VIDEO_ADVANCE_DT_MS);
+    synced.clamp(prev_elapsed_ms, max_next)
+}
+
 enum InteractiveVideoSource {
     Streaming {
         player: StreamingVideoPlayer,
-        current_frame: Option<Vec<u8>>,
+        has_frame: bool,
     },
     Buffered(DecodedVideo),
 }
 
+enum PendingVideoAudio {
+    Buffered(Vec<f32>),
+    Streaming(StreamingAudioTrack),
+}
+
 /// Interactive video + audio playback controller that prefers [`StreamingVideoPlayer`] (for
 /// unbounded multi-minute `.bik`/`.avi`/`.mp4` FMVs) and falls back to [`DecodedVideo`] for
-/// pure-Rust uncompressed RIFF/AVI files, while playing `audio_pcm` via [`VideoAudioPlayer`].
+/// pure-Rust uncompressed RIFF/AVI files, reusing a single scratch frame buffer and synchronizing
+/// playback against [`VideoAudioPlayer`].
 pub struct InteractiveVideoPlayback {
     source: InteractiveVideoSource,
-    pending_audio_pcm: Option<Vec<f32>>,
+    frame_scratch: Vec<u8>,
+    pending_audio: Option<PendingVideoAudio>,
     audio: Option<VideoAudioPlayer>,
     current_frame_index: usize,
     elapsed_ms: f64,
@@ -1150,15 +1697,16 @@ impl InteractiveVideoPlayback {
     /// CPAL output does not start before window/GPU initialization finishes.
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Ok(mut player) = StreamingVideoPlayer::open(path) {
-            if let Ok(Some(first_frame)) = player.next_frame() {
-                let audio_pcm = std::mem::take(&mut player.audio_pcm);
-                let pending_audio_pcm = (!audio_pcm.is_empty()).then_some(audio_pcm);
+            let mut frame_scratch = Vec::with_capacity(player.frame_bytes);
+            if player.next_frame_into(&mut frame_scratch) == Some(true) {
+                let pending_audio = player.take_audio_stream().map(PendingVideoAudio::Streaming);
                 return Ok(Self {
                     source: InteractiveVideoSource::Streaming {
                         player,
-                        current_frame: Some(first_frame),
+                        has_frame: true,
                     },
-                    pending_audio_pcm,
+                    frame_scratch,
+                    pending_audio,
                     audio: None,
                     current_frame_index: 0,
                     elapsed_ms: 0.0,
@@ -1172,10 +1720,12 @@ impl InteractiveVideoPlayback {
         let mut decoded = decode_video_file(path, MAX_DECODED_FRAMES)?;
         let finished = decoded.frames_rgba.is_empty();
         let audio_pcm = std::mem::take(&mut decoded.audio_pcm);
-        let pending_audio_pcm = (!finished && !audio_pcm.is_empty()).then_some(audio_pcm);
+        let pending_audio =
+            (!finished && !audio_pcm.is_empty()).then_some(PendingVideoAudio::Buffered(audio_pcm));
         Ok(Self {
             source: InteractiveVideoSource::Buffered(decoded),
-            pending_audio_pcm,
+            frame_scratch: Vec::new(),
+            pending_audio,
             audio: None,
             current_frame_index: 0,
             elapsed_ms: 0.0,
@@ -1224,6 +1774,15 @@ impl InteractiveVideoPlayback {
         self.current_frame_index
     }
 
+    /// Returns actual CPAL audio playback elapsed time in milliseconds when audio is actively
+    /// playing, or `None` when silent/headless/not yet started.
+    #[must_use]
+    pub fn audio_elapsed_ms(&self) -> Option<u64> {
+        self.audio
+            .as_ref()
+            .and_then(VideoAudioPlayer::audio_elapsed_ms)
+    }
+
     /// Returns the current RGBA8 frame if playback is active.
     #[must_use]
     pub fn current_frame(&self) -> Option<&[u8]> {
@@ -1231,7 +1790,12 @@ impl InteractiveVideoPlayback {
             return None;
         }
         match &self.source {
-            InteractiveVideoSource::Streaming { current_frame, .. } => current_frame.as_deref(),
+            InteractiveVideoSource::Streaming {
+                has_frame: true, ..
+            } => Some(self.frame_scratch.as_slice()),
+            InteractiveVideoSource::Streaming {
+                has_frame: false, ..
+            } => None,
             InteractiveVideoSource::Buffered(video) => video
                 .frames_rgba
                 .get(self.current_frame_index)
@@ -1243,18 +1807,15 @@ impl InteractiveVideoPlayback {
     pub fn skip(&mut self) {
         self.skipped = true;
         self.finished = true;
-        self.pending_audio_pcm = None;
+        self.pending_audio = None;
         if let Some(audio) = self.audio.as_mut() {
             audio.stop();
         }
-        if let InteractiveVideoSource::Streaming {
-            player,
-            current_frame,
-        } = &mut self.source
-        {
+        if let InteractiveVideoSource::Streaming { player, has_frame } = &mut self.source {
             player.stop_child();
-            current_frame.take();
+            *has_frame = false;
         }
+        self.frame_scratch.clear();
     }
 
     /// Pauses playback and stops queued native audio output.
@@ -1281,7 +1842,8 @@ impl InteractiveVideoPlayback {
 
     /// Advances playback by `dt_ms` milliseconds (clamped to [`MAX_VIDEO_ADVANCE_DT_MS`] and
     /// bounded to [`MAX_VIDEO_SKIPPED_FRAMES_PER_TICK`] decoded frames per tick), starts/pumps
-    /// audio output, and returns the active RGBA8 frame or `None` once finished/skipped.
+    /// audio output, gently locks progression to [`VideoAudioPlayer::audio_elapsed_ms`] when
+    /// active, and returns the active RGBA8 frame or `None` once finished/skipped.
     pub fn advance(&mut self, dt_ms: u32) -> Option<&[u8]> {
         if self.finished || self.skipped {
             return None;
@@ -1292,8 +1854,11 @@ impl InteractiveVideoPlayback {
 
         if let Some(audio) = self.audio.as_mut() {
             audio.pump();
-        } else if let Some(pcm) = self.pending_audio_pcm.take() {
-            let mut audio = VideoAudioPlayer::start(pcm);
+        } else if let Some(pending) = self.pending_audio.take() {
+            let mut audio = match pending {
+                PendingVideoAudio::Buffered(pcm) => VideoAudioPlayer::start(pcm),
+                PendingVideoAudio::Streaming(stream) => VideoAudioPlayer::start_streaming(stream),
+            };
             if self.elapsed_ms > 0.0 {
                 audio.stop();
                 audio.resume_at_ms(self.elapsed_ms);
@@ -1301,8 +1866,11 @@ impl InteractiveVideoPlayback {
             self.audio = Some(audio);
         }
 
-        let clamped_dt_ms = dt_ms.min(MAX_VIDEO_ADVANCE_DT_MS);
-        self.elapsed_ms += f64::from(clamped_dt_ms);
+        let audio_clock_ms = self
+            .audio
+            .as_ref()
+            .and_then(VideoAudioPlayer::audio_elapsed_ms);
+        self.elapsed_ms = sync_video_elapsed_ms(self.elapsed_ms, dt_ms, audio_clock_ms);
 
         let raw_fps = self.fps();
         let fps = if raw_fps.is_finite() && raw_fps > 0.0 {
@@ -1317,20 +1885,18 @@ impl InteractiveVideoPlayback {
         );
 
         match &mut self.source {
-            InteractiveVideoSource::Streaming {
-                player,
-                current_frame,
-            } => {
+            InteractiveVideoSource::Streaming { player, has_frame } => {
                 while self.current_frame_index < target_frame {
-                    match player.next_frame() {
-                        Ok(Some(frame)) => {
-                            *current_frame = Some(frame);
+                    match player.next_frame_into(&mut self.frame_scratch) {
+                        Some(true) => {
+                            *has_frame = true;
                             self.current_frame_index += 1;
                         }
-                        Ok(None) | Err(_) => {
+                        Some(false) | None => {
                             self.finished = true;
-                            current_frame.take();
-                            self.pending_audio_pcm = None;
+                            *has_frame = false;
+                            self.frame_scratch.clear();
+                            self.pending_audio = None;
                             if let Some(audio) = self.audio.as_mut() {
                                 audio.stop();
                             }
@@ -1338,7 +1904,7 @@ impl InteractiveVideoPlayback {
                         }
                     }
                 }
-                current_frame.as_deref()
+                has_frame.then_some(self.frame_scratch.as_slice())
             }
             InteractiveVideoSource::Buffered(video) => {
                 if video.frames_rgba.is_empty() || target_frame >= video.frames_rgba.len() {
@@ -1346,7 +1912,7 @@ impl InteractiveVideoPlayback {
                     if !video.frames_rgba.is_empty() {
                         self.current_frame_index = video.frames_rgba.len() - 1;
                     }
-                    self.pending_audio_pcm = None;
+                    self.pending_audio = None;
                     if let Some(audio) = self.audio.as_mut() {
                         audio.stop();
                     }
@@ -1940,7 +2506,8 @@ mod tests {
         };
         let mut playback = InteractiveVideoPlayback {
             source: InteractiveVideoSource::Buffered(decoded),
-            pending_audio_pcm: None,
+            frame_scratch: Vec::new(),
+            pending_audio: None,
             audio: None,
             current_frame_index: 0,
             elapsed_ms: 0.0,
@@ -1950,7 +2517,7 @@ mod tests {
         };
         if let InteractiveVideoSource::Buffered(ref mut v) = playback.source {
             let taken = std::mem::take(&mut v.audio_pcm);
-            playback.pending_audio_pcm = Some(taken);
+            playback.pending_audio = Some(PendingVideoAudio::Buffered(taken));
             assert!(
                 v.audio_pcm.is_empty(),
                 "audio_pcm ownership should be moved"
@@ -1959,11 +2526,11 @@ mod tests {
 
         // Before first advance(), CPAL audio is deferred.
         assert!(playback.audio.is_none());
-        assert!(playback.pending_audio_pcm.is_some());
+        assert!(playback.pending_audio.is_some());
 
         // A huge hitch (5000ms) is clamped to 250ms and capped to 8 frames per tick.
         assert!(playback.advance(5_000).is_some());
-        assert!(playback.pending_audio_pcm.is_none());
+        assert!(playback.pending_audio.is_none());
         assert!(playback.audio.is_some());
         assert_eq!(playback.elapsed_ms, f64::from(MAX_VIDEO_ADVANCE_DT_MS));
         assert_eq!(
@@ -1975,20 +2542,182 @@ mod tests {
         playback.pause();
         assert!(!playback.audio.as_ref().unwrap().is_active());
         if let Some(audio) = playback.audio.as_mut() {
-            audio.cursor = 88_200;
+            if let VideoAudioSource::Buffered { cursor, .. } = &mut audio.source {
+                *cursor = 88_200;
+            }
         }
         playback.resume();
         let expected_samples = ((250.0 / 1000.0) * f64::from(VIDEO_AUDIO_SAMPLE_RATE)).round()
             as usize
             * VIDEO_AUDIO_CHANNELS;
         let audio = playback.audio.as_ref().unwrap();
+        let actual_cursor = match &audio.source {
+            VideoAudioSource::Buffered { cursor, .. } => *cursor,
+            VideoAudioSource::Streaming { .. } => unreachable!(),
+        };
         // If no native audio device is attached, cursor equals expected_samples; if one is attached,
         // pump() advances cursor from expected_samples forward.
-        assert!(audio.cursor >= expected_samples);
+        assert!(actual_cursor >= expected_samples);
         if !audio.is_active() {
-            assert_eq!(audio.cursor, expected_samples);
+            assert_eq!(actual_cursor, expected_samples);
         }
         playback.skip();
         assert!(!playback.audio.as_ref().unwrap().is_active());
+    }
+
+    #[test]
+    fn next_frame_into_reuses_buffer_capacity_without_reallocating() {
+        let width = 8_u32;
+        let height = 4_u32;
+        let frame_bytes = (width * height * 4) as usize;
+        let mut raw_stream = Vec::with_capacity(frame_bytes * 3);
+        raw_stream.extend(std::iter::repeat_n(0x11_u8, frame_bytes));
+        raw_stream.extend(std::iter::repeat_n(0x22_u8, frame_bytes));
+        raw_stream.extend(std::iter::repeat_n(0x33_u8, frame_bytes));
+
+        let mut player = StreamingVideoPlayer::from_reader_for_test(
+            width,
+            height,
+            30.0,
+            Box::new(std::io::Cursor::new(raw_stream)),
+        );
+
+        let mut buf = Vec::with_capacity(frame_bytes);
+        let initial_ptr = buf.as_ptr();
+        let initial_cap = buf.capacity();
+
+        assert_eq!(player.next_frame_into(&mut buf), Some(true));
+        assert_eq!(buf.len(), frame_bytes);
+        assert!(buf.iter().all(|&b| b == 0x11));
+        assert_eq!(buf.as_ptr(), initial_ptr);
+        assert_eq!(buf.capacity(), initial_cap);
+
+        assert_eq!(player.next_frame_into(&mut buf), Some(true));
+        assert_eq!(buf.len(), frame_bytes);
+        assert!(buf.iter().all(|&b| b == 0x22));
+        assert_eq!(buf.as_ptr(), initial_ptr);
+        assert_eq!(buf.capacity(), initial_cap);
+
+        assert_eq!(player.next_frame_into(&mut buf), Some(true));
+        assert_eq!(buf.len(), frame_bytes);
+        assert!(buf.iter().all(|&b| b == 0x33));
+        assert_eq!(buf.as_ptr(), initial_ptr);
+        assert_eq!(buf.capacity(), initial_cap);
+
+        // Clean EOF returns Some(false) and preserves buffer capacity.
+        assert_eq!(player.next_frame_into(&mut buf), Some(false));
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), initial_cap);
+        assert_eq!(player.next_frame_into(&mut buf), Some(false));
+
+        // I/O error returns None cleanly.
+        struct FailingReader;
+        impl Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    "synthetic read error",
+                ))
+            }
+        }
+        let mut failing = StreamingVideoPlayer::from_reader_for_test(
+            width,
+            height,
+            30.0,
+            Box::new(FailingReader),
+        );
+        assert_eq!(failing.next_frame_into(&mut buf), None);
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), initial_cap);
+    }
+
+    #[test]
+    fn interactive_streaming_reuses_frame_scratch_across_advances() {
+        let width = 4_u32;
+        let height = 4_u32;
+        let frame_bytes = (width * height * 4) as usize;
+        let mut raw_stream = Vec::with_capacity(frame_bytes * 3);
+        raw_stream.extend(std::iter::repeat_n(10_u8, frame_bytes));
+        raw_stream.extend(std::iter::repeat_n(20_u8, frame_bytes));
+        raw_stream.extend(std::iter::repeat_n(30_u8, frame_bytes));
+
+        let mut player = StreamingVideoPlayer::from_reader_for_test(
+            width,
+            height,
+            10.0,
+            Box::new(std::io::Cursor::new(raw_stream)),
+        );
+        let mut frame_scratch = Vec::with_capacity(frame_bytes);
+        assert_eq!(player.next_frame_into(&mut frame_scratch), Some(true));
+        let scratch_ptr = frame_scratch.as_ptr();
+        let scratch_cap = frame_scratch.capacity();
+
+        let mut playback = InteractiveVideoPlayback {
+            source: InteractiveVideoSource::Streaming {
+                player,
+                has_frame: true,
+            },
+            frame_scratch,
+            pending_audio: None,
+            audio: None,
+            current_frame_index: 0,
+            elapsed_ms: 0.0,
+            paused: false,
+            finished: false,
+            skipped: false,
+        };
+
+        assert_eq!(playback.current_frame().unwrap()[0], 10);
+        assert_eq!(playback.advance(110).unwrap()[0], 20);
+        assert_eq!(playback.frame_scratch.as_ptr(), scratch_ptr);
+        assert_eq!(playback.frame_scratch.capacity(), scratch_cap);
+
+        assert_eq!(playback.advance(100).unwrap()[0], 30);
+        assert_eq!(playback.frame_scratch.as_ptr(), scratch_ptr);
+        assert_eq!(playback.frame_scratch.capacity(), scratch_cap);
+
+        // Advancing past final frame finishes cleanly.
+        assert!(playback.advance(100).is_none());
+        assert!(playback.finished);
+    }
+
+    #[test]
+    fn audio_clock_sync_clamps_cleanly_and_falls_back_to_wall_clock() {
+        // Without an active audio clock (headless/muted), falls back to clamped wall-clock dt_ms.
+        assert_eq!(sync_video_elapsed_ms(100.0, 16, None), 116.0);
+        assert_eq!(
+            sync_video_elapsed_ms(100.0, 5_000, None),
+            100.0 + f64::from(MAX_VIDEO_ADVANCE_DT_MS)
+        );
+
+        // Small jitter within deadband (±15 ms) leaves wall-clock pacing untouched.
+        assert_eq!(sync_video_elapsed_ms(100.0, 16, Some(125)), 116.0);
+        assert_eq!(sync_video_elapsed_ms(100.0, 16, Some(105)), 116.0);
+
+        // Audio ahead by 60 ms gently steers forward by half drift (+30 ms).
+        assert_eq!(sync_video_elapsed_ms(100.0, 16, Some(176)), 146.0);
+
+        // Audio far ahead is clamped to AV_SYNC_MAX_CORRECTION_MS and MAX_VIDEO_ADVANCE_DT_MS.
+        assert_eq!(
+            sync_video_elapsed_ms(100.0, 16, Some(10_000)),
+            116.0 + AV_SYNC_MAX_CORRECTION_MS
+        );
+        assert_eq!(
+            sync_video_elapsed_ms(100.0, 250, Some(10_000)),
+            100.0 + f64::from(MAX_VIDEO_ADVANCE_DT_MS)
+        );
+
+        // Audio lagging behind gently slows down and NEVER rewinds below prev_elapsed_ms.
+        assert_eq!(sync_video_elapsed_ms(100.0, 16, Some(80)), 100.0);
+        assert_eq!(sync_video_elapsed_ms(500.0, 16, Some(10)), 500.0);
+
+        // Silent/inactive VideoAudioPlayer reports None for audio_elapsed_ms.
+        let silent = VideoAudioPlayer::start(Vec::new());
+        assert_eq!(silent.audio_elapsed_ms(), None);
+
+        // Sample-to-ms math matches 44.1 kHz exactly.
+        assert_eq!(frames_to_elapsed_ms(0), 0);
+        assert_eq!(frames_to_elapsed_ms(44_100), 1_000);
+        assert_eq!(frames_to_elapsed_ms(22_050), 500);
     }
 }

@@ -1,12 +1,20 @@
-//! Authentic Mafia 1 OGG soundtrack routing, bounded `ffmpeg` decoding, and
+//! Authentic Mafia 1 OGG soundtrack routing, pure-Rust `lewton` Ogg Vorbis
+//! decoding (with `ffmpeg` fallback), non-blocking async track loading, and
 //! 16-bit stereo WAV export for live playback and MP4 audio muxing.
 #![forbid(unsafe_code)]
 
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 
 use crate::mise01_mission::Mise01Phase;
+
+/// Decoded interleaved stereo `f32` PCM at [`MUSIC_SAMPLE_RATE`] (`44_100` Hz),
+/// matching [`load_mission_music_pcm`] and `GameplayAudioBridge::set_music_pcm`.
+pub type LoadedMusicTrack = Vec<f32>;
 
 /// Maximum bounded in-memory soundtrack length in seconds (5 minutes).
 ///
@@ -447,16 +455,329 @@ fn clamp_music_seconds(max_seconds: f32) -> f32 {
     }
 }
 
-/// Decode Mafia 1 audio bytes (`"ogg"` or `"wav"`) to interleaved stereo `f32`
-/// PCM at 44,100 Hz via `ffmpeg`, bounded to `0.1..=MAX_MUSIC_SECONDS`.
+/// Convert an `i16` PCM sample to normalized `f32` in `[-1.0, 1.0]`.
+#[inline]
+fn i16_sample_to_f32(sample: i16) -> f32 {
+    (f32::from(sample) / 32_768.0).clamp(-1.0, 1.0)
+}
+
+#[inline]
+fn sanitize_pcm_sample(sample: f32) -> f32 {
+    if sample.is_finite() {
+        sample.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Append interleaved `i16` samples (`1`, `2`, or `>2` channels) into `dst` as
+/// interleaved stereo `f32` (`L, R`), stopping once `dst` reaches
+/// `max_total_frames` stereo frames.
+fn append_interleaved_i16_as_stereo_f32(
+    dst: &mut Vec<f32>,
+    samples: &[i16],
+    channels: usize,
+    max_total_frames: usize,
+) {
+    if channels == 0 || samples.is_empty() {
+        return;
+    }
+    let current_frames = dst.len() / 2;
+    let remaining_frames = max_total_frames.saturating_sub(current_frames);
+    if remaining_frames == 0 {
+        return;
+    }
+
+    match channels {
+        1 => {
+            let take = samples.len().min(remaining_frames);
+            dst.reserve(take.saturating_mul(2));
+            for &sample in &samples[..take] {
+                let s = i16_sample_to_f32(sample);
+                dst.push(s);
+                dst.push(s);
+            }
+        }
+        2 => {
+            let frames = (samples.len() / 2).min(remaining_frames);
+            dst.reserve(frames.saturating_mul(2));
+            for &frame in samples[..frames * 2].as_chunks::<2>().0 {
+                dst.push(i16_sample_to_f32(frame[0]));
+                dst.push(i16_sample_to_f32(frame[1]));
+            }
+        }
+        ch => {
+            let frames = (samples.len() / ch).min(remaining_frames);
+            dst.reserve(frames.saturating_mul(2));
+            for frame in samples[..frames * ch].chunks_exact(ch) {
+                dst.push(i16_sample_to_f32(frame[0]));
+                dst.push(i16_sample_to_f32(frame[1]));
+            }
+        }
+    }
+}
+
+/// Resample interleaved stereo `f32` PCM from `src_rate` Hz to `dst_rate` Hz
+/// using linear interpolation, capping output length at `max_dst_frames`
+/// stereo frames.
+#[must_use]
+pub fn resample_stereo_pcm(
+    stereo_pcm: &[f32],
+    src_rate: u32,
+    dst_rate: u32,
+    max_dst_frames: usize,
+) -> Vec<f32> {
+    let src_frames = stereo_pcm.len() / 2;
+    if src_frames == 0 || src_rate == 0 || dst_rate == 0 || max_dst_frames == 0 {
+        return Vec::new();
+    }
+
+    if src_rate == dst_rate {
+        let take_frames = src_frames.min(max_dst_frames);
+        return stereo_pcm[..take_frames * 2]
+            .iter()
+            .copied()
+            .map(sanitize_pcm_sample)
+            .collect();
+    }
+
+    let exact_out =
+        ((src_frames as f64) * f64::from(dst_rate) / f64::from(src_rate)).round() as usize;
+    let out_frames = exact_out.max(1).min(max_dst_frames);
+    let step = f64::from(src_rate) / f64::from(dst_rate);
+    let last_idx = src_frames - 1;
+
+    let mut out = Vec::with_capacity(out_frames.saturating_mul(2));
+    for i in 0..out_frames {
+        let pos = (i as f64) * step;
+        let idx0 = (pos.floor() as usize).min(last_idx);
+        let idx1 = (idx0 + 1).min(last_idx);
+        let frac = (pos - idx0 as f64).clamp(0.0, 1.0) as f32;
+
+        let l0 = sanitize_pcm_sample(stereo_pcm[idx0 * 2]);
+        let r0 = sanitize_pcm_sample(stereo_pcm[idx0 * 2 + 1]);
+        let l1 = sanitize_pcm_sample(stereo_pcm[idx1 * 2]);
+        let r1 = sanitize_pcm_sample(stereo_pcm[idx1 * 2 + 1]);
+
+        out.push((l0 + (l1 - l0) * frac).clamp(-1.0, 1.0));
+        out.push((r0 + (r1 - r0) * frac).clamp(-1.0, 1.0));
+    }
+    out
+}
+
+fn flush_ogg_segment(
+    segment_stereo: &mut Vec<f32>,
+    segment_rate: u32,
+    out_pcm: &mut Vec<f32>,
+    produced_out_frames: &mut u64,
+    first_frame: u64,
+    total_needed_out_frames: u64,
+) {
+    if segment_stereo.is_empty() {
+        return;
+    }
+    let remaining_out = total_needed_out_frames.saturating_sub(*produced_out_frames);
+    if remaining_out == 0 {
+        segment_stereo.clear();
+        return;
+    }
+    let remaining_out_usize = usize::try_from(remaining_out).unwrap_or(usize::MAX);
+    let mut resampled = if segment_rate == MUSIC_SAMPLE_RATE {
+        let mut raw = std::mem::take(segment_stereo);
+        let max_samples = remaining_out_usize.saturating_mul(2);
+        if raw.len() > max_samples {
+            raw.truncate(max_samples);
+        }
+        raw
+    } else {
+        let res = resample_stereo_pcm(
+            segment_stereo,
+            segment_rate,
+            MUSIC_SAMPLE_RATE,
+            remaining_out_usize,
+        );
+        segment_stereo.clear();
+        res
+    };
+
+    let seg_out_frames = (resampled.len() / 2) as u64;
+    let seg_start = *produced_out_frames;
+    let seg_end = seg_start.saturating_add(seg_out_frames);
+    *produced_out_frames = seg_end;
+
+    let keep_start = first_frame.max(seg_start);
+    let keep_end = total_needed_out_frames.min(seg_end);
+    if keep_start < keep_end {
+        let local_start = (keep_start - seg_start) as usize;
+        let local_end = (keep_end - seg_start) as usize;
+        if out_pcm.is_empty() && local_start == 0 {
+            resampled.truncate(local_end.saturating_mul(2));
+            *out_pcm = resampled;
+        } else {
+            out_pcm.extend_from_slice(
+                &resampled[local_start.saturating_mul(2)..local_end.saturating_mul(2)],
+            );
+        }
+    }
+}
+
+fn decode_ogg_lewton_window_cancellable<F>(
+    ogg_bytes: &[u8],
+    max_seconds: f32,
+    first_frame: u64,
+    should_cancel: F,
+) -> Result<Vec<f32>, String>
+where
+    F: Fn() -> bool,
+{
+    if ogg_bytes.is_empty() {
+        return Err("cannot decode empty OGG audio buffer".to_string());
+    }
+
+    let clamped_seconds = clamp_music_seconds(max_seconds);
+    let max_out_frames = (clamped_seconds * MUSIC_SAMPLE_RATE as f32).ceil() as usize;
+    let total_needed_out_frames = first_frame.saturating_add(max_out_frames as u64);
+
+    let mut reader = lewton::inside_ogg::OggStreamReader::new(Cursor::new(ogg_bytes))
+        .map_err(|err| format!("lewton OGG header decode failed: {err}"))?;
+
+    let mut segment_rate = reader.ident_hdr.audio_sample_rate;
+    let initial_channels = usize::from(reader.ident_hdr.audio_channels);
+    if segment_rate == 0 || initial_channels == 0 {
+        return Err(format!(
+            "lewton OGG stream has invalid parameters (rate={segment_rate}, channels={initial_channels})"
+        ));
+    }
+
+    let mut segment_stereo: Vec<f32> = Vec::new();
+    let mut out_pcm: Vec<f32> = Vec::new();
+    let mut produced_out_frames: u64 = 0;
+
+    let calc_seg_cap_frames = |rate: u32, rem_out: u64| -> usize {
+        if rate == MUSIC_SAMPLE_RATE {
+            usize::try_from(rem_out).unwrap_or(usize::MAX)
+        } else {
+            let scaled = ((rem_out as f64) * f64::from(rate) / f64::from(MUSIC_SAMPLE_RATE)).ceil();
+            if scaled.is_finite() && scaled >= 0.0 && scaled < (usize::MAX as f64) {
+                (scaled as usize).saturating_add(2)
+            } else {
+                usize::MAX
+            }
+        }
+    };
+
+    let mut seg_cap_frames = calc_seg_cap_frames(segment_rate, total_needed_out_frames);
+
+    loop {
+        if should_cancel() {
+            return Err("OGG decode cancelled".to_string());
+        }
+        let packet = match reader.read_dec_packet_itl() {
+            Ok(Some(packet)) => packet,
+            Ok(None) => break,
+            Err(err) => {
+                return Err(format!("lewton OGG packet decode failed: {err}"));
+            }
+        };
+
+        let pkt_rate = reader.ident_hdr.audio_sample_rate;
+        let pkt_channels = usize::from(reader.ident_hdr.audio_channels);
+        if pkt_rate == 0 || pkt_channels == 0 {
+            return Err(format!(
+                "lewton OGG packet has invalid parameters (rate={pkt_rate}, channels={pkt_channels})"
+            ));
+        }
+
+        if pkt_rate != segment_rate {
+            flush_ogg_segment(
+                &mut segment_stereo,
+                segment_rate,
+                &mut out_pcm,
+                &mut produced_out_frames,
+                first_frame,
+                total_needed_out_frames,
+            );
+            if produced_out_frames >= total_needed_out_frames {
+                break;
+            }
+            segment_rate = pkt_rate;
+            seg_cap_frames = calc_seg_cap_frames(
+                segment_rate,
+                total_needed_out_frames.saturating_sub(produced_out_frames),
+            );
+        }
+
+        append_interleaved_i16_as_stereo_f32(
+            &mut segment_stereo,
+            &packet,
+            pkt_channels,
+            seg_cap_frames,
+        );
+
+        if segment_stereo.len() / 2 >= seg_cap_frames {
+            break;
+        }
+    }
+
+    flush_ogg_segment(
+        &mut segment_stereo,
+        segment_rate,
+        &mut out_pcm,
+        &mut produced_out_frames,
+        first_frame,
+        total_needed_out_frames,
+    );
+
+    if out_pcm.is_empty() && first_frame == 0 {
+        return Err("lewton produced 0 stereo PCM samples from OGG input".to_string());
+    }
+
+    Ok(out_pcm)
+}
+
+/// Pure-Rust Ogg Vorbis decoder powered by `lewton::inside_ogg::OggStreamReader`
+/// (zero external `ffmpeg` dependency). Decodes mono, stereo, or multi-channel
+/// Vorbis streams into interleaved `44,100` Hz stereo `f32` PCM bounded by
+/// `0.1..=MAX_MUSIC_SECONDS`.
+pub fn decode_ogg_bytes_pure_rust(ogg_bytes: &[u8], max_seconds: f32) -> Result<Vec<f32>, String> {
+    decode_ogg_lewton_window_cancellable(ogg_bytes, max_seconds, 0, || false)
+}
+
+/// Decode Mafia 1 Ogg Vorbis bytes to interleaved stereo `f32` PCM at `44,100` Hz
+/// (bounded to `0.1..=MAX_MUSIC_SECONDS`).
 ///
-/// Uses a dedicated writer thread for `stdin` while `wait_with_output` drains
-/// `stdout`/`stderr` concurrently so large inputs never deadlock OS pipes.
+/// Uses pure-Rust `lewton::inside_ogg::OggStreamReader` first and falls back to
+/// `ffmpeg` ONLY if `lewton` returns an error.
+pub fn decode_ogg_bytes_to_stereo_pcm(
+    ogg_bytes: &[u8],
+    max_seconds: f32,
+) -> Result<Vec<f32>, String> {
+    if ogg_bytes.is_empty() {
+        return Err("cannot decode empty OGG audio buffer".to_string());
+    }
+    match decode_ogg_bytes_pure_rust(ogg_bytes, max_seconds) {
+        Ok(pcm) => Ok(pcm),
+        Err(lewton_err) => {
+            decode_audio_window(ogg_bytes, "ogg", max_seconds, None).map_err(|ffmpeg_err| {
+                format!("OGG decode failed (lewton: {lewton_err}; ffmpeg fallback: {ffmpeg_err})")
+            })
+        }
+    }
+}
+
+/// Decode Mafia 1 audio bytes (`"ogg"` or `"wav"`) to interleaved stereo `f32`
+/// PCM at 44,100 Hz, bounded to `0.1..=MAX_MUSIC_SECONDS`.
+///
+/// `"ogg"` inputs decode via pure-Rust `lewton` first (falling back to `ffmpeg`
+/// only on error). `"wav"` inputs decode via bounded `ffmpeg`.
 pub fn decode_audio_bytes_to_stereo_f32(
     audio_bytes: &[u8],
     input_format: &str,
     max_seconds: f32,
 ) -> Result<Vec<f32>, String> {
+    if input_format == "ogg" {
+        return decode_ogg_bytes_to_stereo_pcm(audio_bytes, max_seconds);
+    }
     decode_audio_window(audio_bytes, input_format, max_seconds, None)
 }
 
@@ -468,6 +789,19 @@ pub(super) fn decode_stream_window(
     format: &str,
     first_frame: u64,
 ) -> Result<Vec<f32>, String> {
+    if format == "ogg" {
+        if audio_bytes.is_empty() {
+            return Err("cannot decode empty OGG audio buffer".to_string());
+        }
+        if let Ok(pcm) = decode_ogg_lewton_window_cancellable(
+            audio_bytes,
+            MAX_MUSIC_SECONDS,
+            first_frame,
+            || false,
+        ) {
+            return Ok(pcm);
+        }
+    }
     decode_audio_window(audio_bytes, format, MAX_MUSIC_SECONDS, Some(first_frame))
 }
 
@@ -614,9 +948,10 @@ fn decode_audio_window(
 }
 
 /// Decode Mafia 1 OGG Vorbis bytes to interleaved stereo `f32` PCM at 44,100 Hz
-/// via `ffmpeg`, bounded to `0.1..=MAX_MUSIC_SECONDS`.
+/// via pure-Rust `lewton` (falling back to `ffmpeg` only on error), bounded to
+/// `0.1..=MAX_MUSIC_SECONDS`.
 pub fn decode_ogg_to_stereo_f32(ogg_bytes: &[u8], max_seconds: f32) -> Result<Vec<f32>, String> {
-    decode_audio_bytes_to_stereo_f32(ogg_bytes, "ogg", max_seconds)
+    decode_ogg_bytes_to_stereo_pcm(ogg_bytes, max_seconds)
 }
 
 /// Read a WAV asset at `path` from `installation` and decode it to interleaved
@@ -756,6 +1091,252 @@ pub fn write_stereo_wav_i16(
     let wav = encode_stereo_wav_i16(stereo_f32, sample_rate)?;
     std::fs::write(path, &wav)
         .map_err(|error| format!("writing stereo WAV {}: {error}", path.display()))
+}
+
+struct MusicLoadRequest {
+    generation: u64,
+    installation: Arc<lhr_assets::Installation>,
+    track_name: String,
+}
+
+struct MusicLoadResult {
+    generation: u64,
+    track_name: String,
+    outcome: Result<LoadedMusicTrack, String>,
+}
+
+struct LoaderQueueState {
+    pending: Option<MusicLoadRequest>,
+    shutdown: bool,
+}
+
+/// Non-blocking background music track loader that decodes OGG soundtrack files
+/// on a dedicated worker thread using a monotonically increasing generation
+/// counter so rapid `N`/`B` radio switches discard stale tracks cleanly without
+/// blocking the render loop.
+pub struct AsyncMusicTrackLoader {
+    generation: u64,
+    latest_generation: Arc<AtomicU64>,
+    loading: bool,
+    queue: Arc<(Mutex<LoaderQueueState>, Condvar)>,
+    result_tx: mpsc::Sender<MusicLoadResult>,
+    result_rx: mpsc::Receiver<MusicLoadResult>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Default for AsyncMusicTrackLoader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AsyncMusicTrackLoader {
+    /// Creates an idle [`AsyncMusicTrackLoader`] without spawning a worker
+    /// thread until the first [`Self::request_track`] call.
+    #[must_use]
+    pub fn new() -> Self {
+        let (result_tx, result_rx) = mpsc::channel();
+        Self {
+            generation: 0,
+            latest_generation: Arc::new(AtomicU64::new(0)),
+            loading: false,
+            queue: Arc::new((
+                Mutex::new(LoaderQueueState {
+                    pending: None,
+                    shutdown: false,
+                }),
+                Condvar::new(),
+            )),
+            result_tx,
+            result_rx,
+            worker: None,
+        }
+    }
+
+    /// Returns the monotonically increasing request generation counter.
+    #[must_use]
+    pub const fn current_generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Returns `true` while the most recently requested track has not yet been
+    /// delivered or resolved via [`Self::poll_ready`].
+    #[must_use]
+    pub const fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    /// Enqueues an asynchronous load and pure-Rust OGG Vorbis decode of
+    /// `track_name` from `installation`, superseding any previously requested
+    /// generation so stale results are discarded cleanly.
+    pub fn request_track(
+        &mut self,
+        installation: Arc<lhr_assets::Installation>,
+        track_name: String,
+    ) {
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        self.latest_generation.store(generation, Ordering::Release);
+        self.loading = true;
+
+        self.ensure_worker_started();
+        if self.worker.is_none() {
+            self.loading = false;
+            return;
+        }
+
+        let (lock, cvar) = &*self.queue;
+        if let Ok(mut state) = lock.lock() {
+            state.pending = Some(MusicLoadRequest {
+                generation,
+                installation,
+                track_name,
+            });
+            cvar.notify_one();
+        }
+    }
+
+    /// Non-blocking poll returning `Some((track_name, LoadedMusicTrack))` when
+    /// the latest requested generation finishes decoding. Any results from
+    /// superseded generations are silently discarded.
+    pub fn poll_ready(&mut self) -> Option<(String, LoadedMusicTrack)> {
+        let mut ready = None;
+        loop {
+            match self.result_rx.try_recv() {
+                Ok(result) => {
+                    if result.generation != self.generation {
+                        continue;
+                    }
+                    self.loading = false;
+                    if let Ok(track) = result.outcome {
+                        ready = Some((result.track_name, track));
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.loading = false;
+                    break;
+                }
+            }
+        }
+        ready
+    }
+
+    fn ensure_worker_started(&mut self) {
+        if self.worker.is_some() {
+            return;
+        }
+        let queue = Arc::clone(&self.queue);
+        let latest_generation = Arc::clone(&self.latest_generation);
+        let result_tx = self.result_tx.clone();
+
+        let handle = std::thread::Builder::new()
+            .name("lhr-music-loader".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*queue;
+                loop {
+                    let request = {
+                        let Ok(mut state) = lock.lock() else {
+                            return;
+                        };
+                        while state.pending.is_none() && !state.shutdown {
+                            let Ok(next_state) = cvar.wait(state) else {
+                                return;
+                            };
+                            state = next_state;
+                        }
+                        if state.shutdown {
+                            return;
+                        }
+                        state.pending.take()
+                    };
+
+                    let Some(req) = request else {
+                        continue;
+                    };
+
+                    if latest_generation.load(Ordering::Acquire) != req.generation {
+                        continue;
+                    }
+
+                    let normalized = req.track_name.replace('\\', "/");
+                    let bytes_result = req
+                        .installation
+                        .read_optional(&normalized)
+                        .map_err(|error| format!("reading music track {}: {error:?}", req.track_name))
+                        .and_then(|opt| {
+                            opt.ok_or_else(|| {
+                                format!("music track not found in installation: {}", req.track_name)
+                            })
+                        });
+
+                    if latest_generation.load(Ordering::Acquire) != req.generation {
+                        continue;
+                    }
+
+                    let outcome = bytes_result.and_then(|bytes| {
+                        let req_generation = req.generation;
+                        let latest = &latest_generation;
+                        match decode_ogg_lewton_window_cancellable(
+                            &bytes,
+                            MAX_MUSIC_SECONDS,
+                            0,
+                            || latest.load(Ordering::Acquire) != req_generation,
+                        ) {
+                            Ok(pcm) => Ok(pcm),
+                            Err(_) if latest.load(Ordering::Acquire) != req_generation => {
+                                Err("OGG decode cancelled".to_string())
+                            }
+                            Err(lewton_err) => {
+                                decode_audio_window(&bytes, "ogg", MAX_MUSIC_SECONDS, None).map_err(
+                                    |ffmpeg_err| {
+                                        format!(
+                                            "OGG decode failed (lewton: {lewton_err}; ffmpeg fallback: {ffmpeg_err})"
+                                        )
+                                    },
+                                )
+                            }
+                        }
+                    });
+
+                    if latest_generation.load(Ordering::Acquire) != req.generation {
+                        continue;
+                    }
+
+                    if result_tx
+                        .send(MusicLoadResult {
+                            generation: req.generation,
+                            track_name: req.track_name,
+                            outcome,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            })
+            .ok();
+
+        self.worker = handle;
+    }
+}
+
+impl Drop for AsyncMusicTrackLoader {
+    fn drop(&mut self) {
+        self.latest_generation
+            .store(self.generation.wrapping_add(1), Ordering::Release);
+        {
+            let (lock, cvar) = &*self.queue;
+            if let Ok(mut state) = lock.lock() {
+                state.shutdown = true;
+                state.pending = None;
+                cvar.notify_all();
+            }
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1163,5 +1744,337 @@ mod tests {
         assert_eq!(clamp_music_seconds(600.0), MAX_MUSIC_SECONDS);
         assert_eq!(clamp_music_seconds(f32::NAN), MAX_MUSIC_SECONDS);
         assert_eq!(clamp_music_seconds(0.01), MIN_MUSIC_SECONDS);
+    }
+
+    // Minimal valid 22,050 Hz mono 440 Hz sine wave Ogg Vorbis stream (~50 ms, 3,614 bytes).
+    const TEST_VORBIS_22050_MONO_B64: &str = concat!(
+        "T2dnUwACAAAAAAAAAACH5OD1AAAAANCpifkBHgF2b3JiaXMAAAAAASJWAAAAAAAAHp0AAAAAAACpAU9nZ1MA",
+        "AAAAAAAAAAAAh+Tg9QEAAABsWl5HDj7////////////////FA3ZvcmJpcwwAAABMYXZmNjMuMS4xMDIBAAAA",
+        "HgAAAGVuY29kZXI9TGF2YzYzLjEuMTAyIGxpYnZvcmJpcwEFdm9yYmlzIkJDVgEAQAAAGEIQKgWtY446yBUh",
+        "jBmioELKKccdQtAhoyRDiDrGNccYY0e5ZIpCyYHQkFUAAEAAAKQcV1BySS3nnHOjGFfMcegg55xz5SBnzHEJ",
+        "Jeecc44555JyjjHnnHOjGFcOcikt55xzgRRHinGnGOecc6QcR4pxqBjnnHNtMbeScs4555xz5iCHUnKuNeec",
+        "c6QYZw5yCyXnnHPGIGfMcesg55xzjDW31HLOOeecc84555xzzjnnnHOMMeecc84555xzbjHnFnOuOeecc845",
+        "5xxzzjnnnHMgNGQVAJAAAKChKIriKA4QGrIKAMgAABBAcRRHkRRLsRzL0SQNCA1ZBQAAAQAIAACgSIakSIql",
+        "WI5maZ4meqIomqIqq7JpyrIsy7Lrui4QGrIKAEgAAFBRFMVwFAcIDVkFAGQAAAhgKIqjOI7kWJKlWZ4HhIas",
+        "AgCAAAAEAABQDEexFE3xJM/yPM/zPM/zPM/zPM/zPM/zPM/zPA0IDVkFACAAAACCKGQYA0JDVgEAQAAACCEa",
+        "GUOdUhJcChZCHBFDHULOQ6mlg+AphSVj0lOsQQghfO89995774HQkFUAABAAAGEUOIiBxyQIIYRiFCdEcaYg",
+        "CCGE5SRYynnoJAjdgxBCuJx7y7n33nsgNGQVAAAIAMAghBBCCCGEEEIIKaSUUkgppphiiinHHHPMMccggwwy",
+        "6KCTTjrJpJJOOsoko45Saym1FFNMseUWY6211pxzr0EpY4wxxhhjjDHGGGOMMcYYIwgNWQUAgAAAEAYZZJBB",
+        "CCGEFFJIKaaYcswxxxwDQkNWAQCAAAACAAAAHEVSJEdyJEeSJMmSLEmTPMuzPMuzPE3URE0VVdVVbdf2bV/2",
+        "bd/VZd/2ZdvVZV2WZd21bV3WXV3XdV3XdV3XdV3XdV3XdV3XgdCQVQCABACAjuQ4juQ4juRIjqRIChAasgoA",
+        "kAEAEACAoziK40iO5FiOJVmSJmmWZ3mWp3maqIkeEBqyCgAABAAQAAAAAACAoiiKoziOJFmWpmmep3qiKJqq",
+        "qoqmqaqqapqmaZqmaZqmaZqmaZqmaZqmaZqmaZqmaZqmaZqmaZqmaQKhIasAAAkAAB3HcRxHcRzHcSRHkiQg",
+        "NGQVACADACAAAENRHEVyLMeSNEuzPMvTRM/0XFE2dVNXbSA0ZBUAAAgAIAAAAAAAAMdzPMdzPMmTPMtzPMeT",
+        "PEnTNE3TNE3TNE3TNE3TNE3TNE3TNE3TNE3TNE3TNE3TNE3TNE3TNE3TNE0DQkNWAgBkAAAQk5BKTrFXRinG",
+        "JLReKqQUk9R7qJhiTDrtqUIGKQe5h0ohpaDT3jKlkFIMe6eYQsgY6qGDkDGFsNfac8+99x4IDVkRAEQBAADG",
+        "IMYQY8gxJiWDEjHHJGRSIueclE5KJqWkVlrMpISYSouRc05KJyWTUloLqWWSSmslpgIAAAIcAAACLIRCQ1YE",
+        "AFEAAIgxSCmkFFJKMaeYQ0opx5RjSCnlnHJOOceYdBAq5xh0DkqklHKOOaeccxIyB5VzDkImnQAAgAAHAIAAC",
+        "6HQkBUBQJwAAICQc4oxCBFjEEIJKYVQUqqck9JBSamDklJJqcWSUoyVc1I6CSl1ElIqKcVYUootpFRjaS3X0",
+        "lKNLcacW4y9hpRiLanVWlqrucVYc4s198g5Sp2U1jopraXWak2t1dpJaS2k1mJpLcbWYs0pxpwzKa2FlmIrq",
+        "cXYYss1tZhzaS3XFGPPKcaea6y5x5yDMK3VnFrLOcWYe8yx55hzD5JzlDoprXVSWkut1ZpaqzWT0lpprcaQW",
+        "ostxpxbizFnUlosqcVYWooxxZhziy3X0FquKcacU4s5x1qDkrH2XlqrOcWYe4qt55hzMDbHnjtKuZbWei6t9",
+        "V5zLkLW3ItoLefUag8qxp5zzsHY3IMQreWcauw9xdh77jkY23PwrdbgW81FyJyD0Ln4pnswRtXag8y1CJlzE",
+        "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",
+        "JjxesFMXi+YpdYLzVJ40aYU7gDQLAI="
+    );
+
+    fn decode_test_base64(input: &str) -> Vec<u8> {
+        let val = |b: u8| -> Option<u8> {
+            match b {
+                b'A'..=b'Z' => Some(b - b'A'),
+                b'a'..=b'z' => Some(b - b'a' + 26),
+                b'0'..=b'9' => Some(b - b'0' + 52),
+                b'+' => Some(62),
+                b'/' => Some(63),
+                _ => None,
+            }
+        };
+        let mut out = Vec::with_capacity(input.len() * 3 / 4);
+        let bytes = input.as_bytes();
+        let mut i = 0;
+        while i + 3 < bytes.len() {
+            let a = val(bytes[i]).unwrap();
+            let b = val(bytes[i + 1]).unwrap();
+            out.push((a << 2) | (b >> 4));
+            if bytes[i + 2] != b'=' {
+                let c = val(bytes[i + 2]).unwrap();
+                out.push((b << 4) | (c >> 2));
+                if bytes[i + 3] != b'=' {
+                    let d = val(bytes[i + 3]).unwrap();
+                    out.push((c << 6) | d);
+                }
+            }
+            i += 4;
+        }
+        out
+    }
+
+    #[test]
+    fn lewton_decodes_valid_ogg_and_rejects_invalid_or_truncated() {
+        let valid_ogg = decode_test_base64(TEST_VORBIS_22050_MONO_B64);
+        assert_eq!(&valid_ogg[..4], b"OggS");
+
+        // Pure-Rust lewton decode (zero ffmpeg dependency) + 22050 -> 44100 Hz resampling + mono->stereo.
+        let pcm =
+            decode_ogg_bytes_pure_rust(&valid_ogg, 5.0).expect("valid OGG decodes via lewton");
+        assert!(pcm.len().is_multiple_of(2));
+        let frames = pcm.len() / 2;
+        // ~50 ms at 44,100 Hz = ~2,205 stereo frames.
+        assert!(
+            (1_500..=3_000).contains(&frames),
+            "unexpected resampled frame count: {frames}"
+        );
+        let mut peak = 0.0_f32;
+        for &frame in pcm.as_chunks::<2>().0 {
+            assert!(frame[0].is_finite() && (-1.0..=1.0).contains(&frame[0]));
+            assert!(frame[1].is_finite() && (-1.0..=1.0).contains(&frame[1]));
+            // Mono input duplicated identically to L/R.
+            assert!((frame[0] - frame[1]).abs() < 1e-6);
+            peak = peak.max(frame[0].abs());
+        }
+        assert!(peak > 0.1, "expected audible sine wave, peak={peak}");
+
+        // Top-level OGG API uses pure-Rust lewton directly and produces identical output.
+        let pcm_top = decode_ogg_bytes_to_stereo_pcm(&valid_ogg, 5.0).unwrap();
+        assert_eq!(pcm_top, pcm);
+
+        // Rejects empty, garbage, and truncated OGG buffers cleanly.
+        assert!(decode_ogg_bytes_pure_rust(&[], 5.0).is_err());
+        assert!(decode_ogg_bytes_pure_rust(b"not an ogg vorbis stream", 5.0).is_err());
+        assert!(decode_ogg_bytes_pure_rust(&valid_ogg[..16], 5.0).is_err());
+        assert!(decode_ogg_bytes_pure_rust(&valid_ogg[..200], 5.0).is_err());
+    }
+
+    #[test]
+    fn append_interleaved_i16_handles_mono_stereo_and_multichannel() {
+        let mut mono = Vec::new();
+        append_interleaved_i16_as_stereo_f32(&mut mono, &[i16::MIN, 16_384, i16::MAX], 1, 10);
+        assert_eq!(mono.len(), 6);
+        assert!((mono[0] - (-1.0)).abs() < 1e-6);
+        assert!((mono[1] - (-1.0)).abs() < 1e-6);
+        assert!((mono[2] - 0.5).abs() < 1e-6);
+        assert!((mono[3] - 0.5).abs() < 1e-6);
+        assert!(mono[4] > 0.999 && mono[4] <= 1.0);
+        assert_eq!(mono[4], mono[5]);
+
+        let mut stereo = Vec::new();
+        append_interleaved_i16_as_stereo_f32(&mut stereo, &[16_384, -16_384, 8_192, -8_192], 2, 1);
+        // Capped to 1 frame = 2 stereo samples.
+        assert_eq!(stereo.len(), 2);
+        assert!((stereo[0] - 0.5).abs() < 1e-6);
+        assert!((stereo[1] - (-0.5)).abs() < 1e-6);
+
+        // 4-channel input takes the first 2 channels cleanly.
+        let mut quad = Vec::new();
+        append_interleaved_i16_as_stereo_f32(
+            &mut quad,
+            &[16_384, -16_384, 32_767, -32_768, 8_192, 0, 100, 200],
+            4,
+            10,
+        );
+        assert_eq!(quad.len(), 4);
+        assert!((quad[0] - 0.5).abs() < 1e-6);
+        assert!((quad[1] - (-0.5)).abs() < 1e-6);
+        assert!((quad[2] - 0.25).abs() < 1e-6);
+        assert!((quad[3] - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resample_stereo_pcm_handles_22050_44100_48000_and_caps_cleanly() {
+        // 44,100 Hz -> 44,100 Hz pass-through (with finite & clamp sanitization).
+        let src_44k = vec![0.25, -0.25, 1.5, f32::NAN, -0.5, 0.5];
+        let out_44k = resample_stereo_pcm(&src_44k, 44_100, 44_100, 2);
+        assert_eq!(out_44k, vec![0.25, -0.25, 1.0, 0.0]);
+
+        // 22,050 Hz -> 44,100 Hz (exact 2x upsample + midpoint linear interpolation).
+        let src_22k = vec![0.0, 1.0, 1.0, 0.0];
+        let out_22k = resample_stereo_pcm(&src_22k, 22_050, 44_100, 100);
+        assert_eq!(out_22k.len(), 8); // 4 stereo frames
+        assert!((out_22k[0] - 0.0).abs() < 1e-6);
+        assert!((out_22k[1] - 1.0).abs() < 1e-6);
+        assert!((out_22k[2] - 0.5).abs() < 1e-6);
+        assert!((out_22k[3] - 0.5).abs() < 1e-6);
+        assert!((out_22k[4] - 1.0).abs() < 1e-6);
+        assert!((out_22k[5] - 0.0).abs() < 1e-6);
+
+        // 48,000 Hz -> 44,100 Hz (1.0 s -> 1.0 s = 44,100 frames, smooth sine preserved).
+        let mut src_48k = Vec::with_capacity(48_000 * 2);
+        for i in 0..48_000 {
+            let t = i as f32 / 48_000.0;
+            let v = (t * std::f32::consts::TAU * 440.0).sin() * 0.75;
+            src_48k.push(v);
+            src_48k.push(-v);
+        }
+        let out_48k = resample_stereo_pcm(&src_48k, 48_000, 44_100, 100_000);
+        assert_eq!(out_48k.len(), 44_100 * 2);
+        // Verify sample at t = 0.25 s matches sine(440 Hz * 0.25 s) closely.
+        let quarter = 44_100 / 4;
+        let expected = ((quarter as f32 / 44_100.0) * std::f32::consts::TAU * 440.0).sin() * 0.75;
+        assert!((out_48k[quarter * 2] - expected).abs() < 0.02);
+        assert!((out_48k[quarter * 2 + 1] + expected).abs() < 0.02);
+
+        // Max output frame cap enforced cleanly.
+        let capped = resample_stereo_pcm(&src_48k, 48_000, 44_100, 128);
+        assert_eq!(capped.len(), 256);
+
+        // Degenerate inputs return empty.
+        assert!(resample_stereo_pcm(&[], 44_100, 44_100, 10).is_empty());
+        assert!(resample_stereo_pcm(&src_22k, 0, 44_100, 10).is_empty());
+        assert!(resample_stereo_pcm(&src_22k, 22_050, 0, 10).is_empty());
+        assert!(resample_stereo_pcm(&src_22k, 22_050, 44_100, 0).is_empty());
+    }
+
+    #[test]
+    fn async_music_track_loader_supersedes_generations_and_polls_non_blocking() {
+        let mut loader = AsyncMusicTrackLoader::new();
+        assert!(!loader.is_loading());
+        assert_eq!(loader.current_generation(), 0);
+        assert!(loader.poll_ready().is_none());
+
+        let base = std::env::temp_dir().join(format!(
+            "lhr-async-music-loader-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let music_dir = base.join("Sounds").join("Music");
+        std::fs::create_dir_all(&music_dir).unwrap();
+
+        let valid_ogg = decode_test_base64(TEST_VORBIS_22050_MONO_B64);
+        std::fs::write(music_dir.join("track_a.ogg"), &valid_ogg).unwrap();
+        std::fs::write(music_dir.join("track_b.ogg"), &valid_ogg).unwrap();
+
+        let installation = Arc::new(lhr_assets::Installation::open(&base).unwrap());
+
+        // Rapid N/B presses: track_a is superseded immediately by track_b.
+        loader.request_track(
+            Arc::clone(&installation),
+            "sounds/music/track_a.ogg".to_string(),
+        );
+        assert_eq!(loader.current_generation(), 1);
+        assert!(loader.is_loading());
+
+        loader.request_track(
+            Arc::clone(&installation),
+            "sounds/music/track_b.ogg".to_string(),
+        );
+        assert_eq!(loader.current_generation(), 2);
+        assert!(loader.is_loading());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let ready = loop {
+            if let Some(item) = loader.poll_ready() {
+                break item;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for async music track_b"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        assert_eq!(ready.0, "sounds/music/track_b.ogg");
+        let pcm: LoadedMusicTrack = ready.1;
+        assert!(pcm.len() >= 2 && pcm.len().is_multiple_of(2));
+        assert!(!loader.is_loading());
+        assert!(loader.poll_ready().is_none());
+
+        // Even if track_a finishes into the channel before track_b is requested,
+        // poll_ready must discard stale generation results and only return track_b.
+        loader.request_track(
+            Arc::clone(&installation),
+            "sounds/music/track_a.ogg".to_string(),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        loader.request_track(
+            Arc::clone(&installation),
+            "sounds/music/track_b.ogg".to_string(),
+        );
+        assert_eq!(loader.current_generation(), 4);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let second = loop {
+            if let Some(item) = loader.poll_ready() {
+                break item;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for superseding track_b"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        assert_eq!(second.0, "sounds/music/track_b.ogg");
+        assert!(!loader.is_loading());
+
+        // Missing track clears is_loading cleanly without blocking.
+        loader.request_track(
+            Arc::clone(&installation),
+            "sounds/music/does_not_exist.ogg".to_string(),
+        );
+        assert!(loader.is_loading());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while loader.is_loading() {
+            assert!(loader.poll_ready().is_none());
+            assert!(
+                std::time::Instant::now() < deadline,
+                "missing track left loader stuck in loading state"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        drop(loader);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn retail_ab_dta_ogg_decodes_in_pure_rust_when_installed() {
+        let retail_root = Path::new(r"F:\LH-Fresh-Start\game-data\hra");
+        if !retail_root.is_dir() {
+            return;
+        }
+        let installation = lhr_assets::Installation::open(retail_root)
+            .expect("open retail installation at F:\\LH-Fresh-Start\\game-data\\hra");
+        let track = "sounds/music/01 - main theme.ogg";
+        let ogg_bytes = installation
+            .read_optional(track)
+            .expect("read retail OGG track")
+            .expect("01 - main theme.ogg present in retail AB.dta");
+        let pcm = decode_ogg_bytes_pure_rust(&ogg_bytes, 5.0)
+            .expect("pure-Rust lewton decode of retail AB.dta OGG succeeded without ffmpeg");
+        assert!(pcm.len().is_multiple_of(2));
+        assert!(
+            pcm.len() >= MUSIC_SAMPLE_RATE as usize * 2 * 4,
+            "expected >=4s of decoded stereo PCM, got {} samples",
+            pcm.len()
+        );
+        let peak = pcm.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+        assert!(peak > 0.05, "expected audible retail music, peak={peak}");
     }
 }

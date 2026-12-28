@@ -213,6 +213,9 @@ pub struct SoundState {
     pub world_scale: f32,
     /// Host PCM voice status, separate from the logical I3D lifetime.
     pub voice_playing: bool,
+    /// Opt-in 1-pole occlusion low-pass amount (`0.0` = dry bypass, `1.0` = heavily muffled).
+    pub occlusion_lpf: f32,
+    lpf_state: [f32; 2],
     frame_position: f64,
     clock_ms: u32,
     start_time: u32,
@@ -287,6 +290,8 @@ impl SoundState {
             state: PlaybackState::Stop,
             world_scale: 1.0,
             voice_playing: false,
+            occlusion_lpf: 0.0,
+            lpf_state: [0.0; 2],
             clock_ms: 0,
             start_time: 0,
             pause_time: 0,
@@ -347,6 +352,7 @@ impl SoundState {
         if self.looping {
             self.frame_position %= source.frames() as f64;
         }
+        self.lpf_state = [0.0; 2];
     }
 
     fn set_on(&mut self, on: bool, camera: bool, sector: Option<u32>) {
@@ -357,6 +363,7 @@ impl SoundState {
         if !on || self.sound_type == 0 {
             self.state = PlaybackState::Stop;
             self.voice_playing = false;
+            self.lpf_state = [0.0; 2];
             if self.sound_type != 0 {
                 self.native_tail[0] &= !0x1000;
             }
@@ -423,6 +430,284 @@ impl SoundState {
     }
 }
 
+/// Speed of sound in air at ~20 C (m/s) used for 3D Doppler pitch shifting.
+pub const SPEED_OF_SOUND_MPS: f32 = 343.0;
+/// Lower bound for physically clamped 3D Doppler pitch ratios.
+pub const DOPPLER_MIN_FACTOR: f32 = 0.65;
+/// Upper bound for physically clamped 3D Doppler pitch ratios.
+pub const DOPPLER_MAX_FACTOR: f32 = 1.5;
+/// Soft-limiter knee threshold; samples with `|x| <= 0.92` pass bit-identically.
+pub const SOFT_LIMITER_THRESHOLD: f32 = 0.92;
+
+/// Opt-in per-sector / EAX acoustic parameters for host DSP mixing.
+/// All-zero defaults bypass occlusion filtering and reverb completely so dry
+/// mixes stay bit-identical.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SectorAcoustics {
+    /// Wet reverb send gain (`0.0` = dry bypass, up to `1.0`).
+    pub reverb_gain: f32,
+    /// Feedback decay for Schroeder early-reflection combs (`0.0..=0.88`).
+    pub reverb_decay: f32,
+    /// Sector-wide 1-pole occlusion low-pass amount (`0.0` = bright bypass, `1.0` = muffled).
+    pub occlusion_lpf: f32,
+}
+
+impl SectorAcoustics {
+    fn sanitized(self) -> Self {
+        let clamp = |v: f32, hi: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, hi)
+            } else {
+                0.0
+            }
+        };
+        Self {
+            reverb_gain: clamp(self.reverb_gain, 1.0),
+            reverb_decay: clamp(self.reverb_decay, 0.88),
+            occlusion_lpf: clamp(self.occlusion_lpf, 1.0),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct CombLine {
+    buffer: Vec<f32>,
+    cursor: usize,
+    filter_store: f32,
+}
+
+impl CombLine {
+    fn reset(&mut self, len: usize) {
+        let len = len.max(1);
+        self.buffer.clear();
+        self.buffer.resize(len, 0.0);
+        self.cursor = 0;
+        self.filter_store = 0.0;
+    }
+
+    #[inline]
+    fn process(&mut self, input: f32, feedback: f32, damp: f32) -> f32 {
+        let output = self.buffer[self.cursor];
+        let damp2 = 1.0 - damp;
+        let filtered = output * damp2 + self.filter_store * damp;
+        self.filter_store = if filtered.is_finite() && filtered.abs() >= 1e-20 {
+            filtered
+        } else {
+            0.0
+        };
+        let next = input + self.filter_store * feedback;
+        self.buffer[self.cursor] = if next.is_finite() && next.abs() >= 1e-20 {
+            next
+        } else {
+            0.0
+        };
+        self.cursor += 1;
+        if self.cursor >= self.buffer.len() {
+            self.cursor = 0;
+        }
+        output
+    }
+}
+
+#[derive(Debug, Default)]
+struct AllPassLine {
+    buffer: Vec<f32>,
+    cursor: usize,
+}
+
+impl AllPassLine {
+    fn reset(&mut self, len: usize) {
+        let len = len.max(1);
+        self.buffer.clear();
+        self.buffer.resize(len, 0.0);
+        self.cursor = 0;
+    }
+
+    #[inline]
+    fn process(&mut self, input: f32) -> f32 {
+        const GAIN: f32 = 0.5;
+        let delayed = self.buffer[self.cursor];
+        let output = delayed - input * GAIN;
+        let next = input + delayed * GAIN;
+        self.buffer[self.cursor] = if next.is_finite() && next.abs() >= 1e-20 {
+            next
+        } else {
+            0.0
+        };
+        self.cursor += 1;
+        if self.cursor >= self.buffer.len() {
+            self.cursor = 0;
+        }
+        output
+    }
+}
+
+/// Lightweight lazily-allocated stereo Schroeder/comb early-reflection reverb.
+/// Allocates zero delay memory until `reverb_gain > 0.0`.
+#[derive(Debug, Default)]
+struct SchroederReverb {
+    sample_rate: u32,
+    combs_l: [CombLine; 4],
+    combs_r: [CombLine; 4],
+    allpass_l: [AllPassLine; 2],
+    allpass_r: [AllPassLine; 2],
+}
+
+impl SchroederReverb {
+    fn ensure_rate(&mut self, sample_rate: u32) {
+        if self.sample_rate == sample_rate && !self.combs_l[0].buffer.is_empty() {
+            return;
+        }
+        const COMB_BASE: [usize; 4] = [1116, 1188, 1277, 1356];
+        const ALLPASS_BASE: [usize; 2] = [225, 341];
+        const STEREO_SPREAD_COMB: usize = 23;
+        const STEREO_SPREAD_AP: usize = 11;
+        let scale = f64::from(sample_rate) / 44_100.0;
+        let scaled = |base: usize| ((base as f64 * scale).round() as usize).max(1);
+        for (i, &base) in COMB_BASE.iter().enumerate() {
+            self.combs_l[i].reset(scaled(base));
+            self.combs_r[i].reset(scaled(base + STEREO_SPREAD_COMB));
+        }
+        for (i, &base) in ALLPASS_BASE.iter().enumerate() {
+            self.allpass_l[i].reset(scaled(base));
+            self.allpass_r[i].reset(scaled(base + STEREO_SPREAD_AP));
+        }
+        self.sample_rate = sample_rate;
+    }
+
+    fn process_stereo_block(
+        &mut self,
+        sample_rate: u32,
+        reverb_gain: f32,
+        reverb_decay: f32,
+        output: &mut [f32],
+    ) {
+        if reverb_gain <= 0.0 || !reverb_gain.is_finite() {
+            return;
+        }
+        self.ensure_rate(sample_rate);
+        let feedback = if reverb_decay.is_finite() && reverb_decay > 0.0 {
+            reverb_decay.clamp(0.05, 0.88)
+        } else {
+            0.55
+        };
+        let wet_gain = reverb_gain.clamp(0.0, 1.0);
+        const DAMP: f32 = 0.25;
+        for frame in output.as_chunks_mut::<2>().0 {
+            let mono_in = 0.5 * (frame[0] + frame[1]) * 0.25;
+            let mut acc_l = 0.0_f32;
+            let mut acc_r = 0.0_f32;
+            for i in 0..4 {
+                acc_l += self.combs_l[i].process(mono_in, feedback, DAMP);
+                acc_r += self.combs_r[i].process(mono_in, feedback, DAMP);
+            }
+            for i in 0..2 {
+                acc_l = self.allpass_l[i].process(acc_l);
+                acc_r = self.allpass_r[i].process(acc_r);
+            }
+            frame[0] += acc_l * wet_gain;
+            frame[1] += acc_r * wet_gain;
+        }
+    }
+}
+
+/// Physically bounded 3D Doppler pitch ratio (`0.65..=1.5`) using
+/// `c_sound = 343.0 m/s`. Returns exact `1.0` when relative velocity is zero,
+/// distance is degenerate, or any input is non-finite.
+pub fn doppler_pitch_factor(
+    source_pos: [f32; 3],
+    source_vel: [f32; 3],
+    listener_pos: [f32; 3],
+    listener_vel: [f32; 3],
+) -> f32 {
+    if !source_pos.iter().all(|v| v.is_finite())
+        || !source_vel.iter().all(|v| v.is_finite())
+        || !listener_pos.iter().all(|v| v.is_finite())
+        || !listener_vel.iter().all(|v| v.is_finite())
+    {
+        return 1.0;
+    }
+    if near_equal(&source_vel, &listener_vel) {
+        return 1.0;
+    }
+    let delta = [
+        source_pos[0] - listener_pos[0],
+        source_pos[1] - listener_pos[1],
+        source_pos[2] - listener_pos[2],
+    ];
+    let dist_sq = delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
+    if !dist_sq.is_finite() || dist_sq <= 1e-10 {
+        return 1.0;
+    }
+    let inv_dist = 1.0 / dist_sq.sqrt();
+    let dir = [
+        delta[0] * inv_dist,
+        delta[1] * inv_dist,
+        delta[2] * inv_dist,
+    ];
+    let v_listener_toward =
+        listener_vel[0] * dir[0] + listener_vel[1] * dir[1] + listener_vel[2] * dir[2];
+    let v_source_away = source_vel[0] * dir[0] + source_vel[1] * dir[1] + source_vel[2] * dir[2];
+    if !v_listener_toward.is_finite() || !v_source_away.is_finite() {
+        return 1.0;
+    }
+    let numer = (SPEED_OF_SOUND_MPS + v_listener_toward).max(1.0);
+    let denom = (SPEED_OF_SOUND_MPS + v_source_away).max(1.0);
+    let ratio = numer / denom;
+    if ratio.is_finite() {
+        ratio.clamp(DOPPLER_MIN_FACTOR, DOPPLER_MAX_FACTOR)
+    } else {
+        1.0
+    }
+}
+
+/// 4-point Catmull-Rom cubic interpolation over `[y0, y1, y2, y3]` at
+/// fractional position `t` in `[0.0, 1.0]`. Exact (`y1`) at integer indices
+/// (`t == 0.0`).
+#[inline]
+pub fn catmull_rom_sample(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+    if !t.is_finite() || t <= 0.0 {
+        return y1;
+    }
+    let t = t.min(1.0);
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * ((2.0 * y1)
+        + (-y0 + y2) * t
+        + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2
+        + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3)
+}
+
+/// Transparent soft limiter: leaves `|x| <= 0.92` bit-identical and smoothly
+/// compresses peaks above `0.92` via `0.92 + 0.08 * tanh((|x| - 0.92) / 0.08)`.
+#[inline]
+pub fn soft_limit_sample(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    let ax = x.abs();
+    if ax <= SOFT_LIMITER_THRESHOLD {
+        x
+    } else {
+        let headroom = 1.0 - SOFT_LIMITER_THRESHOLD;
+        x.signum()
+            * (SOFT_LIMITER_THRESHOLD
+                + headroom * ((ax - SOFT_LIMITER_THRESHOLD) / headroom).tanh())
+    }
+}
+
+#[inline]
+fn occlusion_lpf_alpha(occlusion: f32, sample_rate: u32) -> f32 {
+    if !occlusion.is_finite() || occlusion <= 0.0 || sample_rate == 0 {
+        return 1.0;
+    }
+    let occ = occlusion.clamp(0.0, 1.0);
+    let cutoff_hz = (12_000.0_f32 * (350.0_f32 / 12_000.0_f32).powf(occ))
+        .min(sample_rate as f32 * 0.45)
+        .max(1.0);
+    (1.0 - (-std::f32::consts::TAU * cutoff_hz / sample_rate as f32).exp()).clamp(0.005, 1.0)
+}
+
 #[derive(Debug)]
 struct Mixer {
     next_sound_generation: u64,
@@ -430,7 +715,11 @@ struct Mixer {
     sources: BTreeMap<String, Weak<PcmSource>>,
     listener_position: [f32; 3],
     listener_right: [f32; 3],
+    listener_velocity: [f32; 3],
     listener_sector: Option<u32>,
+    listener_reverb: SectorAcoustics,
+    sector_acoustics: BTreeMap<u32, SectorAcoustics>,
+    reverb: SchroederReverb,
     camera_present: bool,
     /// Host PCM master gain. This is the audible backend for the mission's
     /// ISND driver volume effect, not a claim of DirectSound logarithmic parity.
@@ -474,7 +763,11 @@ impl Default for RuntimeAudio {
             sources: BTreeMap::new(),
             listener_position: [0.0; 3],
             listener_right: [1.0, 0.0, 0.0],
+            listener_velocity: [0.0; 3],
             listener_sector: None,
+            listener_reverb: SectorAcoustics::default(),
+            sector_acoustics: BTreeMap::new(),
+            reverb: SchroederReverb::default(),
             camera_present: false,
             master_gain: 1.0,
             clock_ms: 0.0,
@@ -907,6 +1200,7 @@ impl RuntimeAudio {
             sound.source = None;
             sound.voice_playing = false;
             sound.frame_position = 0.0;
+            sound.lpf_state = [0.0; 2];
             mixer.sources.get(&canonical).and_then(Weak::upgrade)
         };
         let source = match cached {
@@ -970,6 +1264,83 @@ impl RuntimeAudio {
         Ok(())
     }
 
+    /// Update listener velocity (m/s) for 3D Doppler pitch shifting.
+    pub fn set_listener_velocity(&self, velocity: [f32; 3]) -> Result<()> {
+        finite(&velocity)?;
+        self.lock()?.listener_velocity = velocity;
+        Ok(())
+    }
+
+    pub fn listener_velocity(&self) -> Result<[f32; 3]> {
+        Ok(self.lock()?.listener_velocity)
+    }
+
+    /// Configure opt-in sector-driven reverb/occlusion acoustics for `sector`.
+    pub fn set_sector_acoustics(&self, sector: u32, acoustics: SectorAcoustics) -> Result<()> {
+        finite(&[
+            acoustics.reverb_gain,
+            acoustics.reverb_decay,
+            acoustics.occlusion_lpf,
+        ])?;
+        let sanitized = acoustics.sanitized();
+        let mut mixer = self.lock()?;
+        if sanitized == SectorAcoustics::default() {
+            mixer.sector_acoustics.remove(&sector);
+        } else {
+            mixer.sector_acoustics.insert(sector, sanitized);
+        }
+        Ok(())
+    }
+
+    pub fn sector_acoustics(&self, sector: u32) -> Result<SectorAcoustics> {
+        Ok(self
+            .lock()?
+            .sector_acoustics
+            .get(&sector)
+            .copied()
+            .unwrap_or_default())
+    }
+
+    /// Configure global listener EAX/early-reflection reverb fallback when the
+    /// active sector has no explicit override (`0.0` = dry bypass).
+    pub fn set_listener_reverb(&self, reverb_gain: f32, reverb_decay: f32) -> Result<()> {
+        finite(&[reverb_gain, reverb_decay])?;
+        let mut mixer = self.lock()?;
+        mixer.listener_reverb = SectorAcoustics {
+            reverb_gain,
+            reverb_decay,
+            occlusion_lpf: mixer.listener_reverb.occlusion_lpf,
+        }
+        .sanitized();
+        Ok(())
+    }
+
+    /// Configure opt-in 1-pole occlusion low-pass amount (`0.0`..=`1.0`) for
+    /// one sound handle (`0.0` = dry bypass).
+    pub fn set_sound_occlusion(&self, handle: u32, occlusion_lpf: f32) -> Result<()> {
+        finite(&[occlusion_lpf])?;
+        let mut mixer = self.lock()?;
+        sound_mut(&mut mixer, handle)?.occlusion_lpf = occlusion_lpf.clamp(0.0, 1.0);
+        Ok(())
+    }
+
+    /// Configure opt-in 1-pole occlusion low-pass amount (`0.0`..=`1.0`) via [`SoundId`].
+    pub fn set_sound_occlusion_by_id(&self, id: &SoundId, occlusion_lpf: f32) -> Result<()> {
+        finite(&[occlusion_lpf])?;
+        id.check_owner(self)?;
+        let mut mixer = self.lock()?;
+        let handle = id.checked_handle(&mixer)?;
+        sound_mut(&mut mixer, handle)?.occlusion_lpf = occlusion_lpf.clamp(0.0, 1.0);
+        Ok(())
+    }
+
+    /// Open pre-loaded WAV bytes directly into `handle` using the shared
+    /// source cache and identity rules (used for dynamic vehicle bank swaps).
+    pub(crate) fn open_wav_bytes(&self, handle: u32, name: &str, wav_bytes: &[u8]) -> Result<bool> {
+        let bytes = wav_bytes.to_vec();
+        self.load_sound_with_optional(handle, name, 0, move || Ok(Some(bytes)))
+    }
+
     /// Called after canonical sound frame writes or a parent's world update.
     pub fn set_position(&self, handle: u32, position: [f32; 3], direction: [f32; 3]) -> Result<()> {
         finite(&position)?;
@@ -1030,8 +1401,12 @@ impl RuntimeAudio {
         let mut mixer = self.lock()?;
         let listener = mixer.listener_position;
         let right = mixer.listener_right;
+        let listener_vel = mixer.listener_velocity;
         let sector = mixer.listener_sector;
         let camera = mixer.camera_present;
+        let active_acoustics = sector
+            .and_then(|s| mixer.sector_acoustics.get(&s).copied())
+            .unwrap_or(mixer.listener_reverb);
         let next_clock =
             mixer.clock_ms + (output.len() / 2) as f64 * 1000.0 / f64::from(sample_rate);
         for sound in mixer.sounds.values_mut() {
@@ -1042,9 +1417,31 @@ impl RuntimeAudio {
             }
             let source = sound.source.as_ref().unwrap();
             let (left_gain, right_gain) = gains(sound, listener, right, sector)?;
-            let increment =
-                f64::from(source.sample_rate) / f64::from(sample_rate) * f64::from(sound.frequency);
+            let doppler = if sound.sound_type == 3 {
+                1.0_f64
+            } else {
+                f64::from(doppler_pitch_factor(
+                    sound.position,
+                    sound.velocity,
+                    listener,
+                    listener_vel,
+                ))
+            };
+            let increment = f64::from(source.sample_rate) / f64::from(sample_rate)
+                * f64::from(sound.frequency)
+                * doppler;
+            let eff_occlusion = sound
+                .occlusion_lpf
+                .max(active_acoustics.occlusion_lpf)
+                .clamp(0.0, 1.0);
+            let use_lpf = eff_occlusion > 0.0;
+            let lpf_alpha = if use_lpf {
+                occlusion_lpf_alpha(eff_occlusion, sample_rate)
+            } else {
+                1.0
+            };
             let frames = source.frames();
+            let channels = usize::from(source.channels);
             for out in output.as_chunks_mut::<2>().0 {
                 if sound.frame_position >= frames as f64 {
                     if !sound.looping {
@@ -1054,21 +1451,43 @@ impl RuntimeAudio {
                     sound.frame_position %= frames as f64;
                 }
                 let index = sound.frame_position as usize;
-                let next = if index + 1 < frames {
-                    index + 1
-                } else if sound.looping {
-                    0
-                } else {
-                    index
-                };
                 let fraction = (sound.frame_position - index as f64) as f32;
-                let channels = usize::from(source.channels);
+                let (idx_prev, idx_next, idx_next2) = if sound.looping {
+                    (
+                        if index == 0 { frames - 1 } else { index - 1 },
+                        (index + 1) % frames,
+                        (index + 2) % frames,
+                    )
+                } else {
+                    (
+                        index.saturating_sub(1),
+                        (index + 1).min(frames - 1),
+                        (index + 2).min(frames - 1),
+                    )
+                };
                 for (channel, output_sample) in out.iter_mut().enumerate() {
                     let input_channel = channel.min(channels - 1);
-                    let a = source.samples[index * channels + input_channel];
-                    let b = source.samples[next * channels + input_channel];
-                    *output_sample += (a + (b - a) * fraction)
-                        * if channel == 0 { left_gain } else { right_gain };
+                    let mut sample = if fraction <= 0.0 {
+                        source.samples[index * channels + input_channel]
+                    } else {
+                        let y0 = source.samples[idx_prev * channels + input_channel];
+                        let y1 = source.samples[index * channels + input_channel];
+                        let y2 = source.samples[idx_next * channels + input_channel];
+                        let y3 = source.samples[idx_next2 * channels + input_channel];
+                        catmull_rom_sample(y0, y1, y2, y3, fraction)
+                    };
+                    if use_lpf {
+                        let prev = sound.lpf_state[channel];
+                        let filtered = prev + lpf_alpha * (sample - prev);
+                        let clean = if filtered.is_finite() && filtered.abs() >= 1e-20 {
+                            filtered
+                        } else {
+                            0.0
+                        };
+                        sound.lpf_state[channel] = clean;
+                        sample = clean;
+                    }
+                    *output_sample += sample * if channel == 0 { left_gain } else { right_gain };
                 }
                 sound.frame_position += increment;
             }
@@ -1079,10 +1498,18 @@ impl RuntimeAudio {
             }
             sound.clock_ms = next_clock as u64 as u32;
         }
+        if active_acoustics.reverb_gain > 0.0 {
+            mixer.reverb.process_stereo_block(
+                sample_rate,
+                active_acoustics.reverb_gain,
+                active_acoustics.reverb_decay,
+                output,
+            );
+        }
         mixer.clock_ms = next_clock;
         let master_gain = mixer.master_gain;
         for sample in output.iter_mut() {
-            *sample = (*sample * master_gain).clamp(-1.0, 1.0);
+            *sample = soft_limit_sample(*sample * master_gain);
         }
         mixer.mixed_frames = mixer.mixed_frames.saturating_add((output.len() / 2) as u64);
         Ok(())
@@ -2130,6 +2557,202 @@ mod tests {
         assert_eq!(audio.read_sound_word(0x1000, 0x198).unwrap() & 0x100, 0x100);
         audio.sound_virtual(0x1000, 0x6c, &[0]).unwrap();
         assert_eq!(audio.read_sound_word(0x1000, 0x198).unwrap() & 0x100, 0);
+    }
+
+    #[test]
+    fn doppler_pitch_shift_follows_relative_velocity_and_clamps_safely() {
+        let listener_pos = [0.0, 0.0, 0.0];
+        let source_pos = [20.0, 0.0, 0.0];
+
+        // Stationary or co-moving => exact 1.0.
+        assert_eq!(
+            doppler_pitch_factor(source_pos, [0.0; 3], listener_pos, [0.0; 3]),
+            1.0
+        );
+        assert_eq!(
+            doppler_pitch_factor(source_pos, [25.0, 0.0, 0.0], listener_pos, [25.0, 0.0, 0.0]),
+            1.0
+        );
+
+        // Source approaching listener along -X => pitch > 1.0 (343 / (343 - 34.3) = 1.1111).
+        let approaching =
+            doppler_pitch_factor(source_pos, [-34.3, 0.0, 0.0], listener_pos, [0.0; 3]);
+        assert!(
+            (approaching - (343.0 / 308.7)).abs() < 1e-4,
+            "got {approaching}"
+        );
+
+        // Source receding along +X => pitch < 1.0 (343 / (343 + 34.3) = 0.9091).
+        let receding = doppler_pitch_factor(source_pos, [34.3, 0.0, 0.0], listener_pos, [0.0; 3]);
+        assert!((receding - (343.0 / 377.3)).abs() < 1e-4, "got {receding}");
+
+        // Listener approaching stationary source => pitch > 1.0.
+        let listener_approach =
+            doppler_pitch_factor(source_pos, [0.0; 3], listener_pos, [34.3, 0.0, 0.0]);
+        assert!(
+            (listener_approach - 1.1).abs() < 1e-4,
+            "got {listener_approach}"
+        );
+
+        // Extreme supersonic velocities never NaN/Inf and stay within 0.65..=1.5.
+        assert_eq!(
+            doppler_pitch_factor(source_pos, [-10_000.0, 0.0, 0.0], listener_pos, [0.0; 3]),
+            DOPPLER_MAX_FACTOR
+        );
+        assert_eq!(
+            doppler_pitch_factor(source_pos, [10_000.0, 0.0, 0.0], listener_pos, [0.0; 3]),
+            DOPPLER_MIN_FACTOR
+        );
+        assert_eq!(
+            doppler_pitch_factor(source_pos, [f32::NAN, 0.0, 0.0], listener_pos, [0.0; 3]),
+            1.0
+        );
+
+        // Live `mix_stereo` advances a point sound faster when approaching vs receding.
+        let make_ramp = |vel_x: f32| -> f64 {
+            let audio = RuntimeAudio::default();
+            audio.create_sound_at(0x1000).unwrap();
+            let samples: Vec<i16> = (0..1024).map(|i| (i * 16) as i16).collect();
+            audio
+                .load_sound_with(0x1000, "doppler.wav", || Ok(wav(&samples, 1, 1000)))
+                .unwrap();
+            audio.set_listener([0.0; 3], [0.0, 0.0, 1.0], None).unwrap();
+            audio.sound_virtual(0x1000, 0x58, &[1]).unwrap(); // Point
+            audio
+                .sound_virtual(
+                    0x1000,
+                    0x5c,
+                    &[
+                        1.0f32.to_bits(),
+                        200.0f32.to_bits(),
+                        0.5f32.to_bits(),
+                        0.5f32.to_bits(),
+                    ],
+                )
+                .unwrap();
+            audio
+                .set_position(0x1000, [30.0, 0.0, 0.0], [1.0, 0.0, 0.0])
+                .unwrap();
+            audio.set_velocity(0x1000, [vel_x, 0.0, 0.0]).unwrap();
+            audio.sound_virtual(0x1000, 0x88, &[1, 1]).unwrap();
+            let mut out = vec![0.0_f32; 200]; // 100 frames
+            audio.mix_stereo(1000, &mut out).unwrap();
+            audio.sound(0x1000).unwrap().frame_position
+        };
+        let pos_still = make_ramp(0.0);
+        let pos_approach = make_ramp(-60.0);
+        let pos_recede = make_ramp(60.0);
+        assert!((pos_still - 100.0).abs() < 1e-5);
+        assert!(pos_approach > pos_still + 15.0, "approach={pos_approach}");
+        assert!(pos_recede < pos_still - 12.0, "recede={pos_recede}");
+    }
+
+    #[test]
+    fn catmull_rom_is_exact_at_integers_and_smooth_at_fractional_offsets() {
+        assert_eq!(catmull_rom_sample(-0.5, 0.25, 0.75, -0.25, 0.0), 0.25);
+        assert!((catmull_rom_sample(0.5, 0.5, 0.5, 0.5, 0.37) - 0.5).abs() < 1e-6);
+        assert!((catmull_rom_sample(0.0, 0.25, 0.5, 0.75, 0.5) - 0.375).abs() < 1e-6);
+        // On a curved peak (0, 1, 1, 0), Catmull-Rom arches above the chord (> 1.0) at t=0.5.
+        let mid = catmull_rom_sample(0.0, 1.0, 1.0, 0.0, 0.5);
+        assert!(
+            mid > 1.0 && mid < 1.2,
+            "expected smooth cubic arch, got {mid}"
+        );
+    }
+
+    #[test]
+    fn soft_limiter_is_bit_identical_up_to_092_and_smoothly_limits_peaks() {
+        for &x in &[-0.92_f32, -0.5, -0.125, 0.0, 0.125, 0.5, 0.92] {
+            assert_eq!(soft_limit_sample(x).to_bits(), x.to_bits());
+        }
+        let s1 = soft_limit_sample(1.0);
+        let s2 = soft_limit_sample(1.5);
+        let s3 = soft_limit_sample(5.0);
+        let expected_s1 = 0.92 + 0.08 * ((1.0_f32 - 0.92) / 0.08).tanh();
+        assert!((s1 - expected_s1).abs() < 1e-6);
+        assert!(s1 > 0.92 && s1 < s2 && s2 < s3 && s3 <= 1.0);
+        assert_eq!(soft_limit_sample(-1.5), -s2);
+        assert_eq!(soft_limit_sample(f32::NAN), 0.0);
+        assert_eq!(soft_limit_sample(f32::INFINITY), 0.0);
+
+        // Live mix of two overlapping loud ambient voices (0.55 each -> sum 1.10 > 0.92)
+        // soft-limits smoothly between 0.92 and 1.0 instead of hard-clipping.
+        let audio = RuntimeAudio::default();
+        audio.set_listener([0.0; 3], [1.0, 0.0, 0.0], None).unwrap();
+        for handle in [0x1000, 0x1001] {
+            audio.create_sound_at(handle).unwrap();
+            audio
+                .load_sound_with(handle, &format!("loud_{handle}.wav"), || {
+                    Ok(wav(&[18_022; 4], 1, 4)) // ~0.55 each -> sum ~1.10 > 0.92
+                })
+                .unwrap();
+            audio.sound_virtual(handle, 0x58, &[3]).unwrap();
+            audio.sound_virtual(handle, 0x88, &[1, 1]).unwrap();
+        }
+        let mut out = [0.0_f32; 4];
+        audio.mix_stereo(4, &mut out).unwrap();
+        let expected = soft_limit_sample(18_022.0 / 32_768.0 * 2.0);
+        assert!(out[0] > 0.92 && out[0] < 1.0, "got {}", out[0]);
+        assert!((out[0] - expected).abs() < 1e-5);
+    }
+
+    #[test]
+    fn occlusion_lpf_and_schroeder_reverb_bypass_when_zero_and_process_when_enabled() {
+        // High-frequency Nyquist-alternating waveform.
+        let hf: Vec<i16> = (0..64)
+            .map(|i| if i % 2 == 0 { 16_384 } else { -16_384 })
+            .collect();
+        let run_mix = |occlusion: f32, reverb_gain: f32| -> Vec<f32> {
+            let audio = RuntimeAudio::default();
+            audio.create_sound_at(0x1000).unwrap();
+            audio
+                .load_sound_with(0x1000, "hf.wav", || Ok(wav(&hf, 1, 22_050)))
+                .unwrap();
+            audio
+                .set_listener([0.0; 3], [1.0, 0.0, 0.0], Some(7))
+                .unwrap();
+            audio.sound_virtual(0x1000, 0x58, &[3]).unwrap();
+            audio.set_sound_occlusion(0x1000, occlusion).unwrap();
+            if reverb_gain > 0.0 {
+                audio
+                    .set_sector_acoustics(
+                        7,
+                        SectorAcoustics {
+                            reverb_gain,
+                            reverb_decay: 0.72,
+                            occlusion_lpf: 0.0,
+                        },
+                    )
+                    .unwrap();
+            }
+            audio.sound_virtual(0x1000, 0x88, &[1, 1]).unwrap();
+            let mut out = vec![0.0_f32; 4096];
+            audio.mix_stereo(22_050, &mut out).unwrap();
+            out
+        };
+
+        let dry = run_mix(0.0, 0.0);
+        // Dry mix stays exact (0.5, -0.5) on active frames and exact 0.0 after clip ends.
+        assert_eq!(dry[0], 0.5);
+        assert_eq!(dry[2], -0.5);
+        assert!(dry[128..].iter().all(|&s| s == 0.0));
+
+        // Heavy occlusion LPF strongly attenuates high-frequency alternating signal.
+        let occluded = run_mix(0.95, 0.0);
+        let dry_hf_energy: f32 = dry[..128].iter().map(|s| s * s).sum();
+        let occ_hf_energy: f32 = occluded[..128].iter().map(|s| s * s).sum();
+        assert!(
+            occ_hf_energy < dry_hf_energy * 0.15,
+            "expected occlusion LPF to muffle HF energy: dry={dry_hf_energy}, occ={occ_hf_energy}"
+        );
+
+        // Sector Schroeder reverb produces a decaying non-zero tail well after the 64-frame impulse ends.
+        let wet = run_mix(0.0, 0.65);
+        let tail_energy: f32 = wet[200..].iter().map(|s| s * s).sum();
+        assert!(
+            tail_energy > 1e-4,
+            "expected Schroeder reverb tail energy after dry clip ends, got {tail_energy}"
+        );
     }
 }
 

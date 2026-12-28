@@ -20,6 +20,7 @@
 //!   [`release_gameplay_audio_bridge`].
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::f32::consts::{FRAC_PI_4, PI, SQRT_2, TAU};
 
 use crate::car_actor::CarActorState;
@@ -2090,6 +2091,913 @@ pub fn select_authentic_gameplay_sound_paths(
     select_authentic_gameplay_sound_paths_from_catalog(&asset_paths)
 }
 
+// ============================================================================
+// Per-Vehicle `C_Vehicle_sounds` Banks & Surface-Material Footstep Contracts
+// ============================================================================
+
+/// Maximum concurrent 3D spatialized voice-over channels mixed by
+/// [`GameplayAudioBridge`].
+pub const MAX_SPATIAL_VOICE_CHANNELS: usize = 4;
+
+/// Maximum per-surface footstep WAV variants bound per [`FootstepSurface`].
+const MAX_SURFACE_FOOTSTEP_VARIANTS: usize = 4;
+
+/// Surface material classification for on-foot footsteps (shared contract with M58-C).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FootstepSurface {
+    #[default]
+    AsphaltConcrete,
+    GrassDirt,
+    Wood,
+    Metal,
+    Water,
+}
+
+impl FootstepSurface {
+    /// Total number of surface variants.
+    pub const COUNT: usize = 5;
+
+    /// All surface variants in canonical index order.
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::AsphaltConcrete,
+        Self::GrassDirt,
+        Self::Wood,
+        Self::Metal,
+        Self::Water,
+    ];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::AsphaltConcrete => 0,
+            Self::GrassDirt => 1,
+            Self::Wood => 2,
+            Self::Metal => 3,
+            Self::Water => 4,
+        }
+    }
+
+    /// Classify a 4DS/KLZ/texture material name (English or Czech Mafia 1 naming)
+    /// into its [`FootstepSurface`], defaulting to [`Self::AsphaltConcrete`].
+    pub fn from_material_name(name: &str) -> Self {
+        let lower = name.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return Self::AsphaltConcrete;
+        }
+        if lower.contains("water")
+            || lower.contains("voda")
+            || lower.contains("river")
+            || lower.contains("reka")
+            || lower.contains("puddle")
+            || lower.contains("kaluze")
+            || lower.contains("pond")
+            || lower.contains("lake")
+            || lower.contains("stream")
+            || lower.contains("potok")
+            || lower.contains("splash")
+            || lower.contains("canal")
+            || lower.contains("fountain")
+            || lower.contains("c_wat")
+            || lower.contains("_wat")
+        {
+            return Self::Water;
+        }
+        if lower.contains("metal")
+            || lower.contains("plech")
+            || lower.contains("iron")
+            || lower.contains("steel")
+            || lower.contains("ocel")
+            || lower.contains("zelezo")
+            || lower.contains("kov")
+            || lower.contains("grate")
+            || lower.contains("mriz")
+            || lower.contains("rail")
+            || lower.contains("kolej")
+            || lower.contains("copper")
+            || lower.contains("brass")
+            || lower.contains("alumin")
+            || lower.contains("pipe")
+            || lower.contains("trubk")
+            || lower.contains("duct")
+            || lower.contains("ladder")
+            || lower.contains("zebrik")
+        {
+            return Self::Metal;
+        }
+        if lower.contains("wood")
+            || lower.contains("drevo")
+            || lower.contains("drev")
+            || lower.contains("plank")
+            || lower.contains("prkn")
+            || lower.contains("board")
+            || lower.contains("parquet")
+            || lower.contains("parket")
+            || lower.contains("timber")
+            || lower.contains("lumber")
+            || lower.contains("crate")
+            || lower.contains("bedna")
+            || lower.contains("dock")
+            || lower.contains("molo")
+            || lower.contains("pier")
+            || lower.contains("deck")
+            || lower.contains("palub")
+            || lower.contains("porch")
+            || lower.contains("oak")
+            || lower.contains("pine")
+        {
+            return Self::Wood;
+        }
+        if lower.contains("grass")
+            || lower.contains("trava")
+            || lower.contains("trav")
+            || lower.contains("dirt")
+            || lower.contains("hlina")
+            || lower.contains("hlin")
+            || lower.contains("mud")
+            || lower.contains("blato")
+            || lower.contains("soil")
+            || lower.contains("earth")
+            || lower.contains("zeme")
+            || lower.contains("sand")
+            || lower.contains("pisek")
+            || lower.contains("gravel")
+            || lower.contains("sterk")
+            || lower.contains("bush")
+            || lower.contains("leaf")
+            || lower.contains("forest")
+            || lower.contains("les")
+            || lower.contains("park")
+            || lower.contains("lawn")
+            || lower.contains("meadow")
+            || lower.contains("louk")
+            || lower.contains("garden")
+            || lower.contains("zahrad")
+            || lower.contains("turf")
+            || lower.contains("moss")
+            || lower.contains("clay")
+        {
+            return Self::GrassDirt;
+        }
+        Self::AsphaltConcrete
+    }
+}
+
+/// Discovered `A0.dta` footstep WAV path pools grouped by [`FootstepSurface`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SurfaceFootstepPaths {
+    pub concrete: Vec<String>,
+    pub grass_dirt: Vec<String>,
+    pub wood: Vec<String>,
+    pub metal: Vec<String>,
+    pub water: Vec<String>,
+}
+
+impl SurfaceFootstepPaths {
+    /// Return discovered WAV paths for `surface`, falling back to concrete when empty.
+    pub fn paths_for(&self, surface: FootstepSurface) -> &[String] {
+        let primary = self.raw_paths_for(surface);
+        if primary.is_empty() {
+            &self.concrete
+        } else {
+            primary
+        }
+    }
+
+    /// Return raw discovered WAV paths for `surface` without concrete fallback.
+    pub fn raw_paths_for(&self, surface: FootstepSurface) -> &[String] {
+        match surface {
+            FootstepSurface::AsphaltConcrete => &self.concrete,
+            FootstepSurface::GrassDirt => &self.grass_dirt,
+            FootstepSurface::Wood => &self.wood,
+            FootstepSurface::Metal => &self.metal,
+            FootstepSurface::Water => &self.water,
+        }
+    }
+}
+
+/// Select per-surface `A0.dta` footstep WAV pools from `asset_paths`, avoiding
+/// cutscene foley and collecting up to 4 clean variants per surface.
+pub fn select_surface_footstep_paths_from_catalog(asset_paths: &[String]) -> SurfaceFootstepPaths {
+    let mut wavs: Vec<(String, String)> = asset_paths
+        .iter()
+        .filter_map(|raw| {
+            let norm = raw.replace('\\', "/");
+            let lower = norm.to_ascii_lowercase();
+            if lower.ends_with(".wav") {
+                Some((lower, norm))
+            } else {
+                None
+            }
+        })
+        .collect();
+    wavs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    let collect_surface =
+        |primary: &dyn Fn(&str) -> bool, secondary: &dyn Fn(&str) -> bool| -> Vec<String> {
+            let mut out = Vec::new();
+            for pred in [primary, secondary] {
+                for (lower, orig) in &wavs {
+                    if out.len() >= MAX_SURFACE_FOOTSTEP_VARIANTS {
+                        break;
+                    }
+                    let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
+                    if !is_cutscene_foley_basename(base) && pred(base) && !out.contains(orig) {
+                        out.push(orig.clone());
+                    }
+                }
+                if !out.is_empty() {
+                    break;
+                }
+            }
+            out
+        };
+
+    let concrete = collect_surface(
+        &|b| b.starts_with("c_conc") || b.starts_with("step") || b.starts_with("foot"),
+        &|b| b.starts_with("t_conc") || b.starts_with("b_conc") || b.starts_with("f00_conc"),
+    );
+    let grass_dirt = collect_surface(
+        &|b| {
+            b.starts_with("c_grass")
+                || b.starts_with("c_dirt")
+                || b.starts_with("c_hlina")
+                || b.starts_with("c_gravel")
+        },
+        &|b| {
+            b.starts_with("t_grass")
+                || b.starts_with("t_grav")
+                || b.starts_with("t_sand")
+                || b.starts_with("b_grass")
+                || b.starts_with("f00_gras")
+        },
+    );
+    let wood = collect_surface(
+        &|b| b.starts_with("c_wood") || b.starts_with("c_drevo"),
+        &|b| b.starts_with("t_wood") || b.starts_with("f00_wood") || b.starts_with("f09_wood"),
+    );
+    let metal = collect_surface(
+        &|b| b.starts_with("c_metal") || b.starts_with("c_plech") || b.starts_with("c_iron"),
+        &|b| {
+            b.starts_with("t_metal")
+                || b.starts_with("p_iron")
+                || b.starts_with("p_metal")
+                || b.starts_with("f00_metal")
+        },
+    );
+    let water = collect_surface(
+        &|b| b.starts_with("c_water") || b.starts_with("c_voda") || b.starts_with("c_wat"),
+        &|b| {
+            b.starts_with("pa_wat")
+                || b.starts_with("f00_wat")
+                || b.starts_with("f08_wat")
+                || b.starts_with("h_water")
+        },
+    );
+
+    SurfaceFootstepPaths {
+        concrete,
+        grass_dirt,
+        wood,
+        metal,
+        water,
+    }
+}
+
+/// Vehicle acoustic class mapping Mafia 1 car model names to their authentic
+/// `A0.dta` `C_Vehicle_sounds` engine & chassis WAV banks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum VehicleSoundClass {
+    #[default]
+    BoltModelT,
+    BoltModelA,
+    BoltV8,
+    SchubertSix,
+    LassiterV16,
+    Thor810,
+    SilverFletcher,
+    CelesteMarque,
+    RaceCar,
+    Truck,
+    Bus,
+    Police,
+    CoupeSedan,
+}
+
+impl VehicleSoundClass {
+    /// All vehicle sound classes for deterministic catalog caching.
+    pub const ALL: [Self; 13] = [
+        Self::BoltModelT,
+        Self::BoltModelA,
+        Self::BoltV8,
+        Self::SchubertSix,
+        Self::LassiterV16,
+        Self::Thor810,
+        Self::SilverFletcher,
+        Self::CelesteMarque,
+        Self::RaceCar,
+        Self::Truck,
+        Self::Bus,
+        Self::Police,
+        Self::CoupeSedan,
+    ];
+
+    /// Resolve a Mafia 1 vehicle model / garage / actor name (e.g. `"fordt"`,
+    /// `"bolt_ace"`, `"taxi"`, `"schubert_six"`, `"lassiter_v16"`, `"thor_810"`,
+    /// `"silver_fletcher"`, `"celeste_marque"`, `"car00"`, `"brubaker"`,
+    /// `"trautenberg"`, `"boltc"`, `"truck"`, `"bus"`, `"police"`) into its
+    /// [`VehicleSoundClass`].
+    pub fn from_model_name(model_name: &str) -> Self {
+        let trimmed = model_name.trim().to_ascii_lowercase().replace('\\', "/");
+        let base = trimmed
+            .rsplit('/')
+            .next()
+            .unwrap_or(&trimmed)
+            .trim_end_matches(".4ds");
+        if base.is_empty() {
+            return Self::BoltModelT;
+        }
+        if base.contains("police") || base.contains("polic") {
+            return Self::Police;
+        }
+        if base.contains("bus") || base.contains("m6h") {
+            return Self::Bus;
+        }
+        if base.contains("truck")
+            || base.contains("boltc")
+            || base.contains("boltr")
+            || base.contains("naklad")
+        {
+            return Self::Truck;
+        }
+        if base.contains("taxi") || base.contains("yellowcar") {
+            return Self::SchubertSix;
+        }
+        if base.contains("race")
+            || base.contains("brubaker")
+            || base.contains("trautenberg")
+            || base.contains("dues")
+            || base.contains("alfa")
+            || base.contains("bruno")
+            || base.contains("bug")
+            || base.contains("miller")
+            || base.contains("aubur")
+            || base.contains("speedster")
+            || base.contains("flamer")
+            || base.contains("hotrod")
+            || base.contains("fordhot")
+            || base.contains("thunder")
+            || base.contains("dragon")
+            || base.contains("manta")
+        {
+            return Self::RaceCar;
+        }
+        if base.contains("lassiter")
+            || base.contains("cad")
+            || base.contains("phaeton")
+            || base.contains("phant")
+        {
+            return Self::LassiterV16;
+        }
+        if base.contains("thor") || base.contains("cord") {
+            return Self::Thor810;
+        }
+        if base.contains("silver") || base.contains("arrow") || base.contains("pierce") {
+            return Self::SilverFletcher;
+        }
+        if base.contains("celeste") || base.contains("merc") {
+            return Self::CelesteMarque;
+        }
+        if base.contains("schubert") || base.contains("shubert") || base.contains("chev") {
+            return Self::SchubertSix;
+        }
+        if base.contains("fordv8") || base.contains("bolt_v8") || base.contains("boltv8") {
+            return Self::BoltV8;
+        }
+        if base.contains("forda") || base.contains("bolt_model_b") || base.contains("boltmodelb") {
+            return Self::BoltModelA;
+        }
+        if base.contains("fordt") || base.contains("bolt") {
+            return Self::BoltModelT;
+        }
+        if base.contains("buick")
+            || base.contains("wright")
+            || base.contains("hudson")
+            || base.contains("guardian")
+            || base.contains("terraplane")
+            || base.contains("airflow")
+            || base.contains("ulver")
+            || base.contains("chrysler")
+            || base.contains("falconer")
+            || base.contains("blackha")
+            || base.contains("pontiac")
+        {
+            return Self::CoupeSedan;
+        }
+        if base == "car"
+            || (base.starts_with("car")
+                && base[3..].bytes().all(|b| b.is_ascii_digit() || b == b'_'))
+        {
+            return Self::RaceCar;
+        }
+        Self::BoltModelT
+    }
+
+    /// Subtle per-class engine pitch character multiplier (`1.0` for default
+    /// `BoltModelT` so baseline 4-gear pitch sweeps remain exact).
+    pub const fn pitch_scale(self) -> f32 {
+        match self {
+            Self::BoltModelT => 1.0,
+            Self::BoltModelA => 0.98,
+            Self::BoltV8 => 0.95,
+            Self::SchubertSix => 1.02,
+            Self::LassiterV16 => 0.90,
+            Self::Thor810 => 1.04,
+            Self::SilverFletcher => 0.96,
+            Self::CelesteMarque => 1.05,
+            Self::RaceCar => 1.12,
+            Self::Truck => 0.84,
+            Self::Bus => 0.82,
+            Self::Police => 1.03,
+            Self::CoupeSedan => 0.97,
+        }
+    }
+
+    const fn idle_candidates(self) -> &'static [&'static str] {
+        match self {
+            Self::BoltModelT => &["sounds/fordt_0.wav", "sounds/forda_0.wav"],
+            Self::BoltModelA => &["sounds/forda_0.wav", "sounds/fordt_0.wav"],
+            Self::BoltV8 => &[
+                "sounds/fordv8_0.wav",
+                "sounds/forda_0.wav",
+                "sounds/fordt_0.wav",
+            ],
+            Self::SchubertSix => &[
+                "sounds/chev6_0.wav",
+                "sounds/cheve_0.wav",
+                "sounds/forda_0.wav",
+                "sounds/fordt_0.wav",
+            ],
+            Self::LassiterV16 => &[
+                "sounds/cad_0.wav",
+                "sounds/phant_0.wav",
+                "sounds/fordv8_0.wav",
+                "sounds/fordt_0.wav",
+            ],
+            Self::Thor810 => &[
+                "sounds/cord_0.wav",
+                "sounds/fordv8_0.wav",
+                "sounds/fordt_0.wav",
+            ],
+            Self::SilverFletcher => &[
+                "sounds/arrow_0.wav",
+                "sounds/cad_0.wav",
+                "sounds/fordt_0.wav",
+            ],
+            Self::CelesteMarque => &[
+                "sounds/merc_0.wav",
+                "sounds/cord_0.wav",
+                "sounds/fordt_0.wav",
+            ],
+            Self::RaceCar => &[
+                "sounds/alfa8c_0.wav",
+                "sounds/miller_0.wav",
+                "sounds/dues_0.wav",
+                "sounds/bug_0.wav",
+                "sounds/aubur_0.wav",
+                "sounds/th_0.wav",
+                "sounds/fordv8_0.wav",
+                "sounds/fordt_0.wav",
+            ],
+            Self::Truck => &[
+                "sounds/truck_0.wav",
+                "sounds/m6h_0.wav",
+                "sounds/forda_0.wav",
+                "sounds/fordt_0.wav",
+            ],
+            Self::Bus => &[
+                "sounds/m6h_0.wav",
+                "sounds/truck_0.wav",
+                "sounds/forda_0.wav",
+                "sounds/fordt_0.wav",
+            ],
+            Self::Police => &[
+                "sounds/fordv8_0.wav",
+                "sounds/chev6_0.wav",
+                "sounds/forda_0.wav",
+                "sounds/fordt_0.wav",
+            ],
+            Self::CoupeSedan => &[
+                "sounds/buick_0.wav",
+                "sounds/airflow_0.wav",
+                "sounds/hudson_0.wav",
+                "sounds/black_0.wav",
+                "sounds/pontiac_1.wav",
+                "sounds/forda_0.wav",
+                "sounds/fordt_0.wav",
+            ],
+        }
+    }
+
+    const fn accel_candidates(self) -> &'static [&'static str] {
+        match self {
+            Self::BoltModelT => &[
+                "sounds/fordt_2.wav",
+                "sounds/fordt_1.wav",
+                "sounds/fordt_0.wav",
+            ],
+            Self::BoltModelA => &[
+                "sounds/forda_2.wav",
+                "sounds/forda_1.wav",
+                "sounds/forda_0.wav",
+            ],
+            Self::BoltV8 => &[
+                "sounds/fordv8_2.wav",
+                "sounds/fordv8_1.wav",
+                "sounds/fordv8_0.wav",
+            ],
+            Self::SchubertSix => &[
+                "sounds/chev6_2.wav",
+                "sounds/cheve_2.wav",
+                "sounds/chev6_1.wav",
+                "sounds/chev6_0.wav",
+            ],
+            Self::LassiterV16 => &[
+                "sounds/cad_2.wav",
+                "sounds/cad_3.wav",
+                "sounds/phant_1.wav",
+                "sounds/cad_0.wav",
+            ],
+            Self::Thor810 => &[
+                "sounds/cord_2.wav",
+                "sounds/cord_1.wav",
+                "sounds/cord_0.wav",
+            ],
+            Self::SilverFletcher => &[
+                "sounds/arrow_2.wav",
+                "sounds/arrow_1.wav",
+                "sounds/arrow_0.wav",
+            ],
+            Self::CelesteMarque => &[
+                "sounds/merc_2.wav",
+                "sounds/merc_1.wav",
+                "sounds/merc_0.wav",
+            ],
+            Self::RaceCar => &[
+                "sounds/alfa8c_2.wav",
+                "sounds/miller_2.wav",
+                "sounds/dues_2.wav",
+                "sounds/bug_2.wav",
+                "sounds/aubur_2.wav",
+            ],
+            Self::Truck => &[
+                "sounds/truck_2.wav",
+                "sounds/truck_1.wav",
+                "sounds/truck_0.wav",
+            ],
+            Self::Bus => &["sounds/m6h_2.wav", "sounds/truck_2.wav", "sounds/m6h_0.wav"],
+            Self::Police => &[
+                "sounds/fordv8_2.wav",
+                "sounds/chev6_2.wav",
+                "sounds/fordv8_0.wav",
+            ],
+            Self::CoupeSedan => &[
+                "sounds/buick_2.wav",
+                "sounds/airflow_2.wav",
+                "sounds/hudson_2.wav",
+                "sounds/black_1.wav",
+            ],
+        }
+    }
+
+    const fn decel_candidates(self) -> &'static [&'static str] {
+        match self {
+            Self::BoltModelT => &["sounds/fordt_x.wav", "sounds/forda_x.wav"],
+            Self::BoltModelA => &["sounds/forda_x.wav", "sounds/fordt_x.wav"],
+            Self::BoltV8 => &["sounds/fordv8_x.wav", "sounds/fordt_x.wav"],
+            Self::SchubertSix => &[
+                "sounds/cheve_x.wav",
+                "sounds/forda_x.wav",
+                "sounds/fordt_x.wav",
+            ],
+            Self::LassiterV16 => &[
+                "sounds/cad_x.wav",
+                "sounds/phant_x.wav",
+                "sounds/fordt_x.wav",
+            ],
+            Self::Thor810 => &[
+                "sounds/cord_x.wav",
+                "sounds/fordv8_x.wav",
+                "sounds/fordt_x.wav",
+            ],
+            Self::SilverFletcher => &[
+                "sounds/arrow_x.wav",
+                "sounds/cad_x.wav",
+                "sounds/fordt_x.wav",
+            ],
+            Self::CelesteMarque => &[
+                "sounds/merc_x.wav",
+                "sounds/cord_x.wav",
+                "sounds/fordt_x.wav",
+            ],
+            Self::RaceCar => &[
+                "sounds/alfa8c_x.wav",
+                "sounds/miller_x.wav",
+                "sounds/dues_x.wav",
+                "sounds/bug_x.wav",
+                "sounds/aubur_x.wav",
+                "sounds/fordv8_x.wav",
+                "sounds/fordt_x.wav",
+            ],
+            Self::Truck => &[
+                "sounds/truck_x.wav",
+                "sounds/m6h_x.wav",
+                "sounds/fordt_x.wav",
+            ],
+            Self::Bus => &[
+                "sounds/m6h_x.wav",
+                "sounds/truck_x.wav",
+                "sounds/fordt_x.wav",
+            ],
+            Self::Police => &[
+                "sounds/fordv8_x.wav",
+                "sounds/cheve_x.wav",
+                "sounds/fordt_x.wav",
+            ],
+            Self::CoupeSedan => &[
+                "sounds/buick_x.wav",
+                "sounds/airflow_x.wav",
+                "sounds/hudson_x.wav",
+                "sounds/pontiac_x.wav",
+                "sounds/fordt_x.wav",
+            ],
+        }
+    }
+
+    const fn reverse_candidates(self) -> &'static [&'static str] {
+        match self {
+            Self::Truck | Self::Bus => &[
+                "sounds/truck_r.wav",
+                "sounds/revers1.wav",
+                "sounds/revers2.wav",
+                "sounds/revers3.wav",
+            ],
+            _ => &[
+                "sounds/revers1.wav",
+                "sounds/revers2.wav",
+                "sounds/revers3.wav",
+                "sounds/truck_r.wav",
+            ],
+        }
+    }
+
+    const fn brake_squeal_candidates(self) -> &'static [&'static str] {
+        match self {
+            Self::RaceCar => &[
+                "sounds/pneu_race.wav",
+                "sounds/pneu.wav",
+                "sounds/pneu1.wav",
+                "sounds/slip1.wav",
+            ],
+            _ => &[
+                "sounds/pneu.wav",
+                "sounds/pneu1.wav",
+                "sounds/slip1.wav",
+                "sounds/hand1.wav",
+            ],
+        }
+    }
+
+    const fn ignition_candidates(self) -> &'static [&'static str] {
+        match self {
+            Self::BoltModelT => &[
+                "sounds/fordt_on.wav",
+                "sounds/forda_on.wav",
+                "sounds/startbad1.wav",
+            ],
+            Self::BoltModelA => &[
+                "sounds/forda_on.wav",
+                "sounds/fordt_on.wav",
+                "sounds/startbad1.wav",
+            ],
+            Self::BoltV8 => &[
+                "sounds/fordv8_on.wav",
+                "sounds/fordt_on.wav",
+                "sounds/startbad1.wav",
+            ],
+            Self::SchubertSix => &[
+                "sounds/chev6_on.wav",
+                "sounds/cheve_on.wav",
+                "sounds/fordt_on.wav",
+                "sounds/startbad1.wav",
+            ],
+            Self::LassiterV16 => &[
+                "sounds/cad_on.wav",
+                "sounds/phant_on.wav",
+                "sounds/fordt_on.wav",
+                "sounds/startbad1.wav",
+            ],
+            Self::Thor810 => &[
+                "sounds/cord_on.wav",
+                "sounds/fordt_on.wav",
+                "sounds/startbad1.wav",
+            ],
+            Self::SilverFletcher => &[
+                "sounds/arrow_on.wav",
+                "sounds/cad_on.wav",
+                "sounds/fordt_on.wav",
+            ],
+            Self::CelesteMarque => &[
+                "sounds/merc_on.wav",
+                "sounds/cord_on.wav",
+                "sounds/fordt_on.wav",
+            ],
+            Self::RaceCar => &[
+                "sounds/alfa8c_on.wav",
+                "sounds/dues_on.wav",
+                "sounds/bug_on.wav",
+                "sounds/aubur_on.wav",
+                "sounds/fordv8_on.wav",
+                "sounds/fordt_on.wav",
+            ],
+            Self::Truck => &[
+                "sounds/truck_on.wav",
+                "sounds/m6h_on.wav",
+                "sounds/fordt_on.wav",
+            ],
+            Self::Bus => &[
+                "sounds/m6h_on.wav",
+                "sounds/truck_on.wav",
+                "sounds/fordt_on.wav",
+            ],
+            Self::Police => &[
+                "sounds/fordv8_on.wav",
+                "sounds/chev6_on.wav",
+                "sounds/fordt_on.wav",
+            ],
+            Self::CoupeSedan => &[
+                "sounds/buick_on.wav",
+                "sounds/airflow_on.wav",
+                "sounds/hudson_on.wav",
+                "sounds/black_on.wav",
+                "sounds/fordt_on.wav",
+            ],
+        }
+    }
+}
+
+/// Resolved per-vehicle `A0.dta` WAV asset paths for one vehicle model.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VehicleSoundBankPaths {
+    pub class: VehicleSoundClass,
+    pub idle: Option<String>,
+    pub accel: Option<String>,
+    pub decel: Option<String>,
+    pub reverse: Option<String>,
+    pub wind_road: Option<String>,
+    pub brake_squeal: Option<String>,
+    pub tire_puncture: Option<String>,
+    pub ignition: Option<String>,
+}
+
+/// Resolve authentic `A0.dta` per-vehicle engine & chassis WAV candidates for
+/// `model_name` from `asset_paths`, safely falling back to `fordt_0.wav` if a
+/// model-specific WAV is absent.
+pub fn resolve_vehicle_sound_bank_from_catalog(
+    model_name: &str,
+    asset_paths: &[String],
+) -> VehicleSoundBankPaths {
+    let class = VehicleSoundClass::from_model_name(model_name);
+    let mut wavs: Vec<(String, String)> = asset_paths
+        .iter()
+        .filter_map(|raw| {
+            let norm = raw.replace('\\', "/");
+            let lower = norm.to_ascii_lowercase();
+            if lower.ends_with(".wav") {
+                Some((lower, norm))
+            } else {
+                None
+            }
+        })
+        .collect();
+    wavs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    let find_preferred = |preferred: &[&str]| -> Option<String> {
+        for &target in preferred {
+            let target_base = target.rsplit('/').next().unwrap_or(target);
+            if let Some((_, orig)) = wavs
+                .iter()
+                .find(|(lower, _)| lower == target || lower.rsplit('/').next() == Some(target_base))
+            {
+                return Some(orig.clone());
+            }
+        }
+        None
+    };
+
+    let idle = find_preferred(class.idle_candidates()).or_else(|| {
+        find_preferred(&[
+            "sounds/fordt_0.wav",
+            "sounds/forda_0.wav",
+            "sounds/fordv8_0.wav",
+            "sounds/chev6_0.wav",
+            "sounds/engine1.wav",
+        ])
+    });
+    let accel = find_preferred(class.accel_candidates()).or_else(|| idle.clone());
+    let decel = find_preferred(class.decel_candidates());
+    let reverse = find_preferred(class.reverse_candidates());
+    let wind_road = find_preferred(&[
+        "sounds/air1.1.wav",
+        "sounds/air1.2.wav",
+        "sounds/air2.wav",
+        "sounds/air4.wav",
+        "sounds/out_wind1.wav",
+        "sounds/out_air.wav",
+    ]);
+    let brake_squeal = find_preferred(class.brake_squeal_candidates());
+    let tire_puncture = find_preferred(&["sounds/pneu_punc.wav"]);
+    let ignition = find_preferred(class.ignition_candidates());
+
+    VehicleSoundBankPaths {
+        class,
+        idle,
+        accel,
+        decel,
+        reverse,
+        wind_road,
+        brake_squeal,
+        tire_puncture,
+        ignition,
+    }
+}
+
+/// Resolve per-vehicle `A0.dta` WAV paths from `installation` for `model_name`.
+pub fn resolve_vehicle_sound_bank(
+    model_name: &str,
+    installation: &lhr_assets::Installation,
+) -> VehicleSoundBankPaths {
+    let Ok(asset_paths) = installation.asset_paths("sounds") else {
+        return VehicleSoundBankPaths {
+            class: VehicleSoundClass::from_model_name(model_name),
+            ..VehicleSoundBankPaths::default()
+        };
+    };
+    resolve_vehicle_sound_bank_from_catalog(model_name, &asset_paths)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct SpatialVoiceChannel {
+    pcm: Vec<f32>,
+    cursor: usize,
+    gain: f32,
+    world_pos: Option<[f32; 3]>,
+    age_seq: u64,
+    speech: Option<speech::SpeechPlayback>,
+}
+
+impl SpatialVoiceChannel {
+    fn is_active(&self) -> bool {
+        self.cursor + 1 < self.pcm.len()
+            && self.gain > 0.0
+            && self.speech.as_ref().is_none_or(|s| !s.stop.stopped())
+    }
+}
+
+/// Real `A0.dta` stereo 44.1 kHz WAV buffers replacing procedural sine-wave
+/// ambient/explosion synths whenever archive WAVs are available.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct AmbientWavBank {
+    traffic_loop_pcm: Vec<f32>,
+    traffic_cursor: usize,
+    tram_roll_pcm: Vec<f32>,
+    tram_roll_cursor: usize,
+    tram_bell_pcm: Vec<f32>,
+    tram_bell_cursor: usize,
+    tram_bell_active: bool,
+    tram_bell_cooldown_samples: u32,
+    pursuer_engine_pcm: Vec<f32>,
+    pursuer_engine_cursor: usize,
+    pursuer_siren_pcm: Vec<f32>,
+    pursuer_siren_cursor: usize,
+    explosion_pcm: Vec<f32>,
+    explosion_cursor: usize,
+}
+
+/// Cached per-vehicle driving audio layer PCM buffers (wind/road rush,
+/// off-throttle decel, and reverse gear whine) plus raw WAV bytes for zero-leak
+/// dynamic engine bank swapping in [`sync_gameplay_audio`].
+#[derive(Clone, Debug, Default, PartialEq)]
+struct VehicleDrivingLayerBank {
+    wind_road_pcm: Vec<f32>,
+    wind_road_cursor: usize,
+    decel_pcm: Vec<f32>,
+    decel_cursor: usize,
+    reverse_pcm: Vec<f32>,
+    reverse_cursor: f64,
+    cached_engine_wavs: BTreeMap<VehicleSoundClass, (String, Vec<u8>)>,
+    cached_decel_pcm: BTreeMap<VehicleSoundClass, Vec<f32>>,
+    cached_reverse_pcm: BTreeMap<VehicleSoundClass, Vec<f32>>,
+}
+
 /// Compute target 1930s 4-speed gear (`1..=4`) and smooth target engine pitch
 /// (`0.72..=1.85`) from vehicle speed (`km/h`) and normalized throttle (`0.0..=1.0`).
 ///
@@ -2492,7 +3400,22 @@ pub struct GameplayAudioBridge {
     vehicle_explosion_slot: Option<BoundSoundSlot>,
     reload_slot: Option<BoundSoundSlot>,
     car_crash_slot: Option<BoundSoundSlot>,
+    tire_puncture_slot: Option<BoundSoundSlot>,
+    ignition_slot: Option<BoundSoundSlot>,
     weapon_gunshot_slots: [Option<BoundSoundSlot>; WEAPON_GUNSHOT_POOL_LEN],
+    surface_footstep_slots: [Vec<BoundSoundSlot>; FootstepSurface::COUNT],
+    footstep_surface: FootstepSurface,
+    player_vehicle_model: String,
+    player_vehicle_sound_class: VehicleSoundClass,
+    pending_vehicle_bank_reload: bool,
+    tire_punctured: bool,
+    pending_ignition: bool,
+    driving_wind_gain: f32,
+    driving_decel_gain: f32,
+    driving_reverse_gain: f32,
+    driving_reverse_pitch: f32,
+    driving_puncture_gain: f32,
+    ignition_triggered_this_frame: bool,
     pending_gunshot: bool,
     pending_gunshot_item_id: u16,
     active_gunshot_item_id: u16,
@@ -2509,7 +3432,14 @@ pub struct GameplayAudioBridge {
     voice_pcm: Vec<f32>,
     voice_cursor: usize,
     voice_gain: f32,
+    voice_world_pos: Option<[f32; 3]>,
+    voice_use_spatial_source_pos: bool,
+    voice_age_seq: u64,
+    next_voice_seq: u64,
+    spatial_voices: Vec<SpatialVoiceChannel>,
     speech: Option<speech::SpeechPlayback>,
+    ambient_wavs: AmbientWavBank,
+    vehicle_layers: VehicleDrivingLayerBank,
     spatial_sample_index: u64,
     spatial_sources: SpatialAudioSources,
     explosion_boom_pos: Option<[f32; 3]>,
@@ -2553,7 +3483,22 @@ impl Default for GameplayAudioBridge {
             vehicle_explosion_slot: None,
             reload_slot: None,
             car_crash_slot: None,
+            tire_puncture_slot: None,
+            ignition_slot: None,
             weapon_gunshot_slots: [None, None, None, None, None],
+            surface_footstep_slots: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            footstep_surface: FootstepSurface::default(),
+            player_vehicle_model: String::new(),
+            player_vehicle_sound_class: VehicleSoundClass::default(),
+            pending_vehicle_bank_reload: false,
+            tire_punctured: false,
+            pending_ignition: false,
+            driving_wind_gain: 0.0,
+            driving_decel_gain: 0.0,
+            driving_reverse_gain: 0.0,
+            driving_reverse_pitch: 1.0,
+            driving_puncture_gain: 0.0,
+            ignition_triggered_this_frame: false,
             pending_gunshot: false,
             pending_gunshot_item_id: GAMEITEM_COLT_1911,
             active_gunshot_item_id: GAMEITEM_COLT_1911,
@@ -2570,7 +3515,14 @@ impl Default for GameplayAudioBridge {
             voice_pcm: Vec::new(),
             voice_cursor: 0,
             voice_gain: 0.0,
+            voice_world_pos: None,
+            voice_use_spatial_source_pos: true,
+            voice_age_seq: 0,
+            next_voice_seq: 1,
+            spatial_voices: Vec::new(),
             speech: None,
+            ambient_wavs: AmbientWavBank::default(),
+            vehicle_layers: VehicleDrivingLayerBank::default(),
             spatial_sample_index: 0,
             spatial_sources: SpatialAudioSources::default(),
             explosion_boom_pos: None,
@@ -2640,15 +3592,488 @@ impl GameplayAudioBridge {
         self.spatial_sources = sanitized;
     }
 
-    /// Trigger a procedural 3D stereo-panned explosion rumble burst mixed inside
-    /// [`Self::mix_music_into`]. When `source_pos` is `None`, falls back to
-    /// `spatial_sources.explosion_pos` or centered stereo if unset.
+    /// Trigger a 3D stereo-panned explosion blast mixed inside
+    /// [`Self::mix_music_into`] (playing the real `A0.dta` explosion WAV when
+    /// loaded, falling back to procedural sub-rumble in archive-less tests).
+    /// When `source_pos` is `None`, falls back to `spatial_sources.explosion_pos`
+    /// or centered stereo if unset.
     pub fn trigger_explosion_boom(&mut self, source_pos: Option<[f32; 3]>) {
         self.explosion_boom_pos = source_pos
             .and_then(sanitize_finite_pos3)
             .or(self.spatial_sources.explosion_pos);
-        self.explosion_boom_remaining_samples = EXPLOSION_BOOM_SAMPLES;
+        self.ambient_wavs.explosion_cursor = 0;
+        let wav_frames = (self.ambient_wavs.explosion_pcm.len() / 2) as u32;
+        self.explosion_boom_remaining_samples = if wav_frames > 0 {
+            wav_frames
+        } else {
+            EXPLOSION_BOOM_SAMPLES
+        };
         self.explosion_boom_elapsed_samples = 0;
+    }
+
+    /// Update the active 3D listener `(pos, forward)` pose used for spatial
+    /// voice-over and ambient stereo panning (left-handed LS3DF:
+    /// `right = up × forward`).
+    pub fn set_listener_pose(&mut self, listener_pos: [f32; 3], listener_forward: [f32; 3]) {
+        let pos = sanitize_finite_pos3(listener_pos).unwrap_or([0.0; 3]);
+        let fwd = sanitize_direction(listener_forward);
+        let right = sanitize_direction([fwd[2], 0.0, -fwd[0]]);
+        self.spatial_sources.listener_pos = pos;
+        self.spatial_sources.listener_right = right;
+    }
+
+    /// Switch the player's active vehicle model name so engine sound banks and
+    /// driving layers (decel/reverse/pitch character) adapt dynamically when
+    /// Tommy enters a different car. The next [`sync_gameplay_audio`] call
+    /// performs the zero-leak `RuntimeAudio` engine slot swap automatically.
+    pub fn set_player_vehicle_model(&mut self, model_name: &str) {
+        let trimmed = model_name.trim();
+        let next_class = VehicleSoundClass::from_model_name(trimmed);
+        let changed = !self.player_vehicle_model.eq_ignore_ascii_case(trimmed)
+            || self.player_vehicle_sound_class != next_class;
+        self.player_vehicle_model = trimmed.to_string();
+        if changed {
+            self.player_vehicle_sound_class = next_class;
+            self.pending_vehicle_bank_reload = true;
+            if let Some(decel) = self.vehicle_layers.cached_decel_pcm.get(&next_class) {
+                self.vehicle_layers.decel_pcm = decel.clone();
+                self.vehicle_layers.decel_cursor = 0;
+            }
+            if let Some(rev) = self.vehicle_layers.cached_reverse_pcm.get(&next_class) {
+                self.vehicle_layers.reverse_pcm = rev.clone();
+                self.vehicle_layers.reverse_cursor = 0.0;
+            }
+        }
+    }
+
+    /// Active player vehicle model identifier set via [`Self::set_player_vehicle_model`].
+    pub fn player_vehicle_model(&self) -> &str {
+        &self.player_vehicle_model
+    }
+
+    /// Resolved [`VehicleSoundClass`] for the active player vehicle.
+    pub fn player_vehicle_sound_class(&self) -> VehicleSoundClass {
+        self.player_vehicle_sound_class
+    }
+
+    /// Immediately switch the active player vehicle sound bank against `audio`
+    /// and `installation` with guaranteed zero-leak slot replacement.
+    pub fn switch_player_vehicle_model_from_installation(
+        &mut self,
+        audio: &RuntimeAudio,
+        installation: &lhr_assets::Installation,
+        model_name: &str,
+    ) -> Result<bool, String> {
+        self.set_player_vehicle_model(model_name);
+        let bank = resolve_vehicle_sound_bank(model_name, installation);
+        let mut swapped = false;
+        if let Some(idle_path) = bank.idle.as_deref() {
+            swapped = self.attach_owned_sound_from_installation(
+                GameplayAudioSlot::Engine,
+                audio,
+                installation,
+                idle_path,
+            )?;
+        }
+        if let Some(decel_path) = bank.decel.as_deref() {
+            if let Ok(Some(pcm)) =
+                Self::decode_installation_wav_stereo_f32_bounded(installation, decel_path, 6.0)
+            {
+                self.vehicle_layers.decel_pcm = pcm;
+                self.vehicle_layers.decel_cursor = 0;
+            }
+        }
+        if let Some(rev_path) = bank.reverse.as_deref() {
+            if let Ok(Some(pcm)) =
+                Self::decode_installation_wav_stereo_f32_bounded(installation, rev_path, 6.0)
+            {
+                self.vehicle_layers.reverse_pcm = pcm;
+                self.vehicle_layers.reverse_cursor = 0.0;
+            }
+        }
+        if let Some(wind_path) = bank.wind_road.as_deref() {
+            if self.vehicle_layers.wind_road_pcm.is_empty() {
+                if let Ok(Some(pcm)) =
+                    Self::decode_installation_wav_stereo_f32_bounded(installation, wind_path, 6.0)
+                {
+                    self.vehicle_layers.wind_road_pcm = pcm;
+                    self.vehicle_layers.wind_road_cursor = 0;
+                }
+            }
+        }
+        self.pending_vehicle_bank_reload = false;
+        Ok(swapped)
+    }
+
+    /// Set the active ground surface material for on-foot footsteps.
+    pub fn set_footstep_surface(&mut self, surface: FootstepSurface) {
+        self.footstep_surface = surface;
+    }
+
+    /// Current active [`FootstepSurface`] used for footstep cue selection.
+    pub fn footstep_surface(&self) -> FootstepSurface {
+        self.footstep_surface
+    }
+
+    /// Whether a dedicated `RuntimeAudio` footstep WAV pool is bound for `surface`.
+    pub fn has_footstep_surface_slot(&self, surface: FootstepSurface) -> bool {
+        if !self.surface_footstep_slots[surface.index()].is_empty() {
+            return true;
+        }
+        surface == FootstepSurface::AsphaltConcrete && self.footstep_slot.is_some()
+    }
+
+    /// Enable or disable the rolling tire-puncture (`pneu_punc.wav`) cue layer.
+    pub fn set_tire_punctured(&mut self, punctured: bool) {
+        self.tire_punctured = punctured;
+    }
+
+    /// Queue a one-shot engine ignition/starter cue (`*_on.wav`).
+    pub fn trigger_ignition(&mut self) {
+        self.pending_ignition = true;
+    }
+
+    /// Current subtle speed-scaled wind/road rush gain (`0.0..=1.0`).
+    pub fn driving_wind_gain(&self) -> f32 {
+        self.driving_wind_gain
+    }
+
+    /// Current off-throttle deceleration layer gain (`0.0..=1.0`).
+    pub fn driving_decel_gain(&self) -> f32 {
+        self.driving_decel_gain
+    }
+
+    /// Current reverse gear whine gain (`0.0..=1.0`).
+    pub fn driving_reverse_gain(&self) -> f32 {
+        self.driving_reverse_gain
+    }
+
+    /// Whether real `A0.dta` traffic engine loop PCM is loaded.
+    pub fn has_ambient_wav_traffic(&self) -> bool {
+        self.ambient_wavs.traffic_loop_pcm.len() >= 2
+    }
+
+    /// Whether real `A0.dta` streetcar/tram roll loop PCM is loaded.
+    pub fn has_ambient_wav_tram(&self) -> bool {
+        self.ambient_wavs.tram_roll_pcm.len() >= 2
+    }
+
+    /// Whether real `A0.dta` pursuer engine or siren loop PCM is loaded.
+    pub fn has_ambient_wav_pursuer(&self) -> bool {
+        self.ambient_wavs.pursuer_engine_pcm.len() >= 2
+            || self.ambient_wavs.pursuer_siren_pcm.len() >= 2
+    }
+
+    /// Whether real `A0.dta` explosion blast WAV PCM is loaded.
+    pub fn has_ambient_wav_explosion(&self) -> bool {
+        self.ambient_wavs.explosion_pcm.len() >= 2
+    }
+
+    /// Load real `A0.dta` stereo WAV loops/one-shots for nearby traffic engines,
+    /// streetcar/tram roll & bell, police pursuit engine & siren, and explosion
+    /// blasts. Missing WAVs leave their buffers empty so procedural fallbacks
+    /// continue working automatically in synthetic unit tests.
+    pub fn load_ambient_wav_bank_from_installation(
+        &mut self,
+        installation: &lhr_assets::Installation,
+    ) -> usize {
+        let Ok(asset_paths) = installation.asset_paths("sounds") else {
+            return 0;
+        };
+        self.load_ambient_wav_bank_from_catalog(installation, &asset_paths)
+    }
+
+    fn load_ambient_wav_bank_from_catalog(
+        &mut self,
+        installation: &lhr_assets::Installation,
+        asset_paths: &[String],
+    ) -> usize {
+        let mut wavs: Vec<(String, String)> = asset_paths
+            .iter()
+            .filter_map(|raw| {
+                let norm = raw.replace('\\', "/");
+                let lower = norm.to_ascii_lowercase();
+                if lower.ends_with(".wav") {
+                    Some((lower, norm))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        wavs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+        let find_preferred = |preferred: &[&str]| -> Option<String> {
+            for &target in preferred {
+                let target_base = target.rsplit('/').next().unwrap_or(target);
+                if let Some((_, orig)) = wavs.iter().find(|(lower, _)| {
+                    lower == target || lower.rsplit('/').next() == Some(target_base)
+                }) {
+                    return Some(orig.clone());
+                }
+            }
+            None
+        };
+
+        let mut loaded = 0usize;
+        let load_buf = |path: Option<String>, max_s: f32| -> Option<Vec<f32>> {
+            let path = path?;
+            Self::decode_installation_wav_stereo_f32_bounded(installation, &path, max_s)
+                .ok()
+                .flatten()
+                .filter(|pcm| pcm.len() >= 2)
+        };
+
+        if self.ambient_wavs.traffic_loop_pcm.is_empty() {
+            if let Some(pcm) = load_buf(
+                find_preferred(&[
+                    "sounds/forda_npc.wav",
+                    "sounds/fordt_npc.wav",
+                    "sounds/chev6_npc.wav",
+                    "sounds/fordv8_npc.wav",
+                    "sounds/buick_npc.wav",
+                    "sounds/cad_npc.wav",
+                    "sounds/truck_npc.wav",
+                ]),
+                6.0,
+            ) {
+                self.ambient_wavs.traffic_loop_pcm = pcm;
+                self.ambient_wavs.traffic_cursor = 0;
+                loaded += 1;
+            }
+        }
+        if self.ambient_wavs.tram_roll_pcm.is_empty() {
+            if let Some(pcm) = load_buf(
+                find_preferred(&[
+                    "sounds/tram1.wav",
+                    "sounds/tram2.1.wav",
+                    "sounds/tram3.1.wav",
+                    "sounds/railway.wav",
+                ]),
+                6.0,
+            ) {
+                self.ambient_wavs.tram_roll_pcm = pcm;
+                self.ambient_wavs.tram_roll_cursor = 0;
+                loaded += 1;
+            }
+        }
+        if self.ambient_wavs.tram_bell_pcm.is_empty() {
+            if let Some(pcm) = load_buf(
+                find_preferred(&[
+                    "sounds/m_bell1.wav",
+                    "sounds/m_bell2.wav",
+                    "sounds/tram2.2.wav",
+                ]),
+                4.0,
+            ) {
+                self.ambient_wavs.tram_bell_pcm = pcm;
+                self.ambient_wavs.tram_bell_cursor = 0;
+                loaded += 1;
+            }
+        }
+        if self.ambient_wavs.pursuer_engine_pcm.is_empty() {
+            if let Some(pcm) = load_buf(
+                find_preferred(&[
+                    "sounds/fordv8_npc.wav",
+                    "sounds/chev6_npc.wav",
+                    "sounds/forda_npc.wav",
+                    "sounds/fordv8_0.wav",
+                ]),
+                6.0,
+            ) {
+                self.ambient_wavs.pursuer_engine_pcm = pcm;
+                self.ambient_wavs.pursuer_engine_cursor = 0;
+                loaded += 1;
+            }
+        }
+        if self.ambient_wavs.pursuer_siren_pcm.is_empty() {
+            if let Some(pcm) = load_buf(
+                find_preferred(&[
+                    "sounds/sirene1.wav",
+                    "sounds/sirene2.wav",
+                    "sounds/m_police.wav",
+                ]),
+                6.0,
+            ) {
+                self.ambient_wavs.pursuer_siren_pcm = pcm;
+                self.ambient_wavs.pursuer_siren_cursor = 0;
+                loaded += 1;
+            }
+        }
+        if self.ambient_wavs.explosion_pcm.is_empty() {
+            if let Some(pcm) = load_buf(
+                find_preferred(&["sounds/expl1.wav", "sounds/cardeath.wav"]),
+                6.0,
+            ) {
+                self.ambient_wavs.explosion_pcm = pcm;
+                self.ambient_wavs.explosion_cursor = 0;
+                loaded += 1;
+            }
+        }
+        loaded
+    }
+
+    fn load_vehicle_layers_from_catalog(
+        &mut self,
+        installation: &lhr_assets::Installation,
+        asset_paths: &[String],
+    ) {
+        let active_bank =
+            resolve_vehicle_sound_bank_from_catalog(&self.player_vehicle_model, asset_paths);
+        if self.vehicle_layers.wind_road_pcm.is_empty() {
+            if let Some(path) = active_bank.wind_road.as_deref() {
+                if let Ok(Some(pcm)) =
+                    Self::decode_installation_wav_stereo_f32_bounded(installation, path, 6.0)
+                {
+                    if pcm.len() >= 2 {
+                        self.vehicle_layers.wind_road_pcm = pcm;
+                        self.vehicle_layers.wind_road_cursor = 0;
+                    }
+                }
+            }
+        }
+
+        // Cache per-class engine WAV bytes (deduplicated by path) and decel/reverse PCM
+        // so `set_player_vehicle_model(&mut self, model_name)` can swap banks dynamically
+        // during `sync_gameplay_audio` with zero leaks and zero extra upfront slots.
+        let mut raw_cache: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut decel_cache: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+        let mut reverse_cache: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+
+        for class in VehicleSoundClass::ALL {
+            let probe_name = match class {
+                VehicleSoundClass::BoltModelT => "fordt",
+                VehicleSoundClass::BoltModelA => "forda",
+                VehicleSoundClass::BoltV8 => "fordv8",
+                VehicleSoundClass::SchubertSix => "schubert",
+                VehicleSoundClass::LassiterV16 => "lassiter",
+                VehicleSoundClass::Thor810 => "thor",
+                VehicleSoundClass::SilverFletcher => "silver",
+                VehicleSoundClass::CelesteMarque => "celeste",
+                VehicleSoundClass::RaceCar => "race",
+                VehicleSoundClass::Truck => "truck",
+                VehicleSoundClass::Bus => "bus",
+                VehicleSoundClass::Police => "police",
+                VehicleSoundClass::CoupeSedan => "buick",
+            };
+            let bank = resolve_vehicle_sound_bank_from_catalog(probe_name, asset_paths);
+            if let Some(idle_path) = bank.idle {
+                let normalized = idle_path.replace('\\', "/");
+                let bytes = raw_cache.entry(normalized.clone()).or_insert_with(|| {
+                    installation
+                        .read_optional(&normalized)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default()
+                });
+                if !bytes.is_empty() {
+                    self.vehicle_layers
+                        .cached_engine_wavs
+                        .insert(class, (normalized, bytes.clone()));
+                }
+            }
+            if let Some(decel_path) = bank.decel {
+                let normalized = decel_path.replace('\\', "/");
+                let pcm = decel_cache.entry(normalized.clone()).or_insert_with(|| {
+                    Self::decode_installation_wav_stereo_f32_bounded(installation, &normalized, 6.0)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default()
+                });
+                if pcm.len() >= 2 {
+                    self.vehicle_layers
+                        .cached_decel_pcm
+                        .insert(class, pcm.clone());
+                }
+            }
+            if let Some(rev_path) = bank.reverse {
+                let normalized = rev_path.replace('\\', "/");
+                let pcm = reverse_cache.entry(normalized.clone()).or_insert_with(|| {
+                    Self::decode_installation_wav_stereo_f32_bounded(installation, &normalized, 6.0)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default()
+                });
+                if pcm.len() >= 2 {
+                    self.vehicle_layers
+                        .cached_reverse_pcm
+                        .insert(class, pcm.clone());
+                }
+            }
+        }
+
+        if let Some(decel) = self
+            .vehicle_layers
+            .cached_decel_pcm
+            .get(&self.player_vehicle_sound_class)
+        {
+            self.vehicle_layers.decel_pcm = decel.clone();
+            self.vehicle_layers.decel_cursor = 0;
+        }
+        if let Some(rev) = self
+            .vehicle_layers
+            .cached_reverse_pcm
+            .get(&self.player_vehicle_sound_class)
+        {
+            self.vehicle_layers.reverse_pcm = rev.clone();
+            self.vehicle_layers.reverse_cursor = 0.0;
+        }
+    }
+
+    fn apply_pending_vehicle_bank_swap(&mut self, audio: &RuntimeAudio) {
+        if !self.pending_vehicle_bank_reload {
+            return;
+        }
+        self.pending_vehicle_bank_reload = false;
+        let class = self.player_vehicle_sound_class;
+        let Some((path, wav_bytes)) = self
+            .vehicle_layers
+            .cached_engine_wavs
+            .get(&class)
+            .or_else(|| {
+                self.vehicle_layers
+                    .cached_engine_wavs
+                    .get(&VehicleSoundClass::BoltModelT)
+            })
+            .cloned()
+        else {
+            return;
+        };
+        let Ok(handle) = self.allocate_bridge_handle(audio) else {
+            return;
+        };
+        if audio.create_sound_at(handle).is_err() {
+            return;
+        }
+        let Ok(id) = audio.sound_id_from_handle(handle) else {
+            return;
+        };
+        let opened = matches!(audio.open_wav_bytes(handle, &path, &wav_bytes), Ok(true));
+        if !opened {
+            let _ = audio.release_sound(&id);
+            return;
+        }
+        let config_res = audio
+            .set_sound_kind(&id, SoundKind::Point)
+            .and_then(|()| audio.set_sound_range(&id, [4.0, 60.0, 0.3, 0.2]))
+            .and_then(|()| audio.set_sound_looping(&id, true))
+            .and_then(|()| audio.set_sound_volume(&id, 0.0));
+        if config_res.is_err() {
+            let _ = audio.release_sound(&id);
+            return;
+        }
+        if self
+            .detach_slot_if_owned(GameplayAudioSlot::Engine, audio)
+            .is_err()
+        {
+            let _ = audio.release_sound(&id);
+            return;
+        }
+        self.owned_sounds.push(id.clone());
+        self.engine_slot = Some(BoundSoundSlot {
+            id,
+            handle,
+            owned: true,
+        });
     }
 
     /// Current active automatic 4-speed audio gear (`1..=4`) tracked for
@@ -2894,7 +4319,7 @@ impl GameplayAudioBridge {
     }
 
     /// Start a one-shot stereo voice-over PCM clip (interleaved stereo `f32` at
-    /// 44,100 Hz) at `gain` (clamped to `0.0..=2.0`), replacing any active voice.
+    /// 44,100 Hz) at `gain` (clamped to `0.0..=2.0`) on the primary voice channel.
     pub fn play_voice_pcm(&mut self, mut stereo_f32: Vec<f32>, gain: f32) {
         if !stereo_f32.len().is_multiple_of(2) {
             stereo_f32.pop();
@@ -2905,7 +4330,7 @@ impl GameplayAudioBridge {
             0.0
         };
         if stereo_f32.len() < 2 || clamped_gain <= 0.0 {
-            self.clear_voice();
+            self.clear_primary_voice();
             return;
         }
         for sample in &mut stereo_f32 {
@@ -2913,10 +4338,174 @@ impl GameplayAudioBridge {
                 *sample = 0.0;
             }
         }
-        self.clear_voice();
+        self.clear_primary_voice();
         self.voice_pcm = stereo_f32;
         self.voice_cursor = 0;
         self.voice_gain = clamped_gain;
+        self.voice_world_pos = None;
+        self.voice_use_spatial_source_pos = true;
+        self.voice_age_seq = self.next_voice_seq;
+        self.next_voice_seq = self.next_voice_seq.wrapping_add(1);
+    }
+
+    /// Queue a 3D spatialized voice-over PCM clip (interleaved stereo `f32` at
+    /// 44,100 Hz) into the 4-channel spatial voice pool (`MAX_SPATIAL_VOICE_CHANNELS = 4`).
+    ///
+    /// When `world_pos` is `Some([x, y, z])`, applies constant-power 3D stereo
+    /// panning and inverse-distance attenuation against the active listener pose;
+    /// when `None` (narration/radio), plays centered stereo. Ducks music cleanly
+    /// while any voice channel is active.
+    pub fn play_spatial_voice(&mut self, pcm: Vec<f32>, world_pos: Option<[f32; 3]>) {
+        self.play_spatial_voice_with_gain(pcm, 1.0, world_pos);
+    }
+
+    /// Queue a 3D spatialized voice-over PCM clip with explicit `gain` (`0.0..=2.0`)
+    /// into the 4-channel spatial voice pool.
+    pub fn play_spatial_voice_with_gain(
+        &mut self,
+        mut stereo_f32: Vec<f32>,
+        gain: f32,
+        world_pos: Option<[f32; 3]>,
+    ) {
+        if !stereo_f32.len().is_multiple_of(2) {
+            stereo_f32.pop();
+        }
+        let clamped_gain = if gain.is_finite() {
+            gain.clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        if stereo_f32.len() < 2 || clamped_gain <= 0.0 {
+            return;
+        }
+        for sample in &mut stereo_f32 {
+            if !sample.is_finite() {
+                *sample = 0.0;
+            }
+        }
+        let sanitized_pos = world_pos.and_then(sanitize_finite_pos3);
+        self.spatial_voices.retain(SpatialVoiceChannel::is_active);
+        let seq = self.next_voice_seq;
+        self.next_voice_seq = self.next_voice_seq.wrapping_add(1);
+
+        if !self.has_primary_voice() {
+            self.clear_primary_voice();
+            self.voice_pcm = stereo_f32;
+            self.voice_cursor = 0;
+            self.voice_gain = clamped_gain;
+            self.voice_world_pos = sanitized_pos;
+            self.voice_use_spatial_source_pos = false;
+            self.voice_age_seq = seq;
+            return;
+        }
+        if self.spatial_voices.len() < MAX_SPATIAL_VOICE_CHANNELS - 1 {
+            self.spatial_voices.push(SpatialVoiceChannel {
+                pcm: stereo_f32,
+                cursor: 0,
+                gain: clamped_gain,
+                world_pos: sanitized_pos,
+                age_seq: seq,
+                speech: None,
+            });
+            return;
+        }
+        // Pool full (4 active channels): evict the oldest channel, preferring
+        // non-recorder channels over an active tracked `SpeechPlayback`.
+        let oldest_extra = self
+            .spatial_voices
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, ch)| ch.age_seq)
+            .map(|(i, ch)| (i, ch.age_seq));
+        let replace_primary = self.speech.is_none()
+            && oldest_extra.is_none_or(|(_, extra_seq)| self.voice_age_seq <= extra_seq);
+        if replace_primary {
+            self.clear_primary_voice();
+            self.voice_pcm = stereo_f32;
+            self.voice_cursor = 0;
+            self.voice_gain = clamped_gain;
+            self.voice_world_pos = sanitized_pos;
+            self.voice_use_spatial_source_pos = false;
+            self.voice_age_seq = seq;
+        } else if let Some((idx, _)) = oldest_extra {
+            if let Some(old_speech) = self.spatial_voices[idx].speech.take() {
+                old_speech.finish();
+            }
+            self.spatial_voices[idx] = SpatialVoiceChannel {
+                pcm: stereo_f32,
+                cursor: 0,
+                gain: clamped_gain,
+                world_pos: sanitized_pos,
+                age_seq: seq,
+                speech: None,
+            };
+        }
+    }
+
+    /// Move the active primary voice (including its live `SpeechPlayback` cursor)
+    /// into the concurrent 4-channel spatial voice pool at `world_pos` without
+    /// stopping or finishing it, freeing Channel 0 for a concurrent speaker.
+    pub fn promote_primary_voice_to_spatial(&mut self, world_pos: Option<[f32; 3]>) -> bool {
+        if !self.has_primary_voice() {
+            return false;
+        }
+        self.prune_inactive_spatial_voices();
+        let pcm = std::mem::take(&mut self.voice_pcm);
+        let cursor = self.voice_cursor;
+        let gain = self.voice_gain;
+        let speech = self.speech.take();
+        let seq = self.voice_age_seq;
+        let pos = world_pos
+            .and_then(sanitize_finite_pos3)
+            .or(self.voice_world_pos);
+        self.voice_cursor = 0;
+        self.voice_gain = 0.0;
+        self.voice_world_pos = None;
+        self.voice_use_spatial_source_pos = true;
+
+        if self.spatial_voices.len() >= MAX_SPATIAL_VOICE_CHANNELS - 1 {
+            if let Some((idx, _)) = self
+                .spatial_voices
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, ch)| ch.age_seq)
+            {
+                let mut evicted = self.spatial_voices.remove(idx);
+                if let Some(old_speech) = evicted.speech.take() {
+                    old_speech.finish();
+                }
+            }
+        }
+        self.spatial_voices.push(SpatialVoiceChannel {
+            pcm,
+            cursor,
+            gain,
+            world_pos: pos,
+            age_seq: seq,
+            speech,
+        });
+        true
+    }
+
+    fn prune_inactive_spatial_voices(&mut self) {
+        for ch in &mut self.spatial_voices {
+            if !ch.is_active() {
+                if let Some(speech) = ch.speech.take() {
+                    speech.finish();
+                }
+            }
+        }
+        self.spatial_voices.retain(SpatialVoiceChannel::is_active);
+    }
+
+    /// Number of currently active concurrent voice channels (`0..=4`).
+    pub fn active_voice_count(&self) -> usize {
+        usize::from(self.has_primary_voice())
+            + self
+                .spatial_voices
+                .iter()
+                .filter(|ch| ch.is_active())
+                .count()
     }
 
     /// Decode a WAV asset at `path` from `installation` into 44,100 Hz
@@ -2926,6 +4515,18 @@ impl GameplayAudioBridge {
     fn decode_installation_wav_stereo_f32(
         installation: &lhr_assets::Installation,
         path: &str,
+    ) -> Result<Option<Vec<f32>>, String> {
+        Self::decode_installation_wav_stereo_f32_bounded(
+            installation,
+            path,
+            mafia_music::MAX_MUSIC_SECONDS,
+        )
+    }
+
+    fn decode_installation_wav_stereo_f32_bounded(
+        installation: &lhr_assets::Installation,
+        path: &str,
+        max_seconds: f32,
     ) -> Result<Option<Vec<f32>>, String> {
         let normalized = path.replace('\\', "/");
         let Some(wav_bytes) = installation
@@ -2938,22 +4539,21 @@ impl GameplayAudioBridge {
         if let Ok(source) = crate::runtime_audio::PcmSource::from_wav(&normalized, &wav_bytes) {
             let src_frames = source.frames();
             if src_frames > 0 && source.sample_rate > 0 {
-                let max_out_frames = (mafia_music::MAX_MUSIC_SECONDS
-                    * mafia_music::MUSIC_SAMPLE_RATE as f32)
-                    .ceil() as usize;
+                let max_out_frames =
+                    (max_seconds * mafia_music::MUSIC_SAMPLE_RATE as f32).ceil() as usize;
                 let exact_out_frames = ((src_frames as f64)
                     * f64::from(mafia_music::MUSIC_SAMPLE_RATE)
                     / f64::from(source.sample_rate))
                 .ceil() as usize;
-                let out_frames = exact_out_frames.clamp(1, max_out_frames);
+                let out_frames = exact_out_frames.clamp(1, max_out_frames.max(1));
 
                 let scratch = RuntimeAudio::default();
                 let handle = BRIDGE_SOUND_HANDLE_BASE;
                 if scratch.create_sound_at(handle).is_ok() {
                     if let Ok(id) = scratch.sound_id_from_handle(handle) {
                         if matches!(
-                            scratch.open_original_sound(handle, &normalized, 0, installation),
-                            Ok(0)
+                            scratch.open_wav_bytes(handle, &normalized, &wav_bytes),
+                            Ok(true)
                         ) {
                             let prepared = scratch
                                 .set_listener([0.0; 3], [1.0, 0.0, 0.0], None)
@@ -2977,11 +4577,7 @@ impl GameplayAudioBridge {
             }
         }
 
-        let pcm = mafia_music::decode_audio_bytes_to_stereo_f32(
-            &wav_bytes,
-            "wav",
-            mafia_music::MAX_MUSIC_SECONDS,
-        )?;
+        let pcm = mafia_music::decode_audio_bytes_to_stereo_f32(&wav_bytes, "wav", max_seconds)?;
         Ok(Some(pcm))
     }
 
@@ -3026,32 +4622,53 @@ impl GameplayAudioBridge {
         )
     }
 
-    /// Stop and clear any active one-shot voice-over PCM buffer.
-    pub fn clear_voice(&mut self) {
+    fn clear_primary_voice(&mut self) {
         if let Some(speech) = self.speech.take() {
             speech.finish();
         }
         self.voice_pcm.clear();
         self.voice_cursor = 0;
         self.voice_gain = 0.0;
+        self.voice_world_pos = None;
+        self.voice_use_spatial_source_pos = true;
     }
 
-    /// Whether a one-shot voice-over clip is currently playing.
-    pub fn has_voice(&self) -> bool {
+    fn has_primary_voice(&self) -> bool {
         self.voice_cursor + 1 < self.voice_pcm.len()
             && self.voice_gain > 0.0
             && self.speech.as_ref().is_none_or(|s| !s.stop.stopped())
     }
 
-    /// Additively mix looping background music, any active one-shot voice-over,
-    /// and 3D distance-attenuated spatial ambient rumble (nearby traffic,
-    /// streetcar/trams, and approaching pursuers) underneath already-mixed
-    /// stereo `f32` SFX/engine PCM.
+    /// Stop and clear all active one-shot voice-over PCM buffers across the
+    /// primary channel and all concurrent 3D spatial voice channels.
+    pub fn clear_voice(&mut self) {
+        self.clear_primary_voice();
+        for mut ch in self.spatial_voices.drain(..) {
+            if let Some(speech) = ch.speech.take() {
+                speech.finish();
+            }
+        }
+    }
+
+    /// Whether any one-shot voice-over channel is currently playing.
+    pub fn has_voice(&self) -> bool {
+        self.has_primary_voice()
+            || self
+                .spatial_voices
+                .iter()
+                .any(SpatialVoiceChannel::is_active)
+    }
+
+    /// Additively mix looping background music, up to 4 concurrent 3D
+    /// spatialized voice-over channels, real `A0.dta` driving layers (wind/road
+    /// rush, off-throttle decel, reverse whine), and 3D distance-attenuated
+    /// ambient/explosion audio (real `A0.dta` WAVs with procedural fallback)
+    /// underneath already-mixed stereo `f32` SFX/engine PCM.
     ///
     /// Wraps music smoothly at the end of the track, ducks music to `0.45`
-    /// while voice plays, applies `music_volume` to background music and
-    /// `sfx_volume` to voice-over and spatial ambient synthesis, and auto-clears
-    /// the voice buffer when it finishes.
+    /// while any voice channel plays, applies `music_volume` to background
+    /// music and `sfx_volume` to voice-over and ambient/driving audio, and
+    /// auto-clears finished voice channels.
     ///
     /// Returns the number of stereo frames mixed.
     pub fn mix_music_into(&mut self, stereo_out: &mut [f32]) -> usize {
@@ -3078,23 +4695,41 @@ impl GameplayAudioBridge {
             self.music_pcm.len() >= 2 && music_gain > 0.0
         };
 
+        let block_samples = stereo_out.len() & !1;
         let voice_len = self.voice_pcm.len() & !1;
-        let voice_gain = if self.voice_gain.is_finite() {
+        let primary_voice_gain = if self.voice_gain.is_finite() {
             self.voice_gain.clamp(0.0, 2.0) * sfx_vol
         } else {
             0.0
         };
         // Muted speech advances without contributing any mixed frames or
         // ducking music. It must not hold subsequent lines behind a silent clip.
-        if voice_gain == 0.0 && self.has_voice() {
-            self.voice_cursor = self.voice_cursor.saturating_add(stereo_out.len() & !1);
+        if primary_voice_gain == 0.0 && self.has_primary_voice() {
+            self.voice_cursor = self.voice_cursor.saturating_add(block_samples);
             if self.voice_cursor >= voice_len {
-                self.clear_voice();
+                self.clear_primary_voice();
             } else if let Some(speech) = self.speech.as_ref() {
                 speech.advance_to(self.voice_cursor / 2);
             }
         }
-        let mut voice_active = voice_gain > 0.0 && self.has_voice();
+        let mut primary_voice_active = primary_voice_gain > 0.0 && self.has_primary_voice();
+
+        // Prune stopped spatial channels and advance muted ones so they expire cleanly.
+        self.prune_inactive_spatial_voices();
+        if sfx_vol == 0.0 && !self.spatial_voices.is_empty() {
+            for ch in &mut self.spatial_voices {
+                let ch_len = ch.pcm.len() & !1;
+                ch.cursor = ch.cursor.saturating_add(block_samples);
+                if ch.cursor >= ch_len {
+                    if let Some(speech) = ch.speech.take() {
+                        speech.finish();
+                    }
+                } else if let Some(speech) = ch.speech.as_ref() {
+                    speech.advance_to(ch.cursor / 2);
+                }
+            }
+            self.spatial_voices.retain(SpatialVoiceChannel::is_active);
+        }
 
         let listener_pos = self.spatial_sources.listener_pos;
         let listener_right = self.spatial_sources.listener_right;
@@ -3164,7 +4799,13 @@ impl GameplayAudioBridge {
         } else {
             (0.0, 0.0)
         };
-        let (voice_pan_l, voice_pan_r) = if let Some(pos) = self.spatial_sources.voice_pos {
+
+        let primary_voice_world_pos = self.voice_world_pos.or_else(|| {
+            self.voice_use_spatial_source_pos
+                .then_some(self.spatial_sources.voice_pos)
+                .flatten()
+        });
+        let (voice_pan_l, voice_pan_r) = if let Some(pos) = primary_voice_world_pos {
             stereo_pan_gains(
                 pos,
                 listener_pos,
@@ -3175,6 +4816,35 @@ impl GameplayAudioBridge {
         } else {
             (1.0, 1.0)
         };
+
+        let mut extra_voice_params: [(f32, f32, f32); MAX_SPATIAL_VOICE_CHANNELS] =
+            [(0.0, 0.0, 0.0); MAX_SPATIAL_VOICE_CHANNELS];
+        let mut extra_voices_active = false;
+        for (idx, ch) in self
+            .spatial_voices
+            .iter()
+            .take(MAX_SPATIAL_VOICE_CHANNELS)
+            .enumerate()
+        {
+            if ch.is_active() && sfx_vol > 0.0 {
+                let g = ch.gain * sfx_vol;
+                let (pl, pr) = if let Some(pos) = ch.world_pos {
+                    stereo_pan_gains(
+                        pos,
+                        listener_pos,
+                        listener_right,
+                        SPATIAL_VOICE_REF_M,
+                        SPATIAL_VOICE_MAX_M,
+                    )
+                } else {
+                    (1.0, 1.0)
+                };
+                extra_voice_params[idx] = (g, pl, pr);
+                if g > 0.0 {
+                    extra_voices_active = true;
+                }
+            }
+        }
 
         let traffic_active = traffic_gain_l > 1e-4 || traffic_gain_r > 1e-4;
         let tram_active = tram_gain_l > 1e-4 || tram_gain_r > 1e-4;
@@ -3191,7 +4861,30 @@ impl GameplayAudioBridge {
         }
         let mut spatial_active = traffic_active || tram_active || pursuer_active || boom_active;
 
-        if !music_active && !voice_active && !spatial_active {
+        let wind_gain = if sfx_vol > 0.0 {
+            self.driving_wind_gain
+        } else {
+            0.0
+        };
+        let decel_gain = if sfx_vol > 0.0 {
+            self.driving_decel_gain
+        } else {
+            0.0
+        };
+        let reverse_gain = if sfx_vol > 0.0 {
+            self.driving_reverse_gain
+        } else {
+            0.0
+        };
+        let reverse_pitch = f64::from(self.driving_reverse_pitch.clamp(0.5, 2.0));
+        let driving_layers_active = wind_gain > 1e-4 || decel_gain > 1e-4 || reverse_gain > 1e-4;
+
+        if !music_active
+            && !primary_voice_active
+            && !extra_voices_active
+            && !spatial_active
+            && !driving_layers_active
+        {
             self.streams.block.clear();
             return 0;
         }
@@ -3203,8 +4896,19 @@ impl GameplayAudioBridge {
         for frame in stereo_out.as_chunks_mut::<2>().0 {
             let mut mix_l = 0.0_f32;
             let mut mix_r = 0.0_f32;
-            let voiced = voice_active && (voice_pan_l > 1e-4 || voice_pan_r > 1e-4);
-            let duck = if voiced { VOICE_MUSIC_DUCK } else { 1.0 };
+            let primary_voiced = primary_voice_active && (voice_pan_l > 1e-4 || voice_pan_r > 1e-4);
+            let extra_voiced = extra_voices_active
+                && self
+                    .spatial_voices
+                    .iter()
+                    .enumerate()
+                    .take(MAX_SPATIAL_VOICE_CHANNELS)
+                    .any(|(i, ch)| {
+                        let (g, pl, pr) = extra_voice_params[i];
+                        ch.is_active() && g > 0.0 && (pl > 1e-4 || pr > 1e-4)
+                    });
+            let any_voiced = primary_voiced || extra_voiced;
+            let duck = if any_voiced { VOICE_MUSIC_DUCK } else { 1.0 };
             let mut background = [0.0_f32; 2];
 
             if scripted {
@@ -3234,20 +4938,52 @@ impl GameplayAudioBridge {
                 }
             }
 
-            if voice_active {
+            if primary_voice_active {
                 let vl = self.voice_pcm[self.voice_cursor];
                 let vr = self.voice_pcm[self.voice_cursor + 1];
                 if vl.is_finite() {
-                    mix_l += vl * voice_gain * voice_pan_l;
+                    mix_l += vl * primary_voice_gain * voice_pan_l;
                 }
                 if vr.is_finite() {
-                    mix_r += vr * voice_gain * voice_pan_r;
+                    mix_r += vr * primary_voice_gain * voice_pan_r;
                 }
                 self.voice_cursor += 2;
                 if self.voice_cursor + 1 >= voice_len {
-                    self.clear_voice();
-                    voice_active = false;
+                    self.clear_primary_voice();
+                    primary_voice_active = false;
                 }
+            }
+
+            if extra_voices_active {
+                let mut any_extra_left = false;
+                for (idx, ch) in self
+                    .spatial_voices
+                    .iter_mut()
+                    .take(MAX_SPATIAL_VOICE_CHANNELS)
+                    .enumerate()
+                {
+                    if !ch.is_active() {
+                        continue;
+                    }
+                    let (g, pl, pr) = extra_voice_params[idx];
+                    if g > 0.0 {
+                        let vl = ch.pcm[ch.cursor];
+                        let vr = ch.pcm[ch.cursor + 1];
+                        let contrib_l = if vl.is_finite() { vl * g * pl } else { 0.0 };
+                        let contrib_r = if vr.is_finite() { vr * g * pr } else { 0.0 };
+                        mix_l += contrib_l;
+                        mix_r += contrib_r;
+                        background[0] += contrib_l;
+                        background[1] += contrib_r;
+                    }
+                    ch.cursor += 2;
+                    if ch.is_active() {
+                        any_extra_left = true;
+                    } else if let Some(speech) = ch.speech.take() {
+                        speech.finish();
+                    }
+                }
+                extra_voices_active = any_extra_left;
             }
 
             if spatial_active {
@@ -3266,78 +5002,256 @@ impl GameplayAudioBridge {
                     phase.sin() as f32
                 };
 
-                // Subtle low-frequency traffic engine/tire rumble (58 Hz + 116 Hz).
+                // Nearby traffic engine: real `A0.dta` NPC engine loop WAV, or procedural fallback.
                 if traffic_active {
-                    let throb = 0.80 + 0.20 * sin_phase(4.5, 0.0);
-                    let sig_l = (0.65 * sin_phase(58.0, 0.0) + 0.35 * sin_phase(116.0, 0.0))
-                        * throb
-                        * 0.10
-                        * traffic_gain_l;
-                    let sig_r = (0.65 * sin_phase(58.0, 0.25) + 0.35 * sin_phase(116.0, 0.50))
-                        * throb
-                        * 0.10
-                        * traffic_gain_r;
-                    add_spatial(sig_l, sig_r);
-                }
-
-                // Metallic rhythmic streetcar/tram rail rumble (46 Hz base + 2.4 Hz rail-joint clack).
-                if tram_active {
-                    let rail_base = sin_phase(46.0, 0.0) * 0.55;
-                    let clack_pulse = (0.5 + 0.5 * sin_phase(2.4, 0.0)).powi(4);
-                    let metallic_l = (0.60 * sin_phase(185.0, 0.0) + 0.40 * sin_phase(310.0, 0.0))
-                        * (0.25 + 0.75 * clack_pulse);
-                    let metallic_r = (0.60 * sin_phase(185.0, 0.35)
-                        + 0.40 * sin_phase(310.0, 0.60))
-                        * (0.25 + 0.75 * clack_pulse);
-                    add_spatial(
-                        (rail_base + 0.45 * metallic_l) * 0.11 * tram_gain_l,
-                        (rail_base + 0.45 * metallic_r) * 0.11 * tram_gain_r,
-                    );
-                }
-
-                // Tense approaching pursuer engine growl (92 Hz + 184 Hz + 276 Hz with 9 Hz throb).
-                if pursuer_active {
-                    let growl_mod = 0.72 + 0.28 * sin_phase(9.0, 0.0);
-                    let growl_l = (0.55 * sin_phase(92.0, 0.0)
-                        + 0.30 * sin_phase(184.0, 0.0)
-                        + 0.15 * sin_phase(276.0, 0.0))
-                        * growl_mod
-                        * 0.13
-                        * pursuer_gain_l;
-                    let growl_r = (0.55 * sin_phase(92.0, 0.20)
-                        + 0.30 * sin_phase(184.0, 0.40)
-                        + 0.15 * sin_phase(276.0, 0.60))
-                        * growl_mod
-                        * 0.13
-                        * pursuer_gain_r;
-                    add_spatial(growl_l, growl_r);
-                }
-
-                // Procedural 3D explosion boom: decayed low-pass sub-rumble burst.
-                if boom_active {
-                    let bt = (self.explosion_boom_elapsed_samples as f32)
-                        / SPATIAL_AMBIENT_SAMPLE_RATE_HZ;
-                    let env = (-bt * 4.5).exp();
-                    let sub_l = (0.55 * sin_phase(38.0, 0.0)
-                        + 0.30 * sin_phase(64.0, 0.4)
-                        + 0.15 * sin_phase(98.0, 0.9))
-                        * env
-                        * 0.42;
-                    let sub_r = (0.55 * sin_phase(38.0, 0.15)
-                        + 0.30 * sin_phase(64.0, 0.55)
-                        + 0.15 * sin_phase(98.0, 1.05))
-                        * env
-                        * 0.42;
-                    add_spatial(sub_l * boom_gain_l, sub_r * boom_gain_r);
-                    self.explosion_boom_elapsed_samples =
-                        self.explosion_boom_elapsed_samples.saturating_add(1);
-                    self.explosion_boom_remaining_samples =
-                        self.explosion_boom_remaining_samples.saturating_sub(1);
-                    if self.explosion_boom_remaining_samples == 0 {
-                        boom_active = false;
-                        spatial_active = traffic_active || tram_active || pursuer_active;
+                    let traffic_len = self.ambient_wavs.traffic_loop_pcm.len() & !1;
+                    if traffic_len >= 2 {
+                        if self.ambient_wavs.traffic_cursor + 1 >= traffic_len {
+                            self.ambient_wavs.traffic_cursor = 0;
+                        }
+                        let sl =
+                            self.ambient_wavs.traffic_loop_pcm[self.ambient_wavs.traffic_cursor];
+                        let sr = self.ambient_wavs.traffic_loop_pcm
+                            [self.ambient_wavs.traffic_cursor + 1];
+                        self.ambient_wavs.traffic_cursor += 2;
+                        if self.ambient_wavs.traffic_cursor >= traffic_len {
+                            self.ambient_wavs.traffic_cursor = 0;
+                        }
+                        let mono = 0.5 * (sl + sr);
+                        add_spatial(mono * 0.28 * traffic_gain_l, mono * 0.28 * traffic_gain_r);
+                    } else {
+                        let throb = 0.80 + 0.20 * sin_phase(4.5, 0.0);
+                        let sig_l = (0.65 * sin_phase(58.0, 0.0) + 0.35 * sin_phase(116.0, 0.0))
+                            * throb
+                            * 0.10
+                            * traffic_gain_l;
+                        let sig_r = (0.65 * sin_phase(58.0, 0.25) + 0.35 * sin_phase(116.0, 0.50))
+                            * throb
+                            * 0.10
+                            * traffic_gain_r;
+                        add_spatial(sig_l, sig_r);
                     }
                 }
+
+                // Nearby streetcar/tram: real `A0.dta` tram roll + periodic bell WAVs, or procedural fallback.
+                if tram_active {
+                    let tram_len = self.ambient_wavs.tram_roll_pcm.len() & !1;
+                    if tram_len >= 2 {
+                        if self.ambient_wavs.tram_roll_cursor + 1 >= tram_len {
+                            self.ambient_wavs.tram_roll_cursor = 0;
+                        }
+                        let sl =
+                            self.ambient_wavs.tram_roll_pcm[self.ambient_wavs.tram_roll_cursor];
+                        let sr =
+                            self.ambient_wavs.tram_roll_pcm[self.ambient_wavs.tram_roll_cursor + 1];
+                        self.ambient_wavs.tram_roll_cursor += 2;
+                        if self.ambient_wavs.tram_roll_cursor >= tram_len {
+                            self.ambient_wavs.tram_roll_cursor = 0;
+                        }
+                        let mut mono = 0.5 * (sl + sr) * 0.30;
+
+                        let bell_len = self.ambient_wavs.tram_bell_pcm.len() & !1;
+                        if bell_len >= 2 {
+                            if !self.ambient_wavs.tram_bell_active {
+                                if self.ambient_wavs.tram_bell_cooldown_samples == 0
+                                    && tram_gain_l.max(tram_gain_r) > 0.35 * sfx_vol
+                                {
+                                    self.ambient_wavs.tram_bell_active = true;
+                                    self.ambient_wavs.tram_bell_cursor = 0;
+                                    self.ambient_wavs.tram_bell_cooldown_samples =
+                                        (SPATIAL_AMBIENT_SAMPLE_RATE_HZ as u32) * 5;
+                                } else {
+                                    self.ambient_wavs.tram_bell_cooldown_samples = self
+                                        .ambient_wavs
+                                        .tram_bell_cooldown_samples
+                                        .saturating_sub(1);
+                                }
+                            }
+                            if self.ambient_wavs.tram_bell_active {
+                                let bl = self.ambient_wavs.tram_bell_pcm
+                                    [self.ambient_wavs.tram_bell_cursor];
+                                let br = self.ambient_wavs.tram_bell_pcm
+                                    [self.ambient_wavs.tram_bell_cursor + 1];
+                                mono += 0.5 * (bl + br) * 0.22;
+                                self.ambient_wavs.tram_bell_cursor += 2;
+                                if self.ambient_wavs.tram_bell_cursor + 1 >= bell_len {
+                                    self.ambient_wavs.tram_bell_active = false;
+                                    self.ambient_wavs.tram_bell_cursor = 0;
+                                }
+                            }
+                        }
+                        add_spatial(mono * tram_gain_l, mono * tram_gain_r);
+                    } else {
+                        let rail_base = sin_phase(46.0, 0.0) * 0.55;
+                        let clack_pulse = (0.5 + 0.5 * sin_phase(2.4, 0.0)).powi(4);
+                        let metallic_l = (0.60 * sin_phase(185.0, 0.0)
+                            + 0.40 * sin_phase(310.0, 0.0))
+                            * (0.25 + 0.75 * clack_pulse);
+                        let metallic_r = (0.60 * sin_phase(185.0, 0.35)
+                            + 0.40 * sin_phase(310.0, 0.60))
+                            * (0.25 + 0.75 * clack_pulse);
+                        add_spatial(
+                            (rail_base + 0.45 * metallic_l) * 0.11 * tram_gain_l,
+                            (rail_base + 0.45 * metallic_r) * 0.11 * tram_gain_r,
+                        );
+                    }
+                }
+
+                // Approaching pursuer: real `A0.dta` police engine/siren WAV loops, or procedural fallback.
+                if pursuer_active {
+                    let eng_len = self.ambient_wavs.pursuer_engine_pcm.len() & !1;
+                    let sir_len = self.ambient_wavs.pursuer_siren_pcm.len() & !1;
+                    if eng_len >= 2 || sir_len >= 2 {
+                        let mut mono = 0.0_f32;
+                        if eng_len >= 2 {
+                            if self.ambient_wavs.pursuer_engine_cursor + 1 >= eng_len {
+                                self.ambient_wavs.pursuer_engine_cursor = 0;
+                            }
+                            let el = self.ambient_wavs.pursuer_engine_pcm
+                                [self.ambient_wavs.pursuer_engine_cursor];
+                            let er = self.ambient_wavs.pursuer_engine_pcm
+                                [self.ambient_wavs.pursuer_engine_cursor + 1];
+                            self.ambient_wavs.pursuer_engine_cursor += 2;
+                            if self.ambient_wavs.pursuer_engine_cursor >= eng_len {
+                                self.ambient_wavs.pursuer_engine_cursor = 0;
+                            }
+                            mono += 0.5 * (el + er) * 0.28;
+                        }
+                        if sir_len >= 2 {
+                            if self.ambient_wavs.pursuer_siren_cursor + 1 >= sir_len {
+                                self.ambient_wavs.pursuer_siren_cursor = 0;
+                            }
+                            let sl = self.ambient_wavs.pursuer_siren_pcm
+                                [self.ambient_wavs.pursuer_siren_cursor];
+                            let sr = self.ambient_wavs.pursuer_siren_pcm
+                                [self.ambient_wavs.pursuer_siren_cursor + 1];
+                            self.ambient_wavs.pursuer_siren_cursor += 2;
+                            if self.ambient_wavs.pursuer_siren_cursor >= sir_len {
+                                self.ambient_wavs.pursuer_siren_cursor = 0;
+                            }
+                            mono += 0.5 * (sl + sr) * 0.22;
+                        }
+                        add_spatial(mono * pursuer_gain_l, mono * pursuer_gain_r);
+                    } else {
+                        let growl_mod = 0.72 + 0.28 * sin_phase(9.0, 0.0);
+                        let growl_l = (0.55 * sin_phase(92.0, 0.0)
+                            + 0.30 * sin_phase(184.0, 0.0)
+                            + 0.15 * sin_phase(276.0, 0.0))
+                            * growl_mod
+                            * 0.13
+                            * pursuer_gain_l;
+                        let growl_r = (0.55 * sin_phase(92.0, 0.20)
+                            + 0.30 * sin_phase(184.0, 0.40)
+                            + 0.15 * sin_phase(276.0, 0.60))
+                            * growl_mod
+                            * 0.13
+                            * pursuer_gain_r;
+                        add_spatial(growl_l, growl_r);
+                    }
+                }
+
+                // 3D explosion blast: real `A0.dta` explosion WAV one-shot, or procedural fallback.
+                if boom_active {
+                    let expl_len = self.ambient_wavs.explosion_pcm.len() & !1;
+                    if expl_len >= 2 && self.ambient_wavs.explosion_cursor + 1 < expl_len {
+                        let el =
+                            self.ambient_wavs.explosion_pcm[self.ambient_wavs.explosion_cursor];
+                        let er =
+                            self.ambient_wavs.explosion_pcm[self.ambient_wavs.explosion_cursor + 1];
+                        let mono = 0.5 * (el + er) * 0.85;
+                        add_spatial(mono * boom_gain_l, mono * boom_gain_r);
+                        self.ambient_wavs.explosion_cursor += 2;
+                        self.explosion_boom_elapsed_samples =
+                            self.explosion_boom_elapsed_samples.saturating_add(1);
+                        self.explosion_boom_remaining_samples =
+                            self.explosion_boom_remaining_samples.saturating_sub(1);
+                        if self.explosion_boom_cursor_done(expl_len) {
+                            self.explosion_boom_remaining_samples = 0;
+                            boom_active = false;
+                            spatial_active = traffic_active || tram_active || pursuer_active;
+                        }
+                    } else {
+                        let bt = (self.explosion_boom_elapsed_samples as f32)
+                            / SPATIAL_AMBIENT_SAMPLE_RATE_HZ;
+                        let env = (-bt * 4.5).exp();
+                        let sub_l = (0.55 * sin_phase(38.0, 0.0)
+                            + 0.30 * sin_phase(64.0, 0.4)
+                            + 0.15 * sin_phase(98.0, 0.9))
+                            * env
+                            * 0.42;
+                        let sub_r = (0.55 * sin_phase(38.0, 0.15)
+                            + 0.30 * sin_phase(64.0, 0.55)
+                            + 0.15 * sin_phase(98.0, 1.05))
+                            * env
+                            * 0.42;
+                        add_spatial(sub_l * boom_gain_l, sub_r * boom_gain_r);
+                        self.explosion_boom_elapsed_samples =
+                            self.explosion_boom_elapsed_samples.saturating_add(1);
+                        self.explosion_boom_remaining_samples =
+                            self.explosion_boom_remaining_samples.saturating_sub(1);
+                        if self.explosion_boom_remaining_samples == 0 {
+                            boom_active = false;
+                            spatial_active = traffic_active || tram_active || pursuer_active;
+                        }
+                    }
+                }
+            }
+
+            // Subtle driving layers: speed-scaled wind/road rush, off-throttle decel,
+            // and reverse gear whine from real `A0.dta` WAV loops when driving.
+            if driving_layers_active {
+                let mut layer_l = 0.0_f32;
+                let mut layer_r = 0.0_f32;
+                if wind_gain > 1e-4 {
+                    let wind_len = self.vehicle_layers.wind_road_pcm.len() & !1;
+                    if wind_len >= 2 {
+                        if self.vehicle_layers.wind_road_cursor + 1 >= wind_len {
+                            self.vehicle_layers.wind_road_cursor = 0;
+                        }
+                        layer_l += self.vehicle_layers.wind_road_pcm
+                            [self.vehicle_layers.wind_road_cursor]
+                            * wind_gain;
+                        layer_r += self.vehicle_layers.wind_road_pcm
+                            [self.vehicle_layers.wind_road_cursor + 1]
+                            * wind_gain;
+                        self.vehicle_layers.wind_road_cursor += 2;
+                        if self.vehicle_layers.wind_road_cursor >= wind_len {
+                            self.vehicle_layers.wind_road_cursor = 0;
+                        }
+                    }
+                }
+                if decel_gain > 1e-4 {
+                    let decel_len = self.vehicle_layers.decel_pcm.len() & !1;
+                    if decel_len >= 2 {
+                        if self.vehicle_layers.decel_cursor + 1 >= decel_len {
+                            self.vehicle_layers.decel_cursor = 0;
+                        }
+                        layer_l += self.vehicle_layers.decel_pcm[self.vehicle_layers.decel_cursor]
+                            * decel_gain;
+                        layer_r += self.vehicle_layers.decel_pcm
+                            [self.vehicle_layers.decel_cursor + 1]
+                            * decel_gain;
+                        self.vehicle_layers.decel_cursor += 2;
+                        if self.vehicle_layers.decel_cursor >= decel_len {
+                            self.vehicle_layers.decel_cursor = 0;
+                        }
+                    }
+                }
+                if reverse_gain > 1e-4 {
+                    let rev_frames = self.vehicle_layers.reverse_pcm.len() / 2;
+                    if rev_frames >= 1 {
+                        let idx = (self.vehicle_layers.reverse_cursor as usize) % rev_frames;
+                        layer_l += self.vehicle_layers.reverse_pcm[idx * 2] * reverse_gain;
+                        layer_r += self.vehicle_layers.reverse_pcm[idx * 2 + 1] * reverse_gain;
+                        self.vehicle_layers.reverse_cursor = (self.vehicle_layers.reverse_cursor
+                            + reverse_pitch)
+                            % (rev_frames as f64);
+                    }
+                }
+                mix_l += layer_l;
+                mix_r += layer_r;
+                background[0] += layer_l;
+                background[1] += layer_r;
             }
 
             let base_l = if frame[0].is_finite() { frame[0] } else { 0.0 };
@@ -3350,7 +5264,7 @@ impl GameplayAudioBridge {
                     0.0
                 }
             };
-            if voiced {
+            if primary_voiced {
                 if let Some(mix) = voice.as_deref_mut() {
                     mix.without_voice
                         .push([output(base_l, background[0]), output(base_r, background[1])]);
@@ -3360,15 +5274,33 @@ impl GameplayAudioBridge {
             frame[1] = output(base_r, mix_r);
             mixed_frames += 1;
 
-            if !music_active && !voice_active && !spatial_active {
+            if !music_active
+                && !primary_voice_active
+                && !extra_voices_active
+                && !spatial_active
+                && !driving_layers_active
+            {
                 break;
             }
         }
+        for ch in &self.spatial_voices {
+            if ch.is_active() {
+                if let Some(speech) = ch.speech.as_ref() {
+                    speech.advance_to(ch.cursor / 2);
+                }
+            }
+        }
+        self.prune_inactive_spatial_voices();
         self.streams.block.clear();
         if let Some(speech) = self.speech.as_ref() {
             speech.advance_to(self.voice_cursor / 2);
         }
         mixed_frames
+    }
+
+    fn explosion_boom_cursor_done(&self, expl_len: usize) -> bool {
+        self.explosion_boom_remaining_samples == 0
+            || self.ambient_wavs.explosion_cursor + 1 >= expl_len
     }
 
     /// Queue a one-shot gunshot SFX (`sounds/colt_l.wav`) for the next audio sync.
@@ -3438,7 +5370,17 @@ impl GameplayAudioBridge {
         let Ok(asset_paths) = installation.asset_paths("sounds") else {
             return 0;
         };
-        let selected = select_authentic_gameplay_sound_paths_from_catalog(&asset_paths);
+        let mut selected = select_authentic_gameplay_sound_paths_from_catalog(&asset_paths);
+        if !self.player_vehicle_model.is_empty() {
+            let veh_bank =
+                resolve_vehicle_sound_bank_from_catalog(&self.player_vehicle_model, &asset_paths);
+            if veh_bank.idle.is_some() {
+                selected.engine = veh_bank.idle;
+            }
+            if veh_bank.brake_squeal.is_some() {
+                selected.skid = veh_bank.brake_squeal;
+            }
+        }
         let mut attached = 0usize;
         for (slot, maybe_path) in selected.iter_slots() {
             if self.has_slot(slot) {
@@ -3476,7 +5418,114 @@ impl GameplayAudioBridge {
                 }
             }
         }
+
+        // Attach per-surface footstep pools for non-concrete surfaces (and extra
+        // concrete variants) when dedicated surface WAVs exist in `A0.dta`.
+        let surface_paths = select_surface_footstep_paths_from_catalog(&asset_paths);
+        for surface in FootstepSurface::ALL {
+            if !self.surface_footstep_slots[surface.index()].is_empty() {
+                continue;
+            }
+            let candidates = surface_paths.raw_paths_for(surface);
+            if surface == FootstepSurface::AsphaltConcrete {
+                // Concrete primary already lives in `footstep_slot`; skip duplicating a single file.
+                if candidates.len() <= 1 {
+                    continue;
+                }
+                for path in candidates.iter().skip(1) {
+                    if let Ok(Some(bound)) =
+                        self.attach_owned_auxiliary_slot(audio, installation, path, false)
+                    {
+                        self.surface_footstep_slots[surface.index()].push(bound);
+                        attached += 1;
+                    }
+                }
+            } else {
+                for path in candidates {
+                    if let Ok(Some(bound)) =
+                        self.attach_owned_auxiliary_slot(audio, installation, path, false)
+                    {
+                        self.surface_footstep_slots[surface.index()].push(bound);
+                        attached += 1;
+                    }
+                }
+            }
+        }
+
+        // Attach optional tire puncture (`pneu_punc.wav`) and vehicle ignition (`*_on.wav`).
+        let veh_bank =
+            resolve_vehicle_sound_bank_from_catalog(&self.player_vehicle_model, &asset_paths);
+        if self.tire_puncture_slot.is_none() {
+            if let Some(path) = veh_bank.tire_puncture.as_deref() {
+                if let Ok(Some(bound)) =
+                    self.attach_owned_auxiliary_slot(audio, installation, path, true)
+                {
+                    self.tire_puncture_slot = Some(bound);
+                    attached += 1;
+                }
+            }
+        }
+        if self.ignition_slot.is_none() {
+            if let Some(path) = veh_bank.ignition.as_deref() {
+                if let Ok(Some(bound)) =
+                    self.attach_owned_auxiliary_slot(audio, installation, path, false)
+                {
+                    self.ignition_slot = Some(bound);
+                    attached += 1;
+                }
+            }
+        }
+
+        // Populate in-memory real `A0.dta` WAV caches for ambient loops/explosion
+        // and per-vehicle driving layers (wind/decel/reverse + dynamic engine swap).
+        let _ = self.load_ambient_wav_bank_from_catalog(installation, &asset_paths);
+        self.load_vehicle_layers_from_catalog(installation, &asset_paths);
+        self.pending_vehicle_bank_reload = false;
         attached
+    }
+
+    fn attach_owned_auxiliary_slot(
+        &mut self,
+        audio: &RuntimeAudio,
+        installation: &lhr_assets::Installation,
+        sound_path: &str,
+        looping: bool,
+    ) -> Result<Option<BoundSoundSlot>, String> {
+        let handle = self.allocate_bridge_handle(audio)?;
+        audio
+            .create_sound_at(handle)
+            .map_err(|error| format!("bridge create_sound_at({handle:#x}): {error}"))?;
+        let id = audio
+            .sound_id_from_handle(handle)
+            .map_err(|error| format!("bridge sound_id({handle:#x}): {error}"))?;
+        let open_result = audio.open_original_sound(handle, sound_path, 0, installation);
+        let opened = match open_result {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(error) => {
+                let _ = audio.release_sound(&id);
+                return Err(format!("bridge open_original_sound({sound_path}): {error}"));
+            }
+        };
+        if !opened {
+            let _ = audio.release_sound(&id);
+            return Ok(None);
+        }
+        let config_res = audio
+            .set_sound_kind(&id, SoundKind::Point)
+            .and_then(|()| audio.set_sound_range(&id, [4.0, 60.0, 0.3, 0.2]))
+            .and_then(|()| audio.set_sound_looping(&id, looping))
+            .and_then(|()| audio.set_sound_volume(&id, 0.0));
+        if let Err(error) = config_res {
+            let _ = audio.release_sound(&id);
+            return Err(format!("bridge configure sound({sound_path}): {error}"));
+        }
+        self.owned_sounds.push(id.clone());
+        Ok(Some(BoundSoundSlot {
+            id,
+            handle,
+            owned: true,
+        }))
     }
 
     fn attach_owned_weapon_gunshot_from_installation(
@@ -3889,6 +5938,49 @@ impl GameplayAudioBridge {
 
         self.last_in_car = input.in_car;
         self.last_gear = input.car_gear;
+
+        // 4b. Subtle driving layers: speed-scaled wind/road rush, off-throttle
+        //     deceleration, reverse gear whine, punctured tire roll, ignition.
+        let pitch_scale = self.player_vehicle_sound_class.pitch_scale();
+        if (pitch_scale - 1.0).abs() > 1e-4 {
+            self.engine_pitch = (self.engine_rpm_pitch * pitch_scale).clamp(0.55, 2.25);
+        }
+        let target_wind = if input.in_car && car_speed_abs > 5.0 {
+            let norm = ((speed_kmh - 18.0) / 110.0).clamp(0.0, 1.0);
+            (norm * norm * 0.22 * master).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let target_decel = if engine_wanted && car_speed_abs > 3.5 && load < 0.20 {
+            let off_thr = ((0.20 - load) / 0.20).clamp(0.0, 1.0);
+            let spd = (car_speed_abs / 22.0).clamp(0.0, 1.0);
+            (off_thr * spd * 0.26 * master).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let target_reverse = if engine_wanted && input.car_gear < 0 && car_speed_abs > 0.4 {
+            ((car_speed_abs / 6.0).clamp(0.0, 1.0) * 0.28 * master).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if dt > 0.0 {
+            self.driving_wind_gain = move_toward(self.driving_wind_gain, target_wind, 3.0 * dt);
+            self.driving_decel_gain = move_toward(self.driving_decel_gain, target_decel, 4.5 * dt);
+            self.driving_reverse_gain =
+                move_toward(self.driving_reverse_gain, target_reverse, 6.0 * dt);
+        } else {
+            self.driving_wind_gain = target_wind;
+            self.driving_decel_gain = target_decel;
+            self.driving_reverse_gain = target_reverse;
+        }
+        self.driving_reverse_pitch =
+            (0.75 + (car_speed_abs / 10.0).clamp(0.0, 1.0) * 0.85).clamp(0.70, 1.75);
+        self.driving_puncture_gain = if input.in_car && self.tire_punctured && car_speed_abs > 1.5 {
+            ((car_speed_abs / 16.0).clamp(0.2, 1.0) * 0.55 * master).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.ignition_triggered_this_frame = std::mem::take(&mut self.pending_ignition);
 
         // 5. Rhythmic on-foot footsteps synchronized to walking distance/phase.
         let foot_speed = if !input.in_car && input.on_foot_speed_mps.is_finite() {
@@ -4316,9 +6408,11 @@ pub fn sync_gameplay_audio(
     audio
         .set_listener(listener_pos, listener_right, listener_sector)
         .map_err(|error| format!("sync_gameplay_audio set_listener: {error}"))?;
+    let _ = audio.set_listener_velocity(report.player_velocity);
     bridge.listener_set = true;
 
     discover_existing_session_sounds(audio, bridge);
+    bridge.apply_pending_vehicle_bank_swap(audio);
 
     let engine_synced = sync_continuous_slot(
         audio,
@@ -4355,12 +6449,75 @@ pub fn sync_gameplay_audio(
         None,
         report.player_pos,
     );
-    let footstep_synced = sync_oneshot_slot(
+    let footstep_synced = {
+        let surface_idx = bridge.footstep_surface.index();
+        let variant_count = bridge.surface_footstep_slots[surface_idx].len();
+        if surface_idx != FootstepSurface::AsphaltConcrete.index() && variant_count > 0 {
+            let pick = (bridge.footstep_count as usize) % variant_count;
+            let mut chosen = Some(bridge.surface_footstep_slots[surface_idx][pick].clone());
+            sync_oneshot_slot(
+                audio,
+                &mut chosen,
+                cues.footstep_triggered,
+                cues.footstep_gain,
+                Some(cues.footstep_pitch),
+                report.player_pos,
+            )
+        } else if surface_idx == FootstepSurface::AsphaltConcrete.index() && variant_count > 0 {
+            let total_variants = variant_count + usize::from(bridge.footstep_slot.is_some());
+            let pick = (bridge.footstep_count as usize) % total_variants.max(1);
+            if pick == 0 && bridge.footstep_slot.is_some() {
+                sync_oneshot_slot(
+                    audio,
+                    &mut bridge.footstep_slot,
+                    cues.footstep_triggered,
+                    cues.footstep_gain,
+                    Some(cues.footstep_pitch),
+                    report.player_pos,
+                )
+            } else {
+                let extra_idx = pick.saturating_sub(usize::from(bridge.footstep_slot.is_some()))
+                    % variant_count;
+                let mut chosen =
+                    Some(bridge.surface_footstep_slots[surface_idx][extra_idx].clone());
+                sync_oneshot_slot(
+                    audio,
+                    &mut chosen,
+                    cues.footstep_triggered,
+                    cues.footstep_gain,
+                    Some(cues.footstep_pitch),
+                    report.player_pos,
+                )
+            }
+        } else {
+            // Safe fallback to concrete `footstep_slot` when a surface pool is absent.
+            sync_oneshot_slot(
+                audio,
+                &mut bridge.footstep_slot,
+                cues.footstep_triggered,
+                cues.footstep_gain,
+                Some(cues.footstep_pitch),
+                report.player_pos,
+            )
+        }
+    };
+    let puncture_pitch =
+        (0.75 + (report.car_speed_mps.abs() / 25.0).clamp(0.0, 1.0) * 0.60).clamp(0.75, 1.45);
+    let _ = sync_continuous_slot(
         audio,
-        &mut bridge.footstep_slot,
-        cues.footstep_triggered,
-        cues.footstep_gain,
-        Some(cues.footstep_pitch),
+        &mut bridge.tire_puncture_slot,
+        bridge.driving_puncture_gain > 0.01,
+        bridge.driving_puncture_gain,
+        Some(puncture_pitch),
+        report.player_pos,
+        report.player_velocity,
+    );
+    let _ = sync_oneshot_slot(
+        audio,
+        &mut bridge.ignition_slot,
+        bridge.ignition_triggered_this_frame,
+        clamp01(report.master_volume) * clamp01(bridge.sfx_volume) * 0.85,
+        None,
         report.player_pos,
     );
     let gunshot_pos = bridge
@@ -4496,6 +6653,8 @@ pub fn release_gameplay_audio_bridge(
         &mut bridge.vehicle_explosion_slot,
         &mut bridge.reload_slot,
         &mut bridge.car_crash_slot,
+        &mut bridge.tire_puncture_slot,
+        &mut bridge.ignition_slot,
     ] {
         if let Some(bound) = slot_opt.take() {
             if !bound.owned && audio.owns(bound.handle) {
@@ -4505,6 +6664,13 @@ pub fn release_gameplay_audio_bridge(
     }
     for slot_opt in &mut bridge.weapon_gunshot_slots {
         if let Some(bound) = slot_opt.take() {
+            if !bound.owned && audio.owns(bound.handle) {
+                let _ = audio.set_sound_playback(&bound.id, false, true);
+            }
+        }
+    }
+    for surface_slots in &mut bridge.surface_footstep_slots {
+        for bound in surface_slots.drain(..) {
             if !bound.owned && audio.owns(bound.handle) {
                 let _ = audio.set_sound_playback(&bound.id, false, true);
             }
@@ -6740,5 +8906,407 @@ pub(crate) mod tests {
             refueled_out.speed_mps
         );
         assert!(refueled_out.rpm >= params.idle_rpm);
+    }
+
+    #[test]
+    fn vehicle_sound_bank_resolution_dynamic_switch_and_driving_layers_are_leak_free() {
+        assert_eq!(
+            VehicleSoundClass::from_model_name("fordt_for.4ds"),
+            VehicleSoundClass::BoltModelT
+        );
+        assert_eq!(
+            VehicleSoundClass::from_model_name("bolt_ace"),
+            VehicleSoundClass::BoltModelT
+        );
+        assert_eq!(
+            VehicleSoundClass::from_model_name("taxi"),
+            VehicleSoundClass::SchubertSix
+        );
+        assert_eq!(
+            VehicleSoundClass::from_model_name("schubert_six"),
+            VehicleSoundClass::SchubertSix
+        );
+        assert_eq!(
+            VehicleSoundClass::from_model_name("lassiter_v16"),
+            VehicleSoundClass::LassiterV16
+        );
+        assert_eq!(
+            VehicleSoundClass::from_model_name("thor_810"),
+            VehicleSoundClass::Thor810
+        );
+        assert_eq!(
+            VehicleSoundClass::from_model_name("silver_fletcher"),
+            VehicleSoundClass::SilverFletcher
+        );
+        assert_eq!(
+            VehicleSoundClass::from_model_name("celeste_marque"),
+            VehicleSoundClass::CelesteMarque
+        );
+        assert_eq!(
+            VehicleSoundClass::from_model_name("brubaker"),
+            VehicleSoundClass::RaceCar
+        );
+        assert_eq!(
+            VehicleSoundClass::from_model_name("trautenberg"),
+            VehicleSoundClass::RaceCar
+        );
+        assert_eq!(
+            VehicleSoundClass::from_model_name("car00"),
+            VehicleSoundClass::RaceCar
+        );
+        assert_eq!(
+            VehicleSoundClass::from_model_name("boltc"),
+            VehicleSoundClass::Truck
+        );
+        assert_eq!(
+            VehicleSoundClass::from_model_name("truck"),
+            VehicleSoundClass::Truck
+        );
+        assert_eq!(
+            VehicleSoundClass::from_model_name("bus"),
+            VehicleSoundClass::Bus
+        );
+        assert_eq!(
+            VehicleSoundClass::from_model_name("police"),
+            VehicleSoundClass::Police
+        );
+
+        let catalog: Vec<String> = [
+            "sounds/fordt_0.wav",
+            "sounds/fordt_x.wav",
+            "sounds/fordt_on.wav",
+            "sounds/cad_0.wav",
+            "sounds/cad_2.wav",
+            "sounds/cad_x.wav",
+            "sounds/cad_on.wav",
+            "sounds/truck_0.wav",
+            "sounds/truck_r.wav",
+            "sounds/revers1.wav",
+            "sounds/air1.1.wav",
+            "sounds/pneu.wav",
+            "sounds/pneu_race.wav",
+            "sounds/pneu_punc.wav",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let lassiter = resolve_vehicle_sound_bank_from_catalog("lassiter_v16", &catalog);
+        assert_eq!(lassiter.class, VehicleSoundClass::LassiterV16);
+        assert_eq!(lassiter.idle.as_deref(), Some("sounds/cad_0.wav"));
+        assert_eq!(lassiter.accel.as_deref(), Some("sounds/cad_2.wav"));
+        assert_eq!(lassiter.decel.as_deref(), Some("sounds/cad_x.wav"));
+        assert_eq!(lassiter.reverse.as_deref(), Some("sounds/revers1.wav"));
+        assert_eq!(lassiter.wind_road.as_deref(), Some("sounds/air1.1.wav"));
+        assert_eq!(
+            lassiter.tire_puncture.as_deref(),
+            Some("sounds/pneu_punc.wav")
+        );
+        assert_eq!(lassiter.ignition.as_deref(), Some("sounds/cad_on.wav"));
+
+        let truck = resolve_vehicle_sound_bank_from_catalog("boltc", &catalog);
+        assert_eq!(truck.idle.as_deref(), Some("sounds/truck_0.wav"));
+        assert_eq!(truck.reverse.as_deref(), Some("sounds/truck_r.wav"));
+
+        // Missing model-specific WAV falls back safely to `fordt_0.wav`.
+        let fallback = resolve_vehicle_sound_bank_from_catalog("celeste_marque", &catalog);
+        assert_eq!(fallback.class, VehicleSoundClass::CelesteMarque);
+        assert_eq!(fallback.idle.as_deref(), Some("sounds/fordt_0.wav"));
+
+        // Dynamic `set_player_vehicle_model` swaps active `RuntimeAudio` engine WAV cleanly with 0 leaks.
+        let fixture = TempAudioFixture::new("per-vehicle-bank");
+        fixture.write("Sounds/fordt_0.wav", &make_sine_wav(22_050, 90.0, 120));
+        fixture.write("Sounds/cad_0.wav", &make_sine_wav(22_050, 130.0, 120));
+        fixture.write("Sounds/cad_x.wav", &make_sine_wav(22_050, 75.0, 120));
+        fixture.write("Sounds/revers1.wav", &make_sine_wav(22_050, 520.0, 120));
+        fixture.write("Sounds/air1.1.wav", &make_sine_wav(22_050, 310.0, 120));
+        fixture.write("Sounds/pneu_punc.wav", &make_sine_wav(22_050, 60.0, 120));
+
+        let installation = lhr_assets::Installation::open(&fixture.0).unwrap();
+        let mut session = MissionLoadSession::new(
+            lhr_assets::Installation::open(&fixture.0).unwrap(),
+            Pc24PrecisionState::default(),
+        )
+        .unwrap();
+        let mut bridge = GameplayAudioBridge::default();
+        bridge.set_volume_levels(0.0, 1.0);
+        assert!(
+            bridge.attach_authentic_sounds_from_installation(session.audio(), &installation) >= 2
+        );
+        let initial_owned = bridge.owned_sound_count();
+        let initial_handle = bridge.engine_slot.as_ref().unwrap().handle;
+        assert_eq!(
+            session
+                .audio()
+                .sound(initial_handle)
+                .unwrap()
+                .source
+                .unwrap()
+                .name,
+            "sounds/fordt_0.wav"
+        );
+
+        bridge.set_player_vehicle_model("lassiter_v16");
+        assert_eq!(
+            bridge.player_vehicle_sound_class(),
+            VehicleSoundClass::LassiterV16
+        );
+        let _ = sync_gameplay_audio(
+            &mut session,
+            &mut bridge,
+            &AudioCueInput {
+                dt_s: 0.1,
+                in_car: true,
+                engine_running: true,
+                car_speed_mps: 20.0,
+                car_gear: -1,
+                engine_load: 0.05,
+                ..AudioCueInput::default()
+            },
+        )
+        .unwrap();
+        // Swapped to Lassiter V16 (`cad_0.wav`) without leaking any owned sound handle!
+        assert_eq!(bridge.owned_sound_count(), initial_owned);
+        let swapped_handle = bridge.engine_slot.as_ref().unwrap().handle;
+        assert_eq!(
+            session
+                .audio()
+                .sound(swapped_handle)
+                .unwrap()
+                .source
+                .unwrap()
+                .name,
+            "sounds/cad_0.wav"
+        );
+        // Wind/road, off-throttle decel, and reverse whine driving layers all mix cleanly.
+        assert!(bridge.driving_wind_gain() > 0.0);
+        assert!(bridge.driving_decel_gain() > 0.0);
+        assert!(bridge.driving_reverse_gain() > 0.0);
+        let mut driving_pcm = vec![0.0_f32; 512];
+        assert_eq!(bridge.mix_music_into(&mut driving_pcm), 256);
+        assert!(driving_pcm.iter().map(|s| s * s).sum::<f32>() > 1e-4);
+
+        release_gameplay_audio_bridge(&mut session, &mut bridge).unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+        session.discard_terminal().unwrap();
+    }
+
+    #[test]
+    fn footstep_surface_material_mapping_and_surface_wav_pools_work_with_fallback() {
+        assert_eq!(FootstepSurface::default(), FootstepSurface::AsphaltConcrete);
+        assert_eq!(
+            FootstepSurface::from_material_name("asphalt_road"),
+            FootstepSurface::AsphaltConcrete
+        );
+        assert_eq!(
+            FootstepSurface::from_material_name("beton_chodnik"),
+            FootstepSurface::AsphaltConcrete
+        );
+        assert_eq!(
+            FootstepSurface::from_material_name("grass_park"),
+            FootstepSurface::GrassDirt
+        );
+        assert_eq!(
+            FootstepSurface::from_material_name("hlina_cesta"),
+            FootstepSurface::GrassDirt
+        );
+        assert_eq!(
+            FootstepSurface::from_material_name("trava01"),
+            FootstepSurface::GrassDirt
+        );
+        assert_eq!(
+            FootstepSurface::from_material_name("wood_plank"),
+            FootstepSurface::Wood
+        );
+        assert_eq!(
+            FootstepSurface::from_material_name("drevo_molo"),
+            FootstepSurface::Wood
+        );
+        assert_eq!(
+            FootstepSurface::from_material_name("metal_grate"),
+            FootstepSurface::Metal
+        );
+        assert_eq!(
+            FootstepSurface::from_material_name("plech_strecha"),
+            FootstepSurface::Metal
+        );
+        assert_eq!(
+            FootstepSurface::from_material_name("iron_bridge"),
+            FootstepSurface::Metal
+        );
+        assert_eq!(
+            FootstepSurface::from_material_name("water_puddle"),
+            FootstepSurface::Water
+        );
+        assert_eq!(
+            FootstepSurface::from_material_name("voda_reka"),
+            FootstepSurface::Water
+        );
+        assert_eq!(
+            FootstepSurface::from_material_name("unknown_xyz"),
+            FootstepSurface::AsphaltConcrete
+        );
+
+        let fixture = TempAudioFixture::new("surface-footsteps");
+        fixture.write("Sounds/c_conc1_1.wav", &make_sine_wav(22_050, 200.0, 80));
+        fixture.write("Sounds/c_grass1.wav", &make_sine_wav(22_050, 260.0, 80));
+        fixture.write("Sounds/c_wood1_1.wav", &make_sine_wav(22_050, 320.0, 80));
+        fixture.write("Sounds/c_metal1_1.wav", &make_sine_wav(22_050, 540.0, 80));
+        fixture.write("Sounds/c_voda1.wav", &make_sine_wav(22_050, 410.0, 80));
+
+        let installation = lhr_assets::Installation::open(&fixture.0).unwrap();
+        let mut session = MissionLoadSession::new(
+            lhr_assets::Installation::open(&fixture.0).unwrap(),
+            Pc24PrecisionState::default(),
+        )
+        .unwrap();
+        let mut bridge = GameplayAudioBridge::default();
+        assert_eq!(
+            bridge.attach_authentic_sounds_from_installation(session.audio(), &installation),
+            5
+        );
+        for surface in FootstepSurface::ALL {
+            assert!(
+                bridge.has_footstep_surface_slot(surface),
+                "missing {surface:?}"
+            );
+            bridge.set_footstep_surface(surface);
+            assert_eq!(bridge.footstep_surface(), surface);
+            let mut triggered = false;
+            for _ in 0..20 {
+                let rep = sync_gameplay_audio(
+                    &mut session,
+                    &mut bridge,
+                    &AudioCueInput {
+                        dt_s: 0.05,
+                        in_car: false,
+                        on_foot_speed_mps: 3.0,
+                        ..AudioCueInput::default()
+                    },
+                )
+                .unwrap();
+                if rep.footstep_synced {
+                    triggered = true;
+                    break;
+                }
+            }
+            assert!(triggered, "footstep failed to sync for {surface:?}");
+        }
+
+        release_gameplay_audio_bridge(&mut session, &mut bridge).unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+        session.discard_terminal().unwrap();
+    }
+
+    #[test]
+    fn ambient_wav_bank_replaces_procedural_synth_when_archive_wavs_exist() {
+        let fixture = TempAudioFixture::new("ambient-wavs");
+        // Distinct DC-biased / high-amplitude waveforms so we can verify real WAV playback.
+        fixture.write(
+            "Sounds/forda_npc.wav",
+            &make_pcm16_wav(44_100, &[20_000; 256]),
+        );
+        fixture.write("Sounds/tram1.wav", &make_pcm16_wav(44_100, &[-20_000; 256]));
+        fixture.write("Sounds/m_bell1.wav", &make_sine_wav(44_100, 880.0, 60));
+        fixture.write(
+            "Sounds/fordv8_npc.wav",
+            &make_pcm16_wav(44_100, &[18_000; 256]),
+        );
+        fixture.write("Sounds/sirene1.wav", &make_sine_wav(44_100, 740.0, 60));
+        fixture.write("Sounds/expl1.wav", &make_pcm16_wav(44_100, &[24_000; 128]));
+
+        let installation = lhr_assets::Installation::open(&fixture.0).unwrap();
+        let mut bridge = GameplayAudioBridge::default();
+        bridge.set_volume_levels(0.0, 1.0);
+        assert_eq!(
+            bridge.load_ambient_wav_bank_from_installation(&installation),
+            6
+        );
+        assert!(bridge.has_ambient_wav_traffic());
+        assert!(bridge.has_ambient_wav_tram());
+        assert!(bridge.has_ambient_wav_pursuer());
+        assert!(bridge.has_ambient_wav_explosion());
+
+        // Real traffic WAV is positive DC; verify hard-left panning uses it.
+        bridge.set_spatial_sources(SpatialAudioSources {
+            listener_pos: [0.0; 3],
+            listener_right: [1.0, 0.0, 0.0],
+            nearest_traffic_pos: Some([-4.0, 0.0, 0.0]),
+            ..SpatialAudioSources::default()
+        });
+        let mut out = vec![0.0_f32; 64];
+        assert_eq!(bridge.mix_music_into(&mut out), 32);
+        assert!(
+            out[0] > 0.15 && out[1] == 0.0,
+            "expected real positive traffic WAV on L, got {:?}",
+            &out[..4]
+        );
+
+        // Real explosion WAV plays one-shot and expires cleanly after its exact length.
+        let mut expl_bridge = GameplayAudioBridge::default();
+        expl_bridge.set_volume_levels(0.0, 1.0);
+        expl_bridge.load_ambient_wav_bank_from_installation(&installation);
+        expl_bridge.trigger_explosion_boom(None);
+        let mut expl_out = vec![0.0_f32; 300];
+        let mixed = expl_bridge.mix_music_into(&mut expl_out);
+        assert_eq!(mixed, 128);
+        assert!(
+            expl_out[0] > 0.4,
+            "expected real explosion WAV blast, got {}",
+            expl_out[0]
+        );
+    }
+
+    #[test]
+    fn four_channel_spatial_voice_pool_pans_concurrencies_ducks_music_and_caps_at_four() {
+        let mut bridge = GameplayAudioBridge::default();
+        bridge.set_volume_levels(1.0, 1.0);
+        bridge.set_listener_pose([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        bridge.set_music_pcm(vec![0.4, 0.4], 1.0);
+
+        // Queue 2 concurrent spatial voices: hard-left (-3, 0, 0) + hard-right (+3, 0, 0)
+        // plus a centered narration voice (`None`) and a distant front voice (0, 0, 12).
+        bridge.play_spatial_voice(vec![0.3, 0.3, 0.3, 0.3], Some([-3.0, 0.0, 0.0]));
+        bridge.play_spatial_voice(vec![0.2, 0.2, 0.2, 0.2], Some([3.0, 0.0, 0.0]));
+        bridge.play_spatial_voice(vec![0.1, 0.1], None);
+        bridge.play_spatial_voice(vec![0.2, 0.2, 0.2, 0.2], Some([0.0, 0.0, 12.0]));
+        assert_eq!(bridge.active_voice_count(), MAX_SPATIAL_VOICE_CHANNELS);
+        assert!(bridge.has_voice());
+
+        // Adding a 5th voice evicts the oldest so pool stays capped at 4.
+        let mut cap_bridge = bridge.clone();
+        cap_bridge.play_spatial_voice(vec![0.05, 0.05], None);
+        assert_eq!(cap_bridge.active_voice_count(), MAX_SPATIAL_VOICE_CHANNELS);
+
+        // Mix 3 stereo frames on `bridge`:
+        // Frame 0: all 4 voices active + music ducked to 0.45 (0.18).
+        //   Left voice (0.3 * SQRT_2) goes only to L; Right voice (0.2 * SQRT_2) goes only to R -> L > R!
+        // Frame 1: centered narration finished, left/right/front still active -> still ducked!
+        // Frame 2: all voices finished -> music returns unducked (0.4, 0.4)!
+        let mut out = vec![0.0_f32; 6];
+        assert_eq!(bridge.mix_music_into(&mut out), 3);
+        assert!(!bridge.has_voice());
+        assert_eq!(bridge.active_voice_count(), 0);
+        assert!(
+            out[0] > out[1] + 0.10,
+            "stronger left voice should exceed right voice on frame 0: L={}, R={}",
+            out[0],
+            out[1]
+        );
+        assert!(
+            out[2] > out[3] + 0.10,
+            "left voice should still exceed right voice on frame 1: L={}, R={}",
+            out[2],
+            out[3]
+        );
+        // Unducked music on frame 2 once all 4 spatial voices complete.
+        assert!((out[4] - 0.4).abs() < 1e-5, "got {}", out[4]);
+        assert!((out[5] - 0.4).abs() < 1e-5, "got {}", out[5]);
     }
 }

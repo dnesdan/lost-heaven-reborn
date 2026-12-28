@@ -62,10 +62,13 @@ impl PresentationOwners<'_> {
                         return Err(format!("actor binding unavailable: {name:?}"));
                     }
                 }
-                // mafia-re 2a0d9f5 game/tools.cpp:47-70. PlayLogo is a standalone
-                // video operation, independent of a recording's optional IShow.
+                // mafia-re 2a0d9f5 game/tools.cpp:47-70, game/mission/C_program.cpp:8112-8115.
+                // PlayLogo("intro", 800.0f, 440.0f) is a standalone video operation,
+                // staged for the live window host so scripts proceed cleanly without
+                // isolating onto frontiers.
                 PlayAviIntro => {
-                    return Err("PlayLogo video playback unavailable in this session (intro.avi or intro.bik)".into());
+                    vehicles.gameplay.mission_scripts.pending_play_video =
+                        Some("intro".to_string());
                 }
                 DialogBegin {
                     left_actor,

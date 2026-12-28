@@ -83,6 +83,7 @@ struct Options {
     probe_render_capture: Option<PathBuf>,
     probe_post_init_capture: Option<PathBuf>,
     play_mission: bool,
+    play_intro_logos: bool,
     play_video: Option<String>,
     play_video_capture: Option<PathBuf>,
     gameplay_capture: Option<PathBuf>,
@@ -151,6 +152,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
         probe_render_capture: None,
         probe_post_init_capture: None,
         play_mission: false,
+        play_intro_logos: false,
         play_video: None,
         play_video_capture: None,
         gameplay_capture: None,
@@ -206,6 +208,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
             "--probe-render-capture" => result.probe_render_capture = Some(args.next().ok_or("Missing probe GPU capture output")?.into()),
             "--probe-post-init-capture" => result.probe_post_init_capture = Some(args.next().ok_or("Missing post-Init GPU capture output")?.into()),
             "--play-mission" => result.play_mission = true,
+            "--play-intro-logos" => result.play_intro_logos = true,
             "--play-video" => {
                 let target = args.next().ok_or("Missing video name or path")?;
                 if target.trim().is_empty() {
@@ -309,6 +312,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
                 "--freeride-start-probe --root DIRECTORY [--probe-model-dir DIRECTORY ...] [--freeride-selection CAR,FLAGS,LOCATION,TRAFFIC,PEDESTRIANS,POLICE] [--probe-render-capture PNG | --probe-window-pc24-layout SCALE_X,SCALE_Y,LEFT_MARGIN] diagnoses original Freeride startup. Optional selection is explicit StoreA/StoreB input, not menu execution. Capture draws only the reached Init Scene frame. Window mode explicitly supplies diagnostic layout and PC24 nearest precision for Open/Init loading frames on one swapchain; it is not playable. No implicit selection or filename fallback. ",
                 "--play-mission --root DIRECTORY [--mission NAME] [--freeride-selection CAR,FLAGS,LOCATION,TRAFFIC,PEDESTRIANS,POLICE] [--linear] opens the live interactive DX12 gameplay window (WASD move/drive, Shift sprint, Space handbrake, E enter/exit car, arrows orbit camera, C cycle camera, F12 screenshot with HUD, Esc exit). ",
                 "--play-video NAME_OR_PATH [--root DIRECTORY] [--play-video-capture PNG] [--linear] resolves a video via PlayLogo rules (.avi -> .bik -> .mp4), decodes it, and either writes a letterboxed 1280x720 PNG capture or plays it interactively in a DX12 window (Esc/Space/Enter/click skips). ",
+                "--play-intro-logos (with --root menu mode) plays startup logos (logo1, logo3, logo2) fullscreen inside the DX12 window before entering the Czech Main Menu (Esc/Space/Enter/click skips; missing files skip straight to the menu). ",
                 "--gameplay-capture PNG --root DIRECTORY [--mission NAME] [--freeride-selection ...] [--gameplay-script idle|walk-forward|drive-forward|drive-turn-right|board-and-drive] [--gameplay-ticks N] [--gameplay-sequence-dir DIR [--gameplay-sequence-stride N]] [--gameplay-audio-out WAV] [--linear] runs scripted 16 ms ticks, captures a DX12 frame (plus optional strided sequence frames and 44.1 kHz soundtrack WAV) with HUD, and verifies zero leaks on disposal. ",
                 "--audio-capture WAV records the actual mixed driving audio and requires --car-driving. ",
                 "--car-driving requires --root and --model and opens the original MISE01 driving world. W accelerates, S brakes, A/D steer, Space applies the handbrake; R reloads and Escape exits. The chase camera is a host view. ",
@@ -596,6 +600,21 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
     }
     if result.capture.is_some() && !result.headless && result.frames == 0 {
         return Err("Window capture requires a bounded --frames count".into());
+    }
+    if result.play_intro_logos
+        && (result.root.is_none()
+            || result.headless
+            || result.synthetic
+            || result.model.is_some()
+            || result.mission.is_some()
+            || result.lab
+            || result.car_inspection
+            || result.car_driving)
+    {
+        return Err(
+            "--play-intro-logos requires interactive menu mode (--root DIRECTORY without --headless/--synthetic/--model/--mission/--lab/--car-*)"
+                .into(),
+        );
     }
     Ok(result)
 }
@@ -2998,6 +3017,7 @@ impl MenuGameplayLaunch {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum MenuShellPhase {
     MainMenu,
+    PlayingFmv { video: String },
     Credits,
     ProfileSelect,
     LiveGameplay { mission: String },
@@ -3012,6 +3032,8 @@ enum MenuShellInput {
     ClickOptionsButton,
     ClickCreditsButton,
     ClickProfileButton,
+    #[allow(dead_code)]
+    FmvMouseClick,
     ShortcutKey(KeyCode),
     GameplayEscape,
 }
@@ -3101,6 +3123,13 @@ fn resolve_menu_shell_transition(
             MenuShellTransition::ExitApp
         }
         (
+            MenuShellPhase::PlayingFmv { .. },
+            MenuShellInput::ShortcutKey(
+                KeyCode::Escape | KeyCode::Space | KeyCode::Enter | KeyCode::NumpadEnter,
+            )
+            | MenuShellInput::FmvMouseClick,
+        )
+        | (
             MenuShellPhase::Credits,
             MenuShellInput::ShortcutKey(KeyCode::Escape | KeyCode::Enter | KeyCode::NumpadEnter),
         )
@@ -4290,6 +4319,8 @@ struct MainShellApp {
     menu_camera_current_dir: [f32; 3],
     menu_camera_started_at: std::time::Instant,
     menu_camera_last_tick: Option<std::time::Instant>,
+    fmv: live_gameplay_host::InWindowFmvStateMachine<live_gameplay_host::InWindowFmvPlayer>,
+    pending_intro_logos: bool,
     leak_tracker: TeardownLeakTracker,
 }
 
@@ -4351,6 +4382,12 @@ impl MainShellApp {
         } else {
             [0.0, 0.0, 1.0]
         };
+        let pending_intro_logos = app.options.play_intro_logos
+            && app.mode == AppMode::Menu
+            && !app.options.headless
+            && app.options.frames == 0
+            && app.lab.is_none()
+            && app.ui.is_some();
         Self {
             app,
             cached_installation,
@@ -4382,6 +4419,8 @@ impl MainShellApp {
             menu_camera_current_dir: menu_camera_base_dir,
             menu_camera_started_at: std::time::Instant::now(),
             menu_camera_last_tick: None,
+            fmv: live_gameplay_host::InWindowFmvStateMachine::new(),
+            pending_intro_logos,
             leak_tracker: TeardownLeakTracker::default(),
         }
     }
@@ -4486,6 +4525,9 @@ impl MainShellApp {
         } {
             return mission_phase;
         }
+        if let live_gameplay_host::InWindowFmvPhase::Playing { name } = self.fmv.phase() {
+            return MenuShellPhase::PlayingFmv { video: name };
+        }
         if self.credits_screen.is_some() {
             MenuShellPhase::Credits
         } else if self.profile_select.is_some() {
@@ -4547,10 +4589,39 @@ impl MainShellApp {
     }
 
     fn interactive_menu_active(&self) -> bool {
-        self.state.active().is_none()
+        !self.fmv.is_active()
+            && self.state.active().is_none()
             && self.app.mode == AppMode::Menu
             && self.app.lab.is_none()
             && self.app.ui.is_some()
+    }
+
+    fn resume_menu_after_fmv(&mut self, event_loop: &ActiveEventLoop) {
+        self.app.keys.clear();
+        self.app.menu_shift = false;
+        self.app.pointer.leave();
+        self.menu_pointer_physical = None;
+        self.menu_camera_last_tick = None;
+        self.app
+            .runtime_engine
+            .reset_clock(&mut self.app.clock_backend);
+        if let Err(error) = self.refresh_menu_overlay() {
+            self.app.fail(event_loop, &error);
+            return;
+        }
+        let next_frame_at = std::time::Instant::now() + std::time::Duration::from_millis(16);
+        APP_NEXT_FRAME_AT.with(|slot| slot.set(Some(next_frame_at)));
+        event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(next_frame_at));
+        if let Some(music) = self.menu_music.as_mut() {
+            music
+                .bridge
+                .set_volume_levels(self.options.music_volume, self.options.sfx_volume);
+            music.start_output();
+        }
+        if let Some(window) = self.app.window.as_ref() {
+            window.set_title(MENU_WINDOW_TITLE);
+            window.request_redraw();
+        }
     }
 
     fn reconfigure_menu_swapchain(&mut self) -> Result<(), String> {
@@ -5043,6 +5114,8 @@ impl MainShellApp {
     }
 
     fn teardown_live_gameplay_for_exit(&mut self) {
+        self.fmv
+            .shutdown(live_gameplay_host::InWindowFmvPlayer::stop);
         if let Some(music) = self.menu_music.as_mut() {
             music.stop_output();
         }
@@ -5073,6 +5146,27 @@ impl MainShellApp {
 impl ApplicationHandler for MainShellApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         self.app.resumed(event_loop);
+        if std::mem::take(&mut self.pending_intro_logos) {
+            for &(name, sx, sy) in &lhr_engine::video_player::STARTUP_LOGO_VIDEOS {
+                self.fmv.enqueue(name, Some((sx, sy)));
+            }
+            let root = self.app.options.root.clone();
+            let gpu = self.app.renderer.as_ref().map(|r| r.render_device());
+            let format = self.app.config.as_ref().map(|c| c.format);
+            let linear = self.app.options.linear;
+            self.fmv.start_next_available(|entry| {
+                let root = root.as_deref()?;
+                let gpu = gpu.clone()?;
+                let format = format?;
+                live_gameplay_host::InWindowFmvPlayer::try_open(root, entry, gpu, format, linear)
+            });
+            if self.fmv.is_active() {
+                if let Some(window) = self.app.window.as_ref() {
+                    window.request_redraw();
+                }
+                return;
+            }
+        }
         if self.interactive_menu_active() {
             if let Some(music) = self.menu_music.as_mut() {
                 music.start_output();
@@ -5214,6 +5308,120 @@ impl ApplicationHandler for MainShellApp {
                         Ok(None) => {}
                         Err(error) => {
                             self.teardown_live_gameplay_for_exit();
+                            self.app.fail(event_loop, &error);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if self.fmv.is_active() {
+            if let Some(window) = self.app.window.as_ref() {
+                if window.id() != window_id {
+                    return;
+                }
+            } else {
+                return;
+            }
+            match event {
+                WindowEvent::CloseRequested => {
+                    self.fmv
+                        .shutdown(live_gameplay_host::InWindowFmvPlayer::stop);
+                    self.teardown_live_gameplay_for_exit();
+                    event_loop.exit();
+                }
+                WindowEvent::KeyboardInput {
+                    event: key_event,
+                    is_synthetic,
+                    ..
+                } => {
+                    if key_event.state == ElementState::Pressed
+                        && !key_event.repeat
+                        && !is_synthetic
+                    {
+                        if let PhysicalKey::Code(code) = key_event.physical_key {
+                            let _ = self.fmv.handle_skip_input(
+                                live_gameplay_host::FmvSkipInput::Key(code),
+                                live_gameplay_host::InWindowFmvPlayer::stop,
+                            );
+                            if !self.fmv.is_active() {
+                                self.resume_menu_after_fmv(event_loop);
+                            }
+                        }
+                    }
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    ..
+                } => {
+                    let _ = self.fmv.handle_skip_input(
+                        live_gameplay_host::FmvSkipInput::MouseClick,
+                        live_gameplay_host::InWindowFmvPlayer::stop,
+                    );
+                    if !self.fmv.is_active() {
+                        self.resume_menu_after_fmv(event_loop);
+                    }
+                }
+                WindowEvent::Resized(size) => {
+                    if size.width > 0 && size.height > 0 {
+                        if let (Some(swapchain), Some(config)) =
+                            (&self.app.swapchain, &mut self.app.config)
+                        {
+                            config.width = size.width;
+                            config.height = size.height;
+                            if let Err(error) = swapchain.configure(config) {
+                                self.fmv
+                                    .shutdown(live_gameplay_host::InWindowFmvPlayer::stop);
+                                self.app.fail(event_loop, &error);
+                            }
+                        }
+                    }
+                }
+                WindowEvent::RedrawRequested => {
+                    let step_result = match (
+                        self.fmv.active_mut(),
+                        self.app.window.as_ref(),
+                        self.app.swapchain.as_ref(),
+                        self.app.config.as_ref(),
+                    ) {
+                        (Some(player), Some(window), Some(swapchain), Some(config)) => {
+                            player.step_and_present(window, swapchain, config)
+                        }
+                        _ => Ok(false),
+                    };
+                    match step_result {
+                        Ok(true) => {
+                            if let Some(window) = self.app.window.as_ref() {
+                                window.request_redraw();
+                            }
+                        }
+                        Ok(false) => {
+                            let root = self.app.options.root.clone();
+                            let gpu = self.app.renderer.as_ref().map(|r| r.render_device());
+                            let format = self.app.config.as_ref().map(|c| c.format);
+                            let linear = self.app.options.linear;
+                            self.fmv.finish_current_and_advance(
+                                live_gameplay_host::InWindowFmvPlayer::stop,
+                                |entry| {
+                                    let root = root.as_deref()?;
+                                    let gpu = gpu.clone()?;
+                                    let format = format?;
+                                    live_gameplay_host::InWindowFmvPlayer::try_open(
+                                        root, entry, gpu, format, linear,
+                                    )
+                                },
+                            );
+                            if !self.fmv.is_active() {
+                                self.resume_menu_after_fmv(event_loop);
+                            } else if let Some(window) = self.app.window.as_ref() {
+                                window.request_redraw();
+                            }
+                        }
+                        Err(error) => {
+                            self.fmv
+                                .shutdown(live_gameplay_host::InWindowFmvPlayer::stop);
                             self.app.fail(event_loop, &error);
                         }
                     }
@@ -5676,6 +5884,14 @@ impl ApplicationHandler for MainShellApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.fmv.is_active() {
+            let next = std::time::Instant::now() + std::time::Duration::from_millis(16);
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(next));
+            if let Some(window) = self.app.window.as_ref() {
+                window.request_redraw();
+            }
+            return;
+        }
         if let Some(controller) = self.state.active() {
             let next_frame_at = controller.next_frame_at();
             if std::time::Instant::now() >= next_frame_at {
@@ -6151,6 +6367,7 @@ struct VideoPlayerApp {
     rect: lhr_engine::video_player::VideoRect,
     linear: bool,
     initial_scene: Option<Scene>,
+    canvas_rgba: Vec<u8>,
     uploaded_frame_index: Option<usize>,
     last_tick: Option<std::time::Instant>,
     window: Option<Arc<Window>>,
@@ -6249,7 +6466,12 @@ impl ApplicationHandler for VideoPlayerApp {
                 if event.state == ElementState::Pressed
                     && matches!(
                         event.physical_key,
-                        PhysicalKey::Code(KeyCode::Escape | KeyCode::Space | KeyCode::Enter)
+                        PhysicalKey::Code(
+                            KeyCode::Escape
+                                | KeyCode::Space
+                                | KeyCode::Enter
+                                | KeyCode::NumpadEnter
+                        )
                     ) =>
             {
                 self.playback.skip();
@@ -6284,38 +6506,42 @@ impl ApplicationHandler for VideoPlayerApp {
                 let src_w = self.playback.width();
                 let src_h = self.playback.height();
                 let rect = self.rect;
-                let next_rgba = {
+                let frame_to_upload = {
                     if self.playback.advance(dt_ms).is_none() {
                         event_loop.exit();
                         return;
                     }
                     let idx = self.playback.current_frame_index();
                     if self.uploaded_frame_index != Some(idx) {
-                        self.playback.current_frame().map(|frame| {
-                            (
-                                idx,
-                                lhr_engine::video_player::blit_video_frame_letterboxed(
-                                    frame,
-                                    src_w,
-                                    src_h,
-                                    VIDEO_CAPTURE_SIZE[0],
-                                    VIDEO_CAPTURE_SIZE[1],
-                                    rect,
-                                ),
-                            )
-                        })
+                        if let Some(frame) = self.playback.current_frame() {
+                            live_gameplay_host::blit_video_frame_letterboxed_into(
+                                frame,
+                                src_w,
+                                src_h,
+                                VIDEO_CAPTURE_SIZE[0],
+                                VIDEO_CAPTURE_SIZE[1],
+                                rect,
+                                &mut self.canvas_rgba,
+                            );
+                            Some(idx)
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
                 };
-                if let (Some((idx, rgba)), Some(renderer)) = (next_rgba, &self.renderer) {
+                if let (Some(idx), Some(renderer)) = (frame_to_upload, &self.renderer) {
+                    let rgba = std::mem::take(&mut self.canvas_rgba);
                     let texture = Texture {
                         width: VIDEO_CAPTURE_SIZE[0],
                         height: VIDEO_CAPTURE_SIZE[1],
                         rgba,
                         repeat: [false; 2],
                     };
-                    if let Err(error) = renderer.update_texture(0, &texture) {
+                    let upload_res = renderer.update_texture(0, &texture);
+                    self.canvas_rgba = texture.rgba;
+                    if let Err(error) = upload_res {
                         self.fail(event_loop, error);
                         return;
                     }
@@ -6365,7 +6591,9 @@ fn run_play_video_interactive(
     let [dst_w, dst_h] = VIDEO_CAPTURE_SIZE;
     let rect =
         lhr_engine::video_player::compute_play_logo_rect(dst_w, dst_h, width as f32, height as f32);
-    let first_rgba = lhr_engine::video_player::blit_video_frame_letterboxed(
+    let mut canvas_rgba = Vec::new();
+    live_gameplay_host::clear_fmv_canvas_opaque_black(&mut canvas_rgba, dst_w, dst_h);
+    live_gameplay_host::blit_video_frame_letterboxed_into(
         playback
             .current_frame()
             .ok_or_else(|| format!("Decoded video {} contained no frames", resolved.display()))?,
@@ -6374,12 +6602,13 @@ fn run_play_video_interactive(
         dst_w,
         dst_h,
         rect,
+        &mut canvas_rgba,
     );
     let initial_scene = Scene {
         meshes: vec![video_fullscreen_quad(Texture {
             width: dst_w,
             height: dst_h,
-            rgba: first_rgba,
+            rgba: canvas_rgba.clone(),
             repeat: [false; 2],
         })],
     };
@@ -6389,6 +6618,7 @@ fn run_play_video_interactive(
         rect,
         linear,
         initial_scene: Some(initial_scene),
+        canvas_rgba,
         uploaded_frame_index: Some(0),
         last_tick: None,
         window: None,
@@ -8815,5 +9045,65 @@ mod menu_live_gameplay_state_machine_tests {
         assert!(eye_bad.iter().all(|v| v.is_finite()));
         assert!(dir_bad.iter().all(|v| v.is_finite()));
         assert!((Vec3::from_array(dir_bad).length() - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn play_intro_logos_cli_and_fmv_menu_shell_transitions() {
+        let menu_with_logos = parse_options(
+            ["--root", "/synthetic-installation", "--play-intro-logos"]
+                .into_iter()
+                .map(str::to_string),
+        )
+        .unwrap();
+        assert!(menu_with_logos.play_intro_logos);
+        assert_eq!(
+            menu_with_logos.root,
+            Some(PathBuf::from("/synthetic-installation"))
+        );
+
+        for invalid in [
+            vec!["--play-intro-logos"],
+            vec!["--synthetic", "--play-intro-logos"],
+            vec![
+                "--root",
+                "/synthetic-installation",
+                "--mission",
+                "MISE01",
+                "--play-intro-logos",
+            ],
+            vec![
+                "--root",
+                "/synthetic-installation",
+                "--headless",
+                "--capture",
+                "out.png",
+                "--play-intro-logos",
+            ],
+        ] {
+            assert!(
+                parse_options(invalid.iter().map(|s| (*s).to_string())).is_err(),
+                "expected invalid --play-intro-logos args: {invalid:?}"
+            );
+        }
+
+        let phase = MenuShellPhase::PlayingFmv {
+            video: "logo1".to_string(),
+        };
+        for skip_input in [
+            MenuShellInput::ShortcutKey(KeyCode::Escape),
+            MenuShellInput::ShortcutKey(KeyCode::Space),
+            MenuShellInput::ShortcutKey(KeyCode::Enter),
+            MenuShellInput::ShortcutKey(KeyCode::NumpadEnter),
+            MenuShellInput::FmvMouseClick,
+        ] {
+            assert_eq!(
+                resolve_menu_shell_transition(&phase, skip_input),
+                MenuShellTransition::ReturnToMainMenu
+            );
+        }
+        assert_eq!(
+            resolve_menu_shell_transition(&phase, MenuShellInput::ShortcutKey(KeyCode::Digit1)),
+            MenuShellTransition::NoOp
+        );
     }
 }

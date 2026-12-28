@@ -293,18 +293,23 @@ fn explicit_host_search_only_applies_to_a_scene_without_a_program() {
 }
 
 #[test]
-fn failed_queued_recording_and_unavailable_playlogo_are_visible_to_the_caller() {
-    let fixture = ScriptTestFixture::new("no-logo");
+fn failed_queued_recording_is_visible_and_play_avi_intro_stages_video() {
+    let fixture = ScriptTestFixture::new("play-logo");
     let mut session = open(
         &fixture,
         b"commandblock 1\nplay_avi_intro\nsetmissionnumber 19\ncommandblock 0",
         &[],
     );
-    let error = session.tick_cutscene_scene_frame(16).unwrap_err();
-    for part in ["scene_owner", "PLAY_AVI_INTRO", "pc=1", "PlayLogo"] {
-        assert!(error.contains(part), "{error}");
-    }
-    assert_eq!(session.mission_counters.next_mission_number(), 0);
+    session.tick_cutscene_scene_frame(16).unwrap();
+    assert_eq!(
+        session
+            .gameplay_tick
+            .mission_scripts
+            .take_pending_play_video()
+            .as_deref(),
+        Some("intro")
+    );
+    assert_eq!(session.mission_counters.next_mission_number(), 19);
     close(session);
     let fixture = ScriptTestFixture::new("queued-record");
     let mut session = open(&fixture, b"", &[]);
@@ -335,7 +340,10 @@ fn timed_program_failure_keeps_the_reached_cursor_and_blocks_later_tracks() {
         &fixture,
         b"commandblock 1\nrecloadfull \"show\"\nrecwaitforend\ncommandblock 0",
         &[
-            (b"Fail", b"commandblock 1\nplay_avi_intro\ncommandblock 0"),
+            (
+                b"Fail",
+                b"commandblock 1\nloaddifferences \"missing_diff\"\ncommandblock 0",
+            ),
             (
                 b"Later",
                 b"commandblock 1\nsetmissionnumber 25\ncommandblock 0",
@@ -344,7 +352,7 @@ fn timed_program_failure_keeps_the_reached_cursor_and_blocks_later_tracks() {
     );
     let error = session.tick_cutscene_scene_frame(16).unwrap_err();
     assert!(
-        error.contains("Fail") && error.contains("PLAY_AVI_INTRO") && error.contains("pc=1"),
+        error.contains("Fail") && error.contains("LOADDIFFERENCES") && error.contains("pc=1"),
         "{error}"
     );
     assert_eq!(session.mission_counters.next_mission_number(), 0);
