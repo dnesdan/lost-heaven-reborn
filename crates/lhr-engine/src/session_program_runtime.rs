@@ -723,7 +723,17 @@ impl RuntimeBackend for SessionProgramEffects<'_> {
             | EntityGroupAdd { .. }
             | EntityMoveToCar { .. }
             | HumanCanDie { .. }
-            | HumanLookToActor { .. } => {}
+            | HumanLookToActor { .. }
+            | WeatherReset
+            | WeatherSetParam { .. }
+            | CarUnbreakable { .. }
+            | CarRepair { .. }
+            | EntityEnterDoor { .. }
+            | EntityMoveToFrame { .. }
+            | EntityRunCloserTo { .. }
+            | EntityStepAway { .. }
+            | EntityStrafe { .. }
+            | EntityJump { .. } => {}
             RecClear
             | RecAddActor { .. }
             | RecLoad { .. }

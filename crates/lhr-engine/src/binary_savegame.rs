@@ -58,6 +58,9 @@ const MAX_VEHICLE_PARTS: usize = 32;
 pub(crate) const MAX_SAVED_DENTS: usize = 16;
 const MAX_EXTENSIONS: usize = 32;
 const MAX_GARAGE_CARS: usize = crate::city_services::MAX_GARAGE_CARS;
+const EXT_TAG_VM_STATE: [u8; 4] = *b"VMS1";
+const MAX_VM_PROGRAMS: usize = 512;
+const MAX_VM_FLOATS: usize = 1024;
 
 /// Serialized player actor state (`ACTOR_PLAYER` record).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -123,6 +126,20 @@ pub struct BinaryVehicleDamage {
     pub dents: Vec<BinaryVehicleDent>,
 }
 
+/// Serialized live `C_program` VM execution state (`VMS1` extension).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BinaryVmProgramState {
+    /// 0 = Entity, 1 = Detector, 2 = Global
+    pub kind: u8,
+    /// Actor identity (for Entity/Detector) or program index (for Global).
+    pub owner_id: u32,
+    pub program_counter: u32,
+    pub elapsed: u32,
+    pub command_time: u32,
+    pub continuation: u8,
+    pub floats: Vec<f32>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BinarySaveExtensions {
     pub vehicles: Vec<BinaryVehicleDamage>,
@@ -139,6 +156,8 @@ pub struct BinarySaveExtensions {
     pub medkit_used: bool,
     /// Active `mise14-parnik` chapter phase (`0..=4`) (`AMO1`).
     pub parnik_phase: u8,
+    /// Live `C_program` VM execution states (`VMS1`).
+    pub vm_programs: Vec<BinaryVmProgramState>,
 }
 
 /// Serialized campaign chapter enemy actor state (`ACTOR_ENTITY` record).
@@ -313,6 +332,7 @@ fn validate_snapshot(snapshot: &BinarySaveSnapshot) -> Result<(), String> {
             snapshot.extensions.parnik_phase
         ));
     }
+    validate_vm_programs(&snapshot.extensions.vm_programs)?;
     if let Some(race) = &snapshot.extensions.race {
         race.validate_round(snapshot.championship_active, snapshot.championship_round)?;
     }
@@ -629,6 +649,12 @@ fn encode_extensions(buf: &mut Vec<u8>, extensions: &BinarySaveExtensions) {
             ),
         );
     }
+    if !extensions.vm_programs.is_empty() {
+        section(
+            &EXT_TAG_VM_STATE,
+            &encode_vm_programs(&extensions.vm_programs),
+        );
+    }
     buf[count_at..count_at + 4].copy_from_slice(&count.to_le_bytes());
 }
 
@@ -761,6 +787,98 @@ fn decode_ammo_and_chapter_state(bytes: &[u8]) -> Result<DecodedAmmoAndChapterSt
     Ok((item_ammo, medkit_used, parnik_phase))
 }
 
+fn validate_vm_programs(vm_programs: &[BinaryVmProgramState]) -> Result<(), String> {
+    if vm_programs.len() > MAX_VM_PROGRAMS {
+        return Err(format!(
+            "vm_programs count {} exceeds {MAX_VM_PROGRAMS}",
+            vm_programs.len()
+        ));
+    }
+    for entry in vm_programs {
+        if entry.kind > 2 {
+            return Err(format!(
+                "invalid vm_program kind {} (expected 0..=2)",
+                entry.kind
+            ));
+        }
+        if entry.floats.len() > MAX_VM_FLOATS {
+            return Err(format!(
+                "vm_program float count {} exceeds {MAX_VM_FLOATS}",
+                entry.floats.len()
+            ));
+        }
+        for &val in &entry.floats {
+            check_finite(val, "vm_program.float")?;
+        }
+    }
+    Ok(())
+}
+
+fn encode_vm_programs(vm_programs: &[BinaryVmProgramState]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    write_u32(&mut buf, vm_programs.len() as u32);
+    for entry in vm_programs {
+        write_u8(&mut buf, entry.kind);
+        write_u32(&mut buf, entry.owner_id);
+        write_u32(&mut buf, entry.program_counter);
+        write_u32(&mut buf, entry.elapsed);
+        write_u32(&mut buf, entry.command_time);
+        write_u8(&mut buf, entry.continuation);
+        write_u32(&mut buf, entry.floats.len() as u32);
+        for &val in &entry.floats {
+            write_f32(&mut buf, val);
+        }
+    }
+    buf
+}
+
+fn decode_vm_programs(bytes: &[u8]) -> Result<Vec<BinaryVmProgramState>, String> {
+    let mut c = Cursor::new(bytes);
+    let count = c.read_u32("vms1.count")? as usize;
+    if count > MAX_VM_PROGRAMS {
+        return Err(format!(
+            "vm_programs count {count} exceeds {MAX_VM_PROGRAMS}"
+        ));
+    }
+    let mut programs = Vec::with_capacity(count);
+    for _ in 0..count {
+        let kind = c.read_u8("vms1.kind")?;
+        if kind > 2 {
+            return Err(format!(
+                "invalid vm_program kind {kind} in VMS1 (expected 0..=2)"
+            ));
+        }
+        let owner_id = c.read_u32("vms1.owner_id")?;
+        let program_counter = c.read_u32("vms1.program_counter")?;
+        let elapsed = c.read_u32("vms1.elapsed")?;
+        let command_time = c.read_u32("vms1.command_time")?;
+        let continuation = c.read_u8("vms1.continuation")?;
+        let float_count = c.read_u32("vms1.float_count")? as usize;
+        if float_count > MAX_VM_FLOATS {
+            return Err(format!(
+                "vm_program float count {float_count} exceeds {MAX_VM_FLOATS}"
+            ));
+        }
+        let mut floats = Vec::with_capacity(float_count);
+        for _ in 0..float_count {
+            floats.push(c.read_finite_f32("vms1.float")?);
+        }
+        programs.push(BinaryVmProgramState {
+            kind,
+            owner_id,
+            program_counter,
+            elapsed,
+            command_time,
+            continuation,
+            floats,
+        });
+    }
+    if c.remaining() != 0 {
+        return Err("trailing data in VMS1 section".into());
+    }
+    Ok(programs)
+}
+
 fn decode_extensions(g: &mut Cursor<'_>) -> Result<BinarySaveExtensions, String> {
     let count = g.read_u32("extensions.count")? as usize;
     if count > MAX_EXTENSIONS {
@@ -797,6 +915,8 @@ fn decode_extensions(g: &mut Cursor<'_>) -> Result<BinarySaveExtensions, String>
             extensions.item_ammo = item_ammo;
             extensions.medkit_used = medkit_used;
             extensions.parnik_phase = parnik_phase;
+        } else if tag == EXT_TAG_VM_STATE {
+            extensions.vm_programs = decode_vm_programs(payload)?;
         }
     }
     Ok(extensions)
@@ -2228,6 +2348,116 @@ mod tests {
         let mut trailing = valid_amo1.clone();
         trailing.push(0);
         assert!(decode_ammo_and_chapter_state(&trailing).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m53b_vms1_extension_round_trip_omission_and_validation() {
+        let dir = unique_test_dir("m53b_vms1");
+
+        // 1. Empty vm_programs is omitted from encoded extensions (zero overhead on legacy saves).
+        let default_ext = BinarySaveExtensions::default();
+        let mut default_bytes = Vec::new();
+        encode_extensions(&mut default_bytes, &default_ext);
+        assert_eq!(default_bytes, 0u32.to_le_bytes());
+        assert!(!default_bytes.windows(4).any(|w| w == EXT_TAG_VM_STATE));
+
+        // 2. Non-empty VMS1 round-trips byte-exact through full encrypted binary save/load.
+        let mut snap = rich_snapshot();
+        snap.extensions.vm_programs = vec![
+            BinaryVmProgramState {
+                kind: 0,
+                owner_id: 42,
+                program_counter: 17,
+                elapsed: 1250,
+                command_time: 300,
+                continuation: 1,
+                floats: vec![0.0, 1.5, -42.25, 999.0],
+            },
+            BinaryVmProgramState {
+                kind: 1,
+                owner_id: 99,
+                program_counter: 5,
+                elapsed: 0,
+                command_time: 50,
+                continuation: 0,
+                floats: vec![],
+            },
+            BinaryVmProgramState {
+                kind: 2,
+                owner_id: 0,
+                program_counter: 3,
+                elapsed: 400,
+                command_time: 100,
+                continuation: 1,
+                floats: vec![3.125],
+            },
+        ];
+
+        let mut ext_bytes = Vec::new();
+        encode_extensions(&mut ext_bytes, &snap.extensions);
+        assert!(ext_bytes.windows(4).any(|w| w == EXT_TAG_VM_STATE));
+
+        save_binary_slot(&dir, 0, "Tommy", 6, &snap).expect("save v3 with VMS1");
+        let loaded = load_binary_slot(&dir, 0, 6).expect("load v3 with VMS1");
+        assert_eq!(loaded, snap);
+        assert_eq!(loaded.extensions.vm_programs.len(), 3);
+        assert_eq!(loaded.extensions.vm_programs[0].program_counter, 17);
+        assert_eq!(
+            loaded.extensions.vm_programs[0].floats,
+            vec![0.0, 1.5, -42.25, 999.0]
+        );
+
+        // 3. Reject > 512 vm_programs on both save and decode.
+        let mut too_many = snap.clone();
+        too_many.extensions.vm_programs = (0..=MAX_VM_PROGRAMS)
+            .map(|i| BinaryVmProgramState {
+                kind: 0,
+                owner_id: i as u32,
+                ..Default::default()
+            })
+            .collect();
+        assert!(save_binary_slot(&dir, 0, "Tommy", 7, &too_many).is_err());
+        let bad_count_bytes = encode_vm_programs(&too_many.extensions.vm_programs);
+        assert!(decode_vm_programs(&bad_count_bytes).is_err());
+
+        // 4. Reject kind > 2 on both save and decode.
+        let mut bad_kind = snap.clone();
+        bad_kind.extensions.vm_programs[0].kind = 3;
+        assert!(save_binary_slot(&dir, 0, "Tommy", 7, &bad_kind).is_err());
+        let bad_kind_bytes = encode_vm_programs(&bad_kind.extensions.vm_programs);
+        assert!(decode_vm_programs(&bad_kind_bytes).is_err());
+
+        // 5. Reject floats.len() > 1024 on both save and decode.
+        let mut too_many_floats = snap.clone();
+        too_many_floats.extensions.vm_programs[0].floats = vec![1.0; MAX_VM_FLOATS + 1];
+        assert!(save_binary_slot(&dir, 0, "Tommy", 7, &too_many_floats).is_err());
+        let bad_floats_bytes = encode_vm_programs(&too_many_floats.extensions.vm_programs);
+        assert!(decode_vm_programs(&bad_floats_bytes).is_err());
+
+        // 6. Reject non-finite floats (NaN / Inf) on both save and decode.
+        let mut nan_float = snap.clone();
+        nan_float.extensions.vm_programs[0].floats[1] = f32::NAN;
+        assert!(save_binary_slot(&dir, 0, "Tommy", 7, &nan_float).is_err());
+        let nan_bytes = encode_vm_programs(&nan_float.extensions.vm_programs);
+        assert!(decode_vm_programs(&nan_bytes).is_err());
+
+        let mut inf_float = snap.clone();
+        inf_float.extensions.vm_programs[0].floats[0] = f32::INFINITY;
+        assert!(save_binary_slot(&dir, 0, "Tommy", 7, &inf_float).is_err());
+        let inf_bytes = encode_vm_programs(&inf_float.extensions.vm_programs);
+        assert!(decode_vm_programs(&inf_bytes).is_err());
+
+        // 7. Reject truncated and trailing VMS1 payloads.
+        let valid_vms1 = encode_vm_programs(&snap.extensions.vm_programs);
+        assert!(decode_vm_programs(&valid_vms1).is_ok());
+        for cut in 0..valid_vms1.len() {
+            assert!(decode_vm_programs(&valid_vms1[..cut]).is_err());
+        }
+        let mut trailing = valid_vms1.clone();
+        trailing.push(0);
+        assert!(decode_vm_programs(&trailing).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

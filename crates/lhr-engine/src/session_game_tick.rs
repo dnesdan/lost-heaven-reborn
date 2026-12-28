@@ -3032,12 +3032,176 @@ impl MissionLoadSession {
                 } else {
                     0
                 },
+                vm_programs: self.capture_vm_program_states(),
             },
             player,
             car,
             enemies,
             standalone_hostiles,
         }
+    }
+
+    /// Capture live `Ready` `C_program` VM execution states for entity, detector,
+    /// and global mission programs into `VMS1` records.
+    pub fn capture_vm_program_states(&self) -> Vec<crate::binary_savegame::BinaryVmProgramState> {
+        let Some(loader) = self.loader.as_ref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let capture_program =
+            |kind: u8,
+             owner_id: u32,
+             program: &crate::original_program::CProgram,
+             out: &mut Vec<crate::binary_savegame::BinaryVmProgramState>| {
+                if out.len() >= 512 {
+                    return;
+                }
+                let Some(rt) = program.runtime() else {
+                    return;
+                };
+                if rt.stage != crate::original_program::RuntimeStage::Ready {
+                    return;
+                }
+                let floats = rt
+                    .fields
+                    .floats
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .take(1024)
+                    .map(|&v| finite_or_zero(v))
+                    .collect();
+                out.push(crate::binary_savegame::BinaryVmProgramState {
+                    kind,
+                    owner_id,
+                    program_counter: rt.fields.program_counter(),
+                    elapsed: rt.fields.elapsed,
+                    command_time: rt.fields.command_time,
+                    continuation: u8::from(rt.fields.continuation()),
+                    floats,
+                });
+            };
+
+        let world = &loader.content.actors.world;
+        let mut seen = std::collections::HashSet::new();
+        for source in [
+            ActorSource::Primary,
+            ActorSource::Static,
+            ActorSource::Active,
+        ] {
+            for slot in world.source(source) {
+                let Some(actor) = *slot else {
+                    continue;
+                };
+                if !seen.insert(actor.identity()) {
+                    continue;
+                }
+                if let Ok(entity) = world.entity(actor) {
+                    if let Some(program) = entity.program() {
+                        capture_program(0, actor.identity(), program, &mut out);
+                    }
+                }
+                if let Ok(detector) = world.detector(actor) {
+                    if let Some(program) = detector.program() {
+                        capture_program(1, actor.identity(), program, &mut out);
+                    }
+                }
+            }
+        }
+        for (idx, program) in loader.content.programs().iter().enumerate() {
+            if let Ok(owner_id) = u32::try_from(idx) {
+                capture_program(2, owner_id, program, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Restore live `Ready` `C_program` VM execution states from `VMS1` binary
+    /// save records, safely clamping each `program_counter` strictly below its
+    /// active instruction count. Returns the number of restored VM programs.
+    pub fn restore_vm_program_states(
+        &mut self,
+        states: &[crate::binary_savegame::BinaryVmProgramState],
+    ) -> usize {
+        if states.is_empty() {
+            return 0;
+        }
+        let Some(loader) = self.loader.as_mut() else {
+            return 0;
+        };
+        let needs_actor_map = states.iter().any(|s| s.kind == 0 || s.kind == 1);
+        let mut actors_by_identity = std::collections::HashMap::new();
+        if needs_actor_map {
+            let world = &loader.content.actors.world;
+            for source in [
+                ActorSource::Primary,
+                ActorSource::Static,
+                ActorSource::Active,
+            ] {
+                for slot in world.source(source) {
+                    if let Some(actor) = *slot {
+                        actors_by_identity.entry(actor.identity()).or_insert(actor);
+                    }
+                }
+            }
+        }
+
+        let mut restored = 0usize;
+        for state in states {
+            match state.kind {
+                0 => {
+                    let Some(&actor) = actors_by_identity.get(&state.owner_id) else {
+                        continue;
+                    };
+                    let world = &mut loader.content.actors.world;
+                    if let Ok(Some(mut program)) = world.take_entity_program(actor) {
+                        if program.restore_vm_state(
+                            state.program_counter,
+                            state.elapsed,
+                            state.command_time,
+                            state.continuation != 0,
+                            &state.floats,
+                        ) {
+                            restored += 1;
+                        }
+                        let _ = world.return_entity_program(actor, Some(program));
+                    }
+                }
+                1 => {
+                    let Some(&actor) = actors_by_identity.get(&state.owner_id) else {
+                        continue;
+                    };
+                    let world = &mut loader.content.actors.world;
+                    if let Ok(Some(mut program)) = world.take_detector_program(actor) {
+                        if program.restore_vm_state(
+                            state.program_counter,
+                            state.elapsed,
+                            state.command_time,
+                            state.continuation != 0,
+                            &state.floats,
+                        ) {
+                            restored += 1;
+                        }
+                        let _ = world.return_detector_program(actor, Some(program));
+                    }
+                }
+                2 => {
+                    if let Some(program) = loader.content.program_mut(state.owner_id as usize) {
+                        if program.restore_vm_state(
+                            state.program_counter,
+                            state.elapsed,
+                            state.command_time,
+                            state.continuation != 0,
+                            &state.floats,
+                        ) {
+                            restored += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        restored
     }
 
     fn find_any_live_car_actor(&self, near_pos: [f32; 3]) -> Option<(ActorReferenceId, FrameKey)> {
@@ -3612,6 +3776,7 @@ impl MissionLoadSession {
             indicators.player_set_lives(hp.max(0) as u32);
         }
         self.sync_combat_targets();
+        self.restore_vm_program_states(&snapshot.extensions.vm_programs);
         Ok(())
     }
 
@@ -19033,6 +19198,214 @@ pub(super) mod tests {
             .gameplay_tick_state()
             .garage_spawned_car_name
             .is_none());
+
+        session.release_gameplay_tick_host().unwrap();
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn m53b_vms1_live_entity_and_detector_vm_state_survives_binary_save_load() {
+        fn chunk(kind: u16, payload: &[u8]) -> Vec<u8> {
+            [
+                kind.to_le_bytes().as_slice(),
+                &u32::try_from(payload.len() + 6).unwrap().to_le_bytes(),
+                payload,
+            ]
+            .concat()
+        }
+        fn object_chunk(kind: u32, name: &[u8], fields: &[u8]) -> Vec<u8> {
+            let mut zname = name.to_vec();
+            zname.push(0);
+            chunk(
+                0x4010,
+                &[
+                    chunk(0x4011, &kind.to_le_bytes()),
+                    chunk(0x10, &zname),
+                    fields.to_vec(),
+                ]
+                .concat(),
+            )
+        }
+        fn program_record(name: &[u8], source: &[u8]) -> Vec<u8> {
+            chunk(
+                0xae51,
+                &[
+                    vec![0u8],
+                    (name.len() as u32).to_le_bytes().to_vec(),
+                    name.to_vec(),
+                    (source.len() as u32).to_le_bytes().to_vec(),
+                    source.to_vec(),
+                ]
+                .concat(),
+            )
+        }
+        fn actor_record(name: &[u8], kind: u32, data: &[u8]) -> Vec<u8> {
+            let mut zname = name.to_vec();
+            zname.push(0);
+            chunk(
+                0xae21,
+                &[
+                    chunk(0xae23, &zname),
+                    chunk(0xae22, &kind.to_le_bytes()),
+                    chunk(0xae24, data),
+                ]
+                .concat(),
+            )
+        }
+
+        let fixture = TestFixture::new("m53b_vms1_live_roundtrip");
+        fixture.write("tables/version.txt", b"en");
+        let mut language = vec![0; 56 + 256 * 2];
+        language[..4].copy_from_slice(b"Lang");
+        language[4..6].copy_from_slice(b"en");
+        fixture.write("tables/lang_en.def", &language);
+        fixture.write("missions/mise01/scene.4ds", &four_ds(&[]));
+
+        let mut body = Vec::new();
+        // Entity program: sets flt[0], flt[1] on tick 1 and advances PC past commandblock 0.
+        body.extend(chunk(0x4000, &object_chunk(9, b"ent_vm", &[])));
+        let ent_prog = program_record(
+            b"ent_vm_prog",
+            b"commandblock 1\ndim_flt 3\nlet flt[0] = 42.5\nlet flt[1] = -7.25\ncommandblock 0\ncommandblock 1\nlet flt[2] = 99.0\ncommandblock 0",
+        );
+        let ent_data = [
+            vec![6u8],
+            1u32.to_le_bytes().to_vec(),
+            0u32.to_le_bytes().to_vec(),
+            vec![0u8; 64],
+            vec![0u8],
+            ent_prog[6..].to_vec(),
+        ]
+        .concat();
+        body.extend(chunk(0xae20, &actor_record(b"ent_vm", 27, &ent_data)));
+
+        // Detector program: sets flt[0] on tick 1 and advances PC past commandblock 0.
+        body.extend(chunk(0x4000, &object_chunk(9, b"det_vm", &[])));
+        let det_prog = program_record(
+            b"det_vm_prog",
+            b"commandblock 1\ndim_flt 2\nlet flt[0] = 13.75\ncommandblock 0\ncommandblock 1\nlet flt[1] = 2.5\ncommandblock 0",
+        );
+        let det_data = [
+            vec![0u8],
+            9u32.to_le_bytes().to_vec(),
+            det_prog[6..].to_vec(),
+        ]
+        .concat();
+        body.extend(chunk(0xae20, &actor_record(b"det_vm", 5, &det_data)));
+
+        let scene2_bytes = chunk(0x4c53, &[chunk(1, &[5, 0, 1, 0]), body].concat());
+        fixture.write("missions/mise01/scene2.bin", &scene2_bytes);
+
+        let installation = lhr_assets::Installation::open(&fixture.0).unwrap();
+        let mut session =
+            MissionLoadSession::new(installation, Pc24PrecisionState::new(false)).unwrap();
+        session
+            .install_indicators(IndicatorsState::constructed(TimerClock {
+                hour: 9,
+                minute: 0,
+                second: 0,
+            }))
+            .unwrap();
+        session.select_loading_menu_startup_language().unwrap();
+        session.create_loading_indicator_assets().unwrap();
+        let mut screen = InspectionScreen {
+            size: [800, 600],
+            viewport: [0, 0, 800, 600],
+        };
+        assert_eq!(
+            session.open_source_in_order(
+                &mut OpenAttempt::default(),
+                "mise01",
+                false,
+                &[b"Models"],
+                GameCameraProjection {
+                    global_mode: 0,
+                    screen_flag_46f4: false,
+                },
+                &mut screen,
+                &mut DummyDevice,
+            ),
+            Ok(OpenResult::Opened)
+        );
+        let scene = session.scene().unwrap().unwrap();
+        let cam = session
+            .driver
+            .create_camera_frame(&mut session.arena, &session.resources, scene, &mut screen)
+            .unwrap();
+        session
+            .arena
+            .scene_set_active_camera(scene, Some(cam))
+            .unwrap();
+        session.arena.release(cam.frame()).unwrap();
+        let (player, _) =
+            spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        session.game_inline.set_player(Some(player));
+
+        // Tick 1: initializes and executes the first commandblock of both entity & detector.
+        session
+            .tick_gameplay(16, &GameplayInputState::default())
+            .unwrap();
+
+        let snap = session.capture_binary_save_snapshot("freeride", &[]);
+        let ent_saved = snap
+            .extensions
+            .vm_programs
+            .iter()
+            .find(|p| p.kind == 0)
+            .expect("entity VM program state must be captured")
+            .clone();
+        let det_saved = snap
+            .extensions
+            .vm_programs
+            .iter()
+            .find(|p| p.kind == 1)
+            .expect("detector VM program state must be captured")
+            .clone();
+        assert!(ent_saved.program_counter > 0);
+        assert_eq!(ent_saved.floats, vec![42.5, -7.25, 0.0]);
+        assert!(det_saved.program_counter > 0);
+        assert_eq!(det_saved.floats, vec![13.75, 0.0]);
+
+        // Persist through encrypted binary save/load.
+        crate::binary_savegame::save_binary_slot(&fixture.0, 0, "Tommy", 3, &snap).unwrap();
+        let decoded = crate::binary_savegame::load_binary_slot(&fixture.0, 0, 3).unwrap();
+        assert_eq!(decoded.extensions.vm_programs, snap.extensions.vm_programs);
+
+        // Tick 2 mutates both programs' PC and float banks (flt[2]=99.0, flt[1]=2.5).
+        session
+            .tick_gameplay(16, &GameplayInputState::default())
+            .unwrap();
+        let after_tick2 = session.capture_vm_program_states();
+        let ent_t2 = after_tick2.iter().find(|p| p.kind == 0).unwrap();
+        let det_t2 = after_tick2.iter().find(|p| p.kind == 1).unwrap();
+        assert_eq!(ent_t2.floats, vec![42.5, -7.25, 99.0]);
+        assert_eq!(det_t2.floats, vec![13.75, 2.5]);
+
+        // Restore from decoded snapshot -> both entity & detector revert to exact Tick 1 state.
+        session.apply_binary_save_snapshot(&decoded).unwrap();
+        let restored = session.capture_vm_program_states();
+        let ent_restored = restored.iter().find(|p| p.kind == 0).unwrap();
+        let det_restored = restored.iter().find(|p| p.kind == 1).unwrap();
+        assert_eq!(ent_restored, &ent_saved);
+        assert_eq!(det_restored, &det_saved);
+
+        // Verify out-of-bounds PC in a crafted snapshot clamps safely (< instruction_count).
+        let mut oob_snap = decoded.clone();
+        for p in &mut oob_snap.extensions.vm_programs {
+            p.program_counter = 999_999;
+        }
+        session.apply_binary_save_snapshot(&oob_snap).unwrap();
+        let clamped = session.capture_vm_program_states();
+        for p in &clamped {
+            assert!(
+                p.program_counter < 999_999,
+                "PC must be clamped below active instruction count"
+            );
+        }
 
         session.release_gameplay_tick_host().unwrap();
         session.discard_terminal().unwrap();

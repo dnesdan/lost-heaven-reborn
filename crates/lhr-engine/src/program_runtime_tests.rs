@@ -16,6 +16,8 @@ struct Memory {
     fail: Option<RuntimeEffect>,
     redirect_release: bool,
     entity_world: FakeEntityWorld,
+    door_states: HashMap<ActorReferenceId, u32>,
+    car_seats: HashMap<ActorReferenceId, usize>,
 }
 #[derive(Default)]
 struct FakeEntityWorld {
@@ -521,6 +523,15 @@ impl RuntimeBackend for Memory {
 
     fn script_player(&self) -> Result<Option<ActorReferenceId>, RuntimeError> {
         Ok(self.entity_world.inventory_player)
+    }
+    fn script_door_state(&mut self, actor: ActorReferenceId) -> Result<Option<u32>, RuntimeError> {
+        Ok(self.door_states.get(&actor).copied())
+    }
+    fn script_car_seat_count(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<Option<usize>, RuntimeError> {
+        Ok(self.car_seats.get(&actor).copied())
     }
     fn particles_option(&self) -> Option<i32> {
         self.particles.or(Some(crate::mission_options::OPTION_HIGH))
@@ -5497,6 +5508,153 @@ fn human_canaddweapon_preserves_float_reg_for_invalid_or_non_human_actor() {
         .unwrap();
     let floats = p.runtime().unwrap().fields.floats.as_deref().unwrap();
     assert_eq!(floats, &[9.0, 8.0]);
+    p.discard_runtime_host().unwrap();
+}
+
+#[test]
+fn m53a_frame_door_car_and_weather_opcodes_execute_faithfully() {
+    assert!(
+        std::mem::size_of::<RuntimeEffect>() <= 80,
+        "RuntimeEffect grew to {} bytes",
+        std::mem::size_of::<RuntimeEffect>()
+    );
+
+    let mut memory = Memory::default();
+    let actor_a = ActorReferenceId::from_existing(101);
+    let door = ActorReferenceId::from_existing(102);
+    let car = ActorReferenceId::from_existing(103);
+    let frame_a = FrameReferenceId::from_existing(201);
+    memory.entity_world.actor_frames.insert(actor_a, frame_a);
+    memory.door_states.insert(door, 2);
+    memory.car_seats.insert(car, 4);
+
+    let source = b"commandblock 1\ndim_flt 4\nlet flt[3] = 2.5\ngetactorframe 0, 0\ngetframefromactor 1, 0\ndoor_getstate 1, 0\ncar_getseatcount 2, 1\ncar_unbreakable 2, 1\ncar_repair 2\nweather_reset\nweather_setparam ON, 1\nweather_setparam SPEED, 12.5\nweather_setparam LEN, flt[3]\ncommandblock 0";
+    let mut p = program(source, &mut memory);
+    let progress = p.init_fresh_runtime(&mut memory).unwrap();
+    assert_eq!(progress.errors, 0);
+    {
+        let fields = &mut p.runtime.as_mut().unwrap().fields;
+        fields.actor_count = 3;
+        fields.actors = Some(
+            vec![
+                RuntimeReferenceSlot::Reference(actor_a),
+                RuntimeReferenceSlot::Reference(door),
+                RuntimeReferenceSlot::Reference(car),
+            ]
+            .into_boxed_slice(),
+        );
+        fields.frame_count = 2;
+        fields.frames =
+            Some(vec![RuntimeReferenceSlot::Empty, RuntimeReferenceSlot::Empty].into_boxed_slice());
+    }
+    p.call_owned_process(16, &mut DispatchBudget::new(64).unwrap(), &mut memory)
+        .unwrap();
+
+    let fields = &p.runtime().unwrap().fields;
+    assert_eq!(fields.get_frame_reg(0), Some(frame_a));
+    assert_eq!(fields.get_frame_reg(1), Some(frame_a));
+    let floats = fields.floats.as_deref().unwrap();
+    assert_eq!(floats[0], 2.0);
+    assert_eq!(floats[1], 4.0);
+
+    let effects: Vec<RuntimeEffect> = memory.events.iter().map(|e| e.0).collect();
+    assert!(effects.contains(&RuntimeEffect::CarUnbreakable {
+        car,
+        unbreakable: true,
+    }));
+    assert!(effects.contains(&RuntimeEffect::CarRepair { car }));
+    assert!(effects.contains(&RuntimeEffect::WeatherReset));
+    assert!(effects.contains(&RuntimeEffect::WeatherSetParam {
+        param: 0,
+        value_bits: 1,
+    }));
+    assert!(effects.contains(&RuntimeEffect::WeatherSetParam {
+        param: 5,
+        value_bits: 12.5f32.to_bits(),
+    }));
+    assert!(effects.contains(&RuntimeEffect::WeatherSetParam {
+        param: 6,
+        value_bits: 2.5f32.to_bits(),
+    }));
+    p.discard_runtime_host().unwrap();
+}
+
+#[test]
+fn m53a_entity_opcodes_dispatch_and_emit_effects() {
+    let mut memory = Memory::default();
+    let owner = ActorReferenceId::from_existing(301);
+    let door = ActorReferenceId::from_existing(302);
+    let target = ActorReferenceId::from_existing(303);
+    let frame = FrameReferenceId::from_existing(401);
+    memory
+        .entity_world
+        .states
+        .insert(owner, EntityProcessState::default());
+
+    let source = b"commandblock 1\ndim_flt 2\nlet flt[0] = 5.0\nlet flt[1] = 7.0\nenemy_enter_door 0, CLOSE\nenemy_action_runcloserto 1, 2.5, 6.0\nenemy_move_to_frame 0, 1.5, run\nenemy_getstate 0\nenemy_action_stepaway 1\nenemy_action_strafe 1.25, LEFT, RUN, TESTCOL\nenemy_action_jump RIGHT, STANDUP\nenemy_watch 0, 1, 1, 0.5, 25.0\nenemy_blastfire\ncommandblock 0";
+    let mut p = program(source, &mut memory);
+    p.set_entity_vtable();
+    p.set_owner(Some(owner)).unwrap();
+    let progress = p.init_fresh_runtime(&mut memory).unwrap();
+    assert_eq!(progress.errors, 0);
+    {
+        let fields = &mut p.runtime.as_mut().unwrap().fields;
+        fields.actor_count = 2;
+        fields.actors = Some(
+            vec![
+                RuntimeReferenceSlot::Reference(door),
+                RuntimeReferenceSlot::Reference(target),
+            ]
+            .into_boxed_slice(),
+        );
+        fields.frame_count = 1;
+        fields.frames = Some(vec![RuntimeReferenceSlot::Reference(frame)].into_boxed_slice());
+    }
+    p.call_owned_process(16, &mut DispatchBudget::new(64).unwrap(), &mut memory)
+        .unwrap();
+
+    let floats = p.runtime().unwrap().fields.floats.as_deref().unwrap();
+    assert_eq!(floats[0], 0.0);
+    assert_eq!(floats[1], 0.0);
+    assert_ne!(
+        memory.entity_world.states[&owner].process_flags
+            & crate::ai_entity_core::ESCRIPTF_BLASTFIRE,
+        0
+    );
+
+    let effects: Vec<RuntimeEffect> = memory.events.iter().map(|e| e.0).collect();
+    assert!(effects.contains(&RuntimeEffect::EntityEnterDoor {
+        actor: owner,
+        door: Some(door),
+        close: true,
+    }));
+    assert!(effects.contains(&RuntimeEffect::EntityRunCloserTo {
+        actor: owner,
+        target: Some(target),
+        min_dist_bits: 2.5f32.to_bits(),
+        max_dist_bits: 6.0f32.to_bits(),
+    }));
+    assert!(effects.contains(&RuntimeEffect::EntityMoveToFrame {
+        actor: owner,
+        frame: Some(frame),
+        distance_bits: 1.5f32.to_bits(),
+        run: true,
+    }));
+    assert!(effects.contains(&RuntimeEffect::EntityStepAway {
+        actor: owner,
+        target: Some(target),
+    }));
+    assert!(effects.contains(&RuntimeEffect::EntityStrafe {
+        actor: owner,
+        time_bits: 1.25f32.to_bits(),
+        flags: crate::ai_entity_core::STRAFEF_LEFT
+            | crate::ai_entity_core::STRAFEF_RUN
+            | crate::ai_entity_core::STRAFEF_TESTCOL,
+    }));
+    assert!(effects.contains(&RuntimeEffect::EntityJump {
+        actor: owner,
+        flags: crate::ai_entity_core::JUMPF_RIGHT | crate::ai_entity_core::JUMPF_STANDUP,
+    }));
     p.discard_runtime_host().unwrap();
 }
 

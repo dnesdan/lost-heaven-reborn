@@ -267,6 +267,47 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 }
                 return Ok(());
             }
+            // mafia-re 2a0d9f5 game/mission/C_program.cpp:7944-7954.
+            343 => {
+                let [source, destination] = self.pair_ints(state)?;
+                let Some(car) = actor(source)? else {
+                    return Ok(());
+                };
+                if !(0..*self.float_count as i32).contains(&destination) {
+                    return Ok(());
+                }
+                if let Some(seats) = self.backend.script_car_seat_count(car)? {
+                    let slot = self
+                        .floats
+                        .as_deref_mut()
+                        .and_then(|bank| bank.get_mut(destination as usize))
+                        .ok_or(RuntimeError::Domain("vehicle float register unavailable"))?;
+                    *slot = seats as f32;
+                    crate::native_precision::record_binary32_store(seats as f64, *slot);
+                }
+                return Ok(());
+            }
+            // mafia-re 2a0d9f5 game/mission/C_program.cpp:8013-8020.
+            348 => {
+                let [reg, value] = self.pair_ints(state)?;
+                let Some(car) = actor(reg)? else {
+                    return Ok(());
+                };
+                return self.effect(
+                    state,
+                    RuntimeEffect::CarUnbreakable {
+                        car,
+                        unbreakable: value != 0,
+                    },
+                );
+            }
+            // mafia-re 2a0d9f5 game/mission/C_program.cpp:8342-8349.
+            376 => {
+                let Some(car) = actor(self.value_at(state)?)? else {
+                    return Ok(());
+                };
+                return self.effect(state, RuntimeEffect::CarRepair { car });
+            }
             // mafia-re 2a0d9f5 game/mission/C_program.cpp:8172-8185.
             // An invalid float register selects level zero. An admitted
             // register still needs its live bank. Use the VM's PC _ftol.

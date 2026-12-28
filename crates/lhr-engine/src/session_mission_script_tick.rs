@@ -1155,6 +1155,16 @@ impl RuntimeBackend for LiveScriptProgramEffects<'_> {
             WeatherPrepareBuffer(value) => {
                 self.game.set_weather_buffer(value);
             }
+            WeatherReset
+            | WeatherSetParam { .. }
+            | CarUnbreakable { .. }
+            | CarRepair { .. }
+            | EntityEnterDoor { .. }
+            | EntityMoveToFrame { .. }
+            | EntityRunCloserTo { .. }
+            | EntityStepAway { .. }
+            | EntityStrafe { .. }
+            | EntityJump { .. } => {}
             FreerideScoreOn(on) => {
                 let hud = self
                     .indicators

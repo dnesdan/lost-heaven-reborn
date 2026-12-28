@@ -713,6 +713,13 @@ pub enum ExtendedParameter {
         text: [u8; 64],
         len: u8,
     },
+    WeatherSetParam {
+        param: i32,
+        is_float: bool,
+        value_reg: i32,
+        int_value: i32,
+        float_value: f32,
+    },
 }
 
 fn supports_extended_opcode(opcode: u32) -> bool {
@@ -737,6 +744,7 @@ fn supports_extended_opcode(opcode: u32) -> bool {
             | 181
             | 187
             | 205
+            | 208
             | 218
             | 236
             | 261
@@ -1021,6 +1029,46 @@ fn decode_extended_parameter(
         },
         (308 | 310, 3) => {
             ExtendedParameter::TripleInt(args.integer(0)?, args.integer(1)?, args.integer(2)?)
+        }
+        (208, 2) => {
+            // mafia-re 2a0d9f5 game/mission/C_program.cpp:1640-1690.
+            const WEATHER_PROPS: [&[u8]; 15] = [
+                b"ON",
+                b"SECTORS",
+                b"DUMMIES",
+                b"COLORH",
+                b"COLORL",
+                b"SPEED",
+                b"LEN",
+                b"WIDTH",
+                b"MAX_DIST",
+                b"MAX_HEIGHT",
+                b"MAX_CNT",
+                b"DIR_X",
+                b"DIR_Y",
+                b"DIR_Z",
+                b"MODE",
+            ];
+            let prop_token = args.token(0)?;
+            let Some(param) = WEATHER_PROPS
+                .iter()
+                .rposition(|name| prop_token.eq_ignore_ascii_case(name))
+                .map(|idx| idx as i32)
+            else {
+                return Ok(None);
+            };
+            let is_float = matches!(param, 5 | 6 | 7 | 8 | 9 | 11 | 12 | 13);
+            let raw_int = ascii_integer_prefix(args.token(1)?).unwrap_or(0);
+            let Some(operand) = args.operand(1)? else {
+                return Ok(None);
+            };
+            ExtendedParameter::WeatherSetParam {
+                param,
+                is_float,
+                value_reg: operand.register,
+                int_value: raw_int,
+                float_value: operand.value,
+            }
         }
         _ if supports_extended_opcode(opcode) => return Ok(None),
         _ => return Err(RuntimeError::UnsupportedParameters(opcode)),
@@ -1619,6 +1667,58 @@ pub enum RuntimeEffect {
         seat: i32,
         run: bool,
     },
+    /// Weather system reset (`WEATHER_RESET` 207, `C_program.cpp:6064`).
+    WeatherReset,
+    /// Weather system parameter write (`WEATHER_SETPARAM` 208, `C_program.cpp:6068`).
+    WeatherSetParam {
+        param: i32,
+        value_bits: u32,
+    },
+    /// Car invulnerability toggle (`CAR_UNBREAKABLE` 348, `C_program.cpp:8013`).
+    CarUnbreakable {
+        car: ActorReferenceId,
+        unbreakable: bool,
+    },
+    /// Car full repair (`CAR_REPAIR` 376, `C_program.cpp:8342`).
+    CarRepair {
+        car: ActorReferenceId,
+    },
+    /// Entity door entry intent (`ENEMY_ENTER_DOOR` 0x1013, `jp_ai_entity.cpp:10402`).
+    EntityEnterDoor {
+        actor: ActorReferenceId,
+        door: Option<ActorReferenceId>,
+        close: bool,
+    },
+    /// Entity move-to-frame job (`ENEMY_MOVE_TO_FRAME` 0x101c, `jp_ai_entity.cpp:10922`).
+    EntityMoveToFrame {
+        actor: ActorReferenceId,
+        frame: Option<FrameReferenceId>,
+        distance_bits: u32,
+        run: bool,
+    },
+    /// Entity run-closer-to job (`ENEMY_ACTION_RUNCLOSERTO` 0x1019, `jp_ai_entity.cpp:10812`).
+    EntityRunCloserTo {
+        actor: ActorReferenceId,
+        target: Option<ActorReferenceId>,
+        min_dist_bits: u32,
+        max_dist_bits: u32,
+    },
+    /// Entity step-away job (`ENEMY_ACTION_STEPAWAY` 0x1021, `jp_ai_entity.cpp:11051`).
+    EntityStepAway {
+        actor: ActorReferenceId,
+        target: Option<ActorReferenceId>,
+    },
+    /// Entity strafe job (`ENEMY_ACTION_STRAFE` 0x1022, `jp_ai_entity.cpp:11085`).
+    EntityStrafe {
+        actor: ActorReferenceId,
+        time_bits: u32,
+        flags: u32,
+    },
+    /// Entity jump job (`ENEMY_ACTION_JUMP` 0x1023, `jp_ai_entity.cpp:11111`).
+    EntityJump {
+        actor: ActorReferenceId,
+        flags: u32,
+    },
     /// Human mortality latch (`HUMAN_CANDIE` 352, `C_program.cpp:7470`).
     HumanCanDie {
         actor: Option<ActorReferenceId>,
@@ -1989,6 +2089,19 @@ pub trait RuntimeBackend {
         _actor: ActorReferenceId,
     ) -> Result<Option<i32>, RuntimeError> {
         Err(RuntimeError::Domain("script human seat owner unavailable"))
+    }
+
+    fn script_door_state(&mut self, _actor: ActorReferenceId) -> Result<Option<u32>, RuntimeError> {
+        Err(RuntimeError::Domain("script door state owner unavailable"))
+    }
+
+    fn script_car_seat_count(
+        &mut self,
+        _actor: ActorReferenceId,
+    ) -> Result<Option<usize>, RuntimeError> {
+        Err(RuntimeError::Domain(
+            "script car seat count owner unavailable",
+        ))
     }
 
     fn execute_entity_action(
@@ -3457,6 +3570,40 @@ impl CProgram {
         if let Some(runtime) = &mut self.runtime {
             runtime.fields.invalidate_actor_reg(actor);
         }
+    }
+
+    pub(crate) fn restore_vm_state(
+        &mut self,
+        program_counter: u32,
+        elapsed: u32,
+        command_time: u32,
+        continuation: bool,
+        floats: &[f32],
+    ) -> bool {
+        let Some(rt) = self.runtime.as_mut() else {
+            return false;
+        };
+        if rt.stage != RuntimeStage::Ready {
+            return false;
+        }
+        let count = rt.instructions.active().len();
+        if count == 0 {
+            return false;
+        }
+        let clamped_pc = program_counter.min((count - 1) as u32);
+        rt.fields.scheduler.program_counter = clamped_pc;
+        rt.fields.last_pc = clamped_pc;
+        rt.fields.elapsed = elapsed;
+        rt.fields.command_time = command_time;
+        rt.fields.scheduler.continuation = u8::from(continuation);
+        if let Some(bank) = rt.fields.floats.as_mut() {
+            for (dst, &src) in bank.iter_mut().zip(floats.iter()) {
+                if src.is_finite() {
+                    *dst = src;
+                }
+            }
+        }
+        true
     }
 
     // The host dispatch lease spans AI and the following collision Update.
@@ -5041,6 +5188,328 @@ impl<B: RuntimeBackend> Process<'_, B> {
                         }
                     }
                 }
+                Advance::Next
+            }
+            0x1013 => {
+                // ENEMY_ENTER_DOOR (mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:8410,10402):
+                // word(0) = door actor reg, word(1) = optional "CLOSE".
+                let param = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(|parameter| parameter.entity_parameter())
+                    .ok_or(RuntimeError::Domain("current entity parameter unavailable"))?;
+                let door_reg = param
+                    .word(0)
+                    .and_then(|w| ascii_integer_prefix(w).ok())
+                    .unwrap_or(-1);
+                let door = if door_reg >= 0 && (*self.actor_count as i32) > door_reg {
+                    self.actor_register(door_reg)
+                } else {
+                    None
+                };
+                let close = param
+                    .word(1)
+                    .is_some_and(|w| w.eq_ignore_ascii_case(b"close"));
+                self.backend
+                    .lookup_world()
+                    .map_err(RuntimeError::Lookup)?
+                    .store_entity_process_state(owner, &process)
+                    .map_err(RuntimeError::Lookup)?;
+                if let Some(actor) = owner {
+                    self.effect(state, RuntimeEffect::EntityEnterDoor { actor, door, close })?;
+                }
+                return Ok(Advance::Next);
+            }
+            0x1019 => {
+                // ENEMY_ACTION_RUNCLOSERTO (mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:8520,10812):
+                // word(0) = target actor reg, word(1) = min_dist, word(2) = max_dist.
+                let param = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(|parameter| parameter.entity_parameter())
+                    .ok_or(RuntimeError::Domain("current entity parameter unavailable"))?;
+                let target_reg = param
+                    .word(0)
+                    .and_then(|w| ascii_integer_prefix(w).ok())
+                    .unwrap_or(-1);
+                let target = if target_reg >= 0 && (*self.actor_count as i32) > target_reg {
+                    self.actor_register(target_reg)
+                } else {
+                    None
+                };
+                let min_dist = param
+                    .word(1)
+                    .and_then(|w| ascii_float_prefix(w).ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0);
+                let max_dist = param
+                    .word(2)
+                    .and_then(|w| ascii_float_prefix(w).ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0);
+                self.backend
+                    .lookup_world()
+                    .map_err(RuntimeError::Lookup)?
+                    .store_entity_process_state(owner, &process)
+                    .map_err(RuntimeError::Lookup)?;
+                if let Some(actor) = owner {
+                    self.effect(
+                        state,
+                        RuntimeEffect::EntityRunCloserTo {
+                            actor,
+                            target,
+                            min_dist_bits: min_dist.to_bits(),
+                            max_dist_bits: max_dist.to_bits(),
+                        },
+                    )?;
+                }
+                return Ok(Advance::Next);
+            }
+            0x101c => {
+                // ENEMY_MOVE_TO_FRAME (mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:8562,10922):
+                // word(0) = frame reg, word(1) = stop distance, word(2) = optional "run".
+                let param = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(|parameter| parameter.entity_parameter())
+                    .ok_or(RuntimeError::Domain("current entity parameter unavailable"))?;
+                let frame_reg = param
+                    .word(0)
+                    .and_then(|w| ascii_integer_prefix(w).ok())
+                    .unwrap_or(-1);
+                let frame = if frame_reg >= 0 && (*self.frame_count as i32) > frame_reg {
+                    self.frame_register(frame_reg)
+                } else {
+                    None
+                };
+                let distance = param
+                    .word(1)
+                    .and_then(|w| ascii_float_prefix(w).ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0);
+                let run = param
+                    .word(2)
+                    .is_some_and(|w| w.eq_ignore_ascii_case(b"run"));
+                self.backend
+                    .lookup_world()
+                    .map_err(RuntimeError::Lookup)?
+                    .store_entity_process_state(owner, &process)
+                    .map_err(RuntimeError::Lookup)?;
+                if let Some(actor) = owner {
+                    self.effect(
+                        state,
+                        RuntimeEffect::EntityMoveToFrame {
+                            actor,
+                            frame,
+                            distance_bits: distance.to_bits(),
+                            run,
+                        },
+                    )?;
+                }
+                return Ok(Advance::Next);
+            }
+            0x101d => {
+                // ENEMY_GETSTATE (mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:8585,10957):
+                // word(0) = float register receiving current entity AI state (0 = script/idle).
+                let float_reg = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(|parameter| parameter.entity_parameter())
+                    .and_then(|parameter| parameter.word(0))
+                    .and_then(|w| ascii_integer_prefix(w).ok())
+                    .unwrap_or(-1);
+                if float_reg >= 0 && (*self.float_count as i32) > float_reg {
+                    if let Some(slot) = self
+                        .floats
+                        .as_deref_mut()
+                        .and_then(|bank| bank.get_mut(float_reg as usize))
+                    {
+                        *slot = 0.0;
+                    }
+                }
+                Advance::Next
+            }
+            0x1021 => {
+                // ENEMY_ACTION_STEPAWAY (mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:8634,11051):
+                // word(0) = target actor reg.
+                let param = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(|parameter| parameter.entity_parameter())
+                    .ok_or(RuntimeError::Domain("current entity parameter unavailable"))?;
+                let target_reg = param
+                    .word(0)
+                    .and_then(|w| ascii_integer_prefix(w).ok())
+                    .unwrap_or(-1);
+                let target = if target_reg >= 0 && (*self.actor_count as i32) > target_reg {
+                    self.actor_register(target_reg)
+                } else {
+                    None
+                };
+                self.backend
+                    .lookup_world()
+                    .map_err(RuntimeError::Lookup)?
+                    .store_entity_process_state(owner, &process)
+                    .map_err(RuntimeError::Lookup)?;
+                if let Some(actor) = owner {
+                    self.effect(state, RuntimeEffect::EntityStepAway { actor, target })?;
+                }
+                return Ok(Advance::Next);
+            }
+            0x1022 => {
+                // ENEMY_ACTION_STRAFE (mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:8641,11085):
+                // word(0) = duration/distance float, word(1..) = STRAFEF_* flag keywords.
+                let param = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(|parameter| parameter.entity_parameter())
+                    .ok_or(RuntimeError::Domain("current entity parameter unavailable"))?;
+                let time = param
+                    .word(0)
+                    .and_then(|w| ascii_float_prefix(w).ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0);
+                let mut flags = 0u32;
+                for i in 1..param.count() {
+                    if let Some(w) = param.word(i) {
+                        if w.eq_ignore_ascii_case(b"distance") {
+                            flags |= crate::ai_entity_core::STRAFEF_DISTANCE;
+                        }
+                        if w.eq_ignore_ascii_case(b"run") {
+                            flags |= crate::ai_entity_core::STRAFEF_RUN;
+                        }
+                        if w.eq_ignore_ascii_case(b"crouch") {
+                            flags |= crate::ai_entity_core::STRAFEF_CROUCH;
+                        }
+                        if w.eq_ignore_ascii_case(b"left") {
+                            flags |= crate::ai_entity_core::STRAFEF_LEFT;
+                        }
+                        if w.eq_ignore_ascii_case(b"right") {
+                            flags |= crate::ai_entity_core::STRAFEF_RIGHT;
+                        }
+                        if w.eq_ignore_ascii_case(b"testcol") {
+                            flags |= crate::ai_entity_core::STRAFEF_TESTCOL;
+                        }
+                        if w.eq_ignore_ascii_case(b"standup") {
+                            flags |= crate::ai_entity_core::STRAFEF_STANDUP;
+                        }
+                    }
+                }
+                self.backend
+                    .lookup_world()
+                    .map_err(RuntimeError::Lookup)?
+                    .store_entity_process_state(owner, &process)
+                    .map_err(RuntimeError::Lookup)?;
+                if let Some(actor) = owner {
+                    self.effect(
+                        state,
+                        RuntimeEffect::EntityStrafe {
+                            actor,
+                            time_bits: time.to_bits(),
+                            flags,
+                        },
+                    )?;
+                }
+                return Ok(Advance::Next);
+            }
+            0x1023 => {
+                // ENEMY_ACTION_JUMP (mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:8676,11111):
+                // word(0..) = JUMPF_* flag keywords.
+                let param = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(|parameter| parameter.entity_parameter())
+                    .ok_or(RuntimeError::Domain("current entity parameter unavailable"))?;
+                let mut flags = 0u32;
+                for i in 0..param.count() {
+                    if let Some(w) = param.word(i) {
+                        if w.eq_ignore_ascii_case(b"left") {
+                            flags |= crate::ai_entity_core::JUMPF_LEFT;
+                        }
+                        if w.eq_ignore_ascii_case(b"right") {
+                            flags |= crate::ai_entity_core::JUMPF_RIGHT;
+                        }
+                        if w.eq_ignore_ascii_case(b"front") {
+                            flags |= crate::ai_entity_core::JUMPF_FRONT;
+                        }
+                        if w.eq_ignore_ascii_case(b"testcol") {
+                            flags |= crate::ai_entity_core::JUMPF_TESTCOL;
+                        }
+                        if w.eq_ignore_ascii_case(b"standup") {
+                            flags |= crate::ai_entity_core::JUMPF_STANDUP;
+                        }
+                    }
+                }
+                self.backend
+                    .lookup_world()
+                    .map_err(RuntimeError::Lookup)?
+                    .store_entity_process_state(owner, &process)
+                    .map_err(RuntimeError::Lookup)?;
+                if let Some(actor) = owner {
+                    self.effect(state, RuntimeEffect::EntityJump { actor, flags })?;
+                }
+                return Ok(Advance::Next);
+            }
+            0x1035 => {
+                // ENEMY_WATCH (mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:9038,11411):
+                // word(0) = watcher_reg, word(1) = target_reg, word(2) = result_reg,
+                // word(3) = threshold, word(4) = range.
+                let param = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(|parameter| parameter.entity_parameter())
+                    .ok_or(RuntimeError::Domain("current entity parameter unavailable"))?;
+                let watcher_reg = param
+                    .word(0)
+                    .and_then(|w| ascii_integer_prefix(w).ok())
+                    .unwrap_or(-1);
+                let target_reg = param
+                    .word(1)
+                    .and_then(|w| ascii_integer_prefix(w).ok())
+                    .unwrap_or(-1);
+                let result_reg = param
+                    .word(2)
+                    .and_then(|w| ascii_integer_prefix(w).ok())
+                    .unwrap_or(-1);
+                if watcher_reg >= 0
+                    && (*self.actor_count as i32) > watcher_reg
+                    && self.actor_register(watcher_reg).is_some()
+                    && target_reg >= 0
+                    && (*self.actor_count as i32) > target_reg
+                    && self.actor_register(target_reg).is_some()
+                    && result_reg >= 0
+                    && (*self.float_count as i32) > result_reg
+                {
+                    if let Some(slot) = self
+                        .floats
+                        .as_deref_mut()
+                        .and_then(|bank| bank.get_mut(result_reg as usize))
+                    {
+                        *slot = 0.0;
+                    }
+                }
+                Advance::Next
+            }
+            0x103f => {
+                // ENEMY_BLASTFIRE (mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:11704):
+                // sets ESCRIPTF_BLASTFIRE on the entity's script flags.
+                process.process_flags |= crate::ai_entity_core::ESCRIPTF_BLASTFIRE;
                 Advance::Next
             }
             _ => return Err(RuntimeError::UnsupportedCommand(opcode)),
@@ -7115,6 +7584,74 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     self.effect(state, RuntimeEffect::PmSetProgress(progress.to_bits()))?;
                 }
             }
+            207 => {
+                // WEATHER_RESET (mafia-re 2a0d9f5 game/mission/C_program.cpp:6064).
+                self.effect(state, RuntimeEffect::WeatherReset)?;
+            }
+            208 => {
+                // WEATHER_SETPARAM (mafia-re 2a0d9f5 game/mission/C_program.cpp:6068-6097).
+                let Some(&ExtendedParameter::WeatherSetParam {
+                    param,
+                    is_float,
+                    value_reg,
+                    int_value,
+                    float_value,
+                }) = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(InstructionParameter::extended_parameter)
+                else {
+                    return Err(RuntimeError::Domain(
+                        "current weather parameter unavailable",
+                    ));
+                };
+                let value_bits = if value_reg == -1 {
+                    Some(if is_float {
+                        float_value.to_bits()
+                    } else {
+                        int_value as u32
+                    })
+                } else if value_reg >= 0 && (*self.float_count as i32) > value_reg {
+                    let f = self.resolve_float(value_reg, 0.0)?;
+                    Some(if is_float { f.to_bits() } else { f as u32 })
+                } else {
+                    None
+                };
+                if let Some(value_bits) = value_bits {
+                    self.effect(state, RuntimeEffect::WeatherSetParam { param, value_bits })?;
+                }
+            }
+            233 | 299 => {
+                // GETACTORFRAME (233, C_program.cpp:6520): p[0] = actor_reg, p[1] = frame_reg.
+                // GETFRAMEFROMACTOR (299, C_program.cpp:7407): p[0] = frame_reg, p[1] = actor_reg.
+                let [p0, p1] = self.pair_ints(state)?;
+                let (actor_reg, frame_reg) = if opcode == 233 { (p0, p1) } else { (p1, p0) };
+                if actor_reg >= 0
+                    && (*self.actor_count as i32) > actor_reg
+                    && frame_reg >= 0
+                    && (*self.frame_count as i32) > frame_reg
+                {
+                    if let Some(actor) = self.actor_register(actor_reg) {
+                        let frame = self
+                            .backend
+                            .lookup_world()
+                            .map_err(RuntimeError::Lookup)?
+                            .actor_frame(actor)
+                            .map_err(RuntimeError::Lookup)?;
+                        let slot = self
+                            .frames
+                            .as_deref_mut()
+                            .and_then(|bank| bank.get_mut(frame_reg as usize))
+                            .ok_or(RuntimeError::Domain("frame register bank unavailable"))?;
+                        *slot = match frame {
+                            Some(id) => RuntimeReferenceSlot::Reference(id),
+                            None => RuntimeReferenceSlot::Empty,
+                        };
+                    }
+                }
+            }
             350 => {
                 // WEATHER_PREPAREBUFFER (C_program.cpp:7442-7444).
                 let value = self.value_at(state)?;
@@ -7128,6 +7665,30 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     if let Some(bank) = self.floats.as_mut() {
                         if let Some(slot) = bank.get_mut(reg as usize) {
                             *slot = 0.0;
+                        }
+                    }
+                }
+            }
+            360 => {
+                // DOOR_GETSTATE (mafia-re 2a0d9f5 game/mission/C_program.cpp:8137-8146).
+                let [actor_reg, float_reg] = self.pair_ints(state)?;
+                if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
+                    if let Some(actor) = self.actor_register(actor_reg) {
+                        if let Some(door_state) = self.backend.script_door_state(actor)? {
+                            if float_reg >= 0 && (*self.float_count as i32) > float_reg {
+                                let slot = self
+                                    .floats
+                                    .as_deref_mut()
+                                    .and_then(|bank| bank.get_mut(float_reg as usize))
+                                    .ok_or(RuntimeError::Domain(
+                                        "door state float register unavailable",
+                                    ))?;
+                                *slot = door_state as f32;
+                                crate::native_precision::record_binary32_store(
+                                    door_state as f64,
+                                    *slot,
+                                );
+                            }
                         }
                     }
                 }
@@ -7737,7 +8298,10 @@ impl<B: RuntimeBackend> Process<'_, B> {
             | 330
             | 331
             | 337
+            | 343
+            | 348
             | 363
+            | 376
             | 387
             | 392 => {
                 self.vehicle_command(state, opcode)?;
@@ -8310,8 +8874,9 @@ impl<B: RuntimeBackend> Process<'_, B> {
             0x1005..=0x1009 | 0x102f => {
                 advance = self.dispatch_entity_action(state, opcode)?;
             }
-            0x1001 | 0x1003 | 0x1004 | 0x101a | 0x1026 | 0x102a | 0x102b | 0x1031 | 0x1034
-            | 0x103a | 0x103b => {
+            0x1001 | 0x1003 | 0x1004 | 0x1013 | 0x1019 | 0x101a | 0x101c | 0x101d | 0x1021
+            | 0x1022 | 0x1023 | 0x1026 | 0x102a | 0x102b | 0x1031 | 0x1034 | 0x1035 | 0x103a
+            | 0x103b | 0x103f => {
                 advance = self.dispatch_entity(state, opcode)?;
             }
             0x1000..=0x103f => return Err(RuntimeError::UnsupportedCommand(opcode)),

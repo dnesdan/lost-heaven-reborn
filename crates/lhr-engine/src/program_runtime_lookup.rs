@@ -242,6 +242,33 @@ impl<B: RuntimeBackend, W: RuntimeLookupWorld> RuntimeBackend for LookupRuntimeB
         }
         Ok(Some(-1))
     }
+    fn script_door_state(&mut self, actor: ActorReferenceId) -> Result<Option<u32>, RuntimeError> {
+        let (world, _) = self
+            .world
+            .mission_actor_owners()
+            .map_err(RuntimeError::Effect)?;
+        let error = |e| RuntimeError::Effect(format!("DOOR_GETSTATE: {e:?}"));
+        if world.actor_type_word(actor).map_err(error)? != crate::door_actor::ACTOR_DOOR {
+            return Ok(None);
+        }
+        let door = world.door(actor).map_err(error)?;
+        Ok(Some(door.state))
+    }
+    fn script_car_seat_count(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<Option<usize>, RuntimeError> {
+        let (world, _) = self
+            .world
+            .mission_actor_owners()
+            .map_err(RuntimeError::Effect)?;
+        let error = |e| RuntimeError::Effect(format!("CAR_GETSEATCOUNT: {e:?}"));
+        if world.actor_type_word(actor).map_err(error)? != crate::human_actor::ACTOR_CAR {
+            return Ok(None);
+        }
+        let car = world.car(actor).map_err(error)?;
+        Ok(Some(car.num_seats()))
+    }
     fn script_control(&mut self, command: super::ScriptControl<'_>) -> Result<(), RuntimeError> {
         let (world, arena) = self
             .world
