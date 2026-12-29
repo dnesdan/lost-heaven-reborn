@@ -84,7 +84,7 @@ impl MissionLoadSession {
         // 1. Base C_actor::GameInit (`0x569531`).
         self.loader
             .as_mut()
-            .unwrap()
+            .ok_or("C_bridge: no loaded mission actors")?
             .content
             .actors
             .world
@@ -92,7 +92,13 @@ impl MissionLoadSession {
 
         // 2. State reset + SetActState(ACTSTATE_ACTIVE) + clamp zero timers (`0x569536..0x5695bb`).
         let (actor_frame, other_frame, index) = {
-            let world = &mut self.loader.as_mut().unwrap().content.actors.world;
+            let world = &mut self
+                .loader
+                .as_mut()
+                .ok_or("C_bridge: no loaded mission actors")?
+                .content
+                .actors
+                .world;
             let state_act_changed = self.game_inline.act_state_changed_mut();
             let frame_ref = world
                 .state(actor)
@@ -172,7 +178,7 @@ impl MissionLoadSession {
             let b = self
                 .loader
                 .as_mut()
-                .unwrap()
+                .ok_or("C_bridge: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -201,7 +207,7 @@ impl MissionLoadSession {
         let sound = self.bridge_create_sound(scene, SoundKind::Ambient, parent, Some(midpoint))?;
         self.loader
             .as_mut()
-            .unwrap()
+            .ok_or("C_bridge: no loaded mission actors")?
             .content
             .actors
             .world
@@ -213,7 +219,7 @@ impl MissionLoadSession {
             self.bridge_create_sound(scene, SoundKind::Ambient, parent, Some(midpoint))?;
         self.loader
             .as_mut()
-            .unwrap()
+            .ok_or("C_bridge: no loaded mission actors")?
             .content
             .actors
             .world
@@ -264,7 +270,7 @@ impl MissionLoadSession {
             let b = self
                 .loader
                 .as_mut()
-                .unwrap()
+                .ok_or("C_bridge: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -311,7 +317,7 @@ impl MissionLoadSession {
             let b = self
                 .loader
                 .as_mut()
-                .unwrap()
+                .ok_or("C_bridge: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -326,7 +332,7 @@ impl MissionLoadSession {
             let b = self
                 .loader
                 .as_mut()
-                .unwrap()
+                .ok_or("C_bridge: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -350,7 +356,7 @@ impl MissionLoadSession {
                 let globals = self
                     .loader
                     .as_mut()
-                    .unwrap()
+                    .ok_or("C_bridge: no loaded mission actors")?
                     .content
                     .actors
                     .world
@@ -394,7 +400,7 @@ impl MissionLoadSession {
                     let ship = &mut self
                         .loader
                         .as_mut()
-                        .unwrap()
+                        .ok_or("C_bridge: no loaded mission actors")?
                         .content
                         .actors
                         .world
@@ -443,7 +449,7 @@ impl MissionLoadSession {
                     self.bridge_create_sound(scene, SoundKind::Point, Some(root), None)?;
                 self.loader
                     .as_mut()
-                    .unwrap()
+                    .ok_or("C_bridge: no loaded mission actors")?
                     .content
                     .actors
                     .world
@@ -454,7 +460,7 @@ impl MissionLoadSession {
 
             self.loader
                 .as_mut()
-                .unwrap()
+                .ok_or("C_bridge: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -487,7 +493,13 @@ impl MissionLoadSession {
         time: u32,
     ) -> Result<(), String> {
         let (index, state, shut, sound, signal_sound, actor_frame, other_frame) = {
-            let world = &mut self.loader.as_mut().unwrap().content.actors.world;
+            let world = &mut self
+                .loader
+                .as_mut()
+                .ok_or("C_bridge: no loaded mission actors")?
+                .content
+                .actors
+                .world;
             let frame_ref = world
                 .state(actor)
                 .map_err(|error| format!("C_bridge::AI state: {error:?}"))?
@@ -519,7 +531,13 @@ impl MissionLoadSession {
         match state {
             BRIDGE_SIGNAL => {
                 let (expired, sound_start) = {
-                    let world = &mut self.loader.as_mut().unwrap().content.actors.world;
+                    let world = &mut self
+                        .loader
+                        .as_mut()
+                        .ok_or("C_bridge: no loaded mission actors")?
+                        .content
+                        .actors
+                        .world;
                     world.bridge_globals_mut().bridge_is_up[index] = 0;
                     let car_count = world.bridge_traffic_registry().get_bridge_car_count(actor);
                     let b = world
@@ -544,7 +562,13 @@ impl MissionLoadSession {
             }
             BRIDGE_START => {
                 {
-                    let world = &mut self.loader.as_mut().unwrap().content.actors.world;
+                    let world = &mut self
+                        .loader
+                        .as_mut()
+                        .ok_or("C_bridge: no loaded mission actors")?
+                        .content
+                        .actors
+                        .world;
                     world.bridge_globals_mut().bridge_is_up[index] = 0;
                     world
                         .bridge_mut(actor)
@@ -557,7 +581,7 @@ impl MissionLoadSession {
                         let b = self
                             .loader
                             .as_mut()
-                            .unwrap()
+                            .ok_or("C_bridge: no loaded mission actors")?
                             .content
                             .actors
                             .world
@@ -575,7 +599,7 @@ impl MissionLoadSession {
                     let b = self
                         .loader
                         .as_mut()
-                        .unwrap()
+                        .ok_or("C_bridge: no loaded mission actors")?
                         .content
                         .actors
                         .world
@@ -591,7 +615,13 @@ impl MissionLoadSession {
             }
             BRIDGE_RAISING => {
                 let reached_up = {
-                    let world = &mut self.loader.as_mut().unwrap().content.actors.world;
+                    let world = &mut self
+                        .loader
+                        .as_mut()
+                        .ok_or("C_bridge: no loaded mission actors")?
+                        .content
+                        .actors
+                        .world;
                     world.bridge_globals_mut().bridge_is_up[index] = 0;
                     let b = world
                         .bridge_mut(actor)
@@ -616,7 +646,13 @@ impl MissionLoadSession {
             }
             BRIDGE_UP => {
                 let start_lower = {
-                    let world = &mut self.loader.as_mut().unwrap().content.actors.world;
+                    let world = &mut self
+                        .loader
+                        .as_mut()
+                        .ok_or("C_bridge: no loaded mission actors")?
+                        .content
+                        .actors
+                        .world;
                     world.bridge_globals_mut().bridge_is_up[index] = 1;
                     let need_up = world.bridge_globals().bridge_need_up[index];
                     let b = world
@@ -643,7 +679,13 @@ impl MissionLoadSession {
             }
             BRIDGE_LOWERING => {
                 let reached_down = {
-                    let world = &mut self.loader.as_mut().unwrap().content.actors.world;
+                    let world = &mut self
+                        .loader
+                        .as_mut()
+                        .ok_or("C_bridge: no loaded mission actors")?
+                        .content
+                        .actors
+                        .world;
                     world.bridge_globals_mut().bridge_is_up[index] = 0;
                     let b = world
                         .bridge_mut(actor)
@@ -665,7 +707,7 @@ impl MissionLoadSession {
                     let b = self
                         .loader
                         .as_mut()
-                        .unwrap()
+                        .ok_or("C_bridge: no loaded mission actors")?
                         .content
                         .actors
                         .world
@@ -682,7 +724,13 @@ impl MissionLoadSession {
             }
             _ => {
                 let start_signal = {
-                    let world = &mut self.loader.as_mut().unwrap().content.actors.world;
+                    let world = &mut self
+                        .loader
+                        .as_mut()
+                        .ok_or("C_bridge: no loaded mission actors")?
+                        .content
+                        .actors
+                        .world;
                     world.bridge_globals_mut().bridge_is_up[index] = 0;
                     let need_up = world.bridge_globals().bridge_need_up[index];
                     let b = world
@@ -706,7 +754,7 @@ impl MissionLoadSession {
                     self.bridge_play_sound(signal_sound, sound_signal, true, false)?;
                     self.loader
                         .as_mut()
-                        .unwrap()
+                        .ok_or("C_bridge: no loaded mission actors")?
                         .content
                         .actors
                         .world
@@ -721,7 +769,7 @@ impl MissionLoadSession {
             let b = self
                 .loader
                 .as_ref()
-                .unwrap()
+                .ok_or("C_bridge: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -749,7 +797,7 @@ impl MissionLoadSession {
                 .map_err(|error| format!("C_bridge::AI other_frame->Update: {error:?}"))?;
             self.loader
                 .as_mut()
-                .unwrap()
+                .ok_or("C_bridge: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -767,7 +815,13 @@ impl MissionLoadSession {
         time: u32,
     ) -> Result<(), String> {
         let (actor_frame, other_frame, colls, other_colls) = {
-            let world = &self.loader.as_ref().unwrap().content.actors.world;
+            let world = &self
+                .loader
+                .as_ref()
+                .ok_or("C_bridge: no loaded mission actors")?
+                .content
+                .actors
+                .world;
             let frame_ref = world
                 .state(actor)
                 .map_err(|error| format!("C_bridge::Update state: {error:?}"))?
@@ -795,7 +849,7 @@ impl MissionLoadSession {
             let b = self
                 .loader
                 .as_mut()
-                .unwrap()
+                .ok_or("C_bridge: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -842,7 +896,7 @@ impl MissionLoadSession {
             let b = self
                 .loader
                 .as_ref()
-                .unwrap()
+                .ok_or("C_bridge: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -860,7 +914,7 @@ impl MissionLoadSession {
             let globals = self
                 .loader
                 .as_mut()
-                .unwrap()
+                .ok_or("C_bridge: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -875,7 +929,7 @@ impl MissionLoadSession {
                 let ship = &mut self
                     .loader
                     .as_mut()
-                    .unwrap()
+                    .ok_or("C_bridge: no loaded mission actors")?
                     .content
                     .actors
                     .world
@@ -888,7 +942,7 @@ impl MissionLoadSession {
             let dist = self
                 .loader
                 .as_ref()
-                .unwrap()
+                .ok_or("C_bridge: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -911,7 +965,7 @@ impl MissionLoadSession {
                     let ship = &mut self
                         .loader
                         .as_mut()
-                        .unwrap()
+                        .ok_or("C_bridge: no loaded mission actors")?
                         .content
                         .actors
                         .world
@@ -926,7 +980,7 @@ impl MissionLoadSession {
                 let next_dist = self
                     .loader
                     .as_ref()
-                    .unwrap()
+                    .ok_or("C_bridge: no loaded mission actors")?
                     .content
                     .actors
                     .world
@@ -938,7 +992,7 @@ impl MissionLoadSession {
                 let globals = self
                     .loader
                     .as_mut()
-                    .unwrap()
+                    .ok_or("C_bridge: no loaded mission actors")?
                     .content
                     .actors
                     .world

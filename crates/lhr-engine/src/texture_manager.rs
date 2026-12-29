@@ -461,6 +461,32 @@ impl TextureManager {
     pub fn creation_progress(&self) -> Option<&CreationProgress> {
         self.creation.as_ref()
     }
+    fn creation_mut(&mut self) -> Result<&mut CreationProgress, ManagerError> {
+        self.creation.as_mut().ok_or(ManagerError::Incoherent)
+    }
+    fn creation_ref(&self) -> Result<&CreationProgress, ManagerError> {
+        self.creation.as_ref().ok_or(ManagerError::Incoherent)
+    }
+    fn registry_mut(&mut self) -> Result<&mut RegistryIntake, ManagerError> {
+        self.registry
+            .as_mut()
+            .ok_or(ManagerError::CreationUnavailable)
+    }
+    fn registry_ref(&self) -> Result<&RegistryIntake, ManagerError> {
+        self.registry
+            .as_ref()
+            .ok_or(ManagerError::CreationUnavailable)
+    }
+    fn release_mut(&mut self) -> Result<&mut ManagedReleaseIntake, ManagerError> {
+        self.release
+            .as_mut()
+            .ok_or(ManagerError::ReleaseUnavailable)
+    }
+    fn release_ref(&self) -> Result<&ManagedReleaseIntake, ManagerError> {
+        self.release
+            .as_ref()
+            .ok_or(ManagerError::ReleaseUnavailable)
+    }
     pub(crate) fn configure_registry(
         &mut self,
         input: RegistryIntake,
@@ -581,7 +607,7 @@ impl TextureManager {
         });
         macro_rules! effect {
             ($stage:ident, $call:expr) => {{
-                self.creation.as_mut().unwrap().stage = ManagedStage::$stage;
+                self.creation_mut()?.stage = ManagedStage::$stage;
                 $call.map_err(|error| ManagedOperationError::Backend {
                     stage: ManagedStage::$stage,
                     error,
@@ -589,16 +615,16 @@ impl TextureManager {
                 })?
             }};
         }
-        let result = (|| {
+        let result: Result<bool, ManagedOperationError<E>> = (|| {
             let record = effect!(
                 AllocateRecord,
                 effects
                     .creation_effects()
-                    .unwrap()
+                    .ok_or(ManagerError::CreationUnavailable)?
                     .allocate_managed_record(20)
             )
             .ok_or(ManagerError::UnsupportedAllocation)?;
-            self.creation.as_mut().unwrap().record = Some(record);
+            self.creation_mut()?.record = Some(record);
             if self.aliases(record.0, forbidden) {
                 return Err(ManagerError::InvalidIdentity.into());
             }
@@ -607,30 +633,30 @@ impl TextureManager {
                 WriteRecord,
                 effects
                     .creation_effects()
-                    .unwrap()
+                    .ok_or(ManagerError::CreationUnavailable)?
                     .write_managed_record(record, RecordWrite::Owner(texture))
             );
             effect!(
                 WriteRecord,
                 effects
                     .creation_effects()
-                    .unwrap()
+                    .ok_or(ManagerError::CreationUnavailable)?
                     .write_managed_record(record, RecordWrite::LastFrame(0))
             );
-            let pool = self.creation.as_ref().unwrap().fields.pool;
+            let pool = self.creation_ref()?.fields.pool;
             if flags & 0x200 != 0 && formats.dxt != 0 {
                 effect!(
                     WriteRecord,
                     effects
                         .creation_effects()
-                        .unwrap()
+                        .ok_or(ManagerError::CreationUnavailable)?
                         .write_managed_record(record, RecordWrite::Format(format))
                 );
                 effect!(
                     WriteRecord,
                     effects
                         .creation_effects()
-                        .unwrap()
+                        .ok_or(ManagerError::CreationUnavailable)?
                         .write_managed_record(record, RecordWrite::Pool(pool))
                 );
             } else {
@@ -638,31 +664,31 @@ impl TextureManager {
                     WriteRecord,
                     effects
                         .creation_effects()
-                        .unwrap()
+                        .ok_or(ManagerError::CreationUnavailable)?
                         .write_managed_record(record, RecordWrite::Pool(pool))
                 );
                 effect!(
                     WriteRecord,
                     effects
                         .creation_effects()
-                        .unwrap()
+                        .ok_or(ManagerError::CreationUnavailable)?
                         .write_managed_record(record, RecordWrite::Format(format))
                 );
             }
-            let size = self.creation.as_ref().unwrap().filename_bytes.len() as u32;
+            let size = self.creation_ref()?.filename_bytes.len() as u32;
             let file = effect!(
                 AllocateFilename,
                 effects
                     .creation_effects()
-                    .unwrap()
+                    .ok_or(ManagerError::CreationUnavailable)?
                     .allocate_managed_filename(size)
             );
-            self.creation.as_mut().unwrap().filename = file;
+            self.creation_mut()?.filename = file;
             effect!(
                 WriteRecord,
                 effects
                     .creation_effects()
-                    .unwrap()
+                    .ok_or(ManagerError::CreationUnavailable)?
                     .write_managed_record(record, RecordWrite::Filename(file))
             );
             let Some(file) = file else {
@@ -671,7 +697,7 @@ impl TextureManager {
                     Diagnostic,
                     effects
                         .creation_effects()
-                        .unwrap()
+                        .ok_or(ManagerError::CreationUnavailable)?
                         .managed_texture_low_memory()
                 );
                 return Ok(false);
@@ -684,58 +710,66 @@ impl TextureManager {
                 CopyFilename,
                 effects
                     .creation_effects()
-                    .unwrap()
-                    .copy_managed_filename(file, &self.creation.as_ref().unwrap().filename_bytes)
+                    .ok_or(ManagerError::CreationUnavailable)?
+                    .copy_managed_filename(file, &self.creation_ref()?.filename_bytes)
             );
             publish(record);
-            self.creation.as_mut().unwrap().published = true;
+            self.creation_mut()?.published = true;
             let count = self.active.len() as u32;
-            let registry = self.registry.as_mut().unwrap();
-            if count >= registry.capacity {
-                registry.capacity += registry.growth;
-                let capacity = registry.capacity;
+            let registry_capacity = self.registry_ref()?.capacity;
+            if count >= registry_capacity {
+                let capacity = {
+                    let registry = self.registry_mut()?;
+                    registry.capacity += registry.growth;
+                    registry.capacity
+                };
                 let array = effect!(
                     AllocateRegistry,
                     effects
                         .creation_effects()
-                        .unwrap()
+                        .ok_or(ManagerError::CreationUnavailable)?
                         .allocate_managed_registry(capacity * 4)
                 )
                 .ok_or(ManagerError::UnsupportedAllocation)?;
-                self.creation.as_mut().unwrap().new_array = Some(array);
+                self.creation_mut()?.new_array = Some(array);
                 if self.aliases(array.0, forbidden) {
                     return Err(ManagerError::InvalidIdentity.into());
                 }
                 self.allocation_history.push(array.0);
-                for (i, id) in self.active.iter().enumerate() {
+                for i in 0..self.active.len() {
+                    let id = self.active[i];
                     let old = self.records[(id.slot - 1) as usize].allocation;
                     effect!(
                         CopyRegistry,
                         effects
                             .creation_effects()
-                            .unwrap()
+                            .ok_or(ManagerError::CreationUnavailable)?
                             .write_managed_registry_entry(array, i as u32, old)
                     );
-                    self.creation.as_mut().unwrap().copied += 1;
+                    self.creation_mut()?.copied += 1;
                 }
+                let old_allocation = self.registry_ref()?.allocation;
                 effect!(
                     DeleteRegistry,
                     effects
                         .creation_effects()
-                        .unwrap()
-                        .delete_managed_registry(self.registry.unwrap().allocation)
+                        .ok_or(ManagerError::CreationUnavailable)?
+                        .delete_managed_registry(old_allocation)
                 );
-                self.registry.as_mut().unwrap().allocation = Some(array);
+                self.registry_mut()?.allocation = Some(array);
             }
-            let array = self.registry.unwrap().allocation.unwrap();
+            let array = self
+                .registry_ref()?
+                .allocation
+                .ok_or(ManagerError::UnsupportedAllocation)?;
             effect!(
                 AppendRegistry,
                 effects
                     .creation_effects()
-                    .unwrap()
+                    .ok_or(ManagerError::CreationUnavailable)?
                     .write_managed_registry_entry(array, count, record)
             );
-            let progress = self.creation.take().unwrap();
+            let progress = self.creation.take().ok_or(ManagerError::Incoherent)?;
             let id = RecordId {
                 arena: self.identity,
                 slot: self.records.len() as u32 + 1,
@@ -1127,43 +1161,74 @@ impl TextureManager {
             return Err(ManagerError::ReleaseUnavailable.into());
         }
         self.unload(clear_loaded, effects)?;
-        let result = (|| {
-            let state = self.release.as_mut().unwrap();
+        let result: Result<(), ManagedOperationError<E>> = (|| {
+            let state = self
+                .release
+                .as_mut()
+                .ok_or(ManagerError::ReleaseUnavailable)?;
             for (i, pool) in self.pools.iter_mut().enumerate() {
                 if let Some(s) = state.system[i].surface {
                     effects
                         .release_effects()
-                        .unwrap()
+                        .ok_or(ManagerError::ReleaseUnavailable)?
                         .release_surface(s)
-                        .map_err(|e| (ManagedStage::ReleaseSurface, e))?;
+                        .map_err(|error| ManagedOperationError::Backend {
+                            stage: ManagedStage::ReleaseSurface,
+                            error,
+                            leave_error: None,
+                        })?;
                     state.system[i].surface = None;
                 }
                 if let Some(g) = state.system[i].graphics {
                     effects
                         .release_effects()
-                        .unwrap()
+                        .ok_or(ManagerError::ReleaseUnavailable)?
                         .release_texture_graphics(g)
-                        .map_err(|e| (ManagedStage::ReleaseGraphics, e))?;
+                        .map_err(|error| ManagedOperationError::Backend {
+                            stage: ManagedStage::ReleaseGraphics,
+                            error,
+                            leave_error: None,
+                        })?;
                     state.system[i].graphics = None;
                 }
                 for slot in pool.iter_mut().rev() {
+                    let surface = slot
+                        .resources
+                        .surface
+                        .ok_or(ManagerError::ReleaseUnavailable)?;
                     effects
                         .release_effects()
-                        .unwrap()
-                        .release_surface(slot.resources.surface.unwrap())
-                        .map_err(|e| (ManagedStage::ReleaseSurface, e))?;
+                        .ok_or(ManagerError::ReleaseUnavailable)?
+                        .release_surface(surface)
+                        .map_err(|error| ManagedOperationError::Backend {
+                            stage: ManagedStage::ReleaseSurface,
+                            error,
+                            leave_error: None,
+                        })?;
                     // Native slot pointers are not nulled before the array free.
+                    let graphics = slot
+                        .resources
+                        .graphics
+                        .ok_or(ManagerError::ReleaseUnavailable)?;
                     effects
                         .release_effects()
-                        .unwrap()
-                        .release_texture_graphics(slot.resources.graphics.unwrap())
-                        .map_err(|e| (ManagedStage::ReleaseGraphics, e))?;
+                        .ok_or(ManagerError::ReleaseUnavailable)?
+                        .release_texture_graphics(graphics)
+                        .map_err(|error| ManagedOperationError::Backend {
+                            stage: ManagedStage::ReleaseGraphics,
+                            error,
+                            leave_error: None,
+                        })?;
                 }
                 effects
                     .release_effects()
-                    .unwrap()
+                    .ok_or(ManagerError::ReleaseUnavailable)?
                     .delete_managed_pool(state.pools[i].allocation)
-                    .map_err(|e| (ManagedStage::DeletePool, e))?;
+                    .map_err(|error| ManagedOperationError::Backend {
+                        stage: ManagedStage::DeletePool,
+                        error,
+                        leave_error: None,
+                    })?;
                 self.released_borrows
                     .extend(pool.iter().filter_map(|s| s.resources.graphics));
                 state.pools[i].allocation = None;
@@ -1173,14 +1238,10 @@ impl TextureManager {
             }
             Ok(())
         })();
-        result.map_err(|(stage, error)| {
+        if result.is_err() {
             self.poisoned = true;
-            ManagedOperationError::Backend {
-                stage,
-                error,
-                leave_error: None,
-            }
-        })
+        }
+        result
     }
     /// Standalone unload (upstream working name), PC RVA0x7afe0.
     /// Caller preflights every weak owner as live before supplying flag access.
@@ -1267,12 +1328,16 @@ impl TextureManager {
             });
         }
         self.critical = CriticalState::Held;
-        let body = (|| {
+        let body: Result<bool, ManagedOperationError<E>> = (|| {
             effects
                 .request_effects()
-                .unwrap()
+                .ok_or(ManagerError::RequestUnavailable)?
                 .write_managed_last_frame(self.records[slot].allocation, frame)
-                .map_err(|e| (ManagedStage::WriteRecord, e))?;
+                .map_err(|error| ManagedOperationError::Backend {
+                    stage: ManagedStage::WriteRecord,
+                    error,
+                    leave_error: None,
+                })?;
             self.records[slot].last_frame = Some(frame);
             if let Some(fields) = &mut self.records[slot].fields {
                 fields.last_frame = frame;
@@ -1301,13 +1366,17 @@ impl TextureManager {
         };
         match (body, leave) {
             (Ok(value), Ok(())) => Ok(value),
-            (Err((stage, error)), leave) => {
+            (Err(ManagedOperationError::Backend { stage, error, .. }), leave) => {
                 self.poisoned = true;
                 Err(ManagedOperationError::Backend {
                     stage,
                     error,
                     leave_error: leave.err(),
                 })
+            }
+            (Err(err), _) => {
+                self.poisoned = true;
+                Err(err)
             }
             (Ok(_), Err(error)) => {
                 self.poisoned = true;
@@ -1340,7 +1409,7 @@ impl TextureManager {
             });
         }
         self.critical = CriticalState::Held;
-        let body = (|| {
+        let body: Result<(), ManagedOperationError<E>> = (|| {
             if let Some(index) = self
                 .active
                 .iter()
@@ -1357,30 +1426,41 @@ impl TextureManager {
                 self.records[slot].phase = RecordPhase::FreeingFilename;
                 effects
                     .delete_managed_filename(self.records[slot].file_name)
-                    .map_err(|e| (ManagedStage::Filename, e))?;
+                    .map_err(|error| ManagedOperationError::Backend {
+                        stage: ManagedStage::Filename,
+                        error,
+                        leave_error: None,
+                    })?;
                 self.records[slot].phase = RecordPhase::FilenameFreed;
                 self.records[slot].phase = RecordPhase::FreeingRecord;
                 effects
                     .delete_managed_record(self.records[slot].allocation)
-                    .map_err(|e| (ManagedStage::Record, e))?;
+                    .map_err(|error| ManagedOperationError::Backend {
+                        stage: ManagedStage::Record,
+                        error,
+                        leave_error: None,
+                    })?;
                 self.records[slot].phase = RecordPhase::RecordFreed;
                 // Native count publication precedes the array copy. Keep the
                 // former last identity available if the external write fails.
-                let last_id = self.active.pop().unwrap();
+                let last_id = self.active.pop().ok_or(ManagerError::Incoherent)?;
                 let remaining = self.active.len();
                 if remaining != 0 {
                     self.registry_swap = Some((index as u32, last_id));
                     if let Some(registry) = self.registry {
                         let last = self.records[(last_id.slot - 1) as usize].allocation;
+                        let array = registry
+                            .allocation
+                            .ok_or(ManagerError::UnsupportedAllocation)?;
                         effects
                             .creation_effects()
-                            .unwrap()
-                            .write_managed_registry_entry(
-                                registry.allocation.unwrap(),
-                                index as u32,
-                                last,
-                            )
-                            .map_err(|e| (ManagedStage::CopyRegistry, e))?;
+                            .ok_or(ManagerError::CreationUnavailable)?
+                            .write_managed_registry_entry(array, index as u32, last)
+                            .map_err(|error| ManagedOperationError::Backend {
+                                stage: ManagedStage::CopyRegistry,
+                                error,
+                                leave_error: None,
+                            })?;
                     }
                     if index < remaining {
                         self.active[index] = last_id;
@@ -1408,13 +1488,17 @@ impl TextureManager {
         };
         match (body, leave) {
             (Ok(()), Ok(())) => Ok(true),
-            (Err((stage, error)), leave) => {
+            (Err(ManagedOperationError::Backend { stage, error, .. }), leave) => {
                 self.poisoned = true;
                 Err(ManagedOperationError::Backend {
                     stage,
                     error,
                     leave_error: leave.err(),
                 })
+            }
+            (Err(err), _) => {
+                self.poisoned = true;
+                Err(err)
             }
             (Ok(()), Err(error)) => {
                 self.poisoned = true;

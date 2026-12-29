@@ -99,13 +99,7 @@ impl ObjectResources {
         for key in keys.into_iter().flatten() {
             self.release_lit_render_vertices(key, backend)?;
         }
-        self.objects[(object.slot - 1) as usize]
-            .as_mut()
-            .unwrap()
-            .lit_object
-            .as_mut()
-            .unwrap()
-            .active_level = level;
+        self.lit_object_mut(object)?.active_level = level;
         Ok(())
     }
     /// Lit SetMesh keeps its independent lightings when requested; unlike the
@@ -133,17 +127,14 @@ impl ObjectResources {
                 .mesh_object(mesh)
                 .map_err(ManagedError::from)?;
         }
-        let result = (|| {
+        let result: Result<(), ObjectOperationError<B::Error>> = (|| {
             if !keep_lighting {
                 self.destruct_active_lighting(object, backend)?;
             }
             if let Some(old) = old {
                 managed_result(self.managed.release_mesh_object(old, backend))?;
             }
-            self.objects[(object.slot - 1) as usize]
-                .as_mut()
-                .unwrap()
-                .mesh = mesh;
+            self.object_mut(object)?.mesh = mesh;
             if let Some(mesh) = mesh {
                 self.managed.retain_mesh_object(mesh)?;
             }
@@ -178,26 +169,13 @@ impl ObjectResources {
                 return Err(ObjectError::LodDestructed(*key).into());
             }
         }
-        self.objects[(object.slot - 1) as usize]
-            .as_mut()
-            .unwrap()
-            .lit_object
-            .as_mut()
-            .unwrap()
-            .levels[active]
-            .constructed = false;
+        self.lit_object_mut(object)?.levels[active].constructed = false;
         for (i, key) in keys.into_iter().enumerate() {
             if let Some(key) = key {
                 self.cleanup_saved_lit_lod(object, active, i, backend)?;
                 self.lods[(key.slot - 1) as usize] = None;
             }
-            let level = &mut self.objects[(object.slot - 1) as usize]
-                .as_mut()
-                .unwrap()
-                .lit_object
-                .as_mut()
-                .unwrap()
-                .levels[active];
+            let level = &mut self.lit_object_mut(object)?.levels[active];
             level.lods[i] = None;
             level.saved_lods[i] = None;
         }
@@ -227,9 +205,7 @@ impl ObjectResources {
         // Scalar block has a single owner (duplicate_object_render_state);
         // lighting settings stay here.
         self.duplicate_object_render_state(destination, source)?;
-        let dst = self.objects[(destination.slot - 1) as usize]
-            .as_mut()
-            .unwrap();
+        let dst = self.object_mut(destination)?;
         if let Some(lit) = dst.lit_object.as_mut() {
             if let Some(settings) = settings {
                 for (level, (mode, resolution, angle)) in lit.levels.iter_mut().zip(settings) {
@@ -275,13 +251,7 @@ impl ObjectResources {
         }
         for (lighting, new) in loaded.levels.into_iter().enumerate() {
             if let Some(new) = new {
-                let old = &mut self.objects[(object.slot - 1) as usize]
-                    .as_mut()
-                    .unwrap()
-                    .lit_object
-                    .as_mut()
-                    .unwrap()
-                    .levels[lighting];
+                let old = &mut self.lit_object_mut(object)?.levels[lighting];
                 old.mode = new.mode;
                 old.resolution = new.resolution;
                 old.angle = new.angle;
@@ -289,46 +259,19 @@ impl ObjectResources {
                 // overwritten. Rust drops replaced allocations exactly once.
                 for (index, new) in new.lods.into_iter().enumerate() {
                     if let Some(new) = new {
-                        if let Some(key) = self.object(object)?.lit_object.as_ref().unwrap().levels
-                            [lighting]
-                            .lods[index]
-                        {
+                        if let Some(key) = self.lit_object(object)?.levels[lighting].lods[index] {
                             self.cleanup_saved_lit_lod(object, lighting, index, backend)?;
                             self.lods[(key.slot - 1) as usize] = None;
-                            self.objects[(object.slot - 1) as usize]
-                                .as_mut()
-                                .unwrap()
-                                .lit_object
-                                .as_mut()
-                                .unwrap()
-                                .levels[lighting]
-                                .lods[index] = None;
+                            self.lit_object_mut(object)?.levels[lighting].lods[index] = None;
                         }
-                        if self.object(object)?.lit_object.as_ref().unwrap().levels[lighting].lods
-                            [index]
-                            .is_none()
-                        {
+                        if self.lit_object(object)?.levels[lighting].lods[index].is_none() {
                             self.create_lit_lod_record(object, lighting, index)?;
                         }
-                        self.objects[(object.slot - 1) as usize]
-                            .as_mut()
-                            .unwrap()
-                            .lit_object
-                            .as_mut()
-                            .unwrap()
-                            .levels[lighting]
-                            .saved_lods[index] = Some(new);
+                        self.lit_object_mut(object)?.levels[lighting].saved_lods[index] = Some(new);
                     }
                 }
                 if new.constructed {
-                    self.objects[(object.slot - 1) as usize]
-                        .as_mut()
-                        .unwrap()
-                        .lit_object
-                        .as_mut()
-                        .unwrap()
-                        .levels[lighting]
-                        .constructed = true;
+                    self.lit_object_mut(object)?.levels[lighting].constructed = true;
                 }
             }
         }
@@ -355,7 +298,7 @@ impl ObjectResources {
     ) -> Result<ObjectResourceKey, ObjectError> {
         let lit = Box::new(LitObjectResources::new());
         let key = self.create_object_resources(mesh)?;
-        let record = self.objects[(key.slot - 1) as usize].as_mut().unwrap();
+        let record = self.object_mut(key)?;
         record.visual_type = ObjectVisualType::LitUnconstructed;
         record.lit_object = Some(lit);
         Ok(key)
@@ -365,9 +308,7 @@ impl ObjectResources {
         lod: PlainLodKey,
     ) -> Result<(), ObjectError> {
         self.available()?;
-        let index = self.index(lod.arena, lod.slot)?;
-        self.lod(lod)?;
-        self.lods[index].as_mut().unwrap().dirty = false;
+        self.lod_mut(lod)?.dirty = false;
         Ok(())
     }
     /// The host intake eagerly creates lighting-zero geometry. Native creation
@@ -401,19 +342,12 @@ impl ObjectResources {
         Self::reserve(&mut self.lit_storage)?;
         let key = self.create_plain_lod()?;
         self.lit_storage.push(LitLodStorage::new(key));
-        let lod = self.lods[(key.slot - 1) as usize].as_mut().unwrap();
+        let lod = self.lod_mut(key)?;
         // litLod's inline derived constructor overwrites these base words.
         lod.update_count = 0;
         lod.dirty = true;
         lod.owner = Some(object);
-        self.objects[(object.slot - 1) as usize]
-            .as_mut()
-            .unwrap()
-            .lit_object
-            .as_mut()
-            .unwrap()
-            .levels[lighting]
-            .lods[index] = Some(key);
+        self.lit_object_mut(object)?.levels[lighting].lods[index] = Some(key);
         Ok(key)
     }
 }
@@ -820,16 +754,9 @@ impl ObjectResources {
         if active >= 6 {
             return Err(ObjectError::InvalidIndex(active as u32).into());
         }
-        let result = (|| {
+        let result: Result<(), ObjectOperationError<B::Error>> = (|| {
             self.destruct_active_lighting(object, backend)?;
-            self.objects[(object.slot - 1) as usize]
-                .as_mut()
-                .unwrap()
-                .lit_object
-                .as_mut()
-                .unwrap()
-                .levels[active]
-                .mode = mode;
+            self.lit_object_mut(object)?.levels[active].mode = mode;
             Ok(())
         })();
         // Poison discipline is callee-owned: mutating-phase failures poison
@@ -882,14 +809,8 @@ impl ObjectResources {
         let mut marked = 0u32;
         for lighting in 0..6 {
             for index in 0..10 {
-                if let Some(key) =
-                    self.object(object)?.lit_object.as_ref().unwrap().levels[lighting].lods[index]
-                {
-                    let at = self.index(key.arena, key.slot)?;
-                    self.lods[at]
-                        .as_mut()
-                        .ok_or(ObjectError::UnknownLod(key))?
-                        .dirty = true;
+                if let Some(key) = self.lit_object(object)?.levels[lighting].lods[index] {
+                    self.lod_mut(key)?.dirty = true;
                     marked += 1;
                 }
             }
@@ -927,14 +848,8 @@ impl ObjectResources {
         }
         let mut marked = 0u32;
         for lighting in 0..6 {
-            if let Some(key) =
-                self.object(object)?.lit_object.as_ref().unwrap().levels[lighting].lods[lod]
-            {
-                let at = self.index(key.arena, key.slot)?;
-                self.lods[at]
-                    .as_mut()
-                    .ok_or(ObjectError::UnknownLod(key))?
-                    .dirty = true;
+            if let Some(key) = self.lit_object(object)?.levels[lighting].lods[lod] {
+                self.lod_mut(key)?.dirty = true;
                 marked += 1;
             }
         }
@@ -1000,13 +915,13 @@ impl ObjectResources {
     /// constructed-but-unsaved lod reads 0 here.
     pub fn total_lit_lightmap_memory(&self, object: ObjectResourceKey) -> Result<u32, ObjectError> {
         let rec = self.object(object)?;
-        rec.lit_object
+        let lit = rec
+            .lit_object
             .as_ref()
             .ok_or(ObjectError::UnsupportedVisualSubtype)?;
         if rec.mesh.is_none() {
             return Ok(0);
         }
-        let lit = rec.lit_object.as_ref().unwrap();
         let mut total = 0u32;
         for level in &lit.levels {
             for saved in level.saved_lods.iter().flatten() {
@@ -1044,14 +959,7 @@ impl ObjectResources {
         if self.object(object)?.mesh.is_none() {
             return Err(LitConstructError::MissingMesh);
         }
-        self.objects[(object.slot - 1) as usize]
-            .as_mut()
-            .unwrap()
-            .lit_object
-            .as_mut()
-            .unwrap()
-            .levels[lighting]
-            .resolution = resolution;
+        self.lit_object_mut(object)?.levels[lighting].resolution = resolution;
         Ok(LitConstructPlan {
             lighting,
             resolution,
@@ -1115,10 +1023,7 @@ impl ObjectResources {
         }
         let moved = current.update_count != update_count;
         if moved {
-            self.lods[(lod.slot - 1) as usize]
-                .as_mut()
-                .unwrap()
-                .update_count = update_count;
+            self.lod_mut(lod)?.update_count = update_count;
         }
         Ok(moved)
     }
@@ -1131,7 +1036,7 @@ impl ObjectResources {
         if current.state != LodState::Constructed {
             return Err(ObjectError::LodDestructed(lod));
         }
-        let record = self.lods[(lod.slot - 1) as usize].as_mut().unwrap();
+        let record = self.lod_mut(lod)?;
         record.lights_changed = u32::MAX;
         record.light_key = u32::MAX;
         Ok(())
@@ -1184,19 +1089,11 @@ impl ObjectResources {
         if self.lod(key)?.owner != Some(object) {
             return Err(ObjectError::LodOwned(key).into());
         }
-        let plan = lit_lod_drop_plan(
-            self.object(object)?.lit_object.as_ref().unwrap().levels[lighting].saved_lods[index]
-                .as_ref(),
-        );
+        let plan =
+            lit_lod_drop_plan(self.lit_object(object)?.levels[lighting].saved_lods[index].as_ref());
         self.cleanup_saved_lit_lod(object, lighting, index, backend)?;
         self.lods[(key.slot - 1) as usize] = None;
-        let level = &mut self.objects[(object.slot - 1) as usize]
-            .as_mut()
-            .unwrap()
-            .lit_object
-            .as_mut()
-            .unwrap()
-            .levels[lighting];
+        let level = &mut self.lit_object_mut(object)?.levels[lighting];
         level.lods[index] = None;
         level.saved_lods[index] = None;
         Ok(plan)
@@ -1264,10 +1161,7 @@ impl ObjectResources {
                 memory: u32,
             },
         }
-        let payload = match self.object(object)?.lit_object.as_ref().unwrap().levels[lighting]
-            .saved_lods[index]
-            .as_ref()
-        {
+        let payload = match self.lit_object(object)?.levels[lighting].saved_lods[index].as_ref() {
             None => return Err(ObjectError::InvalidIndex(index as u32).into()),
             Some(SavedLitLod::VertexColors { colors, .. }) => Payload::VertexColors {
                 verts: colors.len(),
@@ -1279,10 +1173,9 @@ impl ObjectResources {
             },
         };
         if let Payload::Lightmap { rects, .. } = payload {
-            let bad = self.object(object)?.lit_object.as_ref().unwrap().levels[lighting].saved_lods
-                [index]
+            let bad = self.lit_object(object)?.levels[lighting].saved_lods[index]
                 .as_ref()
-                .unwrap();
+                .ok_or(ObjectError::InvalidIndex(index as u32))?;
             let SavedLitLod::Lightmap(lod) = bad else {
                 // Payload kind is re-read, never assumed: without &mut access
                 // between the borrows it cannot change, but a graceful state
@@ -1320,10 +1213,9 @@ impl ObjectResources {
                     return Ok(LitPostprocessOutcome::DeferredIndexAlloc);
                 }
                 self.finish_lit_preparation(key, source)?;
-                let verts = match self.object(object)?.lit_object.as_ref().unwrap().levels[lighting]
-                    .saved_lods[index]
+                let verts = match self.lit_object(object)?.levels[lighting].saved_lods[index]
                     .as_ref()
-                    .unwrap()
+                    .ok_or(ObjectError::InvalidIndex(index as u32))?
                 {
                     SavedLitLod::Lightmap(lod) => lod.vertices.len(),
                     SavedLitLod::VertexColors { .. } => {

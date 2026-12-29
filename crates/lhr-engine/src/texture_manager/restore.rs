@@ -88,6 +88,9 @@ impl TextureManager {
     pub fn restore_progress(&self) -> Option<&RestoreProgress> {
         self.restore.as_ref()
     }
+    fn restore_mut(&mut self) -> Result<&mut RestoreProgress, ManagerError> {
+        self.restore.as_mut().ok_or(ManagerError::Incoherent)
+    }
     pub(crate) fn restore<E>(
         &mut self,
         input: RestoreInput,
@@ -155,7 +158,7 @@ impl TextureManager {
         };
         macro_rules! effect {
             ($stage:ident, $call:expr) => {{
-                self.restore.as_mut().unwrap().stage = ManagedStage::$stage;
+                self.restore_mut()?.stage = ManagedStage::$stage;
                 $call.map_err(|error| ManagedOperationError::Backend {
                     stage: ManagedStage::$stage,
                     error,
@@ -163,10 +166,10 @@ impl TextureManager {
                 })?
             }};
         }
-        let result = (|| {
+        let result: Result<(), ManagedOperationError<E>> = (|| {
             for i in 0..3 {
-                self.restore.as_mut().unwrap().pool = i as u8;
-                self.release.as_mut().unwrap().pools[i].growth = 0x400;
+                self.restore_mut()?.pool = i as u8;
+                self.release_mut()?.pools[i].growth = 0x400;
                 let request = ManagedTextureCreate {
                     width: input.dimensions[i],
                     height: input.dimensions[i],
@@ -180,43 +183,43 @@ impl TextureManager {
                     CreateTexture,
                     effects
                         .restore_effects()
-                        .unwrap()
+                        .ok_or(ManagerError::RestoreUnavailable)?
                         .create_managed_texture(target, request)
                 )
                 .filter(|g| g.0 != 0)
                 .ok_or(ManagerError::UnsupportedGraphics)?;
-                self.release.as_mut().unwrap().system[i].graphics = Some(g);
+                self.release_mut()?.system[i].graphics = Some(g);
                 let s = effect!(
                     GetSurfaceLevel,
                     effects
                         .restore_effects()
-                        .unwrap()
+                        .ok_or(ManagerError::RestoreUnavailable)?
                         .get_managed_surface_level(target, g, 0)
                 )
                 .filter(|s| s.0 != 0)
                 .ok_or(ManagerError::UnsupportedGraphics)?;
-                self.release.as_mut().unwrap().system[i].surface = Some(s);
+                self.release_mut()?.system[i].surface = Some(s);
                 let desc = effect!(
                     GetSurfaceDesc,
                     effects
                         .restore_effects()
-                        .unwrap()
+                        .ok_or(ManagerError::RestoreUnavailable)?
                         .get_managed_surface_desc(target, s)
                 );
-                self.restore.as_mut().unwrap().system_desc[i] = Some(desc);
+                self.restore_mut()?.system_desc[i] = Some(desc);
                 effect!(
                     WritePoolOwner,
                     effects
                         .restore_effects()
-                        .unwrap()
+                        .ok_or(ManagerError::RestoreUnavailable)?
                         .clear_managed_pool_owner(target)
                 );
-                while input.budgets[i] > self.release.as_ref().unwrap().pool_memory[i] as i32 {
+                while input.budgets[i] > self.release_ref()?.pool_memory[i] as i32 {
                     let index = self.pools[i].len() as u32;
                     if index >= input.max_slots {
                         return Err(ManagerError::InvalidCount.into());
                     }
-                    let storage = self.release.as_ref().unwrap().pools[i];
+                    let storage = self.release_ref()?.pools[i];
                     if index >= storage.capacity {
                         let cap = storage
                             .capacity
@@ -224,46 +227,50 @@ impl TextureManager {
                             .filter(|&n| n <= i32::MAX as u32)
                             .ok_or(ManagerError::InvalidCount)?;
                         let bytes = cap.checked_mul(44).ok_or(ManagerError::InvalidCount)?;
-                        self.release.as_mut().unwrap().pools[i].capacity = cap;
+                        self.release_mut()?.pools[i].capacity = cap;
                         let allocation = effect!(
                             AllocatePool,
                             effects
                                 .restore_effects()
-                                .unwrap()
+                                .ok_or(ManagerError::RestoreUnavailable)?
                                 .allocate_managed_pool(bytes)
                         )
                         .ok_or(ManagerError::UnsupportedAllocation)?;
-                        self.restore.as_mut().unwrap().pending_pool = Some(allocation);
+                        self.restore_mut()?.pending_pool = Some(allocation);
                         if self.aliases(allocation.0, forbidden) {
                             return Err(ManagerError::InvalidIdentity.into());
                         }
                         self.allocation_history.push(allocation.0);
-                        self.restore.as_mut().unwrap().copied = 0;
+                        self.restore_mut()?.copied = 0;
                         for n in 0..index {
+                            let old_pool = storage
+                                .allocation
+                                .ok_or(ManagerError::UnsupportedAllocation)?;
                             effect!(
                                 CopyPool,
-                                effects.restore_effects().unwrap().copy_managed_pool_slot(
-                                    storage.allocation.unwrap(),
-                                    allocation,
-                                    n
-                                )
+                                effects
+                                    .restore_effects()
+                                    .ok_or(ManagerError::RestoreUnavailable)?
+                                    .copy_managed_pool_slot(old_pool, allocation, n)
                             );
-                            self.restore.as_mut().unwrap().copied = n + 1;
+                            self.restore_mut()?.copied = n + 1;
                         }
                         effect!(
                             DeletePool,
                             effects
                                 .release_effects()
-                                .unwrap()
+                                .ok_or(ManagerError::ReleaseUnavailable)?
                                 .delete_managed_pool(storage.allocation)
                         );
-                        self.release.as_mut().unwrap().pools[i].allocation = Some(allocation);
-                        self.restore.as_mut().unwrap().pending_pool = None;
+                        self.release_mut()?.pools[i].allocation = Some(allocation);
+                        self.restore_mut()?.pending_pool = None;
                     }
                     let target = RestoreTarget::Slot {
                         pool: i as u8,
                         index,
-                        allocation: self.release.as_ref().unwrap().pools[i].allocation.unwrap(),
+                        allocation: self.release_ref()?.pools[i]
+                            .allocation
+                            .ok_or(ManagerError::UnsupportedAllocation)?,
                     };
                     // Native count publication precedes every graphics effect.
                     // None/zero fields are host placeholders, not initialized
@@ -285,10 +292,13 @@ impl TextureManager {
                     self.next_pool_slot[i] += 1;
                     let g = effect!(
                         CreateTexture,
-                        effects.restore_effects().unwrap().create_managed_texture(
-                            target,
-                            ManagedTextureCreate { pool: 0, ..request }
-                        )
+                        effects
+                            .restore_effects()
+                            .ok_or(ManagerError::RestoreUnavailable)?
+                            .create_managed_texture(
+                                target,
+                                ManagedTextureCreate { pool: 0, ..request }
+                            )
                     )
                     .filter(|g| g.0 != 0)
                     .ok_or(ManagerError::UnsupportedGraphics)?;
@@ -297,7 +307,7 @@ impl TextureManager {
                         GetSurfaceLevel,
                         effects
                             .restore_effects()
-                            .unwrap()
+                            .ok_or(ManagerError::RestoreUnavailable)?
                             .get_managed_surface_level(target, g, 0)
                     )
                     .filter(|s| s.0 != 0)
@@ -307,10 +317,10 @@ impl TextureManager {
                         GetSurfaceDesc,
                         effects
                             .restore_effects()
-                            .unwrap()
+                            .ok_or(ManagerError::RestoreUnavailable)?
                             .get_managed_surface_desc(target, s)
                     );
-                    self.restore.as_mut().unwrap().slot_desc[i].push(desc);
+                    self.restore_mut()?.slot_desc[i].push(desc);
                     for (chunk, value) in self.pools[i][index as usize].preserved[8..]
                         .as_chunks_mut::<4>()
                         .0
@@ -323,58 +333,58 @@ impl TextureManager {
                         WritePoolOwner,
                         effects
                             .restore_effects()
-                            .unwrap()
+                            .ok_or(ManagerError::RestoreUnavailable)?
                             .clear_managed_pool_owner(target)
                     );
-                    let memory =
-                        self.release.as_ref().unwrap().pool_memory[i].wrapping_add(desc.0[4]);
-                    self.release.as_mut().unwrap().pool_memory[i] = memory;
+                    let memory = self.release_ref()?.pool_memory[i].wrapping_add(desc.0[4]);
+                    self.release_mut()?.pool_memory[i] = memory;
                 }
             }
-            let registry = self.registry.unwrap();
+            let registry = *self.registry_ref()?;
             let capacity = (self.active.len() as u32).max(0x1000);
             if registry.capacity < capacity {
                 let bytes = capacity.checked_mul(4).ok_or(ManagerError::InvalidCount)?;
-                self.registry.as_mut().unwrap().capacity = capacity;
+                self.registry_mut()?.capacity = capacity;
                 let array = effect!(
                     AllocateRegistry,
                     effects
                         .creation_effects()
-                        .unwrap()
+                        .ok_or(ManagerError::CreationUnavailable)?
                         .allocate_managed_registry(bytes)
                 )
                 .ok_or(ManagerError::UnsupportedAllocation)?;
-                self.restore.as_mut().unwrap().pending_registry = Some(array);
+                self.restore_mut()?.pending_registry = Some(array);
                 if self.aliases(array.0, forbidden) {
                     return Err(ManagerError::InvalidIdentity.into());
                 }
                 self.allocation_history.push(array.0);
-                self.restore.as_mut().unwrap().copied = 0;
-                for (index, id) in self.active.iter().enumerate() {
+                self.restore_mut()?.copied = 0;
+                for index in 0..self.active.len() {
+                    let id = self.active[index];
                     effect!(
                         CopyRegistry,
                         effects
                             .creation_effects()
-                            .unwrap()
+                            .ok_or(ManagerError::CreationUnavailable)?
                             .write_managed_registry_entry(
                                 array,
                                 index as u32,
                                 self.records[(id.slot - 1) as usize].allocation
                             )
                     );
-                    self.restore.as_mut().unwrap().copied = index as u32 + 1;
+                    self.restore_mut()?.copied = index as u32 + 1;
                 }
                 effect!(
                     DeleteRegistry,
                     effects
                         .creation_effects()
-                        .unwrap()
+                        .ok_or(ManagerError::CreationUnavailable)?
                         .delete_managed_registry(registry.allocation)
                 );
-                self.registry.as_mut().unwrap().allocation = Some(array);
-                self.restore.as_mut().unwrap().pending_registry = None;
+                self.registry_mut()?.allocation = Some(array);
+                self.restore_mut()?.pending_registry = None;
             }
-            self.restore.as_mut().unwrap().complete = true;
+            self.restore_mut()?.complete = true;
             Ok(())
         })();
         if result.is_err() {

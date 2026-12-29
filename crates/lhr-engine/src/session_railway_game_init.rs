@@ -536,14 +536,20 @@ impl MissionLoadSession {
         self.railway_globals.salina_v_kine = false;
         self.loader
             .as_mut()
-            .unwrap()
+            .ok_or("C_railway: no loaded mission actors")?
             .content
             .actors
             .world
             .base_game_init(&mut self.arena, scene, actor)?;
 
         let (actor_pos, actor_dir_raw, num_wagons) = {
-            let world = &mut self.loader.as_mut().unwrap().content.actors.world;
+            let world = &mut self
+                .loader
+                .as_mut()
+                .ok_or("C_railway: no loaded mission actors")?
+                .content
+                .actors
+                .world;
             let st = world
                 .state(actor)
                 .map_err(|error| format!("C_railway::GameInit state: {error:?}"))?;
@@ -599,7 +605,7 @@ impl MissionLoadSession {
         if let Some(rt) = self
             .loader
             .as_mut()
-            .unwrap()
+            .ok_or("C_railway: no loaded mission actors")?
             .content
             .actors
             .world
@@ -649,7 +655,7 @@ impl MissionLoadSession {
                 if let Some(rt) = self
                     .loader
                     .as_mut()
-                    .unwrap()
+                    .ok_or("C_railway: no loaded mission actors")?
                     .content
                     .actors
                     .world
@@ -719,7 +725,7 @@ impl MissionLoadSession {
             let rt = self
                 .loader
                 .as_mut()
-                .unwrap()
+                .ok_or("C_railway: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -782,7 +788,7 @@ impl MissionLoadSession {
                     if let Some(rt) = self
                         .loader
                         .as_mut()
-                        .unwrap()
+                        .ok_or("C_railway: no loaded mission actors")?
                         .content
                         .actors
                         .world
@@ -819,7 +825,7 @@ impl MissionLoadSession {
             let rt = self
                 .loader
                 .as_mut()
-                .unwrap()
+                .ok_or("C_railway: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -940,7 +946,7 @@ impl MissionLoadSession {
             let rt = self
                 .loader
                 .as_mut()
-                .unwrap()
+                .ok_or("C_railway: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -970,7 +976,7 @@ impl MissionLoadSession {
         if let Some(rt) = self
             .loader
             .as_mut()
-            .unwrap()
+            .ok_or("C_railway: no loaded mission actors")?
             .content
             .actors
             .world
@@ -1018,7 +1024,7 @@ impl MissionLoadSession {
                 if let Some(rt) = self
                     .loader
                     .as_mut()
-                    .unwrap()
+                    .ok_or("C_railway: no loaded mission actors")?
                     .content
                     .actors
                     .world
@@ -1045,7 +1051,7 @@ impl MissionLoadSession {
             if let Some(rt) = self
                 .loader
                 .as_mut()
-                .unwrap()
+                .ok_or("C_railway: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -1090,7 +1096,7 @@ impl MissionLoadSession {
                 let rt = self
                     .loader
                     .as_mut()
-                    .unwrap()
+                    .ok_or("C_railway: no loaded mission actors")?
                     .content
                     .actors
                     .world
@@ -1120,7 +1126,7 @@ impl MissionLoadSession {
                 let world_state = self
                     .loader
                     .as_mut()
-                    .unwrap()
+                    .ok_or("C_railway: no loaded mission actors")?
                     .content
                     .actors
                     .world
@@ -1154,7 +1160,7 @@ impl MissionLoadSession {
             let rt = self
                 .loader
                 .as_mut()
-                .unwrap()
+                .ok_or("C_railway: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -1267,7 +1273,7 @@ impl MissionLoadSession {
                     if let Some(rt) = self
                         .loader
                         .as_mut()
-                        .unwrap()
+                        .ok_or("C_railway: no loaded mission actors")?
                         .content
                         .actors
                         .world
@@ -1377,7 +1383,7 @@ impl MissionLoadSession {
                 if let Some(rt) = self
                     .loader
                     .as_mut()
-                    .unwrap()
+                    .ok_or("C_railway: no loaded mission actors")?
                     .content
                     .actors
                     .world
@@ -1395,7 +1401,13 @@ impl MissionLoadSession {
         let generator_models = self.railway_collect_nearby_generator_models(actor_pos);
         if !generator_models.is_empty() {
             let hit_y = {
-                let world = &self.loader.as_ref().unwrap().content.actors.world;
+                let world = &self
+                    .loader
+                    .as_ref()
+                    .ok_or("C_railway: no loaded mission actors")?
+                    .content
+                    .actors
+                    .world;
                 let rt = world
                     .railway(actor)
                     .map_err(|error| format!("C_railway::GameInit railway: {error:?}"))?
@@ -1487,7 +1499,7 @@ impl MissionLoadSession {
                         let rt = self
                             .loader
                             .as_mut()
-                            .unwrap()
+                            .ok_or("C_railway: no loaded mission actors")?
                             .content
                             .actors
                             .world
@@ -1577,7 +1589,7 @@ impl MissionLoadSession {
                         if let Some(rt) = self
                             .loader
                             .as_mut()
-                            .unwrap()
+                            .ok_or("C_railway: no loaded mission actors")?
                             .content
                             .actors
                             .world
@@ -1614,7 +1626,7 @@ impl MissionLoadSession {
             let rt = self
                 .loader
                 .as_mut()
-                .unwrap()
+                .ok_or("C_railway: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -1685,7 +1697,7 @@ impl MissionLoadSession {
         // see half-torn-down state.
         self.loader
             .as_mut()
-            .unwrap()
+            .ok_or("C_railway: no loaded mission actors")?
             .content
             .actors
             .world
@@ -1830,7 +1842,7 @@ impl MissionLoadSession {
             // 8. Base `C_actor::GameDone` (`C_railway.cpp:2561`).
             self.loader
                 .as_mut()
-                .unwrap()
+                .ok_or("C_railway: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -1974,7 +1986,13 @@ impl MissionLoadSession {
 
     fn railway_discover_semaphores(&mut self, actor: ActorReferenceId) -> Result<(), String> {
         let start_idx = {
-            let world = &self.loader.as_ref().unwrap().content.actors.world;
+            let world = &self
+                .loader
+                .as_ref()
+                .ok_or("C_railway: no loaded mission actors")?
+                .content
+                .actors
+                .world;
             let Some(rt) = world.railway(actor).ok().and_then(|r| r.runtime()) else {
                 return Ok(());
             };

@@ -244,15 +244,15 @@ fn car_bounds_sphere_radius(min: [f32; 3], max: [f32; 3]) -> f32 {
 
 fn read_vehicle_word(car: &CarActorState, offset: u32) -> Option<u32> {
     let bytes = car.known_vehicle_range(offset as usize, 4)?;
-    Some(u32::from_le_bytes(bytes.try_into().unwrap()))
+    Some(u32::from_le_bytes(bytes.try_into().ok()?))
 }
 
 fn read_vehicle_vec3(car: &CarActorState, offset: u32) -> Option<[f32; 3]> {
     let bytes = car.known_vehicle_range(offset as usize, 12)?;
     Some([
-        f32::from_le_bytes(bytes[0..4].try_into().unwrap()),
-        f32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-        f32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+        f32::from_le_bytes(bytes[0..4].try_into().ok()?),
+        f32::from_le_bytes(bytes[4..8].try_into().ok()?),
+        f32::from_le_bytes(bytes[8..12].try_into().ok()?),
     ])
 }
 
@@ -505,7 +505,7 @@ impl MissionLoadSession {
             let car = self
                 .loader
                 .as_mut()
-                .unwrap()
+                .ok_or("C_car: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -553,7 +553,7 @@ impl MissionLoadSession {
             let car = self
                 .loader
                 .as_mut()
-                .unwrap()
+                .ok_or("C_car: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -580,7 +580,7 @@ impl MissionLoadSession {
             let car = self
                 .loader
                 .as_mut()
-                .unwrap()
+                .ok_or("C_car: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -662,9 +662,19 @@ impl MissionLoadSession {
     ) -> Result<CarGameInitSessionReport, String> {
         let frame_ref = self.validate_car_actor(actor, "C_car::GameInit")?;
         {
-            let world = &self.loader.as_ref().unwrap().content.actors.world;
+            let world = &self
+                .loader
+                .as_ref()
+                .ok_or("C_car: no loaded mission actors")?
+                .content
+                .actors
+                .world;
             world.base_game_init_admission(&self.arena, actor)?;
-            if world.car(actor).unwrap().game_init_entered() {
+            if world
+                .car(actor)
+                .map_err(|error| format!("C_car::GameInit: {error:?}"))?
+                .game_init_entered()
+            {
                 return Err(format!(
                     "C_car::GameInit: car actor {actor:?} already holds GameInit state (re-Init refused)"
                 ));
@@ -684,7 +694,7 @@ impl MissionLoadSession {
         // 1. Base C_actor::GameInit (`0x405fa0`).
         self.loader
             .as_mut()
-            .unwrap()
+            .ok_or("C_car: no loaded mission actors")?
             .content
             .actors
             .world
@@ -695,7 +705,7 @@ impl MissionLoadSession {
             let car = self
                 .loader
                 .as_mut()
-                .unwrap()
+                .ok_or("C_car: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -717,7 +727,13 @@ impl MissionLoadSession {
         let mut level_tables_loaded = false;
         let mut level_count = 0;
         {
-            let world = &mut self.loader.as_mut().unwrap().content.actors.world;
+            let world = &mut self
+                .loader
+                .as_mut()
+                .ok_or("C_car: no loaded mission actors")?
+                .content
+                .actors
+                .world;
             if let Ok((car, services)) = world.car_and_services_mut(actor) {
                 let mut scratch = VehicleComponentTailScratch {
                     address: CAR_GAME_INIT_SCRATCH,
@@ -770,7 +786,7 @@ impl MissionLoadSession {
             let pos = self
                 .loader
                 .as_ref()
-                .unwrap()
+                .ok_or("C_car: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -784,7 +800,7 @@ impl MissionLoadSession {
             let car = self
                 .loader
                 .as_mut()
-                .unwrap()
+                .ok_or("C_car: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -869,7 +885,7 @@ impl MissionLoadSession {
                 let handles = self
                     .loader
                     .as_mut()
-                    .unwrap()
+                    .ok_or("C_car: no loaded mission actors")?
                     .content
                     .actors
                     .world
@@ -882,7 +898,13 @@ impl MissionLoadSession {
             }
         }
         {
-            let world = &mut self.loader.as_mut().unwrap().content.actors.world;
+            let world = &mut self
+                .loader
+                .as_mut()
+                .ok_or("C_car: no loaded mission actors")?
+                .content
+                .actors
+                .world;
             let (car, services) = world
                 .car_and_services_mut(actor)
                 .map_err(|error| format!("C_car::GameInit energy: {error:?}"))?;
@@ -907,7 +929,7 @@ impl MissionLoadSession {
             let car = self
                 .loader
                 .as_ref()
-                .unwrap()
+                .ok_or("C_car: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -927,7 +949,7 @@ impl MissionLoadSession {
             let car = self
                 .loader
                 .as_mut()
-                .unwrap()
+                .ok_or("C_car: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -969,7 +991,7 @@ impl MissionLoadSession {
                     let car = self
                         .loader
                         .as_mut()
-                        .unwrap()
+                        .ok_or("C_car: no loaded mission actors")?
                         .content
                         .actors
                         .world
@@ -992,7 +1014,7 @@ impl MissionLoadSession {
                 let car = self
                     .loader
                     .as_mut()
-                    .unwrap()
+                    .ok_or("C_car: no loaded mission actors")?
                     .content
                     .actors
                     .world
@@ -1015,7 +1037,13 @@ impl MissionLoadSession {
                 .links(frame)
                 .map_err(|error| format!("C_car::GameInit model parent: {error:?}"))?
                 .parent;
-            let world = &mut self.loader.as_mut().unwrap().content.actors.world;
+            let world = &mut self
+                .loader
+                .as_mut()
+                .ok_or("C_car: no loaded mission actors")?
+                .content
+                .actors
+                .world;
             let (car, services) = world
                 .car_and_services_mut(actor)
                 .map_err(|error| format!("C_car::GameInit lights: {error:?}"))?;
@@ -1023,7 +1051,7 @@ impl MissionLoadSession {
         }
         self.loader
             .as_mut()
-            .unwrap()
+            .ok_or("C_car: no loaded mission actors")?
             .content
             .actors
             .world
@@ -1038,7 +1066,7 @@ impl MissionLoadSession {
             let car = self
                 .loader
                 .as_mut()
-                .unwrap()
+                .ok_or("C_car: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -1052,7 +1080,13 @@ impl MissionLoadSession {
 
         // 7. Set `ACTSTATE_ACTIVE` (`C_actor::SetActState`).
         {
-            let world = &mut self.loader.as_mut().unwrap().content.actors.world;
+            let world = &mut self
+                .loader
+                .as_mut()
+                .ok_or("C_car: no loaded mission actors")?
+                .content
+                .actors
+                .world;
             world
                 .set_actor_act_state(
                     actor,
@@ -1084,7 +1118,7 @@ impl MissionLoadSession {
             let car = self
                 .loader
                 .as_ref()
-                .unwrap()
+                .ok_or("C_car: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -1117,7 +1151,7 @@ impl MissionLoadSession {
         let lightness_frame = self
             .loader
             .as_mut()
-            .unwrap()
+            .ok_or("C_car: no loaded mission actors")?
             .content
             .actors
             .world
@@ -1130,7 +1164,13 @@ impl MissionLoadSession {
             let _ = lightness_del_live(&mut self.game_lists, frame);
         }
 
-        let world = &mut self.loader.as_mut().unwrap().content.actors.world;
+        let world = &mut self
+            .loader
+            .as_mut()
+            .ok_or("C_car: no loaded mission actors")?
+            .content
+            .actors
+            .world;
         let (car, services) = world
             .car_and_services_mut(actor)
             .map_err(|error| format!("C_car::GameDone lights: {error:?}"))?;
@@ -1141,7 +1181,7 @@ impl MissionLoadSession {
             let next_frame = self
                 .loader
                 .as_ref()
-                .unwrap()
+                .ok_or("C_car: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -1162,7 +1202,7 @@ impl MissionLoadSession {
                 .map_err(|error| format!("C_car::GameDone frame Release: {error:?}"))?;
             self.loader
                 .as_mut()
-                .unwrap()
+                .ok_or("C_car: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -1178,7 +1218,7 @@ impl MissionLoadSession {
             let next_sound = self
                 .loader
                 .as_ref()
-                .unwrap()
+                .ok_or("C_car: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -1200,7 +1240,7 @@ impl MissionLoadSession {
                 .map_err(|error| format!("C_car::GameDone sound Release: {error:?}"))?;
             self.loader
                 .as_mut()
-                .unwrap()
+                .ok_or("C_car: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -1217,7 +1257,7 @@ impl MissionLoadSession {
             let car = self
                 .loader
                 .as_mut()
-                .unwrap()
+                .ok_or("C_car: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -1237,7 +1277,7 @@ impl MissionLoadSession {
         // 8. Base `C_actor::GameDone` (`0x4063e0`: restore saved placement & clear frame-actor slot).
         self.loader
             .as_mut()
-            .unwrap()
+            .ok_or("C_car: no loaded mission actors")?
             .content
             .actors
             .world
@@ -1245,7 +1285,7 @@ impl MissionLoadSession {
 
         self.loader
             .as_mut()
-            .unwrap()
+            .ok_or("C_car: no loaded mission actors")?
             .content
             .actors
             .world
@@ -1282,7 +1322,7 @@ impl MissionLoadSession {
             let car = self
                 .loader
                 .as_ref()
-                .unwrap()
+                .ok_or("C_car: no loaded mission actors")?
                 .content
                 .actors
                 .world
@@ -1306,7 +1346,13 @@ impl MissionLoadSession {
                     .map_err(|error| format!("C_car::DeactivateCar SetOn(0): {error:?}"))?;
             }
         }
-        let world = &mut self.loader.as_mut().unwrap().content.actors.world;
+        let world = &mut self
+            .loader
+            .as_mut()
+            .ok_or("C_car: no loaded mission actors")?
+            .content
+            .actors
+            .world;
         let (car, services) = world
             .car_and_services_mut(actor)
             .map_err(|error| format!("C_car::DeactivateCar lights: {error:?}"))?;
@@ -1321,7 +1367,7 @@ impl MissionLoadSession {
         let car = self
             .loader
             .as_mut()
-            .unwrap()
+            .ok_or("C_car: no loaded mission actors")?
             .content
             .actors
             .world
@@ -1350,7 +1396,7 @@ impl MissionLoadSession {
         let car = self
             .loader
             .as_mut()
-            .unwrap()
+            .ok_or("C_car: no loaded mission actors")?
             .content
             .actors
             .world

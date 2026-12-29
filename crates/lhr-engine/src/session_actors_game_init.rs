@@ -913,7 +913,13 @@ impl MissionLoadSession {
                 .map_err(|error| format!("mission actor {index}: {error:?}"))?;
             let (vtable, actor_type) = (state.vtable, state.actor_type());
             if self.kept_active_actors.is_active_actor(actor)? {
-                let world = &mut self.loader.as_mut().unwrap().content.actors.world;
+                let world = &mut self
+                    .loader
+                    .as_mut()
+                    .ok_or("mission actors vanished during actor GameInit")?
+                    .content
+                    .actors
+                    .world;
                 world
                     .set_actor_act_state(
                         actor,
@@ -1505,7 +1511,7 @@ impl MissionLoadSession {
         };
         self.loader
             .as_mut()
-            .unwrap()
+            .ok_or("mission actors vanished during actor GameInit")?
             .content
             .actors
             .world
@@ -2252,7 +2258,7 @@ impl MissionLoadSession {
             }
             self.loader
                 .as_mut()
-                .unwrap()
+                .ok_or("mission actors vanished during actor GameInit")?
                 .content
                 .actors
                 .world
@@ -2275,7 +2281,7 @@ impl MissionLoadSession {
             let root = model.root();
             self.loader
                 .as_mut()
-                .unwrap()
+                .ok_or("mission actors vanished during actor GameInit")?
                 .content
                 .actors
                 .world
@@ -2340,7 +2346,7 @@ impl MissionLoadSession {
                 })?;
                 self.loader
                     .as_mut()
-                    .unwrap()
+                    .ok_or("mission actors vanished during actor GameInit")?
                     .content
                     .actors
                     .world
@@ -2354,7 +2360,7 @@ impl MissionLoadSession {
             let cig = self
                 .loader
                 .as_ref()
-                .unwrap()
+                .ok_or("mission actors vanished during actor GameInit")?
                 .content
                 .actors
                 .world
@@ -2390,7 +2396,7 @@ impl MissionLoadSession {
                 hose_initialized = true;
                 self.loader
                     .as_mut()
-                    .unwrap()
+                    .ok_or("mission actors vanished during actor GameInit")?
                     .content
                     .actors
                     .world
@@ -2405,7 +2411,7 @@ impl MissionLoadSession {
                 if let Some(parent) = parent {
                     self.loader
                         .as_mut()
-                        .unwrap()
+                        .ok_or("mission actors vanished during actor GameInit")?
                         .content
                         .actors
                         .world
@@ -2436,7 +2442,7 @@ impl MissionLoadSession {
                         let set = self.bind_model_animation_and_tick_zero(ModelKey(hose), name)?;
                         self.loader
                             .as_mut()
-                            .unwrap()
+                            .ok_or("mission actors vanished during actor GameInit")?
                             .content
                             .actors
                             .world
@@ -2454,7 +2460,7 @@ impl MissionLoadSession {
         // 4. `C_actor::GameInit`, `state = PUMPER_STATE_IDLE (1)`, `anims.Init`, `SetAnim(0.0f)` (`0x47dd2f..0x47dd7c`).
         self.loader
             .as_mut()
-            .unwrap()
+            .ok_or("mission actors vanished during actor GameInit")?
             .content
             .actors
             .world
@@ -2464,7 +2470,7 @@ impl MissionLoadSession {
             let pumper = self
                 .loader
                 .as_mut()
-                .unwrap()
+                .ok_or("mission actors vanished during actor GameInit")?
                 .content
                 .actors
                 .world
@@ -2507,7 +2513,7 @@ impl MissionLoadSession {
             let pumper = self
                 .loader
                 .as_mut()
-                .unwrap()
+                .ok_or("mission actors vanished during actor GameInit")?
                 .content
                 .actors
                 .world
@@ -2574,7 +2580,7 @@ impl MissionLoadSession {
         }
         self.loader
             .as_mut()
-            .unwrap()
+            .ok_or("mission actors vanished during actor GameInit")?
             .content
             .actors
             .world
@@ -2586,7 +2592,7 @@ impl MissionLoadSession {
         let home_node_id = self
             .loader
             .as_ref()
-            .unwrap()
+            .ok_or("mission actors vanished during actor GameInit")?
             .content
             .actors
             .world
@@ -2597,7 +2603,13 @@ impl MissionLoadSession {
         let home_node_u32 = home.index as u32;
         let next_node_u32 = home.next.map(|(n, _)| u32::from(n));
         {
-            let world = &mut self.loader.as_mut().unwrap().content.actors.world;
+            let world = &mut self
+                .loader
+                .as_mut()
+                .ok_or("mission actors vanished during actor GameInit")?
+                .content
+                .actors
+                .world;
             let pumper = world
                 .pumper_mut(actor)
                 .map_err(|error| format!("C_pumper::GameInit: {error:?}"))?;
@@ -2630,7 +2642,7 @@ impl MissionLoadSession {
         let actor_pos = self
             .loader
             .as_ref()
-            .unwrap()
+            .ok_or("mission actors vanished during actor GameInit")?
             .content
             .actors
             .world
@@ -2669,7 +2681,7 @@ impl MissionLoadSession {
 
         self.loader
             .as_mut()
-            .unwrap()
+            .ok_or("mission actors vanished during actor GameInit")?
             .content
             .actors
             .world
@@ -2683,7 +2695,7 @@ impl MissionLoadSession {
             let pumper = self
                 .loader
                 .as_mut()
-                .unwrap()
+                .ok_or("mission actors vanished during actor GameInit")?
                 .content
                 .actors
                 .world
@@ -2699,7 +2711,7 @@ impl MissionLoadSession {
             let pumper = self
                 .loader
                 .as_mut()
-                .unwrap()
+                .ok_or("mission actors vanished during actor GameInit")?
                 .content
                 .actors
                 .world
@@ -2717,7 +2729,7 @@ impl MissionLoadSession {
             .ok_or("C_pumper::GameInit ground_timer: CRT random stream is gone")?;
         self.loader
             .as_mut()
-            .unwrap()
+            .ok_or("mission actors vanished during actor GameInit")?
             .content
             .actors
             .world
@@ -2745,7 +2757,7 @@ impl MissionLoadSession {
                 .map_err(|error| format!("C_pumper::GameInit notify SetCallback: {error:?}"))?;
             self.loader
                 .as_mut()
-                .unwrap()
+                .ok_or("mission actors vanished during actor GameInit")?
                 .content
                 .actors
                 .world
@@ -2757,7 +2769,7 @@ impl MissionLoadSession {
         // 11. `pumping = false`, `InitSounds()`, `wait_timer.Reset(rnd(2000) + 2000)` (`0x47e617..0x47e644`).
         self.loader
             .as_mut()
-            .unwrap()
+            .ok_or("mission actors vanished during actor GameInit")?
             .content
             .actors
             .world
@@ -2772,7 +2784,7 @@ impl MissionLoadSession {
             .ok_or("C_pumper::GameInit wait_timer: CRT random stream is gone")?;
         self.loader
             .as_mut()
-            .unwrap()
+            .ok_or("mission actors vanished during actor GameInit")?
             .content
             .actors
             .world
@@ -2816,7 +2828,7 @@ impl MissionLoadSession {
             })?;
         self.loader
             .as_mut()
-            .unwrap()
+            .ok_or("mission actors vanished during actor GameInit")?
             .content
             .actors
             .world
@@ -2827,7 +2839,7 @@ impl MissionLoadSession {
         no_shadow_frame(&mut self.arena, Some(actor_frame))?;
         self.loader
             .as_mut()
-            .unwrap()
+            .ok_or("mission actors vanished during actor GameInit")?
             .content
             .actors
             .world

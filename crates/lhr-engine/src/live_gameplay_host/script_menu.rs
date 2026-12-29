@@ -66,8 +66,10 @@ impl MenuController {
         let opening_garage = page == Page::Garage && self.page != page;
         self.select_page(page);
         if opening_garage {
-            self.row = session.garage_manager_request().unwrap().cars.len();
-            self.garage_variants = Some(session.garage_manager_variants());
+            if let Some(request) = session.garage_manager_request() {
+                self.row = request.cars.len();
+                self.garage_variants = Some(session.garage_manager_variants());
+            }
         }
     }
 

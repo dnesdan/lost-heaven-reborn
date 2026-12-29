@@ -79,9 +79,22 @@ pub trait ManagedTextureWorkerEffects {
         destination: TextureGraphics,
     ) -> Result<(), Self::Error>;
 }
+fn worker_texture_mut(
+    textures: &mut [Option<ITexture>],
+    key: TextureKey,
+) -> Result<&mut ITexture, ManagerError> {
+    textures
+        .get_mut(key.slot().wrapping_sub(1) as usize)
+        .and_then(Option::as_mut)
+        .ok_or(ManagerError::Incoherent)
+}
+
 impl TextureManager {
     pub fn worker_progress(&self) -> Option<&WorkerProgress> {
         self.worker.as_ref()
+    }
+    fn worker_mut(&mut self) -> Result<&mut WorkerProgress, ManagerError> {
+        self.worker.as_mut().ok_or(ManagerError::Incoherent)
     }
 
     /// Host metadata admission for seeded native record storage. This does not
@@ -114,7 +127,7 @@ impl TextureManager {
         &mut self,
         effects: &mut dyn ManagedTextureEffects<Error = E>,
     ) -> Result<(), ManagedOperationError<E>> {
-        self.worker.as_mut().unwrap().stage = ManagedStage::Enter;
+        self.worker_mut()?.stage = ManagedStage::Enter;
         effects
             .enter_texture_section()
             .map_err(|error| ManagedOperationError::Backend {
@@ -129,7 +142,7 @@ impl TextureManager {
         &mut self,
         effects: &mut dyn ManagedTextureEffects<Error = E>,
     ) -> Result<(), ManagedOperationError<E>> {
-        self.worker.as_mut().unwrap().stage = ManagedStage::Leave;
+        self.worker_mut()?.stage = ManagedStage::Leave;
         match effects.leave_texture_section() {
             Ok(()) => {
                 self.critical = CriticalState::NotHeld;
@@ -179,7 +192,7 @@ impl TextureManager {
         });
         macro_rules! effect {
             ($stage:ident,$call:expr) => {{
-                self.worker.as_mut().unwrap().stage = ManagedStage::$stage;
+                self.worker_mut()?.stage = ManagedStage::$stage;
                 $call.map_err(|error| ManagedOperationError::Backend {
                     stage: ManagedStage::$stage,
                     error,
@@ -187,13 +200,16 @@ impl TextureManager {
                 })?
             }};
         }
-        let result = (|| {
+        let result: Result<u32, ManagedOperationError<E>> = (|| {
             for _ in 0..input.max_running_checks {
                 if !effect!(
                     Running,
-                    effects.worker_effects().unwrap().managed_worker_running()
+                    effects
+                        .worker_effects()
+                        .ok_or(ManagerError::WorkerUnavailable)?
+                        .managed_worker_running()
                 ) {
-                    self.worker.as_mut().unwrap().complete = true;
+                    self.worker_mut()?.complete = true;
                     return Ok(0);
                 }
                 if self.counters.len < 0 || self.counters.len > 256 || self.counters.out >= 256 {
@@ -202,7 +218,10 @@ impl TextureManager {
                 if self.counters.len == 0 {
                     effect!(
                         Sleep,
-                        effects.worker_effects().unwrap().managed_worker_sleep(0)
+                        effects
+                            .worker_effects()
+                            .ok_or(ManagerError::WorkerUnavailable)?
+                            .managed_worker_sleep(0)
                     );
                     continue;
                 }
@@ -212,23 +231,26 @@ impl TextureManager {
                         break None;
                     }
                     if let Some(key) = self.queue[self.counters.out as usize] {
+                        let managed_record = textures
+                            .get(key.slot().wrapping_sub(1) as usize)
+                            .and_then(Option::as_ref)
+                            .and_then(|t| t.managed_record);
                         let record = self
                             .records
                             .iter()
                             .position(|r| {
                                 r.owner == key
-                                    && Some(r.allocation)
-                                        == textures[(key.slot() - 1) as usize]
-                                            .as_ref()
-                                            .unwrap()
-                                            .managed_record
+                                    && Some(r.allocation) == managed_record
                                     && self.active.contains(&r.id)
                                     && r.phase == RecordPhase::Live
                             })
                             .ok_or(ManagerError::UnknownRecord)?;
                         let frame = effect!(
                             Frame,
-                            effects.worker_effects().unwrap().managed_worker_frame()
+                            effects
+                                .worker_effects()
+                                .ok_or(ManagerError::WorkerUnavailable)?
+                                .managed_worker_frame()
                         );
                         let age = self.records[record]
                             .last_frame
@@ -236,7 +258,7 @@ impl TextureManager {
                         if age.wrapping_add(1) >= frame {
                             break Some((key, record));
                         }
-                        textures[(key.slot() - 1) as usize].as_mut().unwrap().flags &= !0x40000000;
+                        worker_texture_mut(textures, key)?.flags &= !0x40000000;
                     }
                     self.worker_advance();
                 };
@@ -244,12 +266,12 @@ impl TextureManager {
                     self.worker_leave(effects)?;
                     continue;
                 };
-                let texture = textures[(key.slot() - 1) as usize].as_mut().unwrap();
+                let texture = worker_texture_mut(textures, key)?;
                 if texture.references == 0 || texture.references == u32::MAX {
                     return Err(ManagerError::UnsupportedWorker.into());
                 }
                 texture.references += 1;
-                self.worker.as_mut().unwrap().temporary_reference = Some(key);
+                self.worker_mut()?.temporary_reference = Some(key);
                 self.worker_leave(effects)?;
                 let fields = self.records[record]
                     .fields
@@ -264,16 +286,16 @@ impl TextureManager {
                 let mut index = 0;
                 if let Some(owner) = self.pools[pool][0].owner {
                     self.worker_enter(effects)?;
-                    let last = |owner| {
+                    let last = |owner: TextureKey| {
+                        let managed_record = textures
+                            .get(owner.slot().wrapping_sub(1) as usize)
+                            .and_then(Option::as_ref)?
+                            .managed_record;
                         self.records
                             .iter()
                             .find(|r| {
                                 r.owner == owner
-                                    && Some(r.allocation)
-                                        == textures[(owner.slot() - 1) as usize]
-                                            .as_ref()
-                                            .unwrap()
-                                            .managed_record
+                                    && Some(r.allocation) == managed_record
                                     && self.active.contains(&r.id)
                             })
                             .and_then(|r| r.last_frame)
@@ -297,11 +319,14 @@ impl TextureManager {
                     }
                     let frame = effect!(
                         Frame,
-                        effects.worker_effects().unwrap().managed_worker_frame()
+                        effects
+                            .worker_effects()
+                            .ok_or(ManagerError::WorkerUnavailable)?
+                            .managed_worker_frame()
                     );
                     if oldest < frame.wrapping_sub(1) {
                         if let Some(owner) = self.pools[pool][index].owner {
-                            let t = textures[(owner.slot() - 1) as usize].as_mut().unwrap();
+                            let t = worker_texture_mut(textures, owner)?;
                             t.graphics = None;
                             t.flags &= 0x3fffffff;
                         }
@@ -327,19 +352,25 @@ impl TextureManager {
                     .graphics
                     .ok_or(ManagerError::UnsupportedGraphics)?;
                 let desc = ManagedSurfaceDesc(std::array::from_fn(|n| {
-                    u32::from_le_bytes(slot.preserved[8 + n * 4..12 + n * 4].try_into().unwrap())
+                    let base = 8 + n * 4;
+                    u32::from_le_bytes([
+                        slot.preserved[base],
+                        slot.preserved[base + 1],
+                        slot.preserved[base + 2],
+                        slot.preserved[base + 3],
+                    ])
                 }));
                 let locked = effect!(
                     LockSurface,
                     effects
                         .worker_effects()
-                        .unwrap()
+                        .ok_or(ManagerError::WorkerUnavailable)?
                         .lock_managed_surface(surface, 0)
                 )
                 .filter(|l| l.mapping != 0 && l.writable_bytes >= desc.0[4])
                 .ok_or(ManagerError::UnsupportedWorker)?;
-                self.worker.as_mut().unwrap().mapping = Some(locked);
-                let t = textures[(key.slot() - 1) as usize].as_mut().unwrap();
+                self.worker_mut()?.mapping = Some(locked);
+                let t = worker_texture_mut(textures, key)?;
                 t.width = Observed::Value(desc.0[6] as u16);
                 t.height = Observed::Value(desc.0[7] as u16);
                 let filename = self.records[record]
@@ -349,48 +380,54 @@ impl TextureManager {
                     OpenFile,
                     effects
                         .worker_effects()
-                        .unwrap()
+                        .ok_or(ManagerError::WorkerUnavailable)?
                         .open_managed_file(filename, 0)
                 )
                 .ok_or(ManagerError::UnsupportedWorker)?;
-                self.worker.as_mut().unwrap().file = Some(file);
+                self.worker_mut()?.file = Some(file);
                 effect!(
                     SeekFile,
                     effects
                         .worker_effects()
-                        .unwrap()
+                        .ok_or(ManagerError::WorkerUnavailable)?
                         .seek_managed_file(file, 0x16, 1)
                 );
                 effect!(
                     ReadFile,
                     effects
                         .worker_effects()
-                        .unwrap()
+                        .ok_or(ManagerError::WorkerUnavailable)?
                         .read_managed_file(file, locked, desc.0[4])
                 );
                 effect!(
                     CloseFile,
-                    effects.worker_effects().unwrap().close_managed_file(file)
+                    effects
+                        .worker_effects()
+                        .ok_or(ManagerError::WorkerUnavailable)?
+                        .close_managed_file(file)
                 );
-                self.worker.as_mut().unwrap().file = None;
+                self.worker_mut()?.file = None;
                 effect!(
                     UnlockSurface,
                     effects
                         .worker_effects()
-                        .unwrap()
+                        .ok_or(ManagerError::WorkerUnavailable)?
                         .unlock_managed_surface(surface)
                 );
-                self.worker.as_mut().unwrap().mapping = None;
+                self.worker_mut()?.mapping = None;
                 effect!(
                     UpdateTexture,
-                    effects.worker_effects().unwrap().update_managed_texture(
-                        system.graphics.ok_or(ManagerError::UnsupportedGraphics)?,
-                        graphics
-                    )
+                    effects
+                        .worker_effects()
+                        .ok_or(ManagerError::WorkerUnavailable)?
+                        .update_managed_texture(
+                            system.graphics.ok_or(ManagerError::UnsupportedGraphics)?,
+                            graphics
+                        )
                 );
                 self.worker_enter(effects)?;
                 self.pools[pool][index].owner = Some(key);
-                let t = textures[(key.slot() - 1) as usize].as_mut().unwrap();
+                let t = worker_texture_mut(textures, key)?;
                 t.graphics = Some(graphics);
                 t.flags = (t.flags & 0x3fffffff) | 0x80000000;
                 // Admitted nonzero preexisting references prove Release's
@@ -399,16 +436,19 @@ impl TextureManager {
                     ReleaseWorkerReference,
                     effects
                         .worker_effects()
-                        .unwrap()
+                        .ok_or(ManagerError::WorkerUnavailable)?
                         .release_managed_worker_reference(key, t.references, graphics, t.flags)
                 );
                 t.references -= 1;
-                self.worker.as_mut().unwrap().temporary_reference = None;
+                self.worker_mut()?.temporary_reference = None;
                 self.worker_advance();
                 self.worker_leave(effects)?;
                 effect!(
                     Sleep,
-                    effects.worker_effects().unwrap().managed_worker_sleep(0)
+                    effects
+                        .worker_effects()
+                        .ok_or(ManagerError::WorkerUnavailable)?
+                        .managed_worker_sleep(0)
                 );
             }
             Err(ManagerError::ScheduleExhausted.into())
@@ -468,7 +508,7 @@ impl TextureManager {
             .ok_or(ManagerError::IdentityOverflow)?;
         macro_rules! effect {
             ($stage:ident,$call:expr) => {{
-                self.worker.as_mut().unwrap().stage = ManagedStage::$stage;
+                self.worker_mut()?.stage = ManagedStage::$stage;
                 $call.map_err(|error| ManagedOperationError::Backend {
                     stage: ManagedStage::$stage,
                     error,
@@ -483,48 +523,63 @@ impl TextureManager {
                 .checked_add(storage.growth)
                 .filter(|&n| n > storage.capacity && n <= i32::MAX as u32 / 44)
                 .ok_or(ManagerError::InvalidCount)?;
-            self.release.as_mut().unwrap().pools[pool].capacity = capacity;
+            self.release
+                .as_mut()
+                .ok_or(ManagerError::WorkerUnavailable)?
+                .pools[pool]
+                .capacity = capacity;
             let allocation = effect!(
                 AllocatePool,
                 effects
                     .restore_effects()
-                    .unwrap()
+                    .ok_or(ManagerError::WorkerUnavailable)?
                     .allocate_managed_pool(capacity * 44)
             )
             .ok_or(ManagerError::UnsupportedAllocation)?;
-            self.worker.as_mut().unwrap().pending_pool = Some(allocation);
+            self.worker_mut()?.pending_pool = Some(allocation);
             if self.aliases(allocation.0, forbidden) {
                 return Err(ManagerError::InvalidIdentity.into());
             }
             self.allocation_history.push(allocation.0);
-            self.worker.as_mut().unwrap().copied = 0;
+            self.worker_mut()?.copied = 0;
             for n in 0..index {
                 effect!(
                     CopyPool,
-                    effects.restore_effects().unwrap().copy_managed_pool_slot(
-                        storage
-                            .allocation
-                            .ok_or(ManagerError::UnsupportedAllocation)?,
-                        allocation,
-                        n as u32
-                    )
+                    effects
+                        .restore_effects()
+                        .ok_or(ManagerError::WorkerUnavailable)?
+                        .copy_managed_pool_slot(
+                            storage
+                                .allocation
+                                .ok_or(ManagerError::UnsupportedAllocation)?,
+                            allocation,
+                            n as u32
+                        )
                 );
-                self.worker.as_mut().unwrap().copied = n as u32 + 1;
+                self.worker_mut()?.copied = n as u32 + 1;
             }
             effect!(
                 DeletePool,
                 effects
                     .release_effects()
-                    .unwrap()
+                    .ok_or(ManagerError::WorkerUnavailable)?
                     .delete_managed_pool(storage.allocation)
             );
-            self.release.as_mut().unwrap().pools[pool].allocation = Some(allocation);
-            self.worker.as_mut().unwrap().pending_pool = None;
+            self.release
+                .as_mut()
+                .ok_or(ManagerError::WorkerUnavailable)?
+                .pools[pool]
+                .allocation = Some(allocation);
+            self.worker_mut()?.pending_pool = None;
         }
         let target = RestoreTarget::Slot {
             pool: pool as u8,
             index: index as u32,
-            allocation: self.release.as_ref().unwrap().pools[pool]
+            allocation: self
+                .release
+                .as_ref()
+                .ok_or(ManagerError::WorkerUnavailable)?
+                .pools[pool]
                 .allocation
                 .ok_or(ManagerError::UnsupportedAllocation)?,
         };
@@ -544,17 +599,20 @@ impl TextureManager {
         self.next_pool_slot[pool] += 1;
         let graphics = effect!(
             CreateTexture,
-            effects.restore_effects().unwrap().create_managed_texture(
-                target,
-                ManagedTextureCreate {
-                    width,
-                    height: width,
-                    levels: 1,
-                    usage: 0,
-                    format,
-                    pool: 0
-                }
-            )
+            effects
+                .restore_effects()
+                .ok_or(ManagerError::WorkerUnavailable)?
+                .create_managed_texture(
+                    target,
+                    ManagedTextureCreate {
+                        width,
+                        height: width,
+                        levels: 1,
+                        usage: 0,
+                        format,
+                        pool: 0
+                    }
+                )
         )
         .filter(|g| g.0 != 0)
         .ok_or(ManagerError::UnsupportedGraphics)?;
@@ -563,7 +621,7 @@ impl TextureManager {
             GetSurfaceLevel,
             effects
                 .restore_effects()
-                .unwrap()
+                .ok_or(ManagerError::WorkerUnavailable)?
                 .get_managed_surface_level(target, graphics, 0)
         )
         .filter(|s| s.0 != 0)
@@ -573,7 +631,7 @@ impl TextureManager {
             GetSurfaceDesc,
             effects
                 .restore_effects()
-                .unwrap()
+                .ok_or(ManagerError::WorkerUnavailable)?
                 .get_managed_surface_desc(target, surface)
         );
         for (chunk, value) in self.pools[pool][index].preserved[8..]
@@ -588,11 +646,14 @@ impl TextureManager {
             WritePoolOwner,
             effects
                 .restore_effects()
-                .unwrap()
+                .ok_or(ManagerError::WorkerUnavailable)?
                 .clear_managed_pool_owner(target)
         );
-        self.release.as_mut().unwrap().pool_memory[pool] =
-            self.release.as_ref().unwrap().pool_memory[pool].wrapping_add(desc.0[4]);
+        let release = self
+            .release
+            .as_mut()
+            .ok_or(ManagerError::WorkerUnavailable)?;
+        release.pool_memory[pool] = release.pool_memory[pool].wrapping_add(desc.0[4]);
         Ok(index)
     }
 }

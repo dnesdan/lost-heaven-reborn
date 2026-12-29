@@ -379,6 +379,38 @@ impl ObjectResources {
             .and_then(Option::as_ref)
             .ok_or(ObjectError::UnknownObject(key))
     }
+    fn lod_mut(&mut self, key: PlainLodKey) -> Result<&mut Lod, ObjectError> {
+        let index = self.index(key.arena, key.slot)?;
+        self.lods
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .ok_or(ObjectError::UnknownLod(key))
+    }
+    fn object_mut(
+        &mut self,
+        key: ObjectResourceKey,
+    ) -> Result<&mut I3dObjectResources, ObjectError> {
+        let index = self.index(key.arena, key.slot)?;
+        self.objects
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .ok_or(ObjectError::UnknownObject(key))
+    }
+    fn lit_object(&self, key: ObjectResourceKey) -> Result<&LitObjectResources, ObjectError> {
+        self.object(key)?
+            .lit_object
+            .as_deref()
+            .ok_or(ObjectError::UnsupportedVisualSubtype)
+    }
+    fn lit_object_mut(
+        &mut self,
+        key: ObjectResourceKey,
+    ) -> Result<&mut LitObjectResources, ObjectError> {
+        self.object_mut(key)?
+            .lit_object
+            .as_deref_mut()
+            .ok_or(ObjectError::UnsupportedVisualSubtype)
+    }
     fn reserve<T>(v: &mut Vec<T>) -> Result<u32, ObjectError> {
         let slot = u32::try_from(v.len())
             .ok()
@@ -513,10 +545,7 @@ impl ObjectResources {
         morph: bool,
     ) -> Result<ObjectResourceKey, ObjectError> {
         let key = self.create_object_resources(mesh)?;
-        self.objects[(key.slot - 1) as usize]
-            .as_mut()
-            .unwrap()
-            .visual_type = if morph {
+        self.object_mut(key)?.visual_type = if morph {
             ObjectVisualType::Singlemorph
         } else {
             ObjectVisualType::Singlemesh
@@ -530,10 +559,7 @@ impl ObjectResources {
         mesh: Option<MeshObjectKey>,
     ) -> Result<ObjectResourceKey, ObjectError> {
         let key = self.create_object_resources(mesh)?;
-        self.objects[(key.slot - 1) as usize]
-            .as_mut()
-            .unwrap()
-            .visual_type = ObjectVisualType::Morph;
+        self.object_mut(key)?.visual_type = ObjectVisualType::Morph;
         Ok(key)
     }
     /// Native I3D_billboard inherits I3D_object mesh and LOD teardown. Its
@@ -543,10 +569,7 @@ impl ObjectResources {
         mesh: Option<MeshObjectKey>,
     ) -> Result<ObjectResourceKey, ObjectError> {
         let key = self.create_object_resources(mesh)?;
-        self.objects[(key.slot - 1) as usize]
-            .as_mut()
-            .unwrap()
-            .visual_type = ObjectVisualType::Billboard;
+        self.object_mut(key)?.visual_type = ObjectVisualType::Billboard;
         Ok(key)
     }
     /// Unique transfer into one empty slot. Signed-negative native pointer
@@ -580,11 +603,8 @@ impl ObjectResources {
         if current.state != LodState::Constructed {
             return Err(ObjectError::LodDestructed(lod));
         }
-        self.lods[(lod.slot - 1) as usize].as_mut().unwrap().owner = Some(object);
-        self.objects[(object.slot - 1) as usize]
-            .as_mut()
-            .unwrap()
-            .lods[index as usize] = Some(lod);
+        self.lod_mut(lod)?.owner = Some(object);
+        self.object_mut(object)?.lods[index as usize] = Some(lod);
         Ok(())
     }
     /// Commit the native MRPH lod update-count field on its actual owned slot.
@@ -602,10 +622,7 @@ impl ObjectResources {
         if self.object(owner)?.visual_type() != ObjectVisualType::Morph {
             return Err(ObjectError::UnsupportedVisualSubtype);
         }
-        self.lods[(lod.slot - 1) as usize]
-            .as_mut()
-            .unwrap()
-            .update_count = count;
+        self.lod_mut(lod)?.update_count = count;
         Ok(())
     }
     /// Fresh managed storage only; no original lod::Create or upload claim.
@@ -652,10 +669,7 @@ impl ObjectResources {
         );
         match result {
             Ok(Some(block)) => {
-                self.lods[(lod.slot - 1) as usize]
-                    .as_mut()
-                    .unwrap()
-                    .vertex_buffer = block;
+                self.lod_mut(lod)?.vertex_buffer = block;
                 self.bindings[position].state = BindingState::Installed;
                 Ok(true)
             }
@@ -689,7 +703,7 @@ impl ObjectResources {
         if let Some(i) = position {
             self.bindings[i].state = BindingState::Consumed;
         }
-        self.lods[(lod.slot - 1) as usize].as_mut().unwrap().state = LodState::Destructed;
+        self.lod_mut(lod)?.state = LodState::Destructed;
         Ok(())
     }
     /// Plain nondeleting cleanup. Descriptor words remain stale, as natively;
@@ -757,53 +771,35 @@ impl ObjectResources {
         }
         let has_lit = current.lit_object.is_some();
         let index = (object.slot - 1) as usize;
-        self.objects[index].as_mut().unwrap().phase = ObjectCleanupPhase::DestroyingLods;
-        let result = (|| {
+        self.object_mut(object)?.phase = ObjectCleanupPhase::DestroyingLods;
+        let result: Result<(), ObjectOperationError<B::Error>> = (|| {
             // Derived destructor runs before I3D_object base cleanup.
             if has_lit {
                 for level in 0..6 {
                     for lod_index in 0..10 {
-                        let lod = self.objects[index]
-                            .as_ref()
-                            .unwrap()
-                            .lit_object
-                            .as_ref()
-                            .unwrap()
-                            .levels[level]
-                            .lods[lod_index];
+                        let lod = self.lit_object(object)?.levels[level].lods[lod_index];
                         if let Some(lod) = lod {
                             self.cleanup_saved_lit_lod(object, level, lod_index, backend)?;
                             self.lods[(lod.slot - 1) as usize] = None;
-                            self.objects[index]
-                                .as_mut()
-                                .unwrap()
-                                .lit_object
-                                .as_mut()
-                                .unwrap()
-                                .levels[level]
-                                .lods[lod_index] = None;
+                            self.lit_object_mut(object)?.levels[level].lods[lod_index] = None;
                         }
-                        self.objects[index]
-                            .as_mut()
-                            .unwrap()
-                            .lit_object
-                            .as_mut()
-                            .unwrap()
-                            .levels[level]
-                            .saved_lods[lod_index] = None;
+                        self.lit_object_mut(object)?.levels[level].saved_lods[lod_index] = None;
                     }
                 }
             }
             for i in 0..10 {
-                if let Some(lod) = self.objects[index].as_ref().unwrap().lods[i] {
+                if let Some(lod) = self.object(object)?.lods[i] {
                     self.cleanup_lod(lod, backend)?;
                     self.lods[(lod.slot - 1) as usize] = None;
                 }
             }
-            let record = self.objects[index].as_mut().unwrap();
-            record.lods = [None; 10];
-            record.phase = ObjectCleanupPhase::ReleasingMesh;
-            if let Some(mesh) = record.mesh {
+            let mesh = {
+                let record = self.object_mut(object)?;
+                record.lods = [None; 10];
+                record.phase = ObjectCleanupPhase::ReleasingMesh;
+                record.mesh
+            };
+            if let Some(mesh) = mesh {
                 managed_result(self.managed.release_mesh_object(mesh, backend))?;
             }
             self.objects[index] = None;
@@ -1389,21 +1385,18 @@ impl ObjectResources {
         if preserve_lods && mesh.is_some() {
             return Err(ObjectError::MeshCompatibilityUnavailable.into());
         }
-        let index = (object.slot - 1) as usize;
-        let result = (|| {
-            {
-                for slot in 0..10 {
-                    if let Some(lod) = self.objects[index].as_ref().unwrap().lods[slot] {
-                        self.cleanup_lod(lod, backend)?;
-                        self.lods[(lod.slot - 1) as usize] = None;
-                    }
+        let result: Result<(), ObjectOperationError<B::Error>> = (|| {
+            for slot in 0..10 {
+                if let Some(lod) = self.object(object)?.lods[slot] {
+                    self.cleanup_lod(lod, backend)?;
+                    self.lods[(lod.slot - 1) as usize] = None;
                 }
             }
-            self.objects[index].as_mut().unwrap().lods = [None; 10];
+            self.object_mut(object)?.lods = [None; 10];
             if let Some(old) = old {
                 managed_result(self.managed.release_mesh_object(old, backend))?;
             }
-            self.objects[index].as_mut().unwrap().mesh = mesh;
+            self.object_mut(object)?.mesh = mesh;
             if let Some(mesh) = mesh {
                 self.managed.retain_mesh_object(mesh)?;
             }
@@ -1590,21 +1583,21 @@ impl ObjectResources {
         } else {
             false
         };
-        let index = self.index(object.arena, object.slot)?;
-        let result = (|| {
+        let _ = self.index(object.arena, object.slot)?;
+        let result: Result<(), ObjectOperationError<B::Error>> = (|| {
             if !keep {
                 for slot in 0..10 {
-                    if let Some(lod) = self.objects[index].as_ref().unwrap().lods[slot] {
+                    if let Some(lod) = self.object(object)?.lods[slot] {
                         self.cleanup_lod(lod, backend)?;
                         self.lods[(lod.slot - 1) as usize] = None;
                     }
                 }
-                self.objects[index].as_mut().unwrap().lods = [None; 10];
+                self.object_mut(object)?.lods = [None; 10];
             }
             if let Some(old) = old {
                 managed_result(self.managed.release_mesh_object(old, backend))?;
             }
-            self.objects[index].as_mut().unwrap().mesh = mesh;
+            self.object_mut(object)?.mesh = mesh;
             if let Some(mesh) = mesh {
                 self.managed.retain_mesh_object(mesh)?;
             }
@@ -1685,10 +1678,7 @@ impl ObjectResources {
         managed_result(self.managed.release_mesh_object(mesh, backend)).inspect_err(|_| {
             let _ = self.managed.release_mesh_object(fresh, backend);
         })?;
-        self.objects[(object.slot - 1) as usize]
-            .as_mut()
-            .unwrap()
-            .mesh = Some(fresh);
+        self.object_mut(object)?.mesh = Some(fresh);
         Ok(true)
     }
     /// The tail of `DetachMesh` (PC RVA 0x36a70) after a successful mesh
@@ -1810,13 +1800,8 @@ impl ObjectResources {
         hwtl: bool,
     ) -> Result<LodCreateParams, ObjectError> {
         self.available()?;
-        let i = self.index(lod.arena, lod.slot)?;
-        let needs_alloc = self.lods[i]
-            .as_ref()
-            .ok_or(ObjectError::UnknownLod(lod))?
-            .vertex_buffer
-            .buffer
-            .is_none();
+        let record = self.lod_mut(lod)?;
+        let needs_alloc = record.vertex_buffer.buffer.is_none();
         let format = format & 7;
         let stride_floats = match (format, hwtl) {
             (1, true) => 6,
@@ -1824,7 +1809,7 @@ impl ObjectResources {
             (1, false) => 8,
             _ => 10,
         };
-        self.lods[i].as_mut().unwrap().dirty = false;
+        record.dirty = false;
         Ok(LodCreateParams {
             format,
             stride_floats,

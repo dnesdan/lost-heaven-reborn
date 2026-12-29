@@ -973,6 +973,7 @@ dependencies = [
  "lhr-assets",
  "lhr-render",
  "libc",
+ "png",
  "pollster",
  "wgpu",
  "windows-sys 0.52.0",

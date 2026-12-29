@@ -10,11 +10,11 @@ license = "MIT"
 
 [profile.dev]
 debug = 0
-incremental = false
+incremental = true
 
 [profile.test]
 debug = 0
-incremental = false
+incremental = true
 
 [profile.release]
 debug = 0
