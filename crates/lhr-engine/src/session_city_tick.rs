@@ -4147,7 +4147,14 @@ fn discover_ambient_actors(session: &mut MissionLoadSession, state: &mut CityTic
                 let Ok(base) = world.state(actor) else {
                     continue;
                 };
-                if base.vtable != ActorVtable::Base {
+                if !matches!(
+                    base.vtable,
+                    ActorVtable::DynObject
+                        | ActorVtable::Bottle
+                        | ActorVtable::Airplane
+                        | ActorVtable::Seagull
+                        | ActorVtable::Base
+                ) {
                     continue;
                 }
                 let kind = base.actor_type();

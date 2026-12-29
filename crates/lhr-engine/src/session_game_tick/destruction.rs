@@ -3499,7 +3499,7 @@ mod tests {
 
         let mut road = road("m45-chapter-cover");
         let s = &mut road.session;
-        s.enable_mise01_mission("TUTORIAL", [0.0; 3], 0.0);
+        s.enable_synthetic_chapter_fallback("TUTORIAL", [0.0; 3], 0.0);
         let chapter = &mut s.gameplay_tick.campaign_chapter;
         chapter.enemy_count = 1;
         chapter.phase = ChapterPhase::EliminateHostiles;

@@ -25,6 +25,14 @@ impl SoundBinding {
     }
 }
 
+// mafia-re 2a0d9f5 game/mission/C_program.cpp:7656-7664 (`CMD_SOUND_GETVOLUME` 325):
+// reads the live volume from `I3D_sound` when `reference` is `FrameKind::Sound`,
+// or returns `None` for non-sound / unavailable frames so the script register stays untouched.
+pub(crate) fn get_volume(arena: &ModelArena, reference: FrameReferenceId) -> Option<f32> {
+    let binding = SoundBinding::for_volume(arena, reference).ok()??;
+    audio_owner(arena).ok()?.sound_volume(&binding.id).ok()
+}
+
 // mafia-re 2a0d9f5 game/mission/C_program.cpp:7665-7685 (GAME RVA 0x776bc).
 // The type check precedes even an in-range float register read. SetVolume
 // alone leaves both the frame switch and the playback cursor untouched.

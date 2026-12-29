@@ -269,6 +269,55 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     operation: ScriptActorPlacement::UpdateFromFrame,
                 }
             }
+            // mafia-re game/mission/C_program.cpp:8021-8034 (PHOBJ_IMPULS).
+            // p[0] = actor_reg (ACTOR_BOX_NEW), p[1] = point vec3 reg,
+            // p[2] = impulse vec3 reg. Native calls ExternalImpuls(impulse, point).
+            349 => {
+                let words = self.current_remaining_words(state)?;
+                let [Some(actor_reg), Some(point_reg), Some(impulse_reg)] = words[..] else {
+                    return Err(RuntimeError::Domain("PHOBJ_IMPULS parameters unavailable"));
+                };
+                let Some(target_actor) = actor(actor_reg)? else {
+                    return Ok(());
+                };
+                let count = *self.float_count as usize;
+                let vector = |reg: i32| {
+                    let start = usize::try_from(reg).ok()?;
+                    (start.checked_add(3)? <= count).then_some(start)
+                };
+                let (Some(point_start), Some(impulse_start)) =
+                    (vector(point_reg), vector(impulse_reg))
+                else {
+                    return Ok(());
+                };
+                let bank = self
+                    .floats
+                    .as_deref()
+                    .ok_or(RuntimeError::Domain("PHOBJ_IMPULS float bank unavailable"))?;
+                if bank.len() < count {
+                    return Err(RuntimeError::Domain(
+                        "PHOBJ_IMPULS incomplete register bank",
+                    ));
+                }
+                let point_bits = [
+                    bank[point_start].to_bits(),
+                    bank[point_start + 1].to_bits(),
+                    bank[point_start + 2].to_bits(),
+                ];
+                let impulse_bits = [
+                    bank[impulse_start].to_bits(),
+                    bank[impulse_start + 1].to_bits(),
+                    bank[impulse_start + 2].to_bits(),
+                ];
+                return self.effect(
+                    state,
+                    RuntimeEffect::PhObjImpuls {
+                        actor: target_actor,
+                        point_bits,
+                        impulse_bits,
+                    },
+                );
+            }
             _ => return Err(RuntimeError::UnsupportedCommand(opcode)),
         };
         self.effect(state, RuntimeEffect::SceneObject(command))

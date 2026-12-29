@@ -80,6 +80,7 @@ pub mod cutscene_records;
 pub mod cutscene_source;
 pub mod dabing;
 pub mod debris;
+pub mod derived_scene_actors;
 pub mod dog_actor;
 pub mod door_actor;
 pub mod driver_lifecycle;

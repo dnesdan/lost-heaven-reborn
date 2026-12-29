@@ -294,6 +294,143 @@ impl LiveExplosion<'_> {
             ActorVtable::PublicPhysics | ActorVtable::BoxNew => {
                 self.hit_physical_object(hit)?;
             }
+            ActorVtable::DynObject => {
+                let target_pos = self
+                    .frame(actor)
+                    .and_then(|f| position(&mut self.session.arena, f))
+                    .unwrap_or(hit.v2);
+                let delta = crate::native_transform::vector_sub(target_pos, hit.v2);
+                let dir = crate::native_transform::vector_set_normalized(delta);
+                let impulse = crate::native_transform::vector_scale(dir, hit.power.max(0.0));
+                let world = &mut self
+                    .session
+                    .loader
+                    .as_mut()
+                    .ok_or("EXPLOSION lost mission")?
+                    .content
+                    .actors
+                    .world;
+                if let Ok(dyn_obj) = world.dyn_object_mut(actor) {
+                    dyn_obj.apply_external_impulse(target_pos, impulse);
+                }
+                let _ = world.set_actor_act_state(
+                    actor,
+                    crate::actor_world::ACTSTATE_ACTIVE,
+                    Some(self.session.game_inline.act_state_changed_mut()),
+                );
+            }
+            ActorVtable::Bottle => {
+                let target_pos = self
+                    .frame(actor)
+                    .and_then(|f| position(&mut self.session.arena, f))
+                    .unwrap_or(hit.v2);
+                let delta = crate::native_transform::vector_sub(target_pos, hit.v2);
+                let dir = crate::native_transform::vector_set_normalized(delta);
+                let impulse = crate::native_transform::vector_scale(dir, hit.power.max(0.0));
+                let world = &mut self
+                    .session
+                    .loader
+                    .as_mut()
+                    .ok_or("EXPLOSION lost mission")?
+                    .content
+                    .actors
+                    .world;
+                if let Ok(bottle) = world.bottle_mut(actor) {
+                    bottle.apply_absolute_impulse(impulse);
+                }
+                let _ = world.set_actor_act_state(
+                    actor,
+                    crate::actor_world::ACTSTATE_ACTIVE,
+                    Some(self.session.game_inline.act_state_changed_mut()),
+                );
+            }
+            ActorVtable::Dog => {
+                let damage = if hit.power.is_finite() && hit.power > 0.0 {
+                    hit.power
+                } else {
+                    0.0
+                };
+                let world = &mut self
+                    .session
+                    .loader
+                    .as_mut()
+                    .ok_or("EXPLOSION lost mission")?
+                    .content
+                    .actors
+                    .world;
+                let died = if let Ok(dog) = world.dog_mut(actor) {
+                    dog.energy = (dog.energy - damage).max(0.0);
+                    dog.energy <= 0.0
+                } else {
+                    false
+                };
+                if died {
+                    let _ = world.set_actor_dead(actor, true);
+                }
+            }
+            ActorVtable::Airplane => {
+                let damage = if hit.power.is_finite() && hit.power > 0.0 {
+                    hit.power
+                } else {
+                    0.0
+                };
+                let (plane_pos, plane_dir) = self
+                    .frame(actor)
+                    .ok()
+                    .map(|f| {
+                        let p = position(&mut self.session.arena, f).unwrap_or(hit.v2);
+                        let d = self
+                            .session
+                            .arena
+                            .frame_world_direction(f)
+                            .unwrap_or([0.0, 0.0, 1.0]);
+                        (p, d)
+                    })
+                    .unwrap_or((hit.v2, [0.0, 0.0, 1.0]));
+                let to_blast = crate::native_transform::vector_sub(hit.v2, plane_pos);
+                // Right axis in XZ plane: (dir.z, 0, -dir.x); positive dot => right engine.
+                let right_dot = to_blast[0] * plane_dir[2] - to_blast[2] * plane_dir[0];
+                let hit_right = right_dot >= 0.0;
+                let world = &mut self
+                    .session
+                    .loader
+                    .as_mut()
+                    .ok_or("EXPLOSION lost mission")?
+                    .content
+                    .actors
+                    .world;
+                let mut synced = None;
+                let mut destroyed = false;
+                if let Ok(plane) = world.airplane_mut(actor) {
+                    if hit_right && plane.engine_energy_right > 0.0 {
+                        plane.engine_energy_right = (plane.engine_energy_right - damage).max(0.0);
+                    } else if !hit_right && plane.engine_energy_left > 0.0 {
+                        plane.engine_energy_left = (plane.engine_energy_left - damage).max(0.0);
+                    } else if plane.engine_energy_right > 0.0 {
+                        plane.engine_energy_right = (plane.engine_energy_right - damage).max(0.0);
+                    } else {
+                        plane.engine_energy_left = (plane.engine_energy_left - damage).max(0.0);
+                    }
+                    destroyed = plane.is_destroyed();
+                    synced = Some((plane.engine_energy_left, plane.engine_energy_right));
+                }
+                if destroyed {
+                    let _ = world.set_actor_dead(actor, true);
+                }
+                if let Some((left, right)) = synced {
+                    if let Some(script_plane) = self.state.m62.airplanes.get_mut(&actor.identity())
+                    {
+                        script_plane.engine_energy_left = left;
+                        script_plane.engine_energy_right = right;
+                        script_plane.destroyed = destroyed;
+                    }
+                }
+            }
+            ActorVtable::Seagull
+            | ActorVtable::Turnout
+            | ActorVtable::Wagon
+            | ActorVtable::Irenka
+            | ActorVtable::Scatter => {}
             ActorVtable::Pumper => {
                 // mafia-re 2a0d9f5 game/actors/C_pumper.cpp:447-457,
                 // 1230-1263,1448-1465. Keep the original frame and its
@@ -368,7 +505,15 @@ impl NewExplosionBackend<ActorReferenceId> for LiveExplosion<'_> {
                 return Ok(false);
             }
             let kind = this.actor_vtable(actor)?;
-            if matches!(kind, ActorVtable::BoxNew | ActorVtable::PublicPhysics) {
+            if matches!(
+                kind,
+                ActorVtable::BoxNew
+                    | ActorVtable::PublicPhysics
+                    | ActorVtable::DynObject
+                    | ActorVtable::Bottle
+                    | ActorVtable::Dog
+                    | ActorVtable::Airplane
+            ) {
                 return Ok(this.source != AreaSource::MolotovFire);
             }
             Ok(matches!(

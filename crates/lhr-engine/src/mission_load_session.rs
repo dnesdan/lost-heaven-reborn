@@ -153,6 +153,7 @@ pub enum MissionDiscardPhase {
     CarRelease,
     HumanPlayerEntityRelease,
     RailwayRelease,
+    DerivedSceneActorsRelease,
     PendingVisual,
     FreerideModels,
     WorldStaging,
@@ -356,6 +357,8 @@ pub enum MissionDiscardCause {
     HumanPlayerEntityRelease(String),
     /// The host release of `C_railway::GameInit` state stopped.
     RailwayRelease(String),
+    /// The host release of derived scene actors' `GameInit` state stopped.
+    DerivedSceneActorsRelease(String),
     /// The host release of `Init` tail part 1 (debris, semaphores, sledovacka, inter-city) stopped.
     InitTailPart1Release(String),
     /// The host release of `Init` tail part 2 (`TrackResources`, `rmorf`, `time_transparent`) stopped.
@@ -1752,6 +1755,10 @@ impl MissionLoadSession {
     /// Session-owned traffic game flags (`Init` order position).
     pub fn traffic_flags(&self) -> &TrafficGameFlags {
         &self.traffic_flags
+    }
+    /// Mutable borrow of session-owned traffic game flags (used by `CMD_NPC_SHUTUP`).
+    pub fn traffic_flags_mut(&mut self) -> &mut TrafficGameFlags {
+        &mut self.traffic_flags
     }
 
     /// Native `C_mission::Open` progress mode (`_can_show_progress_`).
@@ -3940,6 +3947,9 @@ impl MissionLoadSession {
         self.discard.phase = MissionDiscardPhase::RailwayRelease;
         self.release_railways_host()
             .map_err(MissionDiscardCause::RailwayRelease)?;
+        self.discard.phase = MissionDiscardPhase::DerivedSceneActorsRelease;
+        self.release_derived_scene_actors_host()
+            .map_err(MissionDiscardCause::DerivedSceneActorsRelease)?;
         self.discard.phase = MissionDiscardPhase::PendingVisual;
         if let Some(loader) = self.loader.as_mut() {
             loader
@@ -4208,6 +4218,20 @@ impl MissionLoadSession {
                 )?;
             }
             world.release_bridge_steamships_for_disposal(&mut self.arena)?;
+        }
+        Ok(())
+    }
+
+    fn release_derived_scene_actors_host(&mut self) -> Result<(), String> {
+        if let Some(loader) = self.loader.as_mut() {
+            let world = &mut loader.content.actors.world;
+            let actors: Vec<_> = world.owned_actor_references().collect();
+            for actor in actors {
+                if world.phase(actor) != Ok(crate::actor_world::ActorPhase::Ready) {
+                    continue;
+                }
+                let _ = world.derived_scene_actor_game_done(&mut self.arena, actor)?;
+            }
         }
         Ok(())
     }

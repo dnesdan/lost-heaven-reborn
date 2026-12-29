@@ -2,8 +2,9 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    ascii_integer_prefix, Advance, InstructionParameter, Process, ResetState, RuntimeBackend,
-    RuntimeError, ScriptControl,
+    ascii_integer_prefix, parse_indexed, parse_strict_int, trim_ascii_whitespace, ActorReferenceId,
+    Advance, InstructionParameter, Process, ResetState, RuntimeBackend, RuntimeEffect,
+    RuntimeError, ScriptControl, SetpieceOpKind, SetpieceTarget,
 };
 
 impl<B: RuntimeBackend> Process<'_, B> {
@@ -56,5 +57,93 @@ impl<B: RuntimeBackend> Process<'_, B> {
             _ => return Err(RuntimeError::UnsupportedCommand(opcode)),
         }
         Ok(Advance::EntityNext)
+    }
+
+    /// `CMD_ENTITY_GROUP_DEL` (`0x102c`, `jp_ai_entity.cpp:8902-8913, 11289-11309`)
+    /// and `CMD_ENTITY_NAROHYSEVYSER` (`0x1038`, `jp_ai_entity.cpp:11620-11628`).
+    pub(super) fn dispatch_entity_group_or_corner(
+        &mut self,
+        state: &mut ResetState,
+        opcode: u32,
+        owner: Option<ActorReferenceId>,
+        process: &crate::entity_actor::EntityProcessState,
+    ) -> Result<Advance, RuntimeError> {
+        match opcode {
+            0x102c => {
+                let param = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(InstructionParameter::entity_parameter)
+                    .ok_or(RuntimeError::Domain("current entity parameter unavailable"))?;
+                let group_reg = param
+                    .word(0)
+                    .map(trim_ascii_whitespace)
+                    .and_then(|trimmed| {
+                        parse_indexed(trimmed, b"flt").or_else(|| parse_strict_int(trimmed))
+                    })
+                    .unwrap_or(-1);
+                let member_reg = param
+                    .word(1)
+                    .map(trim_ascii_whitespace)
+                    .and_then(|trimmed| {
+                        parse_indexed(trimmed, b"act").or_else(|| parse_strict_int(trimmed))
+                    })
+                    .unwrap_or(-1);
+                self.backend
+                    .lookup_world()
+                    .map_err(RuntimeError::Lookup)?
+                    .store_entity_process_state(owner, process)
+                    .map_err(RuntimeError::Lookup)?;
+                if (group_reg as u32) < *self.float_count && (member_reg as u32) < *self.actor_count
+                {
+                    if let Some(member) = self.actor_register(member_reg) {
+                        let raw_group = self
+                            .floats
+                            .as_deref()
+                            .and_then(|bank| bank.get(group_reg as usize).copied())
+                            .unwrap_or(0.0);
+                        let group_id = if raw_group.is_finite() && raw_group >= 0.0 {
+                            raw_group as u32
+                        } else {
+                            0
+                        };
+                        self.effect(
+                            state,
+                            RuntimeEffect::SetpieceOp {
+                                op: SetpieceOpKind::EntityGroupDel,
+                                target: SetpieceTarget::Actor(member),
+                                arg0: group_id as i32,
+                                arg1: 0,
+                                arg2_bits: group_id,
+                            },
+                        )?;
+                    }
+                }
+                Ok(Advance::Next)
+            }
+            0x1038 => {
+                self.backend
+                    .lookup_world()
+                    .map_err(RuntimeError::Lookup)?
+                    .store_entity_process_state(owner, process)
+                    .map_err(RuntimeError::Lookup)?;
+                if let Some(actor) = owner {
+                    self.effect(
+                        state,
+                        RuntimeEffect::SetpieceOp {
+                            op: SetpieceOpKind::EnemyIgnoreCorners,
+                            target: SetpieceTarget::Actor(actor),
+                            arg0: 0,
+                            arg1: 0,
+                            arg2_bits: 0,
+                        },
+                    )?;
+                }
+                Ok(Advance::Next)
+            }
+            _ => Err(RuntimeError::UnsupportedCommand(opcode)),
+        }
     }
 }

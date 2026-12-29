@@ -472,6 +472,11 @@ pub enum OfficerOrder {
     CarJump {
         flags: u32,
     },
+    /// Active `AIACTION_NORMALFIGHT` substate (`NORMALFIGHT_STATE_*`), read by
+    /// `CMD_ENEMY_GETHOSTILESTATE` (`382`, `C_program.cpp:8400-8417`).
+    NormalFight {
+        state: i32,
+    },
 }
 
 /// One queued AI job/idle/modifier record inside [`AiActionManager`].
@@ -589,6 +594,23 @@ impl AiActionManager {
             } if job.action_type == AIACTION_POLICEACTION && target == suspect => Some(path_range),
             _ => None,
         }
+    }
+
+    /// `CMD_ENEMY_GETHOSTILESTATE` (`382`, `C_program.cpp:8400-8417`): scans
+    /// `jobs` backwards for the last root job (`parent_uid == 0`) and returns
+    /// `true` iff it is `AIACTION_NORMALFIGHT` in `NORMALFIGHT_STATE_WATCH`.
+    pub fn is_normal_fight_watching(&self) -> bool {
+        use crate::ai_entity_core::{AIACTION_NORMALFIGHT, NORMALFIGHT_STATE_WATCH};
+        let Some(job) = self.jobs.iter().rev().find(|job| job.parent_uid == 0) else {
+            return false;
+        };
+        job.action_type == AIACTION_NORMALFIGHT
+            && matches!(
+                job.officer_order,
+                OfficerOrder::NormalFight {
+                    state: NORMALFIGHT_STATE_WATCH
+                }
+            )
     }
 
     /// GAME `0x524650` (RVA `0x124650`) `ai_action_manager::Clear(bool reset_uid)`

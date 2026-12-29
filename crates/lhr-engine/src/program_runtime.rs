@@ -241,6 +241,7 @@ impl<T> RuntimeReferenceSlot<T> {
 #[derive(Debug, Default)]
 pub struct RuntimeFlags {
     script_menu: Option<ScriptMenuTicket>,
+    entity_command_state: Option<u32>,
     pub stop_at_return: bool,
     pub in_block: bool,
     pub block_mode: u8,
@@ -767,12 +768,26 @@ pub enum ExtendedParameter {
         name: [u8; 32],
         name_len: u8,
     },
+    /// `CMD_VECT_MUL_SCL` (`263`, `C_program.cpp:1695-1709`):
+    /// `S_reg_operand_params { reg = start, value_reg/value = scalar }`.
+    VectorMulScalar {
+        start: i32,
+        scalar: FlowOperand,
+    },
+    /// `CMD_HUMAN_THROWGRENADE` (`345`, `C_program.cpp:1723-1735`):
+    /// `S_grenade_params { reg = actor_reg, value1 = angle_deg, value2 = speed }`.
+    HumanThrowGrenade {
+        actor_reg: i32,
+        angle_deg: f32,
+        speed: f32,
+    },
 }
 
 fn supports_extended_opcode(opcode: u32) -> bool {
     matches!(
         opcode,
-        21 | 22
+        5 | 21
+            | 22
             | 36
             | 49
             | 53
@@ -792,19 +807,23 @@ fn supports_extended_opcode(opcode: u32) -> bool {
             | 141
             | 144
             | 148
+            | 171
             | 175
             | 181
             | 187
+            | 199
             | 205
             | 208
             | 218
             | 236
             | 261
+            | 263
             | 295
             | 308
             | 310
             | 326
             | 342
+            | 345
             | 358
             | 363
             | 365
@@ -872,7 +891,7 @@ fn decode_extended_parameter(
     opcode: u32,
     source: &mut [u8],
 ) -> Result<Option<ExtendedParameter>, RuntimeError> {
-    if matches!(opcode, 56 | 236) {
+    if matches!(opcode, 5 | 56 | 171 | 236) {
         let raw_len =
             c_length(source).map_err(|error| RuntimeError::Parameter(format!("{error:?}")))?;
         let mut slice = &source[..raw_len];
@@ -899,9 +918,23 @@ fn decode_extended_parameter(
     let mut args = ExtendedTokens { source, params };
     let parameter = match (opcode, count) {
         // mafia-re 2a0d9f5 game/mission/C_program.cpp:836-847,1710-1722.
-        (261, 4) => ExtendedParameter::VectorSet {
+        (199 | 261, 4) => ExtendedParameter::VectorSet {
             start: args.integer(0)?,
             value: [args.float(1)?, args.float(2)?, args.float(3)?],
+        },
+        // mafia-re game/mission/C_program.cpp:1695-1709 (VECT_MUL_SCL).
+        (263, 2) => {
+            let start = args.integer(0)?;
+            let Some(scalar) = args.operand(1)? else {
+                return Ok(None);
+            };
+            ExtendedParameter::VectorMulScalar { start, scalar }
+        }
+        // mafia-re game/mission/C_program.cpp:1723-1735 (HUMAN_THROWGRENADE).
+        (345, 3) => ExtendedParameter::HumanThrowGrenade {
+            actor_reg: args.integer(0)?,
+            angle_deg: args.float(1)?,
+            speed: args.float(2)?,
         },
         (295, 5) => ExtendedParameter::CollisionLine {
             result: args.integer(0)?,
@@ -1338,6 +1371,63 @@ impl InstructionStorage {
         self.native_capacity
     }
 }
+/// Returns `true` iff `opcode` is dispatched by the live `C_program` /
+/// `C_detector` / `C_entity` VM without returning
+/// [`RuntimeError::UnsupportedCommand`] under a live session backend.
+pub fn is_runtime_opcode_supported(opcode: u32, vtable: ProgramVtable) -> bool {
+    match opcode {
+        // Detector overrides (`C_detector::Process`).
+        29 | 32 | 33 | 38 | 346 | 347 if vtable == ProgramVtable::Detector => true,
+        // Entity-only control & officer arrest overrides (`C_entity::Process`).
+        0x1024 | 0x1028 | 0x102d if vtable == ProgramVtable::Entity => true,
+        // Entity-domain commands (`0x1000..=0x103f`).
+        0x1000..=0x1009
+        | 0x100b..=0x100e
+        | 0x1012..=0x1023
+        | 0x1025
+        | 0x1026
+        | 0x102a..=0x102c
+        | 0x102e..=0x1031
+        | 0x1034..=0x1038
+        | 0x103a..=0x103f => true,
+        // Base `C_program::Process` commands.
+        0..=14
+        | 16..=18
+        | 20..=23
+        | 26..=31
+        | 34..=37
+        | 39..=47
+        | 49..=66
+        | 68..=125
+        | 128..=141
+        | 143..=162
+        | 164..=181
+        | 183..=218
+        | 219..=222
+        | 224..=236
+        | 238..=246
+        | 249..=250
+        | 256
+        | 261..=263
+        | 268
+        | 271
+        | 295..=300
+        | 302..=304
+        | 306..=326
+        | 328
+        | 330..=343
+        | 345
+        | 348..=355
+        | 357..=358
+        | 360
+        | 363..=368
+        | 370..=371
+        | 376..=377
+        | 379..=394 => true,
+        _ => false,
+    }
+}
+
 #[derive(Debug)]
 pub struct ProgramRuntime {
     waiting_for_global: std::sync::Weak<()>,
@@ -1440,6 +1530,45 @@ pub enum SetpieceOpKind {
     /// `CMD_ENTITY_BOX_PUT` (`0x1020`, `jp_ai_entity.cpp:8631, 11036-11050`):
     /// `target` = `Actor(entity)`.
     EntityBoxPut,
+    /// `CMD_HUMAN_LOOKTOFRAME` (`83`, `C_program.cpp:4251-4283`):
+    /// - Look at frame (`arg1 == 1`): `target` = `ActorFrame(human, frame)`;
+    ///   `arg0 == 1` calls `SetLookFrame(frame)`, `arg0 == 0` calls
+    ///   `PoseSetPoseNormal(frame.world_pos)` (NO `+1.7` Y offset).
+    /// - Clear (`arg1 == 0`, out-of-range `frame_reg`): `target` = `Actor(human)`,
+    ///   calls `PoseNullRotate()`.
+    HumanLookToFrame,
+    /// `CMD_CAR_SETPROJECTOR` (`199`, `C_program.cpp:6019-6030`):
+    /// `target` = `Actor(car)`; `arg0` = `x.to_bits() as i32`,
+    /// `arg1` = `y.to_bits() as i32`, `arg2_bits` = `z.to_bits()`
+    /// (`C_car::SetProjectorSize(VLIGHT_PROJECTOR_MAIN, [x, y, z])`).
+    CarSetProjector,
+    /// `CMD_HUMAN_THROWGRENADE` (`345`, `C_program.cpp:7986-8012`):
+    /// `target` = `Actor(human)`; `arg0` = `clamped_angle_deg.to_bits() as i32`
+    /// (already clamped with exact PC quirk `< -45.0 => 45.0`, `> 80.0 => 80.0`);
+    /// `arg2_bits` = `speed.to_bits()`.
+    HumanThrowGrenade,
+    /// `CMD_NPC_SHUTUP` (`379`, `C_program.cpp:8373-8376`):
+    /// `target` = `None`; `arg0` = `valid_scream` (`1` when script arg `== 0`,
+    /// `0` when script arg `!= 0`, matching `SetGlobalValidScream(val == 0)` /
+    /// `TrafficGameFlags::set_valid_scream(arg0 != 0)`);
+    /// `arg1` = `shut_up` (`1` when script arg `!= 0`, `0` when `== 0`).
+    NpcShutUp,
+    /// `CMD_HUMAN_SHUTUP` (`383`, `C_program.cpp:8418-8427`):
+    /// `target` = `Actor(human)`; `arg0` = `shut_up` (`0/1`, `C_human::SetShutUp`).
+    HumanShutUp,
+    /// `CMD_ENTITY_ACTION_SIDELOOK` (`0x1017`, `jp_ai_entity.cpp:10747-10776`):
+    /// `target` = `ActorPair(entity, target_actor)`; `arg0` = `duration_ms`.
+    EntitySideLook,
+    /// `CMD_ENTITY_ACTION_BACKLOOK` (`0x1018`, `jp_ai_entity.cpp:10777-10808`):
+    /// `target` = `Actor(entity)`; `arg0` = `2000` (`AIACTION_HOSTILECOVERAGE` duration ms).
+    EntityBackLook,
+    /// `CMD_ENTITY_GROUP_DEL` (`0x102c`, `jp_ai_entity.cpp:11289-11309`):
+    /// `target` = `Actor(member_entity)`; `arg0` = `group_id as i32`,
+    /// `arg2_bits` = `group_id` (`u32`).
+    EntityGroupDel,
+    /// `CMD_ENTITY_NAROHYSEVYSER` (`0x1038`, `jp_ai_entity.cpp:11620-11628`):
+    /// `target` = `Actor(entity)`; zeroes `fight_modes.modes[FIGHTMODE_CORNER].weight`.
+    EnemyIgnoreCorners,
 }
 
 /// Typed actor/frame reference payload for [`RuntimeEffect::SetpieceOp`],
@@ -1450,6 +1579,7 @@ pub enum SetpieceTarget {
     Actor(ActorReferenceId),
     Frame(FrameReferenceId),
     ActorPair(ActorReferenceId, ActorReferenceId),
+    ActorFrame(ActorReferenceId, FrameReferenceId),
 }
 
 /// Value payload for [`RuntimeEffect::RemoteRegisterWrite`]
@@ -2091,6 +2221,15 @@ pub enum RuntimeEffect {
         remote_reg: i32,
         value: RemoteRegisterValue,
     },
+    /// Apply an external physics impulse to a `C_box_new` (`ACTOR_BOX_NEW` = 35)
+    /// (`CMD_PHOBJ_IMPULS` 349, `C_program.cpp:8021-8034`).
+    /// `point_bits` = application point (`flt[p1..p1+3]`, 2nd arg to `ExternalImpuls`);
+    /// `impulse_bits` = impulse vector (`flt[p2..p2+3]`, 1st arg to `ExternalImpuls`).
+    PhObjImpuls {
+        actor: ActorReferenceId,
+        point_bits: [u32; 3],
+        impulse_bits: [u32; 3],
+    },
 }
 /// Required external allocation boundary, borrowing actual fields at the call.
 /// The runtime itself owns actual Rust allocations and performs release only
@@ -2691,6 +2830,34 @@ pub trait RuntimeBackend {
     /// `CMD_ISVALIDTAXIPASSENGER` (`394`, `C_program.cpp:8646-8653`).
     fn script_is_valid_taxi_passenger(&mut self) -> Result<bool, RuntimeError> {
         Ok(false)
+    }
+    /// `CMD_SOUND_GETVOLUME` (`325`, `C_program.cpp:7656-7664`): returns
+    /// `Some(volume)` when `frame` is a live `FRAME_SOUND`, or `None` to leave
+    /// the destination float register untouched.
+    fn script_sound_volume(
+        &mut self,
+        _frame: FrameReferenceId,
+    ) -> Result<Option<f32>, RuntimeError> {
+        Ok(None)
+    }
+    /// `CMD_GETCARLINENUMFROMTABLE` (`381`, `C_program.cpp:8386-8398`): returns
+    /// `Some(idx)` when `car` is `ACTOR_CAR`, or `None` to leave the destination
+    /// float register untouched.
+    fn script_car_table_line(
+        &mut self,
+        _car: ActorReferenceId,
+    ) -> Result<Option<u32>, RuntimeError> {
+        Ok(None)
+    }
+    /// `CMD_ENEMY_GETHOSTILESTATE` (`382`, `C_program.cpp:8400-8417`): returns
+    /// `Some(true)` when `actor` is `ACTOR_ENTITY` whose base job is
+    /// `AIACTION_NORMALFIGHT` in `NORMALFIGHT_STATE_WATCH`, `Some(false)` for
+    /// any other `ACTOR_ENTITY`, or `None` for non-entities.
+    fn script_enemy_hostile_state(
+        &mut self,
+        _actor: ActorReferenceId,
+    ) -> Result<Option<bool>, RuntimeError> {
+        Ok(None)
     }
     fn freeride_traffic_setup(&mut self) -> Result<(), RuntimeError> {
         Err(RuntimeError::Domain(
@@ -4102,6 +4269,7 @@ impl CProgram {
         rt.fields.command_time = command_time;
         rt.fields.scheduler.continuation = u8::from(continuation);
         rt.fields.gosub_stack.clear();
+        rt.fields.flags.entity_command_state = None;
         rt.fields.event_command_time = 0;
         rt.fields.event_time = 0;
         if let Some(bank) = rt.fields.floats.as_mut() {
@@ -4322,6 +4490,7 @@ impl CProgram {
             _ => BLOCK_MODE_NONE,
         };
         rt.fields.flags.stop_at_return = false;
+        rt.fields.flags.entity_command_state = None;
         let clamped_priority = snapshot.ai_priority.min(100);
         let budget = (100.0 - f32::from(clamped_priority)) * 0.01;
         rt.fields.command_budget_bits = budget.to_bits();
@@ -6918,6 +7087,30 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 }
                 return Ok(Advance::Next);
             }
+            0x1017 | 0x1018 => {
+                return self.dispatch_entity_look_job(state, opcode, owner, process);
+            }
+            0x102c | 0x1038 => {
+                return self.dispatch_entity_group_or_corner(state, opcode, owner, &process);
+            }
+            0x103c => {
+                // ENTITY_AZ_PO_PANICE_HOVNO (mafia-re game/ai/jp_ai_entity.cpp:11683):
+                // sets ESCRIPTF_AZ_PO_PANICE (0x40000) on the entity's script flags.
+                process.process_flags |= crate::ai_entity_core::ESCRIPTF_AZ_PO_PANICE;
+                Advance::Next
+            }
+            0x103d => {
+                // ENEMY_NEVYHAZUJ (mafia-re game/ai/jp_ai_entity.cpp:11690):
+                // sets ESCRIPTF_NEVYHAZUJ (0x80000) on the entity's script flags.
+                process.process_flags |= crate::ai_entity_core::ESCRIPTF_NEVYHAZUJ;
+                Advance::Next
+            }
+            0x103e => {
+                // ENEMY_IGNORE_CORPSE (mafia-re game/ai/jp_ai_entity.cpp:11697):
+                // sets ESCRIPTF_IGNORE_CORPSE (0x100000) on the entity's script flags.
+                process.process_flags |= crate::ai_entity_core::ESCRIPTF_IGNORE_CORPSE;
+                Advance::Next
+            }
             0x103f => {
                 // ENEMY_BLASTFIRE (mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:11704):
                 // sets ESCRIPTF_BLASTFIRE on the entity's script flags.
@@ -7695,7 +7888,7 @@ impl<B: RuntimeBackend> Process<'_, B> {
             230 => self.set_remote_float(state)?,
             231 => self.set_remote_frame(state)?,
             232 => self.set_remote_actor(state)?,
-            261 | 295 => self.dispatch_vector(state, opcode)?,
+            261 | 262 | 263 | 268 | 271 | 295 => self.dispatch_vector(state, opcode)?,
             59..=66 | 99 | 118 | 156 | 386 => self.dispatch_inventory(state, opcode)?,
             153..=155 | 157..=159 => self.dispatch_boxes(state, opcode)?,
             89..=94 | 111 | 200..=202 | 312 | 355 | 380 => {
@@ -7863,12 +8056,12 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     }
                 }
             }
-            40 | 41 | 86..=88 | 108..=110 | 144 | 205 | 225 | 226 | 300 => {
+            40 | 41 | 86..=88 | 108..=110 | 144 | 205 | 225 | 226 | 300 | 349 => {
                 self.dispatch_scene_object(state, opcode)?;
             }
-            56 | 236 => {
-                // DEBUG_TEXT (56) / [DEBUG_ME] (236): record debug message and
-                // advance cleanly without stalling execution.
+            5 | 56 | 171 | 236 => {
+                // BEEP (5) / DEBUG_TEXT (56) / [BREAK] (171) / [DEBUG_ME] (236):
+                // record debug/diagnostic marker and advance cleanly without stalling.
                 let (text, len) = match self
                     .instructions
                     .active()
@@ -8018,6 +8211,7 @@ impl<B: RuntimeBackend> Process<'_, B> {
                         self.end_entity_event()?;
                     }
                     self.gosub_stack.pop();
+                    self.flags.entity_command_state = None;
                     let target = ret & 0x3FFF;
                     // Native does NextCommand(NULL) (prev=cur, command_time=0, cur++)
                     // then cur=ret, then optional time restore and stop_at_return.
@@ -9728,12 +9922,13 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     }
                 }
             }
+            83 => self.dispatch_human_look_to_frame(state)?,
             58
             | 106
             | 107
             | 140
             | 169
-            | 193..=198
+            | 193..=199
             | 214
             | 238
             | 303
@@ -9746,10 +9941,16 @@ impl<B: RuntimeBackend> Process<'_, B> {
             | 348
             | 363
             | 376
+            | 381
             | 387
             | 392 => {
                 self.vehicle_command(state, opcode)?;
             }
+            325 => self.dispatch_sound_get_volume(state)?,
+            345 => self.dispatch_human_throw_grenade(state)?,
+            379 => self.dispatch_npc_shutup(state)?,
+            382 => self.dispatch_enemy_get_hostile_state(state)?,
+            383 => self.dispatch_human_shutup(state)?,
             352 => {
                 // HUMAN_CANDIE (mafia-re C_program.cpp:7470):
                 // scalar int flag toggling whether the program's owner human can die.
@@ -11256,10 +11457,11 @@ impl<B: RuntimeBackend> Process<'_, B> {
             0x1005..=0x1009 | 0x102f => {
                 advance = self.dispatch_entity_action(state, opcode)?;
             }
-            0x1001 | 0x1003 | 0x1004 | 0x100d | 0x1013 | 0x1015 | 0x1019 | 0x101a | 0x101b
-            | 0x101c | 0x101d | 0x101e | 0x101f | 0x1020 | 0x1021 | 0x1022 | 0x1023 | 0x1025
-            | 0x1026 | 0x102a | 0x102b | 0x1030 | 0x1031 | 0x1034 | 0x1035 | 0x1036 | 0x1037
-            | 0x103a | 0x103b | 0x103f => {
+            0x1001 | 0x1003 | 0x1004 | 0x100d | 0x1013 | 0x1015 | 0x1017 | 0x1018 | 0x1019
+            | 0x101a | 0x101b | 0x101c | 0x101d | 0x101e | 0x101f | 0x1020 | 0x1021 | 0x1022
+            | 0x1023 | 0x1025 | 0x1026 | 0x102a | 0x102b | 0x102c | 0x1030 | 0x1031 | 0x1034
+            | 0x1035 | 0x1036 | 0x1037 | 0x1038 | 0x103a | 0x103b | 0x103c | 0x103d | 0x103e
+            | 0x103f => {
                 advance = self.dispatch_entity(state, opcode)?;
             }
             0x1000..=0x103f => return Err(RuntimeError::UnsupportedCommand(opcode)),

@@ -7,10 +7,10 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    ascii_float_prefix, ascii_integer_prefix, program_set_ai_priority, trim_ascii_whitespace,
-    ActorReferenceId, Advance, EntityParameter, ExtendedParameter, FrameReferenceId,
-    InstructionParameter, InstructionStorage, Process, ProgramVtable, ResetState, RuntimeBackend,
-    RuntimeEffect, RuntimeError,
+    ascii_float_prefix, ascii_integer_prefix, parse_indexed, program_set_ai_priority,
+    trim_ascii_whitespace, ActorReferenceId, Advance, EntityParameter, ExtendedParameter,
+    FrameReferenceId, InstructionParameter, InstructionStorage, Process, ProgramVtable, ResetState,
+    RuntimeBackend, RuntimeEffect, RuntimeError, SetpieceOpKind, SetpieceTarget,
 };
 
 /// Immediate actor writes, independent of the action manager's current job.
@@ -772,6 +772,307 @@ impl<B: RuntimeBackend> Process<'_, B> {
         // Never burn the whole actor dispatch budget by revisiting a parked
         // order inside COMMANDBLOCK. Re-entry keeps the same live job.
         Ok(if wait { park_job(state) } else { Advance::Next })
+    }
+
+    /// `CMD_HUMAN_LOOKTOFRAME` (`83`, `C_program.cpp:906-919, 4251-4283`):
+    /// p[0] = actor_reg, p[1] = optional frame_reg (default -1),
+    /// p[2] = optional mode (default 0: `PoseSetPoseNormal(frame.world_pos)`
+    /// with NO `+1.7` Y offset; nonzero: `SetLookFrame(frame)`).
+    /// Out-of-range `frame_reg` clears look target (`PoseNullRotate`); an
+    /// in-range empty frame slot does nothing.
+    pub(super) fn dispatch_human_look_to_frame(
+        &mut self,
+        state: &mut ResetState,
+    ) -> Result<(), RuntimeError> {
+        let values = self.current_remaining_words(state)?;
+        let actor_reg = values.first().copied().flatten().unwrap_or(-1);
+        let frame_reg = values.get(1).copied().flatten().unwrap_or(-1);
+        let mode = values.get(2).copied().flatten().unwrap_or(0);
+        if !(0..*self.actor_count as i32).contains(&actor_reg) {
+            return Ok(());
+        }
+        let Some(actor) = self.actor_register(actor_reg) else {
+            return Ok(());
+        };
+        if let Ok(world) = self.backend.lookup_world() {
+            if matches!(world.is_human(actor), Ok(false)) {
+                return Ok(());
+            }
+        }
+        if (0..*self.frame_count as i32).contains(&frame_reg) {
+            if let Some(frame) = self.frame_operand("HUMAN_LOOKTOFRAME", frame_reg)? {
+                self.effect(
+                    state,
+                    RuntimeEffect::SetpieceOp {
+                        op: SetpieceOpKind::HumanLookToFrame,
+                        target: SetpieceTarget::ActorFrame(actor, frame),
+                        arg0: i32::from(mode != 0),
+                        arg1: 1,
+                        arg2_bits: 0,
+                    },
+                )?;
+            }
+        } else {
+            self.effect(
+                state,
+                RuntimeEffect::SetpieceOp {
+                    op: SetpieceOpKind::HumanLookToFrame,
+                    target: SetpieceTarget::Actor(actor),
+                    arg0: 0,
+                    arg1: 0,
+                    arg2_bits: 0,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// `CMD_HUMAN_THROWGRENADE` (`345`, `C_program.cpp:1723-1735, 7986-8012`):
+    /// preserves the exact PC quirk (`angle < -45.0 => 45.0`, `> 80.0 => 80.0`).
+    pub(super) fn dispatch_human_throw_grenade(
+        &mut self,
+        state: &mut ResetState,
+    ) -> Result<(), RuntimeError> {
+        let Some(&ExtendedParameter::HumanThrowGrenade {
+            actor_reg,
+            angle_deg,
+            speed,
+        }) = self.instructions.active()[state.program_counter as usize]
+            .parameter
+            .as_ref()
+            .and_then(InstructionParameter::extended_parameter)
+        else {
+            return Err(RuntimeError::Domain(
+                "HUMAN_THROWGRENADE parameters unavailable",
+            ));
+        };
+        let clamped_angle = if angle_deg < -45.0 {
+            45.0
+        } else if angle_deg > 80.0 {
+            80.0
+        } else {
+            angle_deg
+        };
+        if !(0..*self.actor_count as i32).contains(&actor_reg) {
+            return Ok(());
+        }
+        let Some(actor) = self.actor_register(actor_reg) else {
+            return Ok(());
+        };
+        if let Ok(world) = self.backend.lookup_world() {
+            if matches!(world.is_human(actor), Ok(false)) {
+                return Ok(());
+            }
+        }
+        self.effect(
+            state,
+            RuntimeEffect::SetpieceOp {
+                op: SetpieceOpKind::HumanThrowGrenade,
+                target: SetpieceTarget::Actor(actor),
+                arg0: clamped_angle.to_bits() as i32,
+                arg1: 0,
+                arg2_bits: speed.to_bits(),
+            },
+        )
+    }
+
+    /// `CMD_NPC_SHUTUP` (`379`, `C_program.cpp:8373-8376`):
+    /// `arg0` = `valid_scream` (`1` when script arg `== 0`, `0` when `!= 0`);
+    /// `arg1` = `shut_up` (`1` when script arg `!= 0`, `0` when `== 0`).
+    pub(super) fn dispatch_npc_shutup(
+        &mut self,
+        state: &mut ResetState,
+    ) -> Result<(), RuntimeError> {
+        let value = self.value_at(state)?;
+        self.effect(
+            state,
+            RuntimeEffect::SetpieceOp {
+                op: SetpieceOpKind::NpcShutUp,
+                target: SetpieceTarget::None,
+                arg0: i32::from(value == 0),
+                arg1: i32::from(value != 0),
+                arg2_bits: 0,
+            },
+        )
+    }
+
+    /// `CMD_ENEMY_GETHOSTILESTATE` (`382`, `C_program.cpp:8400-8417`):
+    /// writes `1.0` when `actor` is `ACTOR_ENTITY` whose base job is
+    /// `AIACTION_NORMALFIGHT` in `NORMALFIGHT_STATE_WATCH`, `0.0` for any other
+    /// `ACTOR_ENTITY`, or leaves the register untouched for non-entities.
+    pub(super) fn dispatch_enemy_get_hostile_state(
+        &mut self,
+        state: &ResetState,
+    ) -> Result<(), RuntimeError> {
+        let [actor_reg, flt_reg] = self.pair_ints(state)?;
+        if !(0..*self.actor_count as i32).contains(&actor_reg)
+            || !(0..*self.float_count as i32).contains(&flt_reg)
+        {
+            return Ok(());
+        }
+        let Some(actor) = self.actor_register(actor_reg) else {
+            return Ok(());
+        };
+        if let Some(hostile) = self.backend.script_enemy_hostile_state(actor)? {
+            let slot = self
+                .floats
+                .as_deref_mut()
+                .and_then(|bank| bank.get_mut(flt_reg as usize))
+                .ok_or(RuntimeError::Domain(
+                    "ENEMY_GETHOSTILESTATE float bank unavailable",
+                ))?;
+            *slot = if hostile { 1.0 } else { 0.0 };
+        }
+        Ok(())
+    }
+
+    /// `CMD_HUMAN_SHUTUP` (`383`, `C_program.cpp:8418-8427`):
+    /// calls `((C_human *)actor)->SetShutUp(shut_up != 0)`.
+    pub(super) fn dispatch_human_shutup(
+        &mut self,
+        state: &mut ResetState,
+    ) -> Result<(), RuntimeError> {
+        let [actor_reg, shut_up] = self.pair_ints(state)?;
+        if !(0..*self.actor_count as i32).contains(&actor_reg) {
+            return Ok(());
+        }
+        let Some(actor) = self.actor_register(actor_reg) else {
+            return Ok(());
+        };
+        if let Ok(world) = self.backend.lookup_world() {
+            if matches!(world.is_human(actor), Ok(false)) {
+                return Ok(());
+            }
+        }
+        self.effect(
+            state,
+            RuntimeEffect::SetpieceOp {
+                op: SetpieceOpKind::HumanShutUp,
+                target: SetpieceTarget::Actor(actor),
+                arg0: i32::from(shut_up != 0),
+                arg1: 0,
+                arg2_bits: 0,
+            },
+        )
+    }
+
+    /// `CMD_ENTITY_ACTION_SIDELOOK` (`0x1017`, `jp_ai_entity.cpp:8493-8506, 10747-10776`)
+    /// and `CMD_ENTITY_ACTION_BACKLOOK` (`0x1018`, `jp_ai_entity.cpp:8507-8518, 10777-10808`).
+    /// Follows the exact native `command_state` + `ESCRIPTF_JOB_RUNNING` +
+    /// `ESCRIPTF_JOB_DONE` / `ESCRIPTF_JOB_DONE2` event-job tail.
+    pub(super) fn dispatch_entity_look_job(
+        &mut self,
+        state: &mut ResetState,
+        opcode: u32,
+        owner: Option<ActorReferenceId>,
+        mut process: crate::entity_actor::EntityProcessState,
+    ) -> Result<Advance, RuntimeError> {
+        use crate::ai_entity_core::{ESCRIPTF_JOB_DONE, ESCRIPTF_JOB_DONE2, ESCRIPTF_JOB_RUNNING};
+        let pc = state.program_counter;
+        let already_issued = self.flags.entity_command_state == Some(pc);
+        if !already_issued {
+            match opcode {
+                0x1017 => {
+                    let param = self
+                        .instructions
+                        .active()
+                        .get(pc as usize)
+                        .and_then(|instruction| instruction.parameter.as_ref())
+                        .and_then(InstructionParameter::entity_parameter)
+                        .ok_or(RuntimeError::Domain("current entity parameter unavailable"))?;
+                    let actor_reg = param
+                        .word(0)
+                        .map(trim_ascii_whitespace)
+                        .and_then(|trimmed| {
+                            parse_indexed(trimmed, b"act")
+                                .or_else(|| ascii_integer_prefix(trimmed).ok())
+                        })
+                        .unwrap_or(-1);
+                    let duration_ms = param
+                        .word(1)
+                        .map(trim_ascii_whitespace)
+                        .and_then(|w| ascii_integer_prefix(w).ok())
+                        .unwrap_or(0);
+                    if let Some(actor) = owner {
+                        if (actor_reg as u32) < *self.actor_count {
+                            if let Some(target_actor) = self.actor_register(actor_reg) {
+                                process.process_flags |= ESCRIPTF_JOB_RUNNING;
+                                self.backend
+                                    .lookup_world()
+                                    .map_err(RuntimeError::Lookup)?
+                                    .store_entity_process_state(owner, &process)
+                                    .map_err(RuntimeError::Lookup)?;
+                                self.effect(
+                                    state,
+                                    RuntimeEffect::SetpieceOp {
+                                        op: SetpieceOpKind::EntitySideLook,
+                                        target: SetpieceTarget::ActorPair(actor, target_actor),
+                                        arg0: duration_ms,
+                                        arg1: 0,
+                                        arg2_bits: 0,
+                                    },
+                                )?;
+                                self.flags.entity_command_state = Some(pc);
+                                process = self
+                                    .backend
+                                    .lookup_world()
+                                    .map_err(RuntimeError::Lookup)?
+                                    .load_entity_process_state(owner)
+                                    .map_err(RuntimeError::Lookup)?;
+                            }
+                        }
+                    }
+                }
+                0x1018 => {
+                    // Native jp_ai_entity.cpp:10783 draws rnd(2) once before
+                    // queueing AIACTION_HOSTILECOVERAGE with fixed 2000ms.
+                    if let Some(mut source) = self.random_source.as_ref().cloned() {
+                        let _ = source.next_raw();
+                    }
+                    if let Some(actor) = owner {
+                        process.process_flags |= ESCRIPTF_JOB_RUNNING;
+                        self.backend
+                            .lookup_world()
+                            .map_err(RuntimeError::Lookup)?
+                            .store_entity_process_state(owner, &process)
+                            .map_err(RuntimeError::Lookup)?;
+                        self.effect(
+                            state,
+                            RuntimeEffect::SetpieceOp {
+                                op: SetpieceOpKind::EntityBackLook,
+                                target: SetpieceTarget::Actor(actor),
+                                arg0: 2000,
+                                arg1: 0,
+                                arg2_bits: 0,
+                            },
+                        )?;
+                        self.flags.entity_command_state = Some(pc);
+                        process = self
+                            .backend
+                            .lookup_world()
+                            .map_err(RuntimeError::Lookup)?
+                            .load_entity_process_state(owner)
+                            .map_err(RuntimeError::Lookup)?;
+                    }
+                }
+                _ => return Err(RuntimeError::UnsupportedCommand(opcode)),
+            }
+        }
+        if process.process_flags & ESCRIPTF_JOB_DONE != 0 {
+            if process.process_flags & ESCRIPTF_JOB_DONE2 == 0 {
+                return Ok(park_job(state));
+            }
+            process.process_flags &= !(ESCRIPTF_JOB_DONE2 | ESCRIPTF_JOB_RUNNING);
+            self.flags.entity_command_state = None;
+            self.backend
+                .lookup_world()
+                .map_err(RuntimeError::Lookup)?
+                .store_entity_process_state(owner, &process)
+                .map_err(RuntimeError::Lookup)?;
+            return Ok(Advance::Next);
+        }
+        self.flags.entity_command_state = None;
+        Ok(Advance::Next)
     }
 }
 

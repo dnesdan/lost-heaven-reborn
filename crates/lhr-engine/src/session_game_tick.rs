@@ -1542,6 +1542,25 @@ impl GameplaySessionState {
         self.enable_freeride_economy(mission_name, start_pos, start_yaw);
     }
 
+    /// Explicitly activate a synthetic host `CampaignChapterState` fallback
+    /// (for tests and legacy non-VM save restore compatibility).
+    #[cfg(test)]
+    pub(crate) fn enable_synthetic_chapter_fallback(
+        &mut self,
+        mission_name: &str,
+        start_pos: [f32; 3],
+        start_yaw: f32,
+    ) {
+        self.enable_mise01_mission(mission_name, start_pos, start_yaw);
+        self.campaign_chapter =
+            crate::campaign_missions::CampaignChapterState::for_synthetic_fallback(
+                mission_name,
+                start_pos,
+                start_yaw,
+            );
+        self.register_mission_hostiles(finite_or_zero(start_pos[1]));
+    }
+
     /// Explicitly activate the synthetic host `Mise14ParnikState` harness (used
     /// only for `--gameplay-script parnik-mission` and synthetic parnik tests).
     pub fn enable_synthetic_parnik_mission(&mut self, start_pos: [f32; 3], start_yaw: f32) {
@@ -2843,6 +2862,22 @@ impl MissionLoadSession {
         self.bind_chapter_inventory();
     }
 
+    /// Explicitly activate a synthetic host `CampaignChapterState` fallback
+    /// with host weapons and grounded hostiles (for synthetic unit tests).
+    #[cfg(test)]
+    pub(crate) fn enable_synthetic_chapter_fallback(
+        &mut self,
+        mission_name: &str,
+        start_pos: [f32; 3],
+        start_yaw: f32,
+    ) {
+        self.gameplay_tick.weapon_visual.inventory_owner = None;
+        self.gameplay_tick.weapons = LiveWeaponInventory::default();
+        self.gameplay_tick
+            .enable_synthetic_chapter_fallback(mission_name, start_pos, start_yaw);
+        self.ground_mission_hostiles(start_pos[1]);
+    }
+
     /// Explicitly activate the synthetic host `Mise14ParnikState` fallback
     /// (for `--gameplay-script parnik-mission` and synthetic parnik tests).
     pub fn enable_synthetic_parnik_mission(&mut self, start_pos: [f32; 3], start_yaw: f32) {
@@ -2944,7 +2979,9 @@ impl MissionLoadSession {
                 .then(|| crate::campaign_missions::next_campaign_scene(&gt.active_mission_name))
                 .flatten();
         }
-        if crate::campaign_missions::script_owns_chapter(&gt.active_mission_name) {
+        if crate::campaign_missions::script_owns_chapter(&gt.active_mission_name)
+            && !gt.campaign_chapter.active
+        {
             return None;
         }
         let completed = (gt.mise14_parnik.active
@@ -5105,9 +5142,12 @@ impl MissionLoadSession {
         // 6. Restore campaign chapter phase, Extreme sub-mission targets/beacon, and enemy states.
         let is_extreme = self.gameplay_tick.campaign_chapter.extreme.active
             || snapshot.mission_name.eq_ignore_ascii_case("EXTREME");
-        if !self.gameplay_tick.campaign_chapter.active && is_extreme {
+        if !self.gameplay_tick.campaign_chapter.active
+            && is_extreme
+            && !snapshot.has_vm_or_world_state()
+        {
             self.gameplay_tick.campaign_chapter =
-                crate::campaign_missions::CampaignChapterState::for_mission(
+                crate::campaign_missions::CampaignChapterState::for_synthetic_fallback(
                     "EXTREME",
                     snapshot.player.pos,
                     snapshot.player.yaw,
@@ -19399,7 +19439,7 @@ pub(super) mod tests {
                 spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
             session.game_inline.set_player(Some(player));
 
-            session.enable_mise01_mission("EXTREME", [0.0, 0.0, 0.0], 0.0);
+            session.enable_synthetic_chapter_fallback("EXTREME", [0.0, 0.0, 0.0], 0.0);
             assert!(session.gameplay_tick_state().campaign_chapter.active);
             assert_eq!(
                 session.gameplay_tick_state().campaign_chapter.enemy_count,
@@ -19618,8 +19658,8 @@ pub(super) mod tests {
                 .extreme
                 .is_completed(0));
 
-            // Also verify TUTORIAL host fallback advances cleanly to MISE01 on completion.
-            session.enable_mise01_mission("TUTORIAL", [0.0, 0.0, 0.0], 0.0);
+            // Also verify TUTORIAL synthetic fallback completes cleanly.
+            session.enable_synthetic_chapter_fallback("TUTORIAL", [0.0, 0.0, 0.0], 0.0);
             assert!(session.gameplay_tick_state().campaign_chapter.active);
             let tut_target = session.gameplay_tick_state().campaign_chapter.target_xz;
             session
@@ -19647,7 +19687,7 @@ pub(super) mod tests {
                 session.gameplay_tick_state().campaign_chapter.phase,
                 ChapterPhase::Complete
             );
-            assert_eq!(session.next_campaign_transition_target(), Some("MISE01"));
+            assert_eq!(session.next_campaign_transition_target(), None);
 
             // Retry from game over clears grenade_explosions and resets chapter cleanly.
             session.gameplay_tick.combat.game_over = true;
@@ -21184,7 +21224,7 @@ pub(super) mod tests {
             );
 
             // 3b: Chapter enemy reconciliation gates out non-chapter hits and restores mismatched `prev_idx`.
-            session.enable_mise01_mission("EXTREME", [0.0, 0.0, 0.0], 0.0);
+            session.enable_synthetic_chapter_fallback("EXTREME", [0.0, 0.0, 0.0], 0.0);
             assert!(session.gameplay_tick.campaign_chapter.active);
             let enemy0_xz = session.gameplay_tick.campaign_chapter.enemies_slice()[0].pos_xz;
             let enemy0_hp_before = session.gameplay_tick.campaign_chapter.enemies_slice()[0].hp;
@@ -22216,7 +22256,10 @@ pub(super) mod tests {
         let saved_yaw = 1.25_f32;
         let saved_car_pos = [42.5, 0.0, -18.25];
         let snap = crate::binary_savegame::BinarySaveSnapshot {
-            extensions: crate::binary_savegame::BinarySaveExtensions::default(),
+            extensions: crate::binary_savegame::BinarySaveExtensions {
+                world_state: Some(Default::default()),
+                ..crate::binary_savegame::BinarySaveExtensions::default()
+            },
             mission_name: "EXTREME".to_string(),
             elapsed_ms: 9_876,
             chapter_phase: 0,
@@ -22255,7 +22298,9 @@ pub(super) mod tests {
             standalone_hostiles: Vec::new(),
         };
 
-        // Apply snapshot BEFORE any tick_gameplay call (`initialized_from_scene` starts false).
+        // Activate synthetic Extreme fallback before restoring the legacy challenge snapshot;
+        // `initialized_from_scene` must still remain false before `apply_binary_save_snapshot`.
+        session.enable_synthetic_chapter_fallback("EXTREME", [0.0, 0.0, 0.0], 0.0);
         assert!(!session.gameplay_tick_state().initialized_from_scene);
         session.apply_binary_save_snapshot(&snap).unwrap();
         assert!(session.gameplay_tick_state().initialized_from_scene);
@@ -22317,6 +22362,8 @@ pub(super) mod tests {
         );
 
         // Case 2: Restoring a Racing Championship snapshot enables championship & round/points.
+        session.gameplay_tick.active_mission_name.clear();
+        session.gameplay_tick.campaign_chapter = Default::default();
         let mut champ_snap = snap;
         champ_snap.mission_name = "mise06-autodrom".to_string();
         champ_snap.championship_active = true;

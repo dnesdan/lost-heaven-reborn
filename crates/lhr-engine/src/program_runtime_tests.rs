@@ -18,6 +18,9 @@ struct Memory {
     entity_world: FakeEntityWorld,
     door_states: HashMap<ActorReferenceId, u32>,
     car_seats: HashMap<ActorReferenceId, usize>,
+    sound_volumes: HashMap<FrameReferenceId, f32>,
+    car_table_lines: HashMap<ActorReferenceId, u32>,
+    enemy_hostile_states: HashMap<ActorReferenceId, bool>,
 }
 #[derive(Default)]
 struct FakeEntityWorld {
@@ -532,6 +535,24 @@ impl RuntimeBackend for Memory {
         actor: ActorReferenceId,
     ) -> Result<Option<usize>, RuntimeError> {
         Ok(self.car_seats.get(&actor).copied())
+    }
+    fn script_sound_volume(
+        &mut self,
+        frame: FrameReferenceId,
+    ) -> Result<Option<f32>, RuntimeError> {
+        Ok(self.sound_volumes.get(&frame).copied())
+    }
+    fn script_car_table_line(
+        &mut self,
+        car: ActorReferenceId,
+    ) -> Result<Option<u32>, RuntimeError> {
+        Ok(self.car_table_lines.get(&car).copied())
+    }
+    fn script_enemy_hostile_state(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<Option<bool>, RuntimeError> {
+        Ok(self.enemy_hostile_states.get(&actor).copied())
     }
     fn particles_option(&self) -> Option<i32> {
         self.particles.or(Some(crate::mission_options::OPTION_HIGH))
@@ -5655,6 +5676,623 @@ fn m53a_entity_opcodes_dispatch_and_emit_effects() {
         actor: owner,
         flags: crate::ai_entity_core::JUMPF_RIGHT | crate::ai_entity_core::JUMPF_STANDUP,
     }));
+    p.discard_runtime_host().unwrap();
+}
+
+#[test]
+fn m63a_beep_break_and_runtime_effect_size_within_80_bytes() {
+    assert!(
+        std::mem::size_of::<RuntimeEffect>() <= 80,
+        "RuntimeEffect grew to {} bytes (limit 80)",
+        std::mem::size_of::<RuntimeEffect>()
+    );
+    let mut memory = Memory::default();
+    let source = b"commandblock 1\nbeep\nbeep 1\n[break]\n[break] \"halt\"\ncommandblock 0";
+    let mut p = program(source, &mut memory);
+    let progress = p.init_fresh_runtime(&mut memory).unwrap();
+    assert_eq!((progress.accepted, progress.errors), (6, 0));
+    p.call_owned_process(16, &mut DispatchBudget::new(16).unwrap(), &mut memory)
+        .unwrap();
+    assert_eq!(p.runtime().unwrap().fields.program_counter(), 6);
+    let debug_ops: Vec<(u32, Vec<u8>)> = memory
+        .events
+        .iter()
+        .filter_map(|e| match e.0 {
+            RuntimeEffect::DebugText { opcode, text, len } => {
+                Some((opcode, text[..usize::from(len)].to_vec()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        debug_ops,
+        vec![
+            (5, b"".to_vec()),
+            (5, b"1".to_vec()),
+            (171, b"".to_vec()),
+            (171, b"halt".to_vec()),
+        ]
+    );
+    p.discard_runtime_host().unwrap();
+}
+
+#[test]
+fn m63a_vector_opcodes_copy_mul_scl_sub_and_magnitude() {
+    let mut memory = Memory::default();
+    // Normal operations + sequential aliasing + OOB no-ops.
+    let source = concat!(
+        "commandblock 1\n",
+        "dim_flt 12\n",
+        // Seed flt[0..3] = [3, 4, 0], flt[3..6] = [1, 2, 3]
+        "vect_set 0, 3.0, 4.0, 0.0\n",
+        "vect_set 3, 1.0, 2.0, 3.0\n",
+        // 271 VECT_MAGNITUDE: |[3,4,0]| -> flt[6] = 5.0
+        "vect_magnitude 0, 6\n",
+        // 262 VECT_COPY: flt[7..10] <- flt[3..6] = [1, 2, 3]
+        "vect_copy 7, 3\n",
+        // 268 VECT_SUB_VECT: flt[7..10] -= flt[0..3] -> [-2, -2, 3]
+        "vect_sub_vect 7, 0\n",
+        // 263 VECT_MUL_SCL literal: flt[7..10] *= 2.0 -> [-4, -4, 6]
+        "vect_mul_scl 7, 2.0\n",
+        // 263 VECT_MUL_SCL register: flt[10] = 0.5, flt[7..10] *= flt[10] -> [-2, -2, 3]
+        "let flt[10] = 0.5\n",
+        "vect_mul_scl 7, flt[10]\n",
+        // OOB vector & scalar no-ops must leave flt[11] untouched
+        "let flt[11] = 42.0\n",
+        "vect_copy 10, 0\n",
+        "vect_sub_vect -1, 0\n",
+        "vect_magnitude 10, 11\n",
+        "vect_mul_scl 7, flt[99]\n",
+        "commandblock 0"
+    );
+    let mut p = program(source.as_bytes(), &mut memory);
+    let progress = p.init_fresh_runtime(&mut memory).unwrap();
+    assert_eq!(progress.errors, 0);
+    p.call_owned_process(16, &mut DispatchBudget::new(64).unwrap(), &mut memory)
+        .unwrap();
+    let flts = p.runtime().unwrap().fields.floats.as_deref().unwrap();
+    assert_eq!(flts[6], 5.0);
+    assert_eq!(&flts[7..10], &[-2.0, -2.0, 3.0]);
+    assert_eq!(flts[11], 42.0);
+    p.discard_runtime_host().unwrap();
+
+    // Sequential C++ aliasing verification for VECT_COPY (dst=1, src=0),
+    // VECT_MUL_SCL (dst=0, flt[0]), VECT_SUB_VECT (dst=1, src=0), and aliased VECT_MAGNITUDE.
+    let mut memory = Memory::default();
+    let alias_src = concat!(
+        "commandblock 1\n",
+        "dim_flt 8\n",
+        // VECT_COPY overlapping forward: [10, 20, 30, 40] -> dst=1, src=0 => [10, 10, 10, 10]
+        "vect_set 0, 10.0, 20.0, 30.0\n",
+        "let flt[3] = 40.0\n",
+        "vect_copy 1, 0\n",
+        // VECT_MUL_SCL self-aliasing: [2, 3, 5] *= flt[0] => i=0: 4, i=1: 3*4=12, i=2: 5*4=20
+        "vect_set 4, 2.0, 3.0, 5.0\n",
+        "vect_mul_scl 4, flt[4]\n",
+        "commandblock 0"
+    );
+    let mut p = program(alias_src.as_bytes(), &mut memory);
+    let progress = p.init_fresh_runtime(&mut memory).unwrap();
+    assert_eq!(progress.errors, 0);
+    p.call_owned_process(16, &mut DispatchBudget::new(32).unwrap(), &mut memory)
+        .unwrap();
+    let flts = p.runtime().unwrap().fields.floats.as_deref().unwrap();
+    assert_eq!(&flts[0..4], &[10.0, 10.0, 10.0, 10.0]);
+    assert_eq!(&flts[4..7], &[4.0, 12.0, 20.0]);
+    p.discard_runtime_host().unwrap();
+
+    // Malformed arity rejection for VECT_MUL_SCL (263).
+    for bad in ["vect_mul_scl 0", "vect_mul_scl 0, 1.0, 2.0"] {
+        let mut memory = Memory::default();
+        let mut p = program(bad.as_bytes(), &mut memory);
+        let progress = p.init_fresh_runtime(&mut memory).unwrap();
+        assert_eq!((progress.accepted, progress.errors), (0, 1), "{bad}");
+        p.discard_runtime_host().unwrap();
+    }
+}
+
+#[test]
+fn m63a_remaining_base_opcodes_execute_and_reject_malformed_arities() {
+    let mut memory = Memory::default();
+    let human = ActorReferenceId::from_existing(601);
+    let car = ActorReferenceId::from_existing(602);
+    let enemy_hostile = ActorReferenceId::from_existing(603);
+    let enemy_calm = ActorReferenceId::from_existing(604);
+    let box_actor = ActorReferenceId::from_existing(605);
+    let frm_target = FrameReferenceId::from_existing(701);
+    let frm_sound = FrameReferenceId::from_existing(702);
+    let frm_nonsound = FrameReferenceId::from_existing(703);
+
+    memory.entity_world.non_cars.insert(human);
+    memory.sound_volumes.insert(frm_sound, 0.625);
+    memory.car_table_lines.insert(car, 17);
+    memory.enemy_hostile_states.insert(enemy_hostile, true);
+    memory.enemy_hostile_states.insert(enemy_calm, false);
+
+    let source = concat!(
+        "commandblock 1\n",
+        "dim_flt 14\n",
+        // Vectors for PHOBJ_IMPULS: point = [1, 2, 3], impulse = [4, 5, 6]
+        "vect_set 0, 1.0, 2.0, 3.0\n",
+        "vect_set 3, 4.0, 5.0, 6.0\n",
+        "let flt[7] = 99.0\n",
+        "let flt[9] = 88.0\n",
+        "let flt[12] = 77.0\n",
+        // 83 HUMAN_LOOKTOFRAME: mode 1, mode 0, in-range Empty (no-op!), omitted clear, OOB clear
+        "human_looktoframe 0, 0, 1\n",
+        "human_looktoframe 0, 0\n",
+        "human_looktoframe 0, 3, 1\n",
+        "human_looktoframe 0\n",
+        "human_looktoframe 0, 9\n",
+        // 199 CAR_SETPROJECTOR: valid car + non-car skipped
+        "car_setprojector 1, 2.5, 1.25, 12.0\n",
+        "car_setprojector 0, 1.0, 1.0, 1.0\n",
+        // 325 SOUND_GETVOLUME: sound frame -> 0.625, non-sound preserves 99.0
+        "sound_getvolume 1, 6\n",
+        "sound_getvolume 2, 7\n",
+        // 345 HUMAN_THROWGRENADE: normal (20), PC quirk (-60 -> +45!), clamp high (120 -> 80)
+        "human_throwgrenade 0, 20.0, 15.5\n",
+        "human_throwgrenade 0, -60.0, 10.0\n",
+        "human_throwgrenade 0, 120.0, 8.0\n",
+        // 349 PHOBJ_IMPULS: valid + OOB vector skipped
+        "phobj_impuls 4, 0, 3\n",
+        "phobj_impuls 4, 0, 12\n",
+        // 379 NPC_SHUTUP: 1 -> valid_scream=0, 0 -> valid_scream=1
+        "npc_shutup 1\n",
+        "npc_shutup 0\n",
+        // 381 GETCARLINENUMFROMTABLE: car -> 17.0, non-car preserves 88.0
+        "getcarlinenumfromtable 1, 8\n",
+        "getcarlinenumfromtable 0, 9\n",
+        // 382 ENEMY_GETHOSTILESTATE: hostile -> 1.0, calm -> 0.0, non-entity preserves 77.0
+        "enemy_gethostilestate 2, 10\n",
+        "enemy_gethostilestate 3, 11\n",
+        "enemy_gethostilestate 1, 12\n",
+        // 383 HUMAN_SHUTUP: 1 and 0
+        "human_shutup 0, 1\n",
+        "human_shutup 0, 0\n",
+        "commandblock 0"
+    );
+
+    let mut p = program(source.as_bytes(), &mut memory);
+    let progress = p.init_fresh_runtime(&mut memory).unwrap();
+    assert_eq!(progress.errors, 0);
+    {
+        let fields = &mut p.runtime.as_mut().unwrap().fields;
+        fields.actor_count = 5;
+        fields.actors = Some(
+            vec![
+                RuntimeReferenceSlot::Reference(human),
+                RuntimeReferenceSlot::Reference(car),
+                RuntimeReferenceSlot::Reference(enemy_hostile),
+                RuntimeReferenceSlot::Reference(enemy_calm),
+                RuntimeReferenceSlot::Reference(box_actor),
+            ]
+            .into_boxed_slice(),
+        );
+        fields.frame_count = 4;
+        fields.frames = Some(
+            vec![
+                RuntimeReferenceSlot::Reference(frm_target),
+                RuntimeReferenceSlot::Reference(frm_sound),
+                RuntimeReferenceSlot::Reference(frm_nonsound),
+                RuntimeReferenceSlot::Empty,
+            ]
+            .into_boxed_slice(),
+        );
+    }
+
+    p.call_owned_process(16, &mut DispatchBudget::new(128).unwrap(), &mut memory)
+        .unwrap();
+
+    let flts = p.runtime().unwrap().fields.floats.as_deref().unwrap();
+    assert_eq!(flts[6], 0.625);
+    assert_eq!(flts[7], 99.0);
+    assert_eq!(flts[8], 17.0);
+    assert_eq!(flts[9], 88.0);
+    assert_eq!(flts[10], 1.0);
+    assert_eq!(flts[11], 0.0);
+    assert_eq!(flts[12], 77.0);
+
+    let effects: Vec<RuntimeEffect> = memory.events.iter().map(|e| e.0).collect();
+
+    // 83 HUMAN_LOOKTOFRAME: exactly 4 effects (in-range Empty slot emitted NOTHING).
+    let look_ops: Vec<RuntimeEffect> = effects
+        .iter()
+        .copied()
+        .filter(|e| {
+            matches!(
+                e,
+                RuntimeEffect::SetpieceOp {
+                    op: SetpieceOpKind::HumanLookToFrame,
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(
+        look_ops,
+        vec![
+            RuntimeEffect::SetpieceOp {
+                op: SetpieceOpKind::HumanLookToFrame,
+                target: SetpieceTarget::ActorFrame(human, frm_target),
+                arg0: 1,
+                arg1: 1,
+                arg2_bits: 0,
+            },
+            RuntimeEffect::SetpieceOp {
+                op: SetpieceOpKind::HumanLookToFrame,
+                target: SetpieceTarget::ActorFrame(human, frm_target),
+                arg0: 0,
+                arg1: 1,
+                arg2_bits: 0,
+            },
+            RuntimeEffect::SetpieceOp {
+                op: SetpieceOpKind::HumanLookToFrame,
+                target: SetpieceTarget::Actor(human),
+                arg0: 0,
+                arg1: 0,
+                arg2_bits: 0,
+            },
+            RuntimeEffect::SetpieceOp {
+                op: SetpieceOpKind::HumanLookToFrame,
+                target: SetpieceTarget::Actor(human),
+                arg0: 0,
+                arg1: 0,
+                arg2_bits: 0,
+            },
+        ]
+    );
+
+    // 199 CAR_SETPROJECTOR: only car emitted (human in non_cars skipped).
+    let proj_ops: Vec<RuntimeEffect> = effects
+        .iter()
+        .copied()
+        .filter(|e| {
+            matches!(
+                e,
+                RuntimeEffect::SetpieceOp {
+                    op: SetpieceOpKind::CarSetProjector,
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(
+        proj_ops,
+        vec![RuntimeEffect::SetpieceOp {
+            op: SetpieceOpKind::CarSetProjector,
+            target: SetpieceTarget::Actor(car),
+            arg0: 2.5f32.to_bits() as i32,
+            arg1: 1.25f32.to_bits() as i32,
+            arg2_bits: 12.0f32.to_bits(),
+        }]
+    );
+
+    // 345 HUMAN_THROWGRENADE: verify exact PC angle quirk (< -45 => +45).
+    let grenade_ops: Vec<RuntimeEffect> = effects
+        .iter()
+        .copied()
+        .filter(|e| {
+            matches!(
+                e,
+                RuntimeEffect::SetpieceOp {
+                    op: SetpieceOpKind::HumanThrowGrenade,
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(
+        grenade_ops,
+        vec![
+            RuntimeEffect::SetpieceOp {
+                op: SetpieceOpKind::HumanThrowGrenade,
+                target: SetpieceTarget::Actor(human),
+                arg0: 20.0f32.to_bits() as i32,
+                arg1: 0,
+                arg2_bits: 15.5f32.to_bits(),
+            },
+            RuntimeEffect::SetpieceOp {
+                op: SetpieceOpKind::HumanThrowGrenade,
+                target: SetpieceTarget::Actor(human),
+                arg0: 45.0f32.to_bits() as i32,
+                arg1: 0,
+                arg2_bits: 10.0f32.to_bits(),
+            },
+            RuntimeEffect::SetpieceOp {
+                op: SetpieceOpKind::HumanThrowGrenade,
+                target: SetpieceTarget::Actor(human),
+                arg0: 80.0f32.to_bits() as i32,
+                arg1: 0,
+                arg2_bits: 8.0f32.to_bits(),
+            },
+        ]
+    );
+
+    // 349 PHOBJ_IMPULS: distinct point vs impulse, OOB skipped.
+    let impulse_ops: Vec<RuntimeEffect> = effects
+        .iter()
+        .copied()
+        .filter(|e| matches!(e, RuntimeEffect::PhObjImpuls { .. }))
+        .collect();
+    assert_eq!(
+        impulse_ops,
+        vec![RuntimeEffect::PhObjImpuls {
+            actor: box_actor,
+            point_bits: [1.0f32.to_bits(), 2.0f32.to_bits(), 3.0f32.to_bits()],
+            impulse_bits: [4.0f32.to_bits(), 5.0f32.to_bits(), 6.0f32.to_bits()],
+        }]
+    );
+
+    // 379 NPC_SHUTUP & 383 HUMAN_SHUTUP.
+    assert!(effects.contains(&RuntimeEffect::SetpieceOp {
+        op: SetpieceOpKind::NpcShutUp,
+        target: SetpieceTarget::None,
+        arg0: 0,
+        arg1: 1,
+        arg2_bits: 0,
+    }));
+    assert!(effects.contains(&RuntimeEffect::SetpieceOp {
+        op: SetpieceOpKind::NpcShutUp,
+        target: SetpieceTarget::None,
+        arg0: 1,
+        arg1: 0,
+        arg2_bits: 0,
+    }));
+    assert!(effects.contains(&RuntimeEffect::SetpieceOp {
+        op: SetpieceOpKind::HumanShutUp,
+        target: SetpieceTarget::Actor(human),
+        arg0: 1,
+        arg1: 0,
+        arg2_bits: 0,
+    }));
+    assert!(effects.contains(&RuntimeEffect::SetpieceOp {
+        op: SetpieceOpKind::HumanShutUp,
+        target: SetpieceTarget::Actor(human),
+        arg0: 0,
+        arg1: 0,
+        arg2_bits: 0,
+    }));
+    p.discard_runtime_host().unwrap();
+
+    // Malformed arity rejection for moved/exact opcodes (199, 345, 349).
+    for bad in [
+        "car_setprojector 0, 1.0, 2.0",
+        "car_setprojector 0, 1.0, 2.0, 3.0, 4.0",
+        "human_throwgrenade 0, 20.0",
+        "human_throwgrenade 0, 20.0, 10.0, 1.0",
+        "phobj_impuls 0, 1",
+        "phobj_impuls 0, 1, 2, 3",
+    ] {
+        let mut memory = Memory::default();
+        let mut p = program(bad.as_bytes(), &mut memory);
+        let progress = p.init_fresh_runtime(&mut memory).unwrap();
+        assert_eq!((progress.accepted, progress.errors), (0, 1), "{bad}");
+        p.discard_runtime_host().unwrap();
+    }
+}
+
+#[test]
+fn m63a_entity_opcodes_flags_group_del_corners_and_look_jobs() {
+    use crate::ai_entity_core::{
+        ESCRIPTF_AZ_PO_PANICE, ESCRIPTF_IGNORE_CORPSE, ESCRIPTF_JOB_DONE, ESCRIPTF_JOB_DONE2,
+        ESCRIPTF_JOB_RUNNING, ESCRIPTF_NEVYHAZUJ,
+    };
+
+    // Part 1: Normal script execution for all 7 entity opcodes.
+    let mut memory = Memory::default();
+    let owner = ActorReferenceId::from_existing(801);
+    let target = ActorReferenceId::from_existing(802);
+    let member = ActorReferenceId::from_existing(803);
+    memory
+        .entity_world
+        .states
+        .insert(owner, EntityProcessState::default());
+
+    let rng_before = memory.random.state();
+    let source = concat!(
+        "commandblock 1\n",
+        "dim_flt 2\n",
+        "let flt[0] = 7.0\n",
+        "enemy_action_sidelook 0, 1500\n",
+        "enemy_action_backlook 9999\n",
+        "entity_group_del 0, 1\n",
+        "enemy_group_del flt[0], act[1]\n",
+        "enemy_group_del 9, 1\n",
+        "enemy_narohysevyser\n",
+        "entity_az_po_panice_hovno\n",
+        "enemy_nevyhazuj\n",
+        "enemy_ignore_corpse\n",
+        "commandblock 0"
+    );
+    let mut p = program(source.as_bytes(), &mut memory);
+    p.set_entity_vtable();
+    p.set_owner(Some(owner)).unwrap();
+    let progress = p.init_fresh_runtime(&mut memory).unwrap();
+    assert_eq!(progress.errors, 0);
+    {
+        let fields = &mut p.runtime.as_mut().unwrap().fields;
+        fields.actor_count = 2;
+        fields.actors = Some(
+            vec![
+                RuntimeReferenceSlot::Reference(target),
+                RuntimeReferenceSlot::Reference(member),
+            ]
+            .into_boxed_slice(),
+        );
+    }
+
+    p.call_owned_process(16, &mut DispatchBudget::new(64).unwrap(), &mut memory)
+        .unwrap();
+    assert_eq!(p.runtime().unwrap().fields.program_counter(), 13);
+
+    // BACKLOOK must have advanced shared RNG by exactly 1 raw draw.
+    let expected_rng = rng_before.wrapping_mul(214013).wrapping_add(2531011);
+    assert_eq!(memory.random.state(), expected_rng);
+
+    // All three flag opcodes + ESCRIPTF_JOB_RUNNING must be latched on entity state.
+    let flags = memory.entity_world.states[&owner].process_flags;
+    assert_ne!(flags & ESCRIPTF_JOB_RUNNING, 0);
+    assert_ne!(flags & ESCRIPTF_AZ_PO_PANICE, 0);
+    assert_ne!(flags & ESCRIPTF_NEVYHAZUJ, 0);
+    assert_ne!(flags & ESCRIPTF_IGNORE_CORPSE, 0);
+
+    let setpiece_ops: Vec<RuntimeEffect> = memory
+        .events
+        .iter()
+        .map(|e| e.0)
+        .filter(|e| matches!(e, RuntimeEffect::SetpieceOp { .. }))
+        .collect();
+    assert_eq!(
+        setpiece_ops,
+        vec![
+            RuntimeEffect::SetpieceOp {
+                op: SetpieceOpKind::EntitySideLook,
+                target: SetpieceTarget::ActorPair(owner, target),
+                arg0: 1500,
+                arg1: 0,
+                arg2_bits: 0,
+            },
+            RuntimeEffect::SetpieceOp {
+                op: SetpieceOpKind::EntityBackLook,
+                target: SetpieceTarget::Actor(owner),
+                arg0: 2000,
+                arg1: 0,
+                arg2_bits: 0,
+            },
+            RuntimeEffect::SetpieceOp {
+                op: SetpieceOpKind::EntityGroupDel,
+                target: SetpieceTarget::Actor(member),
+                arg0: 7,
+                arg1: 0,
+                arg2_bits: 7,
+            },
+            RuntimeEffect::SetpieceOp {
+                op: SetpieceOpKind::EntityGroupDel,
+                target: SetpieceTarget::Actor(member),
+                arg0: 7,
+                arg1: 0,
+                arg2_bits: 7,
+            },
+            RuntimeEffect::SetpieceOp {
+                op: SetpieceOpKind::EnemyIgnoreCorners,
+                target: SetpieceTarget::Actor(owner),
+                arg0: 0,
+                arg1: 0,
+                arg2_bits: 0,
+            },
+        ]
+    );
+    p.discard_runtime_host().unwrap();
+
+    // Part 2: Event-job tail lifecycle for 0x1017 SIDELOOK and 0x1018 BACKLOOK
+    // when ESCRIPTF_JOB_DONE is active (issue once -> park -> resume on ESCRIPTF_JOB_DONE2).
+    let mut memory = Memory::default();
+    memory.entity_world.states.insert(
+        owner,
+        EntityProcessState {
+            process_flags: ESCRIPTF_JOB_DONE,
+            visibility_bits: 0,
+            shut_up: 0,
+        },
+    );
+    let event_src = b"enemy_action_sidelook 0, 1200\nenemy_action_backlook 500\nend";
+    let mut p = program(event_src, &mut memory);
+    p.set_entity_vtable();
+    p.set_owner(Some(owner)).unwrap();
+    p.init_fresh_runtime(&mut memory).unwrap();
+    {
+        let fields = &mut p.runtime.as_mut().unwrap().fields;
+        fields.actor_count = 1;
+        fields.actors = Some(vec![RuntimeReferenceSlot::Reference(target)].into_boxed_slice());
+    }
+
+    // Tick 1 on SIDELOOK: issues once, sets JOB_RUNNING, yields on PC 0.
+    p.call_owned_process(16, &mut DispatchBudget::new(8).unwrap(), &mut memory)
+        .unwrap();
+    assert_eq!(p.runtime().unwrap().fields.program_counter(), 0);
+    assert_eq!(
+        memory.entity_world.states[&owner].process_flags,
+        ESCRIPTF_JOB_DONE | ESCRIPTF_JOB_RUNNING
+    );
+    // Tick 2 on SIDELOOK (still running): stays parked on PC 0 without re-emitting.
+    p.call_owned_process(16, &mut DispatchBudget::new(8).unwrap(), &mut memory)
+        .unwrap();
+    assert_eq!(p.runtime().unwrap().fields.program_counter(), 0);
+    assert_eq!(
+        memory
+            .events
+            .iter()
+            .filter(|e| matches!(
+                e.0,
+                RuntimeEffect::SetpieceOp {
+                    op: SetpieceOpKind::EntitySideLook,
+                    ..
+                }
+            ))
+            .count(),
+        1
+    );
+    // Tick 3: AI marks ESCRIPTF_JOB_DONE2 -> clears JOB_DONE2|JOB_RUNNING and advances to PC 1.
+    memory
+        .entity_world
+        .states
+        .get_mut(&owner)
+        .unwrap()
+        .process_flags |= ESCRIPTF_JOB_DONE2;
+    p.call_owned_process(16, &mut DispatchBudget::new(8).unwrap(), &mut memory)
+        .unwrap();
+    assert_eq!(p.runtime().unwrap().fields.program_counter(), 1);
+    assert_eq!(
+        memory.entity_world.states[&owner].process_flags,
+        ESCRIPTF_JOB_DONE
+    );
+
+    // Tick 4 on BACKLOOK: draws RNG once, emits EntityBackLook(2000), yields on PC 1.
+    let rng_before_backlook = memory.random.state();
+    p.call_owned_process(16, &mut DispatchBudget::new(8).unwrap(), &mut memory)
+        .unwrap();
+    assert_eq!(p.runtime().unwrap().fields.program_counter(), 1);
+    let rng_after_backlook = memory.random.state();
+    assert_eq!(
+        rng_after_backlook,
+        rng_before_backlook
+            .wrapping_mul(214013)
+            .wrapping_add(2531011)
+    );
+    // Tick 5 on BACKLOOK (still running): must NOT re-draw RNG or re-emit.
+    p.call_owned_process(16, &mut DispatchBudget::new(8).unwrap(), &mut memory)
+        .unwrap();
+    assert_eq!(p.runtime().unwrap().fields.program_counter(), 1);
+    assert_eq!(memory.random.state(), rng_after_backlook);
+    assert_eq!(
+        memory
+            .events
+            .iter()
+            .filter(|e| matches!(
+                e.0,
+                RuntimeEffect::SetpieceOp {
+                    op: SetpieceOpKind::EntityBackLook,
+                    ..
+                }
+            ))
+            .count(),
+        1
+    );
+    // Tick 6: AI marks ESCRIPTF_JOB_DONE2 -> clears JOB_DONE2|JOB_RUNNING and advances to PC 2.
+    memory
+        .entity_world
+        .states
+        .get_mut(&owner)
+        .unwrap()
+        .process_flags |= ESCRIPTF_JOB_DONE2;
+    p.call_owned_process(16, &mut DispatchBudget::new(8).unwrap(), &mut memory)
+        .unwrap();
+    assert_eq!(p.runtime().unwrap().fields.program_counter(), 2);
+    assert_eq!(
+        memory.entity_world.states[&owner].process_flags,
+        ESCRIPTF_JOB_DONE
+    );
     p.discard_runtime_host().unwrap();
 }
 

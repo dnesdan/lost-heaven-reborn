@@ -356,6 +356,7 @@ impl MissionLoadSession {
                 && !gt.championship.active
                 && (gt.story_race()
                     || (!gt.autodrom_race.active
+                        && !gt.campaign_chapter.active
                         && crate::campaign_missions::script_owns_chapter(&gt.active_mission_name))))
     }
 

@@ -793,7 +793,10 @@ impl RuntimeBackend for SessionProgramEffects<'_> {
                     }
                 }
             }
-            effect @ (SetpieceOp { .. } | SetNpcKillEvent { .. } | RemoteRegisterWrite { .. }) => {
+            effect @ (SetpieceOp { .. }
+            | SetNpcKillEvent { .. }
+            | RemoteRegisterWrite { .. }
+            | PhObjImpuls { .. }) => {
                 let mut scripts = std::mem::take(&mut self.vehicles.gameplay.mission_scripts);
                 let result = super::mission_script_tick::m62_setpieces::handle_m62_effect(
                     effect,
@@ -1408,6 +1411,7 @@ impl MissionLoadSession {
                         .with_vehicle_sectors(&mut session.vehicle_sectors)
                         .with_actor_factory(factory)
                         .with_inventory_definitions(&session.definition_tables)
+                        .with_car_database(&session.car_database)
                         .with_m62_bridge(std::rc::Rc::clone(&m62_bridge))
                         .with_session_progress(
                             super::garage::borrow_garage!(session),
@@ -1519,6 +1523,7 @@ impl MissionLoadSession {
                     )
                     .with_vehicle_sectors(&mut session.vehicle_sectors)
                     .with_inventory_definitions(&session.definition_tables)
+                    .with_car_database(&session.car_database)
                     .with_m62_bridge(std::rc::Rc::clone(&m62_bridge))
                     .with_session_progress(
                         super::garage::borrow_garage!(session),
@@ -1602,6 +1607,7 @@ impl MissionLoadSession {
                         )
                         .with_vehicle_sectors(&mut session.vehicle_sectors)
                         .with_inventory_definitions(&session.definition_tables)
+                        .with_car_database(&session.car_database)
                         .with_m62_bridge(std::rc::Rc::clone(&m62_bridge))
                         .with_session_progress(
                             super::garage::borrow_garage!(session),

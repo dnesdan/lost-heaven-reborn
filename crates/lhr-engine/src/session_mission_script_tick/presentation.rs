@@ -34,6 +34,7 @@ mod sound;
 pub(in crate::mission_load_session) use lights::use_light_cache;
 pub(super) use model::remove_model;
 pub(in crate::mission_load_session) use recording::destroy_film_streams;
+pub(crate) use sound::get_volume as sound_get_volume;
 
 #[derive(Default)]
 pub(in crate::mission_load_session) struct ScriptPresentationState {

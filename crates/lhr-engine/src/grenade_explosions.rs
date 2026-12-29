@@ -425,6 +425,57 @@ impl GrenadeExplosionsState {
         true
     }
 
+    /// Launches a Molotov cocktail or frag grenade from `origin` with an
+    /// explicit initial world-space velocity (`CMD_HUMAN_THROWGRENADE` 345).
+    pub fn throw_projectile_with_velocity(
+        &mut self,
+        kind: ThrowableKind,
+        origin: [f32; 3],
+        vel: [f32; 3],
+    ) -> bool {
+        if !is_finite_vec3(origin) || !is_finite_vec3(vel) {
+            return false;
+        }
+        let projectile = match kind {
+            ThrowableKind::Molotov => ThrownProjectile {
+                kind,
+                pos: origin,
+                vel,
+                spin_angle_rad: 0.0,
+                spin_rate_rad_s: 7.5,
+                fuse_remaining_ms: 0,
+                impact_detonate: true,
+                timer_detonate: false,
+                bounces: 0,
+                at_rest: false,
+                explosion_radius: 0.0,
+                explosion_power: 0.0,
+                fire_time_ms: MOLOTOV_FIRE_TIME_MS,
+                fire_range_m: MOLOTOV_FIRE_RANGE_M,
+                fire_damage_dps: MOLOTOV_FIRE_DAMAGE_DPS,
+            },
+            ThrowableKind::FragGrenade => ThrownProjectile {
+                kind,
+                pos: origin,
+                vel,
+                spin_angle_rad: 0.0,
+                spin_rate_rad_s: 9.0,
+                fuse_remaining_ms: GRENADE_FUSE_TIME_MS,
+                impact_detonate: false,
+                timer_detonate: true,
+                bounces: 0,
+                at_rest: false,
+                explosion_radius: GRENADE_EXPLOSION_RADIUS_M,
+                explosion_power: GRENADE_EXPLOSION_POWER,
+                fire_time_ms: 0,
+                fire_range_m: 0.0,
+                fire_damage_dps: 0.0,
+            },
+        };
+        push_capped(&mut self.projectiles, projectile, MAX_THROWN_PROJECTILES);
+        true
+    }
+
     /// Triggers an authentic `C_game::NewExplosion(pos, radius, power)` effect:
     /// spawns a 650 ms fireball, a 12 m / 100 ms flash light, and `8..=13` rising
     /// smoke trails (`rnd(6) + 8`).

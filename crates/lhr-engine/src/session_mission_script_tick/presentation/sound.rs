@@ -20,6 +20,7 @@ mod human;
 mod impact;
 #[path = "sound/volume.rs"]
 mod volume;
+pub(crate) use volume::get_volume;
 pub(super) use volume::set_volume;
 
 #[derive(Default)]

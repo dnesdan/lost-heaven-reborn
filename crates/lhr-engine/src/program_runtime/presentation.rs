@@ -207,6 +207,33 @@ impl<B: RuntimeBackend> Process<'_, B> {
         Ok(fade.finished(*self.command_time))
     }
 
+    /// `CMD_SOUND_GETVOLUME` (`325`, `C_program.cpp:7656-7664`): reads a live
+    /// sound frame's volume into `float_regs[flt_reg]`, leaving the register
+    /// untouched when out of range, null, or not a sound frame.
+    pub(super) fn dispatch_sound_get_volume(
+        &mut self,
+        state: &ResetState,
+    ) -> Result<(), RuntimeError> {
+        let [frame_reg, flt_reg] = self.pair_ints(state)?;
+        if !(0..*self.float_count as i32).contains(&flt_reg) {
+            return Ok(());
+        }
+        let Some(frame) = reference(frame_reg, *self.frame_count, self.frames.as_deref())? else {
+            return Ok(());
+        };
+        if let Some(volume) = self.backend.script_sound_volume(frame)? {
+            let slot = self
+                .floats
+                .as_deref_mut()
+                .and_then(|bank| bank.get_mut(flt_reg as usize))
+                .ok_or(RuntimeError::Domain(
+                    "SOUND_GETVOLUME float register unavailable",
+                ))?;
+            *slot = volume;
+        }
+        Ok(())
+    }
+
     pub(super) fn dispatch_presentation(
         &mut self,
         state: &mut ResetState,

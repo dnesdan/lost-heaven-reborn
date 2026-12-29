@@ -53,7 +53,7 @@ pub(crate) mod m59_effects;
 #[path = "session_mission_script_tick/m62_setpieces.rs"]
 pub(crate) mod m62_setpieces;
 #[path = "session_mission_script_tick/presentation.rs"]
-pub(super) mod presentation;
+pub(crate) mod presentation;
 
 pub use m59_effects::{ScriptCarEscapeOrder, ScriptWeatherOverride, TacticalMoveOrder};
 pub use m62_setpieces::{
@@ -1799,7 +1799,10 @@ impl RuntimeBackend for LiveScriptProgramEffects<'_> {
                     CutsceneScriptCommand::DialogCamSwitch { actor, mode },
                 );
             }
-            effect @ (SetpieceOp { .. } | SetNpcKillEvent { .. } | RemoteRegisterWrite { .. }) => {
+            effect @ (SetpieceOp { .. }
+            | SetNpcKillEvent { .. }
+            | RemoteRegisterWrite { .. }
+            | PhObjImpuls { .. }) => {
                 m62_setpieces::handle_m62_effect(
                     effect,
                     &mut self.collectors.m62,
@@ -2507,6 +2510,7 @@ fn dispatch_actor_segment(
         .with_vehicle_sectors(&mut session.vehicle_sectors)
         .with_actor_factory(factory)
         .with_inventory_definitions(&session.definition_tables)
+        .with_car_database(&session.car_database)
         .with_m62_bridge(std::rc::Rc::clone(&m62_bridge))
         .with_session_progress(
             super::garage::borrow_garage!(session),

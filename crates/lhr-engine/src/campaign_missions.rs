@@ -1,9 +1,12 @@
-//! Campaign scene metadata and the remaining host-authored controllers.
+//! Campaign scene metadata and legacy host-authored fallback controllers.
 //!
-//! [`script_owns_chapter`] identifies scenes where only the VM can request a
-//! story transition. [`CampaignChapterState`] supplies fallback objectives for the
-//! remaining chapters. [`Mise14ParnikState`] handles the boat scene separately,
-//! and [`AutodromRaceState`] supports the standalone race.
+//! [`script_owns_chapter`] identifies scenes owned natively by the `scene2.bin`
+//! VM (all 20 story chapters plus `TUTORIAL` and `EXTREME`), where only the VM
+//! can request a story transition. [`CampaignChapterState`] supplies synthetic
+//! host fallbacks when explicitly constructed via
+//! [`CampaignChapterState::for_synthetic_fallback`], [`Mise14ParnikState`]
+//! supports the synthetic boat harness, and [`AutodromRaceState`] supports the
+//! standalone race.
 
 #![forbid(unsafe_code)]
 
@@ -530,7 +533,8 @@ pub struct CampaignChapterDescriptor {
 
 impl CampaignChapterDescriptor {
     fn script_owned(&self) -> bool {
-        matches!(self.chapter_number, 1..=20)
+        // 0 (`TUTORIAL`), 1..=20 (all 20 story chapters), and 99 (`EXTREME`).
+        matches!(self.chapter_number, 0..=20 | 99)
     }
 
     fn dedicated(&self) -> bool {
@@ -538,17 +542,17 @@ impl CampaignChapterDescriptor {
     }
 }
 
-/// Retail story intermezzo links connecting chapter epilogues to the opening
-/// scene of the following story chapter:
-/// - Ch 6 (`mise06-oslava`) -> `intermezzo02` -> Ch 7 (`MISE07-SALIERY`)
+/// Retail story intermezzo links connecting chapter epilogues (every 4 chapters)
+/// to the opening scene of the following story chapter:
+/// - Ch 4 (`MISE04-MOTOREST` / `mise04-krajina`) -> `intermezzo02` -> Ch 5 (`MISE05-SALIERY`)
 /// - Ch 8 (`mise08-mesto`, branching) -> `intermezzo03` -> Ch 9 (`MISE09-SALIERY`)
-/// - Ch 10 (`MISE10-LETISTE`) -> `intermezzo04` -> Ch 11 (`MISE11-SALIERY`)
-/// - Ch 18 (`mise18-pristav`) -> `fmv intermezzo05` -> Ch 19 (`MISE19-PAULI`)
+/// - Ch 12 (`MISE12-SALIERY`, branching) -> `intermezzo4` -> Ch 13 (`MISE13-MESTO`)
+/// - Ch 16 (`mise16-mesto`, branching) -> `fmv intermezzo05` -> Ch 17 (`mise17-saliery`)
 pub const STORY_INTERMEZZO_LINKS: &[(&str, &str)] = &[
-    ("intermezzo02", "MISE07-SALIERY"),
+    ("intermezzo02", "MISE05-SALIERY"),
     ("intermezzo03", "MISE09-SALIERY"),
-    ("intermezzo04", "MISE11-SALIERY"),
-    ("fmv intermezzo05", "MISE19-PAULI"),
+    ("intermezzo4", "MISE13-MESTO"),
+    ("fmv intermezzo05", "mise17-saliery"),
 ];
 
 fn canonical_story_intermezzo(mission_name: &str) -> Option<&'static str> {
@@ -559,10 +563,10 @@ fn canonical_story_intermezzo(mission_name: &str) -> Option<&'static str> {
         || trimmed.eq_ignore_ascii_case("intermezzo3")
     {
         Some("intermezzo03")
-    } else if trimmed.eq_ignore_ascii_case("intermezzo04")
-        || trimmed.eq_ignore_ascii_case("intermezzo4")
+    } else if trimmed.eq_ignore_ascii_case("intermezzo4")
+        || trimmed.eq_ignore_ascii_case("intermezzo04")
     {
-        Some("intermezzo04")
+        Some("intermezzo4")
     } else if trimmed.eq_ignore_ascii_case("fmv intermezzo05") {
         Some("fmv intermezzo05")
     } else {
@@ -601,114 +605,332 @@ const fn script_scene(
 /// Scene catalogue for the story, Tutorial and Freeride Extreme.
 pub const CAMPAIGN_CHAPTERS: &[CampaignChapterDescriptor] = &[
     // ── Tutorial ─────────────────────────────────────────────────────────────
-    CampaignChapterDescriptor {
-        chapter_number: 0,
-        scene_id: "TUTORIAL",
-        czech_title: "Výuka — Sklad",
-        czech_objective: "Vyzkoušej pohyb, střelbu na střelnici a ovládání vozu ve skladu",
-        czech_intro_subtitle: "Vincenzo: Vítej ve skladu, Tommy. Než vyrazíš do ulic, natrénuj si střelbu i jízdu.",
-        czech_complete_subtitle: "Vincenzo: Výborně, základy máš v malíku. Teď už můžeš vyrazit do Lost Heaven.",
-        next_scene_id: Some("MISE01"),
-        target_offset_xz: [0.0, 14.0],
-        enemy_count: 1,
-        has_medkit: true,
-    },
+    script_scene(0, "TUTORIAL", "Výuka — Sklad", None),
     // ── Chapter 1: Nabídka, která se neodmítá ────────────────────────────────
-    script_scene(1, "MISE01", "Nabídka, která se neodmítá", Some("mise02a-taxi")),
+    script_scene(
+        1,
+        "MISE01",
+        "Nabídka, která se neodmítá",
+        Some("mise02a-taxi"),
+    ),
     // ── Chapter 2: Uprchlík ──────────────────────────────────────────────────
-    script_scene(2, "mise02a-taxi", "Uprchlík — Taxikář", Some("mise02-ulicka")),
-    script_scene(2, "mise02-ulicka", "Uprchlík — Ulička", Some("MISE02-SALIERY")),
-    script_scene(2, "MISE02-SALIERY", "Uprchlík — Salieriho bar", Some("MISE03-SALIERY")),
+    script_scene(
+        2,
+        "mise02a-taxi",
+        "Uprchlík — Taxikář",
+        Some("mise02-ulicka"),
+    ),
+    script_scene(
+        2,
+        "mise02-ulicka",
+        "Uprchlík — Ulička",
+        Some("MISE02-SALIERY"),
+    ),
+    script_scene(
+        2,
+        "MISE02-SALIERY",
+        "Uprchlík — Salieriho bar",
+        Some("MISE03-SALIERY"),
+    ),
     // ── Chapter 3: Molotov Party ─────────────────────────────────────────────
-    script_scene(3, "MISE03-SALIERY", "Molotov Party — Salieriho bar", Some("mise03-morello")),
-    script_scene(3, "mise03-morello", "Molotov Party", Some("MISE03-SALIERYKONEC")),
-    script_scene(3, "MISE03-SALIERYKONEC", "Molotov Party — Návrat", Some("MISE04-SALIERY")),
+    script_scene(
+        3,
+        "MISE03-SALIERY",
+        "Molotov Party — Salieriho bar",
+        Some("mise03-morello"),
+    ),
+    script_scene(
+        3,
+        "mise03-morello",
+        "Molotov Party",
+        Some("MISE03-SALIERYKONEC"),
+    ),
+    script_scene(
+        3,
+        "MISE03-SALIERYKONEC",
+        "Molotov Party — Návrat",
+        Some("MISE04-SALIERY"),
+    ),
     // ── Chapter 4: Běžná rutina ──────────────────────────────────────────────
-    script_scene(4, "MISE04-SALIERY", "Běžná rutina — Salieriho bar", Some("mise04-mesto")),
-    script_scene(4, "mise04-mesto", "Běžná rutina — Město", Some("MISE04-MOTOREST")),
-    script_scene(4, "mise04-krajina", "Běžná rutina — Venkov", Some("MISE04-MOTOREST")),
-    script_scene(4, "MISE04-MOTOREST", "Běžná rutina — Clarkův motorest", Some("mise05-mesto")),
+    script_scene(
+        4,
+        "MISE04-SALIERY",
+        "Běžná rutina — Salieriho bar",
+        Some("MISE04-MESTO"),
+    ),
+    script_scene(
+        4,
+        "mise04-mesto",
+        "Běžná rutina — Město",
+        Some("MISE04-MOTOREST"),
+    ),
+    script_scene(
+        4,
+        "mise04-krajina",
+        "Běžná rutina — Venkov",
+        Some("intermezzo02"),
+    ),
+    script_scene(
+        4,
+        "MISE04-MOTOREST",
+        "Běžná rutina — Clarkův motorest",
+        None,
+    ),
     // ── Chapter 5: Fairplay — Sabotáž ────────────────────────────────────────
-    script_scene(5, "MISE05-SALIERY", "Fairplay — Salieriho bar", Some("mise05-mesto")),
-    script_scene(5, "mise05-mesto", "Fairplay — Sabotáž", Some("mise06-autodrom")),
+    script_scene(
+        5,
+        "MISE05-SALIERY",
+        "Fairplay — Salieriho bar",
+        Some("mise05-mesto"),
+    ),
+    script_scene(
+        5,
+        "mise05-mesto",
+        "Fairplay — Sabotáž",
+        Some("MISE06-SALIERY"),
+    ),
     // ── Chapter 6: Fairplay — Závod ──────────────────────────────────────────
-    script_scene(6, "MISE06-SALIERY", "Fairplay — Závod (Bar)", Some("mise06-mesto")),
+    script_scene(
+        6,
+        "MISE06-SALIERY",
+        "Fairplay — Závod (Bar)",
+        Some("MISE06-MESTO"),
+    ),
     script_scene(6, "mise06-mesto", "Fairplay — Cesta na autodrom", None),
-    script_scene(6, "mise06-autodrom", "Fairplay — Závod", Some("mise06-oslava")),
-    script_scene(6, "mise06-oslava", "Fairplay — Oslava", Some("intermezzo02")),
+    script_scene(
+        6,
+        "mise06-autodrom",
+        "Fairplay — Závod",
+        Some("mise06-oslava"),
+    ),
+    script_scene(
+        6,
+        "mise06-oslava",
+        "Fairplay — Oslava",
+        Some("MISE06-MESTO"),
+    ),
     // ── Chapter 7: Sára & Radši si zvykej ────────────────────────────────────
-    script_scene(7, "MISE07-SALIERY", "Sára — Salieriho bar", Some("MISE07-SARA")),
-    script_scene(7, "MISE07-SARA", "Sára", Some("MISE07B-CHULIGANI")),
-    script_scene(7, "MISE07B-SALIERY", "Radši si zvykej — Salieriho bar", Some("MISE07B-CHULIGANI")),
-    script_scene(7, "MISE07B-CHULIGANI", "Radši si zvykej — Chuligáni", Some("mise08-hotel")),
+    script_scene(
+        7,
+        "MISE07-SALIERY",
+        "Sára — Salieriho bar",
+        Some("MISE07-SARA"),
+    ),
+    script_scene(7, "MISE07-SARA", "Sára", Some("MISE07B-SALIERY")),
+    script_scene(
+        7,
+        "MISE07B-SALIERY",
+        "Radši si zvykej — Salieriho bar",
+        Some("MISE07B-CHULIGANI"),
+    ),
+    script_scene(
+        7,
+        "MISE07B-CHULIGANI",
+        "Radši si zvykej — Chuligáni",
+        Some("MISE08-MESTO"),
+    ),
     // ── Chapter 8: Kněz ──────────────────────────────────────────────────────
     script_scene(8, "mise08-mesto", "Kněz — Město", None),
-    script_scene(8, "mise08-hotel", "Kněz — Hotel Corleone", Some("mise08-kostel")),
+    script_scene(
+        8,
+        "mise08-hotel",
+        "Kněz — Hotel Corleone",
+        Some("mise08-kostel"),
+    ),
     script_scene(8, "mise08-kostel", "Kněz — Kostel", Some("mise08-mesto")),
     // ── Chapter 9: Výlet do přírody ──────────────────────────────────────────
-    script_scene(9, "MISE09-SALIERY", "Výlet do přírody — Salieriho bar", Some("mise09-krajina")),
-    script_scene(9, "MISE09-MESTO", "Výlet do přírody — Město", Some("mise09-krajina")),
-    script_scene(9, "mise09-krajina", "Výlet do přírody — Farma", Some("MISE10-LETISTE")),
-    script_scene(9, "MISE09-PREJIMKA", "Výlet do přírody — Přejímka", Some("MISE10-LETISTE")),
+    script_scene(
+        9,
+        "MISE09-SALIERY",
+        "Výlet do přírody — Salieriho bar",
+        Some("MISE09-MESTO"),
+    ),
+    script_scene(9, "MISE09-MESTO", "Výlet do přírody — Město", None),
+    script_scene(9, "mise09-krajina", "Výlet do přírody — Farma", None),
+    script_scene(
+        9,
+        "MISE09-PREJIMKA",
+        "Výlet do přírody — Přejímka",
+        Some("MISE09-KRAJINA"),
+    ),
     // ── Chapter 10: Omerta ───────────────────────────────────────────────────
-    script_scene(10, "MISE10-SALIERY", "Omerta — Salieriho bar", Some("MISE10-LETISTE")),
-    script_scene(10, "MISE10-MESTO", "Omerta — Město", Some("MISE10-LETISTE")),
-    script_scene(10, "MISE10-LETISTE", "Omerta — Letiště", Some("intermezzo04")),
+    script_scene(
+        10,
+        "MISE10-SALIERY",
+        "Omerta — Salieriho bar",
+        Some("MISE10-MESTO"),
+    ),
+    script_scene(10, "MISE10-MESTO", "Omerta — Město", None),
+    script_scene(
+        10,
+        "MISE10-LETISTE",
+        "Omerta — Letiště",
+        Some("MISE10-MESTO"),
+    ),
     // ── Chapter 11: Návštěva lepších lidí ────────────────────────────────────
-    script_scene(11, "MISE11-SALIERY", "Návštěva lepších lidí — Salieriho bar", Some("MISE11-VILA")),
-    script_scene(11, "mise11-mesto", "Návštěva lepších lidí — Město", Some("MISE11-VILA")),
-    script_scene(11, "MISE11-VILA", "Návštěva lepších lidí — Vila", Some("mise12-garage")),
+    script_scene(
+        11,
+        "MISE11-SALIERY",
+        "Návštěva lepších lidí — Salieriho bar",
+        Some("MISE11-MESTO"),
+    ),
+    script_scene(11, "mise11-mesto", "Návštěva lepších lidí — Město", None),
+    script_scene(
+        11,
+        "MISE11-VILA",
+        "Návštěva lepších lidí — Vila",
+        Some("MISE11-MESTO"),
+    ),
     // ── Chapter 12: Skvělý obchod ────────────────────────────────────────────
-    script_scene(12, "MISE12-SALIERY", "Skvělý obchod — Salieriho bar", Some("mise12-garage")),
-    script_scene(12, "MISE12-MESTO", "Skvělý obchod — Město", Some("mise12-garage")),
-    script_scene(12, "mise12-garage", "Skvělý obchod — Garáž", Some("MISE13-RESTAURACE")),
+    script_scene(12, "MISE12-SALIERY", "Skvělý obchod — Salieriho bar", None),
+    script_scene(
+        12,
+        "MISE12-MESTO",
+        "Skvělý obchod — Město",
+        Some("MISE12-SALIERY"),
+    ),
+    script_scene(
+        12,
+        "mise12-garage",
+        "Skvělý obchod — Garáž",
+        Some("MISE12-MESTO"),
+    ),
     // ── Chapter 13: Bon Appétit ──────────────────────────────────────────────
-    script_scene(13, "mise13-mesto", "Bon Appétit — Město", Some("MISE13-RESTAURACE")),
-    script_scene(13, "MISE13-RESTAURACE", "Bon Appétit — Pepeho restaurace", Some("mise14-parnik")),
-    script_scene(13, "MISE13-MESTO2", "Bon Appétit — Útok", Some("MISE13-ZRADCE")),
-    script_scene(13, "MISE13-ZRADCE", "Bon Appétit — Zrádce Carlo", Some("mise14-parnik")),
+    script_scene(
+        13,
+        "mise13-mesto",
+        "Bon Appétit — Město",
+        Some("MISE13-RESTAURACE"),
+    ),
+    script_scene(
+        13,
+        "MISE13-RESTAURACE",
+        "Bon Appétit — Pepeho restaurace",
+        Some("MISE13-MESTO2"),
+    ),
+    script_scene(
+        13,
+        "MISE13-MESTO2",
+        "Bon Appétit — Útok",
+        Some("MISE13-ZRADCE"),
+    ),
+    script_scene(
+        13,
+        "MISE13-ZRADCE",
+        "Bon Appétit — Zrádce Carlo",
+        Some("MISE14-SALIERY"),
+    ),
     // ── Chapter 14: Všechno nejlepší ─────────────────────────────────────────
-    script_scene(14, "MISE14-SALIERY", "Všechno nejlepší — Salieriho bar", Some("mise14-parnik")),
-    script_scene(14, "mise14-mesto", "Všechno nejlepší — Město", Some("mise14-parnik")),
-    script_scene(14, "mise14-parnik", "Všechno nejlepší — Parník", Some("mise15-saliery")),
+    script_scene(
+        14,
+        "MISE14-SALIERY",
+        "Všechno nejlepší — Salieriho bar",
+        Some("MISE14-MESTO"),
+    ),
+    script_scene(
+        14,
+        "mise14-mesto",
+        "Všechno nejlepší — Město",
+        Some("MISE14-PARNIK"),
+    ),
+    script_scene(
+        14,
+        "mise14-parnik",
+        "Všechno nejlepší — Parník",
+        Some("mise15-saliery"),
+    ),
     // ── Chapter 15: Bastard se štěstím ───────────────────────────────────────
-    script_scene(15, "mise15-saliery", "Bastard se štěstím — Salieriho bar", Some("MISE15-PRISTAV")),
-    script_scene(15, "mise15-mesto", "Bastard se štěstím — Město", Some("MISE15-PRISTAV")),
-    script_scene(15, "MISE15-PRISTAV", "Bastard se štěstím — Přístav", Some("MISE16-LETISTE")),
+    script_scene(
+        15,
+        "mise15-saliery",
+        "Bastard se štěstím — Salieriho bar",
+        Some("mise15-mesto"),
+    ),
+    script_scene(15, "mise15-mesto", "Bastard se štěstím — Město", None),
+    script_scene(
+        15,
+        "MISE15-PRISTAV",
+        "Bastard se štěstím — Přístav",
+        Some("mise15-mesto"),
+    ),
     // ── Chapter 16: Smetánka ─────────────────────────────────────────────────
-    script_scene(16, "MISE16-SALIERY", "Smetánka — Salieriho bar", Some("MISE16-LETISTE")),
-    script_scene(16, "mise16-mesto", "Smetánka — Město", Some("MISE16-LETISTE")),
-    script_scene(16, "mise16-krajina", "Smetánka — Venkov", Some("MISE16-LETISTE")),
-    script_scene(16, "MISE16-LETISTE", "Smetánka — Letiště", Some("mise17-vezeni")),
+    script_scene(
+        16,
+        "MISE16-SALIERY",
+        "Smetánka — Salieriho bar",
+        Some("MISE16-MESTO"),
+    ),
+    script_scene(16, "mise16-mesto", "Smetánka — Město", None),
+    script_scene(16, "mise16-krajina", "Smetánka — Venkov", None),
+    script_scene(
+        16,
+        "MISE16-LETISTE",
+        "Smetánka — Letiště",
+        Some("MISE16-KRAJINA"),
+    ),
     // ── Chapter 17: Volební kampaň ───────────────────────────────────────────
-    script_scene(17, "mise17-saliery", "Volební kampaň — Salieriho bar", Some("mise17-vezeni")),
-    script_scene(17, "mise17-mesto", "Volební kampaň — Město", Some("mise17-vezeni")),
-    script_scene(17, "mise17-vezeni", "Volební kampaň — Stará věznice", Some("mise18-pristav")),
+    script_scene(
+        17,
+        "mise17-saliery",
+        "Volební kampaň — Salieriho bar",
+        Some("MISE17-MESTO"),
+    ),
+    script_scene(17, "mise17-mesto", "Volební kampaň — Město", None),
+    script_scene(
+        17,
+        "mise17-vezeni",
+        "Volební kampaň — Stará věznice",
+        Some("MISE17-MESTO"),
+    ),
     // ── Chapter 18: Jen tak pro radost ───────────────────────────────────────
-    script_scene(18, "MISE18-SALIERY", "Jen tak pro radost — Salieriho bar", Some("mise18-pristav")),
-    script_scene(18, "mise18-mesto", "Jen tak pro radost — Město", Some("mise18-pristav")),
-    script_scene(18, "mise18-pristav", "Jen tak pro radost — Přístav", Some("fmv intermezzo05")),
+    script_scene(
+        18,
+        "MISE18-SALIERY",
+        "Jen tak pro radost — Salieriho bar",
+        Some("MISE18-MESTO"),
+    ),
+    script_scene(18, "mise18-mesto", "Jen tak pro radost — Město", None),
+    script_scene(
+        18,
+        "mise18-pristav",
+        "Jen tak pro radost — Přístav",
+        Some("MISE18-MESTO"),
+    ),
     // ── Chapter 19: Melouch ──────────────────────────────────────────────────
-    script_scene(19, "MISE19-PAULI", "Melouch — Paulieho byt", Some("mise19-banka")),
-    script_scene(19, "mise19-mesto", "Melouch — Město", Some("mise19-banka")),
-    script_scene(19, "mise19-banka", "Melouch — First National Bank", Some("MISE20-GALERY")),
+    script_scene(
+        19,
+        "MISE19-PAULI",
+        "Melouch — Paulieho byt",
+        Some("mise19-mesto"),
+    ),
+    script_scene(19, "mise19-mesto", "Melouch — Město", None),
+    script_scene(
+        19,
+        "mise19-banka",
+        "Melouch — First National Bank",
+        Some("mise19-mesto"),
+    ),
     // ── Chapter 20: Smrt umění ───────────────────────────────────────────────
-    script_scene(20, "MISE20-PAULI", "Smrt umění — Paulieho byt", Some("MISE20-MESTO")),
-    script_scene(20, "MISE20-MESTO", "Smrt umění — Město", Some("MISE20-GALERY")),
-    script_scene(20, "MISE20-GALERY", "Smrt umění — Galerie", Some("fmv konec")),
+    script_scene(
+        20,
+        "MISE20-PAULI",
+        "Smrt umění — Paulieho byt",
+        Some("MISE20-MESTO"),
+    ),
+    script_scene(
+        20,
+        "MISE20-MESTO",
+        "Smrt umění — Město",
+        Some("MISE20-GALERY"),
+    ),
+    script_scene(
+        20,
+        "MISE20-GALERY",
+        "Smrt umění — Galerie",
+        Some("fmv konec"),
+    ),
     // ── Freeride Extreme ─────────────────────────────────────────────────────
-    CampaignChapterDescriptor {
-        chapter_number: 99,
-        scene_id: "EXTREME",
-        czech_title: "Volná jízda — Extrémní",
-        czech_objective: "Splň extrémní výzvu v Lost Heaven a přežij přestřelku s gangstery",
-        czech_intro_subtitle: "Lucas Bertone: Vítej v Extrémní jízdě, Tommy — čekají tě šílené výzvy, kaskadérské skoky a ostrá palba!",
-        czech_complete_subtitle: "Lucas Bertone: Neuvěřitelný výkon, Tommy! Speciální prototypový vůz je odemčený!",
-        next_scene_id: None,
-        target_offset_xz: [0.0, 26.0],
-        enemy_count: 5,
-        has_medkit: true,
-    },
+    script_scene(99, "EXTREME", "Volná jízda — Extrémní", None),
 ];
 
 /// Whether the loaded mission programs own this scene's story progression.
@@ -1364,8 +1586,32 @@ fn populate_chapter_enemies(
     (enemies, enemy_count)
 }
 
+/// Legacy synthetic fallback metadata for [`CampaignChapterState::for_synthetic_fallback`]
+/// when unit tests explicitly construct a host-authored Tutorial state.
+const SYNTHETIC_TUTORIAL_FALLBACK_DESCRIPTOR: CampaignChapterDescriptor =
+    CampaignChapterDescriptor {
+        chapter_number: 0,
+        scene_id: "TUTORIAL",
+        czech_title: "Výuka — Sklad",
+        czech_objective: "Vyzkoušej pohyb, střelbu na střelnici a ovládání vozu ve skladu",
+        czech_intro_subtitle:
+            "Vincenzo: Vítej ve skladu, Tommy. Než vyrazíš do ulic, natrénuj si střelbu i jízdu.",
+        czech_complete_subtitle:
+            "Vincenzo: Výborně, základy máš v malíku. Teď už můžeš vyrazit do Lost Heaven.",
+        next_scene_id: None,
+        target_offset_xz: [0.0, 14.0],
+        enemy_count: 1,
+        has_medkit: true,
+    };
+
 impl CampaignChapterState {
     /// Initialize only scenes that still use the host fallback.
+    ///
+    /// Every catalogued scene in [`CAMPAIGN_CHAPTERS`] (all 20 story chapters
+    /// plus `TUTORIAL` and `EXTREME`) is natively owned by the `scene2.bin` VM,
+    /// so this returns an inactive default state. Call
+    /// [`Self::for_synthetic_fallback`] to explicitly construct a synthetic
+    /// host fallback controller in unit tests or legacy harnesses.
     pub fn for_mission(mission_name: &str, start_pos: [f32; 3], start_yaw: f32) -> Self {
         let Some(desc) = chapter_descriptor_for_mission(mission_name) else {
             return Self::default();
@@ -1373,7 +1619,33 @@ impl CampaignChapterState {
         if desc.dedicated() {
             return Self::default();
         }
+        Self::from_descriptor_fallback(desc, start_pos, start_yaw)
+    }
 
+    /// Explicitly construct the legacy synthetic host fallback controller for
+    /// `TUTORIAL` or `EXTREME`, bypassing native `scene2.bin` VM ownership.
+    pub fn for_synthetic_fallback(mission_name: &str, start_pos: [f32; 3], start_yaw: f32) -> Self {
+        let trimmed = mission_name.trim();
+        if trimmed.eq_ignore_ascii_case("TUTORIAL") {
+            return Self::from_descriptor_fallback(
+                &SYNTHETIC_TUTORIAL_FALLBACK_DESCRIPTOR,
+                start_pos,
+                start_yaw,
+            );
+        }
+        if trimmed.eq_ignore_ascii_case("EXTREME") {
+            if let Some(desc) = chapter_descriptor_for_mission(trimmed) {
+                return Self::from_descriptor_fallback(desc, start_pos, start_yaw);
+            }
+        }
+        Self::default()
+    }
+
+    fn from_descriptor_fallback(
+        desc: &'static CampaignChapterDescriptor,
+        start_pos: [f32; 3],
+        start_yaw: f32,
+    ) -> Self {
         let spawn_xz = [finite_or_zero(start_pos[0]), finite_or_zero(start_pos[2])];
         let yaw = finite_or_zero(start_yaw);
         // The host uses the initial player position as its extraction point.
@@ -2293,7 +2565,7 @@ mod tests {
 
     #[test]
     fn vm_scene_links_follow_direct_change_mission_targets() {
-        for (chapter, scene, target) in [
+        let direct_links = [
             (1, "MISE01", "mise02a-taxi"),
             (2, "mise02a-taxi", "mise02-ulicka"),
             (2, "mise02-ulicka", "MISE02-SALIERY"),
@@ -2301,61 +2573,51 @@ mod tests {
             (3, "MISE03-SALIERY", "mise03-morello"),
             (3, "mise03-morello", "MISE03-SALIERYKONEC"),
             (3, "MISE03-SALIERYKONEC", "MISE04-SALIERY"),
-            (4, "MISE04-SALIERY", "mise04-mesto"),
+            (4, "MISE04-SALIERY", "MISE04-MESTO"),
             (4, "mise04-mesto", "MISE04-MOTOREST"),
-            (4, "mise04-krajina", "MISE04-MOTOREST"),
-            (4, "MISE04-MOTOREST", "mise05-mesto"),
+            (4, "mise04-krajina", "intermezzo02"),
             (5, "MISE05-SALIERY", "mise05-mesto"),
-            (5, "mise05-mesto", "mise06-autodrom"),
-            (6, "MISE06-SALIERY", "mise06-mesto"),
+            (5, "mise05-mesto", "MISE06-SALIERY"),
+            (6, "MISE06-SALIERY", "MISE06-MESTO"),
             (6, "mise06-autodrom", "mise06-oslava"),
-            (6, "mise06-oslava", "intermezzo02"),
+            (6, "mise06-oslava", "MISE06-MESTO"),
             (7, "MISE07-SALIERY", "MISE07-SARA"),
-            (7, "MISE07-SARA", "MISE07B-CHULIGANI"),
+            (7, "MISE07-SARA", "MISE07B-SALIERY"),
             (7, "MISE07B-SALIERY", "MISE07B-CHULIGANI"),
-            (7, "MISE07B-CHULIGANI", "mise08-hotel"),
+            (7, "MISE07B-CHULIGANI", "MISE08-MESTO"),
             (8, "mise08-hotel", "mise08-kostel"),
             (8, "mise08-kostel", "mise08-mesto"),
-            (9, "MISE09-SALIERY", "mise09-krajina"),
-            (9, "MISE09-MESTO", "mise09-krajina"),
-            (9, "mise09-krajina", "MISE10-LETISTE"),
-            (9, "MISE09-PREJIMKA", "MISE10-LETISTE"),
-            (10, "MISE10-SALIERY", "MISE10-LETISTE"),
-            (10, "MISE10-MESTO", "MISE10-LETISTE"),
-            (10, "MISE10-LETISTE", "intermezzo04"),
-            (11, "MISE11-SALIERY", "MISE11-VILA"),
-            (11, "mise11-mesto", "MISE11-VILA"),
-            (11, "MISE11-VILA", "mise12-garage"),
-            (12, "MISE12-SALIERY", "mise12-garage"),
-            (12, "MISE12-MESTO", "mise12-garage"),
-            (12, "mise12-garage", "MISE13-RESTAURACE"),
+            (9, "MISE09-SALIERY", "MISE09-MESTO"),
+            (9, "MISE09-PREJIMKA", "MISE09-KRAJINA"),
+            (10, "MISE10-SALIERY", "MISE10-MESTO"),
+            (10, "MISE10-LETISTE", "MISE10-MESTO"),
+            (11, "MISE11-SALIERY", "MISE11-MESTO"),
+            (11, "MISE11-VILA", "MISE11-MESTO"),
+            (12, "MISE12-MESTO", "MISE12-SALIERY"),
+            (12, "mise12-garage", "MISE12-MESTO"),
             (13, "mise13-mesto", "MISE13-RESTAURACE"),
-            (13, "MISE13-RESTAURACE", "mise14-parnik"),
+            (13, "MISE13-RESTAURACE", "MISE13-MESTO2"),
             (13, "MISE13-MESTO2", "MISE13-ZRADCE"),
-            (13, "MISE13-ZRADCE", "mise14-parnik"),
-            (14, "MISE14-SALIERY", "mise14-parnik"),
-            (14, "mise14-mesto", "mise14-parnik"),
+            (13, "MISE13-ZRADCE", "MISE14-SALIERY"),
+            (14, "MISE14-SALIERY", "MISE14-MESTO"),
+            (14, "mise14-mesto", "MISE14-PARNIK"),
             (14, "mise14-parnik", "mise15-saliery"),
-            (15, "mise15-saliery", "MISE15-PRISTAV"),
-            (15, "mise15-mesto", "MISE15-PRISTAV"),
-            (15, "MISE15-PRISTAV", "MISE16-LETISTE"),
-            (16, "MISE16-SALIERY", "MISE16-LETISTE"),
-            (16, "mise16-mesto", "MISE16-LETISTE"),
-            (16, "mise16-krajina", "MISE16-LETISTE"),
-            (16, "MISE16-LETISTE", "mise17-vezeni"),
-            (17, "mise17-saliery", "mise17-vezeni"),
-            (17, "mise17-mesto", "mise17-vezeni"),
-            (17, "mise17-vezeni", "mise18-pristav"),
-            (18, "MISE18-SALIERY", "mise18-pristav"),
-            (18, "mise18-mesto", "mise18-pristav"),
-            (18, "mise18-pristav", "fmv intermezzo05"),
-            (19, "MISE19-PAULI", "mise19-banka"),
-            (19, "mise19-mesto", "mise19-banka"),
-            (19, "mise19-banka", "MISE20-GALERY"),
+            (15, "mise15-saliery", "mise15-mesto"),
+            (15, "MISE15-PRISTAV", "mise15-mesto"),
+            (16, "MISE16-SALIERY", "MISE16-MESTO"),
+            (16, "MISE16-LETISTE", "MISE16-KRAJINA"),
+            (17, "mise17-saliery", "MISE17-MESTO"),
+            (17, "mise17-vezeni", "MISE17-MESTO"),
+            (18, "MISE18-SALIERY", "MISE18-MESTO"),
+            (18, "mise18-pristav", "MISE18-MESTO"),
+            (19, "MISE19-PAULI", "mise19-mesto"),
+            (19, "mise19-banka", "mise19-mesto"),
             (20, "MISE20-PAULI", "MISE20-MESTO"),
             (20, "MISE20-MESTO", "MISE20-GALERY"),
             (20, "MISE20-GALERY", "fmv konec"),
-        ] {
+        ];
+        assert_eq!(direct_links.len(), 49);
+        for (chapter, scene, target) in direct_links {
             let desc = chapter_descriptor_for_mission(scene).expect(scene);
             assert_eq!(desc.chapter_number, chapter, "{scene}");
             assert!(script_owns_chapter(scene), "{scene}");
@@ -2363,24 +2625,34 @@ mod tests {
         }
         assert_eq!(next_campaign_scene("  mise20-galery "), Some("fmv konec"));
         assert_eq!(next_campaign_scene("fmv konec"), None);
-        // Retail story intermezzos bridge Ch 6->7, Ch 8->9, Ch 10->11, Ch 18->19.
-        assert_eq!(next_campaign_scene("intermezzo02"), Some("MISE07-SALIERY"));
-        assert_eq!(next_campaign_scene("intermezzo2"), Some("MISE07-SALIERY"));
+        // Retail A1.dta story intermezzos occur every 4 chapters:
+        // Ch 4 -> intermezzo02 -> Ch 5, Ch 8 -> intermezzo03 -> Ch 9,
+        // Ch 12 -> intermezzo4 -> Ch 13, Ch 16 -> fmv intermezzo05 -> Ch 17.
+        assert_eq!(next_campaign_scene("intermezzo02"), Some("MISE05-SALIERY"));
+        assert_eq!(next_campaign_scene("intermezzo2"), Some("MISE05-SALIERY"));
         assert_eq!(next_campaign_scene("intermezzo03"), Some("MISE09-SALIERY"));
         assert_eq!(next_campaign_scene("intermezzo3"), Some("MISE09-SALIERY"));
-        assert_eq!(next_campaign_scene("intermezzo04"), Some("MISE11-SALIERY"));
-        assert_eq!(next_campaign_scene("intermezzo4"), Some("MISE11-SALIERY"));
+        assert_eq!(next_campaign_scene("intermezzo4"), Some("MISE13-MESTO"));
+        assert_eq!(next_campaign_scene("intermezzo04"), Some("MISE13-MESTO"));
+        assert_eq!(
+            canonical_story_intermezzo("intermezzo04"),
+            Some("intermezzo4")
+        );
+        assert_eq!(
+            canonical_story_intermezzo("Intermezzo4"),
+            Some("intermezzo4")
+        );
         assert_eq!(
             next_campaign_scene("fmv intermezzo05"),
-            Some("MISE19-PAULI")
+            Some("mise17-saliery")
         );
         for alias in [
             "intermezzo02",
             "intermezzo2",
             "intermezzo03",
             "intermezzo3",
-            "intermezzo04",
             "intermezzo4",
+            "intermezzo04",
             "fmv intermezzo05",
         ] {
             assert!(
@@ -2392,9 +2664,26 @@ mod tests {
 
     #[test]
     fn branching_city_scenes_leave_the_destination_to_the_vm() {
-        // Chapter 6 can enter the race or continue to chapter 7. Chapter 8
-        // can enter the hotel or continue to the third intermezzo.
-        for (chapter, scene) in [(6, "mise06-mesto"), (8, "mise08-mesto")] {
+        // Retail branching scenes dispatch CHANGE_MISSION to multiple targets
+        // depending on VM state, so the static catalogue leaves next_scene_id as None.
+        let branching = [
+            (4, "MISE04-MOTOREST"),
+            (6, "mise06-mesto"),
+            (8, "mise08-mesto"),
+            (9, "MISE09-MESTO"),
+            (9, "mise09-krajina"),
+            (10, "MISE10-MESTO"),
+            (11, "mise11-mesto"),
+            (12, "MISE12-SALIERY"),
+            (15, "mise15-mesto"),
+            (16, "mise16-mesto"),
+            (16, "mise16-krajina"),
+            (17, "mise17-mesto"),
+            (18, "mise18-mesto"),
+            (19, "mise19-mesto"),
+        ];
+        assert_eq!(branching.len(), 14);
+        for (chapter, scene) in branching {
             let desc = chapter_descriptor_for_mission(scene).expect(scene);
             assert_eq!(desc.chapter_number, chapter);
             assert!(script_owns_chapter(scene));
@@ -2404,26 +2693,39 @@ mod tests {
     }
 
     #[test]
-    fn host_scene_links_preserve_the_fallback_routes() {
+    fn tutorial_and_extreme_are_graduated_to_native_vm() {
         let tutorial = chapter_descriptor_for_mission("TUTORIAL").expect("TUTORIAL descriptor");
         assert_eq!(tutorial.chapter_number, 0);
-        assert!(!script_owns_chapter("TUTORIAL"));
-        assert_eq!(next_campaign_scene("tutorial"), Some("MISE01"));
-        assert_eq!(tutorial.enemy_count, 1);
-        assert!(tutorial.has_medkit);
+        assert!(script_owns_chapter("TUTORIAL"));
+        assert!(is_dedicated_campaign_mission("TUTORIAL"));
+        assert_eq!(tutorial.next_scene_id, None);
+        assert_eq!(next_campaign_scene("tutorial"), None);
+        assert_eq!(tutorial.enemy_count, 0);
+        assert!(!tutorial.has_medkit);
+        assert_eq!(
+            CampaignChapterState::for_mission("TUTORIAL", [0.0; 3], 0.0),
+            CampaignChapterState::default()
+        );
 
         let extreme = chapter_descriptor_for_mission("EXTREME").expect("EXTREME descriptor");
         assert_eq!(extreme.chapter_number, 99);
-        assert!(!script_owns_chapter("EXTREME"));
+        assert!(script_owns_chapter("EXTREME"));
+        assert!(is_dedicated_campaign_mission("EXTREME"));
         assert_eq!(extreme.next_scene_id, None);
-        assert!(extreme.enemy_count > 0);
-        assert!(extreme.has_medkit);
+        assert_eq!(next_campaign_scene("extreme"), None);
+        assert_eq!(extreme.enemy_count, 0);
+        assert!(!extreme.has_medkit);
+        assert_eq!(
+            CampaignChapterState::for_mission("EXTREME", [0.0; 3], 0.0),
+            CampaignChapterState::default()
+        );
     }
 
     #[test]
-    fn campaign_scenes_are_unique_and_only_host_scenes_define_encounters() {
+    fn campaign_scenes_are_unique_and_all_catalogued_scenes_are_vm_owned() {
         let mut seen = std::collections::HashSet::new();
         let mut vm_story_scenes = 0usize;
+        let mut vm_total_scenes = 0usize;
         for desc in CAMPAIGN_CHAPTERS {
             let scene = desc.scene_id;
             assert!(
@@ -2439,32 +2741,27 @@ mod tests {
                     "broken link from {scene} to {next}"
                 );
             }
-            if script_owns_chapter(scene) {
-                vm_story_scenes += 1;
-                assert!(desc.czech_objective.is_empty(), "{scene}");
-                assert!(desc.czech_intro_subtitle.is_empty(), "{scene}");
-                assert!(desc.czech_complete_subtitle.is_empty(), "{scene}");
-                assert_eq!(desc.target_offset_xz, [0.0; 2], "{scene}");
-                assert_eq!(desc.enemy_count, 0, "{scene}");
-                assert!(!desc.has_medkit, "{scene}");
-                continue;
-            }
-
-            assert!(!desc.czech_objective.is_empty(), "{scene}");
-            assert!(!desc.czech_intro_subtitle.is_empty(), "{scene}");
-            assert!(!desc.czech_complete_subtitle.is_empty(), "{scene}");
-            assert!(desc.enemy_count as usize <= CAMPAIGN_MAX_ENEMIES, "{scene}");
-            let [x, z] = desc.target_offset_xz;
-            assert!(x.is_finite() && z.is_finite(), "{scene}");
-            let dist = x.hypot(z);
             assert!(
-                dist > CHAPTER_OBJECTIVE_RADIUS_M && dist <= 50.0,
-                "unexpected host objective distance {dist} for {scene}"
+                script_owns_chapter(scene),
+                "{scene} must be native VM owned"
             );
+            vm_total_scenes += 1;
+            if (1..=20).contains(&desc.chapter_number) {
+                vm_story_scenes += 1;
+            }
+            assert!(desc.czech_objective.is_empty(), "{scene}");
+            assert!(desc.czech_intro_subtitle.is_empty(), "{scene}");
+            assert!(desc.czech_complete_subtitle.is_empty(), "{scene}");
+            assert_eq!(desc.target_offset_xz, [0.0; 2], "{scene}");
+            assert_eq!(desc.enemy_count, 0, "{scene}");
+            assert!(!desc.has_medkit, "{scene}");
         }
         assert_eq!(vm_story_scenes, 63);
+        assert_eq!(vm_total_scenes, 65);
+        assert_eq!(vm_total_scenes, CAMPAIGN_CHAPTERS.len());
         for &(intermezzo, next_scene) in STORY_INTERMEZZO_LINKS {
             assert!(is_story_intermezzo(intermezzo));
+            assert_eq!(canonical_story_intermezzo(intermezzo), Some(intermezzo));
             assert_eq!(next_campaign_scene(intermezzo), Some(next_scene));
             assert!(chapter_descriptor_for_mission(next_scene).is_some());
         }
@@ -2476,19 +2773,10 @@ mod tests {
         for desc in CAMPAIGN_CHAPTERS {
             let scene = desc.scene_id;
             let name = format!("  {} ", scene.to_ascii_uppercase());
-            let scripted = (1..=20).contains(&desc.chapter_number);
-            let dedicated = scripted;
-            assert_eq!(script_owns_chapter(&name), scripted, "{scene}");
-            assert_eq!(is_dedicated_campaign_mission(&name), dedicated, "{scene}");
+            assert!(script_owns_chapter(&name), "{scene}");
+            assert!(is_dedicated_campaign_mission(&name), "{scene}");
 
             let mut state = CampaignChapterState::for_mission(&name, spawn, 0.0);
-            if !dedicated {
-                assert!(state.active, "{scene}");
-                assert_eq!(state.descriptor(), Some(desc), "{scene}");
-                assert_eq!(state.next_scene_id(), desc.next_scene_id, "{scene}");
-                continue;
-            }
-
             assert!(!state.active, "{scene}");
             state.tick(1000, spawn);
             assert_eq!(state.apply_player_attack(spawn, 100.0, 200.0), 0);
@@ -2527,20 +2815,21 @@ mod tests {
 
     #[test]
     fn campaign_chapter_state_full_combat_medkit_and_completion_flow() {
-        let mut ch = CampaignChapterState::for_mission("TUTORIAL", [10.0, 0.0, 20.0], 0.0);
+        let mut ch =
+            CampaignChapterState::for_synthetic_fallback("TUTORIAL", [10.0, 0.0, 20.0], 0.0);
         assert!(ch.active);
         assert_eq!(ch.phase, ChapterPhase::ActiveObjective);
         assert_eq!(ch.enemy_count, 1);
         assert_eq!(ch.alive_enemy_count(), 1);
         assert_eq!(ch.enemy_blips().len(), 1);
-        assert_eq!(ch.next_scene_id(), Some("MISE01"));
+        assert_eq!(ch.next_scene_id(), None);
         assert_eq!(ch.mission_banner(), None);
         assert_eq!(ch.target_blip(), Some(ch.target_xz));
         assert!(ch.objective_text().unwrap().contains("Výuka"));
         assert!(ch.subtitle_text().unwrap().contains("Vincenzo:"));
 
         // Medkit station heals once when within range and rejects distant or repeated use.
-        let medkit = ch.medkit_blip().expect("TUTORIAL has a medkit");
+        let medkit = ch.medkit_blip().expect("TUTORIAL fallback has a medkit");
         assert!(!ch.try_use_medkit([10.0, 0.0, 20.0]));
         assert!(ch.try_use_medkit([medkit[0] + 1.0, 0.0, medkit[1]]));
         assert!(ch.medkit_used);
@@ -2585,7 +2874,7 @@ mod tests {
         assert_eq!(ch.distance_to_target_m, 0.0);
         assert_eq!(ch.mission_banner(), Some("KAPITOLA DOKONČENA!"));
         assert_eq!(ch.target_blip(), None);
-        assert_eq!(ch.next_scene_id(), Some("MISE01"));
+        assert_eq!(ch.next_scene_id(), None);
         assert!(ch.subtitle_text().unwrap().contains("Vincenzo:"));
 
         // Toast decays cleanly on subsequent ticks.
@@ -2595,7 +2884,7 @@ mod tests {
 
     #[test]
     fn campaign_chapter_state_nan_and_inf_inputs_stay_safe() {
-        let mut ch = CampaignChapterState::for_mission(
+        let mut ch = CampaignChapterState::for_synthetic_fallback(
             "TUTORIAL",
             [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
             f32::NAN,
@@ -2621,7 +2910,8 @@ mod tests {
 
     #[test]
     fn extreme_nineteen_challenge_rotation_and_prototype_car_unlocks() {
-        let mut ch = CampaignChapterState::for_mission("EXTREME", [10.0, 0.0, 20.0], 0.0);
+        let mut ch =
+            CampaignChapterState::for_synthetic_fallback("EXTREME", [10.0, 0.0, 20.0], 0.0);
         assert!(ch.active);
         let ext = ch.extreme_state().expect("EXTREME rotation must be active");
         assert_eq!(EXTREME_CHALLENGE_COUNT, 19);

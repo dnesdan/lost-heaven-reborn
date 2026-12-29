@@ -24,6 +24,15 @@ use crate::clock_actor::{ClockSeed, ClockState};
 use crate::cutscene_records::{
     ActorUserData, CutsceneRecordArena, RecordedActorAssociation, RecordedActorId,
 };
+use crate::derived_scene_actors::{
+    AirplaneActorState, BottleActorState, DogActorState, DynObjectActorState, DynObjectLoadError,
+    IrenkaActorState, ScatterActorState, SeagullActorState, TurnoutActorState, WagonActorState,
+    ACTOR_AIRPLANE, ACTOR_BOTTLE, ACTOR_DOG, ACTOR_DYN_OBJECT, ACTOR_IRENKA, ACTOR_PUBLIC_PHYSICS,
+    ACTOR_SCATTER, ACTOR_SEAGULL, ACTOR_TURNOUT, ACTOR_WAGON, AIRPLANE_NATIVE_SIZE,
+    BOTTLE_NATIVE_SIZE, DOG_NATIVE_SIZE, DYN_OBJECT_NATIVE_SIZE, IRENKA_NATIVE_SIZE,
+    PUBLIC_PHYSICS_NATIVE_SIZE, SCATTER_NATIVE_SIZE, SEAGULL_NATIVE_SIZE, TURNOUT_NATIVE_SIZE,
+    WAGON_NATIVE_SIZE,
+};
 use crate::door_actor::{DoorLoadVersion, DoorSeed, DoorState};
 use crate::entity_actor::{EntityProcessState, EntityResourceSlot, EntitySeed, EntityState};
 use crate::frame_lookup::{FrameLookupBackend, SceneRoots};
@@ -1068,23 +1077,24 @@ pub fn record_rot_at(records: &[StagedActorRecord], last_key_time: i32, time: i3
     }
     next_rot
 }
-/// Remaining original `Game.exe` `C_mission::CreateActor` (`mafia-re/game/mission/Mission.cpp:219-305`)
-/// named actor kinds admitted as base `C_actor` (`0x70` bytes, `ActorVtable::Base`)
-/// when `ActorWorld::permissive_original_data()` is enabled:
-/// - `9`: `ACTOR_DYN_OBJECT` (`C_dyn_object`)
-/// - `10`: `ACTOR_BOTTLE` (`C_bottle`)
-/// - `21`: `ACTOR_DOG` (`C_dog`)
-/// - `22`: `ACTOR_AIRPLANE` (`C_airplane`)
-/// - `23`: `ACTOR_SEAGULL` (`C_seagull`)
-/// - `24`: `ACTOR_TURNOUT` (`C_turnout`)
-/// - `29`: `ACTOR_SCATTER` (`C_scatter`)
-/// - `30`: `ACTOR_WAGON` (`C_wagon`)
-/// - `31`: `ACTOR_IRENKA` (`C_irenka`)
-/// - `32`: `ACTOR_PUBLIC_PHYSICS` (`C_public_physics`)
+/// The ten original `Game.exe` `C_mission::CreateActor` (`mafia-re/game/mission/Mission.cpp:219-305`)
+/// named actor kinds graduated from permissive `ActorVtable::Base` stubs to real
+/// derived actor classes with typed states, exact `CT_ACTORDATA` parsers, and
+/// `GameInit`/`GameDone` lifecycle:
+/// - `9`: `ACTOR_DYN_OBJECT` (`C_dyn_object`, `0xc9c` B)
+/// - `10`: `ACTOR_BOTTLE` (`C_bottle`, `0x138` B)
+/// - `21`: `ACTOR_DOG` (`C_dog`, `0x310` B)
+/// - `22`: `ACTOR_AIRPLANE` (`C_airplane`, `0x3f0` B)
+/// - `23`: `ACTOR_SEAGULL` (`C_seagull`, `0x244` B)
+/// - `24`: `ACTOR_TURNOUT` (`C_turnout`, `0x1a0` B)
+/// - `29`: `ACTOR_SCATTER` (`C_scatter`, `0xa0` B)
+/// - `30`: `ACTOR_WAGON` (`C_wagon`, `0x1a8` B)
+/// - `31`: `ACTOR_IRENKA` (`C_irenka`, `0x10c` B)
+/// - `32`: `ACTOR_PUBLIC_PHYSICS` (`C_public_physics`, `0x38c` B)
 pub const PERMISSIVE_ORIGINAL_ACTOR_KINDS: [u32; 10] = [9, 10, 21, 22, 23, 24, 29, 30, 31, 32];
 
-/// Returns whether `kind` is one of the 10 remaining named original `Game.exe`
-/// actor kinds admitted via base `C_actor` fallback in permissive mode.
+/// Returns whether `kind` is one of the 10 graduated `C_mission::CreateActor`
+/// scene actor kinds listed in [`PERMISSIVE_ORIGINAL_ACTOR_KINDS`].
 pub fn is_permissive_original_actor_kind(kind: u32) -> bool {
     matches!(kind, 9 | 10 | 21 | 22 | 23 | 24 | 29 | 30 | 31 | 32)
 }
@@ -1100,7 +1110,25 @@ pub enum ActorVtable {
     TrafficCar,
     Pumper,
     BoxNew,
-    /// Script-created C_public_physics, distinct from a scene C_box_new.
+    /// `C_dyn_object` (kind 9, `0xc9c` B, vtable GAME `0x6234f8`).
+    DynObject,
+    /// `C_bottle` (kind 10, `0x138` B, vtable GAME `0x6233f0`).
+    Bottle,
+    /// `C_dog` (kind 21, `0x310` B, vtable GAME `0x623a70`).
+    Dog,
+    /// `C_airplane` (kind 22, `0x3f0` B, vtable GAME `0x623318`).
+    Airplane,
+    /// `C_seagull` (kind 23, `0x244` B).
+    Seagull,
+    /// `C_turnout` (kind 24, `0x1a0` B, vtable GAME `0x624d58`).
+    Turnout,
+    /// `C_scatter` (kind 29, `0xa0` B, vtable GAME `0x6257d0`).
+    Scatter,
+    /// `C_wagon` (kind 30, `0x1a8` B, vtable GAME `0x624e78`).
+    Wagon,
+    /// `C_irenka` (kind 31, `0x10c` B, vtable GAME `0x623e08`).
+    Irenka,
+    /// `C_public_physics` (kind 32, `0x38c` B), both scene-placed and script-created.
     PublicPhysics,
     /// Physical weapon in flight (mafia-re 2a0d9f5 game/actors/C_drop_in_weapon.h:7-12).
     DropInWeapon,
@@ -1145,6 +1173,15 @@ struct OwnedActor {
     traffic_car: Option<TrafficCarState>,
     pumper: Option<PumperState>,
     box_new: Option<BoxNewState>,
+    dyn_object: Option<DynObjectActorState>,
+    bottle: Option<BottleActorState>,
+    dog: Option<DogActorState>,
+    airplane: Option<AirplaneActorState>,
+    seagull: Option<SeagullActorState>,
+    turnout: Option<TurnoutActorState>,
+    scatter: Option<ScatterActorState>,
+    wagon: Option<WagonActorState>,
+    irenka: Option<IrenkaActorState>,
     // Both temporary box classes use the same live C_PhThing body.
     public_physics: Option<Box<ph_thing_game_init::PublicPhysics>>,
     human: Option<HumanState>,
@@ -1448,6 +1485,16 @@ pub enum ActorWorldError {
     NotTrafficCar,
     NotPumper,
     NotBoxNew,
+    NotDynObject,
+    NotBottle,
+    NotDog,
+    NotAirplane,
+    NotSeagull,
+    NotTurnout,
+    NotScatter,
+    NotWagon,
+    NotIrenka,
+    NotPublicPhysics,
     NotClock,
     NotActorShot,
     NotRailGenerator,
@@ -1681,6 +1728,51 @@ pub trait ActorAllocationBackend {
         _bytes: u32,
     ) -> Result<Option<(u32, BaseActorSeed, RacecamSeed)>, String> {
         Err("racecam allocation unavailable".into())
+    }
+    /// Kind9 (`C_dyn_object`, `0xc9c` B). Defaults to base actor allocation so
+    /// existing host memory backends admit kind 9 without breaking, while
+    /// overrides receive the exact native byte extent (`0xc9c`).
+    fn allocate_dyn_object(&mut self, _bytes: u32) -> Result<Option<(u32, BaseActorSeed)>, String> {
+        self.allocate_actor(0x70)
+    }
+    /// Kind10 (`C_bottle`, `0x138` B).
+    fn allocate_bottle(&mut self, _bytes: u32) -> Result<Option<(u32, BaseActorSeed)>, String> {
+        self.allocate_actor(0x70)
+    }
+    /// Kind21 (`C_dog`, `0x310` B).
+    fn allocate_dog(&mut self, _bytes: u32) -> Result<Option<(u32, BaseActorSeed)>, String> {
+        self.allocate_actor(0x70)
+    }
+    /// Kind22 (`C_airplane`, `0x3f0` B).
+    fn allocate_airplane(&mut self, _bytes: u32) -> Result<Option<(u32, BaseActorSeed)>, String> {
+        self.allocate_actor(0x70)
+    }
+    /// Kind23 (`C_seagull`, `0x244` B).
+    fn allocate_seagull(&mut self, _bytes: u32) -> Result<Option<(u32, BaseActorSeed)>, String> {
+        self.allocate_actor(0x70)
+    }
+    /// Kind24 (`C_turnout`, `0x1a0` B).
+    fn allocate_turnout(&mut self, _bytes: u32) -> Result<Option<(u32, BaseActorSeed)>, String> {
+        self.allocate_actor(0x70)
+    }
+    /// Kind29 (`C_scatter`, `0xa0` B).
+    fn allocate_scatter(&mut self, _bytes: u32) -> Result<Option<(u32, BaseActorSeed)>, String> {
+        self.allocate_actor(0x70)
+    }
+    /// Kind30 (`C_wagon`, `0x1a8` B).
+    fn allocate_wagon(&mut self, _bytes: u32) -> Result<Option<(u32, BaseActorSeed)>, String> {
+        self.allocate_actor(0x70)
+    }
+    /// Kind31 (`C_irenka`, `0x10c` B).
+    fn allocate_irenka(&mut self, _bytes: u32) -> Result<Option<(u32, BaseActorSeed)>, String> {
+        self.allocate_actor(0x70)
+    }
+    /// Kind32 (`C_public_physics`, `0x38c` B).
+    fn allocate_public_physics(
+        &mut self,
+        _bytes: u32,
+    ) -> Result<Option<(u32, BaseActorSeed)>, String> {
+        self.allocate_actor(0x70)
     }
 }
 /// Native backing/free dependencies. A failed scalar `free_actor` retains its
@@ -2221,6 +2313,15 @@ impl ActorWorld {
             traffic_car: None,
             pumper: None,
             box_new: None,
+            dyn_object: None,
+            bottle: None,
+            dog: None,
+            airplane: None,
+            seagull: None,
+            turnout: None,
+            scatter: None,
+            wagon: None,
+            irenka: None,
             public_physics: None,
             human: None,
             player: None,
@@ -3867,6 +3968,16 @@ impl ActorWorld {
             .as_ref()
             .ok_or(ActorWorldError::NotBoxNew)
     }
+    pub fn box_new_mut(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<&mut BoxNewState, ActorWorldError> {
+        let i = self.index(actor)?;
+        self.actors[i]
+            .box_new
+            .as_mut()
+            .ok_or(ActorWorldError::NotBoxNew)
+    }
     /// Test access to a box's state.
     #[cfg(test)]
     pub(crate) fn box_new_mut_for_test(&mut self, actor: ActorReferenceId) -> &mut BoxNewState {
@@ -4782,6 +4893,1871 @@ impl ActorWorld {
                 })?;
         }
         Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Graduated derived scene actors: kinds 9, 10, 21, 22, 23, 24, 29, 30, 31, 32
+    // -----------------------------------------------------------------------
+
+    /// Kind `9` (`C_dyn_object`, `0xc9c` B) construction.
+    pub fn construct_dyn_object<B: ActorCollectionBackend + ?Sized>(
+        &mut self,
+        identity: u32,
+        base: BaseActorSeed,
+        backend: &mut B,
+    ) -> Result<ActorReferenceId, ActorCreationError> {
+        identity
+            .checked_add(DYN_OBJECT_NATIVE_SIZE - 1)
+            .ok_or(ActorCreationError {
+                actor: None,
+                source: ActorWorldError::InvalidBacking,
+            })?;
+        let actor = self.construct_base(identity, base, backend)?;
+        let i = self.index(actor).expect("constructed dyn_object owner");
+        self.actors[i].dyn_object = Some(DynObjectActorState::new());
+        self.actors[i].state.vtable = ActorVtable::DynObject;
+        self.actors[i].state.word_10 = ACTOR_DYN_OBJECT;
+        Ok(actor)
+    }
+    pub fn dyn_object(
+        &self,
+        actor: ActorReferenceId,
+    ) -> Result<&DynObjectActorState, ActorWorldError> {
+        self.actors[self.index(actor)?]
+            .dyn_object
+            .as_ref()
+            .ok_or(ActorWorldError::NotDynObject)
+    }
+    pub fn dyn_object_mut(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<&mut DynObjectActorState, ActorWorldError> {
+        let i = self.index(actor)?;
+        self.actors[i]
+            .dyn_object
+            .as_mut()
+            .ok_or(ActorWorldError::NotDynObject)
+    }
+    pub fn inspect_dyn_object(&self, actor: ActorReferenceId) -> Option<&DynObjectActorState> {
+        self.actors
+            .iter()
+            .find(|a| a.lifetime.reference() == actor)?
+            .dyn_object
+            .as_ref()
+    }
+    /// Exact `C_dyn_object::LoadData` (`GAME 0x419b80`, `24 B`):
+    /// validates `version == 0x11` before reading `density`, `friction`,
+    /// `side_friction`, `restitution`, `is_cylinder`, and 3B padding.
+    /// Returns `Ok(false)` on bad/truncated version without reading further,
+    /// matching native `bool C_dyn_object::LoadData`.
+    pub fn load_dyn_object_data(
+        &mut self,
+        actor: ActorReferenceId,
+        reader: &mut ActorDataReader<'_>,
+    ) -> Result<bool, ActorWorldError> {
+        let i = self.ready(actor)?;
+        if self.actors[i].dyn_object.is_none()
+            || self.actors[i].state.vtable != ActorVtable::DynObject
+        {
+            return Err(ActorWorldError::NotDynObject);
+        }
+        let dyn_obj = self.actors[i]
+            .dyn_object
+            .as_mut()
+            .expect("admitted dyn_object");
+        match dyn_obj.load_data(reader) {
+            Ok(_) => Ok(true),
+            Err(
+                DynObjectLoadError::TruncatedVersion | DynObjectLoadError::VersionMismatch { .. },
+            ) => Ok(false),
+        }
+    }
+    pub fn dyn_object_game_init(
+        &mut self,
+        arena: &mut crate::model_loading::ModelArena,
+        scene: crate::scene_ownership::SceneKey,
+        actor: ActorReferenceId,
+    ) -> Result<(), String> {
+        self.dyn_object(actor)
+            .map_err(|e| format!("C_dyn_object::GameInit: {e:?}"))?;
+        self.base_game_init(arena, scene, actor)?;
+        let i = self.index(actor).unwrap();
+        let pos = self.actors[i].state.pos();
+        let frame_ref = self.actors[i].state.frame;
+        if let Some(frame_ref) = frame_ref {
+            let key = live_frame_key(arena, frame_ref)?;
+            debustize_frame(arena, Some(key))?;
+            let bbox = arena
+                .hr_bound_volume(key)
+                .map(|v| v.bbox)
+                .unwrap_or([[-0.5; 3], [0.5; 3]]);
+            let scale = arena.graph.frame_scale(key).unwrap_or([1.0, 1.0, 1.0]);
+            let world_mat = arena
+                .world_matrix(key)
+                .unwrap_or_else(|_| crate::native_transform::SMatrix::identity());
+            let mut coll: Option<crate::derived_scene_actors::DynObjectCollSpec> = None;
+            let mut stack = vec![key];
+            let mut visited = 0usize;
+            while let Some(node) = stack.pop() {
+                if visited >= crate::frame_lookup::MAX_LOOKUP_VISITS {
+                    break;
+                }
+                visited += 1;
+                if node != key {
+                    if let Ok(st) = arena.state(node) {
+                        if st.kind == crate::frame_transform::FrameKind::Dummy {
+                            if let Ok(loaded) = arena.frame(node) {
+                                let kind = DynObjectActorState::classify_dummy_property(
+                                    &loaded.properties,
+                                )
+                                .or_else(|| {
+                                    DynObjectActorState::classify_dummy_property(&loaded.name_bytes)
+                                });
+                                if let Some(kind) = kind {
+                                    coll = Some((node, kind, loaded.dummy_bounds));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Ok(links) = arena.links(node) {
+                    for child_idx in (0..links.child_count).rev() {
+                        if let Ok(Some(child)) = arena.child_at(node, child_idx as i32) {
+                            stack.push(child);
+                        }
+                    }
+                }
+            }
+            let dyn_obj = self.actors[i].dyn_object.as_mut().unwrap();
+            dyn_obj.init_mass_from_bounds(bbox, scale);
+            dyn_obj.reset_runtime_for_game_init(pos, world_mat, coll);
+        } else {
+            let dyn_obj = self.actors[i].dyn_object.as_mut().unwrap();
+            dyn_obj.clamp_physics_params();
+            dyn_obj.reset_runtime_for_game_init(
+                pos,
+                crate::native_transform::SMatrix::identity(),
+                None,
+            );
+        }
+        Ok(())
+    }
+    pub fn dyn_object_game_done(
+        &mut self,
+        arena: &mut crate::model_loading::ModelArena,
+        actor: ActorReferenceId,
+    ) -> Result<(), String> {
+        self.dyn_object(actor)
+            .map_err(|e| format!("C_dyn_object::GameDone: {e:?}"))?;
+        let i = self.index(actor).unwrap();
+        self.actors[i]
+            .dyn_object
+            .as_mut()
+            .unwrap()
+            .reset_for_game_done();
+        self.base_game_done(arena, actor)
+    }
+    pub fn release_dyn_object<
+        F: ActorFrameBackend + ?Sized,
+        B: ActorDeallocationBackend + ?Sized,
+    >(
+        &mut self,
+        actor: ActorReferenceId,
+        frames: &mut F,
+        backend: &mut B,
+    ) -> Result<u16, ActorWorldError> {
+        let i = self.ready(actor)?;
+        if self.actors[i].dyn_object.is_none()
+            || self.actors[i].state.vtable != ActorVtable::DynObject
+        {
+            return Err(ActorWorldError::NotDynObject);
+        }
+        let count = self.actors[i].state.references.wrapping_sub(1);
+        self.actors[i].state.references = count;
+        if count == 0 {
+            self.delete_dyn_object(actor, 1, frames, backend)?;
+        }
+        Ok(count)
+    }
+    pub fn destroy_dyn_object<F: ActorFrameBackend + ?Sized>(
+        &mut self,
+        actor: ActorReferenceId,
+        backend: &mut F,
+    ) -> Result<(), ActorWorldError> {
+        let i = self.index(actor)?;
+        if !matches!(
+            self.actors[i].phase,
+            ActorPhase::Ready
+                | ActorPhase::LoadingInterrupted
+                | ActorPhase::InitializationInterrupted
+        ) {
+            return Err(ActorWorldError::Busy(actor));
+        }
+        if self.actors[i].dyn_object.is_none() {
+            return Err(ActorWorldError::NotDynObject);
+        }
+        self.actors[i].phase = ActorPhase::Destroying;
+        self.actors[i].state.vtable = ActorVtable::DynObject;
+        self.destroy_base_inner(actor, backend)
+    }
+    pub fn delete_dyn_object<
+        F: ActorFrameBackend + ?Sized,
+        B: ActorDeallocationBackend + ?Sized,
+    >(
+        &mut self,
+        actor: ActorReferenceId,
+        argument: u32,
+        frames: &mut F,
+        backend: &mut B,
+    ) -> Result<(), ActorWorldError> {
+        self.destroy_dyn_object(actor, frames)?;
+        if argument & 1 != 0 {
+            backend
+                .free_actor(self, actor.identity())
+                .map_err(|detail| ActorWorldError::Effect {
+                    stage: "free_dyn_object",
+                    detail,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Kind `10` (`C_bottle`, `0x138` B) construction.
+    pub fn construct_bottle<B: ActorCollectionBackend + ?Sized>(
+        &mut self,
+        identity: u32,
+        base: BaseActorSeed,
+        backend: &mut B,
+    ) -> Result<ActorReferenceId, ActorCreationError> {
+        identity
+            .checked_add(BOTTLE_NATIVE_SIZE - 1)
+            .ok_or(ActorCreationError {
+                actor: None,
+                source: ActorWorldError::InvalidBacking,
+            })?;
+        let actor = self.construct_base(identity, base, backend)?;
+        let i = self.index(actor).expect("constructed bottle owner");
+        self.actors[i].bottle = Some(BottleActorState::new());
+        self.actors[i].state.vtable = ActorVtable::Bottle;
+        self.actors[i].state.word_10 = ACTOR_BOTTLE;
+        Ok(actor)
+    }
+    pub fn bottle(&self, actor: ActorReferenceId) -> Result<&BottleActorState, ActorWorldError> {
+        self.actors[self.index(actor)?]
+            .bottle
+            .as_ref()
+            .ok_or(ActorWorldError::NotBottle)
+    }
+    pub fn bottle_mut(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<&mut BottleActorState, ActorWorldError> {
+        let i = self.index(actor)?;
+        self.actors[i]
+            .bottle
+            .as_mut()
+            .ok_or(ActorWorldError::NotBottle)
+    }
+    pub fn inspect_bottle(&self, actor: ActorReferenceId) -> Option<&BottleActorState> {
+        self.actors
+            .iter()
+            .find(|a| a.lifetime.reference() == actor)?
+            .bottle
+            .as_ref()
+    }
+    pub fn load_bottle_data(&mut self, actor: ActorReferenceId) -> Result<usize, ActorWorldError> {
+        let i = self.ready(actor)?;
+        if self.actors[i].bottle.is_none() || self.actors[i].state.vtable != ActorVtable::Bottle {
+            return Err(ActorWorldError::NotBottle);
+        }
+        let mut empty = ActorDataReader::new(&[]);
+        Ok(self.actors[i]
+            .bottle
+            .as_mut()
+            .unwrap()
+            .load_data(&mut empty))
+    }
+    pub fn bottle_game_init(
+        &mut self,
+        arena: &mut crate::model_loading::ModelArena,
+        scene: crate::scene_ownership::SceneKey,
+        actor: ActorReferenceId,
+        act_state_changed: Option<&mut bool>,
+    ) -> Result<(), String> {
+        self.bottle(actor)
+            .map_err(|e| format!("C_bottle::GameInit: {e:?}"))?;
+        self.base_game_init(arena, scene, actor)?;
+        let i = self.index(actor).unwrap();
+        let pos = self.actors[i].state.pos();
+        let frame_ref = self.actors[i].state.frame;
+        let (radius, axis) = if let Some(frame_ref) = frame_ref {
+            let key = live_frame_key(arena, frame_ref)?;
+            let raw_bbox = arena
+                .hr_bound_volume(key)
+                .map(|v| v.bbox)
+                .unwrap_or([[-0.1; 3], [0.1; 3]]);
+            let bbox = if (0..3).all(|a| {
+                raw_bbox[0][a].is_finite()
+                    && raw_bbox[1][a].is_finite()
+                    && raw_bbox[1][a] >= raw_bbox[0][a]
+            }) {
+                raw_bbox
+            } else {
+                [[-0.1; 3], [0.1; 3]]
+            };
+            let wscale = arena
+                .graph
+                .frame_world_scale(key)
+                .unwrap_or([1.0, 1.0, 1.0]);
+            let sx = (bbox[1][0] - bbox[0][0]) * wscale[0];
+            let sy = (bbox[1][1] - bbox[0][1]) * wscale[1];
+            let sz = (bbox[1][2] - bbox[0][2]) * wscale[2];
+            let radius = (sx * sx + sy * sy + sz * sz).sqrt() * 0.5;
+            let world_mat = arena
+                .world_matrix(key)
+                .unwrap_or_else(|_| crate::native_transform::SMatrix::identity());
+            let axis = [
+                world_mat.elements[4],
+                world_mat.elements[5],
+                world_mat.elements[6],
+            ];
+            (radius, axis)
+        } else {
+            (0.1, [0.0, 1.0, 0.0])
+        };
+        self.actors[i]
+            .bottle
+            .as_mut()
+            .unwrap()
+            .apply_game_init(pos, radius, axis, [0.0, 1.0, 0.0]);
+        if let Some(changed) = act_state_changed {
+            self.set_actor_act_state(actor, ACTSTATE_INACTIVE, Some(changed))
+                .map_err(|e| format!("C_bottle::GameInit SetActState: {e:?}"))?;
+        } else {
+            self.actors[i].state.store_act_state(ACTSTATE_INACTIVE);
+        }
+        Ok(())
+    }
+    pub fn bottle_game_done(
+        &mut self,
+        arena: &mut crate::model_loading::ModelArena,
+        actor: ActorReferenceId,
+    ) -> Result<(), String> {
+        self.bottle(actor)
+            .map_err(|e| format!("C_bottle::GameDone: {e:?}"))?;
+        let i = self.index(actor).unwrap();
+        self.actors[i]
+            .bottle
+            .as_mut()
+            .unwrap()
+            .reset_for_game_done();
+        self.base_game_done(arena, actor)
+    }
+    pub fn release_bottle<F: ActorFrameBackend + ?Sized, B: ActorDeallocationBackend + ?Sized>(
+        &mut self,
+        actor: ActorReferenceId,
+        frames: &mut F,
+        backend: &mut B,
+    ) -> Result<u16, ActorWorldError> {
+        let i = self.ready(actor)?;
+        if self.actors[i].bottle.is_none() || self.actors[i].state.vtable != ActorVtable::Bottle {
+            return Err(ActorWorldError::NotBottle);
+        }
+        let count = self.actors[i].state.references.wrapping_sub(1);
+        self.actors[i].state.references = count;
+        if count == 0 {
+            self.delete_bottle(actor, 1, frames, backend)?;
+        }
+        Ok(count)
+    }
+    pub fn destroy_bottle<F: ActorFrameBackend + ?Sized>(
+        &mut self,
+        actor: ActorReferenceId,
+        backend: &mut F,
+    ) -> Result<(), ActorWorldError> {
+        let i = self.index(actor)?;
+        if !matches!(
+            self.actors[i].phase,
+            ActorPhase::Ready
+                | ActorPhase::LoadingInterrupted
+                | ActorPhase::InitializationInterrupted
+        ) {
+            return Err(ActorWorldError::Busy(actor));
+        }
+        if self.actors[i].bottle.is_none() {
+            return Err(ActorWorldError::NotBottle);
+        }
+        self.actors[i].phase = ActorPhase::Destroying;
+        self.actors[i].state.vtable = ActorVtable::Bottle;
+        self.destroy_base_inner(actor, backend)
+    }
+    pub fn delete_bottle<F: ActorFrameBackend + ?Sized, B: ActorDeallocationBackend + ?Sized>(
+        &mut self,
+        actor: ActorReferenceId,
+        argument: u32,
+        frames: &mut F,
+        backend: &mut B,
+    ) -> Result<(), ActorWorldError> {
+        self.destroy_bottle(actor, frames)?;
+        if argument & 1 != 0 {
+            backend
+                .free_actor(self, actor.identity())
+                .map_err(|detail| ActorWorldError::Effect {
+                    stage: "free_bottle",
+                    detail,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Kind `21` (`C_dog`, `0x310` B) construction.
+    pub fn construct_dog<B: ActorCollectionBackend + ?Sized>(
+        &mut self,
+        identity: u32,
+        base: BaseActorSeed,
+        backend: &mut B,
+    ) -> Result<ActorReferenceId, ActorCreationError> {
+        identity
+            .checked_add(DOG_NATIVE_SIZE - 1)
+            .ok_or(ActorCreationError {
+                actor: None,
+                source: ActorWorldError::InvalidBacking,
+            })?;
+        let actor = self.construct_base(identity, base, backend)?;
+        let i = self.index(actor).expect("constructed dog owner");
+        self.actors[i].dog = Some(DogActorState::new());
+        self.actors[i].state.vtable = ActorVtable::Dog;
+        self.actors[i].state.word_10 = ACTOR_DOG;
+        Ok(actor)
+    }
+    pub fn dog(&self, actor: ActorReferenceId) -> Result<&DogActorState, ActorWorldError> {
+        self.actors[self.index(actor)?]
+            .dog
+            .as_ref()
+            .ok_or(ActorWorldError::NotDog)
+    }
+    pub fn dog_mut(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<&mut DogActorState, ActorWorldError> {
+        let i = self.index(actor)?;
+        self.actors[i].dog.as_mut().ok_or(ActorWorldError::NotDog)
+    }
+    pub fn inspect_dog(&self, actor: ActorReferenceId) -> Option<&DogActorState> {
+        self.actors
+            .iter()
+            .find(|a| a.lifetime.reference() == actor)?
+            .dog
+            .as_ref()
+    }
+    pub fn load_dog_data(
+        &mut self,
+        actor: ActorReferenceId,
+        reader: &mut ActorDataReader<'_>,
+    ) -> Result<usize, ActorWorldError> {
+        let i = self.ready(actor)?;
+        if self.actors[i].dog.is_none() || self.actors[i].state.vtable != ActorVtable::Dog {
+            return Err(ActorWorldError::NotDog);
+        }
+        Ok(self.actors[i].dog.as_mut().unwrap().load_data(reader))
+    }
+    pub fn dog_game_init(
+        &mut self,
+        arena: &mut crate::model_loading::ModelArena,
+        scene: crate::scene_ownership::SceneKey,
+        actor: ActorReferenceId,
+    ) -> Result<(), String> {
+        self.dog(actor)
+            .map_err(|e| format!("C_dog::GameInit: {e:?}"))?;
+        self.base_game_init(arena, scene, actor)?;
+        let i = self.index(actor).unwrap();
+        let dir = self.actors[i].state.dir();
+        let frame_ref = self.actors[i].state.frame;
+        let mut notify_frame = None;
+        if let Some(frame_ref) = frame_ref {
+            let key = live_frame_key(arena, frame_ref)?;
+            debustize_frame(arena, Some(key))?;
+            notify_frame = crate::frame_lookup::find_child_frame(
+                arena,
+                key,
+                Some(b"notify"),
+                PUMPER_ENUMF_ALL,
+                crate::frame_lookup::MAX_LOOKUP_VISITS,
+            )
+            .ok()
+            .flatten();
+        }
+        self.actors[i]
+            .dog
+            .as_mut()
+            .unwrap()
+            .apply_game_init(dir, notify_frame);
+        Ok(())
+    }
+    pub fn dog_game_done(
+        &mut self,
+        arena: &mut crate::model_loading::ModelArena,
+        actor: ActorReferenceId,
+    ) -> Result<(), String> {
+        self.dog(actor)
+            .map_err(|e| format!("C_dog::GameDone: {e:?}"))?;
+        let i = self.index(actor).unwrap();
+        self.actors[i].dog.as_mut().unwrap().reset_for_game_done();
+        self.base_game_done(arena, actor)
+    }
+    pub fn release_dog<F: ActorFrameBackend + ?Sized, B: ActorDeallocationBackend + ?Sized>(
+        &mut self,
+        actor: ActorReferenceId,
+        frames: &mut F,
+        backend: &mut B,
+    ) -> Result<u16, ActorWorldError> {
+        let i = self.ready(actor)?;
+        if self.actors[i].dog.is_none() || self.actors[i].state.vtable != ActorVtable::Dog {
+            return Err(ActorWorldError::NotDog);
+        }
+        let count = self.actors[i].state.references.wrapping_sub(1);
+        self.actors[i].state.references = count;
+        if count == 0 {
+            self.delete_dog(actor, 1, frames, backend)?;
+        }
+        Ok(count)
+    }
+    pub fn destroy_dog<F: ActorFrameBackend + ?Sized>(
+        &mut self,
+        actor: ActorReferenceId,
+        backend: &mut F,
+    ) -> Result<(), ActorWorldError> {
+        let i = self.index(actor)?;
+        if !matches!(
+            self.actors[i].phase,
+            ActorPhase::Ready
+                | ActorPhase::LoadingInterrupted
+                | ActorPhase::InitializationInterrupted
+        ) {
+            return Err(ActorWorldError::Busy(actor));
+        }
+        if self.actors[i].dog.is_none() {
+            return Err(ActorWorldError::NotDog);
+        }
+        self.actors[i].phase = ActorPhase::Destroying;
+        self.actors[i].state.vtable = ActorVtable::Dog;
+        self.destroy_base_inner(actor, backend)
+    }
+    pub fn delete_dog<F: ActorFrameBackend + ?Sized, B: ActorDeallocationBackend + ?Sized>(
+        &mut self,
+        actor: ActorReferenceId,
+        argument: u32,
+        frames: &mut F,
+        backend: &mut B,
+    ) -> Result<(), ActorWorldError> {
+        self.destroy_dog(actor, frames)?;
+        if argument & 1 != 0 {
+            backend
+                .free_actor(self, actor.identity())
+                .map_err(|detail| ActorWorldError::Effect {
+                    stage: "free_dog",
+                    detail,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Kind `22` (`C_airplane`, `0x3f0` B) construction.
+    pub fn construct_airplane<B: ActorCollectionBackend + ?Sized>(
+        &mut self,
+        identity: u32,
+        base: BaseActorSeed,
+        backend: &mut B,
+    ) -> Result<ActorReferenceId, ActorCreationError> {
+        identity
+            .checked_add(AIRPLANE_NATIVE_SIZE - 1)
+            .ok_or(ActorCreationError {
+                actor: None,
+                source: ActorWorldError::InvalidBacking,
+            })?;
+        let actor = self.construct_base(identity, base, backend)?;
+        let i = self.index(actor).expect("constructed airplane owner");
+        self.actors[i].airplane = Some(AirplaneActorState::new());
+        self.actors[i].state.vtable = ActorVtable::Airplane;
+        self.actors[i].state.word_10 = ACTOR_AIRPLANE;
+        Ok(actor)
+    }
+    pub fn airplane(
+        &self,
+        actor: ActorReferenceId,
+    ) -> Result<&AirplaneActorState, ActorWorldError> {
+        self.actors[self.index(actor)?]
+            .airplane
+            .as_ref()
+            .ok_or(ActorWorldError::NotAirplane)
+    }
+    pub fn airplane_mut(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<&mut AirplaneActorState, ActorWorldError> {
+        let i = self.index(actor)?;
+        self.actors[i]
+            .airplane
+            .as_mut()
+            .ok_or(ActorWorldError::NotAirplane)
+    }
+    pub fn inspect_airplane(&self, actor: ActorReferenceId) -> Option<&AirplaneActorState> {
+        self.actors
+            .iter()
+            .find(|a| a.lifetime.reference() == actor)?
+            .airplane
+            .as_ref()
+    }
+    pub fn load_airplane_data(
+        &mut self,
+        actor: ActorReferenceId,
+        reader: &mut ActorDataReader<'_>,
+    ) -> Result<usize, ActorWorldError> {
+        let i = self.ready(actor)?;
+        if self.actors[i].airplane.is_none() || self.actors[i].state.vtable != ActorVtable::Airplane
+        {
+            return Err(ActorWorldError::NotAirplane);
+        }
+        Ok(self.actors[i].airplane.as_mut().unwrap().load_data(reader))
+    }
+    pub fn airplane_game_init(
+        &mut self,
+        arena: &mut crate::model_loading::ModelArena,
+        scene: crate::scene_ownership::SceneKey,
+        actor: ActorReferenceId,
+    ) -> Result<(), String> {
+        self.airplane(actor)
+            .map_err(|e| format!("C_airplane::GameInit: {e:?}"))?;
+        self.base_game_init(arena, scene, actor)?;
+        let i = self.index(actor).unwrap();
+        let frame_ref = self.actors[i].state.frame;
+        let mut vrt_frames = Vec::new();
+        let mut on_vrt_frames = Vec::new();
+        let mut propeller_axis = None;
+        let mut part_frames = [None; 4];
+        if let Some(frame_ref) = frame_ref {
+            let key = live_frame_key(arena, frame_ref)?;
+            for (slot, name) in [b"Dummy01", b"Dummy02", b"Dummy03", b"Dummy04"]
+                .iter()
+                .enumerate()
+            {
+                if let Ok(Some(part)) = crate::frame_lookup::find_child_frame(
+                    arena,
+                    key,
+                    Some(&name[..]),
+                    PUMPER_ENUMF_ALL,
+                    crate::frame_lookup::MAX_LOOKUP_VISITS,
+                ) {
+                    if arena
+                        .state(part)
+                        .is_ok_and(|st| st.kind == crate::frame_transform::FrameKind::Dummy)
+                    {
+                        part_frames[slot] = Some(part);
+                    }
+                }
+            }
+            for (vrt_name, on_vrt_name) in [
+                (&b"vrt1"[..], &b"on_vrt1"[..]),
+                (&b"vrt2"[..], &b"on_vrt2"[..]),
+                (&b"vrt3"[..], &b"on_vrt3"[..]),
+            ] {
+                if let Ok(Some(frm)) = crate::frame_lookup::find_child_frame(
+                    arena,
+                    key,
+                    Some(vrt_name),
+                    PUMPER_ENUMF_ALL,
+                    crate::frame_lookup::MAX_LOOKUP_VISITS,
+                ) {
+                    let was_on = arena.graph.frame_is_on(frm).unwrap_or(true);
+                    vrt_frames.push((frm, was_on));
+                    if let Ok(dir) = arena.frame_local_direction(frm) {
+                        propeller_axis = Some(dir);
+                    }
+                }
+                if let Ok(Some(frm)) = crate::frame_lookup::find_child_frame(
+                    arena,
+                    key,
+                    Some(on_vrt_name),
+                    PUMPER_ENUMF_ALL,
+                    crate::frame_lookup::MAX_LOOKUP_VISITS,
+                ) {
+                    let was_on = arena.graph.frame_is_on(frm).unwrap_or(true);
+                    on_vrt_frames.push((frm, was_on));
+                    if let Ok(dir) = arena.frame_local_direction(frm) {
+                        propeller_axis = Some(dir);
+                    }
+                }
+            }
+            for &(frm, _) in &vrt_frames {
+                arena
+                    .set_frame_on(frm, 1)
+                    .map_err(|e| format!("C_airplane::GameInit vrt SetOn(1): {e:?}"))?;
+            }
+            for &(frm, _) in &on_vrt_frames {
+                arena
+                    .set_frame_on(frm, 0)
+                    .map_err(|e| format!("C_airplane::GameInit on_vrt SetOn(0): {e:?}"))?;
+            }
+            debustize_frame(arena, Some(key))?;
+        }
+        self.actors[i].airplane.as_mut().unwrap().apply_game_init(
+            vrt_frames,
+            on_vrt_frames,
+            propeller_axis,
+            part_frames,
+        );
+        Ok(())
+    }
+    pub fn airplane_game_done(
+        &mut self,
+        arena: &mut crate::model_loading::ModelArena,
+        actor: ActorReferenceId,
+    ) -> Result<(), String> {
+        self.airplane(actor)
+            .map_err(|e| format!("C_airplane::GameDone: {e:?}"))?;
+        let i = self.index(actor).unwrap();
+        let (saved_vrt, saved_on_vrt) = {
+            let plane = self.actors[i].airplane.as_mut().unwrap();
+            let a = std::mem::take(&mut plane.saved_vrt_on);
+            let b = std::mem::take(&mut plane.saved_on_vrt_on);
+            plane.reset_for_game_done();
+            (a, b)
+        };
+        for (frm, was_on) in saved_vrt.into_iter().chain(saved_on_vrt) {
+            if arena.frame(frm).is_ok() {
+                arena
+                    .set_frame_on(frm, u32::from(was_on))
+                    .map_err(|e| format!("C_airplane::GameDone propeller SetOn: {e:?}"))?;
+            }
+        }
+        self.base_game_done(arena, actor)
+    }
+    pub fn release_airplane<F: ActorFrameBackend + ?Sized, B: ActorDeallocationBackend + ?Sized>(
+        &mut self,
+        actor: ActorReferenceId,
+        frames: &mut F,
+        backend: &mut B,
+    ) -> Result<u16, ActorWorldError> {
+        let i = self.ready(actor)?;
+        if self.actors[i].airplane.is_none() || self.actors[i].state.vtable != ActorVtable::Airplane
+        {
+            return Err(ActorWorldError::NotAirplane);
+        }
+        let count = self.actors[i].state.references.wrapping_sub(1);
+        self.actors[i].state.references = count;
+        if count == 0 {
+            self.delete_airplane(actor, 1, frames, backend)?;
+        }
+        Ok(count)
+    }
+    pub fn destroy_airplane<F: ActorFrameBackend + ?Sized>(
+        &mut self,
+        actor: ActorReferenceId,
+        backend: &mut F,
+    ) -> Result<(), ActorWorldError> {
+        let i = self.index(actor)?;
+        if !matches!(
+            self.actors[i].phase,
+            ActorPhase::Ready
+                | ActorPhase::LoadingInterrupted
+                | ActorPhase::InitializationInterrupted
+        ) {
+            return Err(ActorWorldError::Busy(actor));
+        }
+        if self.actors[i].airplane.is_none() {
+            return Err(ActorWorldError::NotAirplane);
+        }
+        self.actors[i].phase = ActorPhase::Destroying;
+        self.actors[i].state.vtable = ActorVtable::Airplane;
+        self.destroy_base_inner(actor, backend)
+    }
+    pub fn delete_airplane<F: ActorFrameBackend + ?Sized, B: ActorDeallocationBackend + ?Sized>(
+        &mut self,
+        actor: ActorReferenceId,
+        argument: u32,
+        frames: &mut F,
+        backend: &mut B,
+    ) -> Result<(), ActorWorldError> {
+        self.destroy_airplane(actor, frames)?;
+        if argument & 1 != 0 {
+            backend
+                .free_actor(self, actor.identity())
+                .map_err(|detail| ActorWorldError::Effect {
+                    stage: "free_airplane",
+                    detail,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Kind `23` (`C_seagull`, `0x244` B) construction.
+    pub fn construct_seagull<B: ActorCollectionBackend + ?Sized>(
+        &mut self,
+        identity: u32,
+        base: BaseActorSeed,
+        backend: &mut B,
+    ) -> Result<ActorReferenceId, ActorCreationError> {
+        identity
+            .checked_add(SEAGULL_NATIVE_SIZE - 1)
+            .ok_or(ActorCreationError {
+                actor: None,
+                source: ActorWorldError::InvalidBacking,
+            })?;
+        let actor = self.construct_base(identity, base, backend)?;
+        let i = self.index(actor).expect("constructed seagull owner");
+        self.actors[i].seagull = Some(SeagullActorState::new());
+        self.actors[i].state.vtable = ActorVtable::Seagull;
+        self.actors[i].state.word_10 = ACTOR_SEAGULL;
+        Ok(actor)
+    }
+    pub fn seagull(&self, actor: ActorReferenceId) -> Result<&SeagullActorState, ActorWorldError> {
+        self.actors[self.index(actor)?]
+            .seagull
+            .as_ref()
+            .ok_or(ActorWorldError::NotSeagull)
+    }
+    pub fn seagull_mut(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<&mut SeagullActorState, ActorWorldError> {
+        let i = self.index(actor)?;
+        self.actors[i]
+            .seagull
+            .as_mut()
+            .ok_or(ActorWorldError::NotSeagull)
+    }
+    pub fn inspect_seagull(&self, actor: ActorReferenceId) -> Option<&SeagullActorState> {
+        self.actors
+            .iter()
+            .find(|a| a.lifetime.reference() == actor)?
+            .seagull
+            .as_ref()
+    }
+    pub fn load_seagull_data(&mut self, actor: ActorReferenceId) -> Result<usize, ActorWorldError> {
+        let i = self.ready(actor)?;
+        if self.actors[i].seagull.is_none() || self.actors[i].state.vtable != ActorVtable::Seagull {
+            return Err(ActorWorldError::NotSeagull);
+        }
+        let mut empty = ActorDataReader::new(&[]);
+        Ok(self.actors[i]
+            .seagull
+            .as_mut()
+            .unwrap()
+            .load_data(&mut empty))
+    }
+    pub fn seagull_game_init(
+        &mut self,
+        arena: &mut crate::model_loading::ModelArena,
+        scene: crate::scene_ownership::SceneKey,
+        actor: ActorReferenceId,
+    ) -> Result<(), String> {
+        self.seagull(actor)
+            .map_err(|e| format!("C_seagull::GameInit: {e:?}"))?;
+        self.base_game_init(arena, scene, actor)?;
+        let i = self.index(actor).unwrap();
+        self.actors[i].state.set_not_saved(true);
+        self.actors[i].seagull.as_mut().unwrap().apply_game_init();
+        Ok(())
+    }
+    pub fn seagull_game_done(
+        &mut self,
+        arena: &mut crate::model_loading::ModelArena,
+        actor: ActorReferenceId,
+    ) -> Result<(), String> {
+        self.seagull(actor)
+            .map_err(|e| format!("C_seagull::GameDone: {e:?}"))?;
+        let i = self.index(actor).unwrap();
+        self.actors[i]
+            .seagull
+            .as_mut()
+            .unwrap()
+            .reset_for_game_done();
+        self.base_game_done(arena, actor)
+    }
+    pub fn release_seagull<F: ActorFrameBackend + ?Sized, B: ActorDeallocationBackend + ?Sized>(
+        &mut self,
+        actor: ActorReferenceId,
+        frames: &mut F,
+        backend: &mut B,
+    ) -> Result<u16, ActorWorldError> {
+        let i = self.ready(actor)?;
+        if self.actors[i].seagull.is_none() || self.actors[i].state.vtable != ActorVtable::Seagull {
+            return Err(ActorWorldError::NotSeagull);
+        }
+        let count = self.actors[i].state.references.wrapping_sub(1);
+        self.actors[i].state.references = count;
+        if count == 0 {
+            self.delete_seagull(actor, 1, frames, backend)?;
+        }
+        Ok(count)
+    }
+    pub fn destroy_seagull<F: ActorFrameBackend + ?Sized>(
+        &mut self,
+        actor: ActorReferenceId,
+        backend: &mut F,
+    ) -> Result<(), ActorWorldError> {
+        let i = self.index(actor)?;
+        if !matches!(
+            self.actors[i].phase,
+            ActorPhase::Ready
+                | ActorPhase::LoadingInterrupted
+                | ActorPhase::InitializationInterrupted
+        ) {
+            return Err(ActorWorldError::Busy(actor));
+        }
+        if self.actors[i].seagull.is_none() {
+            return Err(ActorWorldError::NotSeagull);
+        }
+        self.actors[i].phase = ActorPhase::Destroying;
+        self.actors[i].state.vtable = ActorVtable::Seagull;
+        self.destroy_base_inner(actor, backend)
+    }
+    pub fn delete_seagull<F: ActorFrameBackend + ?Sized, B: ActorDeallocationBackend + ?Sized>(
+        &mut self,
+        actor: ActorReferenceId,
+        argument: u32,
+        frames: &mut F,
+        backend: &mut B,
+    ) -> Result<(), ActorWorldError> {
+        self.destroy_seagull(actor, frames)?;
+        if argument & 1 != 0 {
+            backend
+                .free_actor(self, actor.identity())
+                .map_err(|detail| ActorWorldError::Effect {
+                    stage: "free_seagull",
+                    detail,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Kind `24` (`C_turnout`, `0x1a0` B) construction.
+    pub fn construct_turnout<B: ActorCollectionBackend + ?Sized>(
+        &mut self,
+        identity: u32,
+        base: BaseActorSeed,
+        backend: &mut B,
+    ) -> Result<ActorReferenceId, ActorCreationError> {
+        identity
+            .checked_add(TURNOUT_NATIVE_SIZE - 1)
+            .ok_or(ActorCreationError {
+                actor: None,
+                source: ActorWorldError::InvalidBacking,
+            })?;
+        let actor = self.construct_base(identity, base, backend)?;
+        let i = self.index(actor).expect("constructed turnout owner");
+        self.actors[i].turnout = Some(TurnoutActorState::new());
+        self.actors[i].state.vtable = ActorVtable::Turnout;
+        self.actors[i].state.word_10 = ACTOR_TURNOUT;
+        Ok(actor)
+    }
+    pub fn turnout(&self, actor: ActorReferenceId) -> Result<&TurnoutActorState, ActorWorldError> {
+        self.actors[self.index(actor)?]
+            .turnout
+            .as_ref()
+            .ok_or(ActorWorldError::NotTurnout)
+    }
+    pub fn turnout_mut(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<&mut TurnoutActorState, ActorWorldError> {
+        let i = self.index(actor)?;
+        self.actors[i]
+            .turnout
+            .as_mut()
+            .ok_or(ActorWorldError::NotTurnout)
+    }
+    pub fn inspect_turnout(&self, actor: ActorReferenceId) -> Option<&TurnoutActorState> {
+        self.actors
+            .iter()
+            .find(|a| a.lifetime.reference() == actor)?
+            .turnout
+            .as_ref()
+    }
+    pub fn load_turnout_data(
+        &mut self,
+        actor: ActorReferenceId,
+        reader: &mut ActorDataReader<'_>,
+    ) -> Result<usize, ActorWorldError> {
+        let i = self.ready(actor)?;
+        if self.actors[i].turnout.is_none() || self.actors[i].state.vtable != ActorVtable::Turnout {
+            return Err(ActorWorldError::NotTurnout);
+        }
+        Ok(self.actors[i].turnout.as_mut().unwrap().load_data(reader))
+    }
+    pub fn turnout_game_init(
+        &mut self,
+        arena: &mut crate::model_loading::ModelArena,
+        scene: crate::scene_ownership::SceneKey,
+        actor: ActorReferenceId,
+    ) -> Result<(), String> {
+        self.turnout(actor)
+            .map_err(|e| format!("C_turnout::GameInit: {e:?}"))?;
+        self.base_game_init(arena, scene, actor)?;
+        let i = self.index(actor).unwrap();
+        let (rail1_name, rail2_name, switched) = {
+            let t = self.actors[i].turnout.as_ref().unwrap();
+            (
+                t.rail1_name_bytes().to_vec(),
+                t.rail2_name_bytes().to_vec(),
+                t.switched,
+            )
+        };
+        let resolve_rail = |name: &[u8]| -> Option<(crate::frame_transform::FrameKey, bool)> {
+            if name.is_empty() {
+                return None;
+            }
+            let key = arena
+                .scene_find_frame(
+                    scene,
+                    Some(name),
+                    PUMPER_ENUMF_ALL,
+                    crate::frame_lookup::MAX_LOOKUP_VISITS,
+                )
+                .ok()
+                .flatten()?;
+            let was_on = arena.graph.frame_is_on(key).unwrap_or(true);
+            Some((key, was_on))
+        };
+        let rail1 = resolve_rail(&rail1_name);
+        let rail2 = resolve_rail(&rail2_name);
+        let angle = {
+            let t = self.actors[i].turnout.as_mut().unwrap();
+            t.apply_game_init(rail1, rail2);
+            t.angle
+        };
+        if let Some(frame_ref) = self.actors[i].state.frame {
+            let key = live_frame_key(arena, frame_ref)?;
+            let dir = arena
+                .frame_local_direction(key)
+                .unwrap_or_else(|_| self.actors[i].state.dir());
+            self.actors[i].state.set_dir(dir);
+            if angle.is_finite()
+                && dir.iter().all(|v| v.is_finite())
+                && (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]) > 1e-8
+            {
+                let _ = arena.set_frame_direction(key, dir, angle);
+            }
+            arena
+                .update_frame(key)
+                .map_err(|e| format!("C_turnout::GameInit Update: {e:?}"))?;
+        }
+        if !switched {
+            if let Some((r2, _)) = rail2 {
+                arena
+                    .set_frame_on(r2, 0)
+                    .map_err(|e| format!("C_turnout::GameInit rail2 SetOn(0): {e:?}"))?;
+            }
+            if let Some((r1, _)) = rail1 {
+                arena
+                    .set_frame_on(r1, 1)
+                    .map_err(|e| format!("C_turnout::GameInit rail1 SetOn(1): {e:?}"))?;
+            }
+        } else {
+            if let Some((r1, _)) = rail1 {
+                arena
+                    .set_frame_on(r1, 0)
+                    .map_err(|e| format!("C_turnout::GameInit rail1 SetOn(0): {e:?}"))?;
+            }
+            if let Some((r2, _)) = rail2 {
+                arena
+                    .set_frame_on(r2, 1)
+                    .map_err(|e| format!("C_turnout::GameInit rail2 SetOn(1): {e:?}"))?;
+            }
+        }
+        Ok(())
+    }
+    pub fn turnout_game_done(
+        &mut self,
+        arena: &mut crate::model_loading::ModelArena,
+        actor: ActorReferenceId,
+    ) -> Result<(), String> {
+        self.turnout(actor)
+            .map_err(|e| format!("C_turnout::GameDone: {e:?}"))?;
+        let i = self.index(actor).unwrap();
+        let (r1, r2) = {
+            let t = self.actors[i].turnout.as_mut().unwrap();
+            let a = t.rail1_frame.zip(t.saved_rail1_on);
+            let b = t.rail2_frame.zip(t.saved_rail2_on);
+            t.reset_for_game_done();
+            (a, b)
+        };
+        for (frm, was_on) in r1.into_iter().chain(r2) {
+            if arena.frame(frm).is_ok() {
+                arena
+                    .set_frame_on(frm, u32::from(was_on))
+                    .map_err(|e| format!("C_turnout::GameDone rail SetOn: {e:?}"))?;
+            }
+        }
+        self.base_game_done(arena, actor)
+    }
+    pub fn release_turnout<F: ActorFrameBackend + ?Sized, B: ActorDeallocationBackend + ?Sized>(
+        &mut self,
+        actor: ActorReferenceId,
+        frames: &mut F,
+        backend: &mut B,
+    ) -> Result<u16, ActorWorldError> {
+        let i = self.ready(actor)?;
+        if self.actors[i].turnout.is_none() || self.actors[i].state.vtable != ActorVtable::Turnout {
+            return Err(ActorWorldError::NotTurnout);
+        }
+        let count = self.actors[i].state.references.wrapping_sub(1);
+        self.actors[i].state.references = count;
+        if count == 0 {
+            self.delete_turnout(actor, 1, frames, backend)?;
+        }
+        Ok(count)
+    }
+    pub fn destroy_turnout<F: ActorFrameBackend + ?Sized>(
+        &mut self,
+        actor: ActorReferenceId,
+        backend: &mut F,
+    ) -> Result<(), ActorWorldError> {
+        let i = self.index(actor)?;
+        if !matches!(
+            self.actors[i].phase,
+            ActorPhase::Ready
+                | ActorPhase::LoadingInterrupted
+                | ActorPhase::InitializationInterrupted
+        ) {
+            return Err(ActorWorldError::Busy(actor));
+        }
+        if self.actors[i].turnout.is_none() {
+            return Err(ActorWorldError::NotTurnout);
+        }
+        self.actors[i].phase = ActorPhase::Destroying;
+        self.actors[i].state.vtable = ActorVtable::Turnout;
+        self.destroy_base_inner(actor, backend)
+    }
+    pub fn delete_turnout<F: ActorFrameBackend + ?Sized, B: ActorDeallocationBackend + ?Sized>(
+        &mut self,
+        actor: ActorReferenceId,
+        argument: u32,
+        frames: &mut F,
+        backend: &mut B,
+    ) -> Result<(), ActorWorldError> {
+        self.destroy_turnout(actor, frames)?;
+        if argument & 1 != 0 {
+            backend
+                .free_actor(self, actor.identity())
+                .map_err(|detail| ActorWorldError::Effect {
+                    stage: "free_turnout",
+                    detail,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Kind `29` (`C_scatter`, `0xa0` B) construction.
+    pub fn construct_scatter<B: ActorCollectionBackend + ?Sized>(
+        &mut self,
+        identity: u32,
+        base: BaseActorSeed,
+        backend: &mut B,
+    ) -> Result<ActorReferenceId, ActorCreationError> {
+        identity
+            .checked_add(SCATTER_NATIVE_SIZE - 1)
+            .ok_or(ActorCreationError {
+                actor: None,
+                source: ActorWorldError::InvalidBacking,
+            })?;
+        let actor = self.construct_base(identity, base, backend)?;
+        let i = self.index(actor).expect("constructed scatter owner");
+        self.actors[i].scatter = Some(ScatterActorState::new());
+        self.actors[i].state.vtable = ActorVtable::Scatter;
+        self.actors[i].state.word_10 = ACTOR_SCATTER;
+        Ok(actor)
+    }
+    pub fn scatter(&self, actor: ActorReferenceId) -> Result<&ScatterActorState, ActorWorldError> {
+        self.actors[self.index(actor)?]
+            .scatter
+            .as_ref()
+            .ok_or(ActorWorldError::NotScatter)
+    }
+    pub fn scatter_mut(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<&mut ScatterActorState, ActorWorldError> {
+        let i = self.index(actor)?;
+        self.actors[i]
+            .scatter
+            .as_mut()
+            .ok_or(ActorWorldError::NotScatter)
+    }
+    pub fn inspect_scatter(&self, actor: ActorReferenceId) -> Option<&ScatterActorState> {
+        self.actors
+            .iter()
+            .find(|a| a.lifetime.reference() == actor)?
+            .scatter
+            .as_ref()
+    }
+    pub fn load_scatter_data(
+        &mut self,
+        actor: ActorReferenceId,
+        reader: &mut ActorDataReader<'_>,
+    ) -> Result<usize, ActorWorldError> {
+        let i = self.ready(actor)?;
+        if self.actors[i].scatter.is_none() || self.actors[i].state.vtable != ActorVtable::Scatter {
+            return Err(ActorWorldError::NotScatter);
+        }
+        Ok(self.actors[i].scatter.as_mut().unwrap().load_data(reader))
+    }
+    pub fn scatter_game_init(
+        &mut self,
+        arena: &mut crate::model_loading::ModelArena,
+        scene: crate::scene_ownership::SceneKey,
+        actor: ActorReferenceId,
+    ) -> Result<(), String> {
+        self.scatter(actor)
+            .map_err(|e| format!("C_scatter::GameInit: {e:?}"))?;
+        self.base_game_init(arena, scene, actor)?;
+        let i = self.index(actor).unwrap();
+        self.actors[i].state.set_not_saved(true);
+        self.actors[i].scatter.as_mut().unwrap().apply_game_init();
+        Ok(())
+    }
+    pub fn scatter_game_done(
+        &mut self,
+        arena: &mut crate::model_loading::ModelArena,
+        actor: ActorReferenceId,
+    ) -> Result<(), String> {
+        self.scatter(actor)
+            .map_err(|e| format!("C_scatter::GameDone: {e:?}"))?;
+        let i = self.index(actor).unwrap();
+        self.actors[i]
+            .scatter
+            .as_mut()
+            .unwrap()
+            .reset_for_game_done();
+        self.base_game_done(arena, actor)
+    }
+    pub fn release_scatter<F: ActorFrameBackend + ?Sized, B: ActorDeallocationBackend + ?Sized>(
+        &mut self,
+        actor: ActorReferenceId,
+        frames: &mut F,
+        backend: &mut B,
+    ) -> Result<u16, ActorWorldError> {
+        let i = self.ready(actor)?;
+        if self.actors[i].scatter.is_none() || self.actors[i].state.vtable != ActorVtable::Scatter {
+            return Err(ActorWorldError::NotScatter);
+        }
+        let count = self.actors[i].state.references.wrapping_sub(1);
+        self.actors[i].state.references = count;
+        if count == 0 {
+            self.delete_scatter(actor, 1, frames, backend)?;
+        }
+        Ok(count)
+    }
+    pub fn destroy_scatter<F: ActorFrameBackend + ?Sized>(
+        &mut self,
+        actor: ActorReferenceId,
+        backend: &mut F,
+    ) -> Result<(), ActorWorldError> {
+        let i = self.index(actor)?;
+        if !matches!(
+            self.actors[i].phase,
+            ActorPhase::Ready
+                | ActorPhase::LoadingInterrupted
+                | ActorPhase::InitializationInterrupted
+        ) {
+            return Err(ActorWorldError::Busy(actor));
+        }
+        if self.actors[i].scatter.is_none() {
+            return Err(ActorWorldError::NotScatter);
+        }
+        self.actors[i].phase = ActorPhase::Destroying;
+        self.actors[i].state.vtable = ActorVtable::Scatter;
+        self.destroy_base_inner(actor, backend)
+    }
+    pub fn delete_scatter<F: ActorFrameBackend + ?Sized, B: ActorDeallocationBackend + ?Sized>(
+        &mut self,
+        actor: ActorReferenceId,
+        argument: u32,
+        frames: &mut F,
+        backend: &mut B,
+    ) -> Result<(), ActorWorldError> {
+        self.destroy_scatter(actor, frames)?;
+        if argument & 1 != 0 {
+            backend
+                .free_actor(self, actor.identity())
+                .map_err(|detail| ActorWorldError::Effect {
+                    stage: "free_scatter",
+                    detail,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Kind `30` (`C_wagon`, `0x1a8` B) construction.
+    pub fn construct_wagon<B: ActorCollectionBackend + ?Sized>(
+        &mut self,
+        identity: u32,
+        base: BaseActorSeed,
+        backend: &mut B,
+    ) -> Result<ActorReferenceId, ActorCreationError> {
+        identity
+            .checked_add(WAGON_NATIVE_SIZE - 1)
+            .ok_or(ActorCreationError {
+                actor: None,
+                source: ActorWorldError::InvalidBacking,
+            })?;
+        let actor = self.construct_base(identity, base, backend)?;
+        let i = self.index(actor).expect("constructed wagon owner");
+        self.actors[i].wagon = Some(WagonActorState::new());
+        self.actors[i].state.vtable = ActorVtable::Wagon;
+        self.actors[i].state.word_10 = ACTOR_WAGON;
+        Ok(actor)
+    }
+    pub fn wagon(&self, actor: ActorReferenceId) -> Result<&WagonActorState, ActorWorldError> {
+        self.actors[self.index(actor)?]
+            .wagon
+            .as_ref()
+            .ok_or(ActorWorldError::NotWagon)
+    }
+    pub fn wagon_mut(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<&mut WagonActorState, ActorWorldError> {
+        let i = self.index(actor)?;
+        self.actors[i]
+            .wagon
+            .as_mut()
+            .ok_or(ActorWorldError::NotWagon)
+    }
+    pub fn inspect_wagon(&self, actor: ActorReferenceId) -> Option<&WagonActorState> {
+        self.actors
+            .iter()
+            .find(|a| a.lifetime.reference() == actor)?
+            .wagon
+            .as_ref()
+    }
+    pub fn load_wagon_data(&mut self, actor: ActorReferenceId) -> Result<usize, ActorWorldError> {
+        let i = self.ready(actor)?;
+        if self.actors[i].wagon.is_none() || self.actors[i].state.vtable != ActorVtable::Wagon {
+            return Err(ActorWorldError::NotWagon);
+        }
+        let mut empty = ActorDataReader::new(&[]);
+        Ok(self.actors[i].wagon.as_mut().unwrap().load_data(&mut empty))
+    }
+    pub fn wagon_game_init(
+        &mut self,
+        arena: &mut crate::model_loading::ModelArena,
+        scene: crate::scene_ownership::SceneKey,
+        actor: ActorReferenceId,
+    ) -> Result<(), String> {
+        self.wagon(actor)
+            .map_err(|e| format!("C_wagon::GameInit: {e:?}"))?;
+        self.base_game_init(arena, scene, actor)?;
+        let i = self.index(actor).unwrap();
+        let pos = self.actors[i].state.pos();
+        let dir = self.actors[i].state.dir();
+        let frame_ref = self.actors[i].state.frame;
+        let mut wheel_frames = Vec::new();
+        let mut inv_wheel_radius = 1.0f32;
+        if let Some(frame_ref) = frame_ref {
+            let key = live_frame_key(arena, frame_ref)?;
+            debustize_frame(arena, Some(key))?;
+            // Exact native `S_hlp::cbEnumFrame` DFS walk (`GAME 0x4f5b30`):
+            // collect frames whose leaf name after last `.` starts with `"kolo"` (case-insensitive).
+            let mut stack = vec![key];
+            let mut visited = 0usize;
+            while let Some(node) = stack.pop() {
+                if visited >= crate::frame_lookup::MAX_LOOKUP_VISITS {
+                    break;
+                }
+                visited += 1;
+                if let Ok(name) = arena.frame_name_or_empty(node) {
+                    if WagonActorState::is_wheel_frame_name(name) {
+                        wheel_frames.push(node);
+                    }
+                }
+                if let Ok(links) = arena.links(node) {
+                    for child_idx in 0..links.child_count {
+                        if let Ok(Some(child)) = arena.child_at(node, child_idx as i32) {
+                            stack.push(child);
+                        }
+                    }
+                }
+            }
+            if let Some(&first_wheel) = wheel_frames.first() {
+                if let Ok(bv) = arena.hr_bound_volume_w(first_wheel) {
+                    let half_h = (bv.bbox[1][1] - bv.bbox[0][1]) * 0.5;
+                    if half_h.is_finite() && half_h > 1e-6 {
+                        inv_wheel_radius = 1.0 / half_h;
+                    }
+                }
+            }
+        }
+        self.actors[i].wagon.as_mut().unwrap().apply_game_init(
+            pos,
+            dir,
+            wheel_frames,
+            inv_wheel_radius,
+        );
+        Ok(())
+    }
+    pub fn wagon_game_done(
+        &mut self,
+        arena: &mut crate::model_loading::ModelArena,
+        actor: ActorReferenceId,
+    ) -> Result<(), String> {
+        self.wagon(actor)
+            .map_err(|e| format!("C_wagon::GameDone: {e:?}"))?;
+        let i = self.index(actor).unwrap();
+        self.actors[i].wagon.as_mut().unwrap().reset_for_game_done();
+        self.base_game_done(arena, actor)
+    }
+    pub fn release_wagon<F: ActorFrameBackend + ?Sized, B: ActorDeallocationBackend + ?Sized>(
+        &mut self,
+        actor: ActorReferenceId,
+        frames: &mut F,
+        backend: &mut B,
+    ) -> Result<u16, ActorWorldError> {
+        let i = self.ready(actor)?;
+        if self.actors[i].wagon.is_none() || self.actors[i].state.vtable != ActorVtable::Wagon {
+            return Err(ActorWorldError::NotWagon);
+        }
+        let count = self.actors[i].state.references.wrapping_sub(1);
+        self.actors[i].state.references = count;
+        if count == 0 {
+            self.delete_wagon(actor, 1, frames, backend)?;
+        }
+        Ok(count)
+    }
+    pub fn destroy_wagon<F: ActorFrameBackend + ?Sized>(
+        &mut self,
+        actor: ActorReferenceId,
+        backend: &mut F,
+    ) -> Result<(), ActorWorldError> {
+        let i = self.index(actor)?;
+        if !matches!(
+            self.actors[i].phase,
+            ActorPhase::Ready
+                | ActorPhase::LoadingInterrupted
+                | ActorPhase::InitializationInterrupted
+        ) {
+            return Err(ActorWorldError::Busy(actor));
+        }
+        if self.actors[i].wagon.is_none() {
+            return Err(ActorWorldError::NotWagon);
+        }
+        self.actors[i].phase = ActorPhase::Destroying;
+        self.actors[i].state.vtable = ActorVtable::Wagon;
+        self.destroy_base_inner(actor, backend)
+    }
+    pub fn delete_wagon<F: ActorFrameBackend + ?Sized, B: ActorDeallocationBackend + ?Sized>(
+        &mut self,
+        actor: ActorReferenceId,
+        argument: u32,
+        frames: &mut F,
+        backend: &mut B,
+    ) -> Result<(), ActorWorldError> {
+        self.destroy_wagon(actor, frames)?;
+        if argument & 1 != 0 {
+            backend
+                .free_actor(self, actor.identity())
+                .map_err(|detail| ActorWorldError::Effect {
+                    stage: "free_wagon",
+                    detail,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Kind `31` (`C_irenka`, `0x10c` B) construction.
+    pub fn construct_irenka<B: ActorCollectionBackend + ?Sized>(
+        &mut self,
+        identity: u32,
+        base: BaseActorSeed,
+        backend: &mut B,
+    ) -> Result<ActorReferenceId, ActorCreationError> {
+        identity
+            .checked_add(IRENKA_NATIVE_SIZE - 1)
+            .ok_or(ActorCreationError {
+                actor: None,
+                source: ActorWorldError::InvalidBacking,
+            })?;
+        let actor = self.construct_base(identity, base, backend)?;
+        let i = self.index(actor).expect("constructed irenka owner");
+        self.actors[i].irenka = Some(IrenkaActorState::new());
+        self.actors[i].state.vtable = ActorVtable::Irenka;
+        self.actors[i].state.word_10 = ACTOR_IRENKA;
+        Ok(actor)
+    }
+    pub fn irenka(&self, actor: ActorReferenceId) -> Result<&IrenkaActorState, ActorWorldError> {
+        self.actors[self.index(actor)?]
+            .irenka
+            .as_ref()
+            .ok_or(ActorWorldError::NotIrenka)
+    }
+    pub fn irenka_mut(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<&mut IrenkaActorState, ActorWorldError> {
+        let i = self.index(actor)?;
+        self.actors[i]
+            .irenka
+            .as_mut()
+            .ok_or(ActorWorldError::NotIrenka)
+    }
+    pub fn inspect_irenka(&self, actor: ActorReferenceId) -> Option<&IrenkaActorState> {
+        self.actors
+            .iter()
+            .find(|a| a.lifetime.reference() == actor)?
+            .irenka
+            .as_ref()
+    }
+    pub fn load_irenka_data(&mut self, actor: ActorReferenceId) -> Result<usize, ActorWorldError> {
+        let i = self.ready(actor)?;
+        if self.actors[i].irenka.is_none() || self.actors[i].state.vtable != ActorVtable::Irenka {
+            return Err(ActorWorldError::NotIrenka);
+        }
+        let mut empty = ActorDataReader::new(&[]);
+        Ok(self.actors[i]
+            .irenka
+            .as_mut()
+            .unwrap()
+            .load_data(&mut empty))
+    }
+    pub fn irenka_game_init(
+        &mut self,
+        arena: &mut crate::model_loading::ModelArena,
+        scene: crate::scene_ownership::SceneKey,
+        actor: ActorReferenceId,
+    ) -> Result<(), String> {
+        self.irenka(actor)
+            .map_err(|e| format!("C_irenka::GameInit: {e:?}"))?;
+        self.base_game_init(arena, scene, actor)?;
+        let i = self.index(actor).unwrap();
+        let frame_ref = self.actors[i].state.frame;
+        if let Some(frame_ref) = frame_ref {
+            let key = live_frame_key(arena, frame_ref)?;
+            let bv = arena
+                .hr_bound_volume(key)
+                .unwrap_or(crate::mesh_bounds::MeshBoundVolume {
+                    bbox: [[-0.05, 0.0, -1.0], [0.05, 1.0, 1.0]],
+                    center: [0.0; 3],
+                    radius: 1.0,
+                });
+            let world_mat = arena
+                .world_matrix(key)
+                .unwrap_or_else(|_| crate::native_transform::SMatrix::identity());
+            let world_scale = arena
+                .graph
+                .frame_world_scale(key)
+                .unwrap_or([1.0, 1.0, 1.0]);
+            self.actors[i].irenka.as_mut().unwrap().apply_game_init(
+                bv.bbox,
+                bv.center,
+                world_mat,
+                world_scale,
+            );
+        } else {
+            self.actors[i].irenka.as_mut().unwrap().apply_game_init(
+                [[-0.05, 0.0, -1.0], [0.05, 1.0, 1.0]],
+                [0.0; 3],
+                crate::native_transform::SMatrix::identity(),
+                [1.0, 1.0, 1.0],
+            );
+        }
+        self.actors[i].state.set_not_saved(true);
+        Ok(())
+    }
+    pub fn irenka_game_done(
+        &mut self,
+        arena: &mut crate::model_loading::ModelArena,
+        actor: ActorReferenceId,
+    ) -> Result<(), String> {
+        self.irenka(actor)
+            .map_err(|e| format!("C_irenka::GameDone: {e:?}"))?;
+        let i = self.index(actor).unwrap();
+        self.actors[i]
+            .irenka
+            .as_mut()
+            .unwrap()
+            .reset_for_game_done();
+        self.base_game_done(arena, actor)
+    }
+    pub fn release_irenka<F: ActorFrameBackend + ?Sized, B: ActorDeallocationBackend + ?Sized>(
+        &mut self,
+        actor: ActorReferenceId,
+        frames: &mut F,
+        backend: &mut B,
+    ) -> Result<u16, ActorWorldError> {
+        let i = self.ready(actor)?;
+        if self.actors[i].irenka.is_none() || self.actors[i].state.vtable != ActorVtable::Irenka {
+            return Err(ActorWorldError::NotIrenka);
+        }
+        let count = self.actors[i].state.references.wrapping_sub(1);
+        self.actors[i].state.references = count;
+        if count == 0 {
+            self.delete_irenka(actor, 1, frames, backend)?;
+        }
+        Ok(count)
+    }
+    pub fn destroy_irenka<F: ActorFrameBackend + ?Sized>(
+        &mut self,
+        actor: ActorReferenceId,
+        backend: &mut F,
+    ) -> Result<(), ActorWorldError> {
+        let i = self.index(actor)?;
+        if !matches!(
+            self.actors[i].phase,
+            ActorPhase::Ready
+                | ActorPhase::LoadingInterrupted
+                | ActorPhase::InitializationInterrupted
+        ) {
+            return Err(ActorWorldError::Busy(actor));
+        }
+        if self.actors[i].irenka.is_none() {
+            return Err(ActorWorldError::NotIrenka);
+        }
+        self.actors[i].phase = ActorPhase::Destroying;
+        self.actors[i].state.vtable = ActorVtable::Irenka;
+        self.destroy_base_inner(actor, backend)
+    }
+    pub fn delete_irenka<F: ActorFrameBackend + ?Sized, B: ActorDeallocationBackend + ?Sized>(
+        &mut self,
+        actor: ActorReferenceId,
+        argument: u32,
+        frames: &mut F,
+        backend: &mut B,
+    ) -> Result<(), ActorWorldError> {
+        self.destroy_irenka(actor, frames)?;
+        if argument & 1 != 0 {
+            backend
+                .free_actor(self, actor.identity())
+                .map_err(|detail| ActorWorldError::Effect {
+                    stage: "free_irenka",
+                    detail,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Unified `GameDone` dispatcher for the 9 newly-graduated scene actor classes
+    /// (`DynObject`, `Bottle`, `Dog`, `Airplane`, `Seagull`, `Turnout`, `Scatter`,
+    /// `Wagon`, `Irenka`). Returns `Ok(true)` if dispatched, `Ok(false)` otherwise.
+    pub fn derived_scene_actor_game_done(
+        &mut self,
+        arena: &mut crate::model_loading::ModelArena,
+        actor: ActorReferenceId,
+    ) -> Result<bool, String> {
+        let vtable = self
+            .state(actor)
+            .map_err(|e| format!("derived_scene_actor_game_done: {e:?}"))?
+            .vtable;
+        match vtable {
+            ActorVtable::DynObject => self.dyn_object_game_done(arena, actor).map(|()| true),
+            ActorVtable::Bottle => self.bottle_game_done(arena, actor).map(|()| true),
+            ActorVtable::Dog => self.dog_game_done(arena, actor).map(|()| true),
+            ActorVtable::Airplane => self.airplane_game_done(arena, actor).map(|()| true),
+            ActorVtable::Seagull => self.seagull_game_done(arena, actor).map(|()| true),
+            ActorVtable::Turnout => self.turnout_game_done(arena, actor).map(|()| true),
+            ActorVtable::Scatter => self.scatter_game_done(arena, actor).map(|()| true),
+            ActorVtable::Wagon => self.wagon_game_done(arena, actor).map(|()| true),
+            ActorVtable::Irenka => self.irenka_game_done(arena, actor).map(|()| true),
+            _ => Ok(false),
+        }
+    }
+
+    /// Kind `32` (`C_public_physics`, `0x38c` B) scene-factory construction,
+    /// reusing the existing `ActorVtable::PublicPhysics` + `OwnedActor.public_physics`.
+    pub fn construct_public_physics<B: ActorCollectionBackend + ?Sized>(
+        &mut self,
+        identity: u32,
+        base: BaseActorSeed,
+        backend: &mut B,
+    ) -> Result<ActorReferenceId, ActorCreationError> {
+        identity
+            .checked_add(PUBLIC_PHYSICS_NATIVE_SIZE - 1)
+            .ok_or(ActorCreationError {
+                actor: None,
+                source: ActorWorldError::InvalidBacking,
+            })?;
+        struct SizedCollection<'a, B: ActorCollectionBackend + ?Sized>(&'a mut B);
+        impl<B: ActorCollectionBackend + ?Sized> ActorCollectionBackend for SizedCollection<'_, B> {
+            fn allocate_collection(
+                &mut self,
+                world: &ActorWorld,
+                source: ActorSource,
+                bytes: u32,
+            ) -> Result<ActorStorageId, String> {
+                self.0.allocate_collection(world, source, bytes)
+            }
+            fn free_collection(
+                &mut self,
+                world: &ActorWorld,
+                source: ActorSource,
+                old: Option<ActorStorageId>,
+            ) -> Result<(), String> {
+                self.0.free_collection(world, source, old)
+            }
+        }
+        let mut adapter = SizedCollection(backend);
+        self.construct_temporary_box(identity, base, TemporaryBoxKind::Public, &mut adapter)
+    }
+    pub fn public_physics_mut(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<&mut crate::ph_thing_state::PhThingState, ActorWorldError> {
+        let i = self.index(actor)?;
+        if self.actors[i].state.vtable != ActorVtable::PublicPhysics {
+            return Err(ActorWorldError::NotPublicPhysics);
+        }
+        self.actors[i]
+            .physical_thing_mut()
+            .ok_or(ActorWorldError::NotPublicPhysics)
+    }
+    pub fn load_public_physics_data(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<usize, ActorWorldError> {
+        let i = self.ready(actor)?;
+        if self.actors[i].public_physics.is_none()
+            || self.actors[i].state.vtable != ActorVtable::PublicPhysics
+        {
+            return Err(ActorWorldError::NotPublicPhysics);
+        }
+        Ok(0)
+    }
+    pub fn public_physics_game_init_admission(
+        &self,
+        arena: &crate::model_loading::ModelArena,
+        actor: ActorReferenceId,
+    ) -> Result<(), String> {
+        self.base_game_init_admission(arena, actor)?;
+        let thing = self.public_physics(actor)?;
+        let i = self
+            .index(actor)
+            .map_err(|e| format!("C_public_physics: {e:?}"))?;
+        let frame = self.actors[i]
+            .state
+            .frame
+            .ok_or_else(|| "C_public_physics has no frame".to_string())?;
+        live_frame_key(arena, frame)?;
+        if thing.coll.in_cell() {
+            return Err(
+                "C_public_physics::GameInit over a thing still in the dynamic grid (a second GameInit is not ported)"
+                    .into(),
+            );
+        }
+        if matches!(thing.sound, crate::ph_thing_state::PhThingSound::Frame(_)) {
+            return Err(
+                "C_public_physics::GameInit over a thing holding a sound frame (a second GameInit is not ported)"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+    pub fn public_physics_game_done(
+        &mut self,
+        actor: ActorReferenceId,
+        arena: &mut crate::model_loading::ModelArena,
+        collision: &mut crate::game_collision::GameCollision,
+    ) -> Result<(), String> {
+        self.release_public_physics(actor, arena, collision)
+    }
+    pub fn release_public_physics_actor<
+        F: ActorFrameBackend + ?Sized,
+        B: ActorDeallocationBackend + ?Sized,
+    >(
+        &mut self,
+        actor: ActorReferenceId,
+        frames: &mut F,
+        backend: &mut B,
+    ) -> Result<u16, ActorWorldError> {
+        let i = self.ready(actor)?;
+        if self.actors[i].public_physics.is_none()
+            || self.actors[i].state.vtable != ActorVtable::PublicPhysics
+        {
+            return Err(ActorWorldError::NotPublicPhysics);
+        }
+        let count = self.actors[i].state.references.wrapping_sub(1);
+        self.actors[i].state.references = count;
+        if count == 0 {
+            struct SizedFrames<'a, F: ActorFrameBackend + ?Sized>(&'a mut F);
+            impl<F: ActorFrameBackend + ?Sized> ActorFrameBackend for SizedFrames<'_, F> {
+                fn init_car_owner(
+                    &mut self,
+                    world: &mut ActorWorld,
+                    actor: ActorReferenceId,
+                    frame: Option<FrameReferenceId>,
+                ) -> Result<bool, String> {
+                    self.0.init_car_owner(world, actor, frame)
+                }
+                fn destroy_car_resources(
+                    &mut self,
+                    world: &mut ActorWorld,
+                    actor: ActorReferenceId,
+                ) -> Result<(), String> {
+                    self.0.destroy_car_resources(world, actor)
+                }
+                fn frame_is_model(
+                    &mut self,
+                    world: &mut ActorWorld,
+                    frame: FrameReferenceId,
+                ) -> Result<bool, String> {
+                    self.0.frame_is_model(world, frame)
+                }
+                fn stop_model_animation(
+                    &mut self,
+                    world: &mut ActorWorld,
+                    frame: FrameReferenceId,
+                    index: u32,
+                ) -> Result<(), String> {
+                    self.0.stop_model_animation(world, frame, index)
+                }
+                fn actor_data(
+                    &mut self,
+                    world: &mut ActorWorld,
+                    frame: FrameReferenceId,
+                ) -> Result<FrameActorData, String> {
+                    self.0.actor_data(world, frame)
+                }
+                fn clear_actor_data(
+                    &mut self,
+                    world: &mut ActorWorld,
+                    frame: FrameReferenceId,
+                ) -> Result<(), String> {
+                    self.0.clear_actor_data(world, frame)
+                }
+                fn find_child(
+                    &mut self,
+                    world: &mut ActorWorld,
+                    frame: FrameReferenceId,
+                    name: &[u8],
+                    flags: u32,
+                ) -> Result<Option<FrameReferenceId>, String> {
+                    self.0.find_child(world, frame, name, flags)
+                }
+                fn set_child_enabled(
+                    &mut self,
+                    world: &mut ActorWorld,
+                    child: FrameReferenceId,
+                    enabled: u32,
+                ) -> Result<(), String> {
+                    self.0.set_child_enabled(world, child, enabled)
+                }
+                fn release_frame(
+                    &mut self,
+                    world: &mut ActorWorld,
+                    frame: FrameReferenceId,
+                ) -> Result<(), String> {
+                    self.0.release_frame(world, frame)
+                }
+            }
+            struct SizedDealloc<'a, B: ActorDeallocationBackend + ?Sized>(&'a mut B);
+            impl<B: ActorDeallocationBackend + ?Sized> ActorDeallocationBackend for SizedDealloc<'_, B> {
+                fn free_actor(&mut self, world: &ActorWorld, identity: u32) -> Result<(), String> {
+                    self.0.free_actor(world, identity)
+                }
+            }
+            let mut f_adapter = SizedFrames(frames);
+            let mut b_adapter = SizedDealloc(backend);
+            self.delete_public_physics(actor, &mut f_adapter, &mut b_adapter)?;
+        }
+        Ok(count)
     }
     /// Native LoadData returns AL1 even when bounded read guards skip fields.
     /// Returns consumed payload bytes for host inspection, not a native status.
@@ -6250,9 +8226,148 @@ impl ActorWorld {
                 })
                 .transpose();
         }
-        let permissive_fallback =
-            self.permissive_original_data && is_permissive_original_actor_kind(kind);
-        if kind != 1 && !permissive_fallback {
+        if kind == ACTOR_DYN_OBJECT {
+            let allocation = backend
+                .allocate_dyn_object(DYN_OBJECT_NATIVE_SIZE)
+                .map_err(|detail| ActorCreationError {
+                    actor: None,
+                    source: ActorWorldError::Effect {
+                        stage: "allocate_dyn_object",
+                        detail,
+                    },
+                })?;
+            return allocation
+                .map(|(identity, base)| self.construct_dyn_object(identity, base, backend))
+                .transpose();
+        }
+        if kind == ACTOR_BOTTLE {
+            let allocation = backend
+                .allocate_bottle(BOTTLE_NATIVE_SIZE)
+                .map_err(|detail| ActorCreationError {
+                    actor: None,
+                    source: ActorWorldError::Effect {
+                        stage: "allocate_bottle",
+                        detail,
+                    },
+                })?;
+            return allocation
+                .map(|(identity, base)| self.construct_bottle(identity, base, backend))
+                .transpose();
+        }
+        if kind == ACTOR_DOG {
+            let allocation =
+                backend
+                    .allocate_dog(DOG_NATIVE_SIZE)
+                    .map_err(|detail| ActorCreationError {
+                        actor: None,
+                        source: ActorWorldError::Effect {
+                            stage: "allocate_dog",
+                            detail,
+                        },
+                    })?;
+            return allocation
+                .map(|(identity, base)| self.construct_dog(identity, base, backend))
+                .transpose();
+        }
+        if kind == ACTOR_AIRPLANE {
+            let allocation = backend
+                .allocate_airplane(AIRPLANE_NATIVE_SIZE)
+                .map_err(|detail| ActorCreationError {
+                    actor: None,
+                    source: ActorWorldError::Effect {
+                        stage: "allocate_airplane",
+                        detail,
+                    },
+                })?;
+            return allocation
+                .map(|(identity, base)| self.construct_airplane(identity, base, backend))
+                .transpose();
+        }
+        if kind == ACTOR_SEAGULL {
+            let allocation = backend
+                .allocate_seagull(SEAGULL_NATIVE_SIZE)
+                .map_err(|detail| ActorCreationError {
+                    actor: None,
+                    source: ActorWorldError::Effect {
+                        stage: "allocate_seagull",
+                        detail,
+                    },
+                })?;
+            return allocation
+                .map(|(identity, base)| self.construct_seagull(identity, base, backend))
+                .transpose();
+        }
+        if kind == ACTOR_TURNOUT {
+            let allocation = backend
+                .allocate_turnout(TURNOUT_NATIVE_SIZE)
+                .map_err(|detail| ActorCreationError {
+                    actor: None,
+                    source: ActorWorldError::Effect {
+                        stage: "allocate_turnout",
+                        detail,
+                    },
+                })?;
+            return allocation
+                .map(|(identity, base)| self.construct_turnout(identity, base, backend))
+                .transpose();
+        }
+        if kind == ACTOR_SCATTER {
+            let allocation = backend
+                .allocate_scatter(SCATTER_NATIVE_SIZE)
+                .map_err(|detail| ActorCreationError {
+                    actor: None,
+                    source: ActorWorldError::Effect {
+                        stage: "allocate_scatter",
+                        detail,
+                    },
+                })?;
+            return allocation
+                .map(|(identity, base)| self.construct_scatter(identity, base, backend))
+                .transpose();
+        }
+        if kind == ACTOR_WAGON {
+            let allocation = backend
+                .allocate_wagon(WAGON_NATIVE_SIZE)
+                .map_err(|detail| ActorCreationError {
+                    actor: None,
+                    source: ActorWorldError::Effect {
+                        stage: "allocate_wagon",
+                        detail,
+                    },
+                })?;
+            return allocation
+                .map(|(identity, base)| self.construct_wagon(identity, base, backend))
+                .transpose();
+        }
+        if kind == ACTOR_IRENKA {
+            let allocation = backend
+                .allocate_irenka(IRENKA_NATIVE_SIZE)
+                .map_err(|detail| ActorCreationError {
+                    actor: None,
+                    source: ActorWorldError::Effect {
+                        stage: "allocate_irenka",
+                        detail,
+                    },
+                })?;
+            return allocation
+                .map(|(identity, base)| self.construct_irenka(identity, base, backend))
+                .transpose();
+        }
+        if kind == ACTOR_PUBLIC_PHYSICS {
+            let allocation = backend
+                .allocate_public_physics(PUBLIC_PHYSICS_NATIVE_SIZE)
+                .map_err(|detail| ActorCreationError {
+                    actor: None,
+                    source: ActorWorldError::Effect {
+                        stage: "allocate_public_physics",
+                        detail,
+                    },
+                })?;
+            return allocation
+                .map(|(identity, base)| self.construct_public_physics(identity, base, backend))
+                .transpose();
+        }
+        if kind != 1 {
             return Err(ActorCreationError {
                 actor: None,
                 source: ActorWorldError::UnsupportedKind(kind),
@@ -6271,12 +8386,6 @@ impl ActorWorld {
             return Ok(None);
         };
         let actor = self.construct_base(identity, seed, backend)?;
-        if permissive_fallback {
-            let i = self
-                .index(actor)
-                .expect("constructed permissive actor owner");
-            self.actors[i].state.word_10 = kind;
-        }
         Ok(Some(actor))
     }
     pub fn init<B: ActorFrameBackend + ?Sized>(
@@ -6315,11 +8424,13 @@ impl ActorWorld {
         let Some(frame) = frame else {
             return Ok(false);
         };
-        if self.actors[i].railway.is_some()
+        if (self.actors[i].railway.is_some()
+            || self.actors[i].dyn_object.is_some()
+            || self.actors[i].scatter.is_some())
             && !backend
                 .frame_is_model(self, frame)
                 .map_err(|detail| ActorWorldError::Effect {
-                    stage: "railway_frame_kind",
+                    stage: "model_frame_kind",
                     detail,
                 })?
         {
@@ -6449,6 +8560,15 @@ impl ActorWorld {
             || self.actors[i].traffic_car.is_some()
             || self.actors[i].pumper.is_some()
             || self.actors[i].box_new.is_some()
+            || self.actors[i].dyn_object.is_some()
+            || self.actors[i].bottle.is_some()
+            || self.actors[i].dog.is_some()
+            || self.actors[i].airplane.is_some()
+            || self.actors[i].seagull.is_some()
+            || self.actors[i].turnout.is_some()
+            || self.actors[i].scatter.is_some()
+            || self.actors[i].wagon.is_some()
+            || self.actors[i].irenka.is_some()
             || self.actors[i].public_physics.is_some()
             || self.actors[i].human.is_some()
             || self.actors[i].player.is_some()
@@ -7619,16 +9739,20 @@ mod tests {
     fn factory_kind_one_uses_real_base_constructor_and_rejects_unsupported_kinds() {
         let mut w = world();
         let mut e = Effects::default();
-        assert_eq!(
-            w.create_actor(9, &mut e).unwrap_err().source,
-            ActorWorldError::UnsupportedKind(9)
-        );
-        assert!(e.events.is_empty());
         let a = w.create_actor(1, &mut e).unwrap().unwrap();
         assert_eq!(a.identity(), 42);
         assert_eq!(e.events, [Event::AllocateActor(0x70)]);
+        assert_eq!(w.state(a).unwrap().vtable, ActorVtable::Base);
         assert_eq!(w.state(a).unwrap().frame, None);
         assert!(w.source(ActorSource::Primary).is_empty());
+
+        // Kind 9 is now a real derived `C_dyn_object` class.
+        let mut w2 = world();
+        let mut e2 = Effects::default();
+        let dyn_actor = w2.create_actor(9, &mut e2).unwrap().unwrap();
+        assert_eq!(w2.state(dyn_actor).unwrap().vtable, ActorVtable::DynObject);
+        assert_eq!(w2.state(dyn_actor).unwrap().actor_type(), 9);
+        assert!(w2.dyn_object(dyn_actor).is_ok());
     }
     #[test]
     fn factory_native_null_results_are_distinct_from_unsupported_kind_and_host_error() {
@@ -7667,55 +9791,94 @@ mod tests {
                 ] {
                     assert!(w.source(source).is_empty());
                 }
-            } else if ![1, 2, 4, 5, 6, 8, 12, 18, 20, 25, 27, 28, 33, 34, 35, 36, 38]
-                .contains(&kind)
-            {
-                assert_eq!(
-                    result.unwrap_err().source,
-                    ActorWorldError::UnsupportedKind(kind)
-                );
-                assert!(effects.events.is_empty());
-                assert_eq!(w.actor_count, 0);
             } else {
-                // This backend admits only the base class; derived allocation
-                // dependency errors still demonstrate these are named cases.
-                assert_ne!(result, Ok(None));
+                // Every named switch case is now constructed (either via base-backed
+                // allocation or its explicit derived allocator boundary).
+                assert_ne!(result, Ok(None), "named kind {kind}");
             }
         }
     }
     #[test]
     fn permissive_original_data_admits_all_ten_remaining_actor_kinds_with_zero_leaks() {
-        // Strict mode is the default and still rejects kind 9 (and all 10 remaining kinds).
-        let mut strict_world = world();
-        assert!(!strict_world.permissive_original_data());
-        let mut strict_effects = Effects::default();
-        assert_eq!(
-            strict_world
-                .create_actor(9, &mut strict_effects)
-                .unwrap_err()
-                .source,
-            ActorWorldError::UnsupportedKind(9)
-        );
-        assert!(strict_effects.events.is_empty());
-        assert_eq!(strict_world.actor_count, 0);
-
-        // Permissive mode creates, initializes, and disposes all 10 kinds cleanly with zero leaks.
-        struct PermissiveBackend {
+        struct DerivedBackend {
             next_id: u32,
             allocated_sizes: Vec<u32>,
             freed_ids: Vec<u32>,
+            model_frame: bool,
         }
-        impl ActorAllocationBackend for PermissiveBackend {
-            fn allocate_actor(
-                &mut self,
-                bytes: u32,
-            ) -> Result<Option<(u32, BaseActorSeed)>, String> {
+        impl DerivedBackend {
+            fn alloc(&mut self, bytes: u32) -> Result<Option<(u32, BaseActorSeed)>, String> {
                 self.allocated_sizes.push(bytes);
                 self.next_id += 1;
                 Ok(Some((self.next_id, seed())))
             }
         }
-        impl ActorCollectionBackend for PermissiveBackend {
+        impl ActorAllocationBackend for DerivedBackend {
+            fn allocate_actor(
+                &mut self,
+                bytes: u32,
+            ) -> Result<Option<(u32, BaseActorSeed)>, String> {
+                self.alloc(bytes)
+            }
+            fn allocate_dyn_object(
+                &mut self,
+                bytes: u32,
+            ) -> Result<Option<(u32, BaseActorSeed)>, String> {
+                self.alloc(bytes)
+            }
+            fn allocate_bottle(
+                &mut self,
+                bytes: u32,
+            ) -> Result<Option<(u32, BaseActorSeed)>, String> {
+                self.alloc(bytes)
+            }
+            fn allocate_dog(&mut self, bytes: u32) -> Result<Option<(u32, BaseActorSeed)>, String> {
+                self.alloc(bytes)
+            }
+            fn allocate_airplane(
+                &mut self,
+                bytes: u32,
+            ) -> Result<Option<(u32, BaseActorSeed)>, String> {
+                self.alloc(bytes)
+            }
+            fn allocate_seagull(
+                &mut self,
+                bytes: u32,
+            ) -> Result<Option<(u32, BaseActorSeed)>, String> {
+                self.alloc(bytes)
+            }
+            fn allocate_turnout(
+                &mut self,
+                bytes: u32,
+            ) -> Result<Option<(u32, BaseActorSeed)>, String> {
+                self.alloc(bytes)
+            }
+            fn allocate_scatter(
+                &mut self,
+                bytes: u32,
+            ) -> Result<Option<(u32, BaseActorSeed)>, String> {
+                self.alloc(bytes)
+            }
+            fn allocate_wagon(
+                &mut self,
+                bytes: u32,
+            ) -> Result<Option<(u32, BaseActorSeed)>, String> {
+                self.alloc(bytes)
+            }
+            fn allocate_irenka(
+                &mut self,
+                bytes: u32,
+            ) -> Result<Option<(u32, BaseActorSeed)>, String> {
+                self.alloc(bytes)
+            }
+            fn allocate_public_physics(
+                &mut self,
+                bytes: u32,
+            ) -> Result<Option<(u32, BaseActorSeed)>, String> {
+                self.alloc(bytes)
+            }
+        }
+        impl ActorCollectionBackend for DerivedBackend {
             fn allocate_collection(
                 &mut self,
                 _: &ActorWorld,
@@ -7733,7 +9896,14 @@ mod tests {
                 panic!("source preallocated")
             }
         }
-        impl ActorFrameBackend for PermissiveBackend {
+        impl ActorFrameBackend for DerivedBackend {
+            fn frame_is_model(
+                &mut self,
+                _: &mut ActorWorld,
+                _: FrameReferenceId,
+            ) -> Result<bool, String> {
+                Ok(self.model_frame)
+            }
             fn actor_data(
                 &mut self,
                 _: &mut ActorWorld,
@@ -7773,27 +9943,40 @@ mod tests {
                 Ok(())
             }
         }
-        impl ActorDeallocationBackend for PermissiveBackend {
+        impl ActorDeallocationBackend for DerivedBackend {
             fn free_actor(&mut self, _: &ActorWorld, identity: u32) -> Result<(), String> {
                 self.freed_ids.push(identity);
                 Ok(())
             }
         }
 
+        // Strict mode now constructs all 10 graduated classes with real derived vtables & exact native sizes.
         let mut w = ActorWorld::new(0, 0, backing(16), backing(16), backing(16)).unwrap();
-        w.set_permissive_original_data(true);
-        assert!(w.permissive_original_data());
+        assert!(!w.permissive_original_data());
 
-        let mut backend = PermissiveBackend {
+        let mut backend = DerivedBackend {
             next_id: 100,
             allocated_sizes: Vec::new(),
             freed_ids: Vec::new(),
+            model_frame: true,
         };
+        let expected = [
+            (9, ActorVtable::DynObject, DYN_OBJECT_NATIVE_SIZE),
+            (10, ActorVtable::Bottle, BOTTLE_NATIVE_SIZE),
+            (21, ActorVtable::Dog, DOG_NATIVE_SIZE),
+            (22, ActorVtable::Airplane, AIRPLANE_NATIVE_SIZE),
+            (23, ActorVtable::Seagull, SEAGULL_NATIVE_SIZE),
+            (24, ActorVtable::Turnout, TURNOUT_NATIVE_SIZE),
+            (29, ActorVtable::Scatter, SCATTER_NATIVE_SIZE),
+            (30, ActorVtable::Wagon, WAGON_NATIVE_SIZE),
+            (31, ActorVtable::Irenka, IRENKA_NATIVE_SIZE),
+            (32, ActorVtable::PublicPhysics, PUBLIC_PHYSICS_NATIVE_SIZE),
+        ];
         let mut created = Vec::new();
-        for (idx, &kind) in PERMISSIVE_ORIGINAL_ACTOR_KINDS.iter().enumerate() {
+        for (idx, &(kind, vtable, _)) in expected.iter().enumerate() {
             let actor = w.create_actor(kind, &mut backend).unwrap().unwrap();
             let state = w.state(actor).unwrap();
-            assert_eq!(state.vtable, ActorVtable::Base);
+            assert_eq!(state.vtable, vtable);
             assert_eq!(state.actor_type(), kind);
             let frame_life = FrameLifetime::for_existing(500 + idx as u32);
             let frame = frame_life.reference();
@@ -7802,17 +9985,92 @@ mod tests {
             w.add_actor(Some(actor), false, &mut backend).unwrap();
             assert_eq!(w.state(actor).unwrap().frame, Some(frame));
             assert_eq!(w.state(actor).unwrap().byte_66, 1);
-            created.push((actor, frame_life));
+            created.push((kind, actor, frame_life));
         }
 
-        assert_eq!(backend.allocated_sizes, vec![0x70; 10]);
+        // Kinds 9 (`C_dyn_object`) and 29 (`C_scatter`) must reject non-Model frames.
+        backend.model_frame = false;
+        let bad_frame = FrameLifetime::for_existing(999);
+        for reject_kind in [9u32, 29u32] {
+            let rejected = w.create_actor(reject_kind, &mut backend).unwrap().unwrap();
+            assert!(!w
+                .init(rejected, Some(bad_frame.reference()), &mut backend)
+                .unwrap());
+            if reject_kind == 9 {
+                let mut f = DerivedBackend {
+                    next_id: 0,
+                    allocated_sizes: Vec::new(),
+                    freed_ids: Vec::new(),
+                    model_frame: false,
+                };
+                assert_eq!(
+                    w.release_dyn_object(rejected, &mut f, &mut backend)
+                        .unwrap(),
+                    0
+                );
+            } else {
+                let mut f = DerivedBackend {
+                    next_id: 0,
+                    allocated_sizes: Vec::new(),
+                    freed_ids: Vec::new(),
+                    model_frame: false,
+                };
+                assert_eq!(
+                    w.release_scatter(rejected, &mut f, &mut backend).unwrap(),
+                    0
+                );
+            }
+        }
+        backend.model_frame = true;
+
+        assert_eq!(
+            &backend.allocated_sizes[..10],
+            expected.map(|(_, _, sz)| sz).as_slice()
+        );
         assert_eq!(w.actor_count, 10);
         assert_eq!(w.source(ActorSource::Primary).len(), 10);
         assert_eq!(w.source(ActorSource::Static).len(), 10);
 
-        for (actor, _frame_life) in created.into_iter().rev() {
+        let mut frame_sink = DerivedBackend {
+            next_id: 0,
+            allocated_sizes: Vec::new(),
+            freed_ids: Vec::new(),
+            model_frame: true,
+        };
+        for (kind, actor, _frame_life) in created.into_iter().rev() {
             w.unload_actor(Some(actor));
-            assert_eq!(w.release(actor, &mut backend).unwrap(), 0);
+            let remaining = match kind {
+                9 => w
+                    .release_dyn_object(actor, &mut frame_sink, &mut backend)
+                    .unwrap(),
+                10 => w
+                    .release_bottle(actor, &mut frame_sink, &mut backend)
+                    .unwrap(),
+                21 => w.release_dog(actor, &mut frame_sink, &mut backend).unwrap(),
+                22 => w
+                    .release_airplane(actor, &mut frame_sink, &mut backend)
+                    .unwrap(),
+                23 => w
+                    .release_seagull(actor, &mut frame_sink, &mut backend)
+                    .unwrap(),
+                24 => w
+                    .release_turnout(actor, &mut frame_sink, &mut backend)
+                    .unwrap(),
+                29 => w
+                    .release_scatter(actor, &mut frame_sink, &mut backend)
+                    .unwrap(),
+                30 => w
+                    .release_wagon(actor, &mut frame_sink, &mut backend)
+                    .unwrap(),
+                31 => w
+                    .release_irenka(actor, &mut frame_sink, &mut backend)
+                    .unwrap(),
+                32 => w
+                    .release_public_physics_actor(actor, &mut frame_sink, &mut backend)
+                    .unwrap(),
+                _ => unreachable!(),
+            };
+            assert_eq!(remaining, 0);
             assert_eq!(w.inspect(actor).unwrap().0, ActorPhase::Dead);
         }
 
@@ -7821,7 +10079,7 @@ mod tests {
         assert!(w.source(ActorSource::Primary).is_empty());
         assert!(w.source(ActorSource::Active).is_empty());
         assert!(w.owned_actor_references().next().is_none());
-        assert_eq!(backend.freed_ids.len(), 10);
+        assert_eq!(backend.freed_ids.len(), 12);
     }
     fn detector_seed() -> DetectorSeed {
         DetectorSeed {

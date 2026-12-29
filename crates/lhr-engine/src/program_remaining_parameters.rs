@@ -227,13 +227,14 @@ fn optional_second_default(opcode: u32) -> Option<i32> {
 ///   GETANGLEACTORTOACTOR (212), ACTOR_DUPLICATE (219), GET_REMOTE_FLOAT (227),
 ///   GET_REMOTE_FRAME (228), GET_REMOTE_ACTOR (229), SET_REMOTE_FLOAT (230),
 ///   SET_REMOTE_FRAME (231), SET_REMOTE_ACTOR (232), ISPOINTINAREA (323),
-///   HUMAN_ENTERTOTRUCK (338), CAR_DISABLE_UO (387), POCZKURVENYCHBEDENCAR (390)
+///   HUMAN_ENTERTOTRUCK (338), PHOBJ_IMPULS (349), CAR_DISABLE_UO (387),
+///   POCZKURVENYCHBEDENCAR (390)
 ///   (mafia-re 2a0d9f5 game/mission/C_program.cpp:1251-1270,1307-1325).
 fn exact_word_count(opcode: u32) -> Option<usize> {
     match opcode {
         297 | 298 => Some(2),
         60 | 62 | 106 | 116 | 122 | 212 | 219 | 227 | 228 | 229 | 230 | 231 | 232 | 323 | 338
-        | 387 | 390 => Some(3),
+        | 349 | 387 | 390 => Some(3),
         _ => None,
     }
 }
@@ -343,10 +344,10 @@ fn optional_third_default(opcode: u32) -> Option<i32> {
     }
 }
 
-pub const REMAINING_OPCODE_IDS: [u32; 58] = [
-    5, 29, 32, 60, 62, 82, 83, 86, 87, 88, 90, 106, 113, 116, 122, 126, 129, 130, 139, 142, 171,
-    199, 208, 212, 219, 222, 227, 228, 229, 230, 231, 232, 234, 237, 263, 273, 274, 275, 282, 283,
-    284, 289, 291, 297, 298, 305, 320, 322, 323, 338, 345, 349, 356, 373, 385, 387, 390, 395,
+pub const REMAINING_OPCODE_IDS: [u32; 53] = [
+    29, 32, 60, 62, 82, 83, 86, 87, 88, 90, 106, 113, 116, 122, 126, 129, 130, 139, 142, 208, 212,
+    219, 222, 227, 228, 229, 230, 231, 232, 234, 237, 273, 274, 275, 282, 283, 284, 289, 291, 297,
+    298, 305, 320, 322, 323, 338, 349, 356, 373, 385, 387, 390, 395,
 ];
 
 pub fn supports_remaining_opcode(opcode: u32) -> bool {
@@ -396,10 +397,36 @@ mod tests {
             slot.decode(57, &mut buf, &mut AsciiRemainingParameterBackend),
             Err(RemainingDecodeError::UnsupportedOpcode(57))
         );
-        // Opcodes 53, 54, 128, 141, 148, 342 moved to ExtendedParameter so
-        // they never hit the legacy integer fallback.
-        for opcode in [53, 54, 128, 141, 148, 342] {
+        // Opcodes 5, 53, 54, 128, 141, 148, 171, 199, 263, 342, 345 moved to
+        // ExtendedParameter so they never hit the legacy integer fallback.
+        for opcode in [5, 53, 54, 128, 141, 148, 171, 199, 263, 342, 345] {
             assert!(!supports_remaining_opcode(opcode), "opcode {opcode}");
+        }
+        assert!(REMAINING_OPCODE_IDS.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn m63a_phobj_impuls_uses_exact_three_word_layout() {
+        let mut slot = RemainingParameterSlot::default();
+        assert_eq!(
+            slot.decode(
+                349,
+                &mut b"1, 3, 6\0".to_vec(),
+                &mut AsciiRemainingParameterBackend
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            slot.parameter().unwrap().values(),
+            &[Some(1), Some(3), Some(6)]
+        );
+        for bad in [b"\0".as_slice(), b"1\0", b"1, 3\0", b"1, 3, 6, 9\0"] {
+            let mut slot = RemainingParameterSlot::default();
+            assert_eq!(
+                slot.decode(349, &mut bad.to_vec(), &mut AsciiRemainingParameterBackend),
+                Ok(false),
+                "bad {bad:?}"
+            );
         }
     }
 

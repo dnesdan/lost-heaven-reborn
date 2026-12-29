@@ -1617,6 +1617,7 @@ fn lookup_world_maps_type_mismatch_silently_and_propagates_stale() {
     let mut diagnostic = NoopDiagnostic;
     let mut lookup = MissionLookupWorld {
         inventory_definitions: None,
+        car_database: None,
         world: &mut world,
         arena: &mut arena,
         scene: &mut scene,
@@ -2404,6 +2405,7 @@ fn detector_collision_calls_without_session_can_only_erase_empty_storage() {
     let mut diagnostic = NoopDiagnostic;
     let mut lookup = MissionLookupWorld {
         inventory_definitions: None,
+        car_database: None,
         world: &mut world,
         arena: &mut arena,
         scene: &mut scene,
@@ -2473,6 +2475,7 @@ fn frame_switch_applies_arena_store_and_rejects_unbound_sound_frames() {
     let mut diagnostic = NoopDiagnostic;
     let mut lookup = MissionLookupWorld {
         inventory_definitions: None,
+        car_database: None,
         world: &mut world,
         arena: &mut arena,
         scene: &mut scene,

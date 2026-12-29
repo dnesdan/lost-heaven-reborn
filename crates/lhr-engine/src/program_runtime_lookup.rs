@@ -303,6 +303,23 @@ pub trait RuntimeLookupWorld: LookupWorldBackend {
     fn is_valid_taxi_passenger(&mut self) -> Result<bool, RuntimeError> {
         Ok(false)
     }
+    /// `CMD_SOUND_GETVOLUME` (`325`, `C_program.cpp:7656-7664`): returns the
+    /// live sound volume when `frame` is `FrameKind::Sound`, else `None`.
+    fn sound_volume(&self, _frame: FrameReferenceId) -> Option<f32> {
+        None
+    }
+    /// `CMD_GETCARLINENUMFROMTABLE` (`381`, `C_program.cpp:8386-8398`): returns
+    /// the car's `G_CarDatabase` table index when `car` is `ACTOR_CAR`, else `None`.
+    fn car_table_line(&self, _car: ActorReferenceId) -> Option<u32> {
+        None
+    }
+    /// `CMD_ENEMY_GETHOSTILESTATE` (`382`, `C_program.cpp:8400-8417`): returns
+    /// `Some(true)` when `actor` is `ACTOR_ENTITY` whose last root job is
+    /// `AIACTION_NORMALFIGHT` in `NORMALFIGHT_STATE_WATCH`, `Some(false)` for
+    /// any other `ACTOR_ENTITY`, or `None` for non-entities.
+    fn enemy_hostile_state(&self, _actor: ActorReferenceId) -> Option<bool> {
+        None
+    }
     fn runtime_message_beep(
         &mut self,
         fields: RuntimeView<'_>,
@@ -718,6 +735,24 @@ impl<B: RuntimeBackend, W: RuntimeLookupWorld> RuntimeBackend for LookupRuntimeB
     }
     fn script_is_valid_taxi_passenger(&mut self) -> Result<bool, RuntimeError> {
         self.world.is_valid_taxi_passenger()
+    }
+    fn script_sound_volume(
+        &mut self,
+        frame: FrameReferenceId,
+    ) -> Result<Option<f32>, RuntimeError> {
+        Ok(self.world.sound_volume(frame))
+    }
+    fn script_car_table_line(
+        &mut self,
+        car: ActorReferenceId,
+    ) -> Result<Option<u32>, RuntimeError> {
+        Ok(self.world.car_table_line(car))
+    }
+    fn script_enemy_hostile_state(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<Option<bool>, RuntimeError> {
+        Ok(self.world.enemy_hostile_state(actor))
     }
     fn random_source(&self) -> Option<crate::game_housekeeping::GameRandomSource> {
         self.effects.random_source()

@@ -514,6 +514,25 @@ impl MissionContentOwner {
                 ActorVtable::Racecam => {
                     world.delete_racecam(actor, 1, &mut frames, &mut self.memory)
                 }
+                ActorVtable::DynObject => {
+                    world.delete_dyn_object(actor, 1, &mut frames, &mut self.memory)
+                }
+                ActorVtable::Bottle => world.delete_bottle(actor, 1, &mut frames, &mut self.memory),
+                ActorVtable::Dog => world.delete_dog(actor, 1, &mut frames, &mut self.memory),
+                ActorVtable::Airplane => {
+                    world.delete_airplane(actor, 1, &mut frames, &mut self.memory)
+                }
+                ActorVtable::Seagull => {
+                    world.delete_seagull(actor, 1, &mut frames, &mut self.memory)
+                }
+                ActorVtable::Turnout => {
+                    world.delete_turnout(actor, 1, &mut frames, &mut self.memory)
+                }
+                ActorVtable::Scatter => {
+                    world.delete_scatter(actor, 1, &mut frames, &mut self.memory)
+                }
+                ActorVtable::Wagon => world.delete_wagon(actor, 1, &mut frames, &mut self.memory),
+                ActorVtable::Irenka => world.delete_irenka(actor, 1, &mut frames, &mut self.memory),
                 ActorVtable::Human => world.delete_human(actor, 1, &mut frames, &mut self.memory),
                 ActorVtable::Player => world.delete_player(actor, 1, &mut frames, &mut self.memory),
                 ActorVtable::Entity => world.delete_entity(actor, 1, &mut frames, &mut self.memory),
@@ -901,6 +920,72 @@ impl ActorAllocationBackend for ContentMemory {
             crate::racecam::RacecamSeed {
                 bytes_00_87: [0; 0x88],
             },
+        )))
+    }
+    fn allocate_dyn_object(&mut self, bytes: u32) -> Result<Option<(u32, BaseActorSeed)>, String> {
+        Ok(Some((
+            self.actor(bytes, crate::derived_scene_actors::DYN_OBJECT_NATIVE_SIZE)?,
+            base_seed(),
+        )))
+    }
+    fn allocate_bottle(&mut self, bytes: u32) -> Result<Option<(u32, BaseActorSeed)>, String> {
+        Ok(Some((
+            self.actor(bytes, crate::derived_scene_actors::BOTTLE_NATIVE_SIZE)?,
+            base_seed(),
+        )))
+    }
+    fn allocate_dog(&mut self, bytes: u32) -> Result<Option<(u32, BaseActorSeed)>, String> {
+        Ok(Some((
+            self.actor(bytes, crate::derived_scene_actors::DOG_NATIVE_SIZE)?,
+            base_seed(),
+        )))
+    }
+    fn allocate_airplane(&mut self, bytes: u32) -> Result<Option<(u32, BaseActorSeed)>, String> {
+        Ok(Some((
+            self.actor(bytes, crate::derived_scene_actors::AIRPLANE_NATIVE_SIZE)?,
+            base_seed(),
+        )))
+    }
+    fn allocate_seagull(&mut self, bytes: u32) -> Result<Option<(u32, BaseActorSeed)>, String> {
+        Ok(Some((
+            self.actor(bytes, crate::derived_scene_actors::SEAGULL_NATIVE_SIZE)?,
+            base_seed(),
+        )))
+    }
+    fn allocate_turnout(&mut self, bytes: u32) -> Result<Option<(u32, BaseActorSeed)>, String> {
+        Ok(Some((
+            self.actor(bytes, crate::derived_scene_actors::TURNOUT_NATIVE_SIZE)?,
+            base_seed(),
+        )))
+    }
+    fn allocate_scatter(&mut self, bytes: u32) -> Result<Option<(u32, BaseActorSeed)>, String> {
+        Ok(Some((
+            self.actor(bytes, crate::derived_scene_actors::SCATTER_NATIVE_SIZE)?,
+            base_seed(),
+        )))
+    }
+    fn allocate_wagon(&mut self, bytes: u32) -> Result<Option<(u32, BaseActorSeed)>, String> {
+        Ok(Some((
+            self.actor(bytes, crate::derived_scene_actors::WAGON_NATIVE_SIZE)?,
+            base_seed(),
+        )))
+    }
+    fn allocate_irenka(&mut self, bytes: u32) -> Result<Option<(u32, BaseActorSeed)>, String> {
+        Ok(Some((
+            self.actor(bytes, crate::derived_scene_actors::IRENKA_NATIVE_SIZE)?,
+            base_seed(),
+        )))
+    }
+    fn allocate_public_physics(
+        &mut self,
+        bytes: u32,
+    ) -> Result<Option<(u32, BaseActorSeed)>, String> {
+        Ok(Some((
+            self.actor(
+                bytes,
+                crate::derived_scene_actors::PUBLIC_PHYSICS_NATIVE_SIZE,
+            )?,
+            base_seed(),
         )))
     }
 }

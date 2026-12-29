@@ -144,6 +144,10 @@ pub struct CarActorState {
     /// Full actor references for occupied seats. A v_seat's "occupied"
     /// geometry bit describes a usable seat, not the identity of its rider.
     seat_owners: Vec<Option<ActorReferenceId>>,
+    /// Script-visible projector scale stored by `CMD_CAR_SETPROJECTOR`
+    /// (`C_car::SetProjectorSize(VLIGHT_PROJECTOR_MAIN, size)`). Defaults to
+    /// `[15.0, 15.0, 15.0]` matching `C_car::GameInit`.
+    projector_size: [f32; 3],
     /// Live session handles created during `C_car::GameInit`.
     session_handles: CarGameInitSessionHandles,
 }
@@ -625,6 +629,16 @@ impl CarActorState {
     pub fn set_break_motor(&mut self, on: bool) {
         self.break_motor = on;
     }
+    /// Script-visible main headlight projector scale (`CMD_CAR_SETPROJECTOR`).
+    pub fn projector_size(&self) -> [f32; 3] {
+        self.projector_size
+    }
+    /// Store main headlight projector scale (`C_car::SetProjectorSize`).
+    pub fn set_projector_size(&mut self, size: [f32; 3]) {
+        if size.iter().all(|v| v.is_finite()) {
+            self.projector_size = size;
+        }
+    }
     /// Script-visible stop latch for CAR_FORCESTOP.
     pub fn force_stopped(&self) -> bool {
         self.force_stopped
@@ -978,6 +992,7 @@ impl CarActorState {
             dynamic_colls_on: false,
             dynamic_colls_unknown: false,
             game_init_entered: false,
+            projector_size: [15.0; 3],
             seat_positions: Vec::new(),
             v_seats: Vec::new(),
             seat_owners: Vec::new(),

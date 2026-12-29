@@ -1925,12 +1925,29 @@ fn extract_rep_actor_frame_names(bytes: &[u8]) -> Vec<String> {
 }
 
 fn native_actor_type_for_vtable(vtable: ActorVtable) -> i32 {
+    use crate::derived_scene_actors::{
+        ACTOR_AIRPLANE as DERIVED_ACTOR_AIRPLANE, ACTOR_BOTTLE as DERIVED_ACTOR_BOTTLE,
+        ACTOR_DOG as DERIVED_ACTOR_DOG, ACTOR_DYN_OBJECT as DERIVED_ACTOR_DYN_OBJECT,
+        ACTOR_IRENKA as DERIVED_ACTOR_IRENKA, ACTOR_PUBLIC_PHYSICS as DERIVED_ACTOR_PUBLIC_PHYSICS,
+        ACTOR_SCATTER as DERIVED_ACTOR_SCATTER, ACTOR_SEAGULL as DERIVED_ACTOR_SEAGULL,
+        ACTOR_TURNOUT as DERIVED_ACTOR_TURNOUT, ACTOR_WAGON as DERIVED_ACTOR_WAGON,
+    };
     match vtable {
         ActorVtable::Player => ACTOR_PLAYER,
         ActorVtable::Human => ACTOR_HUMAN,
         ActorVtable::Car | ActorVtable::CarEx | ActorVtable::TrafficCar => ACTOR_CAR,
         ActorVtable::Door => ACTOR_DOOR,
         ActorVtable::BoxNew => ACTOR_DYN_OBJECT,
+        ActorVtable::DynObject => DERIVED_ACTOR_DYN_OBJECT as i32,
+        ActorVtable::Bottle => DERIVED_ACTOR_BOTTLE as i32,
+        ActorVtable::Dog => DERIVED_ACTOR_DOG as i32,
+        ActorVtable::Airplane => DERIVED_ACTOR_AIRPLANE as i32,
+        ActorVtable::Seagull => DERIVED_ACTOR_SEAGULL as i32,
+        ActorVtable::Turnout => DERIVED_ACTOR_TURNOUT as i32,
+        ActorVtable::Scatter => DERIVED_ACTOR_SCATTER as i32,
+        ActorVtable::Wagon => DERIVED_ACTOR_WAGON as i32,
+        ActorVtable::Irenka => DERIVED_ACTOR_IRENKA as i32,
+        ActorVtable::PublicPhysics => DERIVED_ACTOR_PUBLIC_PHYSICS as i32,
         ActorVtable::Entity => ACTOR_ENTITY,
         _ => ACTOR_ACTOR,
     }

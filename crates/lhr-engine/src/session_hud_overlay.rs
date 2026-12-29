@@ -1514,7 +1514,9 @@ pub fn telemetry_from_session_with_text(
     let script_scene =
         crate::campaign_missions::script_owns_chapter(&tick_state.active_mission_name);
     let chapter_banner = if tick_state.championship.active
-        || (script_scene && (!tick_state.autodrom_race.active || tick_state.story_race()))
+        || (script_scene
+            && !tick_state.campaign_chapter.active
+            && (!tick_state.autodrom_race.active || tick_state.story_race()))
     {
         None
     } else if next_transition_target.is_some() {
@@ -17160,7 +17162,7 @@ mod tests {
 
         {
             let gs = session.gameplay_tick_state_mut();
-            gs.enable_mise01_mission("TUTORIAL", [0.0, 0.0, 0.0], 0.0);
+            gs.enable_synthetic_chapter_fallback("TUTORIAL", [0.0, 0.0, 0.0], 0.0);
             gs.elapsed_ms = 1_500;
             gs.weapons.select_and_draw((SLOT_MOLOTOV + 1) as u8);
             gs.combat.blood_splash_ms = 180;
@@ -17263,14 +17265,21 @@ mod tests {
             Some("[G] Lékárnička (+50 HP)")
         );
 
-        // Complete chapter -> completion banner & [Enter] next-chapter prompt appear!
+        // Complete chapter: retail TUTORIAL has no automatic next scene (`None`),
+        // while a story chapter with a successor (`MISE01` -> `mise01-saliery`)
+        // emits the completion banner & [Enter] next-chapter prompt.
         {
             let gs = session.gameplay_tick_state_mut();
             gs.campaign_chapter.phase = crate::campaign_missions::ChapterPhase::Complete;
         }
+        assert_eq!(session.next_campaign_transition_target(), None);
+        {
+            let gs = session.gameplay_tick_state_mut();
+            gs.active_mission_name = "MISE01".to_string();
+        }
         let next_scene = session
             .next_campaign_transition_target()
-            .expect("completed host chapter has a next scene");
+            .expect("completed story chapter has a next scene");
         let tel_done = telemetry_from_session_with_text(
             &session,
             None,
@@ -17280,7 +17289,7 @@ mod tests {
             0.0,
             [0.0, 0.0, 0.0],
             0.0,
-            "TUTORIAL",
+            "MISE01",
             "FOLLOW",
             400,
         );
@@ -17600,7 +17609,7 @@ mod tests {
             MissionLoadSession::new(installation, Pc24PrecisionState::new(false)).unwrap();
         {
             let gs = session.gameplay_tick_state_mut();
-            gs.enable_mise01_mission("TUTORIAL", [0.0, 0.0, 0.0], 0.0);
+            gs.enable_synthetic_chapter_fallback("EXTREME", [0.0, 0.0, 0.0], 0.0);
             gs.elapsed_ms = 500;
         }
         let extreme_tel = telemetry_from_session_with_text(

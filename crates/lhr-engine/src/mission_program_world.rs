@@ -64,6 +64,7 @@ pub struct MissionProgramWorldContext<'a, B, D> {
     vehicle_sectors: Option<&'a mut VehicleSectorStatics>,
     freeride_traffic: Option<FreerideTraffic<'a>>,
     inventory_definitions: Option<InventoryDefinitions<'a>>,
+    car_database: Option<&'a crate::car_database::CarDatabase>,
     m62_bridge: Option<
         crate::mission_load_session::mission_script_tick::m62_setpieces::SharedM62LookupBridge,
     >,
@@ -143,8 +144,16 @@ impl<'a, B: RuntimeBackend, D: MissionProgramDiagnostic> MissionProgramWorldCont
             vehicle_sectors: None,
             freeride_traffic: None,
             inventory_definitions: None,
+            car_database: None,
             m62_bridge: None,
         }
+    }
+    pub(crate) fn with_car_database(
+        mut self,
+        car_database: &'a crate::car_database::CarDatabase,
+    ) -> Self {
+        self.car_database = Some(car_database);
+        self
     }
     pub(crate) fn with_m62_bridge(
         mut self,
@@ -480,6 +489,7 @@ impl<'a, B: RuntimeBackend, D: MissionProgramDiagnostic> MissionProgramWorldCont
                 diagnostic: &mut *self.diagnostic,
                 locales: self.locales,
                 inventory_definitions: self.inventory_definitions.as_ref(),
+                car_database: self.car_database,
                 vehicle_sectors: self.vehicle_sectors.as_deref_mut(),
                 freeride_traffic: self
                     .freeride_traffic
@@ -518,6 +528,7 @@ pub trait GameGlobalProgramWorldRunner<B: RuntimeBackend, D: MissionProgramDiagn
 struct MissionLookupWorld<'a, D> {
     world: &'a mut ActorWorld,
     inventory_definitions: Option<&'a InventoryDefinitions<'a>>,
+    car_database: Option<&'a crate::car_database::CarDatabase>,
     arena: &'a mut ModelArena,
     scene: &'a mut FrameReferenceId,
     diagnostic: &'a mut D,
@@ -1407,8 +1418,12 @@ impl<D: MissionProgramDiagnostic> RuntimeLookupWorld for MissionLookupWorld<'_, 
                     .copied()
             })
             .unwrap_or(false);
+        let derived_destroyed = self
+            .world
+            .airplane(actor)
+            .is_ok_and(|plane| plane.is_destroyed());
         let dead = self.world.actor_dead(actor).unwrap_or(false);
-        Ok(Some(bridge_destroyed || dead))
+        Ok(Some(bridge_destroyed || derived_destroyed || dead))
     }
 
     fn wagon_last_node(&mut self, actor: ActorReferenceId) -> Result<Option<i32>, RuntimeError> {
@@ -1426,6 +1441,12 @@ impl<D: MissionProgramDiagnostic> RuntimeLookupWorld for MissionLookupWorld<'_, 
             .m62_bridge
             .as_ref()
             .and_then(|b| b.borrow().wagons_last_node.get(&actor.identity()).copied())
+            .or_else(|| {
+                self.world
+                    .wagon(actor)
+                    .ok()
+                    .and_then(|w| w.back_nodes.last().copied().map(|n| n as i32))
+            })
             .unwrap_or(-1);
         Ok(Some(last_node))
     }
@@ -1741,6 +1762,41 @@ impl<D: MissionProgramDiagnostic> RuntimeLookupWorld for MissionLookupWorld<'_, 
             }
         }
         Ok(false)
+    }
+
+    fn sound_volume(&self, frame: FrameReferenceId) -> Option<f32> {
+        crate::mission_load_session::mission_script_tick::presentation::sound_get_volume(
+            self.arena, frame,
+        )
+    }
+
+    fn car_table_line(&self, car: ActorReferenceId) -> Option<u32> {
+        use crate::actor_world::ActorVtable;
+        let base = self.world.state(car).ok()?;
+        if !matches!(base.vtable, ActorVtable::Car | ActorVtable::CarEx) {
+            return None;
+        }
+        let car_state = self.world.car(car).ok()?;
+        let model_name = car_state.model_name().unwrap_or(b"");
+        let idx = match self.car_database {
+            Some(db) => db.get_idx_by_model(model_name),
+            None => crate::car_database::CarDatabase::default().get_idx_by_model(model_name),
+        };
+        Some(idx)
+    }
+
+    fn enemy_hostile_state(&self, actor: ActorReferenceId) -> Option<bool> {
+        let base = self.world.state(actor).ok()?;
+        if base.vtable != crate::actor_world::ActorVtable::Entity {
+            return None;
+        }
+        let entity = self.world.entity(actor).ok()?;
+        Some(
+            entity
+                .game_init_state()
+                .action_manager
+                .is_normal_fight_watching(),
+        )
     }
 
     fn runtime_message_beep(

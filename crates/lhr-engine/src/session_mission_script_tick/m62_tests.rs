@@ -914,49 +914,54 @@ fn m62d_tutorial_freeride_extreme_opcodes_ctrl_taxi_pumper_water_phone_cache() {
 fn m62d_all_twenty_story_chapters_native_vm_and_intermezzo_chain() {
     let mut story_chapters = std::collections::BTreeSet::new();
     let mut story_scene_count = 0usize;
+    let mut total_scene_count = 0usize;
     for desc in CAMPAIGN_CHAPTERS {
+        total_scene_count += 1;
+        assert!(
+            script_owns_chapter(desc.scene_id),
+            "scene {} (Ch {}) must be native VM owned",
+            desc.scene_id,
+            desc.chapter_number
+        );
+        assert!(
+            is_dedicated_campaign_mission(desc.scene_id),
+            "scene {} (Ch {}) must be dedicated VM mission",
+            desc.scene_id,
+            desc.chapter_number
+        );
         if (1..=20).contains(&desc.chapter_number) {
             story_chapters.insert(desc.chapter_number);
             story_scene_count += 1;
-            assert!(
-                script_owns_chapter(desc.scene_id),
-                "story scene {} (Ch {}) must be native VM owned",
-                desc.scene_id,
-                desc.chapter_number
-            );
-            assert!(is_dedicated_campaign_mission(desc.scene_id));
         } else {
             assert!(
                 matches!(desc.chapter_number, 0 | 99),
-                "only TUTORIAL (0) and EXTREME (99) remain host fallbacks"
+                "non-story scenes must only be TUTORIAL (0) or EXTREME (99)"
             );
-            assert!(!script_owns_chapter(desc.scene_id));
-            assert!(!is_dedicated_campaign_mission(desc.scene_id));
         }
     }
     assert_eq!(story_chapters.len(), 20, "all 20/20 story chapters native");
     assert_eq!(story_scene_count, 63, "all 63/63 story scenes native");
+    assert_eq!(
+        total_scene_count, 65,
+        "all 65 scenes (TUTORIAL + 63 story + EXTREME) native VM owned"
+    );
 
-    // Verify authentic retail intermezzo progression chain between chapters:
-    // Ch 6 -> intermezzo02 -> Ch 7, Ch 8 (mise08-mesto) -> intermezzo03 -> Ch 9,
-    // Ch 10 -> intermezzo04 -> Ch 11, Ch 14 -> Ch 15, Ch 18 -> fmv intermezzo05 -> Ch 19.
+    // Verify authentic retail 4-chapter intermezzo progression chain:
+    // Ch 4 (mise04-krajina) -> intermezzo02 -> Ch 5 (MISE05-SALIERY),
+    // Ch 8 -> intermezzo03 -> Ch 9 (MISE09-SALIERY),
+    // Ch 12 -> intermezzo4 (alias intermezzo04) -> Ch 13 (MISE13-MESTO),
+    // Ch 16 -> fmv intermezzo05 -> Ch 17 (mise17-saliery).
     assert_eq!(STORY_INTERMEZZO_LINKS.len(), 4);
-    assert_eq!(next_campaign_scene("mise06-oslava"), Some("intermezzo02"));
-    assert_eq!(next_campaign_scene("intermezzo02"), Some("MISE07-SALIERY"));
-    assert_eq!(next_campaign_scene("intermezzo2"), Some("MISE07-SALIERY"));
+    assert_eq!(next_campaign_scene("MISE04-KRAJINA"), Some("intermezzo02"));
+    assert_eq!(next_campaign_scene("intermezzo02"), Some("MISE05-SALIERY"));
+    assert_eq!(next_campaign_scene("intermezzo2"), Some("MISE05-SALIERY"));
     assert_eq!(next_campaign_scene("intermezzo03"), Some("MISE09-SALIERY"));
     assert_eq!(next_campaign_scene("intermezzo3"), Some("MISE09-SALIERY"));
-    assert_eq!(next_campaign_scene("MISE10-LETISTE"), Some("intermezzo04"));
-    assert_eq!(next_campaign_scene("intermezzo04"), Some("MISE11-SALIERY"));
-    assert_eq!(next_campaign_scene("intermezzo4"), Some("MISE11-SALIERY"));
-    assert_eq!(next_campaign_scene("mise14-parnik"), Some("mise15-saliery"));
-    assert_eq!(
-        next_campaign_scene("mise18-pristav"),
-        Some("fmv intermezzo05")
-    );
+    assert_eq!(next_campaign_scene("intermezzo4"), Some("MISE13-MESTO"));
+    assert_eq!(next_campaign_scene("intermezzo04"), Some("MISE13-MESTO"));
     assert_eq!(
         next_campaign_scene("fmv intermezzo05"),
-        Some("MISE19-PAULI")
+        Some("mise17-saliery")
     );
     for &(intermezzo, _) in STORY_INTERMEZZO_LINKS {
         assert!(is_story_intermezzo(intermezzo));
@@ -1530,5 +1535,482 @@ fn m62d_lookup_bridge_reads_world_translation_under_translated_parent() {
         .arena
         .link_frame(car_frame, Some(primary), 0)
         .unwrap();
+    m.finish();
+}
+
+#[test]
+fn m63_live_wiring_setpieces_phobj_impuls_and_lookup_queries() {
+    use crate::ai_entity_core::{
+        AIACTION_NORMALFIGHT, ESCRIPTF_JOB_DONE2, NORMALFIGHT_STATE_WATCH,
+    };
+    use crate::entity_actor::game_init::{AiActionRecord, OfficerOrder, FIGHTMODE_CORNER};
+    use crate::human_actor::ACTOR_BOX_NEW;
+
+    let mut m = TestMission::open("m63-live-opcodes", b"end\n");
+
+    let (player, _player_frame) = m62_spawn_named(
+        &mut m,
+        ACTOR_PLAYER,
+        b"tommy",
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+    );
+    m.session.game_inline.set_player(Some(player));
+
+    let (npc, npc_frame) = m62_spawn_named(
+        &mut m,
+        ACTOR_ENTITY,
+        b"guard_m63",
+        [2.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+    );
+    let (_target_npc, _target_frame) = m62_spawn_named(
+        &mut m,
+        ACTOR_ENTITY,
+        b"target_m63",
+        [10.0, 0.0, 4.0],
+        [0.0, 0.0, -1.0],
+    );
+    let (car, _car_frame) = m62_spawn_named(
+        &mut m,
+        ACTOR_CAR,
+        b"car_m63",
+        [0.0, 0.0, 12.0],
+        [0.0, 0.0, 1.0],
+    );
+    let (crate_box, _box_frame) = m62_spawn_named(
+        &mut m,
+        ACTOR_BOX_NEW,
+        b"box_m63",
+        [4.0, 0.0, 4.0],
+        [0.0, 0.0, 1.0],
+    );
+    {
+        let bx = m.world_mut().box_new_mut(crate_box).unwrap();
+        bx.thing.weight = 10.0;
+        bx.thing.center = [4.0, 0.5, 4.0];
+        bx.thing.inv_inertia = [0.2, 0.2, 0.2];
+        bx.thing.velocity = [0.0; 3];
+        bx.thing.rot_velocity = [0.0; 3];
+        let mut changed = false;
+        m.world_mut()
+            .set_actor_act_state(crate_box, ACTSTATE_INACTIVE, Some(&mut changed))
+            .unwrap();
+    }
+
+    let primary = m
+        .session
+        .arena
+        .scene_primary_sector(m.scene)
+        .unwrap()
+        .frame();
+    let look_point = m62_spawn_child_frame(&mut m, primary, b"look_pt", [5.0, 1.25, 8.0]);
+    let look_point_ref = m.session.arena.lookup_reference(look_point);
+    // Attach a real sound frame with a live audio id so SOUND_GETVOLUME reads it.
+    let sound_handle = m
+        .session
+        .driver
+        .create_sound_frame(&mut m.session.arena, &m.session.resources, m.scene)
+        .unwrap();
+    let sound_key = sound_handle.frame();
+    m.session
+        .arena
+        .set_frame_name(sound_key, Some(b"snd_m63"))
+        .unwrap();
+    m.session
+        .arena
+        .link_frame(sound_key, Some(primary), 0)
+        .unwrap();
+    m.session
+        .arena
+        .scene_add_frame(m.scene, sound_key)
+        .unwrap();
+    m.session.arena.release(sound_key).unwrap();
+    let sound_audio_id = m
+        .session
+        .arena
+        .sound(sound_handle)
+        .unwrap()
+        .audio_id()
+        .clone();
+    m.session
+        .arena
+        .host_sound_backend()
+        .unwrap()
+        .audio
+        .set_sound_volume(&sound_audio_id, 0.625)
+        .unwrap();
+
+    // Seed entity AI state: NormalFight watching + group membership + corner weights.
+    {
+        let ent = m.world_mut().entity_mut(npc).unwrap();
+        let gi = ent.game_init_state_mut();
+        gi.fight_modes.init(Some(npc));
+        gi.group_id = 7;
+        gi.action_manager.jobs.push(AiActionRecord {
+            action_type: AIACTION_NORMALFIGHT,
+            uid: 1,
+            parent_uid: 0,
+            flags: 0,
+            officer_order: OfficerOrder::NormalFight {
+                state: NORMALFIGHT_STATE_WATCH,
+            },
+        });
+    }
+    m.session
+        .gameplay_tick
+        .mission_scripts
+        .ai_groups
+        .push((7, npc));
+
+    // Script exercising:
+    // - SOUND_GETVOLUME (325) -> flt[0] == 0.625
+    // - GETCARLINENUMFROMTABLE (381) -> flt[1] == 0.0 (empty table miss returns 0)
+    // - ENEMY_GETHOSTILESTATE (382) -> flt[2] == 1.0 (watching entity), flt[3] stays 9.0 (non-entity)
+    // - HUMAN_LOOKTOFRAME (83) mode 1 (set_look_frame), mode 0 (PoseSetPoseNormal), clear (pose_null_rotate)
+    // - CAR_SETPROJECTOR (199)
+    // - HUMAN_THROWGRENADE (345) with PC quirk -60 -> +45 deg
+    // - NPC_SHUTUP (379)
+    // - HUMAN_SHUTUP (383)
+    // - PHOBJ_IMPULS (349)
+    // - ENTITY_GROUP_DEL (0x102c)
+    // - ENEMY_NAROHYSEVYSER (0x1038)
+    // - ENEMY_ACTION_SIDELOOK (0x1017) & ENEMY_ACTION_BACKLOOK (0x1018)
+    let script = concat!(
+        "commandblock 1\n",
+        "dim_flt 12\n",
+        "dim_frm 2\n",
+        "dim_act 4\n",
+        "let flt[3] = 9\n",
+        "findframe 0, \"snd_m63\"\n",
+        "findframe 1, \"look_pt\"\n",
+        "findactor 0, \"guard_m63\"\n",
+        "findactor 1, \"car_m63\"\n",
+        "findactor 2, \"box_m63\"\n",
+        "findactor 3, \"target_m63\"\n",
+        "sound_getvolume 0, 0\n",
+        "getcarlinenumfromtable 1, 1\n",
+        "enemy_gethostilestate 0, 2\n",
+        "enemy_gethostilestate 1, 3\n",
+        "human_looktoframe 0, 1, 1\n",
+        "car_setprojector 1, 12.5, 8.0, 20.0\n",
+        "human_throwgrenade 0, -60.0, 10.0\n",
+        "npc_shutup 1\n",
+        "human_shutup 0, 1\n",
+        "vect_set 4, 4.0, 0.5, 4.0\n",
+        "vect_set 7, 20.0, 0.0, 0.0\n",
+        "phobj_impuls 2, 4, 7\n",
+        "let flt[10] = 7\n",
+        "enemy_group_del flt[10], act[0]\n",
+        "enemy_narohysevyser\n",
+        "commandblock 0\n",
+        "enemy_action_sidelook 3, 40\n",
+        "end\n",
+    );
+    m62_attach_entity_program(&mut m, npc, script.as_bytes());
+
+    // Tick 1 executes the atomic commandblock; Tick 2 enters `enemy_action_sidelook 3, 40`.
+    m.tick(false);
+    m.tick(false);
+
+    let rt = m
+        .world()
+        .entity(npc)
+        .unwrap()
+        .program()
+        .unwrap()
+        .runtime()
+        .unwrap();
+    let floats = rt.fields.floats.as_deref().unwrap();
+    assert!((floats[0] - 0.625).abs() < 1e-4, "SOUND_GETVOLUME={}", floats[0]);
+    assert_eq!(floats[1], 0.0, "GETCARLINENUMFROMTABLE={}", floats[1]);
+    assert_eq!(floats[2], 1.0, "ENEMY_GETHOSTILESTATE entity={}", floats[2]);
+    assert_eq!(floats[3], 9.0, "ENEMY_GETHOSTILESTATE non-entity untouched");
+
+    // Verify HumanLookToFrame(mode=1), HumanShutUp, HumanThrowGrenade (PC quirk -60 -> +45 deg).
+    {
+        let human = m.world().human(npc).unwrap();
+        assert_eq!(human.look_frame(), Some(look_point_ref));
+        assert!(human.shut_up());
+        assert!(!human.runtime.throw_swung);
+        let expected_y = 45.0_f32.to_radians().sin() * 10.0;
+        assert!(
+            (human.runtime.throw_dir[1] - expected_y).abs() < 1e-3,
+            "throw_dir={:?} expected_y={expected_y}",
+            human.runtime.throw_dir
+        );
+    }
+    assert_eq!(
+        m.session.gameplay_tick.grenade_explosions.projectiles.len(),
+        1,
+        "HUMAN_THROWGRENADE must spawn a live throwable projectile"
+    );
+
+    // Verify CarSetProjector.
+    assert_eq!(
+        m.world().car(car).unwrap().projector_size(),
+        [12.5, 8.0, 20.0]
+    );
+    assert_eq!(
+        m.session
+            .gameplay_tick
+            .mission_scripts
+            .m62
+            .car_projectors
+            .get(&car.identity()),
+        Some(&[12.5, 8.0, 20.0])
+    );
+
+    // Verify NpcShutUp(1) => valid_scream == false.
+    assert!(!m.session.traffic_flags().valid_scream());
+
+    // Verify PhObjImpuls woke BoxNew and imparted linear velocity = impulse / weight = [2, 0, 0].
+    assert_eq!(
+        m.world().state(crate_box).unwrap().act_state(),
+        ACTSTATE_ACTIVE
+    );
+    let box_vel = m.world().box_new(crate_box).unwrap().thing.velocity;
+    assert!(
+        (box_vel[0] - 2.0).abs() < 1e-3,
+        "PHOBJ_IMPULS velocity={box_vel:?}"
+    );
+
+    // Verify EntityGroupDel & EnemyIgnoreCorners.
+    assert!(m.session.gameplay_tick.mission_scripts.ai_groups.is_empty());
+    assert_eq!(m.world().entity(npc).unwrap().game_init_state().group_id, 0);
+    assert_eq!(
+        m.world()
+            .entity(npc)
+            .unwrap()
+            .game_init_state()
+            .fight_modes
+            .modes[FIGHTMODE_CORNER as usize]
+            .weight,
+        [0.0; 5]
+    );
+
+    // Advance > 40ms so SideLook expires and sets ESCRIPTF_JOB_DONE2, unparking the entity.
+    m.session
+        .gameplay_tick
+        .mission_scripts
+        .m62
+        .entity_look_jobs
+        .get(&npc.identity())
+        .expect("SideLook job active");
+    for _ in 0..4 {
+        m.tick(false);
+    }
+    assert!(
+        !m.session
+            .gameplay_tick
+            .mission_scripts
+            .m62
+            .entity_look_jobs
+            .contains_key(&npc.identity()),
+        "SideLook timed job must complete and clear"
+    );
+    // Ensure `npc_frame` is used cleanly and zero leaks on teardown.
+    assert!(m.session.arena.frame(npc_frame).is_ok());
+    m.finish();
+
+    // Exercise HumanLookToFrame(mode=0) with NO +1.7 Y offset and clear (pose_null_rotate)
+    // plus EntityBackLook (2000ms) and NpcShutUp(0) => valid_scream == true.
+    let mut m2 = TestMission::open("m63-wiring-b", b"end\n");
+    m2.session.traffic_flags_mut().set_valid_scream(false);
+    let primary2 = m2
+        .session
+        .arena
+        .scene_primary_sector(m2.scene)
+        .unwrap()
+        .frame();
+    let look_point2 = m62_spawn_child_frame(&mut m2, primary2, b"look_pt", [5.0, 1.25, 8.0]);
+    let look_point2_ref = m2.session.arena.lookup_reference(look_point2);
+
+    let (npc2, _) = m62_spawn_named(
+        &mut m2,
+        ACTOR_ENTITY,
+        b"guard_m63_b",
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+    );
+    m62_attach_entity_program(
+        &mut m2,
+        npc2,
+        b"commandblock 1\ndim_frm 1\ndim_act 1\nfindframe 0, \"look_pt\"\nfindactor 0, \"guard_m63_b\"\nhuman_looktoframe 0, 0, 0\nnpc_shutup 0\ncommandblock 0\nenemy_action_backlook 9999\nend\n",
+    );
+
+    // Also verify HumanLookToFrame clear (out-of-range frame reg) calls pose_null_rotate.
+    let (npc3, _) = m62_spawn_named(
+        &mut m2,
+        ACTOR_ENTITY,
+        b"guard_m63_c",
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+    );
+    m2.world_mut()
+        .human_mut(npc3)
+        .unwrap()
+        .set_look_frame(Some(look_point2_ref));
+    m62_attach_entity_program(
+        &mut m2,
+        npc3,
+        b"commandblock 1\ndim_act 1\nfindactor 0, \"guard_m63_c\"\nhuman_looktoframe 0, -1\ncommandblock 0\nend\n",
+    );
+
+    // Tick 1 runs both commandblocks; Tick 2 enters `enemy_action_backlook 9999` (2000ms job).
+    m2.tick(false);
+    m2.tick(false);
+    assert!(m2.session.traffic_flags().valid_scream());
+    assert!(
+        (m2.world().human(npc2).unwrap().runtime.pose_pos[1] - 1.25).abs() < 1e-4,
+        "HUMAN_LOOKTOFRAME mode=0 must use exact frame world_pos with NO +1.7 Y offset"
+    );
+    assert_eq!(m2.world().human(npc3).unwrap().look_frame(), None);
+    assert_eq!(
+        m2.session
+            .gameplay_tick
+            .mission_scripts
+            .m62
+            .entity_look_jobs
+            .get(&npc2.identity())
+            .map(|j| j.remaining_ms),
+        Some(2000 - 16),
+        "EntityBackLook starts 2000ms timer and ticks down"
+    );
+    // Advance past 2000ms so BackLook completes and sets ESCRIPTF_JOB_DONE2.
+    let mut scripts = std::mem::take(&mut m2.session.gameplay_tick.mission_scripts);
+    m2.session.tick_m62_setpieces(&mut scripts, 2000);
+    m2.session.gameplay_tick.mission_scripts = scripts;
+    assert!(
+        m2.world()
+            .entity_process_state(npc2)
+            .unwrap()
+            .process_flags
+            & ESCRIPTF_JOB_DONE2
+            != 0,
+        "EntityBackLook expiry must set ESCRIPTF_JOB_DONE2"
+    );
+
+    m2.finish();
+}
+
+#[test]
+fn m63_derived_airplane_wagon_turnout_live_sync_and_zero_leak_teardown() {
+    use crate::derived_scene_actors::{
+        TurnoutRailState, ACTOR_AIRPLANE, ACTOR_TURNOUT, ACTOR_WAGON,
+    };
+
+    let mut m = TestMission::open("m63-derived-sync", b"end\n");
+    let primary = m
+        .session
+        .arena
+        .scene_primary_sector(m.scene)
+        .unwrap()
+        .frame();
+
+    // 1. Spawn real derived `ActorVtable::Airplane` with custom CT_ACTORDATA & `vrt`/`on_vrt` frames.
+    let (plane, plane_frame) = m62_spawn_named(
+        &mut m,
+        ACTOR_AIRPLANE,
+        b"plane_m63",
+        [0.0, 10.0, 0.0],
+        [0.0, 0.0, 1.0],
+    );
+    assert_eq!(m.world().state(plane).unwrap().vtable, ActorVtable::Airplane);
+    let vrt = m62_spawn_child_frame(&mut m, plane_frame, b"vrt1", [0.0, 0.0, 2.0]);
+    let on_vrt = m62_spawn_child_frame(&mut m, plane_frame, b"on_vrt1", [0.0, 0.0, 2.0]);
+    m.session.arena.set_frame_on(vrt, 1).unwrap();
+    m.session.arena.set_frame_on(on_vrt, 0).unwrap();
+    {
+        let p = m.world_mut().airplane_mut(plane).unwrap();
+        p.acceleration = 12.0;
+        p.max_speed = 40.0;
+        p.max_energy = 500.0;
+        p.taxi_speed = 8.0;
+        p.apply_game_init(
+            vec![(vrt, true)],
+            vec![(on_vrt, false)],
+            Some([0.0, 0.0, 1.0]),
+            [None; 4],
+        );
+    }
+
+    // 2. Spawn real derived `ActorVtable::Turnout` with `rail1`/`rail2` frames.
+    let (turnout, _turnout_frame) = m62_spawn_named(
+        &mut m,
+        ACTOR_TURNOUT,
+        b"turnout_m63",
+        [0.0, 0.0, 10.0],
+        [0.0, 0.0, 1.0],
+    );
+    assert_eq!(m.world().state(turnout).unwrap().vtable, ActorVtable::Turnout);
+    let rail1 = m62_spawn_child_frame(&mut m, primary, b"rail1", [0.0, 0.0, 10.0]);
+    let rail2 = m62_spawn_child_frame(&mut m, primary, b"rail2", [2.0, 0.0, 10.0]);
+    m.session.arena.set_frame_on(rail1, 1).unwrap();
+    m.session.arena.set_frame_on(rail2, 0).unwrap();
+    {
+        let t = m.world_mut().turnout_mut(turnout).unwrap();
+        t.max_angle = 0.5;
+        t.turn_speed = 0.05;
+        t.apply_game_init(Some((rail1, true)), Some((rail2, false)));
+        assert!(t.start_switch());
+        assert_eq!(t.state, TurnoutRailState::ToRail2);
+    }
+
+    // 3. Spawn real derived `ActorVtable::Wagon` with a `kolo01` wheel frame.
+    let (wagon, wagon_frame) = m62_spawn_named(
+        &mut m,
+        ACTOR_WAGON,
+        b"wagon_m63",
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+    );
+    assert_eq!(m.world().state(wagon).unwrap().vtable, ActorVtable::Wagon);
+    let wheel = m62_spawn_child_frame(&mut m, wagon_frame, b"kolo01", [0.0, 0.4, 1.0]);
+    {
+        let w = m.world_mut().wagon_mut(wagon).unwrap();
+        w.apply_game_init([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], vec![wheel], 2.0);
+        w.drive_speed = 4.0;
+    }
+
+    // Start airplane via script (`AIRPLANE_START` + `AIRPLANESHOWDAMAGE`) and tick.
+    let (ctrl, _) = m62_spawn_named(
+        &mut m,
+        ACTOR_ENTITY,
+        b"ctrl_m63",
+        [0.0, 0.0, -5.0],
+        [0.0, 0.0, 1.0],
+    );
+    m62_attach_entity_program(
+        &mut m,
+        ctrl,
+        b"commandblock 1\ndim_act 2\nfindactor 0, \"plane_m63\"\nfindactor 1, \"wagon_m63\"\nairplane_start 0, 1, 30.0\nairplaneshowdamage 0, 1\nwagon_setevent 1, 77\ncommandblock 0\nend\n",
+    );
+    m.tick(false);
+    // Tick turnout until switch finishes (`ToRail2` -> `Rail2`) & airplane accelerates.
+    let mut scripts = std::mem::take(&mut m.session.gameplay_tick.mission_scripts);
+    m.session.tick_m62_setpieces(&mut scripts, 50);
+    m.session.gameplay_tick.mission_scripts = scripts;
+
+    {
+        let p = m.world().airplane(plane).unwrap();
+        assert!(p.active_flight);
+        assert!(p.show_damage);
+        assert!(p.speed > 8.0, "airplane must accelerate using CT_ACTORDATA");
+        assert!(p.show_on_vrt && !p.show_vrt);
+    }
+    {
+        let t = m.world().turnout(turnout).unwrap();
+        assert_eq!(t.state, TurnoutRailState::Rail2);
+        assert!(t.switched);
+        assert!(!m.session.arena.graph.frame_is_on(rail1).unwrap());
+        assert!(m.session.arena.graph.frame_is_on(rail2).unwrap());
+    }
+    {
+        let w = m.world().wagon(wagon).unwrap();
+        assert_eq!(w.event_id, 77);
+    }
+
+    // Teardown calls `derived_scene_actor_game_done` and restores rail/propeller visibility with zero leaks.
     m.finish();
 }

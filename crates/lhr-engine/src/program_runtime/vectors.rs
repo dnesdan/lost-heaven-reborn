@@ -49,7 +49,8 @@ pub(super) fn test_line(
 }
 
 impl<B: RuntimeBackend> Process<'_, B> {
-    // mafia-re 2a0d9f5 game/mission/C_program.cpp:6919-6930,6973-7010.
+    // mafia-re 2a0d9f5 game/mission/C_program.cpp:6744-6758,6822-6836,6855-6868,
+    // 6919-6954,6973-7010.
     // Invalid ranges skip the whole operation, including the collision query.
     // The PC register count is bounded by the bank, so check the span without
     // adding two to an untrusted signed script value.
@@ -58,15 +59,66 @@ impl<B: RuntimeBackend> Process<'_, B> {
         state: &ResetState,
         opcode: u32,
     ) -> Result<(), RuntimeError> {
-        let parameter = self.instructions.active()[state.program_counter as usize]
-            .parameter
-            .as_ref()
-            .and_then(InstructionParameter::extended_parameter);
         let count = *self.float_count as usize;
         let vector = |reg: i32| {
             let start = usize::try_from(reg).ok()?;
             (start.checked_add(3)? <= count).then_some(start)
         };
+        if matches!(opcode, 262 | 268 | 271) {
+            let [first, second] = self.pair_ints(state)?;
+            let bank = self.floats.as_deref_mut().unwrap_or_default();
+            match opcode {
+                // mafia-re game/mission/C_program.cpp:6744-6758 (VECT_COPY).
+                // Sequential loop preserves C++ overlapping aliasing semantics.
+                262 => {
+                    let (Some(dst), Some(src)) = (vector(first), vector(second)) else {
+                        return Ok(());
+                    };
+                    if bank.len() < count {
+                        return Err(RuntimeError::Domain("VECT_COPY incomplete register bank"));
+                    }
+                    for i in 0..3 {
+                        bank[dst + i] = bank[src + i];
+                    }
+                }
+                // mafia-re game/mission/C_program.cpp:6822-6836 (VECT_SUB_VECT).
+                // Sequential loop preserves C++ overlapping aliasing semantics.
+                268 => {
+                    let (Some(dst), Some(src)) = (vector(first), vector(second)) else {
+                        return Ok(());
+                    };
+                    if bank.len() < count {
+                        return Err(RuntimeError::Domain(
+                            "VECT_SUB_VECT incomplete register bank",
+                        ));
+                    }
+                    for i in 0..3 {
+                        bank[dst + i] -= bank[src + i];
+                    }
+                }
+                // mafia-re game/mission/C_program.cpp:6855-6868 (VECT_MAGNITUDE).
+                _ => {
+                    let (Some(src), Ok(dst)) = (vector(first), usize::try_from(second)) else {
+                        return Ok(());
+                    };
+                    if dst >= count {
+                        return Ok(());
+                    }
+                    if bank.len() < count {
+                        return Err(RuntimeError::Domain(
+                            "VECT_MAGNITUDE incomplete register bank",
+                        ));
+                    }
+                    let (x, y, z) = (bank[src], bank[src + 1], bank[src + 2]);
+                    bank[dst] = (x * x + y * y + z * z).sqrt();
+                }
+            }
+            return Ok(());
+        }
+        let parameter = self.instructions.active()[state.program_counter as usize]
+            .parameter
+            .as_ref()
+            .and_then(InstructionParameter::extended_parameter);
         let bank = self.floats.as_deref_mut().unwrap_or_default();
         match (opcode, parameter) {
             (261, Some(&ExtendedParameter::VectorSet { start, value })) => {
@@ -76,6 +128,36 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 bank.get_mut(i..i + 3)
                     .ok_or(RuntimeError::Domain("VECT_SET incomplete register bank"))?
                     .copy_from_slice(&value);
+            }
+            // mafia-re game/mission/C_program.cpp:6931-6954 (VECT_MUL_SCL).
+            // Re-reading `bank[sreg]` per lane preserves C++ sequential aliasing
+            // when `scalar.register` lies within `start..start+3`.
+            (263, Some(&ExtendedParameter::VectorMulScalar { start, scalar })) => {
+                let Some(dst) = vector(start) else {
+                    return Ok(());
+                };
+                if scalar.register == -1 {
+                    if bank.len() < count {
+                        return Err(RuntimeError::Domain(
+                            "VECT_MUL_SCL incomplete register bank",
+                        ));
+                    }
+                    for slot in &mut bank[dst..dst + 3] {
+                        *slot *= scalar.value;
+                    }
+                } else if let Ok(sreg) = usize::try_from(scalar.register) {
+                    if sreg < count {
+                        if bank.len() < count {
+                            return Err(RuntimeError::Domain(
+                                "VECT_MUL_SCL incomplete register bank",
+                            ));
+                        }
+                        for i in 0..3 {
+                            let s = bank[sreg];
+                            bank[dst + i] *= s;
+                        }
+                    }
+                }
             }
             (
                 295,

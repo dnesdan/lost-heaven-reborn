@@ -822,6 +822,11 @@ impl TrafficGameFlags {
         self.valid_scream = valid;
     }
 
+    /// Convenience alias for [`Self::set_global_valid_scream`] (`CMD_NPC_SHUTUP` 379).
+    pub fn set_valid_scream(&mut self, valid: bool) {
+        self.set_global_valid_scream(valid);
+    }
+
     /// `C_traffic_generator::EnableTaxiDriver`, GAME RVA 0x44fcf0
     /// (mafia-re game/ai/C_person_traffic.cpp:282-288).
     /// Disabling an enabled driver first ends every waver through the backend
@@ -2941,6 +2946,10 @@ mod tests {
         assert!(!flags.valid_scream());
         // Repeating the store is idempotent.
         flags.set_global_valid_scream(false);
+        assert!(!flags.valid_scream());
+        flags.set_valid_scream(true);
+        assert!(flags.valid_scream());
+        flags.set_valid_scream(false);
         assert!(!flags.valid_scream());
     }
 

@@ -1762,11 +1762,15 @@ fn ordered_actor_and_program_roots_share_the_live_scene_map_and_terminal_owner()
 #[test]
 fn unsupported_named_actor_stops_at_kind_read_and_preserves_prior_program_and_actor() {
     use crate::actor_world::ActorSource;
+    let truncated_second = chunk(
+        0xae21,
+        &[chunk(0xae23, b"second\0"), chunk(0xae22, &[9u8, 0])].concat(),
+    );
     let bytes = scene2(
         &[
             chunk(0xae20, &actor_record(b"first", 1, b"")),
             chunk(0xae50, &program_record(b"retained", b"source")),
-            chunk(0xae20, &actor_record(b"second", 9, b"")),
+            chunk(0xae20, &truncated_second),
             chunk(0x4000, &object(9, b"unreached", &[])),
         ]
         .concat(),
@@ -1789,8 +1793,8 @@ fn unsupported_named_actor_stops_at_kind_read_and_preserves_prior_program_and_ac
         panic!("wrong failure");
     };
     assert_eq!(error.entry, 0x544a16);
-    assert_eq!(error.cursor, kind.offset + 10);
-    assert!(error.detail.contains("UnsupportedKind(9)"));
+    assert_eq!(error.cursor, kind.offset + 6);
+    assert!(error.detail.contains("truncated actor kind"));
     let loader = session.loader().unwrap();
     assert_eq!(
         loader
@@ -1986,7 +1990,7 @@ fn bridge_kind_loads_linked_flap_and_skips_unlinked_prefix() {
 #[test]
 fn padded_kind_field_is_closed_before_factory_failure_and_preserves_registered_prefix() {
     use crate::actor_world::ActorSource;
-    let unavailable = chunk(
+    let refused_padded = chunk(
         0xae21,
         &[
             chunk(0xae23, b"second\0"),
@@ -1995,6 +1999,7 @@ fn padded_kind_field_is_closed_before_factory_failure_and_preserves_registered_p
                 &[9u32.to_le_bytes().as_slice(), b"unread padding"].concat(),
             ),
             chunk(0xae24, b"must not reach actor data"),
+            chunk(0xae23, b"unterminated"),
         ]
         .concat(),
     );
@@ -2002,7 +2007,7 @@ fn padded_kind_field_is_closed_before_factory_failure_and_preserves_registered_p
         &[
             chunk(0xae20, &actor_record(b"first", 1, b"")),
             chunk(0xae50, &program_record(b"retained", b"source")),
-            chunk(0xae20, &unavailable),
+            chunk(0xae20, &refused_padded),
             chunk(0x4000, &object(9, b"unreached", &[])),
         ]
         .concat(),
@@ -2010,7 +2015,7 @@ fn padded_kind_field_is_closed_before_factory_failure_and_preserves_registered_p
     let root = lhr_assets::scene_actor_stream::scene2_root(&bytes).unwrap();
     let actor_root = root.children().nth(3).unwrap().unwrap();
     let record = actor_root.children().next().unwrap().unwrap();
-    let kind = record.children().nth(1).unwrap().unwrap();
+    let bad_name = record.children().nth(3).unwrap().unwrap();
     let fixture = Fixture::new(
         Some(&world(&[dummy(0, b"first"), dummy(0, b"second")])),
         Some(&bytes),
@@ -2025,8 +2030,8 @@ fn padded_kind_field_is_closed_before_factory_failure_and_preserves_registered_p
         panic!("wrong failure");
     };
     assert_eq!(error.entry, 0x544a16);
-    assert_eq!(error.cursor, kind.offset + kind.raw.len());
-    assert!(error.detail.contains("UnsupportedKind(9)"));
+    assert_eq!(error.cursor, bad_name.offset + 6);
+    assert!(error.detail.contains("unterminated actor frame name"));
     let loader = session.loader().unwrap();
     assert_eq!(loader.cursor, error.cursor);
     assert_eq!(loader.content.actors.cursor, error.cursor);

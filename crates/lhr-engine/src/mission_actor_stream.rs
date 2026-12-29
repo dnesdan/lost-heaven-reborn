@@ -422,6 +422,17 @@ impl MissionActorLoader {
                                 .init(actor, Some(frame), &mut frames)
                                 .map_err(|e| format!("{e:?}"))?
                         };
+                        if admitted && kind == 10 {
+                            // Original C_bottle::Init (GAME 0x4123c0) runs
+                            // DebustizeFrame(frm) after C_actor::Init(frm).
+                            let key = validate_frame(arena, frame)?;
+                            debustize_frame(arena, Some(key))?;
+                        }
+                        if admitted && kind == 32 {
+                            // Original C_public_physics::Init (GAME 0x443850)
+                            // delegates to C_PhThing::Init (GAME 0x459fd0).
+                            self.world.ph_thing_init(arena, actor)?;
+                        }
                         if admitted && kind == 20 {
                             // Original C_bridge::Init tail after the base
                             // init: the sibling flap frame resolves through
@@ -520,6 +531,46 @@ impl MissionActorLoader {
                             } else if kind == 28 {
                                 self.world
                                     .release_racecam(actor, &mut frames, backend)
+                                    .map_err(|e| format!("{e:?}"))?;
+                            } else if kind == 9 {
+                                self.world
+                                    .release_dyn_object(actor, &mut frames, backend)
+                                    .map_err(|e| format!("{e:?}"))?;
+                            } else if kind == 10 {
+                                self.world
+                                    .release_bottle(actor, &mut frames, backend)
+                                    .map_err(|e| format!("{e:?}"))?;
+                            } else if kind == 21 {
+                                self.world
+                                    .release_dog(actor, &mut frames, backend)
+                                    .map_err(|e| format!("{e:?}"))?;
+                            } else if kind == 22 {
+                                self.world
+                                    .release_airplane(actor, &mut frames, backend)
+                                    .map_err(|e| format!("{e:?}"))?;
+                            } else if kind == 23 {
+                                self.world
+                                    .release_seagull(actor, &mut frames, backend)
+                                    .map_err(|e| format!("{e:?}"))?;
+                            } else if kind == 24 {
+                                self.world
+                                    .release_turnout(actor, &mut frames, backend)
+                                    .map_err(|e| format!("{e:?}"))?;
+                            } else if kind == 29 {
+                                self.world
+                                    .release_scatter(actor, &mut frames, backend)
+                                    .map_err(|e| format!("{e:?}"))?;
+                            } else if kind == 30 {
+                                self.world
+                                    .release_wagon(actor, &mut frames, backend)
+                                    .map_err(|e| format!("{e:?}"))?;
+                            } else if kind == 31 {
+                                self.world
+                                    .release_irenka(actor, &mut frames, backend)
+                                    .map_err(|e| format!("{e:?}"))?;
+                            } else if kind == 32 {
+                                self.world
+                                    .release_public_physics_actor(actor, &mut frames, backend)
                                     .map_err(|e| format!("{e:?}"))?;
                             } else {
                                 self.world
@@ -714,16 +765,95 @@ impl MissionActorLoader {
                                 self.pending_load_data = None;
                                 return Ok(());
                             }
-                            if self.world.permissive_original_data()
-                                && self
-                                    .current_kind
-                                    .is_some_and(is_permissive_original_actor_kind)
-                            {
-                                // Permissive original-data fallback: remaining
-                                // Game.exe actor kinds constructed as base
-                                // C_actor skip class-specific CT_ACTORDATA
-                                // payloads cleanly and advance to the chunk end.
+                            if self.current_kind == Some(9) {
+                                // Original C_dyn_object::LoadData (GAME 0x419b80):
+                                // 24-byte payload (`version == 0x11`, density,
+                                // friction, side_friction, restitution,
+                                // is_cylinder, 3B padding).
+                                let mut reader = ActorDataReader::new(field.payload);
+                                let result = self.world.load_dyn_object_data(actor, &mut reader);
+                                self.cursor = field.offset + 6 + reader.position();
+                                result.map_err(|e| format!("{e:?}"))?;
+                                self.pending_load_data = None;
+                                return Ok(());
+                            }
+                            if self.current_kind == Some(10) {
+                                // Original C_bottle::LoadData (0x4aa490): 0-byte no-op.
+                                let result = self.world.load_bottle_data(actor);
                                 self.cursor = field.offset + 6;
+                                result.map_err(|e| format!("{e:?}"))?;
+                                self.pending_load_data = None;
+                                return Ok(());
+                            }
+                            if self.current_kind == Some(21) {
+                                // Original C_dog::LoadData (GAME 0x434410):
+                                // 46-byte payload.
+                                let mut reader = ActorDataReader::new(field.payload);
+                                let result = self.world.load_dog_data(actor, &mut reader);
+                                self.cursor = field.offset + 6 + reader.position();
+                                result.map_err(|e| format!("{e:?}"))?;
+                                self.pending_load_data = None;
+                                return Ok(());
+                            }
+                            if self.current_kind == Some(22) {
+                                // Original C_airplane::LoadData (GAME 0x4097c0):
+                                // 69-byte payload (preserving subnormal f32s).
+                                let mut reader = ActorDataReader::new(field.payload);
+                                let result = self.world.load_airplane_data(actor, &mut reader);
+                                self.cursor = field.offset + 6 + reader.position();
+                                result.map_err(|e| format!("{e:?}"))?;
+                                self.pending_load_data = None;
+                                return Ok(());
+                            }
+                            if self.current_kind == Some(23) {
+                                // Original C_seagull::LoadData (0x4aa440): 0-byte no-op.
+                                let result = self.world.load_seagull_data(actor);
+                                self.cursor = field.offset + 6;
+                                result.map_err(|e| format!("{e:?}"))?;
+                                self.pending_load_data = None;
+                                return Ok(());
+                            }
+                            if self.current_kind == Some(24) {
+                                // Original C_turnout::LoadData (GAME 0x4bc600):
+                                // 90-byte payload.
+                                let mut reader = ActorDataReader::new(field.payload);
+                                let result = self.world.load_turnout_data(actor, &mut reader);
+                                self.cursor = field.offset + 6 + reader.position();
+                                result.map_err(|e| format!("{e:?}"))?;
+                                self.pending_load_data = None;
+                                return Ok(());
+                            }
+                            if self.current_kind == Some(29) {
+                                // Original C_scatter::LoadData (GAME 0x58e470):
+                                // 32-byte payload (no version byte).
+                                let mut reader = ActorDataReader::new(field.payload);
+                                let result = self.world.load_scatter_data(actor, &mut reader);
+                                self.cursor = field.offset + 6 + reader.position();
+                                result.map_err(|e| format!("{e:?}"))?;
+                                self.pending_load_data = None;
+                                return Ok(());
+                            }
+                            if self.current_kind == Some(30) {
+                                // Original C_wagon::LoadData (0x4aa440): 0-byte no-op.
+                                let result = self.world.load_wagon_data(actor);
+                                self.cursor = field.offset + 6;
+                                result.map_err(|e| format!("{e:?}"))?;
+                                self.pending_load_data = None;
+                                return Ok(());
+                            }
+                            if self.current_kind == Some(31) {
+                                // Original C_irenka::LoadData (0x4aa490): 0-byte no-op.
+                                let result = self.world.load_irenka_data(actor);
+                                self.cursor = field.offset + 6;
+                                result.map_err(|e| format!("{e:?}"))?;
+                                self.pending_load_data = None;
+                                return Ok(());
+                            }
+                            if self.current_kind == Some(32) {
+                                // Original C_public_physics::LoadData (0x4aa490): 0-byte no-op.
+                                let result = self.world.load_public_physics_data(actor);
+                                self.cursor = field.offset + 6;
+                                result.map_err(|e| format!("{e:?}"))?;
                                 self.pending_load_data = None;
                                 return Ok(());
                             }
@@ -1320,34 +1450,42 @@ mod tests {
         );
     }
     #[test]
-    fn unsupported_next_factory_stops_at_kind_without_registering_later_actors() {
-        let (mut loader, mut model, r) = setup();
-        loader
-            .publish_loaded_frame(model.arena(), b"actual", r)
-            .unwrap();
-        let bytes = input(
-            &[
-                chunk(0xae23, b"actual\0"),
-                chunk(0xae22, &9u32.to_le_bytes()),
-                chunk(0xae22, &5u32.to_le_bytes()),
-            ]
-            .concat(),
-        );
-        let mut storage = Storage::default();
-        let error = loader
-            .load_collection(
-                collection(&bytes),
-                model.arena_mut(),
-                None,
-                &[],
-                &mut storage,
-            )
-            .unwrap_err();
-        assert!(error.detail.contains("UnsupportedKind(9)"));
-        assert_eq!(storage.next, 0);
-        assert!(loader.world.source(ActorSource::Primary).is_empty());
-        assert!(loader.world.source(ActorSource::Static).is_empty());
-        assert!(loader.current_actor.is_none());
+    fn dyn_object_and_scatter_wrong_frame_run_derived_release_before_discarding_payload() {
+        for kind in [9u32, 29u32] {
+            let (mut loader, mut model, frame) = setup();
+            loader
+                .publish_loaded_frame(model.arena(), b"actual", frame)
+                .unwrap();
+            let bytes = input(
+                &[
+                    chunk(0xae23, b"actual\0"),
+                    chunk(0xae22, &kind.to_le_bytes()),
+                    chunk(0xae24, b"not consumed"),
+                ]
+                .concat(),
+            );
+            let mut storage = Storage::default();
+            loader
+                .load_collection(
+                    collection(&bytes),
+                    model.arena_mut(),
+                    None,
+                    &[],
+                    &mut storage,
+                )
+                .unwrap();
+            assert_eq!(storage.next, 1);
+            assert!(loader.current_actor.is_none());
+            assert_eq!(loader.world.actor_count, 0);
+            assert!(loader.world.source(ActorSource::Primary).is_empty());
+            assert!(loader.world.source(ActorSource::Static).is_empty());
+            assert_eq!(
+                ModelActorFrames::borrow(model.arena_mut(), true)
+                    .actor_data(frame)
+                    .unwrap(),
+                FrameActorData::Null
+            );
+        }
     }
     #[test]
     fn padded_frame_field_is_closed_before_live_userdata_admission_fails() {
@@ -1459,62 +1597,76 @@ mod tests {
         assert!(loader.pending_load_data.is_none());
     }
     #[test]
-    fn permissive_original_data_loads_all_ten_remaining_actor_kinds_and_skips_payloads() {
+    fn all_ten_graduated_actor_kinds_load_derived_states_and_release_with_zero_leaks() {
         let backing = SourceBacking {
             storage: Some(ActorStorageId(9)),
             capacity: 16,
         };
-        let mut world = ActorWorld::new(0, 0, backing, backing, backing).unwrap();
-        world.set_permissive_original_data(true);
-        let frames: Vec<_> = PERMISSIVE_ORIGINAL_ACTOR_KINDS
-            .iter()
-            .map(|kind| {
-                let mut f = frame(1, None, [0.; 3]);
-                f.name_bytes = format!("perm_{kind}").into_bytes();
-                f
-            })
-            .collect();
-        let mut model = MaterializedModel::from_parsed(Arc::new(lhr_assets::Model {
-            materials: vec![],
-            frames,
-        }))
-        .unwrap();
+        let world = ActorWorld::new(0, 0, backing, backing, backing).unwrap();
+        let mut arena = ModelArena::default();
         let mut map = OriginalLoadMap::for_preceding_loader();
+        let expected = [
+            (9u32, ActorVtable::DynObject),
+            (10, ActorVtable::Bottle),
+            (21, ActorVtable::Dog),
+            (22, ActorVtable::Airplane),
+            (23, ActorVtable::Seagull),
+            (24, ActorVtable::Turnout),
+            (29, ActorVtable::Scatter),
+            (30, ActorVtable::Wagon),
+            (31, ActorVtable::Irenka),
+            (32, ActorVtable::PublicPhysics),
+        ];
         let mut published = Vec::new();
-        for (i, &kind) in PERMISSIVE_ORIGINAL_ACTOR_KINDS.iter().enumerate() {
-            let name = format!("perm_{kind}");
-            let r = ModelFrameLookup::borrow(model.arena(), true)
-                .reference(model.source_frame_keys()[i])
+        for &(kind, vtable) in &expected {
+            let m = arena.create_model().unwrap();
+            let name = format!("grad_{kind}");
+            let r = ModelFrameLookup::borrow(&arena, true)
+                .reference(m.root())
                 .unwrap();
-            map.publish_loaded_frame(model.arena(), name.as_bytes(), r)
+            map.publish_loaded_frame(&arena, name.as_bytes(), r)
                 .unwrap();
-            published.push((kind, r));
+            published.push((kind, vtable, r));
         }
+
+        let mut dyn_payload = crate::derived_scene_actors::DynObjectActorState::new();
+        dyn_payload.density = 40.0;
+        dyn_payload.friction = 0.6;
+        let mut dog_payload = crate::derived_scene_actors::DogActorState::new();
+        dog_payload.max_energy = 50.0;
+        let mut plane_payload = crate::derived_scene_actors::AirplaneActorState::new();
+        plane_payload.propeller_turn_start = f32::from_bits(0x0000_0002);
+        plane_payload.propeller_turn_max = f32::from_bits(0x0000_0001);
+        let mut turnout_payload = crate::derived_scene_actors::TurnoutActorState::new();
+        turnout_payload.switched = true;
+        turnout_payload.max_angle = 1.2;
+        let mut scatter_payload = crate::derived_scene_actors::ScatterActorState::new();
+        scatter_payload.radius = 6.5;
+        scatter_payload.counts = [3, 0, 2, 0, 1, 0, 0];
+
         let mut records = Vec::new();
-        for &kind in &PERMISSIVE_ORIGINAL_ACTOR_KINDS {
-            let mut name_nul = format!("perm_{kind}").into_bytes();
+        for &(kind, _) in &expected {
+            let mut name_nul = format!("grad_{kind}").into_bytes();
             name_nul.push(0);
-            records.extend(chunk(
-                0xae21,
-                &[
-                    chunk(0xae23, &name_nul),
-                    chunk(0xae22, &kind.to_le_bytes()),
-                    chunk(0xae24, &[0xde, 0xad, 0xbe, 0xef, kind as u8]),
-                ]
-                .concat(),
-            ));
+            let payload: Vec<u8> = match kind {
+                9 => dyn_payload.save_data_bytes().to_vec(),
+                21 => dog_payload.save_data_bytes().to_vec(),
+                22 => plane_payload.save_data_bytes().to_vec(),
+                24 => turnout_payload.save_data_bytes().to_vec(),
+                29 => scatter_payload.save_data_bytes().to_vec(),
+                _ => Vec::new(),
+            };
+            let mut fields = vec![chunk(0xae23, &name_nul), chunk(0xae22, &kind.to_le_bytes())];
+            if !payload.is_empty() {
+                fields.push(chunk(0xae24, &payload));
+            }
+            records.extend(chunk(0xae21, &fields.concat()));
         }
         let bytes = chunk(0x4c53, &chunk(0xae20, &records));
         let mut loader = MissionActorLoader::new(world, map);
         let mut storage = Storage::default();
         loader
-            .load_collection(
-                collection(&bytes),
-                model.arena_mut(),
-                None,
-                &[],
-                &mut storage,
-            )
+            .load_collection(collection(&bytes), &mut arena, None, &[], &mut storage)
             .unwrap();
         assert_eq!(storage.next, 10);
         assert_eq!(loader.cursor, bytes.len());
@@ -1522,37 +1674,81 @@ mod tests {
         assert!(loader.interrupted_offset.is_none());
         let primary = loader.world.source(ActorSource::Primary).to_vec();
         assert_eq!(primary.len(), 10);
-        for ((kind, frame_ref), slot) in published.into_iter().zip(primary.iter()) {
+        for ((kind, vtable, frame_ref), slot) in published.into_iter().zip(primary.iter()) {
             let actor = slot.unwrap();
             let state = loader.world.state(actor).unwrap();
-            assert_eq!(state.vtable, ActorVtable::Base);
+            assert_eq!(state.vtable, vtable);
             assert_eq!(state.actor_type(), kind);
             assert_eq!(state.frame, Some(frame_ref));
             assert_eq!(state.byte_66, 1);
             assert_eq!(
-                ModelActorFrames::borrow(model.arena_mut(), true)
+                ModelActorFrames::borrow(&mut arena, true)
                     .actor_data(frame_ref)
                     .unwrap(),
                 FrameActorData::Present(Some(actor))
             );
+            match kind {
+                9 => assert_eq!(loader.world.dyn_object(actor).unwrap().density, 40.0),
+                21 => assert_eq!(loader.world.dog(actor).unwrap().max_energy, 50.0),
+                22 => {
+                    let plane = loader.world.airplane(actor).unwrap();
+                    assert_eq!(plane.propeller_turn_start.to_bits(), 0x0000_0002);
+                    assert_eq!(plane.propeller_turn_max.to_bits(), 0x0000_0001);
+                }
+                24 => assert!(loader.world.turnout(actor).unwrap().switched),
+                29 => assert_eq!(loader.world.scatter(actor).unwrap().radius, 6.5),
+                32 => assert!(loader.world.public_physics(actor).is_ok()),
+                _ => {}
+            }
         }
-        for slot in primary.into_iter().rev() {
+        for (&(kind, _), slot) in expected.iter().zip(primary.iter()).rev() {
             let actor = slot.unwrap();
             loader.world.unload_actor(Some(actor));
-            let frames = ModelActorFrames::borrow(model.arena_mut(), true);
-            assert_eq!(
-                loader
+            let mut frames = ModelActorFrames::borrow(&mut arena, true);
+            let remaining = match kind {
+                9 => loader
                     .world
-                    .release(
-                        actor,
-                        &mut ReleaseFrames {
-                            frames,
-                            backend: &mut storage,
-                        },
-                    )
+                    .release_dyn_object(actor, &mut frames, &mut storage)
                     .unwrap(),
-                0
-            );
+                10 => loader
+                    .world
+                    .release_bottle(actor, &mut frames, &mut storage)
+                    .unwrap(),
+                21 => loader
+                    .world
+                    .release_dog(actor, &mut frames, &mut storage)
+                    .unwrap(),
+                22 => loader
+                    .world
+                    .release_airplane(actor, &mut frames, &mut storage)
+                    .unwrap(),
+                23 => loader
+                    .world
+                    .release_seagull(actor, &mut frames, &mut storage)
+                    .unwrap(),
+                24 => loader
+                    .world
+                    .release_turnout(actor, &mut frames, &mut storage)
+                    .unwrap(),
+                29 => loader
+                    .world
+                    .release_scatter(actor, &mut frames, &mut storage)
+                    .unwrap(),
+                30 => loader
+                    .world
+                    .release_wagon(actor, &mut frames, &mut storage)
+                    .unwrap(),
+                31 => loader
+                    .world
+                    .release_irenka(actor, &mut frames, &mut storage)
+                    .unwrap(),
+                32 => loader
+                    .world
+                    .release_public_physics_actor(actor, &mut frames, &mut storage)
+                    .unwrap(),
+                _ => unreachable!(),
+            };
+            assert_eq!(remaining, 0);
         }
         assert_eq!(loader.world.actor_count, 0);
         assert!(loader.world.source(ActorSource::Primary).is_empty());

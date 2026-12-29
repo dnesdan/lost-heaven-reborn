@@ -193,13 +193,16 @@ impl CProgram {
     /// Source-only constructor: both vectors/register buffers and owner are null;
     /// budget +0x60 is 0.5. Untouched seed bytes are retained verbatim.
     pub fn construct(seed: ProgramSeed) -> Self {
+        Self::construct_with_vtable(seed, ProgramVtable::Base)
+    }
+    pub fn construct_with_vtable(seed: ProgramSeed, vtable: ProgramVtable) -> Self {
         Self {
             name: None,
             source: None,
             owner: None,
             seed,
             phase: ProgramPhase::Source,
-            vtable: ProgramVtable::Base,
+            vtable,
             runtime: None,
             runtime_started: false,
         }

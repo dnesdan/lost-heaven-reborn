@@ -5,7 +5,7 @@
 
 use super::{
     ftol_low_word, ActorReferenceId, ExtendedParameter, InstructionParameter, Process, ResetState,
-    RuntimeBackend, RuntimeEffect, RuntimeError,
+    RuntimeBackend, RuntimeEffect, RuntimeError, SetpieceOpKind, SetpieceTarget,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,6 +203,36 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 };
                 Lights { car, command }
             }
+            // mafia-re game/mission/C_program.cpp:6019-6030 (CAR_SETPROJECTOR).
+            199 => {
+                let Some(&ExtendedParameter::VectorSet {
+                    start: actor_reg,
+                    value,
+                }) = parameter.and_then(InstructionParameter::extended_parameter)
+                else {
+                    return Err(RuntimeError::Domain(
+                        "CAR_SETPROJECTOR parameters unavailable",
+                    ));
+                };
+                let Some(car) = actor(actor_reg)? else {
+                    return Ok(());
+                };
+                if let Ok(world) = self.backend.lookup_world() {
+                    if matches!(world.is_car(car), Ok(false)) {
+                        return Ok(());
+                    }
+                }
+                return self.effect(
+                    state,
+                    RuntimeEffect::SetpieceOp {
+                        op: SetpieceOpKind::CarSetProjector,
+                        target: SetpieceTarget::Actor(car),
+                        arg0: value[0].to_bits() as i32,
+                        arg1: value[1].to_bits() as i32,
+                        arg2_bits: value[2].to_bits(),
+                    },
+                );
+            }
             // mafia-re 2a0d9f5 game/mission/C_program.cpp:6557-6579.
             // The game player can differ from either player lookup slot.
             // A missing player leaves the old value in the destination.
@@ -307,6 +337,32 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     return Ok(());
                 };
                 return self.effect(state, RuntimeEffect::CarRepair { car });
+            }
+            // mafia-re game/mission/C_program.cpp:8386-8398 (GETCARLINENUMFROMTABLE).
+            381 => {
+                let [source, destination] = self.pair_ints(state)?;
+                let Some(car) = actor(source)? else {
+                    return Ok(());
+                };
+                if !(0..*self.float_count as i32).contains(&destination) {
+                    return Ok(());
+                }
+                if let Ok(world) = self.backend.lookup_world() {
+                    if matches!(world.is_car(car), Ok(false)) {
+                        return Ok(());
+                    }
+                }
+                if let Some(idx) = self.backend.script_car_table_line(car)? {
+                    let slot = self
+                        .floats
+                        .as_deref_mut()
+                        .and_then(|bank| bank.get_mut(destination as usize))
+                        .ok_or(RuntimeError::Domain(
+                            "GETCARLINENUMFROMTABLE float register unavailable",
+                        ))?;
+                    *slot = idx as f32;
+                }
+                return Ok(());
             }
             // mafia-re 2a0d9f5 game/mission/C_program.cpp:8172-8185.
             // An invalid float register selects level zero. An admitted

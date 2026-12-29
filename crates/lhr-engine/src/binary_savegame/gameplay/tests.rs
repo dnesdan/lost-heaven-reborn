@@ -40,7 +40,7 @@ fn saves(mission: &str, cash: i32) -> (BinarySaveSnapshot, GameSaveProfile) {
 fn menu_slot_and_mirror_stay_with_their_profile_across_unlock_changes() {
     let dir = unique_test_dir("menu_profiles");
     let (a, text_a) = saves("freeride", 700);
-    let (b, text_b) = saves("EXTREME", 90);
+    let (b, text_b) = saves("freeride", 90);
     let slot_a = binary_slot_path(&dir, 1, 0).unwrap();
     let slot_b = binary_slot_path(&dir, 0, 0).unwrap();
     save_slot_one(&dir, 1, "Řidič", &a, &text_a).unwrap();
@@ -171,7 +171,7 @@ fn inaccessible_corrupt_or_unrestorable_primary_never_uses_a_working_mirror() {
     fs::remove_file(&slot).unwrap();
     fs::create_dir(&slot).unwrap();
     assert!(load_slot_one(&dir, 0, "Tommy").is_err());
-    let (other, backup) = saves("EXTREME", 44);
+    let (other, backup) = saves("freeride", 44);
     assert!(save_slot_one(&dir, 0, "Tommy", &other, &backup).is_err());
     assert_eq!(fs::read(&mirror).unwrap(), good_mirror);
     fs::remove_dir(&slot).unwrap();

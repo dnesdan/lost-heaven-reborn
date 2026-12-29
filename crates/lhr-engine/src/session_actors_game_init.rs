@@ -149,10 +149,7 @@ impl TrafficModelPrediction {
 /// with mafia-re's class names (the original names for these classes).
 fn game_init_class(vtable: ActorVtable) -> (String, Option<ClassGameInit>) {
     match vtable {
-        // Factory kind 1 (ACTOR_ACTOR, 0x70 bytes) and permissive original-data
-        // fallback kinds (9, 10, 21..=24, 29..=32) use the base vtable; their
-        // GameInit is C_actor::GameInit itself and GameDone/teardown releases
-        // them cleanly via base_game_done / delete_base.
+        // Factory kind 1 (ACTOR_ACTOR, 0x70 bytes) uses the base vtable.
         ActorVtable::Base => ("C_actor".into(), Some(ClassGameInit::Actor)),
         ActorVtable::Detector => ("C_detector".into(), Some(ClassGameInit::Detector)),
         ActorVtable::Railway => ("C_railway".into(), Some(ClassGameInit::Railway)),
@@ -161,8 +158,19 @@ fn game_init_class(vtable: ActorVtable) -> (String, Option<ClassGameInit>) {
         ActorVtable::TrafficCar => ("C_traffic_car".into(), Some(ClassGameInit::TrafficCar)),
         ActorVtable::Pumper => ("C_pumper".into(), Some(ClassGameInit::Pumper)),
         ActorVtable::BoxNew => ("C_box_new".into(), Some(ClassGameInit::BoxNew)),
-        // A temporary public physics actor runs its own GameInit when added.
-        ActorVtable::PublicPhysics => ("C_public_physics".into(), None),
+        ActorVtable::DynObject => ("C_dyn_object".into(), Some(ClassGameInit::DynObject)),
+        ActorVtable::Bottle => ("C_bottle".into(), Some(ClassGameInit::Bottle)),
+        ActorVtable::Dog => ("C_dog".into(), Some(ClassGameInit::Dog)),
+        ActorVtable::Airplane => ("C_airplane".into(), Some(ClassGameInit::Airplane)),
+        ActorVtable::Seagull => ("C_seagull".into(), Some(ClassGameInit::Seagull)),
+        ActorVtable::Turnout => ("C_turnout".into(), Some(ClassGameInit::Turnout)),
+        ActorVtable::Scatter => ("C_scatter".into(), Some(ClassGameInit::Scatter)),
+        ActorVtable::Wagon => ("C_wagon".into(), Some(ClassGameInit::Wagon)),
+        ActorVtable::Irenka => ("C_irenka".into(), Some(ClassGameInit::Irenka)),
+        ActorVtable::PublicPhysics => (
+            "C_public_physics".into(),
+            Some(ClassGameInit::PublicPhysics),
+        ),
         ActorVtable::DropInWeapon => ("C_drop_in_weapon".into(), None),
         ActorVtable::Human => ("C_human".into(), Some(ClassGameInit::Human)),
         ActorVtable::Player => ("C_player".into(), Some(ClassGameInit::Player)),
@@ -207,6 +215,26 @@ enum ClassGameInit {
     Detector,
     /// GAME 0x567650 `C_box_new::GameInit`.
     BoxNew,
+    /// GAME 0x4195f0 `C_dyn_object::GameInit`.
+    DynObject,
+    /// GAME 0x413120 `C_bottle::GameInit`.
+    Bottle,
+    /// GAME 0x434690 `C_dog::GameInit`.
+    Dog,
+    /// GAME 0x409b00 `C_airplane::GameInit`.
+    Airplane,
+    /// GAME 0x59e890 `C_seagull::GameInit`.
+    Seagull,
+    /// GAME 0x4bc8c0 `C_turnout::GameInit`.
+    Turnout,
+    /// GAME 0x58e590 `C_scatter::GameInit`.
+    Scatter,
+    /// GAME 0x4f4d70 `C_wagon::GameInit`.
+    Wagon,
+    /// GAME 0x4458c0 `C_irenka::GameInit`.
+    Irenka,
+    /// GAME 0x47c3f0 `C_public_physics::GameInit` (`C_PhThing::GameInit` + `not_saved`, skipping `spawned_things` FIFO during initial load).
+    PublicPhysics,
     /// GAME 0x439eb0 `C_door::GameInit`.
     Door,
     /// GAME 0x44e500 `C_traffic_generator::GameInit`.
@@ -532,9 +560,29 @@ impl MissionLoadSession {
                 | ClassGameInit::ActorShot
                 | ClassGameInit::RailGenerator
                 | ClassGameInit::Racecam
-                | ClassGameInit::DonOcas => world
+                | ClassGameInit::DonOcas
+                | ClassGameInit::DynObject
+                | ClassGameInit::Bottle
+                | ClassGameInit::Dog
+                | ClassGameInit::Airplane
+                | ClassGameInit::Seagull
+                | ClassGameInit::Turnout
+                | ClassGameInit::Scatter
+                | ClassGameInit::Wagon
+                | ClassGameInit::Irenka => world
                     .base_game_init_admission(&self.arena, actor)
                     .map_err(|error| format!("mission actor {index}: {error}"))?,
+                ClassGameInit::PublicPhysics => {
+                    world
+                        .public_physics_game_init_admission(&self.arena, actor)
+                        .map_err(|error| format!("mission actor {index}: {error}"))?;
+                    self.arena.host_sound_backend().map_err(|error| {
+                        format!("mission actor {index}: C_public_physics::GameInit CreateFrame(FRAME_SOUND) needs the host sound backend: {error:?}")
+                    })?;
+                    self.arena.scene_primary_sector(scene).map_err(|error| {
+                        format!("mission actor {index}: C_public_physics::GameInit GetPrimarySector: {error:?}")
+                    })?;
+                }
                 ClassGameInit::Detector => {
                     world
                         .detector_game_init_admission(&self.arena, actor)
@@ -960,6 +1008,95 @@ impl MissionLoadSession {
                     Some(ClassGameInit::Clock) => self
                         .clock_game_init_in_session(scene, actor)
                         .map_err(|error| format!("mission actor {index} {class}: {error}"))?,
+                    Some(ClassGameInit::DynObject) => self
+                        .loader
+                        .as_mut()
+                        .ok_or("mission actors vanished during ActorsGameInit")?
+                        .content
+                        .actors
+                        .world
+                        .dyn_object_game_init(&mut self.arena, scene, actor)
+                        .map_err(|error| format!("mission actor {index} {class}: {error}"))?,
+                    Some(ClassGameInit::Bottle) => self
+                        .loader
+                        .as_mut()
+                        .ok_or("mission actors vanished during ActorsGameInit")?
+                        .content
+                        .actors
+                        .world
+                        .bottle_game_init(
+                            &mut self.arena,
+                            scene,
+                            actor,
+                            Some(self.game_inline.act_state_changed_mut()),
+                        )
+                        .map_err(|error| format!("mission actor {index} {class}: {error}"))?,
+                    Some(ClassGameInit::Dog) => self
+                        .loader
+                        .as_mut()
+                        .ok_or("mission actors vanished during ActorsGameInit")?
+                        .content
+                        .actors
+                        .world
+                        .dog_game_init(&mut self.arena, scene, actor)
+                        .map_err(|error| format!("mission actor {index} {class}: {error}"))?,
+                    Some(ClassGameInit::Airplane) => self
+                        .loader
+                        .as_mut()
+                        .ok_or("mission actors vanished during ActorsGameInit")?
+                        .content
+                        .actors
+                        .world
+                        .airplane_game_init(&mut self.arena, scene, actor)
+                        .map_err(|error| format!("mission actor {index} {class}: {error}"))?,
+                    Some(ClassGameInit::Seagull) => self
+                        .loader
+                        .as_mut()
+                        .ok_or("mission actors vanished during ActorsGameInit")?
+                        .content
+                        .actors
+                        .world
+                        .seagull_game_init(&mut self.arena, scene, actor)
+                        .map_err(|error| format!("mission actor {index} {class}: {error}"))?,
+                    Some(ClassGameInit::Turnout) => self
+                        .loader
+                        .as_mut()
+                        .ok_or("mission actors vanished during ActorsGameInit")?
+                        .content
+                        .actors
+                        .world
+                        .turnout_game_init(&mut self.arena, scene, actor)
+                        .map_err(|error| format!("mission actor {index} {class}: {error}"))?,
+                    Some(ClassGameInit::Scatter) => self
+                        .loader
+                        .as_mut()
+                        .ok_or("mission actors vanished during ActorsGameInit")?
+                        .content
+                        .actors
+                        .world
+                        .scatter_game_init(&mut self.arena, scene, actor)
+                        .map_err(|error| format!("mission actor {index} {class}: {error}"))?,
+                    Some(ClassGameInit::Wagon) => self
+                        .loader
+                        .as_mut()
+                        .ok_or("mission actors vanished during ActorsGameInit")?
+                        .content
+                        .actors
+                        .world
+                        .wagon_game_init(&mut self.arena, scene, actor)
+                        .map_err(|error| format!("mission actor {index} {class}: {error}"))?,
+                    Some(ClassGameInit::Irenka) => self
+                        .loader
+                        .as_mut()
+                        .ok_or("mission actors vanished during ActorsGameInit")?
+                        .content
+                        .actors
+                        .world
+                        .irenka_game_init(&mut self.arena, scene, actor)
+                        .map_err(|error| format!("mission actor {index} {class}: {error}"))?,
+                    Some(ClassGameInit::PublicPhysics) => self
+                        .public_physics_game_init_in_session(scene, actor)
+                        .map_err(|error| format!("mission actor {index} {class}: {error}"))?,
                     None => {
                         return Err(format!(
                             "mission actor {index}: {class} GameInit is not owned (the list changed after the preflight)"
@@ -1058,6 +1195,52 @@ impl MissionLoadSession {
             crate::clock_actor::ClockState::second_hand_reset_direction(),
         )?;
         Ok(())
+    }
+
+    /// `C_public_physics::GameInit` (GAME 0x47c3f0) for a scene-placed kind-32
+    /// actor during initial mission load: runs `C_PhThing::GameInit` +
+    /// `not_saved = true` + frame retain, skipping `spawned_things` FIFO since
+    /// `game->IsInitialized()` is false during `ActorsGameInit`.
+    fn public_physics_game_init_in_session(
+        &mut self,
+        scene: crate::scene_ownership::SceneKey,
+        actor: ActorReferenceId,
+    ) -> Result<(), String> {
+        let driver = &mut self.driver;
+        let resources = &self.resources;
+        let mut create_sound = |arena: &mut crate::model_loading::ModelArena| {
+            driver
+                .create_sound_frame(arena, resources, scene)
+                .map_err(|failure| {
+                    let mut detail = format!("{:?}", failure.error);
+                    if let Some(frame) = failure.frame {
+                        if let Err(error) = arena.release(frame.frame()) {
+                            detail.push_str(&format!("; releasing its frame: {error:?}"));
+                        }
+                    }
+                    detail
+                })
+        };
+        self.loader
+            .as_mut()
+            .ok_or("mission actors vanished during ActorsGameInit")?
+            .content
+            .actors
+            .world
+            .init_temporary_box(
+                &mut self.arena,
+                scene,
+                actor,
+                crate::ph_thing_state::ThingBox {
+                    weight: 1.0,
+                    velocity: [0.0; 3],
+                    friction: 0.45,
+                },
+                None,
+                &mut self.collision,
+                &mut create_sound,
+                self.game_inline.act_state_changed_mut(),
+            )
     }
 
     /// `C_box_new::GameInit` (GAME 0x567650) over this session's actors,
@@ -3075,6 +3258,24 @@ mod tests {
             ),
             (ActorVtable::Pumper, "C_pumper", ClassGameInit::Pumper),
             (ActorVtable::BoxNew, "C_box_new", ClassGameInit::BoxNew),
+            (
+                ActorVtable::DynObject,
+                "C_dyn_object",
+                ClassGameInit::DynObject,
+            ),
+            (ActorVtable::Bottle, "C_bottle", ClassGameInit::Bottle),
+            (ActorVtable::Dog, "C_dog", ClassGameInit::Dog),
+            (ActorVtable::Airplane, "C_airplane", ClassGameInit::Airplane),
+            (ActorVtable::Seagull, "C_seagull", ClassGameInit::Seagull),
+            (ActorVtable::Turnout, "C_turnout", ClassGameInit::Turnout),
+            (ActorVtable::Scatter, "C_scatter", ClassGameInit::Scatter),
+            (ActorVtable::Wagon, "C_wagon", ClassGameInit::Wagon),
+            (ActorVtable::Irenka, "C_irenka", ClassGameInit::Irenka),
+            (
+                ActorVtable::PublicPhysics,
+                "C_public_physics",
+                ClassGameInit::PublicPhysics,
+            ),
             (ActorVtable::Human, "C_human", ClassGameInit::Human),
             (ActorVtable::Player, "C_player", ClassGameInit::Player),
             (ActorVtable::Entity, "C_entity", ClassGameInit::Entity),
@@ -3115,11 +3316,10 @@ mod tests {
         use crate::actor_frames::ModelActorFrames;
         use crate::actor_world::{
             ActorAllocationBackend, ActorCollectionBackend, ActorDeallocationBackend,
-            ActorFrameBackend, ActorStorageId, ActorWorld, BaseActorSeed, FrameActorData,
-            SourceBacking, PERMISSIVE_ORIGINAL_ACTOR_KINDS,
+            ActorStorageId, ActorWorld, BaseActorSeed, SourceBacking,
+            PERMISSIVE_ORIGINAL_ACTOR_KINDS,
         };
         use crate::model_loading::ModelArena;
-        use crate::script_scheduler::FrameReferenceId;
 
         struct Backend {
             next: u32,
@@ -3171,110 +3371,301 @@ mod tests {
                 Ok(())
             }
         }
-        struct DeleteBackend<'a, 'b> {
-            frames: ModelActorFrames<'a>,
-            backend: &'b mut Backend,
-        }
-        impl ActorDeallocationBackend for DeleteBackend<'_, '_> {
-            fn free_actor(&mut self, world: &ActorWorld, id: u32) -> Result<(), String> {
-                self.backend.free_actor(world, id)
-            }
-        }
-        impl ActorFrameBackend for DeleteBackend<'_, '_> {
-            fn actor_data(
-                &mut self,
-                w: &mut ActorWorld,
-                f: FrameReferenceId,
-            ) -> Result<FrameActorData, String> {
-                ActorFrameBackend::actor_data(&mut self.frames, w, f)
-            }
-            fn clear_actor_data(
-                &mut self,
-                w: &mut ActorWorld,
-                f: FrameReferenceId,
-            ) -> Result<(), String> {
-                ActorFrameBackend::clear_actor_data(&mut self.frames, w, f)
-            }
-            fn find_child(
-                &mut self,
-                w: &mut ActorWorld,
-                f: FrameReferenceId,
-                n: &[u8],
-                flags: u32,
-            ) -> Result<Option<FrameReferenceId>, String> {
-                ActorFrameBackend::find_child(&mut self.frames, w, f, n, flags)
-            }
-            fn set_child_enabled(
-                &mut self,
-                w: &mut ActorWorld,
-                f: FrameReferenceId,
-                e: u32,
-            ) -> Result<(), String> {
-                ActorFrameBackend::set_child_enabled(&mut self.frames, w, f, e)
-            }
-            fn release_frame(
-                &mut self,
-                w: &mut ActorWorld,
-                f: FrameReferenceId,
-            ) -> Result<(), String> {
-                ActorFrameBackend::release_frame(&mut self.frames, w, f)
-            }
-        }
 
         let backing = SourceBacking {
             storage: Some(ActorStorageId(1)),
             capacity: 16,
         };
         let mut world = ActorWorld::new(0, 0, backing, backing, backing).unwrap();
-        world.set_permissive_original_data(true);
         let mut arena = ModelArena::default();
+        let audio = crate::runtime_audio::RuntimeAudio::default();
+        arena
+            .bind_host_sound_backend(crate::frame_sound::HostSoundBackend::new(1, &audio))
+            .unwrap();
         let scene = arena.construct_scene_owner_prefix().unwrap();
         let primary_sector = arena.scene_primary_sector(scene).unwrap().frame();
+        let mut collision = crate::game_collision::GameCollision::default();
+        collision.install_dynamic_grid_for_test(crate::game_collision::DynamicCollisionGrid {
+            min_x: -10.0,
+            min_z: -10.0,
+            cell_size_x: 10.0,
+            cell_size_z: 10.0,
+            width: 4,
+            height: 4,
+        });
+        // Add rail1 / rail2 frames in scene so C_turnout::GameInit resolves & toggles them.
+        let rail1 = arena
+            .insert(
+                crate::frame_transform::I3dFrameState::dummy(),
+                Some(0),
+                b"rail1".to_vec(),
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+        arena.link_frame(rail1, Some(primary_sector), 0).unwrap();
+        let rail2 = arena
+            .insert(
+                crate::frame_transform::I3dFrameState::dummy(),
+                Some(0),
+                b"rail2".to_vec(),
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+        arena.link_frame(rail2, Some(primary_sector), 0).unwrap();
         let baseline_frames = arena.live_frame_count();
         let mut backend = Backend { next: 0, freed: 0 };
+        let mut act_state_changed = false;
+        let expected = [
+            (
+                9u32,
+                ActorVtable::DynObject,
+                "C_dyn_object",
+                ClassGameInit::DynObject,
+            ),
+            (10, ActorVtable::Bottle, "C_bottle", ClassGameInit::Bottle),
+            (21, ActorVtable::Dog, "C_dog", ClassGameInit::Dog),
+            (
+                22,
+                ActorVtable::Airplane,
+                "C_airplane",
+                ClassGameInit::Airplane,
+            ),
+            (
+                23,
+                ActorVtable::Seagull,
+                "C_seagull",
+                ClassGameInit::Seagull,
+            ),
+            (
+                24,
+                ActorVtable::Turnout,
+                "C_turnout",
+                ClassGameInit::Turnout,
+            ),
+            (
+                29,
+                ActorVtable::Scatter,
+                "C_scatter",
+                ClassGameInit::Scatter,
+            ),
+            (30, ActorVtable::Wagon, "C_wagon", ClassGameInit::Wagon),
+            (31, ActorVtable::Irenka, "C_irenka", ClassGameInit::Irenka),
+            (
+                32,
+                ActorVtable::PublicPhysics,
+                "C_public_physics",
+                ClassGameInit::PublicPhysics,
+            ),
+        ];
         let mut actors = Vec::new();
-        for &kind in &PERMISSIVE_ORIGINAL_ACTOR_KINDS {
+        let mut extra_frames = Vec::new();
+        for &(kind, expected_vtable, expected_name, expected_class) in &expected {
             let actor = world.create_actor(kind, &mut backend).unwrap().unwrap();
             let model = arena.create_model().unwrap();
             arena
                 .link_frame(model.root(), Some(primary_sector), 0)
                 .unwrap();
+            if kind == 22 {
+                let vrt1 = arena
+                    .insert(
+                        crate::frame_transform::I3dFrameState::dummy(),
+                        Some(0),
+                        b"vrt1".to_vec(),
+                        Vec::new(),
+                        None,
+                    )
+                    .unwrap();
+                arena.link_frame(vrt1, Some(model.root()), 0).unwrap();
+                extra_frames.push(vrt1);
+                let on_vrt1 = arena
+                    .insert(
+                        crate::frame_transform::I3dFrameState::dummy(),
+                        Some(0),
+                        b"on_vrt1".to_vec(),
+                        Vec::new(),
+                        None,
+                    )
+                    .unwrap();
+                arena.link_frame(on_vrt1, Some(model.root()), 0).unwrap();
+                extra_frames.push(on_vrt1);
+            } else if kind == 30 {
+                let wheel = arena
+                    .insert(
+                        crate::frame_transform::I3dFrameState::dummy(),
+                        Some(0),
+                        b"vag.Kolo_LP".to_vec(),
+                        Vec::new(),
+                        None,
+                    )
+                    .unwrap();
+                arena.link_frame(wheel, Some(model.root()), 0).unwrap();
+                extra_frames.push(wheel);
+            }
             let frame_ref = arena.lookup_reference(model.root());
             {
                 let mut frames = ModelActorFrames::borrow(&mut arena, true);
                 assert!(world.init(actor, Some(frame_ref), &mut frames).unwrap());
             }
             let state = world.state(actor).unwrap();
+            assert_eq!(state.vtable, expected_vtable);
             assert_eq!(
                 game_init_class(state.vtable),
-                ("C_actor".to_string(), Some(ClassGameInit::Actor))
+                (expected_name.to_string(), Some(expected_class))
             );
             assert_eq!(state.actor_type(), kind);
             world.base_game_init_admission(&arena, actor).unwrap();
-            world.base_game_init(&mut arena, scene, actor).unwrap();
+            match kind {
+                9 => {
+                    world.dyn_object_mut(actor).unwrap().density = 0.0;
+                    world
+                        .dyn_object_game_init(&mut arena, scene, actor)
+                        .unwrap();
+                    let d = world.dyn_object(actor).unwrap();
+                    assert_eq!(d.density, 1.0);
+                    assert!(!d.awake);
+                }
+                10 => {
+                    world
+                        .bottle_game_init(&mut arena, scene, actor, Some(&mut act_state_changed))
+                        .unwrap();
+                    assert_eq!(
+                        world.state(actor).unwrap().act_state(),
+                        crate::actor_world::ACTSTATE_INACTIVE
+                    );
+                    assert_eq!(world.bottle(actor).unwrap().bounce, 0.4);
+                }
+                21 => {
+                    world.dog_game_init(&mut arena, scene, actor).unwrap();
+                    let dog = world.dog(actor).unwrap();
+                    assert_eq!(dog.energy, dog.max_energy);
+                    assert_eq!(dog.state, crate::dog_actor::DogState::Idle);
+                }
+                22 => {
+                    world.airplane_game_init(&mut arena, scene, actor).unwrap();
+                    let plane = world.airplane(actor).unwrap();
+                    assert_eq!(plane.vrt_frames.len(), 1);
+                    assert_eq!(plane.on_vrt_frames.len(), 1);
+                    assert!(plane.show_vrt);
+                    assert!(!plane.show_on_vrt);
+                }
+                23 => {
+                    world.seagull_game_init(&mut arena, scene, actor).unwrap();
+                    assert!(world.state(actor).unwrap().is_unknown65());
+                }
+                24 => {
+                    world.turnout_game_init(&mut arena, scene, actor).unwrap();
+                    let t = world.turnout(actor).unwrap();
+                    assert_eq!(t.rail1_frame, Some(rail1));
+                    assert_eq!(t.rail2_frame, Some(rail2));
+                    assert!(arena.graph.frame_is_on(rail1).unwrap());
+                    assert!(!arena.graph.frame_is_on(rail2).unwrap());
+                }
+                29 => {
+                    world.scatter_game_init(&mut arena, scene, actor).unwrap();
+                    assert!(world.state(actor).unwrap().is_unknown65());
+                }
+                30 => {
+                    world.wagon_game_init(&mut arena, scene, actor).unwrap();
+                    let wagon = world.wagon(actor).unwrap();
+                    assert_eq!(wagon.wheel_frames.len(), 1);
+                    assert_eq!(wagon.deactivate_count, 2);
+                }
+                31 => {
+                    world.irenka_game_init(&mut arena, scene, actor).unwrap();
+                    assert!(world.state(actor).unwrap().is_unknown65());
+                }
+                32 => {
+                    world
+                        .public_physics_game_init_admission(&arena, actor)
+                        .unwrap();
+                    let mut create_sound = |arena: &mut ModelArena| {
+                        arena
+                            .create_owned_sound_frame()
+                            .map_err(|e| format!("{e:?}"))
+                    };
+                    world
+                        .init_temporary_box(
+                            &mut arena,
+                            scene,
+                            actor,
+                            crate::ph_thing_state::ThingBox {
+                                weight: 1.0,
+                                velocity: [0.0; 3],
+                                friction: 0.45,
+                            },
+                            None,
+                            &mut collision,
+                            &mut create_sound,
+                            &mut act_state_changed,
+                        )
+                        .unwrap();
+                    assert!(world.state(actor).unwrap().is_unknown65());
+                }
+                _ => unreachable!(),
+            }
             assert!(world.state(actor).unwrap().alive());
-            assert!(!world.state(actor).unwrap().is_unknown65());
-            actors.push((actor, model));
+            actors.push((kind, actor, model));
         }
 
-        for (actor, model) in actors.into_iter().rev() {
-            world.base_game_done(&mut arena, actor).unwrap();
-            let frames = ModelActorFrames::borrow(&mut arena, true);
-            world
-                .delete_base(
-                    actor,
-                    1,
-                    &mut DeleteBackend {
-                        frames,
-                        backend: &mut backend,
-                    },
-                )
-                .unwrap();
+        for (kind, actor, model) in actors.into_iter().rev() {
+            if kind == 32 {
+                world
+                    .public_physics_game_done(actor, &mut arena, &mut collision)
+                    .unwrap();
+                let mut frames = ModelActorFrames::borrow(&mut arena, true);
+                world
+                    .delete_public_physics(actor, &mut frames, &mut backend)
+                    .unwrap();
+            } else {
+                assert!(world
+                    .derived_scene_actor_game_done(&mut arena, actor)
+                    .unwrap());
+                let mut frames = ModelActorFrames::borrow(&mut arena, true);
+                match kind {
+                    9 => world
+                        .delete_dyn_object(actor, 1, &mut frames, &mut backend)
+                        .unwrap(),
+                    10 => world
+                        .delete_bottle(actor, 1, &mut frames, &mut backend)
+                        .unwrap(),
+                    21 => world
+                        .delete_dog(actor, 1, &mut frames, &mut backend)
+                        .unwrap(),
+                    22 => world
+                        .delete_airplane(actor, 1, &mut frames, &mut backend)
+                        .unwrap(),
+                    23 => world
+                        .delete_seagull(actor, 1, &mut frames, &mut backend)
+                        .unwrap(),
+                    24 => world
+                        .delete_turnout(actor, 1, &mut frames, &mut backend)
+                        .unwrap(),
+                    29 => world
+                        .delete_scatter(actor, 1, &mut frames, &mut backend)
+                        .unwrap(),
+                    30 => world
+                        .delete_wagon(actor, 1, &mut frames, &mut backend)
+                        .unwrap(),
+                    31 => world
+                        .delete_irenka(actor, 1, &mut frames, &mut backend)
+                        .unwrap(),
+                    _ => unreachable!(),
+                }
+            }
             arena.destroy_model(model).unwrap();
         }
+        for extra in extra_frames {
+            arena.release(extra).unwrap();
+        }
+        assert!(arena.graph.frame_is_on(rail1).unwrap());
+        assert!(arena.graph.frame_is_on(rail2).unwrap());
+        collision.game_done().unwrap();
         assert_eq!(world.actor_count, 0);
         assert_eq!(backend.freed, PERMISSIVE_ORIGINAL_ACTOR_KINDS.len());
         assert_eq!(arena.live_actor_data_record_count(), 0);
         assert_eq!(arena.live_frame_count(), baseline_frames);
+        assert_eq!(audio.live_sound_count().unwrap(), 0);
     }
 }
