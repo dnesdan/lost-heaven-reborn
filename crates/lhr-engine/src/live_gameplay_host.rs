@@ -410,6 +410,10 @@ impl<P> InWindowFmvStateMachine<P> {
         self.active.is_some()
     }
 
+    pub(crate) fn active(&self) -> Option<&P> {
+        self.active.as_ref().map(|(_, player)| player)
+    }
+
     pub(crate) fn active_mut(&mut self) -> Option<&mut P> {
         self.active.as_mut().map(|(_, player)| player)
     }
@@ -478,6 +482,45 @@ impl<P> InWindowFmvStateMachine<P> {
         }
         self.queue.clear();
     }
+}
+
+/// Maximum wall-clock delta (ms) applied to a single FMV playback step before
+/// snapping the clock forward so OS hitches or window drags never backlog playback.
+const MAX_FMV_STEP_DELTA_MS: u32 = 250;
+
+/// Compute whole elapsed milliseconds since `*last_tick` while retaining any
+/// sub-millisecond remainder across high-FPS redraws (e.g. VSync OFF where each
+/// tick is `< 1 ms`, preventing a permanent frame-0 freeze).
+///
+/// When `elapsed > 250 ms`, caps the returned delta at `250 ms` and snaps
+/// `*last_tick = Some(now)` so hitches do not accumulate catch-up backlog.
+pub(crate) fn advance_fmv_clock_ms(last_tick: &mut Option<Instant>, now: Instant) -> u32 {
+    let Some(prev) = *last_tick else {
+        *last_tick = Some(now);
+        return 0;
+    };
+    let elapsed = now.saturating_duration_since(prev);
+    let max_step = Duration::from_millis(u64::from(MAX_FMV_STEP_DELTA_MS));
+    if elapsed > max_step {
+        *last_tick = Some(now);
+        return MAX_FMV_STEP_DELTA_MS;
+    }
+    let dt_ms = elapsed.as_millis() as u32;
+    if dt_ms > 0 {
+        *last_tick = Some(prev + Duration::from_millis(u64::from(dt_ms)));
+    }
+    dt_ms
+}
+
+/// Pacing deadline interval (~16 ms or tighter for >60 FPS videos, clamped to
+/// `8..=16 ms`) used to throttle FMV redraws in `about_to_wait`.
+pub(crate) fn fmv_frame_interval(fps: f32) -> Duration {
+    let default_ms = u64::from(FIXED_TICK_MS);
+    if !fps.is_finite() || fps <= 0.0 {
+        return Duration::from_millis(default_ms);
+    }
+    let period_ms = (1000.0 / fps).round() as u64;
+    Duration::from_millis(period_ms.clamp(8, default_ms))
 }
 
 /// Active DX12 fullscreen letterboxed FMV player backed by
@@ -573,6 +616,11 @@ impl InWindowFmvPlayer {
         })
     }
 
+    /// Pacing interval for scheduling the next FMV redraw deadline.
+    pub(crate) fn frame_interval(&self) -> Duration {
+        fmv_frame_interval(self.playback.fps())
+    }
+
     /// Advances playback, uploads any new frame reusing `self.canvas_rgba` with
     /// zero per-frame heap allocations, and presents to `swapchain`.
     /// Returns `Ok(true)` while playing, or `Ok(false)` at natural end-of-stream.
@@ -582,12 +630,7 @@ impl InWindowFmvPlayer {
         swapchain: &LoadingSwapchain<'static>,
         surface_config: &wgpu::SurfaceConfiguration,
     ) -> Result<bool, String> {
-        let now = Instant::now();
-        let dt_ms = self
-            .last_tick
-            .map(|prev| now.saturating_duration_since(prev).as_millis().min(250) as u32)
-            .unwrap_or(0);
-        self.last_tick = Some(now);
+        let dt_ms = advance_fmv_clock_ms(&mut self.last_tick, Instant::now());
 
         let src_w = self.playback.width();
         let src_h = self.playback.height();
@@ -2232,9 +2275,21 @@ pub(crate) fn apply_window_display_options(window: &Window, options: &GameOption
             window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
         }
         DisplayMode::Fullscreen => {
-            window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(
-                window.current_monitor(),
-            )));
+            let [target_w, target_h] = options.resolution_preset.dimensions();
+            let monitor = window.current_monitor();
+            let matching_mode = monitor.as_ref().and_then(|m| {
+                m.video_modes()
+                    .filter(|mode| {
+                        let size = mode.size();
+                        size.width == target_w && size.height == target_h
+                    })
+                    .max_by_key(|mode| (mode.bit_depth(), mode.refresh_rate_millihertz()))
+            });
+            let fullscreen = match matching_mode {
+                Some(mode) => winit::window::Fullscreen::Exclusive(mode),
+                None => winit::window::Fullscreen::Borderless(monitor),
+            };
+            window.set_fullscreen(Some(fullscreen));
         }
     }
 }
@@ -2347,6 +2402,13 @@ impl InteractiveInputTracker {
             }
             if matches_key_binding(bindings, BindableAction::RadioPrev, code) {
                 self.pending_radio_delta = -1;
+                matched_bindable = true;
+            }
+            if matches_key_binding(bindings, BindableAction::Crouch, code)
+                || matches_key_binding(bindings, BindableAction::MeleeBlock, code)
+                || matches_key_binding(bindings, BindableAction::Garage, code)
+                || matches_key_binding(bindings, BindableAction::Gunshop, code)
+            {
                 matched_bindable = true;
             }
             let shift_up_is_default = bindings.matches_token(
@@ -2521,12 +2583,43 @@ impl InteractiveInputTracker {
     /// player control options (`mouse_sensitivity`, `invert_mouse_y`,
     /// `manual_transmission`).
     pub fn take_tick_input_with_options(&mut self, options: &GameOptions) -> GameplayInputState {
-        let forward = f32::from(u8::from(self.held.contains(&KeyCode::KeyW)));
-        let backward = f32::from(u8::from(self.held.contains(&KeyCode::KeyS)));
-        let left = f32::from(u8::from(self.held.contains(&KeyCode::KeyA)));
-        let right = f32::from(u8::from(self.held.contains(&KeyCode::KeyD)));
-        let sprint_or_handbrake =
-            self.held.contains(&KeyCode::ShiftLeft) || self.held.contains(&KeyCode::ShiftRight);
+        let left_handed = options.key_bindings.is_left_handed_preset();
+        let (forward, backward, left, right, yaw_dir, pitch_dir) = if left_handed {
+            (
+                f32::from(u8::from(self.held.contains(&KeyCode::ArrowUp))),
+                f32::from(u8::from(self.held.contains(&KeyCode::ArrowDown))),
+                f32::from(u8::from(self.held.contains(&KeyCode::ArrowLeft))),
+                f32::from(u8::from(self.held.contains(&KeyCode::ArrowRight))),
+                f32::from(u8::from(self.held.contains(&KeyCode::KeyD)))
+                    - f32::from(u8::from(self.held.contains(&KeyCode::KeyA))),
+                f32::from(u8::from(self.held.contains(&KeyCode::KeyW)))
+                    - f32::from(u8::from(self.held.contains(&KeyCode::KeyS))),
+            )
+        } else {
+            (
+                f32::from(u8::from(self.held.contains(&KeyCode::KeyW))),
+                f32::from(u8::from(self.held.contains(&KeyCode::KeyS))),
+                f32::from(u8::from(self.held.contains(&KeyCode::KeyA))),
+                f32::from(u8::from(self.held.contains(&KeyCode::KeyD))),
+                f32::from(u8::from(self.held.contains(&KeyCode::ArrowRight)))
+                    - f32::from(u8::from(self.held.contains(&KeyCode::ArrowLeft))),
+                f32::from(u8::from(self.held.contains(&KeyCode::ArrowUp)))
+                    - f32::from(u8::from(self.held.contains(&KeyCode::ArrowDown))),
+            )
+        };
+        let shift_left_is_handbrake = matches_key_binding(
+            &options.key_bindings,
+            BindableAction::HandbrakeJump,
+            KeyCode::ShiftLeft,
+        );
+        let shift_right_is_handbrake = matches_key_binding(
+            &options.key_bindings,
+            BindableAction::HandbrakeJump,
+            KeyCode::ShiftRight,
+        );
+        let sprint_or_handbrake = (self.held.contains(&KeyCode::ShiftLeft)
+            && !shift_left_is_handbrake)
+            || (self.held.contains(&KeyCode::ShiftRight) && !shift_right_is_handbrake);
         let handbrake = self.is_action_held(&options.key_bindings, BindableAction::HandbrakeJump);
         let crouch_is_default = options
             .key_bindings
@@ -2534,10 +2627,6 @@ impl InteractiveInputTracker {
         let crouch = self.is_action_held(&options.key_bindings, BindableAction::Crouch)
             || (crouch_is_default && self.held.contains(&KeyCode::ControlRight));
         let jump_pressed = std::mem::take(&mut self.pending_jump);
-        let yaw_dir = f32::from(u8::from(self.held.contains(&KeyCode::ArrowRight)))
-            - f32::from(u8::from(self.held.contains(&KeyCode::ArrowLeft)));
-        let pitch_dir = f32::from(u8::from(self.held.contains(&KeyCode::ArrowUp)))
-            - f32::from(u8::from(self.held.contains(&KeyCode::ArrowDown)));
         let enter_exit_car_pressed = std::mem::take(&mut self.pending_enter_exit_car);
         let camera_cycle_pressed = std::mem::take(&mut self.pending_camera_cycle);
         let toggle_headlights = std::mem::take(&mut self.pending_toggle_headlights);
@@ -4957,6 +5046,26 @@ fn playback_stopped(session: &MissionLoadSession, menu: &script_menu::MenuContro
         || session.campaign_finished()
 }
 
+fn gate_pending_mission_change<P, T>(
+    fmv: &InWindowFmvStateMachine<P>,
+    script_menu_open: bool,
+    script_menu_error: bool,
+    pending: Option<T>,
+) -> Option<T> {
+    if fmv.is_active() || script_menu_open || script_menu_error {
+        return None;
+    }
+    pending
+}
+
+fn gate_campaign_finished<P>(
+    fmv: &InWindowFmvStateMachine<P>,
+    script_menu_open: bool,
+    session_campaign_finished: bool,
+) -> bool {
+    !fmv.is_active() && !script_menu_open && session_campaign_finished
+}
+
 struct LiveSessionBootBundle {
     profile: ProfileProgress,
     renderer: Renderer,
@@ -5520,10 +5629,12 @@ impl LiveGameplaySessionController {
     }
 
     pub fn pending_mission_change(&self) -> Option<&MissionDestination> {
-        if self.script_menu.is_open() || self.script_menu_error.is_some() {
-            return None;
-        }
-        self.session.pending_mission_change()
+        gate_pending_mission_change(
+            &self.fmv,
+            self.script_menu.is_open(),
+            self.script_menu_error.is_some(),
+            self.session.pending_mission_change(),
+        )
     }
 
     fn gameplay_stopped(&self) -> bool {
@@ -5531,7 +5642,11 @@ impl LiveGameplaySessionController {
     }
 
     pub fn campaign_finished(&self) -> bool {
-        !self.script_menu.is_open() && self.session.campaign_finished()
+        gate_campaign_finished(
+            &self.fmv,
+            self.script_menu.is_open(),
+            self.session.campaign_finished(),
+        )
     }
 
     fn refresh_script_menu(&mut self) {
@@ -6629,7 +6744,11 @@ impl LiveGameplaySessionController {
         self.sync_display_options(window, swapchain)?;
         if self.fmv.is_active() {
             self.step_and_present_active_fmv(window, swapchain)?;
-            self.next_frame_at = Instant::now() + Duration::from_millis(u64::from(FIXED_TICK_MS));
+            let interval = self.fmv.active().map_or(
+                Duration::from_millis(u64::from(FIXED_TICK_MS)),
+                InWindowFmvPlayer::frame_interval,
+            );
+            self.next_frame_at = Instant::now() + interval;
             return Ok(());
         }
         let viewport = [self.surface_config.width, self.surface_config.height];
@@ -6774,7 +6893,11 @@ impl LiveGameplaySessionController {
 
         if self.fmv.is_active() {
             self.step_and_present_active_fmv(window, swapchain)?;
-            self.next_frame_at = Instant::now() + Duration::from_millis(u64::from(FIXED_TICK_MS));
+            let interval = self.fmv.active().map_or(
+                Duration::from_millis(u64::from(FIXED_TICK_MS)),
+                InWindowFmvPlayer::frame_interval,
+            );
+            self.next_frame_at = Instant::now() + interval;
             return Ok(());
         }
 
@@ -11327,6 +11450,10 @@ mod tests {
         assert!(custom.jump_pressed);
         assert!(custom.handbrake);
         assert!(custom.crouch);
+        assert!(
+            !custom.camera_cycle_pressed,
+            "rebound Crouch on KeyC must not double-trigger fixed KeyC camera cycle"
+        );
         assert!(custom.melee_block_held);
         assert_eq!(tracker.take_radio_delta(), 1);
 
@@ -11374,5 +11501,232 @@ mod tests {
             resolve_city_service_hotkey(&KeyBindings::default(), KeyCode::F7),
             Some(CityServiceKind::YellowPeteGunshop)
         );
+    }
+
+    #[test]
+    fn fmv_active_gates_pending_mission_change_and_campaign_finished() {
+        let mut fmv: InWindowFmvStateMachine<()> = InWindowFmvStateMachine::new();
+        assert!(!fmv.is_active());
+        assert_eq!(
+            gate_pending_mission_change(&fmv, false, false, Some("mise01")),
+            Some("mise01")
+        );
+        assert!(gate_campaign_finished(&fmv, false, true));
+
+        // While an FMV (e.g. PLAY_AVI_INTRO or `fmv konec`) is active, both
+        // pending_mission_change and campaign_finished must stay gated.
+        fmv.enqueue("konec", None);
+        assert!(fmv.start_next_available(|_| Some(())));
+        assert!(fmv.is_active());
+        assert_eq!(
+            gate_pending_mission_change(&fmv, false, false, Some("mise01")),
+            None
+        );
+        assert!(!gate_campaign_finished(&fmv, false, true));
+
+        // Once the FMV finishes or is skipped, mission transition / campaign
+        // completion resumes cleanly.
+        assert!(!fmv.finish_current_and_advance(|_| {}, |_| None));
+        assert!(!fmv.is_active());
+        assert_eq!(
+            gate_pending_mission_change(&fmv, false, false, Some("mise01")),
+            Some("mise01")
+        );
+        assert!(gate_campaign_finished(&fmv, false, true));
+
+        // Script menu / error gates remain honored when FMV is idle.
+        assert_eq!(
+            gate_pending_mission_change(&fmv, true, false, Some("mise01")),
+            None
+        );
+        assert_eq!(
+            gate_pending_mission_change(&fmv, false, true, Some("mise01")),
+            None
+        );
+        assert!(!gate_campaign_finished(&fmv, true, true));
+    }
+
+    #[test]
+    fn fmv_clock_accumulator_preserves_sub_ms_remainder_and_caps_hitches() {
+        let t0 = Instant::now();
+        let mut last_tick: Option<Instant> = None;
+
+        // First sample establishes baseline and advances by 0 ms.
+        assert_eq!(advance_fmv_clock_ms(&mut last_tick, t0), 0);
+        assert_eq!(last_tick, Some(t0));
+
+        // Simulate VSync OFF at 2500 FPS (0.4 ms per tick): 25 ticks = 10.0 ms wall time.
+        // Without sub-ms retention, every tick would compute 0 ms and freeze on frame 0.
+        let mut total_ms = 0u32;
+        for step in 1..=25u64 {
+            let now = t0 + Duration::from_micros(step * 400);
+            total_ms += advance_fmv_clock_ms(&mut last_tick, now);
+        }
+        assert_eq!(total_ms, 10);
+
+        // A long hitch (> 250 ms) caps the step to 250 ms and snaps `last_tick = Some(now)`
+        // so subsequent normal ticks do not drain a stale backlog.
+        let after_hitch = t0 + Duration::from_millis(620);
+        assert_eq!(
+            advance_fmv_clock_ms(&mut last_tick, after_hitch),
+            MAX_FMV_STEP_DELTA_MS
+        );
+        assert_eq!(last_tick, Some(after_hitch));
+        assert_eq!(
+            advance_fmv_clock_ms(&mut last_tick, after_hitch + Duration::from_millis(16)),
+            16
+        );
+
+        // Pacing interval stays cleanly bounded for standard, high-FPS, and non-finite rates.
+        assert_eq!(fmv_frame_interval(25.0), Duration::from_millis(16));
+        assert_eq!(fmv_frame_interval(30.0), Duration::from_millis(16));
+        assert_eq!(fmv_frame_interval(60.0), Duration::from_millis(16));
+        assert_eq!(fmv_frame_interval(120.0), Duration::from_millis(8));
+        assert_eq!(fmv_frame_interval(f32::NAN), Duration::from_millis(16));
+    }
+
+    #[test]
+    fn rebound_crouch_and_melee_block_do_not_double_trigger_and_left_handed_preset_uses_arrows() {
+        // Rebinding Crouch/MeleeBlock/Garage/Gunshop onto hardcoded camera/action keys
+        // must never double-trigger the fixed action.
+        let mut options = GameOptions::default();
+        assert!(options.key_bindings.rebind(BindableAction::Crouch, "KeyC"));
+        assert!(options
+            .key_bindings
+            .rebind(BindableAction::MeleeBlock, "KeyF"));
+        assert!(options.key_bindings.rebind(BindableAction::Garage, "KeyL"));
+        assert!(options.key_bindings.rebind(BindableAction::Gunshop, "KeyQ"));
+
+        let mut tracker = InteractiveInputTracker::default();
+        for key in [KeyCode::KeyC, KeyCode::KeyF, KeyCode::KeyL, KeyCode::KeyQ] {
+            assert!(!tracker.on_key_with_bindings(
+                key,
+                ElementState::Pressed,
+                false,
+                false,
+                &options.key_bindings,
+            ));
+        }
+        let rebound_tick = tracker.take_tick_input_with_options(&options);
+        assert!(rebound_tick.crouch);
+        assert!(!rebound_tick.camera_cycle_pressed);
+        assert!(rebound_tick.melee_block_held);
+        assert!(!rebound_tick.fire_weapon);
+        assert!(!rebound_tick.toggle_headlights);
+        assert!(!rebound_tick.toggle_holster);
+
+        // Also check MeleeBlock rebound onto KeyG (medkit).
+        tracker.on_focus_lost();
+        assert!(options
+            .key_bindings
+            .rebind(BindableAction::MeleeBlock, "KeyG"));
+        assert!(!tracker.on_key_with_bindings(
+            KeyCode::KeyG,
+            ElementState::Pressed,
+            false,
+            false,
+            &options.key_bindings,
+        ));
+        let block_g_tick = tracker.take_tick_input_with_options(&options);
+        assert!(block_g_tick.melee_block_held);
+        assert!(!block_g_tick.use_medkit_pressed);
+
+        // "Šipky / Levák" preset maps Arrow keys to movement, WASD to camera orbit,
+        // and prevents ShiftRight from colliding sprint vs handbrake.
+        let left_handed_opts = GameOptions {
+            key_bindings: KeyBindings::arrows_left_handed(),
+            ..GameOptions::default()
+        };
+        assert!(left_handed_opts.key_bindings.is_left_handed_preset());
+
+        let mut lh_tracker = InteractiveInputTracker::default();
+        assert!(!lh_tracker.on_key_with_bindings(
+            KeyCode::ArrowUp,
+            ElementState::Pressed,
+            false,
+            false,
+            &left_handed_opts.key_bindings,
+        ));
+        assert!(!lh_tracker.on_key_with_bindings(
+            KeyCode::ArrowLeft,
+            ElementState::Pressed,
+            false,
+            false,
+            &left_handed_opts.key_bindings,
+        ));
+        let move_tick = lh_tracker.take_tick_input_with_options(&left_handed_opts);
+        assert_eq!(move_tick.forward, 1.0);
+        assert_eq!(move_tick.backward, 0.0);
+        assert_eq!(move_tick.left, 1.0);
+        assert_eq!(move_tick.right, 0.0);
+        assert_eq!(move_tick.look_yaw_delta, 0.0);
+        assert_eq!(move_tick.look_pitch_delta, 0.0);
+
+        lh_tracker.on_focus_lost();
+        assert!(!lh_tracker.on_key_with_bindings(
+            KeyCode::ArrowDown,
+            ElementState::Pressed,
+            false,
+            false,
+            &left_handed_opts.key_bindings,
+        ));
+        assert!(!lh_tracker.on_key_with_bindings(
+            KeyCode::ArrowRight,
+            ElementState::Pressed,
+            false,
+            false,
+            &left_handed_opts.key_bindings,
+        ));
+        assert!(!lh_tracker.on_key_with_bindings(
+            KeyCode::KeyD,
+            ElementState::Pressed,
+            false,
+            false,
+            &left_handed_opts.key_bindings,
+        ));
+        assert!(!lh_tracker.on_key_with_bindings(
+            KeyCode::KeyW,
+            ElementState::Pressed,
+            false,
+            false,
+            &left_handed_opts.key_bindings,
+        ));
+        let orbit_tick = lh_tracker.take_tick_input_with_options(&left_handed_opts);
+        assert_eq!(orbit_tick.forward, 0.0);
+        assert_eq!(orbit_tick.backward, 1.0);
+        assert_eq!(orbit_tick.left, 0.0);
+        assert_eq!(orbit_tick.right, 1.0);
+        assert!(orbit_tick.look_yaw_delta > 0.0);
+        assert!(orbit_tick.look_pitch_delta > 0.0);
+
+        // ShiftRight triggers HandbrakeJump without conflicting sprint_or_handbrake;
+        // ShiftLeft still triggers sprint_or_handbrake independently.
+        lh_tracker.on_focus_lost();
+        assert!(!lh_tracker.on_key_with_bindings(
+            KeyCode::ShiftRight,
+            ElementState::Pressed,
+            false,
+            false,
+            &left_handed_opts.key_bindings,
+        ));
+        let rshift_tick = lh_tracker.take_tick_input_with_options(&left_handed_opts);
+        assert!(rshift_tick.handbrake);
+        assert!(rshift_tick.jump_pressed);
+        assert!(
+            !rshift_tick.sprint_or_handbrake,
+            "ShiftRight bound to HandbrakeJump must not simultaneously trigger sprint"
+        );
+
+        lh_tracker.on_focus_lost();
+        assert!(!lh_tracker.on_key_with_bindings(
+            KeyCode::ShiftLeft,
+            ElementState::Pressed,
+            false,
+            false,
+            &left_handed_opts.key_bindings,
+        ));
+        let lshift_tick = lh_tracker.take_tick_input_with_options(&left_handed_opts);
+        assert!(lshift_tick.sprint_or_handbrake);
+        assert!(!lshift_tick.handbrake);
     }
 }

@@ -159,6 +159,7 @@ type CameraTransform = ([f32; 3], SQuat);
 #[derive(Clone, Debug, PartialEq)]
 struct RecordedCamera {
     key: CameraKey,
+    orig_parent: Option<FrameKey>,
     original_transform: Option<CameraTransform>,
     original_range: Option<[f32; 2]>,
     original_fov: Option<f32>,
@@ -196,6 +197,7 @@ impl RecordedVisuals {
                 None => {
                     self.cameras.push(RecordedCamera {
                         key,
+                        orig_parent: None,
                         original_transform: None,
                         original_range: None,
                         original_fov: None,
@@ -210,6 +212,7 @@ impl RecordedVisuals {
             let pose = camera_transform(arena, key);
             if camera.applied_transform != pose.map(|pose| (before.pose, pose)) {
                 camera.original_transform = pose;
+                camera.orig_parent = arena.links(key.frame()).ok().and_then(|l| l.parent);
             }
             if camera.applied_range != Some(before.range) {
                 camera.original_range = arena.camera_clip_range(key)?;
@@ -250,6 +253,13 @@ impl RecordedVisuals {
                         && camera_transform(arena, key).map(|pose| (writes.pose, pose))
                             == camera.applied_transform
                     {
+                        let current_parent = arena.links(key.frame()).ok().and_then(|l| l.parent);
+                        let target_parent = camera.orig_parent.filter(|&p| arena.frame(p).is_ok());
+                        if current_parent != target_parent {
+                            arena
+                                .link_frame(key.frame(), target_parent, 0)
+                                .map_err(|e| format!("recorder camera parent: {e:?}"))?;
+                        }
                         arena
                             .set_frame_position(key.frame(), pos)
                             .map_err(|e| format!("recorder camera position: {e:?}"))?;
@@ -347,7 +357,7 @@ impl SessionCutsceneHost {
             }
         }
         self.visuals.poses.clear();
-        while let Some(&(frame, position, rotation, on)) = self.saved_frames.last() {
+        while let Some(&(frame, position, rotation, on, orig_parent)) = self.saved_frames.last() {
             let door = self.visuals.doors.iter().find(|(_, key)| *key == frame);
             let restore = door.is_none_or(|&(actor, _)| {
                 world.as_deref().is_some_and(|actors| {
@@ -358,6 +368,13 @@ impl SessionCutsceneHost {
                 })
             });
             if restore && arena.frame(frame).is_ok() {
+                let current_parent = arena.links(frame).ok().and_then(|l| l.parent);
+                let target_parent = orig_parent.filter(|&p| arena.frame(p).is_ok());
+                if current_parent != target_parent {
+                    arena
+                        .link_frame(frame, target_parent, 0)
+                        .map_err(|e| format!("recorder frame parent: {e:?}"))?;
+                }
                 arena
                     .set_frame_position(frame, position)
                     .map_err(|e| format!("recorder frame position: {e:?}"))?;

@@ -964,26 +964,21 @@ impl StreamingAudioTrack {
                 };
 
                 // Publish child handle under lock and re-check stop_flag so stop() cannot miss it.
-                let cancelled_early = {
-                    if let Ok(mut guard) = worker_child.lock() {
+                let orphan_child = match worker_child.lock() {
+                    Ok(mut guard) => {
                         if worker_stop.load(Ordering::Acquire) {
-                            true
+                            Some(child)
                         } else {
                             *guard = Some(child);
-                            false
+                            None
                         }
-                    } else {
-                        true
                     }
+                    Err(_) => Some(child),
                 };
-                if cancelled_early {
+                if let Some(mut child) = orphan_child {
                     drop(stdout);
-                    if let Ok(mut guard) = worker_child.lock() {
-                        if let Some(mut c) = guard.take() {
-                            let _ = c.kill();
-                            let _ = c.wait();
-                        }
-                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
                     return;
                 }
 

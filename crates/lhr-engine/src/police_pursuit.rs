@@ -293,6 +293,32 @@ impl PolicePursuitState {
         hit_pedestrian: bool,
         ran_red_light: bool,
     ) -> PolicePursuitEvents {
+        self.step_with_witness_with_cash(
+            dt_ms,
+            speed_kmh,
+            limit_kmh,
+            nearest_police_dist_m,
+            gun_fired,
+            hit_pedestrian,
+            ran_red_light,
+            TICKET_FINE_USD,
+        )
+    }
+
+    /// Witness-gated police pursuit step with explicit `$20` fine cash guard
+    /// (`cash_usd >= 20` for full fine, never deducting below `$0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_with_witness_with_cash(
+        &mut self,
+        dt_ms: u32,
+        speed_kmh: f32,
+        limit_kmh: f32,
+        nearest_police_dist_m: f32,
+        gun_fired: bool,
+        hit_pedestrian: bool,
+        ran_red_light: bool,
+        cash_usd: i32,
+    ) -> PolicePursuitEvents {
         let mut event = PolicePursuitEvent::default();
         if self.busted {
             return event;
@@ -397,6 +423,11 @@ impl PolicePursuitState {
                 self.ticket_timer_ms = self.ticket_timer_ms.saturating_sub(dt_ms);
 
                 if self.ticket_stop_hold_ms >= TICKET_STOP_HOLD_MS {
+                    let fine_deducted = if cash_usd >= TICKET_FINE_USD {
+                        TICKET_FINE_USD
+                    } else {
+                        cash_usd.max(0)
+                    };
                     self.tier = PoliceTier::Clear;
                     self.ticket_timer_ms = 0;
                     self.ticket_stop_hold_ms = 0;
@@ -404,8 +435,12 @@ impl PolicePursuitState {
                     self.cooldown_ms = TICKET_COOLDOWN_MS;
                     self.fines_paid_count = self.fines_paid_count.saturating_add(1);
                     event.fine_paid = true;
-                    event.fine_deducted_usd = TICKET_FINE_USD;
-                    event.toast = Some("Pokuta zaplacena (-$20)");
+                    event.fine_deducted_usd = fine_deducted;
+                    event.toast = Some(if fine_deducted >= TICKET_FINE_USD {
+                        "Pokuta zaplacena (-$20)"
+                    } else {
+                        "Pokuta zaplacena"
+                    });
                 } else if self.ticket_timer_ms == 0 {
                     self.enter_arrest(&mut event, "POLICIE: ZATČENÍ!");
                 }
@@ -461,6 +496,81 @@ impl PolicePursuitState {
         }
 
         event
+    }
+
+    /// Unified live-session automatic pursuit step combining:
+    /// - Witness-gated Tier 1 speeding (`nearest_witness_dist_m <= POLICE_WITNESS_RANGE_M`),
+    /// - Immediate Tier 2 hit-and-run escalation from Clear/Ticket,
+    /// - Tier 2/3 hit-and-run routed cleanly through [`Self::tick_with_patrol_distance`] so
+    ///   ONLY dismounted officers (`input.nearest_officer_dist_m`) can advance arrest bars
+    ///   (unoccupied parked police cruisers never advance arrest progress), and
+    /// - Cash-guarded `$20` fine deduction (`cash_usd >= 20`, never deducting below `$0`).
+    pub(crate) fn tick_with_witness_and_patrol(
+        &mut self,
+        input: PolicePursuitInput,
+        patrol_distance_m: Option<f32>,
+        nearest_witness_dist_m: Option<f32>,
+        hit_pedestrian: bool,
+    ) -> PolicePursuitEvent {
+        if !input.enabled || self.busted {
+            return PolicePursuitEvent::default();
+        }
+
+        // Immediate Tier 3 triggers always take priority via `tick_with_patrol_distance`.
+        if input.fired_weapon || input.explosion_near || input.killed_officer {
+            return self.tick_with_patrol_distance(input, patrol_distance_m);
+        }
+
+        if hit_pedestrian {
+            if matches!(self.tier, PoliceTier::Clear | PoliceTier::Ticket) {
+                let mut event = PolicePursuitEvent {
+                    hit_and_run: true,
+                    ..Default::default()
+                };
+                self.cooldown_ms = self.cooldown_ms.saturating_sub(input.dt_ms);
+                if let Some(pos) = finite_pos3(input.player_pos) {
+                    self.last_crime_pos = Some(pos);
+                }
+                self.enter_arrest(&mut event, PROMPT_HIT_AND_RUN);
+                return event;
+            }
+            // Tier 2 (`Arrest`) / Tier 3 (`Shootout`): route cleanly through
+            // `tick_with_patrol_distance` so officer-only arrest proximity applies,
+            // then refresh wanted duration for the hit-and-run offense.
+            let mut event = self.tick_with_patrol_distance(input, patrol_distance_m);
+            event.hit_and_run = true;
+            if let Some(pos) = finite_pos3(input.player_pos) {
+                self.last_crime_pos = Some(pos);
+            }
+            if !event.busted {
+                match self.tier {
+                    PoliceTier::Arrest => {
+                        self.wanted_time_ms = ARREST_EVASION_DURATION_MS;
+                    }
+                    PoliceTier::Shootout => {
+                        self.wanted_time_ms = SHOOTOUT_EVASION_DURATION_MS;
+                    }
+                    PoliceTier::Clear | PoliceTier::Ticket => {
+                        self.enter_arrest(&mut event, PROMPT_HIT_AND_RUN);
+                    }
+                }
+            }
+            return event;
+        }
+
+        // Witness-gate Tier 1 speeding in `Clear` state without bypassing
+        // `tick_with_patrol_distance` for active Ticket/Arrest/Shootout tiers.
+        if self.tier == PoliceTier::Clear && !input.rammed_police {
+            let witnessed = nearest_witness_dist_m
+                .is_some_and(|d| d.is_finite() && (0.0..=POLICE_WITNESS_RANGE_M).contains(&d));
+            let mut gated = input;
+            if !witnessed {
+                gated.speed_kmh = 0.0;
+            }
+            return self.tick_with_patrol_distance(gated, patrol_distance_m);
+        }
+
+        self.tick_with_patrol_distance(input, patrol_distance_m)
     }
 
     /// Advance the 3-tier police pursuit state machine by one frame.
@@ -582,7 +692,11 @@ impl PolicePursuitState {
                 self.ticket_timer_ms = self.ticket_timer_ms.saturating_sub(dt_ms);
 
                 if self.ticket_stop_hold_ms >= TICKET_STOP_HOLD_MS {
-                    let fine_deducted = input.cash_usd.clamp(0, TICKET_FINE_USD);
+                    let fine_deducted = if input.cash_usd >= TICKET_FINE_USD {
+                        TICKET_FINE_USD
+                    } else {
+                        input.cash_usd.max(0)
+                    };
                     self.tier = PoliceTier::Clear;
                     self.ticket_timer_ms = 0;
                     self.ticket_stop_hold_ms = 0;
@@ -1170,5 +1284,57 @@ mod tests {
         assert!(ev_clear.clear_roadblock_requested);
         assert!(!police.spike_strip_active);
         assert_eq!(police.spike_strip_pos, None);
+    }
+
+    #[test]
+    fn zero_cash_fine_guard_and_tier2_hit_and_run_officer_only_arrest() {
+        // 1. $0 cash never deducts below $0 and omits "(-$20)" label in both witness & tick paths.
+        let mut police = PolicePursuitState::new();
+        let ev_ticket = police.step_with_witness_with_cash(
+            SPEEDING_SUSTAIN_MS,
+            62.0,
+            50.0,
+            40.0,
+            false,
+            false,
+            false,
+            0,
+        );
+        assert_eq!(ev_ticket.escalated_to, Some(PoliceTier::Ticket));
+        let ev_paid = police.step_with_witness_with_cash(
+            TICKET_STOP_HOLD_MS,
+            0.0,
+            50.0,
+            40.0,
+            false,
+            false,
+            false,
+            0,
+        );
+        assert!(ev_paid.fine_paid);
+        assert_eq!(ev_paid.fine_deducted_usd, 0);
+        assert_eq!(ev_paid.toast, Some("Pokuta zaplacena"));
+
+        // 2. Tier 2 Arrest hit-and-run near an unoccupied parked cruiser (witness <= 3m,
+        //    but nearest_officer_dist_m = None) must NOT advance arrest_progress.
+        police.reset();
+        let mut inp = base_input(16);
+        inp.speed_kmh = 30.0;
+        let ev_hr1 = police.tick_with_witness_and_patrol(inp, None, Some(3.0), true);
+        assert_eq!(ev_hr1.escalated_to, Some(PoliceTier::Arrest));
+        assert!(ev_hr1.hit_and_run);
+
+        let mut stopped = base_input(ARREST_FILL_DURATION_MS);
+        stopped.speed_kmh = 0.0;
+        stopped.nearest_officer_dist_m = None;
+        let ev_hr2 = police.tick_with_witness_and_patrol(stopped, None, Some(2.0), true);
+        assert!(!ev_hr2.busted);
+        assert!(ev_hr2.hit_and_run);
+        assert_eq!(
+            police.arrest_progress(),
+            0.0,
+            "unoccupied parked police cruiser must never advance Tier 2 arrest meter"
+        );
+        assert_eq!(police.wanted_remaining_ms(), ARREST_EVASION_DURATION_MS);
     }
 }

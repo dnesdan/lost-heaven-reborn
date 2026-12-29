@@ -440,12 +440,18 @@ impl KeyBindings {
         self.key_for(action).eq_ignore_ascii_case(token.trim())
     }
 
+    /// Returns `true` when the `"Šipky / Levák"` (arrow-key / left-handed) preset is active.
+    #[must_use]
+    pub fn is_left_handed_preset(&self) -> bool {
+        *self == Self::arrows_left_handed()
+    }
+
     /// Localized Czech preset name for the options menu row.
     #[must_use]
     pub fn preset_label(&self) -> &'static str {
         if *self == Self::classic_wasd() {
             "Klasické (WASD)"
-        } else if *self == Self::arrows_left_handed() {
+        } else if self.is_left_handed_preset() {
             "Šipky / Levák"
         } else {
             "Vlastní"
@@ -1344,6 +1350,7 @@ mod tests {
     fn key_bindings_defaults_rebind_presets_and_reset() {
         let mut kb = KeyBindings::default();
         assert_eq!(kb.preset_label(), "Klasické (WASD)");
+        assert!(!kb.is_left_handed_preset());
         assert_eq!(kb.key_for(BindableAction::Interact), "KeyE");
         assert_eq!(kb.key_for(BindableAction::Reload), "KeyR");
         assert_eq!(kb.key_for(BindableAction::SniperScope), "KeyZ");
@@ -1363,6 +1370,7 @@ mod tests {
         assert!(kb.rebind(BindableAction::Interact, "KeyF"));
         assert_eq!(kb.key_for(BindableAction::Interact), "KeyF");
         assert_eq!(kb.preset_label(), "Vlastní");
+        assert!(!kb.is_left_handed_preset());
 
         // Invalid tokens are rejected without mutating.
         assert!(!kb.rebind(BindableAction::Interact, ""));
@@ -1379,12 +1387,14 @@ mod tests {
         // Preset cycling alternates Klasické (WASD) <-> Šipky / Levák.
         kb.cycle_preset(1);
         assert_eq!(kb, KeyBindings::arrows_left_handed());
+        assert!(kb.is_left_handed_preset());
         assert_eq!(kb.preset_label(), "Šipky / Levák");
         assert_eq!(kb.key_for(BindableAction::Crouch), "ControlRight");
         assert_eq!(kb.key_for(BindableAction::ShiftUp), "PageUp");
         assert_eq!(kb.key_for(BindableAction::ShiftDown), "PageDown");
         kb.cycle_preset(1);
         assert_eq!(kb, KeyBindings::classic_wasd());
+        assert!(!kb.is_left_handed_preset());
     }
 
     #[test]

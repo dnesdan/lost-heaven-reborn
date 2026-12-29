@@ -1584,6 +1584,25 @@ impl HostileAiTracker {
     where
         F: FnMut([f32; 3], [f32; 3]) -> bool,
     {
+        self.step_hostiles_tactical_by_id(dt_ms, player_pos, player_crouching, |_id, from, to| {
+            has_los(from, to)
+        })
+    }
+
+    /// Tactical hostile combat step identical to [`Self::step_hostiles_tactical`]
+    /// except that `has_los` also receives each shooter's unique `shooter_id` so
+    /// callers can gate specific IDs (such as non-lethal Tier 2 police officers)
+    /// without silencing adjacent non-police hostiles sharing similar XZ coordinates.
+    pub fn step_hostiles_tactical_by_id<F>(
+        &mut self,
+        dt_ms: u32,
+        player_pos: [f32; 3],
+        player_crouching: bool,
+        mut has_los: F,
+    ) -> HostileFireEvents
+    where
+        F: FnMut(u32, [f32; 3], [f32; 3]) -> bool,
+    {
         let mut out_events = Vec::new();
         self.blood_splash_ms = self.blood_splash_ms.saturating_sub(dt_ms);
         self.shooters.retain(|s| s.health > 0);
@@ -1647,7 +1666,8 @@ impl HostileAiTracker {
             let shooter_muzzle = [s_pos[0], s_pos[1] + muzzle_height, s_pos[2]];
 
             // Mandatory line-of-sight check BEFORE firing (prevents blind shots into walls).
-            if !has_los(shooter_muzzle, target_aim_pos) {
+            let shooter_id = self.shooters[idx].id;
+            if !has_los(shooter_id, shooter_muzzle, target_aim_pos) {
                 self.shooters[idx].alerted = false;
                 let cover_elapsed = self.shooters[idx].cover_timer_ms.saturating_add(dt_ms);
                 if cover_elapsed >= HOSTILE_COVER_CYCLE_MS {
@@ -2046,6 +2066,22 @@ impl CombatState {
         max_range_m: f32,
         targets: &[CombatTarget],
     ) -> Option<usize> {
+        Self::ray_hit_test_xz_filtered(origin_xz, yaw_rad, max_range_m, targets, |_| true)
+    }
+
+    /// 2D XZ forward ray hit test identical to [`Self::ray_hit_test_xz`],
+    /// skipping any candidate rejected by `can_hit` (e.g. static wall LOS or
+    /// vertical `|dy|` checks) before selecting the nearest hit target.
+    pub fn ray_hit_test_xz_filtered<F>(
+        origin_xz: [f32; 2],
+        yaw_rad: f32,
+        max_range_m: f32,
+        targets: &[CombatTarget],
+        mut can_hit: F,
+    ) -> Option<usize>
+    where
+        F: FnMut(&CombatTarget) -> bool,
+    {
         if !origin_xz[0].is_finite()
             || !origin_xz[1].is_finite()
             || !yaw_rad.is_finite()
@@ -2076,6 +2112,9 @@ impl CombatState {
             let dist_sq = dx * dx + dz * dz;
             let perp_sq = (dist_sq - along * along).max(0.0);
             if perp_sq <= target.radius_m * target.radius_m {
+                if !can_hit(target) {
+                    continue;
+                }
                 let is_closer = match best {
                     None => true,
                     Some((_, best_dist)) => along < best_dist,
@@ -2398,6 +2437,22 @@ impl CombatState {
         player_yaw: f32,
         targets: &mut [CombatTarget],
     ) -> CombatTickOutput {
+        self.step_unarmed_punch_filtered(player_xz, player_yaw, targets, |_| true)
+    }
+
+    /// Execute an unarmed punch filtering candidate targets through `can_hit`
+    /// (enforcing static wall LOS and vertical `|dy| <= 2.2 m` checks) before
+    /// selecting the nearest valid target and applying fist damage.
+    pub fn step_unarmed_punch_filtered<F>(
+        &mut self,
+        player_xz: [f32; 2],
+        player_yaw: f32,
+        targets: &mut [CombatTarget],
+        mut can_hit: F,
+    ) -> CombatTickOutput
+    where
+        F: FnMut(&CombatTarget) -> bool,
+    {
         let mut output = CombatTickOutput::default();
         if self.game_over || self.is_reloading() || self.fire_cooldown_ms > 0 {
             return output;
@@ -2408,9 +2463,13 @@ impl CombatState {
         self.fire_cooldown_ms = MELEE_FIST_COOLDOWN_MS;
         output.melee_swung = true;
 
-        if let Some(hit_idx) =
-            Self::ray_hit_test_xz(player_xz, player_yaw, MELEE_FIST_RANGE_M, targets)
-        {
+        if let Some(hit_idx) = Self::ray_hit_test_xz_filtered(
+            player_xz,
+            player_yaw,
+            MELEE_FIST_RANGE_M,
+            targets,
+            &mut can_hit,
+        ) {
             let target = &mut targets[hit_idx];
             target.health = target.health.saturating_sub(MELEE_FIST_DAMAGE).max(0);
             self.hits_landed = self.hits_landed.saturating_add(1);
@@ -3923,5 +3982,57 @@ mod tests {
         assert_eq!(targets[0].health, 28);
         assert_eq!(combat.melee_charge_ms, 0);
         assert_eq!(combat.active_toast(), Some("TĚŽKÝ ÚDER!"));
+    }
+
+    #[test]
+    fn tactical_id_suppression_does_not_silence_adjacent_non_police_hostile() {
+        let mut tracker = HostileAiTracker::new();
+        let mut cop = HostileCombatant::new(300_000, [0.0, 0.0, 10.0], 85);
+        cop.fire_timer_ms = 1;
+        let mut gangster = HostileCombatant::new(42, [0.01, 0.0, 10.01], 80);
+        gangster.fire_timer_ms = 1;
+        tracker.register_shooter(cop);
+        tracker.register_shooter(gangster);
+
+        // Suppress only police officer id 300_000; adjacent gangster 42 at nearly identical XZ fires!
+        let events = tracker.step_hostiles_tactical_by_id(
+            100,
+            [0.0, 0.0, 0.0],
+            false,
+            |shooter_id, _, _| shooter_id != 300_000,
+        );
+        assert_eq!(
+            events.len(),
+            1,
+            "ID-based suppression must silence only the blocked police officer, not an adjacent hostile"
+        );
+        assert_eq!(tracker.shooters()[0].shots_fired, 0);
+        assert_eq!(tracker.shooters()[1].shots_fired, 1);
+    }
+
+    #[test]
+    fn filtered_unarmed_punch_skips_occluded_closer_target_and_hits_visible_target() {
+        let mut combat = CombatState::default();
+        let mut targets = [
+            CombatTarget {
+                id: 1001,
+                pos_xz: [0.0, 1.0],
+                radius_m: 0.8,
+                health: 50,
+            },
+            CombatTarget {
+                id: 1002,
+                pos_xz: [0.0, 1.8],
+                radius_m: 0.8,
+                health: 50,
+            },
+        ];
+        // Reject closer occluded/elevated target 1001 -> hits visible target 1002 cleanly.
+        let out =
+            combat.step_unarmed_punch_filtered([0.0, 0.0], 0.0, &mut targets, |t| t.id != 1001);
+        assert!(out.melee_swung);
+        assert_eq!(out.hit_target_id, Some(1002));
+        assert_eq!(targets[0].health, 50);
+        assert_eq!(targets[1].health, 50 - MELEE_FIST_DAMAGE);
     }
 }

@@ -1223,6 +1223,18 @@ impl<D: MissionProgramDiagnostic> RuntimeLookupWorld for MissionLookupWorld<'_, 
         fov_cos: f32,
         collision: Option<&crate::game_collision::GameCollision>,
     ) -> Result<bool, RuntimeError> {
+        use crate::human_actor::{ACTOR_ENTITY, ACTOR_PLAYER};
+        // Retail `jp_ai_entity.cpp:614-631,11484-11570` body sample bones and weights
+        // summing to +1.0 so `seen = (1.0 + visible_weight_sum) * dot` spans `[0.0, 2.0]`.
+        const WATCH_BONES: [(&[u8], f32, [f32; 3]); 6] = [
+            (b"Back2", 0.50, [0.0, 1.15, 0.0]),
+            (b"L_shin", 0.15, [-0.15, 0.45, 0.0]),
+            (b"R_shin", 0.15, [0.15, 0.45, 0.0]),
+            (b"Neck", 0.10, [0.0, 1.55, 0.0]),
+            (b"L_elbow", 0.05, [-0.30, 1.15, 0.0]),
+            (b"R_elbow", 0.05, [0.30, 1.15, 0.0]),
+        ];
+
         if observer == target || !max_dist.is_finite() || max_dist <= 0.0 || !fov_cos.is_finite() {
             return Ok(false);
         }
@@ -1236,6 +1248,12 @@ impl<D: MissionProgramDiagnostic> RuntimeLookupWorld for MissionLookupWorld<'_, 
             return Ok(false);
         }
         let tgt_type = tgt_state.actor_type();
+        let obs_frame = obs_state
+            .frame_id()
+            .and_then(|f| crate::actor_world::live_frame_key(self.arena, f).ok());
+        let tgt_frame = tgt_state
+            .frame_id()
+            .and_then(|f| crate::actor_world::live_frame_key(self.arena, f).ok());
         let Some(obs_pos) = resolve_lookup_actor_pos(self.world, self.arena, observer) else {
             return Ok(false);
         };
@@ -1245,8 +1263,82 @@ impl<D: MissionProgramDiagnostic> RuntimeLookupWorld for MissionLookupWorld<'_, 
         let Some(obs_fwd) = resolve_lookup_actor_dir(self.world, self.arena, observer) else {
             return Ok(false);
         };
-        let eye = [obs_pos[0], obs_pos[1] + 1.55, obs_pos[2]];
-        let tgt_y_off = if matches!(tgt_type, 2 | 3 | 27) {
+        let eye = obs_frame
+            .and_then(|root| find_lookup_child_frame_named(self.arena, root, b"Neck"))
+            .and_then(|neck| self.arena.frame_world_position(neck).ok())
+            .filter(|p| p.iter().all(|v| v.is_finite()))
+            .unwrap_or([obs_pos[0], obs_pos[1] + 1.55, obs_pos[2]]);
+        let watcher_car = self.world.human(observer).ok().and_then(|h| h.car());
+        let target_car = self.world.human(target).ok().and_then(|h| h.car());
+
+        if matches!(tgt_type, ACTOR_PLAYER | ACTOR_ENTITY) {
+            let to_body = [
+                tgt_pos[0] - obs_pos[0],
+                tgt_pos[1] - obs_pos[1],
+                tgt_pos[2] - obs_pos[2],
+            ];
+            let dist_sq =
+                to_body[0] * to_body[0] + to_body[1] * to_body[1] + to_body[2] * to_body[2];
+            if !dist_sq.is_finite() || dist_sq > max_dist * max_dist {
+                return Ok(false);
+            }
+            if dist_sq < 1e-8 {
+                return Ok(2.0 >= fov_cos);
+            }
+            let dist = dist_sq.sqrt();
+            let inv = (dist + 1e-4).recip();
+            let dot = obs_fwd[0] * to_body[0] * inv
+                + obs_fwd[1] * to_body[1] * inv
+                + obs_fwd[2] * to_body[2] * inv;
+            if !dot.is_finite() {
+                return Ok(false);
+            }
+            let max_possible_seen = if dot >= 0.0 { 2.0 * dot } else { dot };
+            if max_possible_seen < fov_cos {
+                return Ok(false);
+            }
+            let mut visible_weight_sum = 0.0f32;
+            for &(bone_name, weight, fallback_offset) in &WATCH_BONES {
+                let sample_pt = tgt_frame
+                    .and_then(|root| find_lookup_child_frame_named(self.arena, root, bone_name))
+                    .and_then(|bone| self.arena.frame_world_position(bone).ok())
+                    .filter(|p| p.iter().all(|v| v.is_finite()))
+                    .unwrap_or([
+                        tgt_pos[0] + fallback_offset[0],
+                        tgt_pos[1] + fallback_offset[1],
+                        tgt_pos[2] + fallback_offset[2],
+                    ]);
+                let ray_delta = [
+                    sample_pt[0] - eye[0],
+                    sample_pt[1] - eye[1],
+                    sample_pt[2] - eye[2],
+                ];
+                let occluded = match collision {
+                    Some(coll) => watch_ray_occluded(
+                        self.world,
+                        self.arena,
+                        coll,
+                        eye,
+                        ray_delta,
+                        observer,
+                        target,
+                        watcher_car,
+                        target_car,
+                    ),
+                    None => false,
+                };
+                if !occluded {
+                    visible_weight_sum += weight;
+                }
+            }
+            if visible_weight_sum <= 0.0 {
+                return Ok(false);
+            }
+            let seen = (1.0 + visible_weight_sum) * dot;
+            return Ok(seen.is_finite() && seen >= fov_cos);
+        }
+
+        let tgt_y_off = if tgt_type == crate::human_actor::ACTOR_HUMAN {
             1.55
         } else {
             0.85
@@ -1262,7 +1354,7 @@ impl<D: MissionProgramDiagnostic> RuntimeLookupWorld for MissionLookupWorld<'_, 
             return Ok(false);
         }
         if dist_sq < 1e-8 {
-            return Ok(true);
+            return Ok(1.0 >= fov_cos);
         }
         let inv_dist = dist_sq.sqrt().recip();
         let to_target = [
@@ -1275,21 +1367,18 @@ impl<D: MissionProgramDiagnostic> RuntimeLookupWorld for MissionLookupWorld<'_, 
             return Ok(false);
         }
         if let Some(collision) = collision {
-            let request = crate::collision_query::CollisionLineRequest {
-                origin: eye,
+            if watch_ray_occluded(
+                self.world,
+                self.arena,
+                collision,
+                eye,
                 delta,
-                selector: -1,
-                reject_mask: 0,
-            };
-            let mut outputs = crate::collision_query::CollisionLineOutputs::default();
-            let mut traversal = crate::collision_query::CollisionTraversalState::default();
-            let mut no_dyn = crate::game_collision::NoDynamicCollisionResolver;
-            if let Ok(Some(hit)) =
-                collision.test_line_v(&request, &mut outputs, &mut traversal, &mut no_dyn)
-            {
-                if hit.fraction < 0.999 {
-                    return Ok(false);
-                }
+                observer,
+                target,
+                watcher_car,
+                target_car,
+            ) {
+                return Ok(false);
             }
         }
         Ok(true)
@@ -1421,7 +1510,9 @@ impl<D: MissionProgramDiagnostic> RuntimeLookupWorld for MissionLookupWorld<'_, 
                 }
             }
         }
-        let dup_handle = resolved.unwrap_or(source);
+        let Some(dup_handle) = resolved else {
+            return Ok(None);
+        };
         if let Some(bridge) = self.m62_bridge.as_ref() {
             bridge
                 .borrow_mut()
@@ -1661,6 +1752,151 @@ impl<D: MissionProgramDiagnostic> RuntimeLookupWorld for MissionLookupWorld<'_, 
         self.diagnostic
             .message_beep(self.world, self.arena, fields, owner, self.scene, argument)
     }
+}
+
+struct WatchDynamicResolver<'a> {
+    world: &'a ActorWorld,
+    arena: &'a mut ModelArena,
+}
+
+impl crate::game_collision::DynamicCollisionResolver for WatchDynamicResolver<'_> {
+    type Error = String;
+
+    fn dynamic_object(
+        &self,
+        key: crate::game_collision::DynamicCollisionKey,
+    ) -> Result<Option<&crate::game_collision::DynamicCollisionObject>, String> {
+        Ok(self.world.resolve_dynamic_collision_object(key))
+    }
+
+    fn resolve_matrix(
+        &mut self,
+        matrix: crate::game_collision::DynamicCollisionMatrix,
+    ) -> Result<[f32; 16], String> {
+        self.world
+            .resolve_dynamic_collision_matrix(self.arena, matrix)
+    }
+}
+
+fn find_lookup_child_frame_named(
+    arena: &ModelArena,
+    root: FrameKey,
+    target_name: &[u8],
+) -> Option<FrameKey> {
+    let mut stack = Vec::new();
+    if let Ok(links) = arena.links(root) {
+        let mut child = links.child;
+        while let Some(c) = child {
+            stack.push(c);
+            child = arena.links(c).ok().and_then(|l| l.next);
+        }
+    }
+    let mut visited = 0usize;
+    while let Some(key) = stack.pop() {
+        if visited >= crate::frame_lookup::MAX_LOOKUP_VISITS {
+            break;
+        }
+        visited += 1;
+        if let Ok(raw) = arena.frame_name_or_empty(key) {
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            let name = &raw[..end];
+            let leaf = match name.iter().rposition(|&b| b == b'.') {
+                Some(dot) => &name[dot + 1..],
+                None => name,
+            };
+            if name.eq_ignore_ascii_case(target_name) || leaf.eq_ignore_ascii_case(target_name) {
+                return Some(key);
+            }
+        }
+        if let Ok(links) = arena.links(key) {
+            let mut child = links.child;
+            while let Some(c) = child {
+                stack.push(c);
+                child = arena.links(c).ok().and_then(|l| l.next);
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn watch_ray_occluded(
+    world: &ActorWorld,
+    arena: &mut ModelArena,
+    collision: &crate::game_collision::GameCollision,
+    origin: [f32; 3],
+    delta: [f32; 3],
+    observer: ActorReferenceId,
+    target: ActorReferenceId,
+    watcher_car: Option<ActorReferenceId>,
+    target_car: Option<ActorReferenceId>,
+) -> bool {
+    const ACTOR_DOOR: u32 = crate::door_actor::ACTOR_DOOR;
+    const ACTOR_CAR: u32 = crate::human_actor::ACTOR_CAR;
+    const ACTOR_RAILWAY: u32 = crate::ai_entity_core::ACTOR_RAILWAY;
+
+    let request = crate::collision_query::CollisionLineRequest {
+        origin,
+        delta,
+        selector: -1,
+        reject_mask: crate::collision_queries::COLF2_SEE_THROUGH,
+    };
+    let mut outputs = crate::collision_query::CollisionLineOutputs::default();
+    let mut traversal = crate::collision_query::CollisionTraversalState::default();
+    let mut no_dyn = crate::game_collision::NoDynamicCollisionResolver;
+    if let Ok(Some(hit)) =
+        collision.test_line_v(&request, &mut outputs, &mut traversal, &mut no_dyn)
+    {
+        if hit.fraction < 0.999 {
+            return true;
+        }
+    }
+
+    if collision.dynamic_grid().is_some() {
+        let dyn_req = crate::collision_query::CollisionLineRequest {
+            origin,
+            delta,
+            selector: crate::collision_queries::COLLHF_DISABLED as i32,
+            reject_mask: crate::collision_queries::COLF2_SEE_THROUGH,
+        };
+        if let Ok((mut dyn_query, _)) = crate::collision_query::prepare_line_query(&dyn_req) {
+            let mut resolver = WatchDynamicResolver { world, arena };
+            if let Ok(Some(_)) = collision.line_in_dynamics_filtered(
+                crate::collision_queries::COLLHF_DISABLED,
+                &mut dyn_query,
+                &mut resolver,
+                |key| {
+                    let crate::game_collision::DynamicCollisionKey::Actor { actor, .. } = key
+                    else {
+                        return false;
+                    };
+                    if actor == observer
+                        || actor == target
+                        || watcher_car == Some(actor)
+                        || target_car == Some(actor)
+                    {
+                        return false;
+                    }
+                    let Ok(st) = world.state(actor) else {
+                        return false;
+                    };
+                    if st.get_dead() {
+                        return false;
+                    }
+                    if !matches!(st.actor_type(), ACTOR_DOOR | ACTOR_CAR | ACTOR_RAILWAY) {
+                        return false;
+                    }
+                    world.resolve_dynamic_collision_object(key).is_some()
+                },
+            ) {
+                if dyn_query.best_fraction < 0.999 {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
 }
 
 fn resolve_lookup_actor_pos(

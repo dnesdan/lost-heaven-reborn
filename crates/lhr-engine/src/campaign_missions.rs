@@ -539,21 +539,43 @@ impl CampaignChapterDescriptor {
 }
 
 /// Retail story intermezzo links connecting chapter epilogues to the opening
-/// scene of the following story chapter.
+/// scene of the following story chapter:
+/// - Ch 6 (`mise06-oslava`) -> `intermezzo02` -> Ch 7 (`MISE07-SALIERY`)
+/// - Ch 8 (`mise08-mesto`, branching) -> `intermezzo03` -> Ch 9 (`MISE09-SALIERY`)
+/// - Ch 10 (`MISE10-LETISTE`) -> `intermezzo04` -> Ch 11 (`MISE11-SALIERY`)
+/// - Ch 18 (`mise18-pristav`) -> `fmv intermezzo05` -> Ch 19 (`MISE19-PAULI`)
 pub const STORY_INTERMEZZO_LINKS: &[(&str, &str)] = &[
     ("intermezzo02", "MISE07-SALIERY"),
-    ("intermezzo03", "MISE11-SALIERY"),
-    ("intermezzo4", "mise15-saliery"),
+    ("intermezzo03", "MISE09-SALIERY"),
+    ("intermezzo04", "MISE11-SALIERY"),
     ("fmv intermezzo05", "MISE19-PAULI"),
 ];
 
-/// Returns `true` when `mission_name` matches one of the retail story
-/// intermezzos wired into the campaign progression chain.
-pub fn is_story_intermezzo(mission_name: &str) -> bool {
+fn canonical_story_intermezzo(mission_name: &str) -> Option<&'static str> {
     let trimmed = mission_name.trim();
-    STORY_INTERMEZZO_LINKS
-        .iter()
-        .any(|(scene, _)| scene.eq_ignore_ascii_case(trimmed))
+    if trimmed.eq_ignore_ascii_case("intermezzo02") || trimmed.eq_ignore_ascii_case("intermezzo2") {
+        Some("intermezzo02")
+    } else if trimmed.eq_ignore_ascii_case("intermezzo03")
+        || trimmed.eq_ignore_ascii_case("intermezzo3")
+    {
+        Some("intermezzo03")
+    } else if trimmed.eq_ignore_ascii_case("intermezzo04")
+        || trimmed.eq_ignore_ascii_case("intermezzo4")
+    {
+        Some("intermezzo04")
+    } else if trimmed.eq_ignore_ascii_case("fmv intermezzo05") {
+        Some("fmv intermezzo05")
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when `mission_name` matches one of the retail story
+/// intermezzos (including alternate spellings such as `intermezzo2`,
+/// `intermezzo3`, `intermezzo4`, `intermezzo04`) wired into the campaign
+/// progression chain.
+pub fn is_story_intermezzo(mission_name: &str) -> bool {
+    canonical_story_intermezzo(mission_name).is_some()
 }
 
 const fn script_scene(
@@ -631,7 +653,7 @@ pub const CAMPAIGN_CHAPTERS: &[CampaignChapterDescriptor] = &[
     // ── Chapter 10: Omerta ───────────────────────────────────────────────────
     script_scene(10, "MISE10-SALIERY", "Omerta — Salieriho bar", Some("MISE10-LETISTE")),
     script_scene(10, "MISE10-MESTO", "Omerta — Město", Some("MISE10-LETISTE")),
-    script_scene(10, "MISE10-LETISTE", "Omerta — Letiště", Some("intermezzo03")),
+    script_scene(10, "MISE10-LETISTE", "Omerta — Letiště", Some("intermezzo04")),
     // ── Chapter 11: Návštěva lepších lidí ────────────────────────────────────
     script_scene(11, "MISE11-SALIERY", "Návštěva lepších lidí — Salieriho bar", Some("MISE11-VILA")),
     script_scene(11, "mise11-mesto", "Návštěva lepších lidí — Město", Some("MISE11-VILA")),
@@ -648,7 +670,7 @@ pub const CAMPAIGN_CHAPTERS: &[CampaignChapterDescriptor] = &[
     // ── Chapter 14: Všechno nejlepší ─────────────────────────────────────────
     script_scene(14, "MISE14-SALIERY", "Všechno nejlepší — Salieriho bar", Some("mise14-parnik")),
     script_scene(14, "mise14-mesto", "Všechno nejlepší — Město", Some("mise14-parnik")),
-    script_scene(14, "mise14-parnik", "Všechno nejlepší — Parník", Some("intermezzo4")),
+    script_scene(14, "mise14-parnik", "Všechno nejlepší — Parník", Some("mise15-saliery")),
     // ── Chapter 15: Bastard se štěstím ───────────────────────────────────────
     script_scene(15, "mise15-saliery", "Bastard se štěstím — Salieriho bar", Some("MISE15-PRISTAV")),
     script_scene(15, "mise15-mesto", "Bastard se štěstím — Město", Some("MISE15-PRISTAV")),
@@ -721,22 +743,13 @@ pub fn next_campaign_scene(mission_name: &str) -> Option<&'static str> {
     {
         return Some(next);
     }
-    let trimmed = mission_name.trim();
-    if let Some((_, next)) = STORY_INTERMEZZO_LINKS
-        .iter()
-        .find(|(scene, _)| scene.eq_ignore_ascii_case(trimmed))
-    {
-        return Some(*next);
-    }
-    // Accept alternate intermezzo spellings used in retail asset/music lookups.
-    if trimmed.eq_ignore_ascii_case("intermezzo2") {
-        return Some("MISE07-SALIERY");
-    }
-    if trimmed.eq_ignore_ascii_case("intermezzo3") {
-        return Some("MISE11-SALIERY");
-    }
-    if trimmed.eq_ignore_ascii_case("intermezzo04") {
-        return Some("mise15-saliery");
+    if let Some(canonical) = canonical_story_intermezzo(mission_name) {
+        if let Some((_, next)) = STORY_INTERMEZZO_LINKS
+            .iter()
+            .find(|(scene, _)| scene.eq_ignore_ascii_case(canonical))
+        {
+            return Some(*next);
+        }
     }
     None
 }
@@ -2309,7 +2322,7 @@ mod tests {
             (9, "MISE09-PREJIMKA", "MISE10-LETISTE"),
             (10, "MISE10-SALIERY", "MISE10-LETISTE"),
             (10, "MISE10-MESTO", "MISE10-LETISTE"),
-            (10, "MISE10-LETISTE", "intermezzo03"),
+            (10, "MISE10-LETISTE", "intermezzo04"),
             (11, "MISE11-SALIERY", "MISE11-VILA"),
             (11, "mise11-mesto", "MISE11-VILA"),
             (11, "MISE11-VILA", "mise12-garage"),
@@ -2322,7 +2335,7 @@ mod tests {
             (13, "MISE13-ZRADCE", "mise14-parnik"),
             (14, "MISE14-SALIERY", "mise14-parnik"),
             (14, "mise14-mesto", "mise14-parnik"),
-            (14, "mise14-parnik", "intermezzo4"),
+            (14, "mise14-parnik", "mise15-saliery"),
             (15, "mise15-saliery", "MISE15-PRISTAV"),
             (15, "mise15-mesto", "MISE15-PRISTAV"),
             (15, "MISE15-PRISTAV", "MISE16-LETISTE"),
@@ -2350,14 +2363,31 @@ mod tests {
         }
         assert_eq!(next_campaign_scene("  mise20-galery "), Some("fmv konec"));
         assert_eq!(next_campaign_scene("fmv konec"), None);
-        // Retail story intermezzos bridge Ch 6->7, Ch 10->11, Ch 14->15, Ch 18->19.
+        // Retail story intermezzos bridge Ch 6->7, Ch 8->9, Ch 10->11, Ch 18->19.
         assert_eq!(next_campaign_scene("intermezzo02"), Some("MISE07-SALIERY"));
-        assert_eq!(next_campaign_scene("intermezzo03"), Some("MISE11-SALIERY"));
-        assert_eq!(next_campaign_scene("intermezzo4"), Some("mise15-saliery"));
+        assert_eq!(next_campaign_scene("intermezzo2"), Some("MISE07-SALIERY"));
+        assert_eq!(next_campaign_scene("intermezzo03"), Some("MISE09-SALIERY"));
+        assert_eq!(next_campaign_scene("intermezzo3"), Some("MISE09-SALIERY"));
+        assert_eq!(next_campaign_scene("intermezzo04"), Some("MISE11-SALIERY"));
+        assert_eq!(next_campaign_scene("intermezzo4"), Some("MISE11-SALIERY"));
         assert_eq!(
             next_campaign_scene("fmv intermezzo05"),
             Some("MISE19-PAULI")
         );
+        for alias in [
+            "intermezzo02",
+            "intermezzo2",
+            "intermezzo03",
+            "intermezzo3",
+            "intermezzo04",
+            "intermezzo4",
+            "fmv intermezzo05",
+        ] {
+            assert!(
+                is_story_intermezzo(alias),
+                "alias {alias} must be recognized"
+            );
+        }
     }
 
     #[test]

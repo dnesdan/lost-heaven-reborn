@@ -457,8 +457,10 @@ impl Renderer {
         }
         config.scale_divisor = config.scale_divisor.clamp(1, 8);
         if !config.enabled {
-            *self.planar_target.borrow_mut() = None;
-            *self.scene_passes.main_group_cache.borrow_mut() = None;
+            let had_target = self.planar_target.borrow_mut().take().is_some();
+            if had_target || self.planar_reflection.enabled {
+                *self.scene_passes.main_group_cache.borrow_mut() = None;
+            }
         }
         self.planar_reflection = config;
     }
@@ -490,8 +492,10 @@ impl Renderer {
             }
         }
         if !config.enabled {
-            *self.shadow_target.borrow_mut() = None;
-            *self.scene_passes.main_group_cache.borrow_mut() = None;
+            let had_target = self.shadow_target.borrow_mut().take().is_some();
+            if had_target || self.shadow_map.enabled {
+                *self.scene_passes.main_group_cache.borrow_mut() = None;
+            }
         }
         self.shadow_map = config;
     }
@@ -2566,6 +2570,14 @@ fn upload_texture_with_mips(
     }
 }
 
+fn should_generate_mipmaps(
+    generate_mipmaps: bool,
+    material: RenderMaterial,
+    repeat: [bool; 2],
+) -> bool {
+    generate_mipmaps && !(matches!(material, RenderMaterial::Legacy) && !repeat[0] && !repeat[1])
+}
+
 #[allow(clippy::too_many_arguments)]
 fn upload_meshes(
     device: &wgpu::Device,
@@ -2619,11 +2631,12 @@ fn upload_meshes(
         let tex = mesh.texture.as_ref().expect("validated texture");
         let srgb = matches!(mesh.material, RenderMaterial::Legacy);
         let key = (Arc::as_ptr(tex) as usize, srgb);
-        let mip_level_count = if generate_mipmaps {
-            tex.width.max(tex.height).ilog2() + 1
-        } else {
-            1
-        };
+        let mip_level_count =
+            if should_generate_mipmaps(generate_mipmaps, mesh.material, tex.repeat) {
+                tex.width.max(tex.height).ilog2() + 1
+            } else {
+                1
+            };
         let material = if let Some(cached) = materials
             .get(&key)
             .filter(|cached| cached.material.texture.mip_level_count() >= mip_level_count)
@@ -3105,6 +3118,53 @@ mod tests {
     }
 
     #[test]
+    fn mipmap_policy_skips_non_repeating_legacy_quads_and_keeps_scene_textures() {
+        let original = RenderMaterial::Original(OriginalMaterial {
+            color: [1.0; 4],
+            alpha: AlphaMode::Opaque,
+            queue: MaterialQueue::Opaque,
+            has_texture: true,
+            color_key_reference: 0,
+            two_sided: false,
+            front_face: FrontFace::CounterClockwise,
+            visual_z_bias: false,
+            sort_center: [0.0; 3],
+        });
+        let original_null = RenderMaterial::OriginalNull {
+            color: [1.0; 4],
+            visual_z_bias: false,
+            sort_center: [0.0; 3],
+        };
+        // Non-repeating Legacy quads (HUD overlay, FMV video quads, menu screens) stay single-mip.
+        assert!(!should_generate_mipmaps(
+            true,
+            RenderMaterial::Legacy,
+            [false, false]
+        ));
+        // Repeating Legacy 3D textures and Original/OriginalNull scene textures generate mipmaps.
+        assert!(should_generate_mipmaps(
+            true,
+            RenderMaterial::Legacy,
+            [true, true]
+        ));
+        assert!(should_generate_mipmaps(
+            true,
+            RenderMaterial::Legacy,
+            [true, false]
+        ));
+        assert!(should_generate_mipmaps(true, original, [false, false]));
+        assert!(should_generate_mipmaps(true, original, [true, true]));
+        assert!(should_generate_mipmaps(true, original_null, [false, false]));
+        // Explicit generate_mipmaps = false (OrderedScreenBatch) always stays single-mip.
+        assert!(!should_generate_mipmaps(false, original, [true, true]));
+        assert!(!should_generate_mipmaps(
+            false,
+            RenderMaterial::Legacy,
+            [true, true]
+        ));
+    }
+
+    #[test]
     fn bounding_sphere_and_shadow_frustum_culling_accept_inside_and_reject_outside() {
         let verts = [
             [-2.0, -1.0, -3.0],
@@ -3199,18 +3259,31 @@ mod tests {
                 material: checker_quad.material,
             }
         };
+        let legacy_screen_tex = Arc::new(Texture {
+            width: 16,
+            height: 16,
+            rgba: vec![128; 16 * 16 * 4],
+            repeat: [false; 2],
+        });
+        let legacy_screen_quad = Mesh {
+            vertices: checker_quad.vertices.clone(),
+            indices: checker_quad.indices.clone(),
+            texture: Some(legacy_screen_tex),
+            material: RenderMaterial::Legacy,
+        };
         let mut renderer = pollster::block_on(Renderer::with_adapter(
             &adapter,
             &Scene {
-                meshes: vec![checker_quad, unit_quad],
+                meshes: vec![checker_quad, unit_quad, legacy_screen_quad],
             },
             wgpu::TextureFormat::Rgba8Unorm,
             true,
         ))
         .unwrap();
-        // 16x16 scene texture gets full 5-level mip chain; 1x1 stays at 1 mip.
+        // 16x16 scene texture gets full 5-level mip chain; 1x1 and non-repeating Legacy 2D screen quad stay at 1 mip.
         assert_eq!(renderer.draws[0].material.texture.mip_level_count(), 5);
         assert_eq!(renderer.draws[1].material.texture.mip_level_count(), 1);
+        assert_eq!(renderer.draws[2].material.texture.mip_level_count(), 1);
         renderer.set_anisotropy_clamp(4);
 
         // Fresh 16x16 HUD texture uploaded via OrderedScreenBatch stays at mip_level_count == 1.

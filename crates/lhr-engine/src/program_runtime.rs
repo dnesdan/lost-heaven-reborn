@@ -4115,6 +4115,86 @@ impl CProgram {
         true
     }
 
+    /// Direct in-place remote float register write (`SET_REMOTE_FLOAT` 230).
+    ///
+    /// Allows `Ready | Done`, mutates only `floats[idx]`, and preserves every
+    /// other register slot (zero truncation at 64), `pc`, `last_pc`, `flags`,
+    /// `Uninitialized` slots, and `command_budget_bits`.
+    pub(crate) fn set_remote_float_reg(&mut self, idx: usize, val: f32) -> bool {
+        let Some(rt) = self.runtime.as_mut() else {
+            return false;
+        };
+        if !matches!(rt.stage, RuntimeStage::Ready | RuntimeStage::Done) {
+            return false;
+        }
+        if idx >= rt.fields.float_count as usize {
+            return false;
+        }
+        let Some(slot) = rt.fields.floats.as_mut().and_then(|bank| bank.get_mut(idx)) else {
+            return false;
+        };
+        *slot = if val.is_finite() { val } else { 0.0 };
+        true
+    }
+
+    /// Direct in-place remote actor register write (`SET_REMOTE_ACTOR` 232).
+    ///
+    /// Allows `Ready | Done`, mutates only `actors[idx]`, and preserves every
+    /// other register slot (zero truncation at 64), `pc`, `last_pc`, `flags`,
+    /// `Uninitialized` slots, and `command_budget_bits`.
+    pub(crate) fn set_remote_actor_reg(
+        &mut self,
+        idx: usize,
+        val: Option<ActorReferenceId>,
+    ) -> bool {
+        let Some(rt) = self.runtime.as_mut() else {
+            return false;
+        };
+        if !matches!(rt.stage, RuntimeStage::Ready | RuntimeStage::Done) {
+            return false;
+        }
+        if idx >= rt.fields.actor_count as usize {
+            return false;
+        }
+        let Some(slot) = rt.fields.actors.as_mut().and_then(|bank| bank.get_mut(idx)) else {
+            return false;
+        };
+        *slot = match val {
+            Some(id) => RuntimeReferenceSlot::Reference(id),
+            None => RuntimeReferenceSlot::Empty,
+        };
+        true
+    }
+
+    /// Direct in-place remote frame register write (`SET_REMOTE_FRAME` 231).
+    ///
+    /// Allows `Ready | Done`, mutates only `frames[idx]`, and preserves every
+    /// other register slot (zero truncation at 64), `pc`, `last_pc`, `flags`,
+    /// `Uninitialized` slots, and `command_budget_bits`.
+    pub(crate) fn set_remote_frame_reg(
+        &mut self,
+        idx: usize,
+        val: Option<FrameReferenceId>,
+    ) -> bool {
+        let Some(rt) = self.runtime.as_mut() else {
+            return false;
+        };
+        if !matches!(rt.stage, RuntimeStage::Ready | RuntimeStage::Done) {
+            return false;
+        }
+        if idx >= rt.fields.frame_count as usize {
+            return false;
+        }
+        let Some(slot) = rt.fields.frames.as_mut().and_then(|bank| bank.get_mut(idx)) else {
+            return false;
+        };
+        *slot = match val {
+            Some(id) => RuntimeReferenceSlot::Reference(id),
+            None => RuntimeReferenceSlot::Empty,
+        };
+        true
+    }
+
     /// Capture full live VM execution state (`VMS2`) for a `Ready` program,
     /// translating volatile `ActorReferenceId` / `FrameReferenceId` registers
     /// into stable names via caller-provided resolvers so saves survive reloads.
@@ -4224,7 +4304,9 @@ impl CProgram {
         if count == 0 {
             return false;
         }
-        let max_pc = (count - 1) as u32;
+        // Allow `pc == count` so finished scripts at end-of-stream are never
+        // rewound onto their last instruction (`count - 1`).
+        let max_pc = count as u32;
         let clamped_pc = snapshot.pc.min(max_pc);
         rt.fields.scheduler.program_counter = clamped_pc;
         rt.fields.last_pc = clamped_pc;
@@ -4256,8 +4338,9 @@ impl CProgram {
         let bounded_floats_len = snapshot.floats.len().min(FULL_VM_MAX_FLOATS);
         if let Some(bank) = rt.fields.floats.as_mut() {
             if bounded_floats_len <= bank.len() {
-                bank.fill(0.0);
-                for (dst, &src) in bank
+                let clear_end = bank.len().min(FULL_VM_MAX_FLOATS);
+                bank[..clear_end].fill(0.0);
+                for (dst, &src) in bank[..bounded_floats_len]
                     .iter_mut()
                     .zip(snapshot.floats.iter().take(bounded_floats_len))
                 {
@@ -4295,16 +4378,17 @@ impl CProgram {
         let bounded_actors_len = snapshot.actor_reg_names.len().min(FULL_VM_MAX_REG_REFS);
         if let Some(bank) = rt.fields.actors.as_mut() {
             if bounded_actors_len <= bank.len() {
-                bank.fill(RuntimeReferenceSlot::Empty);
-                for (dst, opt_name) in bank
+                // Overwrite only the snapshot prefix so trailing slots beyond
+                // `snapshot.actor_reg_names.len()` (e.g. > `FULL_VM_MAX_REG_REFS`)
+                // are preserved instead of wiped.
+                for (dst, opt_name) in bank[..bounded_actors_len]
                     .iter_mut()
                     .zip(snapshot.actor_reg_names.iter().take(bounded_actors_len))
                 {
-                    if let Some(name) = opt_name.as_deref() {
-                        if let Some(id) = resolve_actor_by_name(name) {
-                            *dst = RuntimeReferenceSlot::Reference(id);
-                        }
-                    }
+                    *dst = match opt_name.as_deref().and_then(&mut resolve_actor_by_name) {
+                        Some(id) => RuntimeReferenceSlot::Reference(id),
+                        None => RuntimeReferenceSlot::Empty,
+                    };
                 }
             } else {
                 let mut resized =
@@ -4342,16 +4426,17 @@ impl CProgram {
         let bounded_frames_len = snapshot.frame_reg_names.len().min(FULL_VM_MAX_REG_REFS);
         if let Some(bank) = rt.fields.frames.as_mut() {
             if bounded_frames_len <= bank.len() {
-                bank.fill(RuntimeReferenceSlot::Empty);
-                for (dst, opt_name) in bank
+                // Overwrite only the snapshot prefix so trailing slots beyond
+                // `snapshot.frame_reg_names.len()` (e.g. > `FULL_VM_MAX_REG_REFS`)
+                // are preserved instead of wiped.
+                for (dst, opt_name) in bank[..bounded_frames_len]
                     .iter_mut()
                     .zip(snapshot.frame_reg_names.iter().take(bounded_frames_len))
                 {
-                    if let Some(name) = opt_name.as_deref() {
-                        if let Some(id) = resolve_frame_by_name(name) {
-                            *dst = RuntimeReferenceSlot::Reference(id);
-                        }
-                    }
+                    *dst = match opt_name.as_deref().and_then(&mut resolve_frame_by_name) {
+                        Some(id) => RuntimeReferenceSlot::Reference(id),
+                        None => RuntimeReferenceSlot::Empty,
+                    };
                 }
             } else {
                 let mut resized =
@@ -5908,7 +5993,7 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 } else {
                     0.0
                 };
-                process.visibility_bits = crate::entity_actor::game_init::ENTITYF_NOSTATESWITCH;
+                process.visibility_bits |= crate::entity_actor::game_init::ENTITYF_NOSTATESWITCH;
                 self.backend
                     .lookup_world()
                     .map_err(RuntimeError::Lookup)?
@@ -11887,7 +11972,7 @@ mod review_b_tests {
             fields.floats = Some(vec![9.0, 8.0, 7.0, 6.0].into_boxed_slice());
         }
 
-        let max_pc = (p.runtime().unwrap().instructions.active().len() - 1) as u32;
+        let max_pc = p.runtime().unwrap().instructions.active().len() as u32;
         let snap = FullVmProgramSnapshot {
             pc: 9999,
             elapsed: 50,
@@ -11912,6 +11997,98 @@ mod review_b_tests {
         assert_eq!(fields.floats.as_deref().unwrap(), &[2.5, 0.0, 0.0, 0.0]);
         assert_eq!(fields.get_actor_reg(0), None);
         assert_eq!(fields.get_frame_reg(0), None);
+        p.discard_runtime_host().unwrap();
+    }
+
+    #[test]
+    fn direct_remote_reg_writes_and_restore_preserve_high_slots_and_end_pc() {
+        let mut backend = TestBackend::default();
+        let source = b"dim_flt 2\ndim_act 70\ndim_frm 70\nend";
+        let mut p = build_program(source, &mut backend);
+        assert_eq!(p.init_fresh_runtime(&mut backend).unwrap().errors, 0);
+
+        let a_low = ActorReferenceId::from_existing(101);
+        let a_high = ActorReferenceId::from_existing(202);
+        let f_high = FrameReferenceId::from_existing(303);
+        let instr_count = p.runtime().unwrap().instructions.active().len() as u32;
+        {
+            let rt = p.runtime.as_mut().unwrap();
+            rt.fields.float_count = 2;
+            rt.fields.floats = Some(vec![1.0, 2.0].into_boxed_slice());
+            let mut actors = vec![RuntimeReferenceSlot::Uninitialized; 70];
+            actors[0] = RuntimeReferenceSlot::Reference(a_low);
+            actors[68] = RuntimeReferenceSlot::Reference(a_high);
+            rt.fields.actor_count = 70;
+            rt.fields.actors = Some(actors.into_boxed_slice());
+            let mut frames = vec![RuntimeReferenceSlot::Uninitialized; 70];
+            frames[69] = RuntimeReferenceSlot::Reference(f_high);
+            rt.fields.frame_count = 70;
+            rt.fields.frames = Some(frames.into_boxed_slice());
+            rt.fields.scheduler.program_counter = instr_count;
+            rt.fields.last_pc = instr_count - 1;
+            rt.fields.flags.stop_at_return = true;
+            rt.fields.command_budget_bits = 0.37f32.to_bits();
+        }
+
+        // Direct remote writes work past index 64 and preserve all untouched state.
+        let a_new = ActorReferenceId::from_existing(404);
+        let f_new = FrameReferenceId::from_existing(505);
+        assert!(p.set_remote_float_reg(1, 9.25));
+        assert!(p.set_remote_actor_reg(67, Some(a_new)));
+        assert!(p.set_remote_frame_reg(66, Some(f_new)));
+        assert!(!p.set_remote_actor_reg(70, Some(a_new)));
+        {
+            let rt = p.runtime().unwrap();
+            assert_eq!(rt.fields.program_counter(), instr_count);
+            assert_eq!(rt.fields.last_pc, instr_count - 1);
+            assert!(rt.fields.flags.stop_at_return);
+            assert_eq!(rt.fields.command_budget_bits, 0.37f32.to_bits());
+            assert_eq!(rt.fields.floats.as_deref(), Some(&[1.0, 9.25][..]));
+            assert_eq!(
+                rt.fields.actors.as_deref().unwrap()[2],
+                RuntimeReferenceSlot::Uninitialized
+            );
+            assert_eq!(rt.fields.get_actor_reg(67), Some(a_new));
+            assert_eq!(rt.fields.get_actor_reg(68), Some(a_high));
+            assert_eq!(rt.fields.get_frame_reg(66), Some(f_new));
+            assert_eq!(rt.fields.get_frame_reg(69), Some(f_high));
+        }
+
+        // `restore_full_vm_state` keeps `pc == count` and preserves trailing slots >= 64.
+        let snap = p
+            .capture_full_vm_state(|id| (id == a_low).then(|| "a_low".to_string()), |_| None)
+            .expect("Ready program captures snapshot");
+        assert_eq!(snap.pc, instr_count);
+        assert_eq!(snap.actor_reg_names.len(), FULL_VM_MAX_REG_REFS);
+        assert_eq!(snap.frame_reg_names.len(), FULL_VM_MAX_REG_REFS);
+        assert!(p.restore_full_vm_state(
+            &snap,
+            |name| (name == "a_low").then_some(a_low),
+            |_| None,
+        ));
+        {
+            let rt = p.runtime().unwrap();
+            assert_eq!(
+                rt.fields.program_counter(),
+                instr_count,
+                "finished script at pc == count must not be rewound"
+            );
+            assert_eq!(rt.fields.get_actor_reg(0), Some(a_low));
+            assert_eq!(rt.fields.get_actor_reg(67), Some(a_new));
+            assert_eq!(rt.fields.get_actor_reg(68), Some(a_high));
+            assert_eq!(rt.fields.get_frame_reg(66), Some(f_new));
+            assert_eq!(rt.fields.get_frame_reg(69), Some(f_high));
+        }
+
+        // Direct remote writes also succeed on `Done` programs.
+        p.runtime.as_mut().unwrap().stage = RuntimeStage::Done;
+        assert!(p.set_remote_float_reg(0, -4.5));
+        assert!(p.set_remote_actor_reg(68, None));
+        assert_eq!(
+            p.runtime().unwrap().fields.floats.as_deref(),
+            Some(&[-4.5, 9.25][..])
+        );
+        assert_eq!(p.runtime().unwrap().fields.get_actor_reg(68), None);
         p.discard_runtime_host().unwrap();
     }
 
@@ -12456,10 +12633,11 @@ mod m59a_tests {
         p.call_owned_process(16, &mut DispatchBudget::new(128).unwrap(), &mut backend)
             .unwrap();
 
-        // ENTITY_SETSTATE sets ai_flags = ENTITYF_NOSTATESWITCH (0x2).
-        assert_eq!(
-            backend.world.states[&owner].visibility_bits,
-            crate::entity_actor::game_init::ENTITYF_NOSTATESWITCH
+        // ENTITY_SETSTATE sets ai_flags |= ENTITYF_NOSTATESWITCH (0x2), preserving prior bits.
+        assert_ne!(
+            backend.world.states[&owner].visibility_bits
+                & crate::entity_actor::game_init::ENTITYF_NOSTATESWITCH,
+            0
         );
 
         // Verify all 4 ENEMY_CAR_ESCAPE arities.

@@ -101,8 +101,9 @@ fn lab_normal(input: Output) -> vec3<f32> {
 // to derivative face normals in uniform control flow for bit-identical defaults.
 fn surface_normal(input: Output) -> vec3<f32> {
  let fallback = lab_normal(input);
- if dot(input.normal, input.normal) > 0.25 {
-   return normalize(input.normal);
+ let len2 = dot(input.normal, input.normal);
+ if len2 > 1e-4 {
+   return input.normal / sqrt(max(len2, 1e-12));
  }
  return fallback;
 }
@@ -182,11 +183,12 @@ fn sample_sun_shadow(world_pos: vec3<f32>, strength_scale: f32) -> f32 {
 @fragment fn fragment_lab(input: Output) -> @location(0) vec4<f32> {
  if lab.planar_reflection.w > 0.5 && input.world.y < lab.planar_reflection.y { discard; }
  let normal = lab_normal(input);
- let color = lab_color(input, textureSample(color_texture, color_sampler, input.uv), normal);
- var lit = apply_dynamic_lights(input.world, normal, color.rgb);
+ var source = textureSample(color_texture, color_sampler, input.uv);
  if lab.shadow_params.x > 0.5 {
-   lit *= sample_sun_shadow(input.world, 1.0);
+   source = vec4<f32>(source.rgb * sample_sun_shadow(input.world, 1.0), source.a);
  }
+ let color = lab_color(input, source, normal);
+ let lit = apply_dynamic_lights(input.world, normal, color.rgb);
  return vec4<f32>(lit, color.a);
 }
 // Host inspection cutoff, not reconstructed original alpha-test behavior.
@@ -276,7 +278,7 @@ fn apply_reflection(world: vec3<f32>, normal: vec3<f32>, base_rgb: vec3<f32>, fr
 }
 
 fn apply_dynamic_mesh_lighting(input: Output, normal: vec3<f32>, base_rgb: vec3<f32>) -> vec3<f32> {
- if lab.water_uv_scroll.w < 0.5 || material.cutoff.y != 0.0 || dot(input.normal, input.normal) <= 0.25 {
+ if lab.water_uv_scroll.w < 0.5 || material.cutoff.y != 0.0 || dot(input.normal, input.normal) <= 1e-4 {
    return base_rgb;
  }
  if lab.controls.x != 0.0 && lab.controls.w != 0.0 {
@@ -305,17 +307,17 @@ fn apply_dynamic_mesh_lighting(input: Output, normal: vec3<f32>, base_rgb: vec3<
 fn shade_original(input: Output) -> vec4<f32> {
  let normal = surface_normal(input);
  let base = original_color(input, normal);
- let dyn_shaded = vec4<f32>(apply_dynamic_mesh_lighting(input, normal, base.rgb), base.a);
- let color = lab_color(input, dyn_shaded, normal);
- var lit = apply_dynamic_lights(input.world, normal, color.rgb);
+ var surface_rgb = apply_dynamic_mesh_lighting(input, normal, base.rgb);
  if lab.shadow_params.x > 0.5 {
    var shadow_scale = 1.0;
    if material.cutoff.y == 1.0 {
-     let lm_luma = dot(lit, vec3<f32>(0.2126, 0.7152, 0.0722));
+     let lm_luma = dot(surface_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
      shadow_scale = mix(0.35, 0.65, clamp((lm_luma - 0.15) / 0.50, 0.0, 1.0));
    }
-   lit *= sample_sun_shadow(input.world, shadow_scale);
+   surface_rgb *= sample_sun_shadow(input.world, shadow_scale);
  }
+ let color = lab_color(input, vec4<f32>(surface_rgb, base.a), normal);
+ let lit = apply_dynamic_lights(input.world, normal, color.rgb);
  return vec4<f32>(apply_reflection(input.world, normal, lit, input.position.xy), color.a);
 }
 

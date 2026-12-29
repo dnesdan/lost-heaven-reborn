@@ -732,6 +732,7 @@ pub(super) struct PendingTrace {
     target_id: Option<u32>,
     chapter: Option<(usize, [f32; 2], f32)>,
     hit_zone: Option<crate::combat_gameplay::HitZone>,
+    pellet_target_hits: Vec<(u32, u8, crate::combat_gameplay::HitZone)>,
 }
 
 // Host segment/box test. Transform the finite shot into each visual's local
@@ -1104,6 +1105,7 @@ impl MissionLoadSession {
                 target_id: target_index.map(|i| self.gameplay_tick.combat_targets[i].id),
                 chapter,
                 hit_zone,
+                pellet_target_hits,
             });
         } else {
             shot.cars = cars;
@@ -1129,6 +1131,57 @@ impl MissionLoadSession {
             }
         }
         Ok(shot)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prune_pending_pellet_hits(
+        &mut self,
+        cars: &[FrameKey],
+        muzzle: [f32; 3],
+        reject_mask: u32,
+        previous: Option<crate::actor_world::DetectorHit>,
+        blocked_id: Option<u32>,
+        verified_clear_id: Option<u32>,
+        pellet_hits: Vec<(u32, u8, crate::combat_gameplay::HitZone)>,
+    ) -> Result<Vec<(u32, u8, crate::combat_gameplay::HitZone)>, String> {
+        let mut surviving = Vec::with_capacity(pellet_hits.len());
+        for (tid, pellets, zone) in pellet_hits {
+            if Some(tid) == blocked_id {
+                continue;
+            }
+            let Some(target) = self
+                .gameplay_tick
+                .combat_targets
+                .iter()
+                .find(|t| t.id == tid && t.health > 0)
+                .copied()
+            else {
+                continue;
+            };
+            if Some(tid) != verified_clear_id {
+                let feet = self.combat_target_feet_pos(&target, muzzle[1] - 1.35);
+                let zone_frac = match zone {
+                    crate::combat_gameplay::HitZone::Head => 0.85,
+                    crate::combat_gameplay::HitZone::Body => 0.55,
+                    crate::combat_gameplay::HitZone::Legs => 0.22,
+                };
+                let target_pt = [
+                    feet[0],
+                    flush_pc24(
+                        feet[1] + crate::combat_gameplay::DEFAULT_TARGET_HEIGHT_M * zone_frac,
+                    ),
+                    feet[2],
+                ];
+                if self
+                    .shot_cover(cars, muzzle, target_pt, reject_mask, previous)?
+                    .is_some()
+                {
+                    continue;
+                }
+            }
+            surviving.push((tid, pellets, zone));
+        }
+        Ok(surviving)
     }
 
     pub(super) fn refresh_player_gunshot(
@@ -1161,31 +1214,54 @@ impl MissionLoadSession {
             let depth = (Vec3::from_array(contact.point) - origin).dot(ray) / ray.length_squared();
             (origin + ray * depth.clamp(0.0, 1.0)).to_array()
         });
-        shot.cars = self.live_vehicle_frames();
-        if let Some(hit) = self.shot_cover(
-            &shot.cars,
-            shot.muzzle,
-            limit,
-            trace.reject_mask,
-            trace.previous,
-        )? {
+        let cars = self.live_vehicle_frames();
+        if let Some(hit) =
+            self.shot_cover(&cars, shot.muzzle, limit, trace.reject_mask, trace.previous)?
+        {
+            shot.cars = cars;
             shot.end = hit.point;
             shot.vehicle = hit.vehicle;
             shot.hit_zone = None;
             self.gameplay_tick.last_shot_hit_zone = None;
-            return Ok(hit.dynamic);
+            if hit.dynamic.is_some() {
+                shot.pellet_target_hits.clear();
+                return Ok(hit.dynamic);
+            }
+            shot.pellet_target_hits = self.prune_pending_pellet_hits(
+                &shot.cars,
+                shot.muzzle,
+                trace.reject_mask,
+                trace.previous,
+                trace.target_id,
+                None,
+                trace.pellet_target_hits,
+            )?;
+            return Ok(None);
         }
+        shot.cars = cars;
         if let Some(contact) = human {
             shot.human = Some(contact);
             shot.end = contact.point;
             shot.hit_zone = None;
+            shot.pellet_target_hits.clear();
             self.gameplay_tick.last_shot_hit_zone = None;
-        } else if target_index.is_some() {
-            shot.target_index = target_index;
-            shot.chapter = trace.chapter;
-            shot.hit_zone = trace.hit_zone;
-            shot.end = intended;
-            self.gameplay_tick.last_shot_hit_zone = trace.hit_zone;
+        } else {
+            if target_index.is_some() {
+                shot.target_index = target_index;
+                shot.chapter = trace.chapter;
+                shot.hit_zone = trace.hit_zone;
+                shot.end = intended;
+                self.gameplay_tick.last_shot_hit_zone = trace.hit_zone;
+            }
+            shot.pellet_target_hits = self.prune_pending_pellet_hits(
+                &shot.cars,
+                shot.muzzle,
+                trace.reject_mask,
+                trace.previous,
+                None,
+                target_index.and(trace.target_id),
+                trace.pellet_target_hits,
+            )?;
         }
         Ok(None)
     }

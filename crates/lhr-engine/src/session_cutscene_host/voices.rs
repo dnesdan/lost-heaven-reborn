@@ -301,11 +301,23 @@ impl LiveCutsceneHostAdapter<'_> {
         }
         if entry.target_n_name.is_none() && entry.target_e_name.is_none() {
             self.host.active_gaze_targets.remove(&index);
+            if let Some(speaker_root) = self.speaker_root_frame(index) {
+                if let Some(bone_fk) = find_speaker_gaze_bone(self.arena, speaker_root) {
+                    if let Some(&(_, _, orig_rot, _, _)) =
+                        self.host.saved_frames.iter().find(|&&(k, ..)| k == bone_fk)
+                    {
+                        if self.arena.frame(bone_fk).is_ok() {
+                            let _ = self.arena.graph.assign_rotation(bone_fk, orig_rot);
+                            let _ = self.arena.update_frame(bone_fk);
+                        }
+                    }
+                }
+            }
         }
     }
 
     pub(super) fn update_gaze_targets(&mut self, dt_ms: u32) {
-        if self.host.active_gaze_targets.is_empty() {
+        if self.host.active_gaze_targets.is_empty() || dt_ms == 0 {
             return;
         }
         let channels: Vec<CutsceneGazeTarget> =

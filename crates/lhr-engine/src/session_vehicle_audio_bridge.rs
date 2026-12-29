@@ -3786,6 +3786,10 @@ pub struct GameplayAudioBridge {
     pub nearest_tram_dist_m: Option<f32>,
     /// Distance in meters to an approaching pursuer vehicle, if any.
     pub pursuer_dist_m: Option<f32>,
+    /// When `true`, a user car-radio override track is playing and
+    /// `stage_script_streams` preserves `music_pcm` while no script `IShow`
+    /// stream is playing. Cleared automatically when a script stream starts.
+    pub radio_override_active: bool,
     engine_gain: f32,
     engine_pitch: f32,
     current_gear: u8,
@@ -3869,6 +3873,7 @@ impl Default for GameplayAudioBridge {
             nearest_traffic_dist_m: None,
             nearest_tram_dist_m: None,
             pursuer_dist_m: None,
+            radio_override_active: false,
             engine_gain: 0.0,
             engine_pitch: ENGINE_RPM_PITCH_MIN,
             current_gear: 1,
@@ -6191,6 +6196,8 @@ impl GameplayAudioBridge {
                         .map_err(|error| format!("release replaced bridge sound: {error}"))?;
                 }
                 self.owned_sounds.retain(|id| id != &bound.id);
+            } else if audio.owns(bound.handle) {
+                let _ = audio.set_sound_playback(&bound.id, false, true);
             }
         }
         Ok(())
@@ -10033,5 +10040,44 @@ pub(crate) mod tests {
             "righted vehicle must accelerate normally again, got {}",
             roll_state.speed_mps
         );
+    }
+
+    #[test]
+    fn detach_slot_if_owned_silences_borrowed_playing_slot() {
+        let audio = RuntimeAudio::default();
+        audio.set_listener([0.0; 3], [0.0, 0.0, 1.0], None).unwrap();
+        let borrowed_handle = 0x2000_u32;
+        audio.create_sound_at(borrowed_handle).unwrap();
+        let wav = make_pcm16_wav(22_050, &[12_000, -12_000, 12_000, -12_000]);
+        assert!(audio
+            .open_wav_bytes(borrowed_handle, "borrowed_engine.wav", &wav)
+            .unwrap());
+        let borrowed_id = audio.sound_id_from_handle(borrowed_handle).unwrap();
+        audio
+            .set_sound_kind(&borrowed_id, SoundKind::Ambient)
+            .unwrap();
+        audio.set_sound_looping(&borrowed_id, true).unwrap();
+        audio.set_sound_playback(&borrowed_id, true, true).unwrap();
+        assert!(audio
+            .sound_is_playing(&borrowed_id, crate::runtime_audio::PlaybackQuery::Voice)
+            .unwrap());
+
+        let mut bridge = GameplayAudioBridge {
+            engine_slot: Some(BoundSoundSlot {
+                id: borrowed_id.clone(),
+                handle: borrowed_handle,
+                owned: false,
+            }),
+            ..GameplayAudioBridge::default()
+        };
+
+        bridge
+            .detach_slot_if_owned(GameplayAudioSlot::Engine, &audio)
+            .unwrap();
+        assert!(bridge.engine_slot.is_none());
+        assert!(audio.owns(borrowed_handle));
+        assert!(!audio
+            .sound_is_playing(&borrowed_id, crate::runtime_audio::PlaybackQuery::Voice)
+            .unwrap());
     }
 }

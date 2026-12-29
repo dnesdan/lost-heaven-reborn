@@ -485,6 +485,12 @@ impl CombLine {
         self.filter_store = 0.0;
     }
 
+    fn clear(&mut self) {
+        self.buffer.fill(0.0);
+        self.cursor = 0;
+        self.filter_store = 0.0;
+    }
+
     #[inline]
     fn process(&mut self, input: f32, feedback: f32, damp: f32) -> f32 {
         let output = self.buffer[self.cursor];
@@ -523,12 +529,17 @@ impl AllPassLine {
         self.cursor = 0;
     }
 
+    fn clear(&mut self) {
+        self.buffer.fill(0.0);
+        self.cursor = 0;
+    }
+
     #[inline]
     fn process(&mut self, input: f32) -> f32 {
         const GAIN: f32 = 0.5;
         let delayed = self.buffer[self.cursor];
-        let output = delayed - input * GAIN;
         let next = input + delayed * GAIN;
+        let output = delayed - next * GAIN;
         self.buffer[self.cursor] = if next.is_finite() && next.abs() >= 1e-20 {
             next
         } else {
@@ -547,6 +558,7 @@ impl AllPassLine {
 #[derive(Debug, Default)]
 struct SchroederReverb {
     sample_rate: u32,
+    active: bool,
     combs_l: [CombLine; 4],
     combs_r: [CombLine; 4],
     allpass_l: [AllPassLine; 2],
@@ -554,6 +566,18 @@ struct SchroederReverb {
 }
 
 impl SchroederReverb {
+    fn clear(&mut self) {
+        if !self.active {
+            return;
+        }
+        for comb in self.combs_l.iter_mut().chain(self.combs_r.iter_mut()) {
+            comb.clear();
+        }
+        for ap in self.allpass_l.iter_mut().chain(self.allpass_r.iter_mut()) {
+            ap.clear();
+        }
+        self.active = false;
+    }
     fn ensure_rate(&mut self, sample_rate: u32) {
         if self.sample_rate == sample_rate && !self.combs_l[0].buffer.is_empty() {
             return;
@@ -583,9 +607,11 @@ impl SchroederReverb {
         output: &mut [f32],
     ) {
         if reverb_gain <= 0.0 || !reverb_gain.is_finite() {
+            self.clear();
             return;
         }
         self.ensure_rate(sample_rate);
+        self.active = true;
         let feedback = if reverb_decay.is_finite() && reverb_decay > 0.0 {
             reverb_decay.clamp(0.05, 0.88)
         } else {
@@ -1505,6 +1531,8 @@ impl RuntimeAudio {
                 active_acoustics.reverb_decay,
                 output,
             );
+        } else {
+            mixer.reverb.clear();
         }
         mixer.clock_ms = next_clock;
         let master_gain = mixer.master_gain;
@@ -2752,6 +2780,54 @@ mod tests {
         assert!(
             tail_energy > 1e-4,
             "expected Schroeder reverb tail energy after dry clip ends, got {tail_energy}"
+        );
+    }
+
+    #[test]
+    fn schroeder_allpass_is_unit_magnitude_and_reverb_clears_on_zero_gain() {
+        // Exact unit-magnitude Schroeder all-pass preserves impulse energy: sum(h[n]^2) == 1.0.
+        let mut ap = AllPassLine::default();
+        ap.reset(17);
+        let mut energy = 0.0_f64;
+        for i in 0..4096 {
+            let y = ap.process(if i == 0 { 1.0 } else { 0.0 });
+            energy += f64::from(y) * f64::from(y);
+        }
+        assert!(
+            (energy - 1.0).abs() < 1e-5,
+            "expected unit-magnitude Schroeder all-pass impulse energy == 1.0, got {energy}"
+        );
+
+        // Transitioning reverb_gain -> 0.0 clears delay lines so re-enabling does not replay frozen audio.
+        let audio = RuntimeAudio::default();
+        audio.create_sound_at(0x1001).unwrap();
+        let impulse: Vec<i16> = (0..64).map(|_| 16_384).collect();
+        audio
+            .load_sound_with(0x1001, "imp.wav", || Ok(wav(&impulse, 1, 22_050)))
+            .unwrap();
+        audio.set_listener([0.0; 3], [1.0, 0.0, 0.0], None).unwrap();
+        audio.sound_virtual(0x1001, 0x58, &[3]).unwrap();
+        audio.set_listener_reverb(0.75, 0.80).unwrap();
+        audio.sound_virtual(0x1001, 0x88, &[1, 1]).unwrap();
+
+        let mut wet_block = vec![0.0_f32; 4096];
+        audio.mix_stereo(22_050, &mut wet_block).unwrap();
+        let wet_energy: f32 = wet_block[200..].iter().map(|s| s * s).sum();
+        assert!(wet_energy > 1e-4, "expected active reverb tail");
+
+        // Disable reverb for one block -> delay lines must clear.
+        audio.set_listener_reverb(0.0, 0.0).unwrap();
+        let mut dry_block = vec![0.0_f32; 512];
+        audio.mix_stereo(22_050, &mut dry_block).unwrap();
+        assert!(dry_block.iter().all(|&s| s == 0.0));
+
+        // Re-enable reverb with silent input -> zero frozen stale wet audio.
+        audio.set_listener_reverb(0.75, 0.80).unwrap();
+        let mut after_unmute = vec![0.0_f32; 4096];
+        audio.mix_stereo(22_050, &mut after_unmute).unwrap();
+        assert!(
+            after_unmute.iter().all(|&s| s == 0.0),
+            "expected cleared reverb delay lines after mute/unmute"
         );
     }
 }

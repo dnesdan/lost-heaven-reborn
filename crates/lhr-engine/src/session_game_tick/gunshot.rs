@@ -16,6 +16,7 @@ pub(super) struct PlayerRound {
     pub aim_yaw: f32,
     pub active_slot: usize,
     pub weapon_slot: usize,
+    pub active_item_id: u16,
     pub base_damage: f32,
     pub close_range: bool,
 }
@@ -36,7 +37,14 @@ impl MissionLoadSession {
                     shot_fired: true,
                     ..Default::default()
                 };
-                if let Some(index) = round.shot.target_index {
+                if !round.shot.pellet_target_hits.is_empty() {
+                    session.apply_planned_gunshot_target_hits(
+                        &round.shot,
+                        round.active_item_id,
+                        round.base_damage,
+                        &mut out,
+                    );
+                } else if let Some(index) = round.shot.target_index {
                     let state = &mut session.gameplay_tick;
                     state.combat.resolve_weapon_hit(
                         [round.player_pos[0], round.player_pos[2]],
@@ -79,16 +87,21 @@ impl MissionLoadSession {
                     close_range: round.close_range,
                 },
             )?;
-        } else if shot.chapter.is_some() {
-            let _ = self.apply_aimed_chapter_hit(
-                round.player_pos,
-                round.weapon_slot,
-                round.base_damage,
-                shot.chapter,
-                out,
-            );
-        } else if shot.target_index.is_some() {
-            let _ = self.reconcile_standalone_hostile_hit(round.player_pos, out);
+        } else {
+            if shot.chapter.is_some() {
+                let _ = self.apply_aimed_chapter_hit(
+                    round.player_pos,
+                    round.weapon_slot,
+                    round.base_damage,
+                    shot.chapter,
+                    out,
+                );
+            }
+            if !shot.pellet_target_hits.is_empty() {
+                self.reconcile_gunshot_pellet_targets(round.player_pos, &shot, out);
+            } else if shot.chapter.is_none() && shot.target_index.is_some() {
+                let _ = self.reconcile_standalone_hostile_hit(round.player_pos, out);
+            }
         }
         let fx = &mut self.gameplay_tick.ballistics_fx;
         fx.spawn_gunshot_world(

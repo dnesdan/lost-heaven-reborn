@@ -133,8 +133,16 @@ impl GameplayAudioBridge {
         registry: &mut GameStreamRegistry,
         frames: usize,
     ) -> Result<(), String> {
-        if !self.music_pcm.is_empty() || self.music_track.is_some() {
+        let any_script_playing = registry.shows.iter().any(|show| show.playing);
+        if any_script_playing {
+            self.radio_override_active = false;
+        }
+        if (!self.radio_override_active || any_script_playing)
+            && (!self.music_pcm.is_empty() || self.music_track.is_some())
+        {
+            let existing_windows = std::mem::take(&mut self.streams.windows);
             self.clear_music();
+            self.streams.windows = existing_windows;
         }
         let audio = &mut self.streams;
         audio.block.clear();
@@ -331,5 +339,32 @@ mod tests {
         );
         assert!(!bridge.has_music());
         assert_eq!(bridge.mix_music_into(&mut [0.; 8]), 0);
+    }
+
+    #[test]
+    fn radio_override_survives_idle_script_streams_and_yields_to_active_script_stream() {
+        let mut game = GameInlineState::default();
+        let mut bridge = GameplayAudioBridge::default();
+        bridge.set_volume_levels(1.0, 1.0);
+        bridge.set_music_pcm(vec![0.4, -0.4, 0.4, -0.4], 1.0);
+        bridge.radio_override_active = true;
+
+        // While no script IShow stream is playing, stage_script_streams preserves radio music.
+        let idle_mixed = mix(&mut game, &mut bridge, 2);
+        assert!(bridge.radio_override_active);
+        assert!(bridge.has_music());
+        assert_eq!(idle_mixed, vec![0.4, -0.4, 0.4, -0.4]);
+
+        // Once a real script IShow stream starts playing, radio_override_active clears and script takes over.
+        let _id = add(
+            &mut game,
+            &mut bridge,
+            b"script.wav",
+            vec![0.0, 0.75, 0.0, 0.75],
+        );
+        let script_mixed = mix(&mut game, &mut bridge, 2);
+        assert!(!bridge.radio_override_active);
+        assert!(!bridge.has_music());
+        assert_eq!(script_mixed, vec![0.0, 0.75, 0.0, 0.75]);
     }
 }

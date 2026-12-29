@@ -500,6 +500,7 @@ impl Playback {
             && self.bridge.has_music()
         {
             self.bridge.set_music_gain(gain);
+            self.bridge.radio_override_active = true;
             return;
         }
         self.pending_music_gain = gain;
@@ -532,15 +533,23 @@ impl Playback {
             .request_track(installation, track_name.to_string());
     }
 
+    fn apply_ready_async_music(&mut self, track_name: String, pcm: Vec<f32>) -> bool {
+        if !self.scripted || self.pending_music_is_radio {
+            self.bridge.set_music_pcm(pcm, self.pending_music_gain);
+            if self.pending_music_is_radio {
+                self.bridge.radio_override_active = true;
+            }
+            self.active_music_track = Some(track_name);
+            return true;
+        }
+        false
+    }
+
     /// Poll [`mafia_music::AsyncMusicTrackLoader::poll_ready`] and seamlessly
     /// install any completed track into the live audio bridge without blocking.
     pub(super) fn poll_async_music(&mut self) -> bool {
         if let Some((track_name, pcm)) = self.music_loader.poll_ready() {
-            if !self.scripted || self.pending_music_is_radio {
-                self.bridge.set_music_pcm(pcm, self.pending_music_gain);
-                self.active_music_track = Some(track_name);
-                return true;
-            }
+            return self.apply_ready_async_music(track_name, pcm);
         }
         false
     }
@@ -615,6 +624,7 @@ impl Playback {
     ) {
         self.bridge.clear_music();
         self.bridge.clear_voice();
+        self.bridge.radio_override_active = false;
         self.active_music_track = None;
         self.pending_music_is_radio = false;
         self.last_footstep_surface = None;
@@ -667,8 +677,10 @@ impl Playback {
             || session.gameplay_tick_state().cutscene_host.is_playing()
         {
             self.scripted = true;
-            self.bridge.clear_music();
-            self.active_music_track = None;
+            if !self.bridge.radio_override_active {
+                self.bridge.clear_music();
+                self.active_music_track = None;
+            }
             if !self.chapter_voice_tracks.is_empty() {
                 self.bridge.clear_voice();
                 self.chapter_voice_tracks.clear();
@@ -1122,6 +1134,52 @@ mod tests {
             "right-side .rep sound event must pan right: {:?}",
             &audio.scratch[..4]
         );
+
+        session.discard_terminal().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn radio_override_sets_on_async_radio_install_and_resets_on_new_mission_attach() {
+        let root = std::env::temp_dir().join(format!(
+            "lhr-radio-override-attach-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let installation = lhr_assets::Installation::open(&root).unwrap();
+        let mut session = MissionLoadSession::new(
+            lhr_assets::Installation::open(&root).unwrap(),
+            Pc24PrecisionState::new(false),
+        )
+        .unwrap();
+
+        let mut audio = Playback::default();
+        assert!(!audio.bridge.radio_override_active);
+
+        // Under a scripted mission, non-radio async music is ignored and does not set override.
+        audio.scripted = true;
+        audio.pending_music_gain = 0.35;
+        audio.pending_music_is_radio = false;
+        assert!(!audio.apply_ready_async_music(
+            "sounds/music/mission_theme.ogg".to_string(),
+            vec![0.2, 0.2, 0.2, 0.2],
+        ));
+        assert!(!audio.bridge.radio_override_active);
+
+        // Installing a city radio track under a scripted mission sets `radio_override_active = true`.
+        audio.pending_music_is_radio = true;
+        assert!(audio.apply_ready_async_music(
+            "sounds/music/city_music_01.ogg".to_string(),
+            vec![0.3, -0.3, 0.3, -0.3],
+        ));
+        assert!(audio.bridge.radio_override_active);
+        assert!(audio.bridge.has_music());
+
+        // Attaching a new mission clears music and resets `radio_override_active = false`.
+        audio.attach_presentation(&session, &installation, "MISE01");
+        assert!(!audio.bridge.radio_override_active);
+        assert!(!audio.bridge.has_music());
 
         session.discard_terminal().unwrap();
         let _ = std::fs::remove_dir_all(&root);

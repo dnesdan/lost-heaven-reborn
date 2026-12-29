@@ -95,6 +95,17 @@ fn non_empty_env_path(val: Option<std::ffi::OsString>) -> Option<PathBuf> {
     val.filter(|s| !s.is_empty()).map(PathBuf::from)
 }
 
+fn is_xdg_absolute_path(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        path.is_absolute()
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_absolute() || path.as_os_str().as_encoded_bytes().starts_with(b"/")
+    }
+}
+
 fn resolve_save_dir_for_platform(
     platform: SaveDirPlatform,
     local_app_data: Option<std::ffi::OsString>,
@@ -108,6 +119,7 @@ fn resolve_save_dir_for_platform(
             non_empty_env_path(home).map(|h| h.join("Library").join("Application Support"))
         }
         SaveDirPlatform::Unix => non_empty_env_path(xdg_data_home)
+            .filter(|p| is_xdg_absolute_path(p))
             .or_else(|| non_empty_env_path(home).map(|h| h.join(".local").join("share"))),
     };
     base.unwrap_or(temp_dir).join("LostHeavenReborn")
@@ -746,6 +758,25 @@ mod tests {
                 .join("share")
                 .join("LostHeavenReborn")
         );
+
+        // Linux / other Unix: ignores relative XDG_DATA_HOME per XDG Base Directory Specification.
+        for relative in ["relative/data", "./local_data", "../shared"] {
+            let linux_rel_xdg = resolve_save_dir_for_platform(
+                SaveDirPlatform::Unix,
+                None,
+                Some(OsString::from(relative)),
+                Some(OsString::from("/home/tommy")),
+                temp.clone(),
+            );
+            assert_eq!(
+                linux_rel_xdg,
+                PathBuf::from("/home/tommy")
+                    .join(".local")
+                    .join("share")
+                    .join("LostHeavenReborn"),
+                "relative XDG_DATA_HOME={relative:?} must fall back to $HOME/.local/share"
+            );
+        }
 
         // Linux / other Unix: falls back to temp_dir/LostHeavenReborn only if all env vars are missing.
         let linux_fallback =

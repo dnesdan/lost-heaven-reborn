@@ -3965,7 +3965,6 @@ fn delete_native_profile_files(
     profile_number: u32,
 ) -> Result<(), String> {
     let sav_path = lhr_engine::binary_savegame::binary_profile_path(base_dir, profile_number)?;
-    remove_file_if_present(&sav_path)?;
     for slot in 0..lhr_engine::load_save_ui::PROFILE_SAVE_FILES as u32 {
         let _ = lhr_engine::save_profile::delete_profile_save_slot(base_dir, profile_number, slot)?;
         let slot_path =
@@ -3981,6 +3980,7 @@ fn delete_native_profile_files(
             remove_file_if_present(&profile_txt)?;
         }
     }
+    remove_file_if_present(&sav_path)?;
     Ok(())
 }
 
@@ -4180,6 +4180,7 @@ struct ProfileSelectState {
     active_profile_number: u32,
     active_profile_name: String,
     name_edit: Option<ProfileNameEdit>,
+    confirm_delete: Option<usize>,
     status_message: Option<String>,
 }
 
@@ -4250,6 +4251,7 @@ impl ProfileSelectState {
             active_profile_number,
             active_profile_name,
             name_edit: None,
+            confirm_delete: None,
             status_message: None,
         }
     }
@@ -4271,6 +4273,7 @@ impl ProfileSelectState {
     }
 
     fn begin_create_profile(&mut self) {
+        self.confirm_delete = None;
         let max_profiles = lhr_engine::load_save_ui::MAX_PROFILES;
         if self.profiles.len() >= max_profiles {
             self.status_message = Some(format!("Maximální počet profilů ({max_profiles}) dosažen"));
@@ -4284,6 +4287,7 @@ impl ProfileSelectState {
     }
 
     fn begin_rename_selected(&mut self) {
+        self.confirm_delete = None;
         let Some((_, current_name)) = self.profiles.get(self.selected_index) else {
             self.status_message = Some("Vyber profil k přejmenování".to_string());
             return;
@@ -4295,6 +4299,30 @@ impl ProfileSelectState {
             },
             buffer: current_name.clone(),
         });
+    }
+
+    fn begin_delete_selected(&mut self) {
+        if self.selected_index >= self.profiles.len() {
+            self.confirm_delete = None;
+            self.status_message = Some("Vyber profil ke smazání".to_string());
+            return;
+        }
+        if self.profiles.len() <= 1 {
+            self.confirm_delete = None;
+            self.status_message = Some("Poslední profil nelze smazat".to_string());
+            return;
+        }
+        let name = self.profiles[self.selected_index].1.clone();
+        self.confirm_delete = Some(self.selected_index);
+        self.status_message = Some(format!(
+            "Opravdu smazat profil '{name}'? [Enter/Y = Ano, Esc = Ne]"
+        ));
+    }
+
+    fn cancel_delete_confirmation(&mut self) {
+        if self.confirm_delete.take().is_some() {
+            self.status_message = Some("Smazání profilu zrušeno".to_string());
+        }
     }
 
     fn push_name_text(&mut self, text: &str) -> bool {
@@ -4522,7 +4550,11 @@ impl ProfileSelectState {
         items.push("Nový profil...".to_string());
         let base_hint =
             "Šipky: Výběr  |  Enter: Aktivovat  |  N: Nový  |  F2: Přejmenovat  |  Del: Smazat  |  Esc: Zpět";
-        let footer_hint = if let Some(msg) = &self.status_message {
+        let footer_hint = if self.confirm_delete.is_some() {
+            self.status_message
+                .clone()
+                .unwrap_or_else(|| "Opravdu smazat profil? [Enter/Y = Ano, Esc = Ne]".to_string())
+        } else if let Some(msg) = &self.status_message {
             format!("{msg}  |  {base_hint}")
         } else {
             base_hint.to_string()
@@ -4618,6 +4650,45 @@ fn handle_profile_select_key_input(
         return ProfileSelectKeyOutcome::RefreshOverlay;
     }
 
+    if let Some(pending_idx) = profile_state.confirm_delete {
+        let count = profile_state.row_count().max(1);
+        let typed_yes = typed_text.is_some_and(|t| t.trim().eq_ignore_ascii_case("y"));
+        match code {
+            KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::KeyY => {
+                profile_state.selected_index = pending_idx;
+                profile_state.confirm_delete = None;
+                if let Err(error) = profile_state.delete_selected_profile(save_dir) {
+                    profile_state.status_message = Some(error);
+                }
+            }
+            _ if typed_yes => {
+                profile_state.selected_index = pending_idx;
+                profile_state.confirm_delete = None;
+                if let Err(error) = profile_state.delete_selected_profile(save_dir) {
+                    profile_state.status_message = Some(error);
+                }
+            }
+            KeyCode::Escape | KeyCode::KeyN => {
+                profile_state.cancel_delete_confirmation();
+            }
+            KeyCode::ArrowUp | KeyCode::KeyW => {
+                profile_state.confirm_delete = None;
+                profile_state.selected_index = (profile_state.selected_index + count - 1) % count;
+                profile_state.status_message = None;
+            }
+            KeyCode::ArrowDown | KeyCode::KeyS => {
+                profile_state.confirm_delete = None;
+                profile_state.selected_index = (profile_state.selected_index + 1) % count;
+                profile_state.status_message = None;
+            }
+            KeyCode::Delete => {}
+            _ => {
+                profile_state.cancel_delete_confirmation();
+            }
+        }
+        return ProfileSelectKeyOutcome::RefreshOverlay;
+    }
+
     let count = profile_state.row_count().max(1);
     match code {
         KeyCode::ArrowUp | KeyCode::KeyW => {
@@ -4639,9 +4710,7 @@ fn handle_profile_select_key_input(
             ProfileSelectKeyOutcome::RefreshOverlay
         }
         KeyCode::Delete => {
-            if let Err(error) = profile_state.delete_selected_profile(save_dir) {
-                profile_state.status_message = Some(error);
-            }
+            profile_state.begin_delete_selected();
             ProfileSelectKeyOutcome::RefreshOverlay
         }
         KeyCode::Enter | KeyCode::NumpadEnter => {
@@ -4916,6 +4985,7 @@ struct MainShellApp {
     menu_camera_started_at: std::time::Instant,
     menu_camera_last_tick: Option<std::time::Instant>,
     fmv: live_gameplay_host::InWindowFmvStateMachine<live_gameplay_host::InWindowFmvPlayer>,
+    fmv_next_frame_at: std::time::Instant,
     pending_intro_logos: bool,
     leak_tracker: TeardownLeakTracker,
 }
@@ -5017,6 +5087,7 @@ impl MainShellApp {
             menu_camera_started_at: std::time::Instant::now(),
             menu_camera_last_tick: None,
             fmv: live_gameplay_host::InWindowFmvStateMachine::new(),
+            fmv_next_frame_at: std::time::Instant::now(),
             pending_intro_logos,
             leak_tracker: TeardownLeakTracker::default(),
         }
@@ -5740,6 +5811,7 @@ impl ApplicationHandler for MainShellApp {
                 live_gameplay_host::InWindowFmvPlayer::try_open(root, entry, gpu, format, linear)
             });
             if self.fmv.is_active() {
+                self.fmv_next_frame_at = std::time::Instant::now();
                 if let Some(window) = self.app.window.as_ref() {
                     window.request_redraw();
                 }
@@ -6007,9 +6079,11 @@ impl ApplicationHandler for MainShellApp {
                     };
                     match step_result {
                         Ok(true) => {
-                            if let Some(window) = self.app.window.as_ref() {
-                                window.request_redraw();
-                            }
+                            let interval = self.fmv.active().map_or(
+                                std::time::Duration::from_millis(16),
+                                live_gameplay_host::InWindowFmvPlayer::frame_interval,
+                            );
+                            self.fmv_next_frame_at = std::time::Instant::now() + interval;
                         }
                         Ok(false) => {
                             let root = self.app.options.root.clone();
@@ -6029,8 +6103,11 @@ impl ApplicationHandler for MainShellApp {
                             );
                             if !self.fmv.is_active() {
                                 self.resume_menu_after_fmv(event_loop);
-                            } else if let Some(window) = self.app.window.as_ref() {
-                                window.request_redraw();
+                            } else {
+                                self.fmv_next_frame_at = std::time::Instant::now();
+                                if let Some(window) = self.app.window.as_ref() {
+                                    window.request_redraw();
+                                }
                             }
                         }
                         Err(error) => {
@@ -6132,6 +6209,8 @@ impl ApplicationHandler for MainShellApp {
                                         code,
                                         KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Escape
                                     )
+                                } else if profile_state.confirm_delete.is_some() {
+                                    false
                                 } else {
                                     matches!(
                                         code,
@@ -6620,10 +6699,14 @@ impl ApplicationHandler for MainShellApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.fmv.is_active() {
-            let next = std::time::Instant::now() + std::time::Duration::from_millis(16);
-            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(next));
-            if let Some(window) = self.app.window.as_ref() {
-                window.request_redraw();
+            let next_frame_at = self.fmv_next_frame_at;
+            if std::time::Instant::now() >= next_frame_at {
+                if let Some(window) = self.app.window.as_ref() {
+                    window.request_redraw();
+                }
+            } else {
+                event_loop
+                    .set_control_flow(winit::event_loop::ControlFlow::WaitUntil(next_frame_at));
             }
             return;
         }
@@ -7105,6 +7188,7 @@ struct VideoPlayerApp {
     canvas_rgba: Vec<u8>,
     uploaded_frame_index: Option<usize>,
     last_tick: Option<std::time::Instant>,
+    next_frame_at: std::time::Instant,
     window: Option<Arc<Window>>,
     swapchain: Option<LoadingSwapchain<'static>>,
     renderer: Option<Renderer>,
@@ -7184,7 +7268,10 @@ impl ApplicationHandler for VideoPlayerApp {
             self.fail(event_loop, error);
             return;
         }
-        self.last_tick = Some(std::time::Instant::now());
+        let now = std::time::Instant::now();
+        self.last_tick = Some(now);
+        self.next_frame_at = now;
+        window.request_redraw();
         self.window = Some(window);
         self.swapchain = Some(swapchain);
         self.renderer = Some(renderer);
@@ -7231,12 +7318,10 @@ impl ApplicationHandler for VideoPlayerApp {
                 }
             }
             WindowEvent::RedrawRequested => {
-                let now = std::time::Instant::now();
-                let dt_ms = self
-                    .last_tick
-                    .map(|prev| now.saturating_duration_since(prev).as_millis().min(250) as u32)
-                    .unwrap_or(0);
-                self.last_tick = Some(now);
+                let dt_ms = live_gameplay_host::advance_fmv_clock_ms(
+                    &mut self.last_tick,
+                    std::time::Instant::now(),
+                );
 
                 let src_w = self.playback.width();
                 let src_h = self.playback.height();
@@ -7296,17 +7381,24 @@ impl ApplicationHandler for VideoPlayerApp {
                         self.fail(event_loop, error);
                         return;
                     }
-                    window.request_redraw();
+                    self.next_frame_at = std::time::Instant::now()
+                        + live_gameplay_host::fmv_frame_interval(self.playback.fps());
                 }
             }
             _ => {}
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if !self.playback.finished {
-            if let Some(window) = &self.window {
-                window.request_redraw();
+            if std::time::Instant::now() >= self.next_frame_at {
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            } else {
+                event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
+                    self.next_frame_at,
+                ));
             }
         }
     }
@@ -7356,6 +7448,7 @@ fn run_play_video_interactive(
         canvas_rgba,
         uploaded_frame_index: Some(0),
         last_tick: None,
+        next_frame_at: std::time::Instant::now(),
         window: None,
         swapchain: None,
         renderer: None,
@@ -9856,23 +9949,81 @@ mod menu_live_gameplay_state_machine_tests {
             lhr_engine::binary_savegame::binary_profile_path(&tmp_dir, rename_num).unwrap();
         assert!(sav_path.exists());
 
+        // Two-step deletion confirmation:
+        // 1) First Delete arms confirmation prompt without deleting any files.
         selector.selected_index = 4;
         let _ = handle_profile_select_key(&mut selector, &tmp_dir, KeyCode::Delete);
+        assert_eq!(selector.confirm_delete, Some(4));
+        assert_eq!(selector.profiles.len(), 5);
+        assert!(sav_path.exists());
+        assert!(slot0.exists());
+        let confirm_overlay = selector.to_overlay();
+        assert_eq!(
+            confirm_overlay.footer_hint,
+            "Opravdu smazat profil 'Vincenzo'? [Enter/Y = Ano, Esc = Ne]"
+        );
+
+        // 2) Esc cancels without deleting profile or files.
+        assert_eq!(
+            handle_profile_select_key(&mut selector, &tmp_dir, KeyCode::Escape),
+            ProfileSelectKeyOutcome::RefreshOverlay
+        );
+        assert_eq!(selector.confirm_delete, None);
+        assert_eq!(selector.profiles.len(), 5);
+        assert!(sav_path.exists());
+        assert!(slot0.exists());
+
+        // 3) Navigation (ArrowUp) also cancels pending confirmation cleanly.
+        let _ = handle_profile_select_key(&mut selector, &tmp_dir, KeyCode::Delete);
+        assert_eq!(selector.confirm_delete, Some(4));
+        let _ = handle_profile_select_key(&mut selector, &tmp_dir, KeyCode::ArrowUp);
+        assert_eq!(selector.confirm_delete, None);
+        assert_eq!(selector.selected_index, 3);
+        assert_eq!(selector.profiles.len(), 5);
+
+        // 4) Re-select Vincenzo, press Delete then confirm with KeyY -> deletes profile + files.
+        selector.selected_index = 4;
+        let _ = handle_profile_select_key(&mut selector, &tmp_dir, KeyCode::Delete);
+        assert_eq!(selector.confirm_delete, Some(4));
+        let _ = handle_profile_select_key(&mut selector, &tmp_dir, KeyCode::KeyY);
+        assert_eq!(selector.confirm_delete, None);
         assert_eq!(selector.profiles.len(), 4);
         assert!(!sav_path.exists());
         assert!(!slot0.exists());
         assert!(!mirror0.exists());
         assert!(!legacy_profile_txt.exists());
 
-        // Delete down to the last remaining profile, then verify deleting the last profile is refused.
+        // Verify safe deletion order: if a slot file cannot be removed (e.g. a directory
+        // occupies its path), delete_native_profile_files fails BEFORE removing mafiaNNN.sav.
+        let guard_num = selector.profiles[3].0;
+        let guard_sav =
+            lhr_engine::binary_savegame::binary_profile_path(&tmp_dir, guard_num).unwrap();
+        assert!(guard_sav.exists());
+        let blocking_slot =
+            lhr_engine::binary_savegame::binary_slot_path(&tmp_dir, guard_num, 0).unwrap();
+        let blocking_mirror = blocking_slot.with_added_extension("lhrsave");
+        std::fs::create_dir_all(&blocking_mirror).unwrap();
+        assert!(delete_native_profile_files(&tmp_dir, guard_num).is_err());
+        assert!(
+            guard_sav.exists(),
+            "mafiaNNN.sav must remain intact if slot/mirror cleanup fails"
+        );
+        std::fs::remove_dir(&blocking_mirror).unwrap();
+
+        // Delete down to the last remaining profile using Enter confirmation, then verify
+        // deleting the last profile is refused immediately without arming confirmation.
         while selector.profiles.len() > 1 {
             selector.selected_index = selector.profiles.len() - 1;
             let _ = handle_profile_select_key(&mut selector, &tmp_dir, KeyCode::Delete);
+            assert_eq!(selector.confirm_delete, Some(selector.selected_index));
+            let _ = handle_profile_select_key(&mut selector, &tmp_dir, KeyCode::Enter);
+            assert_eq!(selector.confirm_delete, None);
         }
         assert_eq!(selector.profiles.len(), 1);
         selector.selected_index = 0;
         let last_profile = selector.profiles[0].clone();
         let _ = handle_profile_select_key(&mut selector, &tmp_dir, KeyCode::Delete);
+        assert_eq!(selector.confirm_delete, None);
         assert_eq!(selector.profiles.len(), 1);
         assert_eq!(selector.profiles[0], last_profile);
         let refused_overlay = selector.to_overlay();

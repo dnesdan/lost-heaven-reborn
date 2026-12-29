@@ -140,6 +140,8 @@ struct SavedMorphWeights {
 
 /// Persistent session-owned cutscene playback and dialog-camera state stored on
 /// `GameplaySessionState`.
+pub type SavedCutsceneFrame = (FrameKey, [f32; 3], SQuat, u32, Option<FrameKey>);
+
 #[derive(Clone, Debug)]
 pub struct SessionCutsceneHost {
     pub recorder: CutsceneRecorder,
@@ -165,7 +167,7 @@ pub struct SessionCutsceneHost {
     pub pending_sound_events: Vec<CutsceneSoundTrigger>,
     voices: voices::RecordingVoices,
     opened_anim_sets: Vec<AnimationSetKey>,
-    saved_frames: Vec<(FrameKey, [f32; 3], SQuat, u32)>,
+    saved_frames: Vec<SavedCutsceneFrame>,
     visuals: visuals::RecordedVisuals,
     actor_records_handles: BTreeMap<ActorId, RecordHandle>,
     actor_cutscene_flags: BTreeMap<ActorId, u32>,
@@ -182,6 +184,8 @@ pub struct SessionCutsceneHost {
     active_gaze_targets: BTreeMap<usize, CutsceneGazeTarget>,
     dropped_car_parts: BTreeSet<(ActorId, u32)>,
     last_tick_dt_ms: u32,
+    last_scaled_time: Option<u32>,
+    last_time_speed: f32,
 }
 
 impl Default for SessionCutsceneHost {
@@ -229,6 +233,8 @@ impl PartialEq for SessionCutsceneHost {
             && self.active_gaze_targets == other.active_gaze_targets
             && self.dropped_car_parts == other.dropped_car_parts
             && self.last_tick_dt_ms == other.last_tick_dt_ms
+            && self.last_scaled_time == other.last_scaled_time
+            && self.last_time_speed == other.last_time_speed
     }
 }
 
@@ -269,6 +275,8 @@ impl SessionCutsceneHost {
             active_gaze_targets: BTreeMap::new(),
             dropped_car_parts: BTreeSet::new(),
             last_tick_dt_ms: 0,
+            last_scaled_time: None,
+            last_time_speed: 1.0,
         }
     }
 
@@ -353,8 +361,8 @@ impl SessionCutsceneHost {
         }
     }
 
-    /// Return the slice of frame transforms saved prior to cutscene mutation.
-    pub fn saved_frames(&self) -> &[(FrameKey, [f32; 3], SQuat, u32)] {
+    /// Return the slice of frame transforms and original parents saved prior to cutscene mutation.
+    pub fn saved_frames(&self) -> &[SavedCutsceneFrame] {
         &self.saved_frames
     }
 
@@ -427,7 +435,7 @@ impl SessionCutsceneHost {
     }
 
     fn save_frame_once(&mut self, arena: &ModelArena, frame: FrameKey) {
-        if self.saved_frames.iter().any(|(k, _, _, _)| *k == frame) {
+        if self.saved_frames.iter().any(|(k, ..)| *k == frame) {
             return;
         }
         let Ok(state) = arena.state(frame) else {
@@ -440,7 +448,9 @@ impl SessionCutsceneHost {
         ];
         let orig_rot = state.rotation;
         let orig_on = u32::from(arena.graph.frame_is_on(frame).unwrap_or(true));
-        self.saved_frames.push((frame, orig_pos, orig_rot, orig_on));
+        let orig_parent = arena.links(frame).ok().and_then(|l| l.parent);
+        self.saved_frames
+            .push((frame, orig_pos, orig_rot, orig_on, orig_parent));
     }
 
     /// Return the camera properties this recording still owns.
@@ -862,6 +872,9 @@ impl<'a> LiveCutsceneHostAdapter<'a> {
         records: &CutsceneRecords,
         is_car: bool,
     ) {
+        if recording.time_speed.is_finite() {
+            self.host.last_time_speed = recording.time_speed.clamp(0.05, 8.0);
+        }
         let Some(frame_key) = self.binding(actor).and_then(|b| b.frame_key) else {
             return;
         };
@@ -1232,12 +1245,13 @@ impl CutsceneHost for LiveCutsceneHostAdapter<'_> {
     fn actor_play_record_bytes(
         &mut self,
         actor: ActorId,
-        _scaled_time: u32,
+        scaled_time: u32,
         _rec_time: i32,
         rec_type: i32,
         _rec_offset: usize,
         bytes: &[u8],
     ) {
+        self.tick_scaled_time = Some(scaled_time);
         let Some(frame_key) = self.binding(actor).and_then(|b| b.frame_key) else {
             return;
         };
@@ -1296,6 +1310,7 @@ impl CutsceneHost for LiveCutsceneHostAdapter<'_> {
     fn actor_play_step(&mut self, actor: ActorId, _time: u32) {
         if let Some(frame_key) = self.binding(actor).and_then(|b| b.frame_key) {
             if self.arena.frame(frame_key).is_ok() {
+                self.save_recorded_frame(actor, frame_key);
                 let _ = self.arena.update_frame(frame_key);
                 self.update_frame_sector(frame_key);
             }
@@ -1332,26 +1347,12 @@ impl CutsceneHost for LiveCutsceneHostAdapter<'_> {
         self.host.dropped_car_parts.clear();
         self.host.active_overlay_texture = None;
         self.host.overlay_opaque = false;
+        self.host.last_scaled_time = None;
+        self.host.last_time_speed = 1.0;
 
         let actors = self.entities.as_mut().map(|world| &mut *world.actors);
         if let Err(error) = self.host.release_visuals(self.arena, actors) {
             self.host.visuals.error.get_or_insert(error);
-        }
-
-        if let Some(scene_key) = self.scene_key {
-            if let Ok(Some(cam_key)) = self.arena.scene_active_camera(scene_key) {
-                if let Ok(world_pos) = self.arena.frame_world_position(cam_key.frame()) {
-                    if vec3_is_finite(world_pos) {
-                        let prev_sector = self.arena.get_sector(cam_key.frame()).ok().flatten();
-                        let _ =
-                            self.arena
-                                .set_frame_sector_pos(scene_key, cam_key.frame(), world_pos);
-                        if self.arena.get_sector(cam_key.frame()).ok().flatten() != prev_sector {
-                            let _ = self.arena.camera_update(cam_key);
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -1531,8 +1532,35 @@ impl CutsceneHost for LiveCutsceneHostAdapter<'_> {
     }
 
     fn dabing_update_frames(&mut self) {
-        let dt_ms = self.tick_dt_ms.unwrap_or(self.host.last_tick_dt_ms);
+        let raw_dt_ms = self.tick_dt_ms.unwrap_or(self.host.last_tick_dt_ms);
         let observed_scaled = self.tick_scaled_time;
+        let speed = if self.host.last_time_speed.is_finite() {
+            self.host.last_time_speed.clamp(0.05, 8.0)
+        } else {
+            1.0
+        };
+        let fallback_scaled_dt = ((raw_dt_ms as f32) * speed).round().max(0.0) as u32;
+        let scaled_dt_ms = match observed_scaled {
+            Some(st) => {
+                let prev = self.host.last_scaled_time.replace(st);
+                match prev {
+                    Some(prev_st) => st.saturating_sub(prev_st),
+                    None => {
+                        if st <= raw_dt_ms.saturating_mul(8) {
+                            st
+                        } else {
+                            fallback_scaled_dt
+                        }
+                    }
+                }
+            }
+            None => {
+                if let Some(prev_st) = self.host.last_scaled_time {
+                    self.host.last_scaled_time = Some(prev_st.saturating_add(fallback_scaled_dt));
+                }
+                fallback_scaled_dt
+            }
+        };
 
         if !self.host.active_morphs.is_empty() {
             let mut active = std::mem::take(&mut self.host.active_morphs);
@@ -1544,7 +1572,7 @@ impl CutsceneHost for LiveCutsceneHostAdapter<'_> {
                 morph.elapsed = if let Some(st) = observed_scaled {
                     st.saturating_sub(morph.start_time)
                 } else {
-                    morph.elapsed.saturating_add(dt_ms)
+                    morph.elapsed.saturating_add(scaled_dt_ms)
                 };
                 self.apply_morph_weights(morph.frame, morph.levels, morph.elapsed, morph.duration);
                 morph.elapsed < morph.duration
@@ -1552,7 +1580,7 @@ impl CutsceneHost for LiveCutsceneHostAdapter<'_> {
             self.host.active_morphs = active;
         }
 
-        self.update_gaze_targets(dt_ms);
+        self.update_gaze_targets(scaled_dt_ms);
     }
 
     fn dabing_stop(&mut self, chanel: i32) {
@@ -3576,6 +3604,287 @@ pub(crate) mod tests {
             .is_empty());
 
         // Release our synthetic test model before verifying zero-leak terminal teardown.
+        {
+            let arena = session.cutscene_host_parts_mut().arena;
+            arena.link_frame(speaker_model.root(), None, 0).unwrap();
+            arena.release(speaker_model.root()).unwrap();
+        }
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn cutscene_restores_orig_parent_for_camera_and_frames_on_teardown() {
+        let fixture = TestFixture::new("orig-parent-restore");
+        let scene_4ds = four_ds_dummies(&[(b"PROP_MOVER", 0, [1.0, 2.0, 3.0], b"")]);
+        fixture.write("missions/intro/scene.4ds", &scene_4ds);
+        fixture.write("missions/intro/scene2.bin", &empty_scene2());
+
+        let mut actor_rec = vec![0u8; ACTOR_RECORD_FULL_BYTES];
+        actor_rec[0x04..0x08].copy_from_slice(&1i32.to_le_bytes());
+        actor_rec[0x08..0x0c].copy_from_slice(&15.0_f32.to_le_bytes());
+        actor_rec[0x0c..0x10].copy_from_slice(&4.0_f32.to_le_bytes());
+        actor_rec[0x10..0x14].copy_from_slice(&(-9.0_f32).to_le_bytes());
+        actor_rec[0x14..0x18].copy_from_slice(&1.0_f32.to_le_bytes());
+
+        let rep = build_custom_rep(
+            "PROP_MOVER",
+            ACTOR_ACTOR,
+            [8, ACTOR_RECORD_FULL_BYTES as i32, 0, 0],
+            200,
+            &actor_rec,
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        fixture.write("records/parent_restore.rep", &rep);
+
+        let mut session = open_intro_session(&fixture);
+        let scene_key = session.scene().unwrap().expect("scene must exist");
+        let prop_fk = session
+            .arena()
+            .scene_find_frame(scene_key, Some(b"PROP_MOVER"), ENUMF_ALL, MAX_LOOKUP_VISITS)
+            .unwrap()
+            .expect("PROP_MOVER must exist");
+        let active_cam = session
+            .arena()
+            .scene_active_camera(scene_key)
+            .unwrap()
+            .expect("active camera must exist");
+
+        // Attach both the active camera and PROP_MOVER under dedicated non-sector rig frames
+        // at non-origin offsets so reparenting without orig_parent restore would corrupt world pose.
+        let (cam_rig, prop_rig) = {
+            let arena = session.cutscene_host_parts_mut().arena;
+            let cam_rig = arena.create_dummy_frame().unwrap();
+            arena
+                .set_frame_position(cam_rig, [100.0, 10.0, 200.0])
+                .unwrap();
+            arena
+                .link_frame(cam_rig, Some(scene_key.root()), 0)
+                .unwrap();
+            arena.update_frame(cam_rig).unwrap();
+            arena
+                .link_frame(active_cam.frame(), Some(cam_rig), 0)
+                .unwrap();
+            arena
+                .set_frame_position(active_cam.frame(), [3.0, 4.0, 5.0])
+                .unwrap();
+            arena.camera_update(active_cam).unwrap();
+
+            let prop_rig = arena.create_dummy_frame().unwrap();
+            arena
+                .set_frame_position(prop_rig, [50.0, 0.0, 60.0])
+                .unwrap();
+            arena
+                .link_frame(prop_rig, Some(scene_key.root()), 0)
+                .unwrap();
+            arena.update_frame(prop_rig).unwrap();
+            arena.link_frame(prop_fk, Some(prop_rig), 0).unwrap();
+            arena.set_frame_position(prop_fk, [1.0, 2.0, 3.0]).unwrap();
+            arena.update_frame(prop_fk).unwrap();
+            (cam_rig, prop_rig)
+        };
+
+        let orig_cam_parent = session.arena().links(active_cam.frame()).unwrap().parent;
+        let orig_prop_parent = session.arena().links(prop_fk).unwrap().parent;
+        assert_eq!(orig_cam_parent, Some(cam_rig));
+        assert_eq!(orig_prop_parent, Some(prop_rig));
+
+        assert!(session.try_start_rep_cutscene("records/parent_restore.rep"));
+        session.drain_and_tick_cutscene_host(20).unwrap();
+
+        // Simulate sector re-parenting of PROP_MOVER mid-cutscene as well.
+        {
+            let arena = session.cutscene_host_parts_mut().arena;
+            let primary_sector = arena.scene(scene_key).unwrap().sectors[0].frame();
+            arena.link_frame(prop_fk, Some(primary_sector), 0).unwrap();
+            arena.update_frame(prop_fk).unwrap();
+        }
+
+        // Teardown must restore exact original parents BEFORE local position/rotation!
+        release_session_cutscene_host(&mut session);
+        assert_eq!(
+            session.arena().links(active_cam.frame()).unwrap().parent,
+            Some(cam_rig),
+            "camera must restore orig_parent on teardown"
+        );
+        assert_eq!(
+            session
+                .arena()
+                .frame_local_position(active_cam.frame())
+                .unwrap(),
+            [3.0, 4.0, 5.0]
+        );
+        assert_eq!(
+            session.arena().links(prop_fk).unwrap().parent,
+            Some(prop_rig),
+            "saved frame must restore orig_parent on teardown"
+        );
+        assert_eq!(
+            session.arena().frame_local_position(prop_fk).unwrap(),
+            [1.0, 2.0, 3.0]
+        );
+
+        // Detach and release synthetic test rigs cleanly before zero-leak check.
+        {
+            let arena = session.cutscene_host_parts_mut().arena;
+            arena
+                .link_frame(active_cam.frame(), Some(scene_key.root()), 0)
+                .unwrap();
+            arena
+                .link_frame(prop_fk, Some(scene_key.root()), 0)
+                .unwrap();
+            arena.link_frame(cam_rig, None, 0).unwrap();
+            arena.link_frame(prop_rig, None, 0).unwrap();
+            arena.release(cam_rig).unwrap();
+            arena.release(prop_rig).unwrap();
+        }
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn cutscene_gaze_clear_restores_neutral_bone_and_dabing_uses_scaled_dt() {
+        use lhr_assets::{Frame as AssetFrame, Model as AssetModel};
+        use std::sync::Arc;
+
+        let fixture = TestFixture::new("gaze-clear-scaled");
+        let scene_4ds = four_ds_dummies(&[
+            (b"STAGE_PROP", 0, [0.0, 0.0, 0.0], b""),
+            (b"LOOK_TARGET", 0, [8.0, 1.5, 4.0], b""),
+        ]);
+        fixture.write("missions/intro/scene.4ds", &scene_4ds);
+        fixture.write("missions/intro/scene2.bin", &empty_scene2());
+
+        let mut actor_rec = vec![0u8; ACTOR_RECORD_FULL_BYTES];
+        actor_rec[0x04..0x08].copy_from_slice(&1i32.to_le_bytes());
+        actor_rec[0x14..0x18].copy_from_slice(&1.0_f32.to_le_bytes());
+
+        let make_dab = |time: u32, chanel: i32, speech: u32, name: &str| {
+            let mut row = vec![0u8; DABING_ITEM_SIZE];
+            row[0x00..0x04].copy_from_slice(&time.to_le_bytes());
+            row[0x04..0x08].copy_from_slice(&chanel.to_le_bytes());
+            row[0x08..0x0c].copy_from_slice(&speech.to_le_bytes());
+            write_fixed(&mut row[0x0c..0x24], name);
+            row
+        };
+        let dabing_items = vec![
+            make_dab(0, 0, 1, "SPEAKER_A"),
+            make_dab(10, 0, voices::DABING_CUTSCENE_TARGETS, "LOOK_TARGET"),
+            make_dab(60, 0, voices::DABING_CUTSCENE_TARGETS, "<none>"),
+        ];
+        let rep = build_custom_rep(
+            "STAGE_PROP",
+            ACTOR_ACTOR,
+            [8, ACTOR_RECORD_FULL_BYTES as i32, 0, 0],
+            200,
+            &actor_rec,
+            &[],
+            &[],
+            &dabing_items,
+            &[],
+        );
+        fixture.write("records/gaze_clear.rep", &rep);
+
+        let mut session = open_intro_session(&fixture);
+        let scene_key = session.scene().unwrap().expect("scene must exist");
+        let primary_sector = session.arena().scene(scene_key).unwrap().sectors[0].frame();
+
+        let neck_frame = AssetFrame {
+            kind: 6,
+            visual: None,
+            render_flags: 0,
+            logic_flags: 0,
+            culling: 0,
+            name: "neck".into(),
+            name_bytes: b"neck".to_vec(),
+            properties: Vec::new(),
+            dummy_bounds: Some([[-0.1, -0.1, -0.1], [0.1, 0.1, 0.1]]),
+            light: None,
+            joint: None,
+            target: None,
+            occluder: None,
+            sector: None,
+            skin: None,
+            morph: None,
+            lensflare: None,
+            mirror: None,
+            parent: None,
+            position: [0.0, 1.5, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            rotation_wxyz: [1.0, 0.0, 0.0, 0.0],
+            instance: None,
+            lods: Vec::new(),
+        };
+        let model_source = Arc::new(AssetModel {
+            frames: vec![neck_frame],
+            materials: Vec::new(),
+        });
+        let (speaker_model, neck_fk) = {
+            let owners = session.cutscene_host_parts_mut();
+            let arena = owners.arena;
+            let model = arena.create_model().unwrap();
+            arena
+                .set_frame_name(model.root(), Some(b"SPEAKER_A"))
+                .unwrap();
+            let loaded = arena.load_parsed_into_model(model, model_source).unwrap();
+            let neck_fk = loaded.frames()[0];
+            arena
+                .link_frame(model.root(), Some(primary_sector), 0)
+                .unwrap();
+            arena.update_frame(model.root()).unwrap();
+            (model, neck_fk)
+        };
+        let orig_neck_rot = session.arena().state(neck_fk).unwrap().rotation;
+
+        assert!(session.try_start_rep_cutscene("records/gaze_clear.rep"));
+        // Run at slow-motion time_speed = 0.5x so scaled_time advances half as fast as wall dt.
+        session
+            .gameplay_tick_state_mut()
+            .cutscene_host
+            .recorder
+            .time_speed = 0.5;
+        // Tick 1: wall dt = 40ms -> scaled_time = 20ms (binds speaker at t=0).
+        session.drain_and_tick_cutscene_host(40).unwrap();
+        assert_eq!(
+            session.gameplay_tick_state().cutscene_host.last_scaled_time,
+            Some(20)
+        );
+        // Tick 2: wall dt = 40ms -> scaled_time = 40ms (links gaze target at t=10, scaled_dt = 20ms).
+        session.drain_and_tick_cutscene_host(40).unwrap();
+        assert_eq!(
+            session.gameplay_tick_state().cutscene_host.last_scaled_time,
+            Some(40)
+        );
+        let slow_gaze_rot = session.arena().state(neck_fk).unwrap().rotation;
+        assert!(
+            slow_gaze_rot.wxyz[2].abs() > 0.05,
+            "neck bone must rotate toward LOOK_TARGET, got {:?}",
+            slow_gaze_rot.wxyz
+        );
+
+        // Tick 3: wall dt = 60ms -> scaled_time = 70ms (clears gaze on "<none>" at t=60).
+        session.drain_and_tick_cutscene_host(60).unwrap();
+        assert!(session
+            .gameplay_tick_state()
+            .cutscene_host
+            .active_gaze_target(0)
+            .is_none());
+        assert_eq!(
+            session.arena().state(neck_fk).unwrap().rotation,
+            orig_neck_rot,
+            "clearing gaze target on <none> must immediately restore saved neutral bone rotation"
+        );
+
+        release_session_cutscene_host(&mut session);
         {
             let arena = session.cutscene_host_parts_mut().arena;
             arena.link_frame(speaker_model.root(), None, 0).unwrap();

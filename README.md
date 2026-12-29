@@ -13,59 +13,85 @@ championship and the car showroom. A direct scene start is useful for
 inspection. It can lack equipment, a car or a script entry supplied by the
 previous scene.
 
-- **Story.** The original `scene2.bin` programs drive objectives, checkpoints,
-  failure and scene changes in 17 scenes across chapters 1, 2, 3, 6, 8 and
-  20, plus 17 additional high-impact native opcodes for MISE04–MISE19 (`207`,
-  `208`, `233`, `299`, `343`, `348`, `360`, `376`, `0x1013`, `0x1019`,
-  `0x101c`, `0x101d`, `0x1021`, `0x1022`, `0x1023`, `0x1035`, `0x103f`),
-  alongside native `CARLIGHT` (193–197), `EMITPARTICLE`/`STOPPARTICLE`,
-  synchronous `CAR_EXPLOSION` with occupant death, `VECT_SET`/`COLL_TESTLINE`,
-  traffic visibility, door/office waypoint pathing, garage and inventory
-  chapter transitions, and repeated-time 5DS sampling. The engine executes
-  those instructions against the live player, vehicles, characters, detectors,
-  doors and inventory. Follow the objective and use the world. Enter confirms
-  menu choices. A change of scene requires the mission to reach its own
-  transition.
-- **City and races.** Traffic, pedestrians, active 3D police vehicle pursuits,
-  vehicle damage and destruction (preserved across saves), engine fires, and
-  optional manual transmission (`X`/`PageUp` shift up, `V`/`PageDown` shift
-  down, `gear1.wav` SFX, redline speed cap, Reverse `-1`) operate in the same
-  gameplay session. Freeride includes city services with `GasStation` /
-  `Garage` / `Gunshop` radar and full-map blips (Gas Station refueling `[G]`
-  for `$25`, Salieri's Garage `F6` holding up to 25 stored cars plus 19 Extreme
-  prototypes with real 3D `.4ds` vehicle spawning and zero-leak teardown, and
-  Yellow Pete's Gunshop `F7` with the Freeride cash economy), the full
-  15-weapon `predmety.def` arsenal with rifle stance (`0x0800`) and
-  Mosin-Nagant telescopic scope (`Z`, `sqrt`-free overlay), and 14-track city
-  radio switching (`N`/`B`). In the story, Fairplay starts a five-lap race on
-  the installed Autodrom circuit with 3D rivals (twelve opponents). A direct
-  start at `mise06-autodrom` and the separate championship use three opponents.
-- **Presentation.** The wgpu renderer draws the installation's scenes and
-  animated models (with an animated `00menu` 3D office camera smoothly framing
-  each menu selection), opt-in 1-pass `Depth32Float` directional sun shadow
-  maps (2×2 PCF via `textureSampleCompareLevel`, bit-identical when disabled),
-  opt-in half-res planar mirror/water reflections with `C_tshift` water UV
-  scrolling and dynamic median horizontal water plane detection, depth-biased
-  ground-projected headlight cones, scorch decals, `TestLineV` LOS-occluded
-  `I3D_lensflare`, `I3DLIGHT_LAYEREDFOG` height fog, a 12-item Czech Options
-  menu (`LHR_OPTIONS_V2`: MSAA 4×, anisotropic filtering 1×/4×/16×, draw
-  distance, `mouse_sensitivity`, `invert_mouse_y`, `manual_transmission`), and
-  responsive 1080p/1440p/4K/ultrawide HUD scaling with 4K rasterization
-  optimization (`1x1` empty HUD texture + `>1080p` cap). The host plays
-  streaming `ffmpeg` RGBA8 FMV video (no 600-frame cap) with CPAL 44.1 kHz
-  stereo audio (`--play-video`), recorded sequences, speech, full-length OGG
-  music (`MAX_MUSIC_SECONDS = 300.0`), per-weapon gunshot WAV pools with pitch
-  differentiation, `Reload` / `CarCrash` SFX, and constant-power 3D
-  stereo-panned audio from local data. Language and asset availability depend
-  on the installation.
+- **Story.** The original `scene2.bin` programs now own objectives, checkpoints,
+  failure, and scene transitions across **all 20/20 story chapters (63/63 story
+  scenes + 4 retail intermezzos)** — covering cross-chapter, tactical, weather,
+  vehicle, `AiGroups`, `TestLineV` `ENEMY_WATCH`, `217 CONSOLE_ADDTEXT`,
+  `357 PLAY_AVI_INTRO` (in-window FMVs such as `fmv konec` and
+  `fmv intermezzo05`), and setpiece/mode opcodes (airplanes, wagons/railways,
+  crates/trucks, steamboat/bridge, actor duplication/deletion, remote
+  cross-script registers, NPC kill events, `CTRL_READ*`, `TAXIDRIVER_ENABLE`,
+  `PUMPER_CANWORK`, `CAR_INWATER`, and `FRAMEISTELEPHONE`). Recorded `.rep`
+  Cutscenes 2.0 drive car lerp/SLERP + `CAR_REC_TYPE_PART`, camera
+  `SetFrameSector`, 3D `S_cutscene_sound` WAVs, textured overlays, facial
+  `S_cutscene_morph` morphs, and gaze targets. Mid-mission VM saves (`VMS2` +
+  `WRL1`) and disk `AUTOSAVEGAME`/`AUTOSAVEGAMEFULL` (`mafiaNNN.000`) allow
+  saving and reloading across native chapters. A change of scene requires the
+  mission to reach its own transition.
+- **City and races.** 6-DOF vehicle dynamics (`step_vehicle_drive_6dof`: slope
+  gravity, airborne freefall + hard landing, 2D lateral drift/surface grip,
+  rollover + `R` recovery), fuel stall (`car_fuel <= 0`), dynamic tram & raised
+  drawbridge OBB collisions with mass-weighted PIT/T-bone impulses, vehicle
+  damage/destruction (preserved across saves) and extended `C_DropOut` parts,
+  player police siren (`K`), turn signals (`,`/`.`), and optional manual
+  transmission (`X`/`PageUp` shift up, `V`/`PageDown` shift down, `gear1.wav`
+  SFX, redline cap, Reverse `-1`) run in the same session. Combat and world AI
+  feature weapon-ID-dispatched cooldown/recoil/damage/ballistic spread & shotgun
+  pellets across the 15-weapon `predmety.def` arsenal (with Mosin-Nagant scope
+  `Z`), 3D ray-capsule vertical aiming, tactical cover/reload/LOS hostile AI,
+  melee blocking (`B`/RMB) & heavy charge, 12 directional death animations,
+  `MAT_WATER_DEATH` drowning, `Do_Jump` ledge vaulting, animated car
+  boarding/exiting + carjacking, pedestrian panic/fleeing & drawbridge yielding,
+  and witness-gated 3-tier police (tickets, hit-and-run, pursuits, and
+  `C_irenka` roadblock spike strips). Freeride includes city services with
+  `GasStation`/`Garage`/`Gunshop` map blips (`G` refueling + `C_pumper`,
+  proximity-checked Salieri's Garage `F6` spawning real drivable
+  `ActorVtable::Car` vehicles, proximity-checked Yellow Pete's Gunshop `F7`,
+  Lucas Bertone Workshop, authentic 8-district taxi fares, and 14-track city
+  radio `N`/`B`). In the story, Fairplay starts a five-lap race on the installed
+  Autodrom circuit with 12 3D rivals (direct `mise06-autodrom` and the separate
+  championship use 3 opponents).
+- **Presentation.** The wgpu renderer draws installed scenes and animated models
+  (with an animated `00menu` 3D office camera, 60 FPS `WaitUntil` menu pacing,
+  and cached `Arc<Installation>` lookups) with smooth GPU vertex normals,
+  opt-in directional + hemispheric dynamic mesh lighting, no-Z-write
+  `Blend`/`Additive` transparency, CPU alpha-aware box-filter mipmaps making
+  `4×`/`16×` anisotropic filtering effective, Shadow Map 2.0 (`ColorKey`
+  cutout pass, forward frustum shift, light-space texel snapping, bounding-sphere
+  culling, lightmap attenuation), half-res planar mirror/water reflections with
+  `C_tshift` water UV scrolling, 3D persistent world decals (skidmarks, bullet
+  holes, ground blood), roof-occluded rain, `TestLineV` LOS-occluded lensflares,
+  `I3DLIGHT_LAYEREDFOG` height fog, fixed retail HUD UV slicing
+  (`1int.tga`/`0textura.tga`/`2int*.tga` MPH dials + analog RPM/Fuel needles +
+  speed-limiter lamp + dedicated `2int.tga` 50×50 Compass dial), reusable HUD
+  dirty-skip buffers, an 18-item Czech Options menu (`LHR_OPTIONS_V2`: MSAA 4×,
+  anisotropic 1×/4×/16×, draw distance, `sun_shadows`, `planar_reflections`,
+  `mouse_sensitivity`, `invert_mouse_y`, `manual_transmission`, `DisplayMode`,
+  `ResolutionPreset`, `VSync`, and remappable `KeyBindings` for 13 actions),
+  and Profile create/custom-name/rename/delete UI. Audio decodes all 37 retail
+  `.ogg` music tracks natively in pure Rust via `lewton` (zero `ffmpeg`
+  dependency for music) with non-blocking async loading, per-vehicle
+  `C_Vehicle_sounds` banks + real `A0.dta` traffic/tram/police/explosion WAVs,
+  surface-material-aware footsteps, 4-channel 3D spatial voice-overs &
+  concurrent lip-sync, and `runtime_audio` Doppler, Catmull-Rom resampling,
+  opt-in occlusion LPF/reverb, and soft limiter. Optional `ffmpeg` is used only
+  for compressed `.bik`/`.avi` FMVs (`--play-intro-logos`, `--play-video`,
+  `357 PLAY_AVI_INTRO`), streaming audio (~1.06 MiB peak RAM) with A/V sync.
+  Language and asset availability depend on the installation.
 
 ## How to read the evidence
 
-This is a work in progress. Other chapters still use host-written progression
-where the script engine lacks support. The host also supplies movement,
-combat and racing behavior. Some tests start at a checkpoint or place the
-player near a detector to isolate a later interaction. A clean scene close
-and a successful script path answer different questions.
+This is a work in progress. Distinguish **source-ported parity** (reviewed Rust
+ports of `Game.exe`/`LS3DF.dll`/`rw_data.dll`/`Setup.exe` functions counted in
+the dashboard below) from **live-wired runtime execution** (which paths are
+actively connected and exercised in interactive play and tests). Although all
+20 story chapters are graduated to native `scene2.bin` VM ownership, host
+subsystems still drive parts of movement, combat, vehicles, racing, and
+non-story modes, and installed-data campaign tests currently verify Chapters
+1, 2, 3, 6, 8, and 20 rather than every branch of a continuous playthrough.
+Some tests start at a checkpoint or place the player near a detector to isolate
+a later interaction. A clean scene close and a successful script path answer
+different questions.
 
 [Coverage](COVERAGE.md) lists the paths exercised and known gaps.
 [Reconstruction goals](docs/GOALS.md) describes the acceptance criteria.
@@ -105,14 +131,20 @@ Gap: All 62 own functions address-evidenced and audited: 24 behavior ports with 
 Rust 1.99.1 and locked dependencies are required. Use your own legally
 obtained original PC installation as the asset root. Graphics backend: Vulkan
 on Linux, Metal on macOS, and Vulkan by default on Windows (set
-`WGPU_BACKEND=dx12` on Windows to select Direct3D 12).
+`WGPU_BACKEND=dx12` on Windows to select Direct3D 12). All 37 retail `.ogg`
+music tracks decode natively in pure Rust (`lewton`); `ffmpeg` on `PATH` is
+optional and needed only for compressed `.bik`/`.avi` FMVs. On Windows,
+`scripts/test.sh` runs Rust checks natively and requires WSL for the full POSIX
+Python suites (portable progress checks also run standalone via Windows
+`python`).
 
 ```sh
 ./scripts/setup.sh
 ./scripts/test.sh
 
-# Launch the original Czech main menu (Nová hra -> MISE01, Volná jízda -> Freeride)
+# Launch the original Czech main menu (add --play-intro-logos for skippable intro FMVs)
 ./scripts/run.sh --root /path/to/Mafia
+./scripts/run.sh --root /path/to/Mafia --play-intro-logos
 
 # Jump directly into live interactive gameplay (set WGPU_BACKEND=dx12 on Windows for Direct3D 12)
 ./scripts/run.sh --play-mission --root /path/to/Mafia --mission MISE01
@@ -128,7 +160,7 @@ on Linux, Metal on macOS, and Vulkan by default on Windows (set
 ./scripts/run.sh --gameplay-capture police.png --root /path/to/Mafia --mission freeride \
   --gameplay-script police-showcase --gameplay-ticks 240
 
-# Play or capture a Mafia video (.avi / .bik / .mp4) with PlayLogo letterboxing
+# Play or capture a Mafia video (.avi / .bik / .mp4) with PlayLogo letterboxing (optional ffmpeg)
 ./scripts/run.sh --root /path/to/Mafia --play-video intro --play-video-capture video.png
 
 # Standalone vehicle driving & skeletal animation inspection
@@ -141,28 +173,33 @@ on Linux, Metal on macOS, and Vulkan by default on Windows (set
 | Action | Default input |
 | --- | --- |
 | Move or drive, sprint, crouch | WASD, Shift, Ctrl |
-| Jump or use the handbrake | Space |
-| Interact, enter or leave a car, search a body | E |
+| Jump / ledge vault or handbrake | Space |
+| Interact, enter/exit/carjack a car, search a body | E |
 | Select a weapon family, cycle weapons, draw or holster | 1–6, `[` / `]` or mouse wheel, Q |
-| Fire or strike, reload, sniper scope (Mosin-Nagant) | Left mouse button or F, R, Z |
+| Fire or strike (hold for heavy melee), melee block (on foot), reload, sniper scope (Mosin-Nagant) | Left mouse button or F, B or Right mouse button, R, Z |
 | Look around, lock mouse look, cycle camera | Hold right mouse button, F4, C |
-| Map, headlights, horn, speed limiter | Tab or M, L, H, F5 |
+| Map, headlights, horn, speed limiter, police siren, turn signals | Tab or M, L, H, F5, K, `,` / `.` |
 | Manual transmission shift up / shift down (when enabled in Options) | X / PageUp, V / PageDown |
-| Gas station refuel (`$25`), Salieri's Garage, Yellow Pete's Gunshop | G, F6, F7 |
-| City radio next / previous track (14 tracks) | N, B |
-| Skip a recording, close the map or pause | Esc |
-| Retry after failure, capture a screenshot | R, F12 |
+| Gas station refuel (`$25`) / host medkit, Salieri's Garage (proximity), Yellow Pete's Gunshop (proximity) | G, F6, F7 |
+| City radio next / previous track (14 tracks, in vehicle) | N, B |
+| Skip a recording or FMV, close the map or pause | Esc |
+| Rollover recovery / retry after failure, capture a screenshot | R, F12 |
 
-Weapon selection depends on what the character holds. A scripted medicine
-cabinet, a shop or a vehicle can require a particular objective or a key.
-The 7-item Czech pause menu can restart the scene, save a game, load from a
-3-slot picker (*Načíst hru*) or open *Nastavení*. Rust saves use the
-`savegame/mafiaNNN.NNN` naming convention with backwards-compatible binary
-save v3 extensions (`GAR1`/`ARS1`/`AMO1`/`VMS1`, preserving vehicle
-damage/destruction, garage storage, arsenal/ammo/medkit/parnik state, and live
-Entity/Detector/Global VM state) and `LHR_SAVE_V2`. Keep separate backups
-of original profiles and saves. Arbitrary original mid-mission snapshots
-remain outside the supported restore path.
+Thirteen gameplay actions (`BindableAction`) can be remapped in the 18-item
+Czech Options menu (`LHR_OPTIONS_V2`). Weapon selection depends on what the
+character holds; a scripted medicine cabinet, shop, or vehicle can require a
+particular objective, proximity, or key. The 7-item Czech pause menu and main
+menu include a multi-slot + autosave metadata browser (autosave slot 0 + manual
+slots 1–5, `Delete`/`Backspace` deletion, automatic cross-mission scene reload)
+and *Nastavení*. Rust saves are stored under `LostHeavenReborn/savegame/mafiaNNN.SSS`
+in the platform user data directory (`%LOCALAPPDATA%` on Windows,
+`$HOME/Library/Application Support` on macOS, `$XDG_DATA_HOME` or
+`$HOME/.local/share` on Linux) with backwards-compatible binary save extensions
+(`GAR1`/`ARS1`/`AMO1`/`VMS1`/`VMS2`/`WRL1`, unlocking full mid-mission VM &
+world save/load on native chapters plus disk `AUTOSAVEGAME` -> `mafiaNNN.000`)
+and `LHR_SAVE_V2`. Keep separate backups of original profiles and saves;
+arbitrary original `Game.exe` mid-mission snapshots remain outside the
+supported restore path.
 
 [Full setup, probe, and run commands](docs/RUNNING.md).
 

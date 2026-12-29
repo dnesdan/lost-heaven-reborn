@@ -8217,7 +8217,11 @@ fn draw_speed_limiter_pill(
     if sc >= 0.55 {
         let font = hud_font(assets);
         let line_h = (11.5 * sc).max(8.5);
-        let label = "OMEZOVAČ 60";
+        let label = if telemetry.speedometer_mph {
+            "OMEZOVAČ 40"
+        } else {
+            "OMEZOVAČ 60"
+        };
         let tx = dot_cx + dot_r + (5.0 * sc).max(2.0);
         let ty = if font.is_some() {
             y + (pill_h - line_h) * 0.5

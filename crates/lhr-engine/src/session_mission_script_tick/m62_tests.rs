@@ -5,7 +5,7 @@
 // - All 11 M62-A `RuntimeLookupWorld` queries on `MissionLookupWorld`
 // - 20 / 20 Story Chapters native `scene2.bin` VM ownership (63/63 scenes) +
 //   retail intermezzo progression chain (`intermezzo02`, `intermezzo03`,
-//   `intermezzo4`, `fmv intermezzo05`) + `mise14-parnik` native VM default
+//   `intermezzo04`, `fmv intermezzo05`) + `mise14-parnik` native VM default
 // - Zero-leak teardown verified across all 44 `MissionOwnedCounts` fields.
 
 use super::*;
@@ -460,6 +460,10 @@ fn m62d_car_door_open_spec_coll_model_to_car_and_human_enter_truck() {
         [10.0, 0.0, 10.0],
         [0.0, 0.0, 1.0],
     );
+    {
+        let (state, services) = m.world_mut().car_and_services_mut(truck).unwrap();
+        state.set_test_seats(services, &[[-0.8, 0.5, 0.0], [0.8, 0.5, 0.0]]);
+    }
     let door_frame = m62_spawn_child_frame(&mut m, truck_frame, b"DOOR1_R", [0.8, 0.5, 0.0]);
     let orig_door_rot = m.session.arena.graph.frame_rotation(door_frame).unwrap();
     let (sam, sam_frame) = m62_spawn_named(
@@ -482,6 +486,13 @@ fn m62d_car_door_open_spec_coll_model_to_car_and_human_enter_truck() {
     assert_eq!(m62.car_door_open.get(&(truck.identity(), 1)), Some(&1.0));
     assert_eq!(m62.car_spec_colls.get(&truck.identity()), Some(&true));
     assert!(m.world().car(truck).unwrap().special_dynamic_colls());
+    let door_reqs = m.world().car(truck).unwrap().door_open_requests();
+    assert_eq!(door_reqs.len(), 1);
+    assert_eq!(door_reqs[0].door, 1);
+    assert!(
+        door_reqs[0].unknown,
+        "CAR_SETDOOROPEN must pass script flag = true"
+    );
     assert_ne!(
         m.session.arena.graph.frame_rotation(door_frame).unwrap(),
         orig_door_rot,
@@ -512,6 +523,10 @@ fn m62d_car_door_open_spec_coll_model_to_car_and_human_enter_truck() {
         .contains_key(&sam.identity()));
     assert_eq!(m.world().human(sam).unwrap().car(), None);
 
+    {
+        let (state, services) = m.world_mut().car_and_services_mut(truck).unwrap();
+        state.set_test_seats(services, &[]);
+    }
     m.finish();
 }
 
@@ -922,14 +937,19 @@ fn m62d_all_twenty_story_chapters_native_vm_and_intermezzo_chain() {
     assert_eq!(story_chapters.len(), 20, "all 20/20 story chapters native");
     assert_eq!(story_scene_count, 63, "all 63/63 story scenes native");
 
-    // Verify authentic retail intermezzo progression chain between chapters.
+    // Verify authentic retail intermezzo progression chain between chapters:
+    // Ch 6 -> intermezzo02 -> Ch 7, Ch 8 (mise08-mesto) -> intermezzo03 -> Ch 9,
+    // Ch 10 -> intermezzo04 -> Ch 11, Ch 14 -> Ch 15, Ch 18 -> fmv intermezzo05 -> Ch 19.
     assert_eq!(STORY_INTERMEZZO_LINKS.len(), 4);
     assert_eq!(next_campaign_scene("mise06-oslava"), Some("intermezzo02"));
     assert_eq!(next_campaign_scene("intermezzo02"), Some("MISE07-SALIERY"));
-    assert_eq!(next_campaign_scene("MISE10-LETISTE"), Some("intermezzo03"));
-    assert_eq!(next_campaign_scene("intermezzo03"), Some("MISE11-SALIERY"));
-    assert_eq!(next_campaign_scene("mise14-parnik"), Some("intermezzo4"));
-    assert_eq!(next_campaign_scene("intermezzo4"), Some("mise15-saliery"));
+    assert_eq!(next_campaign_scene("intermezzo2"), Some("MISE07-SALIERY"));
+    assert_eq!(next_campaign_scene("intermezzo03"), Some("MISE09-SALIERY"));
+    assert_eq!(next_campaign_scene("intermezzo3"), Some("MISE09-SALIERY"));
+    assert_eq!(next_campaign_scene("MISE10-LETISTE"), Some("intermezzo04"));
+    assert_eq!(next_campaign_scene("intermezzo04"), Some("MISE11-SALIERY"));
+    assert_eq!(next_campaign_scene("intermezzo4"), Some("MISE11-SALIERY"));
+    assert_eq!(next_campaign_scene("mise14-parnik"), Some("mise15-saliery"));
     assert_eq!(
         next_campaign_scene("mise18-pristav"),
         Some("fmv intermezzo05")
@@ -941,6 +961,9 @@ fn m62d_all_twenty_story_chapters_native_vm_and_intermezzo_chain() {
     for &(intermezzo, _) in STORY_INTERMEZZO_LINKS {
         assert!(is_story_intermezzo(intermezzo));
     }
+    for alias in ["intermezzo2", "intermezzo3", "intermezzo4", "intermezzo04"] {
+        assert!(is_story_intermezzo(alias));
+    }
 
     // Verify `mise14-parnik` defaults to native VM ownership and only activates
     // `Mise14ParnikState` when explicitly invoked via `enable_synthetic_parnik_mission`.
@@ -951,5 +974,561 @@ fn m62d_all_twenty_story_chapters_native_vm_and_intermezzo_chain() {
     assert!(!m.session.gameplay_tick.campaign_chapter.active);
     m.session.enable_synthetic_parnik_mission([0.0; 3], 0.0);
     assert!(m.session.gameplay_tick.mise14_parnik.active);
+    m.finish();
+}
+
+#[test]
+fn m62d_enemy_watch_threshold_above_one_see_through_and_dynamic_occluder() {
+    use crate::collision_queries::{COLF2_SEE_THROUGH, DYNCOLLF_VEHICLE, DYNCOLL_AABB};
+    use crate::game_collision::{
+        DynamicCollisionGrid, DynamicCollisionKey, DynamicCollisionObject,
+    };
+
+    let watcher_script = concat!(
+        "commandblock 1\n",
+        "dim_act 2\n",
+        "dim_flt 1\n",
+        "findactor 0, \"guard_watch\"\n",
+        "getactiveplayer 1\n",
+        "commandblock 0\n",
+        "label loop\n",
+        "commandblock 1\n",
+        "enemy_watch act[0], act[1], flt[0], 1.5, 25.0\n",
+        "commandblock 0\n",
+        "wait 16\n",
+        "goto loop\n",
+    );
+    let mut m = TestMission::open("m62d-watch-retail", b"wait 10000\n");
+    let player = m.player;
+    m62_prepare_human(&mut m, player);
+    m.session
+        .arena
+        .set_frame_position(m.player_frame, [0.0, 0.0, 10.0])
+        .unwrap();
+    m.session.arena.update_frame(m.player_frame).unwrap();
+
+    let (watcher, _) = m62_spawn_named(
+        &mut m,
+        ACTOR_ENTITY,
+        b"guard_watch",
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+    );
+    m62_attach_entity_program(&mut m, watcher, watcher_script.as_bytes());
+
+    let sample_watch = |m: &mut TestMission| -> f32 {
+        for _ in 0..3 {
+            m.tick(false);
+        }
+        m.world()
+            .entity(watcher)
+            .unwrap()
+            .program()
+            .unwrap()
+            .runtime()
+            .unwrap()
+            .fields
+            .floats
+            .as_deref()
+            .unwrap()[0]
+    };
+
+    // 1. Retail threshold > 1.0 (1.5) succeeds with clear LOS (seen = (1.0 + 1.0) * 1.0 = 2.0).
+    assert_eq!(sample_watch(&mut m), 1.0);
+
+    // 2. COLF2_SEE_THROUGH glass wall at z=5 must NOT block guard vision.
+    m.session.collision =
+        crate::mission_load_session::collision_response::filtered_wall(COLF2_SEE_THROUGH);
+    assert_eq!(sample_watch(&mut m), 1.0);
+
+    // 3. Dynamic car collider placed at z=5 MUST occlude guard vision.
+    m.session.collision = Default::default();
+    m.session
+        .collision
+        .install_dynamic_grid_for_test(DynamicCollisionGrid {
+            min_x: -50.0,
+            min_z: -50.0,
+            cell_size_x: 10.0,
+            cell_size_z: 10.0,
+            width: 10,
+            height: 10,
+        });
+    let (blocker_car, blocker_frame) = m62_spawn_named(
+        &mut m,
+        ACTOR_CAR,
+        b"blocker_car",
+        [0.0, 0.0, 5.0],
+        [0.0, 0.0, 1.0],
+    );
+    let blocker_fref = m.session.arena.lookup_reference(blocker_frame);
+    let mut car_coll = DynamicCollisionObject::zeroed(DynamicCollisionKey::Actor {
+        actor: blocker_car,
+        slot: 0,
+    });
+    car_coll.kind = DYNCOLL_AABB;
+    car_coll.flags = DYNCOLLF_VEHICLE;
+    car_coll.frame = Some(blocker_fref);
+    car_coll.owner = Some(blocker_car);
+    car_coll.sphere_pos = [0.0, 1.5, 5.0];
+    car_coll.sphere_radius = 4.0;
+    car_coll.bbox = [[-3.0, 0.0, 3.5], [3.0, 3.0, 6.5]];
+    m.session.collision.dyn_insert(&mut car_coll).unwrap();
+    {
+        let handles = m
+            .world_mut()
+            .car_mut(blocker_car)
+            .unwrap()
+            .session_handles_mut();
+        handles.dyn_colls.push(car_coll.key());
+        handles.dyn_coll_objects.push(car_coll);
+    }
+    assert_eq!(
+        sample_watch(&mut m),
+        0.0,
+        "closed car dynamic collider must occlude ENEMY_WATCH"
+    );
+
+    // Clean up test dynamic collider before zero-leak teardown.
+    {
+        let mut objs = {
+            let handles = m
+                .world_mut()
+                .car_mut(blocker_car)
+                .unwrap()
+                .session_handles_mut();
+            handles.dyn_colls.clear();
+            std::mem::take(&mut handles.dyn_coll_objects)
+        };
+        for obj in &mut objs {
+            if obj.in_cell() {
+                m.session.collision.dyn_erase(obj).unwrap();
+            }
+        }
+    }
+    m.finish();
+}
+
+#[test]
+fn m62d_actor_duplicate_no_alias_and_actor_delete_guards_and_colliders() {
+    use crate::collision_queries::{COLLHF_DISABLED, DYNCOLLF_VEHICLE, DYNCOLL_AABB};
+    use crate::game_collision::{
+        DynamicCollisionGrid, DynamicCollisionKey, DynamicCollisionObject,
+    };
+
+    let source = concat!(
+        "commandblock 1\n",
+        "dim_act 5\n",
+        "findactor 0, \"solo_car\"\n",
+        "getactiveplayer 1\n",
+        "findactor 2, \"pair_car\"\n",
+        "actor_duplicate 0, 3, 0\n",
+        "actor_delete 1\n",
+        "actor_delete 0\n",
+        "actor_duplicate 2, 4, 0\n",
+        "actor_delete 4\n",
+        "commandblock 0\n",
+        "end\n",
+    );
+    let mut m = TestMission::open("m62d-dup-guards", source.as_bytes());
+    m.session
+        .collision
+        .install_dynamic_grid_for_test(DynamicCollisionGrid {
+            min_x: -50.0,
+            min_z: -50.0,
+            cell_size_x: 10.0,
+            cell_size_z: 10.0,
+            width: 10,
+            height: 10,
+        });
+    let (solo_car, solo_frame) = m62_spawn_named(
+        &mut m,
+        ACTOR_CAR,
+        b"solo_car",
+        [5.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+    );
+    let (_pair_car, _) = m62_spawn_named(
+        &mut m,
+        ACTOR_CAR,
+        b"pair_car",
+        [10.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+    );
+    let (pair_dup, pair_dup_frame) = m62_spawn_named(
+        &mut m,
+        ACTOR_CAR,
+        b"pair_carD",
+        [15.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+    );
+    let dup_fref = m.session.arena.lookup_reference(pair_dup_frame);
+    let mut dup_coll = DynamicCollisionObject::zeroed(DynamicCollisionKey::Actor {
+        actor: pair_dup,
+        slot: 0,
+    });
+    dup_coll.kind = DYNCOLL_AABB;
+    dup_coll.flags = DYNCOLLF_VEHICLE;
+    dup_coll.frame = Some(dup_fref);
+    dup_coll.owner = Some(pair_dup);
+    dup_coll.sphere_pos = [15.0, 1.0, 0.0];
+    dup_coll.sphere_radius = 2.5;
+    dup_coll.bbox = [[14.0, 0.0, -2.0], [16.0, 1.5, 2.0]];
+    m.session.collision.dyn_insert(&mut dup_coll).unwrap();
+    {
+        let handles = m
+            .world_mut()
+            .car_mut(pair_dup)
+            .unwrap()
+            .session_handles_mut();
+        handles.dyn_colls.push(dup_coll.key());
+        handles.dyn_coll_objects.push(dup_coll);
+    }
+
+    m.tick(false);
+    // ACTOR_DUPLICATE without `solo_carD` must yield Empty (None), never alias `solo_car`.
+    assert_eq!(m.fields().get_actor_reg(3), None);
+    // ACTOR_DELETE refused both player and un-duplicated `solo_car`.
+    assert!(!m.world().actor_dead(m.player).unwrap());
+    assert!(m.session.arena.graph.frame_is_on(m.player_frame).unwrap());
+    assert!(!m.world().actor_dead(solo_car).unwrap());
+    assert!(m.session.arena.graph.frame_is_on(solo_frame).unwrap());
+    // ACTOR_DELETE succeeded on genuine duplicate `pair_carD` and disabled/erased its dynamic collider.
+    assert_eq!(m.fields().get_actor_reg(4), Some(pair_dup));
+    assert!(m.world().actor_dead(pair_dup).unwrap());
+    assert!(!m.session.arena.graph.frame_is_on(pair_dup_frame).unwrap());
+    {
+        let handles = m.world().car(pair_dup).unwrap().session_handles();
+        assert_eq!(handles.dyn_coll_objects.len(), 1);
+        assert_ne!(handles.dyn_coll_objects[0].flags & COLLHF_DISABLED, 0);
+        assert!(!handles.dyn_coll_objects[0].in_cell());
+    }
+
+    // Teardown restores saved dynamic collider state cleanly; release synthetic test collider afterwards.
+    let mut m62 = std::mem::take(&mut m.session.gameplay_tick.mission_scripts.m62);
+    m.session.restore_m62_setpiece_frames(&mut m62);
+    {
+        let mut objs = {
+            let handles = m
+                .world_mut()
+                .car_mut(pair_dup)
+                .unwrap()
+                .session_handles_mut();
+            assert_eq!(handles.dyn_coll_objects[0].flags & COLLHF_DISABLED, 0);
+            assert!(handles.dyn_coll_objects[0].in_cell());
+            handles.dyn_colls.clear();
+            std::mem::take(&mut handles.dyn_coll_objects)
+        };
+        for obj in &mut objs {
+            if obj.in_cell() {
+                m.session.collision.dyn_erase(obj).unwrap();
+            }
+        }
+    }
+    m.finish();
+}
+
+#[test]
+fn m62d_wagon_setevent_waits_for_real_node_transition_and_door_bounds_guarded() {
+    let source = concat!(
+        "commandblock 1\n",
+        "dim_act 2\n",
+        "dim_flt 1\n",
+        "findactor 0, \"cisterna\"\n",
+        "findactor 1, \"sedan_2seat\"\n",
+        "wagon_setevent 0, 79\n",
+        "car_setdooropen 1, 5, 100.0\n",
+        "car_setdooropen 1, 1, 100.0\n",
+        "commandblock 0\n",
+        "wait 500\n",
+        "end\n",
+        "event 79\n",
+        "commandblock 1\n",
+        "let flt[0] = 99\n",
+        "commandblock 0\n",
+        "end\n",
+    );
+    let fixture = ScriptTestFixture::new("m62d-wagon-door-bounds");
+    fixture.write(
+        "missions/detector_lab/check.bin",
+        &action_tests::script_web(&[(10, [0.0, 0.0, 0.0]), (11, [20.0, 0.0, 0.0])], &[]),
+    );
+    let mut m = TestMission::open_in(fixture, source.as_bytes(), None);
+    m.session.set_permissive_original_data(true);
+    m.world_mut().set_permissive_original_data(true);
+    // Wagon starts DIRECTLY on web node 10!
+    let (wagon, wagon_frame) = m62_spawn_named(
+        &mut m,
+        M62_ACTOR_WAGON,
+        b"cisterna",
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+    );
+    let (car, car_frame) = m62_spawn_named(
+        &mut m,
+        ACTOR_CAR,
+        b"sedan_2seat",
+        [10.0, 0.0, 10.0],
+        [0.0, 0.0, 1.0],
+    );
+    {
+        let (state, services) = m.world_mut().car_and_services_mut(car).unwrap();
+        state.set_test_seats(services, &[[-0.8, 0.5, 0.0], [0.8, 0.5, 0.0]]);
+    }
+    // Only left door exists; right seat (1) must NOT fallback-rotate DOOR0_L.
+    let left_door = m62_spawn_child_frame(&mut m, car_frame, b"DOOR0_L", [-0.8, 0.5, 0.0]);
+    let orig_left_rot = m.session.arena.graph.frame_rotation(left_door).unwrap();
+
+    // Tick 1..3: wagon has not moved off starting node 10 -> must NOT fire spuriously.
+    for _ in 0..3 {
+        m.tick(false);
+    }
+    let wst = m
+        .session
+        .gameplay_tick
+        .mission_scripts
+        .m62
+        .wagons
+        .get(&wagon.identity())
+        .unwrap();
+    assert_eq!(wst.initial_node, Some(10));
+    assert!(
+        !wst.event_fired,
+        "WAGON_SETEVENT must not fire on starting node before moving"
+    );
+    assert_eq!(m.fields().floats.as_deref().unwrap()[0], 0.0);
+
+    // Out-of-range seat 5 was rejected; valid seat 1 recorded with script flag=true
+    // without fallback-rotating unrelated left door DOOR0_L.
+    assert!(!m
+        .session
+        .gameplay_tick
+        .mission_scripts
+        .m62
+        .car_door_open
+        .contains_key(&(car.identity(), 5)));
+    assert_eq!(
+        m.session
+            .gameplay_tick
+            .mission_scripts
+            .m62
+            .car_door_open
+            .get(&(car.identity(), 1)),
+        Some(&1.0)
+    );
+    let reqs = m.world().car(car).unwrap().door_open_requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].door, 1);
+    assert!(reqs[0].unknown);
+    assert_eq!(
+        m.session.arena.graph.frame_rotation(left_door).unwrap(),
+        orig_left_rot,
+        "unmatched right seat must not fallback-rotate left door"
+    );
+
+    // Move wagon to node 11 -> now event 79 fires!
+    m.session
+        .arena
+        .set_frame_position(wagon_frame, [20.0, 0.0, 0.0])
+        .unwrap();
+    m.session.arena.update_frame(wagon_frame).unwrap();
+    for _ in 0..3 {
+        m.tick(false);
+    }
+    assert!(
+        m.session
+            .gameplay_tick
+            .mission_scripts
+            .m62
+            .wagons
+            .get(&wagon.identity())
+            .unwrap()
+            .event_fired
+    );
+    assert_eq!(m.fields().floats.as_deref().unwrap()[0], 99.0);
+
+    {
+        let (state, services) = m.world_mut().car_and_services_mut(car).unwrap();
+        state.set_test_seats(services, &[]);
+    }
+    m.finish();
+}
+
+#[test]
+fn m62d_entity_setstate_timed_expiry_and_group_disband_cleanup() {
+    use crate::entity_actor::game_init::ENTITYF_NOSTATESWITCH;
+
+    let mut m = TestMission::open("m62d-setstate-disband", b"wait 10000\n");
+    let player = m.player;
+    m62_prepare_human(&mut m, player);
+
+    let (timed_npc, _) = m62_spawn_named(
+        &mut m,
+        ACTOR_ENTITY,
+        b"timed_npc",
+        [2.0, 0.0, 2.0],
+        [0.0, 0.0, 1.0],
+    );
+    {
+        let ent = m.world_mut().entity_mut(timed_npc).unwrap();
+        let mut proc_state = ent.process_state();
+        proc_state.visibility_bits = 0x10;
+        ent.store_process_state(&proc_state);
+    }
+    m62_attach_entity_program(
+        &mut m,
+        timed_npc,
+        b"commandblock 1\nentity_setstate FREEZE, 0.05\ncommandblock 0\nwait 10000\n",
+    );
+
+    let (leader, _) = m62_spawn_named(
+        &mut m,
+        ACTOR_ENTITY,
+        b"squad_lead",
+        [4.0, 0.0, 4.0],
+        [0.0, 0.0, 1.0],
+    );
+    let (mate, _) = m62_spawn_named(
+        &mut m,
+        ACTOR_ENTITY,
+        b"squad_wing",
+        [6.0, 0.0, 4.0],
+        [0.0, 0.0, 1.0],
+    );
+    m62_attach_entity_program(
+        &mut m,
+        leader,
+        concat!(
+            "commandblock 1\n",
+            "dim_act 2\n",
+            "dim_flt 1\n",
+            "findactor 0, \"squad_wing\"\n",
+            "getactiveplayer 1\n",
+            "enemy_group_new flt[0]\n",
+            "enemy_group_add flt[0], act[0]\n",
+            "enemy_group_chcipni_hajzle flt[0], act[1]\n",
+            "entity_setstate HOSTILE\n",
+            "commandblock 0\n",
+            "wait 20\n",
+            "commandblock 1\n",
+            "group_disband flt[0]\n",
+            "commandblock 0\n",
+            "wait 10000\n",
+        )
+        .as_bytes(),
+    );
+
+    // Tick 1: timed_npc enters FREEZE for 50ms preserving visibility_bits 0x10;
+    // squad_lead + squad_wing enter hostile combat.
+    m.tick(false);
+    {
+        let ent = m.world().entity(timed_npc).unwrap();
+        assert_eq!(
+            ent.process_state().visibility_bits,
+            0x10 | ENTITYF_NOSTATESWITCH
+        );
+        assert_ne!(
+            ent.game_init_state().ai_state_flags & ENTITYF_NOSTATESWITCH,
+            0
+        );
+        assert_eq!(
+            m.world()
+                .entity(leader)
+                .unwrap()
+                .game_init_state()
+                .fight_target,
+            Some(player)
+        );
+        assert_eq!(
+            m.world()
+                .entity(mate)
+                .unwrap()
+                .game_init_state()
+                .fight_target,
+            Some(player)
+        );
+    }
+
+    // Advance > 60ms: timed_npc timer expires clearing ENTITYF_NOSTATESWITCH while preserving 0x10,
+    // and group_disband clears combat orders, targets, logs, and ENTITYF_NOSTATESWITCH!
+    for _ in 0..6 {
+        m.tick(false);
+    }
+    {
+        let ent = m.world().entity(timed_npc).unwrap();
+        assert_eq!(ent.process_state().visibility_bits, 0x10);
+        assert_eq!(
+            ent.game_init_state().ai_state_flags & ENTITYF_NOSTATESWITCH,
+            0
+        );
+    }
+    for member in [leader, mate] {
+        let ent = m.world().entity(member).unwrap();
+        let ai = ent.game_init_state();
+        assert_eq!(ai.group_id, 0);
+        assert_eq!(ai.fight_target, None);
+        assert_eq!(ai.flee_from, None);
+        assert!(ai.logs.logs.is_empty());
+        assert_eq!(ai.ai_state_flags & ENTITYF_NOSTATESWITCH, 0);
+        assert_eq!(
+            ent.process_state().visibility_bits & ENTITYF_NOSTATESWITCH,
+            0
+        );
+        assert_ne!(ai.ai_state, crate::ai_entity_core::ENTITY_STATE_HOSTILE);
+    }
+
+    m.finish();
+}
+
+#[test]
+fn m62d_lookup_bridge_reads_world_translation_under_translated_parent() {
+    let mut m = TestMission::open("m62d-world-pos-bridge", b"end\n");
+    let primary = m
+        .session
+        .arena
+        .scene_primary_sector(m.scene)
+        .unwrap()
+        .frame();
+    // Parent frame translated to [200, 0, 0]; car local pos is [0, 0, 0], so
+    // frame_local_position is [0, 0, 0] while true world pos is [200, 0, 0].
+    let translated_parent =
+        m62_spawn_child_frame(&mut m, primary, b"translated_sector_rig", [200.0, 0.0, 0.0]);
+    let (car, car_frame) = m62_spawn_named(
+        &mut m,
+        ACTOR_CAR,
+        b"rigged_car",
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+    );
+    let (npc, _npc_frame) = m62_spawn_named(
+        &mut m,
+        ACTOR_ENTITY,
+        b"nearby_npc",
+        [201.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+    );
+    m.session
+        .arena
+        .link_frame(car_frame, Some(translated_parent), 0)
+        .unwrap();
+    m.session
+        .arena
+        .set_frame_position(car_frame, [0.0, 0.0, 0.0])
+        .unwrap();
+    m.session.arena.update_frame(car_frame).unwrap();
+
+    let bridge = m62_setpieces::M62LookupBridge::from_session_and_state(
+        &m.session,
+        &m.session.gameplay_tick.mission_scripts.m62,
+    );
+    assert_eq!(
+        bridge.borrow().nearest_car_by_entity.get(&npc.identity()),
+        Some(&car),
+        "M62LookupBridge must use world translation from arena.state(k), not frame_local_position"
+    );
+
+    m.session
+        .arena
+        .link_frame(car_frame, Some(primary), 0)
+        .unwrap();
     m.finish();
 }

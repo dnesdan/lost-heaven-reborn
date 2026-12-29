@@ -155,9 +155,42 @@ pub(super) fn surface_grip_for_material(material: Option<u8>, rain_intensity: f3
     }
 }
 
+/// Check whether there is a dry static ceiling, tunnel vault, or road deck
+/// strictly between `pos[1] + 0.5 m` and `ceiling_y` (rejecting `MAT_WATER_DEATH`).
+fn has_dry_cover_between(collision: &GameCollision, pos: [f32; 3], ceiling_y: f32) -> bool {
+    if collision.level().is_none() || !ceiling_y.is_finite() {
+        return false;
+    }
+    let start_y = flush_pc24(pos[1] + 0.5);
+    let span = flush_pc24(ceiling_y - start_y);
+    if !span.is_finite() || span <= 0.05 {
+        return false;
+    }
+    let request = CollisionLineRequest {
+        origin: [flush_pc24(pos[0]), start_y, flush_pc24(pos[2])],
+        delta: [0.0, span, 0.0],
+        selector: -1,
+        reject_mask: 0,
+    };
+    let mut outputs = CollisionLineOutputs::default();
+    let mut traversal = CollisionTraversalState::default();
+    let mut resolver = NoDynamicCollisionResolver;
+    match collision.test_line_v(&request, &mut outputs, &mut traversal, &mut resolver) {
+        Ok(Some(hit)) if hit.fraction.is_finite() && (0.0..=1.0).contains(&hit.fraction) => {
+            static_hit_material(collision, hit.target).map(i32::from) != Some(MAT_WATER_DEATH)
+        }
+        _ => false,
+    }
+}
+
 /// Check whether `pos` triggers authentic Mafia 1 drowning via either a
 /// `MAT_WATER_DEATH` (`31`) collision surface beneath feet/wheels or submerging
 /// below `detected_water_plane_y` (`-1.15 m` on foot, `-1.40 m` in a car).
+///
+/// `MAT_WATER_DEATH` (31) always drowns immediately. The global `detected_water_plane_y`
+/// fallback is suppressed whenever `pos` is sheltered under a dry roof/tunnel
+/// (`is_camera_under_roof`), stands on dry walkable ground (`hit_material != MAT_WATER_DEATH`
+/// within `1.5 m` beneath feet), or has a dry static ceiling/road between `pos[1]` and `water_y`.
 pub(super) fn check_water_drowning(
     collision: &GameCollision,
     pos: [f32; 3],
@@ -167,6 +200,12 @@ pub(super) fn check_water_drowning(
     if !pos.iter().all(|v| v.is_finite()) {
         return false;
     }
+    let ground_hit = query_ground_hit_y_and_material(collision, pos);
+    if let Some((hit_y, Some(mat))) = ground_hit {
+        if i32::from(mat) == MAT_WATER_DEATH && (pos[1] - hit_y).abs() <= 1.35 {
+            return true;
+        }
+    }
     if let Some(water_y) = detected_water_plane_y.filter(|y| y.is_finite()) {
         let depth_threshold = if in_car {
             WATER_DROWN_IN_CAR_DEPTH_M
@@ -174,11 +213,21 @@ pub(super) fn check_water_drowning(
             WATER_DROWN_ON_FOOT_DEPTH_M
         };
         if pos[1] < water_y - depth_threshold {
-            return true;
-        }
-    }
-    if let Some((hit_y, Some(mat))) = query_ground_hit_y_and_material(collision, pos) {
-        if i32::from(mat) == MAT_WATER_DEATH && (pos[1] - hit_y).abs() <= 1.35 {
+            // Never drown inside dry sub-water tunnels (e.g. Central Island Tunnel),
+            // on dry walkable ground below water level, or beneath a dry road/ceiling.
+            if crate::session_world_fx::is_camera_under_roof(collision, pos) {
+                return false;
+            }
+            if let Some((hit_y, mat)) = ground_hit {
+                let below_feet = pos[1] - hit_y;
+                if (-0.5..=1.5).contains(&below_feet) && mat.map(i32::from) != Some(MAT_WATER_DEATH)
+                {
+                    return false;
+                }
+            }
+            if has_dry_cover_between(collision, pos, water_y) {
+                return false;
+            }
             return true;
         }
     }
@@ -255,14 +304,10 @@ pub(super) fn detect_ledge_vault_target(
         flush_pc24(cur_pos[2] + cos_y * probe_reach),
     ];
 
-    // Step forward just past the obstacle face (or 0.85 m ahead for stepped ledges).
-    let landing_dist = if let Some(frac) =
-        raycast_static_fraction_in_collision(collision, waist_start, waist_end, 0)
-    {
-        (frac * probe_reach + 0.55).clamp(0.65, 1.35)
-    } else {
-        0.85
-    };
+    // Require an actual waist-height static obstacle hit ahead so open stairs
+    // or uphill slopes never falsely trigger a ledge vault.
+    let frac = raycast_static_fraction_in_collision(collision, waist_start, waist_end, 0)?;
+    let landing_dist = (frac * probe_reach + 0.55).clamp(0.65, 1.35);
 
     let land_x = flush_pc24(cur_pos[0] + sin_y * landing_dist);
     let land_z = flush_pc24(cur_pos[2] + cos_y * landing_dist);

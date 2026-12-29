@@ -19,7 +19,9 @@ use super::{
     mission_script_tick, CityTickReport, CityTickState, MissionLoadSession,
     MissionScriptTickReport, MissionScriptTickState,
 };
-use crate::actor_world::{ActorSource, ActorVtable};
+use crate::actor_world::{
+    ActorPhase, ActorProgramKind, ActorSource, ActorVtable, ACTSTATE_ACTIVE, ACTSTATE_NONE,
+};
 use crate::animation_blending::I3DANIMOP_LOOP;
 use crate::animation_catalog::original_anim_info_name;
 use crate::animation_set_store::{open_animation_set_from_installation, AnimationSetKey};
@@ -801,9 +803,11 @@ pub struct CarEntryTransition {
 /// and restored cleanly to original parent/transform on teardown.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CarjackedDriverState {
+    pub pool_index: usize,
     pub frame: FrameKey,
+    pub orig_parent: Option<FrameKey>,
     pub orig_local_pos: [f32; 3],
-    pub orig_local_dir: [f32; 3],
+    pub orig_local_rot: SQuat,
     pub pos: [f32; 3],
     pub flee_dir: [f32; 2],
     pub panic_remaining_ms: u32,
@@ -1064,6 +1068,9 @@ pub struct GameplaySessionState {
     /// Original facing directions of `C_pumper` gas attendants oriented toward Tommy's car,
     /// restored cleanly on teardown.
     saved_pumper_dirs: Vec<(FrameKey, [f32; 3])>,
+    /// Restored usability (`DOORF_NO_USE` / usable) overrides for doors loaded from `WRL1`,
+    /// ensuring non-GameInit doors respect saved usability without leaking `UsingObjects`.
+    pub restored_door_usable: BTreeMap<u32, bool>,
     /// Live player input sampled on the current gameplay frame (for `CTRL_READ` / `CTRL_READEX`).
     pub current_input: GameplayInputState,
     /// Previous gameplay frame's player input (for `CTRL_READEX` rising-edge detection).
@@ -1223,6 +1230,7 @@ impl PartialEq for GameplaySessionState {
             player_turn_signal,
             player_death_anim_code,
             saved_pumper_dirs,
+            restored_door_usable,
             current_input,
             prev_input,
             initialized_from_scene,
@@ -1353,6 +1361,7 @@ impl PartialEq for GameplaySessionState {
             && *player_turn_signal == other.player_turn_signal
             && *player_death_anim_code == other.player_death_anim_code
             && *saved_pumper_dirs == other.saved_pumper_dirs
+            && *restored_door_usable == other.restored_door_usable
             && *current_input == other.current_input
             && *prev_input == other.prev_input
             && *initialized_from_scene == other.initialized_from_scene
@@ -1487,6 +1496,7 @@ impl Default for GameplaySessionState {
             player_turn_signal: 0,
             player_death_anim_code: None,
             saved_pumper_dirs: Vec::new(),
+            restored_door_usable: BTreeMap::new(),
             current_input: GameplayInputState::default(),
             prev_input: GameplayInputState::default(),
             initialized_from_scene: false,
@@ -2744,6 +2754,7 @@ impl MissionLoadSession {
         // A restored pose has no matching published view yet. Do not
         // smooth a chase camera across the level or fire from its old pose.
         self.gameplay_tick.last_view = None;
+        self.gameplay_tick.ledge_vault = None;
         let clean_yaw = if yaw_valid {
             wrap_angle(yaw)
         } else {
@@ -3556,6 +3567,182 @@ impl MissionLoadSession {
         (by_name, by_name_lower)
     }
 
+    /// Compile/initialize fresh entity, detector, and mission-global `CProgram`
+    /// runtimes (`init_fresh_runtime`, WITHOUT executing `GameInitStart`), rebuild
+    /// `actor_lists`, and mark script bootstrap flags complete before restoring
+    /// saved `VMS2`/`VMS1` execution states onto a fresh session.
+    fn bootstrap_vm_runtimes_for_save_restore(&mut self) {
+        use crate::original_program::{RuntimeBackend, RuntimeEffect, RuntimeView};
+        use crate::program_parameters::ScalarParameter;
+
+        struct SaveRestoreVmCompileBackend<'a> {
+            game: &'a mut crate::game_housekeeping::GameInlineState,
+        }
+
+        impl RuntimeBackend for SaveRestoreVmCompileBackend<'_> {
+            fn random_source(&self) -> Option<crate::game_housekeeping::GameRandomSource> {
+                Some(self.game.random_source())
+            }
+
+            fn game_clock(&self) -> Option<crate::game_housekeeping::GameClockSource> {
+                Some(self.game.game_clock())
+            }
+
+            fn game_act_state_changed(&mut self) -> Option<&mut bool> {
+                Some(self.game.act_state_changed_mut())
+            }
+
+            fn effect(
+                &mut self,
+                _fields: RuntimeView<'_>,
+                effect: RuntimeEffect,
+                _published: Option<&ScalarParameter>,
+            ) -> Result<(), String> {
+                use RuntimeEffect::*;
+                match effect {
+                    AllocateWorkingSource(_)
+                    | ReleaseWorkingSource
+                    | AllocateScalar
+                    | ConvertScalar
+                    | AllocateName
+                    | ConvertNameRegister
+                    | ReleaseName(_)
+                    | AllocatePair
+                    | ConvertPair(_)
+                    | ReleasePair(_)
+                    | AllocateQuad
+                    | ConvertQuad(_)
+                    | ReleaseQuad(_)
+                    | AllocateActState
+                    | ConvertActStateActor
+                    | ConvertActState
+                    | ReleaseActState(_)
+                    | AllocateBlock
+                    | ReleaseBlock(_)
+                    | AllocateIfFlt
+                    | ConvertIfFlt(_)
+                    | ReleaseIfFlt(_)
+                    | AllocateEvent
+                    | ConvertEventId
+                    | ConvertEventExtra
+                    | ReleaseEvent(_)
+                    | AllocateSetEvent
+                    | ConvertSetEventRegister
+                    | ConvertSetEventId
+                    | ReleaseSetEvent(_)
+                    | AllocateDetectorSignal
+                    | ConvertDetectorSignalRegister
+                    | ReleaseDetectorSignal(_)
+                    | AllocateGetActorsDist
+                    | ConvertGetActorsDist(_)
+                    | AllocateHumanProperty
+                    | ConvertHumanProperty(_)
+                    | ReleaseHumanProperty(_)
+                    | ReleaseGetActorsDist(_)
+                    | AllocateHumanTalk
+                    | ConvertHumanTalk(_)
+                    | ReleaseHumanTalk(_)
+                    | AllocateEndOfMission
+                    | ConvertEndOfMission(_)
+                    | ReleaseEndOfMission(_)
+                    | AllocateChangeMission
+                    | ReleaseChangeMission(_)
+                    | AllocateRemaining(_)
+                    | ConvertRemaining(_)
+                    | ReleaseRemaining(_)
+                    | AllocateFlow
+                    | ConvertFlowOperand(_)
+                    | ReleaseFlow(_)
+                    | AllocateRecords(_)
+                    | ReleaseOldRecordBacking
+                    | ReleaseScalar(_)
+                    | ReleaseActors
+                    | ReleaseFrames
+                    | AllocateActors(_)
+                    | AllocateFrames(_)
+                    | AllocateFloats(_)
+                    | ReleaseFloats => Ok(()),
+                    other => Err(format!(
+                        "save-restore VM compile reached unexpected runtime effect: {other:?}"
+                    )),
+                }
+            }
+        }
+
+        let compile_all = |session: &mut Self| {
+            let Some(loader) = session.loader.as_mut() else {
+                return;
+            };
+            let mut effects = SaveRestoreVmCompileBackend {
+                game: &mut session.game_inline,
+            };
+            let mut initialized_any = false;
+
+            // 1. Compile fresh mission-global CProgram runtimes in reverse native order
+            //    without executing `GameInitStart`.
+            let global_count = loader.content.programs().len();
+            for idx in (0..global_count).rev() {
+                if let Some(program) = loader.content.program_mut(idx) {
+                    if program.runtime().is_none() && program.fresh_init_admitted() {
+                        let _ = program.init_fresh_runtime(&mut effects);
+                        initialized_any = true;
+                    }
+                }
+            }
+
+            // 2. Compile fresh embedded C_entity and C_detector CProgram runtimes.
+            let world = &mut loader.content.actors.world;
+            let actors: Vec<ActorReferenceId> = world.owned_actor_references().collect();
+            for kind in [ActorProgramKind::Entity, ActorProgramKind::Detector] {
+                for &actor in &actors {
+                    if world.phase(actor) != Ok(ActorPhase::Ready) {
+                        continue;
+                    }
+                    let needs_compile = match kind {
+                        ActorProgramKind::Entity => world
+                            .entity(actor)
+                            .ok()
+                            .and_then(|e| e.program())
+                            .is_some_and(|p| p.runtime().is_none() && p.fresh_init_admitted()),
+                        ActorProgramKind::Detector => world
+                            .detector(actor)
+                            .ok()
+                            .and_then(|d| d.program())
+                            .is_some_and(|p| p.runtime().is_none() && p.fresh_init_admitted()),
+                    };
+                    if !needs_compile {
+                        continue;
+                    }
+                    let _ = world.with_program_dispatch_lease(actor, kind, |_, program| {
+                        let _ = program.set_owner(Some(actor));
+                        let _ = program.init_fresh_runtime(&mut effects);
+                        initialized_any = true;
+                    });
+                }
+            }
+
+            if initialized_any {
+                session
+                    .gameplay_tick
+                    .mission_scripts
+                    .initialized_runtimes_in_gameplay = true;
+            }
+        };
+
+        if crate::native_precision::current_precision().is_some() {
+            compile_all(self);
+        } else {
+            Pc24PrecisionState::run_owner(self, |s| &mut s.precision, compile_all);
+        }
+
+        if self.actor_lists.needs_mission_init() {
+            let _ = self.rebuild_actor_lists_from_mission();
+        }
+        self.gameplay_tick.mission_scripts.bootstrapped = true;
+        self.game_init_programs.entered = true;
+        self.game_init_programs.initialized = true;
+    }
+
     /// Restore full live `Ready` `C_program` VM execution states (`VMS2`), matching
     /// stably by `(kind, owner_name)` with `owner_id` fallback and re-resolving
     /// saved actor/frame register names to current live handles.
@@ -3826,8 +4013,15 @@ impl MissionLoadSession {
                                 0.0
                             };
                             let locked = door.is_locked() || (door.flags & DOORF_LOCKED) != 0;
-                            let usable = (door.flags & DOORF_NO_USE) == 0
-                                && (!in_gameinit || door.using_listed);
+                            let usable = self
+                                .gameplay_tick
+                                .restored_door_usable
+                                .get(&actor.identity())
+                                .copied()
+                                .unwrap_or(
+                                    (door.flags & DOORF_NO_USE) == 0
+                                        && (!in_gameinit || door.using_listed),
+                                );
                             doors.push(BinaryDoorState {
                                 frame_name,
                                 open,
@@ -4050,6 +4244,7 @@ impl MissionLoadSession {
         }
 
         // 1. Restore C_door actors (locked, usable, open/closed, angle).
+        self.gameplay_tick.restored_door_usable.clear();
         for saved in &world_state.doors {
             let key = saved.frame_name.trim();
             let Some(actor) = doors_by_name
@@ -4080,8 +4275,15 @@ impl MissionLoadSession {
                     0.004
                 };
                 let reverse = door.reverse != 0;
+                let mut needs_usable_override = !in_gameinit;
                 if in_gameinit {
                     let _ = world.door_enable_using(actor, saved.usable, &mut self.using_object);
+                    if let Ok(updated) = world.door(actor) {
+                        let effective = (updated.flags & DOORF_NO_USE) == 0 && updated.using_listed;
+                        if effective != saved.usable {
+                            needs_usable_override = true;
+                        }
+                    }
                     let angle = finite_or_zero(saved.angle);
                     let percent = if saved.open || angle.abs() > 1e-4 {
                         if max_angle > 1e-4 {
@@ -4101,9 +4303,21 @@ impl MissionLoadSession {
                         percent,
                     );
                 }
-                Some((in_gameinit, max_angle, open_speed, close_speed, reverse))
+                Some((
+                    in_gameinit,
+                    needs_usable_override,
+                    max_angle,
+                    open_speed,
+                    close_speed,
+                    reverse,
+                ))
             });
-            if let Some((false, max_angle, open_speed, close_speed, reverse)) = door_meta {
+            if let Some((_, true, _, _, _, _)) = door_meta {
+                self.gameplay_tick
+                    .restored_door_usable
+                    .insert(actor.identity(), saved.usable);
+            }
+            if let Some((false, _, max_angle, open_speed, close_speed, reverse)) = door_meta {
                 let angle = if saved.angle.is_finite() && saved.angle.abs() > 1e-4 {
                     saved
                         .angle
@@ -4151,6 +4365,16 @@ impl MissionLoadSession {
         }
 
         // 2. Restore C_entity / mission human actors (pos, yaw, health, AI state, weapon, dead, car seat).
+        let primary_sector = self
+            .scene()
+            .ok()
+            .flatten()
+            .and_then(|s| self.arena.scene_primary_sector(s).ok())
+            .map(|sector| sector.frame());
+        let car_frames: BTreeSet<u32> = cars_by_name
+            .values()
+            .filter_map(|&car| self.resolve_live_actor_frame(car).map(|fk| fk.0))
+            .collect();
         for saved in &world_state.entities {
             let key = saved.frame_name.trim();
             let Some(actor) = entities_by_name.get(key).copied().or_else(|| {
@@ -4162,12 +4386,6 @@ impl MissionLoadSession {
             };
             let clean_pos = flush_vec3(saved.pos);
             let dir = direction_from_yaw(wrap_angle(finite_or_zero(saved.yaw)));
-            if let Some(frame) = self.resolve_live_actor_frame(actor) {
-                let local_pos = self.world_pos_to_frame_local(frame, clean_pos);
-                let _ = self.arena.set_frame_position(frame, local_pos);
-                let _ = self.arena.set_frame_direction(frame, dir, 0.0);
-                let _ = self.arena.update_frame(frame);
-            }
             let car_actor = saved.in_car_name.as_deref().and_then(|car_name| {
                 let ckey = car_name.trim();
                 cars_by_name
@@ -4175,11 +4393,54 @@ impl MissionLoadSession {
                     .copied()
                     .or_else(|| cars_by_name_lower.get(&ckey.to_ascii_lowercase()).copied())
             });
+            let prev_car = self.loader.as_ref().and_then(|loader| {
+                loader
+                    .content
+                    .actors
+                    .world
+                    .human_car(actor)
+                    .ok()
+                    .flatten()
+                    .flatten()
+            });
+            let car_frame = car_actor.and_then(|car| self.resolve_live_actor_frame(car));
+            if let Some(frame) = self.resolve_live_actor_frame(actor) {
+                city_tick::save_frame_state_once(
+                    &self.arena,
+                    &mut self.gameplay_tick.city_tick.saved_frames,
+                    frame,
+                );
+                let current_parent = self.arena.links(frame).ok().and_then(|links| links.parent);
+                if let Some(cframe) = car_frame {
+                    if current_parent != Some(cframe) {
+                        let _ = self.arena.link_frame(frame, Some(cframe), 0);
+                    }
+                } else if (prev_car.is_some()
+                    || current_parent.is_some_and(|parent| car_frames.contains(&parent.0)))
+                    && current_parent != primary_sector
+                {
+                    let _ = self.arena.link_frame(frame, primary_sector, 0);
+                }
+                let local_pos = self.world_pos_to_frame_local(frame, clean_pos);
+                let _ = self.arena.set_frame_position(frame, local_pos);
+                let _ = self.arena.set_frame_direction(frame, dir, 0.0);
+                let _ = self.arena.update_frame(frame);
+            }
             if let Some(loader) = self.loader.as_mut() {
                 let world = &mut loader.content.actors.world;
+                let desired_act_state = if saved.dead {
+                    ACTSTATE_NONE
+                } else {
+                    ACTSTATE_ACTIVE
+                };
                 if let Ok(base) = world.state_mut_inner(actor) {
                     base.set_pos(clean_pos);
                     base.set_dir(dir);
+                    base.set_alive(!saved.dead);
+                    if base.act_state() != desired_act_state {
+                        base.store_act_state(desired_act_state);
+                        *self.game_inline.act_state_changed_mut() = true;
+                    }
                 }
                 let _ = world.set_actor_dead(actor, saved.dead);
                 let _ = world.set_human_property(
@@ -4188,6 +4449,7 @@ impl MissionLoadSession {
                     finite_or_zero(saved.health).max(0.0),
                 );
                 if let Ok(human) = world.human_mut(actor) {
+                    human.set_alive(!saved.dead);
                     human.set_weapon_kind(saved.active_weapon_id);
                 }
                 let _ = world.set_human_car(actor, car_actor);
@@ -4196,6 +4458,7 @@ impl MissionLoadSession {
                     gi.ai_state = saved.ai_state;
                     gi.ai_substate = saved.ai_substate as i32;
                 }
+                let _ = world.sync_on_foot_collisions(&mut self.arena, &mut self.collision, actor);
             }
             if saved.ai_state != 0 || saved.ai_substate != 0 {
                 self.gameplay_tick
@@ -4314,6 +4577,9 @@ impl MissionLoadSession {
                     .unbreakable_cars
                     .insert(car_actor.identity());
             }
+        }
+        if !self.actor_lists.needs_mission_init() {
+            mission_script_tick::synchronize_actor_lists(self);
         }
     }
 
@@ -4599,6 +4865,7 @@ impl MissionLoadSession {
         self.restore_shattered_glass_frames();
         self.restore_car_entry_transition();
         self.restore_carjacked_drivers();
+        self.gameplay_tick.restored_door_usable.clear();
         self.gameplay_tick.world_decals.clear();
         self.gameplay_tick.ledge_vault = None;
         self.gameplay_tick.grenade_explosions.clear();
@@ -4985,6 +5252,11 @@ impl MissionLoadSession {
             indicators.player_set_lives(hp.max(0) as u32);
         }
         self.sync_combat_targets();
+        if !snapshot.extensions.vm_programs_full.is_empty()
+            || !snapshot.extensions.vm_programs.is_empty()
+        {
+            self.bootstrap_vm_runtimes_for_save_restore();
+        }
         if !snapshot.extensions.vm_programs_full.is_empty() {
             self.restore_vm_program_states_full(&snapshot.extensions.vm_programs_full);
         } else {
@@ -7312,6 +7584,7 @@ impl MissionLoadSession {
                 aim_yaw,
                 active_slot,
                 weapon_slot,
+                active_item_id,
                 base_damage,
                 close_range,
             };
@@ -7356,13 +7629,53 @@ impl MissionLoadSession {
             && self.gameplay_tick.weapons.holstered
             && !self.gameplay_tick.combat.game_over
         {
-            let mut punch_out = self.gameplay_tick.combat.step_unarmed_punch(
+            let collision = &self.collision;
+            let tick = &mut self.gameplay_tick;
+            let target_y_map = &tick.combat_target_y;
+            let pedestrians = &tick.city_tick.pedestrians;
+            let shooters = tick.hostile_ai.shooters();
+            let mut punch_out = tick.combat.step_unarmed_punch_filtered(
                 [player_pos[0], player_pos[2]],
                 aim_yaw,
                 if strike.is_some() {
                     &mut []
                 } else {
-                    &mut self.gameplay_tick.combat_targets
+                    &mut tick.combat_targets
+                },
+                |target| {
+                    let target_y = target_y_map
+                        .get(&target.id)
+                        .copied()
+                        .filter(|v| v.is_finite())
+                        .or_else(|| {
+                            if (PEDESTRIAN_TARGET_ID_BASE..CHAPTER_ENEMY_TARGET_ID_BASE)
+                                .contains(&target.id)
+                            {
+                                let fid = target.id - PEDESTRIAN_TARGET_ID_BASE;
+                                pedestrians
+                                    .iter()
+                                    .find(|p| p.frame.0 == fid)
+                                    .map(|p| p.pos[1])
+                                    .filter(|v| v.is_finite())
+                            } else if (HOSTILE_AI_TARGET_ID_BASE..HOSTILE_AI_TARGET_ID_END)
+                                .contains(&target.id)
+                            {
+                                let sid = target.id - HOSTILE_AI_TARGET_ID_BASE;
+                                shooters
+                                    .iter()
+                                    .find(|s| s.id == sid)
+                                    .map(|s| s.pos[1])
+                                    .filter(|v| v.is_finite())
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some(ty) = target_y {
+                        if (ty - player_pos[1]).abs() > 2.2 {
+                            return false;
+                        }
+                    }
+                    has_static_line_of_sight_in_collision(collision, player_pos, target.pos_xz)
                 },
             );
             punch_swung = punch_out.melee_swung;
@@ -7561,18 +7874,20 @@ impl MissionLoadSession {
             ai.blood_splash_ms.saturating_sub(dt_ms),
             ai.blood_splash_screen_xy,
         );
-        // Snapshot positions of any police officers not currently permitted to open fire
+        // Snapshot shooter IDs of any police officers not currently permitted to open fire
         // (e.g. Tier 2 Arrest officers or officers without a visible 3D model) so tactical
-        // LOS gating keeps them non-lethal until Tier 3 Shootout.
-        let blocked_police_xz: Vec<[f32; 2]> = ai
+        // LOS gating keeps them non-lethal without silencing adjacent non-police hostiles.
+        let blocked_police_ids: BTreeSet<u32> = ai
             .shooters()
             .iter()
             .filter(|s| {
                 pursuit::is_police_officer(s.id)
                     && (!police_may_fire || !pursuit::officer_present(&self.arena, visuals, s.id))
             })
-            .map(|s| [s.pos[0], s.pos[2]])
+            .map(|s| s.id)
             .collect();
+        let pre_strafe_positions: Vec<(u32, [f32; 3])> =
+            ai.shooters().iter().map(|s| (s.id, s.pos)).collect();
         let player_crouching = self.gameplay_tick.crouching;
         let hostile_events = if self.gameplay_tick.combat.game_over {
             self.gameplay_tick.hostile_ai.blood_splash_ms = self
@@ -7583,14 +7898,12 @@ impl MissionLoadSession {
             Vec::new()
         } else {
             let collision = &self.collision;
-            self.gameplay_tick.hostile_ai.step_hostiles_tactical(
+            self.gameplay_tick.hostile_ai.step_hostiles_tactical_by_id(
                 dt_ms,
                 player_pos,
                 player_crouching,
-                |muzzle, target| {
-                    if blocked_police_xz.iter().any(|&xz| {
-                        (muzzle[0] - xz[0]).abs() < 0.05 && (muzzle[2] - xz[1]).abs() < 0.05
-                    }) {
+                |shooter_id, muzzle, target| {
+                    if blocked_police_ids.contains(&shooter_id) {
                         return false;
                     }
                     raycast_static_fraction_in_collision(
@@ -7603,6 +7916,68 @@ impl MissionLoadSession {
                 },
             )
         };
+        // Collision-clamp lateral strafing offsets produced by `step_hostiles_tactical_by_id`
+        // via `resolve_session_npc_move` + steep drop-off check so hostiles never strafe
+        // through walls or walk off rooftops/ledges, flipping strafe direction when blocked.
+        if !pre_strafe_positions.is_empty() {
+            let mut clamped_moves: Vec<(u32, [f32; 3], bool)> = Vec::new();
+            for shooter in self.gameplay_tick.hostile_ai.shooters() {
+                let Some(&(_, old_pos)) = pre_strafe_positions
+                    .iter()
+                    .find(|&&(id, _)| id == shooter.id)
+                else {
+                    continue;
+                };
+                let desired = shooter.pos;
+                let step_xz = (desired[0] - old_pos[0]).hypot(desired[2] - old_pos[2]);
+                if !step_xz.is_finite() || step_xz < 1e-5 {
+                    continue;
+                }
+                let res = self.resolve_session_npc_move(old_pos, desired);
+                let drop_blocked = if self.collision.loaded_level() {
+                    match on_foot::query_ground_hit_y_and_material(
+                        &self.collision,
+                        [res.pos[0], old_pos[1], res.pos[2]],
+                    ) {
+                        Some((_, Some(mat)))
+                            if i32::from(mat) == crate::car_actor_methods::MAT_WATER_DEATH =>
+                        {
+                            true
+                        }
+                        Some((ground_y, _)) => (old_pos[1] - ground_y) > 1.0,
+                        None => true,
+                    }
+                } else {
+                    false
+                };
+                let (final_pos, blocked) = if drop_blocked {
+                    (old_pos, true)
+                } else {
+                    let moved_xz = (res.pos[0] - old_pos[0]).hypot(res.pos[2] - old_pos[2]);
+                    let blocked = res.hit_wall || res.hit_step || moved_xz < step_xz * 0.5;
+                    (res.pos, blocked)
+                };
+                clamped_moves.push((shooter.id, final_pos, blocked));
+            }
+            for (sid, final_pos, blocked) in clamped_moves {
+                if let Some(shooter) = self
+                    .gameplay_tick
+                    .hostile_ai
+                    .shooters_mut()
+                    .iter_mut()
+                    .find(|s| s.id == sid)
+                {
+                    shooter.pos = final_pos;
+                    if blocked {
+                        shooter.tactical_strafe_dir = if shooter.tactical_strafe_dir >= 0.0 {
+                            -1.0
+                        } else {
+                            1.0
+                        };
+                    }
+                }
+            }
+        }
         let mut cover_cars = None;
         let mut player_hit = false;
         for ev in hostile_events {
@@ -7687,9 +8062,10 @@ impl MissionLoadSession {
             self.cancel_lockpick();
         }
 
-        // Contact from an occupied cruiser affects evasion. Witnessed speeding/red-light
-        // tickets use `step_with_witness` with real nearest police cruiser/officer distance;
-        // hit-and-run pedestrian strikes escalate immediately to Tier 2 Arrest.
+        // Contact from an occupied cruiser affects evasion. Witnessed speeding tickets,
+        // hit-and-run escalation, cash-guarded `$20` fine deductions, and officer-only
+        // Tier 2 arrest proximity all route cleanly through `tick_with_witness_and_patrol`
+        // (so unoccupied parked police cruisers never advance arrest bars).
         let killed_officer =
             self.gameplay_tick.police_officer_count() < police_officers_alive_before;
         let nearest_officer_dist_m = self.nearest_police_officer(player_pos);
@@ -7699,46 +8075,36 @@ impl MissionLoadSession {
             .into_iter()
             .chain(patrol_distance_m)
             .chain(ambient_cruiser_dist_m)
-            .reduce(f32::min)
-            .unwrap_or(f32::INFINITY);
+            .reduce(f32::min);
         let effective_police_speed_kmh = if in_car_now {
             speed_kmh
         } else {
             self.game_inline.player_speed().abs() * 3.6
         };
-        let use_witness_step = police_response == pursuit::PoliceResponse::Automatic
-            && !self.gameplay_tick.combat.game_over
-            && !explosion_near
-            && !killed_officer
-            && !rammed_police
-            && (self.gameplay_tick.police.tier() == crate::police_pursuit::PoliceTier::Clear
-                || hit_pedestrian_this_tick);
-        let police_ev = if use_witness_step {
-            self.gameplay_tick.police.step_with_witness(
-                dt_ms,
-                effective_police_speed_kmh,
-                crate::police_pursuit::SPEEDING_THRESHOLD_KMH,
+        let police_input = crate::police_pursuit::PolicePursuitInput {
+            dt_ms,
+            enabled: !self.gameplay_tick.combat.game_over,
+            in_car: in_car_now,
+            speed_kmh: effective_police_speed_kmh,
+            player_pos,
+            fired_weapon: combat_out.shot_fired,
+            explosion_near,
+            rammed_police,
+            killed_officer,
+            nearest_officer_dist_m,
+            cash_usd: self.gameplay_tick.freeride_economy.cash_usd,
+        };
+        let police_ev = if police_response == pursuit::PoliceResponse::Automatic {
+            self.gameplay_tick.police.tick_with_witness_and_patrol(
+                police_input,
+                patrol_distance_m,
                 nearest_witness_dist_m,
-                combat_out.shot_fired,
                 hit_pedestrian_this_tick,
-                false,
             )
         } else {
             police_response.tick(
                 &mut self.gameplay_tick.police,
-                crate::police_pursuit::PolicePursuitInput {
-                    dt_ms,
-                    enabled: !self.gameplay_tick.combat.game_over,
-                    in_car: in_car_now,
-                    speed_kmh: effective_police_speed_kmh,
-                    player_pos,
-                    fired_weapon: combat_out.shot_fired,
-                    explosion_near,
-                    rammed_police,
-                    killed_officer,
-                    nearest_officer_dist_m,
-                    cash_usd: self.gameplay_tick.freeride_economy.cash_usd,
-                },
+                police_input,
                 patrol_distance_m,
             )
         };
@@ -8186,6 +8552,102 @@ impl MissionLoadSession {
         }
 
         Some(())
+    }
+
+    /// Sync every target struck by `shot.pellet_target_hits` (including secondary
+    /// multi-target shotgun pellet hits) back to `hostile_ai`, `campaign_chapter`,
+    /// and pedestrian combat reactions without double-applying primary chapter damage.
+    fn reconcile_gunshot_pellet_targets(
+        &mut self,
+        player_pos: [f32; 3],
+        shot: &destruction::PlayerGunshot,
+        out: &mut crate::combat_gameplay::CombatTickOutput,
+    ) {
+        let primary_chapter_idx = shot.chapter.map(|(idx, _, _)| idx);
+        for &(tid, _, _) in &shot.pellet_target_hits {
+            let new_hp = self
+                .gameplay_tick
+                .combat_targets
+                .iter()
+                .find(|t| t.id == tid)
+                .map(|t| t.health);
+            let Some(new_hp) = new_hp else {
+                continue;
+            };
+            if (HOSTILE_AI_TARGET_ID_BASE..HOSTILE_AI_TARGET_ID_END).contains(&tid) {
+                let shooter_id = tid - HOSTILE_AI_TARGET_ID_BASE;
+                let Some(shooter) = self
+                    .gameplay_tick
+                    .hostile_ai
+                    .shooters()
+                    .iter()
+                    .find(|s| s.id == shooter_id)
+                    .copied()
+                else {
+                    continue;
+                };
+                if new_hp <= 0 {
+                    self.gameplay_tick.hostile_ai.remove_shooter(shooter_id);
+                    if shooter_id == PARNIK_GUARD_HOSTILE_ID
+                        && self.gameplay_tick.mise14_parnik.active
+                        && matches!(
+                            self.gameplay_tick.mise14_parnik.phase,
+                            crate::campaign_missions::ParnikPhase::FindCouncilman
+                                | crate::campaign_missions::ParnikPhase::EliminateCouncilman
+                        )
+                    {
+                        self.gameplay_tick.mise14_parnik.phase =
+                            crate::campaign_missions::ParnikPhase::EscapeToBoat;
+                        self.gameplay_tick.mise14_parnik.distance_to_target_m = dist_xz_finite(
+                            [player_pos[0], player_pos[2]],
+                            self.gameplay_tick.mise14_parnik.boat_xz,
+                        )
+                        .unwrap_or(0.0);
+                        self.gameplay_tick.mise14_parnik.toast = Some((
+                            "Radní zneškodněn! Rychle na záď k Paulieho člunu!".to_string(),
+                            3200,
+                        ));
+                    }
+                } else {
+                    self.gameplay_tick.hostile_ai.update_shooter_pos(
+                        shooter_id,
+                        shooter.pos,
+                        new_hp,
+                    );
+                }
+            } else if (CHAPTER_ENEMY_TARGET_ID_BASE..HOSTILE_AI_TARGET_ID_BASE).contains(&tid)
+                && self.gameplay_tick.campaign_chapter.active
+            {
+                let enemy_idx = (tid - CHAPTER_ENEMY_TARGET_ID_BASE) as usize;
+                if Some(enemy_idx) == primary_chapter_idx {
+                    continue;
+                }
+                if let Some(enemy) = self
+                    .gameplay_tick
+                    .campaign_chapter
+                    .enemies
+                    .get_mut(enemy_idx)
+                {
+                    if enemy.alive {
+                        enemy.hp = (new_hp.max(0)) as f32;
+                        if new_hp <= 0 {
+                            enemy.alive = false;
+                        }
+                    }
+                }
+            } else if (PEDESTRIAN_TARGET_ID_BASE..CHAPTER_ENEMY_TARGET_ID_BASE).contains(&tid)
+                && out.hit_target_id != Some(tid)
+            {
+                let mut city_state = std::mem::take(&mut self.gameplay_tick.city_tick);
+                city_tick::trigger_pedestrian_combat_reaction(
+                    self,
+                    &mut city_state,
+                    tid - PEDESTRIAN_TARGET_ID_BASE,
+                    new_hp <= 0,
+                );
+                self.gameplay_tick.city_tick = city_state;
+            }
+        }
     }
 
     /// Reconcile a player weapon/melee/punch hit against `campaign_chapter`
@@ -10133,9 +10595,16 @@ impl MissionLoadSession {
                     let Ok(door) = world.door(actor) else {
                         continue;
                     };
-                    if (door.flags & DOORF_NO_USE) != 0
-                        || (door.flags & DOORF_IN_GAMEINIT != 0 && !door.using_listed)
-                    {
+                    let usable = self
+                        .gameplay_tick
+                        .restored_door_usable
+                        .get(&actor.identity())
+                        .copied()
+                        .unwrap_or(
+                            (door.flags & DOORF_NO_USE) == 0
+                                && (door.flags & DOORF_IN_GAMEINIT == 0 || door.using_listed),
+                        );
+                    if !usable {
                         continue;
                     }
                     let Some(frame) = self.resolve_live_actor_frame(actor) else {
@@ -10507,6 +10976,7 @@ impl MissionLoadSession {
             .unwrap_or_else(|_| direction_from_yaw(self.gameplay_tick.player_yaw));
         self.gameplay_tick.in_tram = Some(tram_actor);
         self.gameplay_tick.in_tram_frame = Some(tram_frame);
+        self.gameplay_tick.ledge_vault = None;
         self.gameplay_tick.crouching = false;
         self.gameplay_tick.airborne = false;
         self.gameplay_tick.vertical_vel_mps = 0.0;
@@ -12415,6 +12885,35 @@ impl MissionLoadSession {
         }
         let mut speed = flush_pc24(coll.adjusted_speed_mps);
         self.gameplay_tick.vehicle_drive.speed_mps = speed;
+
+        // Damp lateral drift velocity against the outward obstacle normal on wall/curb/car
+        // collisions so a sliding vehicle does not keep grinding sideways into cover.
+        if coll.hit_wall || coll.hit_curb || coll.hit_traffic {
+            let lat = self.gameplay_tick.vehicle_drive.lateral_slip_mps;
+            if lat.is_finite() && lat.abs() > 1e-5 {
+                let right_x = fwd_z;
+                let right_z = -fwd_x;
+                let damped_lat = if let Some(n) = coll.impact_normal_xz {
+                    let n_len = n[0].hypot(n[1]);
+                    if n_len.is_finite() && n_len > 1e-4 {
+                        let nx = n[0] / n_len;
+                        let nz = n[1] / n_len;
+                        let r_dot_n = (right_x * nx + right_z * nz).clamp(-1.0, 1.0);
+                        if lat * r_dot_n < 0.0 {
+                            let keep = (1.0 - r_dot_n * r_dot_n).clamp(0.0, 1.0);
+                            lat * keep * 0.75
+                        } else {
+                            lat * 0.75
+                        }
+                    } else {
+                        lat * 0.35
+                    }
+                } else {
+                    lat * 0.35
+                };
+                self.gameplay_tick.vehicle_drive.lateral_slip_mps = flush_pc24(damped_lat);
+            }
+        }
 
         // Resolve against live dynamic `C_railway` tram wagons & raised `C_bridge` leaves/barriers.
         let dynamic_obstacles = self.collect_dynamic_obstacle_obbs();
@@ -14900,14 +15399,22 @@ impl MissionLoadSession {
             .iter()
             .any(|d| d.frame == driver_frame)
         {
+            let orig_parent = self
+                .arena
+                .links(driver_frame)
+                .ok()
+                .and_then(|links| links.parent);
             let orig_local_pos = self
                 .arena
                 .frame_local_position(driver_frame)
                 .unwrap_or([0.0; 3]);
-            let orig_local_dir = self
+            let orig_local_rot = self
                 .arena
-                .frame_world_direction(driver_frame)
-                .unwrap_or([0.0, 0.0, 1.0]);
+                .graph
+                .frame_rotation(driver_frame)
+                .unwrap_or(SQuat {
+                    wxyz: [1.0, 0.0, 0.0, 0.0],
+                });
             city_tick::save_frame_state_once(
                 &self.arena,
                 &mut self.gameplay_tick.city_tick.saved_frames,
@@ -14931,9 +15438,11 @@ impl MissionLoadSession {
             self.gameplay_tick
                 .carjacked_drivers
                 .push(CarjackedDriverState {
+                    pool_index,
                     frame: driver_frame,
+                    orig_parent,
                     orig_local_pos,
-                    orig_local_dir,
+                    orig_local_rot,
                     pos: eject_pos,
                     flee_dir: [left[0], left[2]],
                     panic_remaining_ms: crate::session_city_tick::PED_PANIC_DURATION_MS,
@@ -14998,15 +15507,32 @@ impl MissionLoadSession {
 
     fn restore_carjacked_drivers(&mut self) {
         for driver in self.gameplay_tick.carjacked_drivers.drain(..) {
+            if let Some(elem) = self
+                .traffic_car_statics
+                .v_elems_external
+                .get_mut(driver.pool_index)
+            {
+                elem.driver_out = false;
+            }
             if self.arena.frame(driver.frame).is_ok() {
+                let restore_parent = driver
+                    .orig_parent
+                    .filter(|&parent| self.arena.frame(parent).is_ok());
+                let current_parent = self
+                    .arena
+                    .links(driver.frame)
+                    .ok()
+                    .and_then(|links| links.parent);
+                if current_parent != restore_parent {
+                    let _ = self.arena.link_frame(driver.frame, restore_parent, 0);
+                }
                 let _ = self
                     .arena
                     .set_frame_position(driver.frame, driver.orig_local_pos);
-                let _ = self.arena.set_frame_direction(
-                    driver.frame,
-                    sanitize_direction(driver.orig_local_dir),
-                    0.0,
-                );
+                let _ = self
+                    .arena
+                    .graph
+                    .assign_rotation(driver.frame, driver.orig_local_rot);
                 let _ = self.arena.update_frame(driver.frame);
             }
         }
@@ -15083,7 +15609,7 @@ impl MissionLoadSession {
     pub(super) fn collect_dynamic_obstacle_obbs(
         &mut self,
     ) -> Vec<super::collision_response::DynamicObstacleObb> {
-        let mut tram_entries: Vec<(FrameKey, u32)> = Vec::new();
+        let mut tram_entries: Vec<(FrameKey, u32, f32)> = Vec::new();
         let mut bridge_entries: Vec<(FrameKey, u32)> = Vec::new();
         if let Some(loader) = self.loader.as_ref() {
             let world = &loader.content.actors.world;
@@ -15099,11 +15625,13 @@ impl MissionLoadSession {
                     match st.vtable {
                         ActorVtable::Railway => {
                             let mut frames = Vec::new();
+                            let mut drive_speed = 0.0_f32;
                             if let Some(f) = self.resolve_live_actor_frame(actor) {
                                 frames.push(f);
                             }
                             if let Ok(rail) = world.railway(actor) {
                                 if let Some(rt) = rail.runtime() {
+                                    drive_speed = finite_or_zero(rt.drive_speed);
                                     for wf in rt.wagon_frames.iter().flatten() {
                                         if !frames.contains(wf) {
                                             frames.push(*wf);
@@ -15112,8 +15640,11 @@ impl MissionLoadSession {
                                 }
                             }
                             for (w_idx, frame) in frames.into_iter().enumerate() {
-                                tram_entries
-                                    .push((frame, actor.identity().wrapping_add(w_idx as u32)));
+                                tram_entries.push((
+                                    frame,
+                                    actor.identity().wrapping_add(w_idx as u32),
+                                    drive_speed,
+                                ));
                             }
                         }
                         ActorVtable::Bridge => {
@@ -15151,7 +15682,7 @@ impl MissionLoadSession {
             }
         }
         let mut out = Vec::with_capacity(tram_entries.len() + bridge_entries.len());
-        for (frame, id) in tram_entries {
+        for (frame, id, drive_speed) in tram_entries {
             if !self.arena.graph.frame_is_on(frame).unwrap_or(false) {
                 continue;
             }
@@ -15163,6 +15694,8 @@ impl MissionLoadSession {
                 .frame_world_direction(frame)
                 .unwrap_or([0.0, 0.0, 1.0]);
             if pos.iter().all(|v| v.is_finite()) {
+                let horiz = sanitize_direction([dir[0], 0.0, dir[2]]);
+                let spd = finite_or_zero(drive_speed);
                 out.push(super::collision_response::DynamicObstacleObb {
                     center: [
                         flush_pc24(pos[0]),
@@ -15171,6 +15704,7 @@ impl MissionLoadSession {
                     ],
                     half_extents: [1.35, 1.5, 5.2],
                     yaw: yaw_from_direction(dir),
+                    vel_xz: [flush_pc24(horiz[0] * spd), flush_pc24(horiz[2] * spd)],
                     mass_kg: 32_000.0,
                     movable: false,
                     id,
@@ -15194,6 +15728,7 @@ impl MissionLoadSession {
                     ],
                     half_extents: [5.5, 2.0, 2.2],
                     yaw: yaw_from_direction(dir),
+                    vel_xz: [0.0, 0.0],
                     mass_kg: 100_000.0,
                     movable: false,
                     id,
@@ -23654,6 +24189,13 @@ pub(super) mod tests {
     }
 
     fn build_m61c_klz_collision(raw_tris: &[M61cKlzTri]) -> crate::game_collision::GameCollision {
+        build_m61c_klz_collision_with_dynamic(raw_tris, false)
+    }
+
+    fn build_m61c_klz_collision_with_dynamic(
+        raw_tris: &[M61cKlzTri],
+        dynamic: bool,
+    ) -> crate::game_collision::GameCollision {
         use crate::game_collision::{
             CollisionLevelScene, LoadCollisionOutcome, LodVertexBuffer, KLZ_LEVEL_VERTICES,
             KLZ_MAGIC,
@@ -23777,7 +24319,7 @@ pub(super) mod tests {
         let mut collision = crate::game_collision::GameCollision::default();
         let mut scene = StaticKlzScene { bytes: file };
         assert_eq!(
-            collision.load_collision("m61c_test.klz", false, &mut scene),
+            collision.load_collision("m61c_test.klz", dynamic, &mut scene),
             Ok(LoadCollisionOutcome::Installed)
         );
         collision
@@ -24473,5 +25015,1061 @@ pub(super) mod tests {
             session.owned_counts().unwrap(),
             MissionOwnedCounts::default()
         );
+    }
+
+    #[test]
+    fn reviewer_b_tunnel_safe_water_drowning_and_strict_ledge_vault_clearing() {
+        use crate::car_actor_methods::MAT_WATER_DEATH;
+
+        // 1. Dry tunnel beneath water_y = 0.0 (floor at y = -6.0, roof at y = -2.0): NEVER drowns!
+        let mut tunnel_tris = Vec::new();
+        tunnel_tris.extend(m61c_quad(
+            [-10.0, -6.0, -10.0],
+            [-10.0, -6.0, 10.0],
+            [10.0, -6.0, 10.0],
+            [10.0, -6.0, -10.0],
+            [0.0, 1.0, 0.0],
+            0,
+        ));
+        tunnel_tris.extend(m61c_quad(
+            [-10.0, -2.0, -10.0],
+            [10.0, -2.0, -10.0],
+            [10.0, -2.0, 10.0],
+            [-10.0, -2.0, 10.0],
+            [0.0, -1.0, 0.0],
+            0,
+        ));
+        let tunnel_coll = build_m61c_klz_collision(&tunnel_tris);
+        assert!(
+            !on_foot::check_water_drowning(&tunnel_coll, [0.0, -6.0, 0.0], Some(0.0), false),
+            "dry sub-water tunnel on foot must NOT drown"
+        );
+        assert!(
+            !on_foot::check_water_drowning(&tunnel_coll, [0.0, -6.0, 0.0], Some(0.0), true),
+            "dry sub-water tunnel in car must NOT drown"
+        );
+
+        // 2. Open-sky dry walkable road below water_y = 0.0 (floor at y = -3.0, NO roof): NEVER drowns!
+        let dry_road_tris = m61c_quad(
+            [-10.0, -3.0, -10.0],
+            [-10.0, -3.0, 10.0],
+            [10.0, -3.0, 10.0],
+            [10.0, -3.0, -10.0],
+            [0.0, 1.0, 0.0],
+            0,
+        );
+        let dry_road_coll = build_m61c_klz_collision(&dry_road_tris);
+        assert!(
+            !on_foot::check_water_drowning(&dry_road_coll, [0.0, -3.0, 0.0], Some(0.0), false),
+            "dry walkable ground within 1.5m beneath feet must suppress global water-plane fallback"
+        );
+
+        // 3. Dry road/ceiling > 14m above feet (outside is_camera_under_roof) between pos[1] and water_y:
+        //    player at y = -20.0, dry road deck at y = -2.0, water_y = 0.0 -> must NOT drown!
+        let high_deck_tris = m61c_quad(
+            [-10.0, -2.0, -10.0],
+            [10.0, -2.0, -10.0],
+            [10.0, -2.0, 10.0],
+            [-10.0, -2.0, 10.0],
+            [0.0, -1.0, 0.0],
+            0,
+        );
+        let high_deck_coll = build_m61c_klz_collision(&high_deck_tris);
+        assert!(
+            !on_foot::check_water_drowning(&high_deck_coll, [0.0, -20.0, 0.0], Some(0.0), false),
+            "dry overhead road/ceiling between pos[1] and water_y must suppress water-plane fallback"
+        );
+
+        // 4. MAT_WATER_DEATH (31) beneath feet ALWAYS drowns immediately even under a bridge roof!
+        let water_props = (MAT_WATER_DEATH as u32) << 24;
+        let mut under_bridge_water = Vec::new();
+        under_bridge_water.extend(m61c_quad(
+            [-10.0, -6.0, -10.0],
+            [-10.0, -6.0, 10.0],
+            [10.0, -6.0, 10.0],
+            [10.0, -6.0, -10.0],
+            [0.0, 1.0, 0.0],
+            water_props,
+        ));
+        under_bridge_water.extend(m61c_quad(
+            [-10.0, -2.0, -10.0],
+            [10.0, -2.0, -10.0],
+            [10.0, -2.0, 10.0],
+            [-10.0, -2.0, 10.0],
+            [0.0, -1.0, 0.0],
+            0,
+        ));
+        let under_bridge_coll = build_m61c_klz_collision(&under_bridge_water);
+        assert!(
+            on_foot::check_water_drowning(&under_bridge_coll, [0.0, -5.95, 0.0], Some(0.0), false),
+            "MAT_WATER_DEATH must always drown immediately even under an overhead bridge/roof"
+        );
+
+        // 5. Strict detect_ledge_vault_target rejects open elevated landing with NO waist-height face!
+        let mut open_shelf_tris = Vec::new();
+        open_shelf_tris.extend(m61c_quad(
+            [-20.0, 0.0, -20.0],
+            [-20.0, 0.0, 20.0],
+            [20.0, 0.0, 20.0],
+            [20.0, 0.0, -20.0],
+            [0.0, 1.0, 0.0],
+            0,
+        ));
+        // Floating/open upper landing at y=0.80, z in [0.55, 2.2] with NO waist-height obstacle face!
+        open_shelf_tris.extend(m61c_quad(
+            [-2.0, 0.80, 0.55],
+            [-2.0, 0.80, 2.20],
+            [2.0, 0.80, 2.20],
+            [2.0, 0.80, 0.55],
+            [0.0, 1.0, 0.0],
+            0,
+        ));
+        let open_shelf_coll = build_m61c_klz_collision(&open_shelf_tris);
+        assert!(
+            on_foot::detect_ledge_vault_target(&open_shelf_coll, [0.0, 0.0, 0.0], 0.0).is_none(),
+            "detect_ledge_vault_target must require a waist-height static obstacle hit"
+        );
+
+        // 6. ledge_vault clears cleanly on apply_saved_player_pose and on tram boarding!
+        let fixture = TestFixture::new("reviewer-b-ledge-clear");
+        let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+        let (player, player_frame) =
+            spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let (tram, tram_frame) =
+            spawn_dummy_actor(&mut session, scene, 8, [0.0, 0.0, 1.5], [0.0, 0.0, 1.0]);
+        session.game_inline.set_player(Some(player));
+
+        session.gameplay_tick.ledge_vault = Some(on_foot::LedgeVaultState::new(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.8, 1.0],
+        ));
+        assert!(session.apply_saved_player_pose([1.0, 0.0, 2.0], 0.0));
+        assert!(
+            session.gameplay_tick_state().ledge_vault.is_none(),
+            "apply_saved_player_pose must clear active ledge_vault"
+        );
+
+        session.gameplay_tick.ledge_vault = Some(on_foot::LedgeVaultState::new(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.8, 1.0],
+        ));
+        assert!(session
+            .board_tram(Some(player), tram, tram_frame, player_frame)
+            .unwrap());
+        assert!(
+            session.gameplay_tick_state().ledge_vault.is_none(),
+            "board_tram must clear active ledge_vault"
+        );
+
+        session.release_gameplay_tick_host().unwrap();
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn reviewer_b_commit_pending_shot_3d_hitzone_and_shotgun_pellets() {
+        use crate::combat_gameplay::{HostileCombatant, GAMEITEM_COLT_1911, GAMEITEM_PUMP_SHOTGUN};
+
+        // --- Subtest A: Live dynamic_grid() pending headshot (1.8x) vs legshot (0.7x) ---
+        {
+            let fixture = TestFixture::new("reviewer-b-pending-hitzone");
+            let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+            let (player, _pf) =
+                spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+            session.game_inline.set_player(Some(player));
+
+            let floor = m61c_quad(
+                [-25.0, 0.0, -25.0],
+                [-25.0, 0.0, 25.0],
+                [25.0, 0.0, 25.0],
+                [25.0, 0.0, -25.0],
+                [0.0, 1.0, 0.0],
+                0,
+            );
+            session.collision = build_m61c_klz_collision_with_dynamic(&floor, true);
+            assert!(
+                session.collision.dynamic_grid().is_some(),
+                "test requires active dynamic_grid() to exercise PendingTrace -> commit_pending_shot"
+            );
+
+            // Register two targets: one at z = 6.0 (we'll headshot it), then a second we'll legshot.
+            session
+                .gameplay_tick
+                .hostile_ai
+                .register_shooter(HostileCombatant::new(501, [0.0, 0.0, 6.0], 100));
+            // Align camera_pitch to strike head (~1.62 m high from eye at 1.35 m -> dy = +0.27 over 6 m).
+            session.gameplay_tick.camera_pitch = -(0.27_f32 / 6.0_f32).atan();
+            session.gameplay_tick.weapons.holstered = false;
+            session.gameplay_tick.weapons.active_slot = 0;
+            session.gameplay_tick.weapons.slot_item_ids[0] = GAMEITEM_COLT_1911;
+
+            session
+                .tick_gameplay(
+                    16,
+                    &GameplayInputState {
+                        fire_weapon: true,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+
+            let head_hp = session
+                .gameplay_tick
+                .hostile_ai
+                .shooters()
+                .iter()
+                .find(|s| s.id == 501)
+                .expect("headshot target survives with 40 HP")
+                .health;
+            assert_eq!(
+                head_hp, 40,
+                "live commit_pending_shot headshot (Colt 40 * 1.5 = 60) must leave 40 HP, got {head_hp}"
+            );
+
+            // Reset target to 100 HP and pitch downward to hit legs (~0.35 m high -> dy = -1.0 over 6 m).
+            session.gameplay_tick.hostile_ai.shooters_mut()[0].health = 100;
+            session.gameplay_tick.combat.fire_cooldown_ms = 0;
+            session.gameplay_tick.camera_pitch = (1.0_f32 / 6.0_f32).atan();
+
+            session
+                .tick_gameplay(
+                    16,
+                    &GameplayInputState {
+                        fire_weapon: true,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+
+            let leg_hp = session
+                .gameplay_tick
+                .hostile_ai
+                .shooters()
+                .iter()
+                .find(|s| s.id == 501)
+                .expect("legshot target survives with 80 HP")
+                .health;
+            assert_eq!(
+                leg_hp, 80,
+                "live commit_pending_shot legshot (Colt 40 * 0.5 = 20) must leave 80 HP, got {leg_hp}"
+            );
+
+            session.release_gameplay_tick_host().unwrap();
+            session.discard_terminal().unwrap();
+            assert_eq!(
+                session.owned_counts().unwrap(),
+                MissionOwnedCounts::default()
+            );
+        }
+
+        // --- Subtest B: Live dynamic_grid() shotgun multi-target spread hits + occluded pellet pruning ---
+        {
+            let fixture = TestFixture::new("reviewer-b-pending-shotgun");
+            let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+            let (player, _pf) =
+                spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+            session.game_inline.set_player(Some(player));
+
+            let mut tris = Vec::new();
+            tris.extend(m61c_quad(
+                [-25.0, 0.0, -25.0],
+                [-25.0, 0.0, 25.0],
+                [25.0, 0.0, 25.0],
+                [25.0, 0.0, -25.0],
+                [0.0, 1.0, 0.0],
+                0,
+            ));
+            // Solid pillar/wall on the right side (x in [0.9, 3.0], z = 5.0) occluding target 603 behind it.
+            tris.extend(m61c_quad(
+                [0.9, 0.0, 5.0],
+                [0.9, 3.0, 5.0],
+                [3.0, 3.0, 5.0],
+                [3.0, 0.0, 5.0],
+                [0.0, 0.0, -1.0],
+                0,
+            ));
+            session.collision = build_m61c_klz_collision_with_dynamic(&tris, true);
+            assert!(session.collision.dynamic_grid().is_some());
+
+            // Target 601 (left-center) and 602 (center-left) unobstructed; 603 behind wall at x = 1.4, z = 7.0.
+            session
+                .gameplay_tick
+                .hostile_ai
+                .register_shooter(HostileCombatant::new(601, [-0.55, 0.0, 8.0], 100));
+            session
+                .gameplay_tick
+                .hostile_ai
+                .register_shooter(HostileCombatant::new(602, [0.55, 0.0, 8.0], 100));
+            session
+                .gameplay_tick
+                .hostile_ai
+                .register_shooter(HostileCombatant::new(603, [1.4, 0.0, 7.0], 100));
+            session.gameplay_tick.weapons.holstered = false;
+            session.gameplay_tick.weapons.active_slot = 2;
+            session.gameplay_tick.weapons.slot_item_ids[2] = GAMEITEM_PUMP_SHOTGUN;
+            session.gameplay_tick.weapons.slots[2].loaded = 8;
+            session.gameplay_tick.camera_pitch = 0.0;
+
+            session
+                .tick_gameplay(
+                    16,
+                    &GameplayInputState {
+                        fire_weapon: true,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+
+            let hp_601 = session
+                .gameplay_tick
+                .hostile_ai
+                .shooters()
+                .iter()
+                .find(|s| s.id == 601)
+                .map_or(0, |s| s.health);
+            let hp_602 = session
+                .gameplay_tick
+                .hostile_ai
+                .shooters()
+                .iter()
+                .find(|s| s.id == 602)
+                .map_or(0, |s| s.health);
+            let hp_603 = session
+                .gameplay_tick
+                .hostile_ai
+                .shooters()
+                .iter()
+                .find(|s| s.id == 603)
+                .map_or(0, |s| s.health);
+            assert!(
+                hp_601 < 100 && hp_602 < 100,
+                "live commit_pending_shot shotgun blast must damage BOTH visible adjacent targets: hp_601={hp_601}, hp_602={hp_602}"
+            );
+            assert_eq!(
+                hp_603, 100,
+                "occluded target behind static wall must be pruned from pending shotgun pellets"
+            );
+
+            session.release_gameplay_tick_host().unwrap();
+            session.discard_terminal().unwrap();
+            assert_eq!(
+                session.owned_counts().unwrap(),
+                MissionOwnedCounts::default()
+            );
+        }
+    }
+
+    #[test]
+    fn reviewer_b_collision_clamped_hostile_strafing_and_id_police_suppression() {
+        use crate::combat_gameplay::HostileCombatant;
+        use crate::police_pursuit::POLICE_HOSTILE_ID_BASE;
+
+        // --- Subtest A: Wall beside strafing hostile clamps move & flips tactical_strafe_dir ---
+        {
+            let fixture = TestFixture::new("reviewer-b-strafe-wall");
+            let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+            let (player, _pf) =
+                spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+            session.game_inline.set_player(Some(player));
+
+            let mut tris = Vec::new();
+            tris.extend(m61c_quad(
+                [-20.0, 0.0, -20.0],
+                [-20.0, 0.0, 20.0],
+                [20.0, 0.0, 20.0],
+                [20.0, 0.0, -20.0],
+                [0.0, 1.0, 0.0],
+                0,
+            ));
+            // Solid wall along x = 1.0 facing -X (blocks strafing toward +X).
+            tris.extend(m61c_quad(
+                [1.0, 0.0, -10.0],
+                [1.0, 3.0, -10.0],
+                [1.0, 3.0, 20.0],
+                [1.0, 0.0, 20.0],
+                [-1.0, 0.0, 0.0],
+                0,
+            ));
+            session.collision = build_m61c_klz_collision(&tris);
+
+            // Shooter at z = 10.0 facing player at z = 0.0: to_player = (0, -1), right = (to_z, -to_x) = (-1, 0).
+            // So strafe_sign = -1.0 moves toward +X (right into the x = 1.0 wall!).
+            let mut shooter = HostileCombatant::new(71, [0.50, 0.0, 10.0], 100);
+            shooter.tactical_strafe_dir = -1.0;
+            shooter.fire_timer_ms = 5_000;
+            session.gameplay_tick.hostile_ai.register_shooter(shooter);
+
+            session
+                .tick_gameplay(100, &GameplayInputState::default())
+                .unwrap();
+
+            let s = &session.gameplay_tick.hostile_ai.shooters()[0];
+            assert!(
+                s.pos[0] < 0.95,
+                "strafing hostile must never clip through x = 1.0 wall: pos={:?}",
+                s.pos
+            );
+            assert!(
+                s.tactical_strafe_dir > 0.0,
+                "wall-blocked strafing hostile must flip tactical_strafe_dir: dir={}",
+                s.tactical_strafe_dir
+            );
+
+            session.release_gameplay_tick_host().unwrap();
+            session.discard_terminal().unwrap();
+            assert_eq!(
+                session.owned_counts().unwrap(),
+                MissionOwnedCounts::default()
+            );
+        }
+
+        // --- Subtest B: Steep drop-off beside elevated ledge clamps move & flips strafe_dir ---
+        {
+            let fixture = TestFixture::new("reviewer-b-strafe-dropoff");
+            let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+            let (player, _pf) =
+                spawn_dummy_actor(&mut session, scene, 2, [0.0, 5.0, 0.0], [0.0, 0.0, 1.0]);
+            session.game_inline.set_player(Some(player));
+
+            // Elevated narrow rooftop ledge at y = 5.0 spanning x in [-5.0, 0.60]; sheer drop beyond x > 0.60!
+            let ledge = m61c_quad(
+                [-5.0, 5.0, -5.0],
+                [-5.0, 5.0, 15.0],
+                [0.60, 5.0, 15.0],
+                [0.60, 5.0, -5.0],
+                [0.0, 1.0, 0.0],
+                0,
+            );
+            session.collision = build_m61c_klz_collision(&ledge);
+
+            // Shooter at x = 0.52, y = 5.0 strafing +X (strafe_sign = -1.0) past x = 0.60 edge.
+            let mut shooter = HostileCombatant::new(72, [0.52, 5.0, 10.0], 100);
+            shooter.tactical_strafe_dir = -1.0;
+            shooter.fire_timer_ms = 5_000;
+            session.gameplay_tick.hostile_ai.register_shooter(shooter);
+
+            session
+                .tick_gameplay(100, &GameplayInputState::default())
+                .unwrap();
+
+            let s = &session.gameplay_tick.hostile_ai.shooters()[0];
+            assert!(
+                s.pos[0] <= 0.60 && (s.pos[1] - 5.0).abs() < 0.1,
+                "strafing hostile must not step off steep drop-off edge: pos={:?}",
+                s.pos
+            );
+            assert!(
+                s.tactical_strafe_dir > 0.0,
+                "drop-off-blocked strafing hostile must flip tactical_strafe_dir: dir={}",
+                s.tactical_strafe_dir
+            );
+
+            session.release_gameplay_tick_host().unwrap();
+            session.discard_terminal().unwrap();
+            assert_eq!(
+                session.owned_counts().unwrap(),
+                MissionOwnedCounts::default()
+            );
+        }
+
+        // --- Subtest C: Tier 2 police ID suppression must NOT silence adjacent non-police hostile ---
+        {
+            let fixture = TestFixture::new("reviewer-b-id-police-suppress");
+            let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+            let (player, _pf) =
+                spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+            session.game_inline.set_player(Some(player));
+
+            // Police officer in Tier 2 (non-lethal) standing within 1 cm of gangster id 77!
+            session
+                .gameplay_tick
+                .police
+                .restore_from_save(crate::police_pursuit::PoliceTier::Arrest.as_u8(), 0.5);
+            let mut cop = HostileCombatant::new(POLICE_HOSTILE_ID_BASE, [0.0, 0.0, 10.0], 85);
+            cop.fire_timer_ms = 1;
+            let mut gangster = HostileCombatant::new(77, [0.01, 0.0, 10.01], 80);
+            gangster.fire_timer_ms = 1;
+            session.gameplay_tick.hostile_ai.register_shooter(cop);
+            session.gameplay_tick.hostile_ai.register_shooter(gangster);
+
+            session
+                .tick_gameplay(100, &GameplayInputState::default())
+                .unwrap();
+
+            let cop_shots = session
+                .gameplay_tick
+                .hostile_ai
+                .shooters()
+                .iter()
+                .find(|s| s.id == POLICE_HOSTILE_ID_BASE)
+                .unwrap()
+                .shots_fired;
+            let gangster_shots = session
+                .gameplay_tick
+                .hostile_ai
+                .shooters()
+                .iter()
+                .find(|s| s.id == 77)
+                .unwrap()
+                .shots_fired;
+            assert_eq!(cop_shots, 0, "Tier 2 police officer must stay non-lethal");
+            assert_eq!(
+                gangster_shots, 1,
+                "adjacent non-police hostile within 5 cm of Tier 2 officer must still fire"
+            );
+
+            session.release_gameplay_tick_host().unwrap();
+            session.discard_terminal().unwrap();
+            assert_eq!(
+                session.owned_counts().unwrap(),
+                MissionOwnedCounts::default()
+            );
+        }
+    }
+
+    #[test]
+    fn reviewer_b_fresh_vm_bootstrap_world_restore_carjack_slip_and_ped_punch() {
+        use crate::binary_savegame::{
+            BinaryDoorState, BinaryEntityActorState, BinaryVmProgramFullState,
+            BinaryWorldActorState,
+        };
+        use crate::indicators::{IndicatorsState, TimerClock};
+        use crate::native_precision::Pc24PrecisionState;
+
+        fn chunk(kind: u16, payload: &[u8]) -> Vec<u8> {
+            [
+                kind.to_le_bytes().as_slice(),
+                &u32::try_from(payload.len() + 6).unwrap().to_le_bytes(),
+                payload,
+            ]
+            .concat()
+        }
+        fn object_chunk(kind: u32, name: &[u8], fields: &[u8]) -> Vec<u8> {
+            let mut zname = name.to_vec();
+            zname.push(0);
+            chunk(
+                0x4010,
+                &[
+                    chunk(0x4011, &kind.to_le_bytes()),
+                    chunk(0x10, &zname),
+                    fields.to_vec(),
+                ]
+                .concat(),
+            )
+        }
+        fn program_record(name: &[u8], source: &[u8]) -> Vec<u8> {
+            chunk(
+                0xae51,
+                &[
+                    vec![0u8],
+                    (name.len() as u32).to_le_bytes().to_vec(),
+                    name.to_vec(),
+                    (source.len() as u32).to_le_bytes().to_vec(),
+                    source.to_vec(),
+                ]
+                .concat(),
+            )
+        }
+        fn actor_record(name: &[u8], kind: u32, data: &[u8]) -> Vec<u8> {
+            let mut zname = name.to_vec();
+            zname.push(0);
+            chunk(
+                0xae21,
+                &[
+                    chunk(0xae23, &zname),
+                    chunk(0xae22, &kind.to_le_bytes()),
+                    chunk(0xae24, data),
+                ]
+                .concat(),
+            )
+        }
+
+        // --- Subtest A: Fresh session (NEVER ticked!) restores VMS2 + skips GameInitStart + WRL1 ---
+        {
+            let fixture = TestFixture::new("reviewer-b-fresh-vm-restore");
+            fixture.write("tables/version.txt", b"en");
+            let mut language = vec![0; 56 + 256 * 2];
+            language[..4].copy_from_slice(b"Lang");
+            language[4..6].copy_from_slice(b"en");
+            fixture.write("tables/lang_en.def", &language);
+            fixture.write("missions/mise01/scene.4ds", &four_ds(&[]));
+
+            let mut body = Vec::new();
+            // Global GameInitStart program: if Tick 1 wrongly re-ran it, it would add objective 999999!
+            body.extend(chunk(
+                0xae50,
+                &program_record(
+                    b"GameInitStart",
+                    b"commandblock 1\nmission_objectives 999999\ncommandblock 0\nend",
+                ),
+            ));
+            body.extend(chunk(0x4000, &object_chunk(9, b"ent_fresh", &[])));
+            let ent_prog = program_record(
+                b"ent_fresh_prog",
+                b"commandblock 1\ndim_flt 2\nlet flt[0] = 1.0\nwait 999999\ncommandblock 0",
+            );
+            let ent_data = [
+                vec![6u8],
+                1u32.to_le_bytes().to_vec(),
+                0u32.to_le_bytes().to_vec(),
+                vec![0u8; 64],
+                vec![0u8],
+                ent_prog[6..].to_vec(),
+            ]
+            .concat();
+            body.extend(chunk(0xae20, &actor_record(b"ent_fresh", 27, &ent_data)));
+            let scene2_bytes = chunk(0x4c53, &[chunk(1, &[5, 0, 1, 0]), body].concat());
+            fixture.write("missions/mise01/scene2.bin", &scene2_bytes);
+
+            let installation = lhr_assets::Installation::open(&fixture.0).unwrap();
+            let mut session =
+                MissionLoadSession::new(installation, Pc24PrecisionState::new(false)).unwrap();
+            session
+                .install_indicators(IndicatorsState::constructed(TimerClock {
+                    hour: 9,
+                    minute: 0,
+                    second: 0,
+                }))
+                .unwrap();
+            session.select_loading_menu_startup_language().unwrap();
+            session.create_loading_indicator_assets().unwrap();
+            let mut screen = InspectionScreen {
+                size: [800, 600],
+                viewport: [0, 0, 800, 600],
+            };
+            assert_eq!(
+                session.open_source_in_order(
+                    &mut OpenAttempt::default(),
+                    "mise01",
+                    false,
+                    &[b"Models"],
+                    GameCameraProjection {
+                        global_mode: 0,
+                        screen_flag_46f4: false,
+                    },
+                    &mut screen,
+                    &mut DummyDevice,
+                ),
+                Ok(OpenResult::Opened)
+            );
+            let scene = session.scene().unwrap().unwrap();
+            let cam = session
+                .driver
+                .create_camera_frame(&mut session.arena, &session.resources, scene, &mut screen)
+                .unwrap();
+            session
+                .arena
+                .scene_set_active_camera(scene, Some(cam))
+                .unwrap();
+            session.arena.release(cam.frame()).unwrap();
+            let (player, _) =
+                spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+            let (car_actor, car_frame) = spawn_named_dummy_actor(
+                &mut session,
+                scene,
+                4,
+                b"fresh_car",
+                [4.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+            );
+            let (door_actor, _door_frame) = spawn_named_dummy_actor(
+                &mut session,
+                scene,
+                6,
+                b"fresh_door",
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0],
+            );
+            session.game_inline.set_player(Some(player));
+            session.enable_mise01_mission("MISE01", [0.0, 0.0, 0.0], 0.0);
+
+            // Confirm fresh state: NO tick has run, bootstrapped=false, game_init_programs.initialized=false!
+            assert!(!session.gameplay_tick.mission_scripts.bootstrapped);
+            assert!(!session.game_init_programs.initialized);
+
+            let mut snap = session.capture_binary_save_snapshot("MISE01", &[]);
+            snap.extensions
+                .vm_programs_full
+                .push(BinaryVmProgramFullState {
+                    kind: 0,
+                    owner_id: 0,
+                    owner_name: "ent_fresh".to_string(),
+                    pc: 2,
+                    elapsed: 120,
+                    command_time: 500,
+                    event_time: 0,
+                    event_command_time: 0,
+                    continuation: false,
+                    in_block: true,
+                    block_mode: 0,
+                    ai_priority: 50,
+                    gosub_stack: vec![1],
+                    floats: vec![77.5, -12.25],
+                    actor_reg_names: Vec::new(),
+                    frame_reg_names: Vec::new(),
+                });
+            snap.extensions.world_state = Some(BinaryWorldActorState {
+                doors: vec![BinaryDoorState {
+                    frame_name: "fresh_door".to_string(),
+                    open: false,
+                    locked: false,
+                    usable: false,
+                    angle: 0.0,
+                }],
+                entities: vec![BinaryEntityActorState {
+                    frame_name: "ent_fresh".to_string(),
+                    pos: [4.0, 0.0, 0.0],
+                    yaw: 0.0,
+                    health: 0.0,
+                    ai_state: 0,
+                    ai_substate: 0,
+                    active_weapon_id: 0,
+                    dead: true,
+                    in_car_name: Some("fresh_car".to_string()),
+                }],
+                detectors: Vec::new(),
+                broken_world_glass: Vec::new(),
+                mission_objectives: vec![123_456],
+                active_timer_ms: None,
+                unbreakable_cars: Vec::new(),
+            });
+
+            // Apply snapshot directly onto FRESH never-ticked session!
+            session.apply_binary_save_snapshot(&snap).unwrap();
+
+            assert!(session.gameplay_tick.mission_scripts.bootstrapped);
+            assert!(session.game_init_programs.initialized);
+            assert!(!session.actor_lists.needs_mission_init());
+
+            // Verify VMS2 restored onto newly bootstrapped entity runtime + WRL1 actor/door state!
+            let ent_actor = {
+                let world = &session.loader.as_ref().unwrap().content.actors.world;
+                let ent = world
+                    .owned_actor_references()
+                    .find(|&a| {
+                        resolve_actor_stable_name(world, &session.arena, a).as_deref()
+                            == Some("ent_fresh")
+                    })
+                    .expect("ent_fresh actor");
+                let rt = world
+                    .entity(ent)
+                    .unwrap()
+                    .program()
+                    .unwrap()
+                    .runtime()
+                    .expect("fresh entity runtime must be compiled before VMS2 restore");
+                assert_eq!(rt.fields.floats.as_deref(), Some(&[77.5, -12.25][..]));
+                assert_eq!(rt.fields.gosub_stack, vec![1]);
+                assert!(world.actor_dead(ent).unwrap());
+                assert!(!world.human(ent).unwrap().alive());
+                assert_eq!(world.actor_act_state_word(ent), Ok(ACTSTATE_NONE));
+                assert_eq!(world.human_car(ent).unwrap(), Some(Some(car_actor)));
+                ent
+            };
+            let ent_frame = session.resolve_live_actor_frame(ent_actor).unwrap();
+            assert_eq!(
+                session.arena.links(ent_frame).unwrap().parent,
+                Some(car_frame),
+                "restoring in_car_name must re-parent entity frame under car frame"
+            );
+            assert!(
+                session.find_nearest_usable_door([0.0, 0.0, 0.5]).is_none(),
+                "non-GameInit door with restored usable=false must not be usable"
+            );
+            assert_eq!(
+                session
+                    .gameplay_tick
+                    .restored_door_usable
+                    .get(&door_actor.identity()),
+                Some(&false)
+            );
+
+            // Tick 1 MUST NOT re-run GameInitStart (999999 must NOT be added to objectives)!
+            session
+                .tick_gameplay(16, &GameplayInputState::default())
+                .unwrap();
+            assert!(
+                !session.game_inline.objectives().contains(&999_999),
+                "Tick 1 after fresh-session VMS2 restore must NOT re-run GameInitStart"
+            );
+
+            // Restoring entity as alive + unseated (in_car_name = None) restores ACTSTATE_ACTIVE & unlinks!
+            let mut snap_unseat = snap.clone();
+            snap_unseat
+                .extensions
+                .world_state
+                .as_mut()
+                .unwrap()
+                .entities[0]
+                .dead = false;
+            snap_unseat
+                .extensions
+                .world_state
+                .as_mut()
+                .unwrap()
+                .entities[0]
+                .in_car_name = None;
+            session.apply_binary_save_snapshot(&snap_unseat).unwrap();
+            {
+                let world = &session.loader.as_ref().unwrap().content.actors.world;
+                assert!(!world.actor_dead(ent_actor).unwrap());
+                assert!(world.human(ent_actor).unwrap().alive());
+                assert_eq!(world.actor_act_state_word(ent_actor), Ok(ACTSTATE_ACTIVE));
+                assert_eq!(world.human_car(ent_actor).unwrap(), Some(None));
+            }
+            assert_ne!(
+                session.arena.links(ent_frame).unwrap().parent,
+                Some(car_frame),
+                "restoring in_car_name = None must unseat entity frame from car frame"
+            );
+
+            session.release_gameplay_tick_host().unwrap();
+            session.discard_terminal().unwrap();
+            assert_eq!(
+                session.owned_counts().unwrap(),
+                MissionOwnedCounts::default()
+            );
+        }
+
+        // --- Subtest B: restore_carjacked_drivers + moving tram vel_xz + wall slip damp + ped punch LOS/Y ---
+        {
+            let fixture = TestFixture::new("reviewer-b-carjack-tram-punch");
+            let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+            let (player, _pf) =
+                spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+            let (_car, car_frame) =
+                spawn_dummy_actor(&mut session, scene, 4, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+            let (tram_actor, _tram_frame) =
+                spawn_dummy_actor(&mut session, scene, 8, [0.0, 0.0, 20.0], [0.0, 0.0, -1.0]);
+            session.game_inline.set_player(Some(player));
+
+            // 1. Moving tram runtime drive_speed populates DynamicObstacleObb.vel_xz!
+            {
+                let world = &mut session.loader.as_mut().unwrap().content.actors.world;
+                let rt = world
+                    .railway_mut(tram_actor)
+                    .unwrap()
+                    .init_runtime_from_loaded();
+                rt.drive_speed = 9.5;
+            }
+            let obbs = session.collect_dynamic_obstacle_obbs();
+            let tram_obb = obbs
+                .iter()
+                .find(|o| o.id == tram_actor.identity())
+                .expect("moving tram OBB");
+            assert!(
+                (tram_obb.vel_xz[1] - (-9.5)).abs() < 1e-3,
+                "tram DynamicObstacleObb.vel_xz must reflect drive_speed * forward dir: {:?}",
+                tram_obb.vel_xz
+            );
+
+            // 2. restore_carjacked_drivers restores orig_parent, orig_local_pos, orig_local_rot, and driver_out=false!
+            let driver_frame = session.arena.create_dummy_frame().unwrap();
+            let orig_rot = SQuat::try_make_axis_angle_reduced([0.0, 1.0, 0.0], 0.45).unwrap();
+            session
+                .arena
+                .link_frame(driver_frame, Some(car_frame), 0)
+                .unwrap();
+            session
+                .arena
+                .set_frame_position(driver_frame, [0.35, 0.8, 0.1])
+                .unwrap();
+            session
+                .arena
+                .graph
+                .assign_rotation(driver_frame, orig_rot)
+                .unwrap();
+            session.arena.update_frame(driver_frame).unwrap();
+            session.traffic_car_statics.v_elems_external.push(
+                crate::traffic_car_actor::TrafficCarElement {
+                    driver_model: Some(driver_frame),
+                    driver_out: true,
+                    ..crate::traffic_car_actor::TrafficCarElement::default()
+                },
+            );
+            let primary_sector = session.arena.scene_primary_sector(scene).unwrap().frame();
+            session
+                .arena
+                .link_frame(driver_frame, Some(primary_sector), 0)
+                .unwrap();
+            session
+                .arena
+                .set_frame_position(driver_frame, [-2.5, 0.0, 0.0])
+                .unwrap();
+            session
+                .gameplay_tick
+                .carjacked_drivers
+                .push(CarjackedDriverState {
+                    pool_index: 0,
+                    frame: driver_frame,
+                    orig_parent: Some(car_frame),
+                    orig_local_pos: [0.35, 0.8, 0.1],
+                    orig_local_rot: orig_rot,
+                    pos: [-2.5, 0.0, 0.0],
+                    flee_dir: [-1.0, 0.0],
+                    panic_remaining_ms: 1000,
+                });
+            session.restore_carjacked_drivers();
+            assert_eq!(
+                session.arena.links(driver_frame).unwrap().parent,
+                Some(car_frame)
+            );
+            assert_eq!(
+                session.arena.frame_local_position(driver_frame).unwrap(),
+                [0.35, 0.8, 0.1]
+            );
+            let restored_rot = session.arena.graph.frame_rotation(driver_frame).unwrap();
+            for (a, b) in restored_rot.wxyz.iter().zip(orig_rot.wxyz.iter()) {
+                assert!(
+                    (a - b).abs() < 1e-5,
+                    "restored rotation mismatch: {restored_rot:?} vs {orig_rot:?}"
+                );
+            }
+            assert!(!session.traffic_car_statics.v_elems_external[0].driver_out);
+            session.traffic_car_statics.v_elems_external.clear();
+            session.arena.link_frame(driver_frame, None, 0).unwrap();
+            session.arena.release(driver_frame).unwrap();
+
+            // 3. Unarmed punch rejects pedestrian behind static wall & pedestrian on high overpass (|dy| > 2.2m)!
+            let mut tris = Vec::new();
+            tris.extend(m61c_quad(
+                [-20.0, 0.0, -20.0],
+                [-20.0, 0.0, 20.0],
+                [20.0, 0.0, 20.0],
+                [20.0, 0.0, -20.0],
+                [0.0, 1.0, 0.0],
+                0,
+            ));
+            tris.extend(m61c_quad(
+                [-3.0, 0.0, 0.9],
+                [-3.0, 3.0, 0.9],
+                [3.0, 3.0, 0.9],
+                [3.0, 0.0, 0.9],
+                [0.0, 0.0, -1.0],
+                0,
+            ));
+            session.collision = build_m61c_klz_collision(&tris);
+            session.gameplay_tick.weapons.holstered = true;
+            // Register a wall-occluded pedestrian at z = 1.5 and an overpass pedestrian at z = -1.5, y = 4.0.
+            let wall_ped = session.arena.create_dummy_frame().unwrap();
+            let high_ped = session.arena.create_dummy_frame().unwrap();
+            session.gameplay_tick.city_tick.pedestrians.push(
+                crate::session_city_tick::ActivePedestrianState {
+                    generator: player,
+                    element_index: 0,
+                    frame: wall_ped,
+                    origin: [0.0, 0.0, 1.5],
+                    waypoints: Vec::new(),
+                    waypoint_idx: 0,
+                    pos: [0.0, 0.0, 1.5],
+                    yaw: 0.0,
+                    speed_mps: 0.0,
+                    is_walking_anim: false,
+                    defeated: false,
+                    hit_anim_ms: 0,
+                },
+            );
+            session.gameplay_tick.city_tick.pedestrians.push(
+                crate::session_city_tick::ActivePedestrianState {
+                    generator: player,
+                    element_index: 1,
+                    frame: high_ped,
+                    origin: [0.0, 4.0, -1.5],
+                    waypoints: Vec::new(),
+                    waypoint_idx: 0,
+                    pos: [0.0, 4.0, -1.5],
+                    yaw: 0.0,
+                    speed_mps: 0.0,
+                    is_walking_anim: false,
+                    defeated: false,
+                    hit_anim_ms: 0,
+                },
+            );
+            // Punch facing +Z toward wall_ped -> blocked by z = 0.9 static wall!
+            session.gameplay_tick.player_yaw = 0.0;
+            session
+                .tick_gameplay(
+                    16,
+                    &GameplayInputState {
+                        fire_weapon: true,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                session.gameplay_tick.combat.hits_landed, 0,
+                "unarmed punch must NOT hit pedestrian through static wall"
+            );
+            // Punch facing -Z toward high_ped at y = 4.0 (|dy| = 4.0 > 2.2m) -> rejected!
+            session.gameplay_tick.player_yaw = std::f32::consts::PI;
+            session.gameplay_tick.combat.fire_cooldown_ms = 0;
+            session
+                .tick_gameplay(
+                    16,
+                    &GameplayInputState {
+                        fire_weapon: true,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                session.gameplay_tick.combat.hits_landed, 0,
+                "unarmed punch must NOT hit pedestrian with |dy| > 2.2m"
+            );
+            session.gameplay_tick.city_tick.pedestrians.clear();
+            session.arena.release(wall_ped).unwrap();
+            session.arena.release(high_ped).unwrap();
+
+            // 4. Wall collision damps vehicle_drive.lateral_slip_mps against impact_normal_xz!
+            let mut wall_right_tris = Vec::new();
+            wall_right_tris.extend(m61c_quad(
+                [-20.0, 0.0, -20.0],
+                [-20.0, 0.0, 20.0],
+                [20.0, 0.0, 20.0],
+                [20.0, 0.0, -20.0],
+                [0.0, 1.0, 0.0],
+                0,
+            ));
+            wall_right_tris.extend(m61c_quad(
+                [1.0, 0.0, -10.0],
+                [1.0, 3.0, -10.0],
+                [1.0, 3.0, 10.0],
+                [1.0, 0.0, 10.0],
+                [-1.0, 0.0, 0.0],
+                0,
+            ));
+            session.collision = build_m61c_klz_collision(&wall_right_tris);
+            session
+                .tick_gameplay(
+                    16,
+                    &GameplayInputState {
+                        enter_exit_car_pressed: true,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+            assert!(session.gameplay_tick.in_car.is_some());
+            session.gameplay_tick.player_yaw = 0.0;
+            session.gameplay_tick.vehicle_drive.speed_mps = 4.0;
+            session.gameplay_tick.vehicle_drive.lateral_slip_mps = 12.0;
+            session
+                .tick_gameplay(50, &GameplayInputState::default())
+                .unwrap();
+            assert!(
+                session.gameplay_tick.vehicle_drive.lateral_slip_mps.abs() < 3.0,
+                "drifting sideways into x = 1.0 wall must damp lateral_slip_mps strongly, got {}",
+                session.gameplay_tick.vehicle_drive.lateral_slip_mps
+            );
+
+            session.release_gameplay_tick_host().unwrap();
+            session.discard_terminal().unwrap();
+            assert_eq!(
+                session.owned_counts().unwrap(),
+                MissionOwnedCounts::default()
+            );
+        }
     }
 }

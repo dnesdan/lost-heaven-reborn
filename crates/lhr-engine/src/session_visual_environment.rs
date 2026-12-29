@@ -424,14 +424,16 @@ pub fn extract_scene_atmosphere(session: &MissionLoadSession) -> ExtractedSceneA
 }
 
 /// Convert a light travel direction `[dx, dy, dz]` (pointing *from* the sun
-/// toward the ground) into `(azimuth_degrees, elevation_degrees)` for
-/// [`LabEnvironment`].
+/// toward the ground in Mafia world coordinates) into
+/// `(azimuth_degrees, elevation_degrees)` for [`LabEnvironment`] in GPU
+/// Z-reflected space.
 fn sun_angles_from_direction(direction: [f32; 3]) -> (f32, f32) {
     if !direction.iter().all(|v| v.is_finite()) {
         return (-35.0, 45.0);
     }
-    // `LabEnvironment` stores the vector pointing TOWARD the sun.
-    let to_sun = [-direction[0], -direction[1], -direction[2]];
+    // `LabEnvironment` stores the vector pointing TOWARD the sun in GPU space,
+    // which reflects Z relative to Mafia world space (`[-dx, -dy, -(-dz)]`).
+    let to_sun = [-direction[0], -direction[1], direction[2]];
     let len_sq = to_sun[0] * to_sun[0] + to_sun[1] * to_sun[1] + to_sun[2] * to_sun[2];
     if !len_sq.is_finite() || len_sq < 1.0e-8 {
         return (-35.0, 45.0);
@@ -969,5 +971,38 @@ mod tests {
         assert_eq!(env_near.layered_fog_top_y, 12.0);
         assert!((env_near.layered_fog_density - 0.035).abs() < 1e-6);
         assert!(env_far.fog_end > env_near.fog_end);
+    }
+
+    #[test]
+    fn sun_angles_from_direction_reflects_z_across_all_azimuth_quadrants() {
+        // Each tuple is (Mafia light travel direction, expected azimuth range in GPU space).
+        // Mafia world -> GPU reflects Z, so `to_sun_gpu = normalize([-dx, -dy, dz])`.
+        let cases = [
+            ([0.5_f32, -0.5, 0.5], (-90.0_f32, 0.0_f32)), // to_sun = (-x, +y, +z) -> Q4 (-45 deg)
+            ([-0.5, -0.5, 0.5], (0.0, 90.0)),             // to_sun = (+x, +y, +z) -> Q1 (+45 deg)
+            ([-0.5, -0.5, -0.5], (90.0, 180.0)),          // to_sun = (+x, +y, -z) -> Q2 (+135 deg)
+            ([0.5, -0.5, -0.5], (-180.0, -90.0)),         // to_sun = (-x, +y, -z) -> Q3 (-135 deg)
+            ([0.24309, -0.90262, -0.35523], (-180.0, -90.0)), // freeride scene2.bin sun
+        ];
+        for (dir, (min_az, max_az)) in cases {
+            let (az_deg, el_deg) = sun_angles_from_direction(dir);
+            assert!(
+                az_deg > min_az && az_deg < max_az,
+                "dir={dir:?} yielded azimuth {az_deg}, expected in ({min_az}, {max_az})"
+            );
+            assert!(el_deg > 0.0 && el_deg < 90.0);
+            let az = az_deg.to_radians();
+            let el = el_deg.to_radians();
+            let gpu_sun = [el.cos() * az.sin(), el.sin(), el.cos() * az.cos()];
+            let raw = [-dir[0], -dir[1], dir[2]];
+            let len = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]).sqrt();
+            let expected = [raw[0] / len, raw[1] / len, raw[2] / len];
+            for axis in 0..3 {
+                assert!(
+                    (gpu_sun[axis] - expected[axis]).abs() < 1e-5,
+                    "axis {axis} mismatch for dir={dir:?}: got {gpu_sun:?}, expected {expected:?}"
+                );
+            }
+        }
     }
 }

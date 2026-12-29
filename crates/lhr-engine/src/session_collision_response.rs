@@ -122,6 +122,7 @@ pub struct DynamicObstacleObb {
     pub center: [f32; 3],
     pub half_extents: [f32; 3],
     pub yaw: f32,
+    pub vel_xz: [f32; 2],
     pub mass_kg: f32,
     pub movable: bool,
     pub id: u32,
@@ -1948,12 +1949,13 @@ pub fn resolve_vehicle_against_dynamic_obstacles(
                 cand[0] = flush_pc24(cand[0] + sep_normal[0] * push);
                 cand[2] = flush_pc24(cand[2] + sep_normal[1] * push);
 
+                let obs_vel = [flush_pc24(obs.vel_xz[0]), flush_pc24(obs.vel_xz[1])];
                 let imp = compute_vehicle_impact_impulse(
                     cand_xz,
                     mover_vel,
                     mass_kg,
                     obs,
-                    [0.0, 0.0],
+                    obs_vel,
                     contact_point,
                     sep_normal,
                 );
@@ -3025,6 +3027,7 @@ mod tests {
             center: [0.0, 1.5, 6.0],
             half_extents: [1.35, 1.8, 5.2],
             yaw: std::f32::consts::FRAC_PI_2,
+            vel_xz: [0.0, 0.0],
             mass_kg: 24_000.0,
             movable: false,
             id: 401,
@@ -3034,6 +3037,7 @@ mod tests {
             center: [0.0, 8.0, 3.0],
             half_extents: [4.0, 1.0, 2.0],
             yaw: 0.0,
+            vel_xz: [0.0, 0.0],
             mass_kg: 50_000.0,
             movable: false,
             id: 402,
@@ -3075,6 +3079,7 @@ mod tests {
             center: [0.0, 1.2, 4.0],
             half_extents: [5.0, 1.4, 0.4],
             yaw: 0.0,
+            vel_xz: [0.0, 0.0],
             mass_kg: 18_000.0,
             movable: false,
             id: 501,
@@ -3096,6 +3101,50 @@ mod tests {
     }
 
     #[test]
+    fn moving_tram_vel_xz_delivers_knockback_impulse_to_stationary_car() {
+        let sedan_half = [
+            VEHICLE_DEFAULT_HALF_WIDTH_M,
+            0.9,
+            VEHICLE_DEFAULT_HALF_LENGTH_M,
+        ];
+        // Heavy C_railway tram traveling -Z at 10 m/s strikes a stationary car parked at z = 0.
+        let moving_tram = DynamicObstacleObb {
+            center: [0.0, 1.5, 6.8],
+            half_extents: [1.35, 1.8, 5.2],
+            yaw: std::f32::consts::PI,
+            vel_xz: [0.0, -10.0],
+            mass_kg: 32_000.0,
+            movable: false,
+            id: 409,
+        };
+        let (resolved, impulse) = resolve_vehicle_against_dynamic_obstacles(
+            [0.0, 0.9, 0.0],
+            [0.0, 0.9, 0.0],
+            0.0,
+            sedan_half,
+            0.0,
+            1200.0,
+            &[moving_tram],
+        );
+        let imp = impulse.expect("moving tram overlapping stationary car must emit impulse");
+        assert_eq!(imp.obstacle_id, 409);
+        assert!(
+            (imp.closing_speed_mps - 10.0).abs() < 0.1,
+            "expected ~10 m/s closing speed from moving tram vel_xz, got {}",
+            imp.closing_speed_mps
+        );
+        assert!(
+            imp.mover_vel_delta_xz[1] < -10.0,
+            "moving tram traveling -Z must knock stationary car strongly toward -Z, got {:?}",
+            imp.mover_vel_delta_xz
+        );
+        assert!(
+            resolved[2] < 0.0,
+            "stationary car must be separated toward -Z away from oncoming tram: {resolved:?}"
+        );
+    }
+
+    #[test]
     fn pit_and_tbone_impacts_conserve_momentum_and_induce_off_center_yaw_spin() {
         let target_car = DynamicObstacleObb {
             center: [0.0, 0.9, 0.0],
@@ -3105,6 +3154,7 @@ mod tests {
                 VEHICLE_DEFAULT_HALF_LENGTH_M,
             ],
             yaw: 0.0,
+            vel_xz: [0.0, 0.0],
             mass_kg: 1500.0,
             movable: true,
             id: 77,

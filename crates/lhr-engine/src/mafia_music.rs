@@ -565,15 +565,25 @@ pub fn resample_stereo_pcm(
     out
 }
 
+const OGG_RESAMPLE_OVERLAP_FRAMES: u64 = 16;
+
 fn flush_ogg_segment(
     segment_stereo: &mut Vec<f32>,
+    seg_src_frames_seen: &mut u64,
+    seg_src_base: &mut u64,
     segment_rate: u32,
     out_pcm: &mut Vec<f32>,
     produced_out_frames: &mut u64,
     first_frame: u64,
     total_needed_out_frames: u64,
 ) {
-    if segment_stereo.is_empty() {
+    let total_src_frames = *seg_src_frames_seen;
+    let src_base = *seg_src_base;
+    *seg_src_frames_seen = 0;
+    *seg_src_base = 0;
+
+    if total_src_frames == 0 {
+        segment_stereo.clear();
         return;
     }
     let remaining_out = total_needed_out_frames.saturating_sub(*produced_out_frames);
@@ -581,44 +591,81 @@ fn flush_ogg_segment(
         segment_stereo.clear();
         return;
     }
-    let remaining_out_usize = usize::try_from(remaining_out).unwrap_or(usize::MAX);
-    let mut resampled = if segment_rate == MUSIC_SAMPLE_RATE {
-        let mut raw = std::mem::take(segment_stereo);
-        let max_samples = remaining_out_usize.saturating_mul(2);
-        if raw.len() > max_samples {
-            raw.truncate(max_samples);
-        }
-        raw
+
+    let seg_out_frames = if segment_rate == MUSIC_SAMPLE_RATE {
+        total_src_frames.min(remaining_out)
     } else {
-        let res = resample_stereo_pcm(
-            segment_stereo,
-            segment_rate,
-            MUSIC_SAMPLE_RATE,
-            remaining_out_usize,
-        );
-        segment_stereo.clear();
-        res
+        let exact_out = ((total_src_frames as f64) * f64::from(MUSIC_SAMPLE_RATE)
+            / f64::from(segment_rate))
+        .round();
+        let exact_u64 =
+            if exact_out.is_finite() && exact_out >= 0.0 && exact_out < (u64::MAX as f64) {
+                exact_out as u64
+            } else {
+                u64::MAX
+            };
+        exact_u64.max(1).min(remaining_out)
     };
 
-    let seg_out_frames = (resampled.len() / 2) as u64;
     let seg_start = *produced_out_frames;
     let seg_end = seg_start.saturating_add(seg_out_frames);
     *produced_out_frames = seg_end;
 
     let keep_start = first_frame.max(seg_start);
     let keep_end = total_needed_out_frames.min(seg_end);
-    if keep_start < keep_end {
-        let local_start = (keep_start - seg_start) as usize;
-        let local_end = (keep_end - seg_start) as usize;
-        if out_pcm.is_empty() && local_start == 0 {
-            resampled.truncate(local_end.saturating_mul(2));
-            *out_pcm = resampled;
-        } else {
-            out_pcm.extend_from_slice(
-                &resampled[local_start.saturating_mul(2)..local_end.saturating_mul(2)],
-            );
+    if keep_start < keep_end && !segment_stereo.is_empty() {
+        let local_start = keep_start - seg_start;
+        let local_end = keep_end - seg_start;
+        let buf_frames = segment_stereo.len() / 2;
+
+        if segment_rate == MUSIC_SAMPLE_RATE {
+            let buf_start = usize::try_from(local_start.saturating_sub(src_base))
+                .unwrap_or(buf_frames)
+                .min(buf_frames);
+            let buf_end = usize::try_from(local_end.saturating_sub(src_base))
+                .unwrap_or(buf_frames)
+                .min(buf_frames);
+            if buf_start < buf_end {
+                if out_pcm.is_empty() && buf_start == 0 {
+                    let mut raw = std::mem::take(segment_stereo);
+                    raw.truncate(buf_end.saturating_mul(2));
+                    *out_pcm = raw;
+                } else {
+                    out_pcm.extend_from_slice(
+                        &segment_stereo[buf_start.saturating_mul(2)..buf_end.saturating_mul(2)],
+                    );
+                }
+            }
+        } else if buf_frames > 0 {
+            let step = f64::from(segment_rate) / f64::from(MUSIC_SAMPLE_RATE);
+            let last_src_idx = total_src_frames - 1;
+            let last_buf_idx = buf_frames - 1;
+            let out_count = usize::try_from(local_end - local_start).unwrap_or(0);
+            out_pcm.reserve(out_count.saturating_mul(2));
+            for i in local_start..local_end {
+                let pos = (i as f64) * step;
+                let src_idx0 = (pos.floor() as u64).min(last_src_idx);
+                let src_idx1 = (src_idx0 + 1).min(last_src_idx);
+                let frac = (pos - src_idx0 as f64).clamp(0.0, 1.0) as f32;
+
+                let b0 = usize::try_from(src_idx0.saturating_sub(src_base))
+                    .unwrap_or(last_buf_idx)
+                    .min(last_buf_idx);
+                let b1 = usize::try_from(src_idx1.saturating_sub(src_base))
+                    .unwrap_or(last_buf_idx)
+                    .min(last_buf_idx);
+
+                let l0 = sanitize_pcm_sample(segment_stereo[b0 * 2]);
+                let r0 = sanitize_pcm_sample(segment_stereo[b0 * 2 + 1]);
+                let l1 = sanitize_pcm_sample(segment_stereo[b1 * 2]);
+                let r1 = sanitize_pcm_sample(segment_stereo[b1 * 2 + 1]);
+
+                out_pcm.push((l0 + (l1 - l0) * frac).clamp(-1.0, 1.0));
+                out_pcm.push((r0 + (r1 - r0) * frac).clamp(-1.0, 1.0));
+            }
         }
     }
+    segment_stereo.clear();
 }
 
 fn decode_ogg_lewton_window_cancellable<F>(
@@ -650,23 +697,42 @@ where
     }
 
     let mut segment_stereo: Vec<f32> = Vec::new();
+    let mut seg_src_frames_seen: u64 = 0;
+    let mut seg_src_base: u64 = 0;
     let mut out_pcm: Vec<f32> = Vec::new();
     let mut produced_out_frames: u64 = 0;
 
-    let calc_seg_cap_frames = |rate: u32, rem_out: u64| -> usize {
+    let calc_seg_cap_frames = |rate: u32, rem_out: u64| -> u64 {
         if rate == MUSIC_SAMPLE_RATE {
-            usize::try_from(rem_out).unwrap_or(usize::MAX)
+            rem_out
         } else {
             let scaled = ((rem_out as f64) * f64::from(rate) / f64::from(MUSIC_SAMPLE_RATE)).ceil();
-            if scaled.is_finite() && scaled >= 0.0 && scaled < (usize::MAX as f64) {
-                (scaled as usize).saturating_add(2)
+            if scaled.is_finite() && scaled >= 0.0 && scaled < (u64::MAX as f64) {
+                (scaled as u64).saturating_add(2)
             } else {
-                usize::MAX
+                u64::MAX
+            }
+        }
+    };
+
+    let calc_keep_from_src = |rate: u32, skip_out: u64| -> u64 {
+        if skip_out == 0 {
+            0
+        } else if rate == MUSIC_SAMPLE_RATE {
+            skip_out
+        } else {
+            let scaled =
+                ((skip_out as f64) * f64::from(rate) / f64::from(MUSIC_SAMPLE_RATE)).floor();
+            if scaled.is_finite() && scaled >= 0.0 && scaled < (u64::MAX as f64) {
+                (scaled as u64).saturating_sub(OGG_RESAMPLE_OVERLAP_FRAMES)
+            } else {
+                u64::MAX
             }
         }
     };
 
     let mut seg_cap_frames = calc_seg_cap_frames(segment_rate, total_needed_out_frames);
+    let mut keep_from_src = calc_keep_from_src(segment_rate, first_frame);
 
     loop {
         if should_cancel() {
@@ -691,6 +757,8 @@ where
         if pkt_rate != segment_rate {
             flush_ogg_segment(
                 &mut segment_stereo,
+                &mut seg_src_frames_seen,
+                &mut seg_src_base,
                 segment_rate,
                 &mut out_pcm,
                 &mut produced_out_frames,
@@ -705,22 +773,49 @@ where
                 segment_rate,
                 total_needed_out_frames.saturating_sub(produced_out_frames),
             );
+            keep_from_src = calc_keep_from_src(
+                segment_rate,
+                first_frame.saturating_sub(produced_out_frames),
+            );
         }
 
-        append_interleaved_i16_as_stereo_f32(
-            &mut segment_stereo,
-            &packet,
-            pkt_channels,
-            seg_cap_frames,
-        );
+        let pkt_frames = packet.len() / pkt_channels;
+        let rem_seg_src = seg_cap_frames.saturating_sub(seg_src_frames_seen);
+        let usable_pkt_frames = (pkt_frames as u64).min(rem_seg_src) as usize;
+        if usable_pkt_frames > 0 {
+            let skip_frames = if seg_src_frames_seen < keep_from_src {
+                (keep_from_src - seg_src_frames_seen).min(usable_pkt_frames as u64) as usize
+            } else {
+                0
+            };
+            if skip_frames > 0 {
+                seg_src_frames_seen = seg_src_frames_seen.saturating_add(skip_frames as u64);
+                seg_src_base = seg_src_base.saturating_add(skip_frames as u64);
+            }
+            let append_frames = usable_pkt_frames - skip_frames;
+            if append_frames > 0 {
+                let start_sample = skip_frames.saturating_mul(pkt_channels);
+                let end_sample = usable_pkt_frames.saturating_mul(pkt_channels);
+                let max_buf_frames = (segment_stereo.len() / 2).saturating_add(append_frames);
+                append_interleaved_i16_as_stereo_f32(
+                    &mut segment_stereo,
+                    &packet[start_sample..end_sample],
+                    pkt_channels,
+                    max_buf_frames,
+                );
+                seg_src_frames_seen = seg_src_frames_seen.saturating_add(append_frames as u64);
+            }
+        }
 
-        if segment_stereo.len() / 2 >= seg_cap_frames {
+        if seg_src_frames_seen >= seg_cap_frames {
             break;
         }
     }
 
     flush_ogg_segment(
         &mut segment_stereo,
+        &mut seg_src_frames_seen,
+        &mut seg_src_base,
         segment_rate,
         &mut out_pcm,
         &mut produced_out_frames,
@@ -1119,7 +1214,7 @@ pub struct AsyncMusicTrackLoader {
     latest_generation: Arc<AtomicU64>,
     loading: bool,
     queue: Arc<(Mutex<LoaderQueueState>, Condvar)>,
-    result_tx: mpsc::Sender<MusicLoadResult>,
+    result_tx: Option<mpsc::Sender<MusicLoadResult>>,
     result_rx: mpsc::Receiver<MusicLoadResult>,
     worker: Option<JoinHandle<()>>,
 }
@@ -1147,7 +1242,7 @@ impl AsyncMusicTrackLoader {
                 }),
                 Condvar::new(),
             )),
-            result_tx,
+            result_tx: Some(result_tx),
             result_rx,
             worker: None,
         }
@@ -1212,9 +1307,20 @@ impl AsyncMusicTrackLoader {
                         ready = Some((result.track_name, track));
                     }
                 }
-                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Empty) => {
+                    if self.worker.as_ref().is_some_and(JoinHandle::is_finished) {
+                        self.loading = false;
+                        if let Some(worker) = self.worker.take() {
+                            let _ = worker.join();
+                        }
+                    }
+                    break;
+                }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.loading = false;
+                    if let Some(worker) = self.worker.take() {
+                        let _ = worker.join();
+                    }
                     break;
                 }
             }
@@ -1223,12 +1329,19 @@ impl AsyncMusicTrackLoader {
     }
 
     fn ensure_worker_started(&mut self) {
-        if self.worker.is_some() {
-            return;
+        if let Some(worker) = self.worker.as_ref() {
+            if !worker.is_finished() {
+                return;
+            }
+            if let Some(finished) = self.worker.take() {
+                let _ = finished.join();
+            }
         }
+        let Some(result_tx) = self.result_tx.take() else {
+            return;
+        };
         let queue = Arc::clone(&self.queue);
         let latest_generation = Arc::clone(&self.latest_generation);
-        let result_tx = self.result_tx.clone();
 
         let handle = std::thread::Builder::new()
             .name("lhr-music-loader".to_string())
@@ -2076,5 +2189,65 @@ mod tests {
         );
         let peak = pcm.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
         assert!(peak > 0.05, "expected audible retail music, peak={peak}");
+    }
+
+    #[test]
+    fn incremental_ogg_window_seek_matches_full_decode_slice() {
+        let valid_ogg = decode_test_base64(TEST_VORBIS_22050_MONO_B64);
+        let full = decode_ogg_lewton_window_cancellable(&valid_ogg, 2.0, 0, || false)
+            .expect("full decode");
+        let full_frames = full.len() / 2;
+        assert!(
+            full_frames > 256,
+            "expected >256 output frames, got {full_frames}"
+        );
+
+        let first_frame = (full_frames / 3) as u64;
+        let window_seconds = 0.01_f32;
+        let windowed =
+            decode_ogg_lewton_window_cancellable(&valid_ogg, window_seconds, first_frame, || false)
+                .expect("windowed decode");
+        assert!(!windowed.is_empty());
+        let start = (first_frame as usize) * 2;
+        let end = (start + windowed.len()).min(full.len());
+        assert_eq!(windowed.len(), end - start);
+        for (idx, (&got, &expected)) in windowed.iter().zip(&full[start..end]).enumerate() {
+            assert!(
+                (got - expected).abs() <= 1e-6,
+                "sample {idx} mismatch at first_frame={first_frame}: got {got}, expected {expected}"
+            );
+        }
+
+        // Seeking past EOF returns empty cleanly without error.
+        let past_eof = decode_ogg_lewton_window_cancellable(
+            &valid_ogg,
+            0.5,
+            (full_frames as u64) + 10_000,
+            || false,
+        )
+        .expect("past EOF");
+        assert!(past_eof.is_empty());
+    }
+
+    #[test]
+    fn async_music_track_loader_resets_loading_and_worker_when_worker_exits() {
+        let mut loader = AsyncMusicTrackLoader::new();
+        loader.loading = true;
+        let tx = loader.result_tx.take().expect("initial sender");
+        loader.worker = Some(std::thread::spawn(move || {
+            drop(tx);
+        }));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while loader.is_loading() || loader.worker.is_some() {
+            assert!(loader.poll_ready().is_none());
+            assert!(
+                std::time::Instant::now() < deadline,
+                "exited worker left loader stuck in loading state"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!loader.is_loading());
+        assert!(loader.worker.is_none());
     }
 }

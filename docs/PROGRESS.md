@@ -1,13 +1,16 @@
 # Progress
 
-## Current state (Milestones 36–54)
+## Current state (Milestones 36–62)
 
 The standalone Rust engine is playable today on Vulkan / Direct3D 12
 (`WGPU_BACKEND=dx12`) / Metal (defaults to Vulkan on Windows) across **all 79/79 retail
 PC Mafia scenes (100% of `a1.dta` + `a8.dta`) with `zero_leaks=true`** on
-teardown, and stands at **100.0% non-STL/non-CRT parity with `mafia-re`
+teardown, with **all 20/20 story chapters (63/63 story scenes + 4 retail
+intermezzos)** graduated to native `scene2.bin` VM ownership. The repository
+maintains **100.0% non-STL/non-CRT source-ported parity with `mafia-re`
 (`2a0d9f5`)** across `Game.exe`, `LS3DF.dll`, `rw_data.dll`, and `Setup.exe`
-with **zero stubs**.
+with **zero stubs**; source-ported parity is tracked independently from
+live-wired runtime coverage (detailed in [COVERAGE](../COVERAGE.md)).
 
 - **M36 (3D GPU World FX & Dynamic Lights):** Z-buffered 3D GPU World FX
   (`WorldFxBatch` / `scene.wgsl`: fireballs, flickering Molotov flames, smoke,
@@ -148,12 +151,102 @@ with **zero stubs**.
   `V`/`PageDown` shift down, `gear1.wav` shift SFX, redline speed cap, Reverse
   `-1`); and animated `00menu` 3D office camera smoothly framing each menu
   selection.
+- **M56 (`a068c88` — P0 HUD Slicing, Weapon/3D Combat, Fuel Stall, Drivable
+  Garage, Cached `.dta` & Pacing):** fixed retail `1int.tga` (`64×256`) and
+  `0textura.tga` (`128×256`) UV slicing, `2int*.tga` MPH dial loading
+  (`2intmph`/`2intnocmph`/`2intbenal`) + analog RPM/Fuel needles +
+  speed-limiter lamp, and uniform 16:9 `draw_car_damage_bar` scaling; enforced
+  `car_fuel <= 0` engine stall; dispatched weapon cooldown/recoil/damage/
+  ballistic spread & shotgun pellets by `active_item_id()`; added true 3D
+  ray-capsule vertical aiming on `CombatTarget`s; spawned real drivable
+  `ActorVtable::Car` vehicles from Salieri's Garage with proximity checks for
+  `F6`/`F7`; reused cached `Arc<Installation>` (eliminating main-thread `.dta`
+  re-indexing stalls); replaced Main Menu `ControlFlow::Poll` busy-spin with
+  60 FPS `WaitUntil` pacing; fixed macOS (`$HOME/Library/Application Support`)
+  & Linux (`$XDG_DATA_HOME` / `$HOME/.local/share`) save directories; switched
+  `ai_entity_core.rs` to deterministic `BTreeMap`; and added `sun_shadows` &
+  `planar_reflections` toggles to `GameOptions`.
+- **M57 (`14ae299` — Graphics & Perf 2.0):** smooth GPU vertex normals
+  (`set_mesh_normals`) + world inverse-transpose transform in
+  `car_inspection.rs`; opt-in directional + hemispheric dynamic mesh lighting
+  (`LabEnvironment::dynamic_mesh_lighting`) for realistic day & night shading
+  of cars/humans/weapons; disabled Z-write on `AlphaMode::Blend`/`Additive`;
+  CPU alpha-aware box-filter mipmaps (`mip_level_count > 1`) making
+  `4×`/`16×` anisotropic filtering effective; Shadow Map 2.0
+  (`AlphaMode::ColorKey` `fs_shadow_cutout` pass, forward frustum shift,
+  light-space texel snapping, bounding-sphere shadow frustum culling, lightmap
+  shadow attenuation); persistent GPU pass uniform buffers/bind-groups;
+  `O(draws)` visibility membership sets; hoisted per-mesh
+  `managed_colors`/`managed_uv2` decoding; zero-alloc water-name detection; and
+  reusable HUD scratch buffer + fingerprint dirty-skip.
+- **M58 (`1fedd8c` — Pure-Rust Audio, Streaming FMV & DSP):** pure-Rust
+  `lewton` (`=0.10.2`) Ogg Vorbis decoding for all 37 retail music tracks (zero
+  `ffmpeg` dependency for music; `ffmpeg` optional only for compressed
+  `.bik`/`.avi` FMVs) + non-blocking `AsyncMusicTrackLoader`; background
+  streaming FMV audio (~1.06 MiB peak RAM vs ~423 MiB) + reused frame buffer +
+  audio-clock A/V sync; wired opcode `357 PLAY_AVI_INTRO` + skippable in-window
+  FMV playback (`--play-intro-logos`, `fmv konec`, `fmv intermezzo05`);
+  per-vehicle `C_Vehicle_sounds` banks + real `A0.dta`
+  traffic/tram/police/explosion WAVs replacing sine synths; surface-material-aware
+  footsteps (`FootstepSurface`); 4-channel 3D spatial voice-overs & 4-channel
+  concurrent lip-sync (`ActiveSpeechPool`); and `runtime_audio` Doppler,
+  4-point Catmull-Rom resampling, opt-in occlusion LPF/Schroeder reverb, and
+  transparent soft limiter.
+- **M59 (`a0ba90c` — Cross-Chapter Native `scene2.bin` VM Expansion):** 23 top
+  cross-chapter `scene2.bin` opcodes (`31`, `104`, `116`, `123`, `128`, `131`,
+  `148`, `170`, `178`, `191`, `206`, `224`, `235`, `249`, `256`, `323`, `324`,
+  `385`, `0x100d`, `0x1025`, `0x1030`, `0x1036`, `0x1037`), real
+  `ENEMY_GETSTATE` & `TestLineV` `ENEMY_WATCH`, 10 un-stubbed silent no-ops
+  (`WEATHER_*`, `CAR_UNBREAKABLE`, `CAR_REPAIR`, tactical entity orders), live
+  `ai_groups_follow::AiGroups`, `217 CONSOLE_ADDTEXT` HUD toast, and graduation
+  of Chapters 4, 5, 11, and 13 to native VM.
+- **M60 (`b299e96` — Mid-Mission VM Saves `VMS2`+`WRL1`, Disk Autosaves &
+  `.rep` Cutscenes 2.0):** `VMS2` (full VM state incl. `gosub_stack` +
+  name-keyed actor/frame regs) + `WRL1` (doors, entities, detectors, broken
+  world glass, objectives, timer, unbreakable cars) binary saves unlocking
+  mid-mission save/load on native VM chapters; disk
+  `AUTOSAVEGAME`/`AUTOSAVEGAMEFULL` -> encrypted `mafiaNNN.000`; multi-slot +
+  autosave metadata browser (Pause & Main Menu) with delete & automatic
+  cross-mission scene reload; and `.rep` Cutscenes 2.0 (car lerp/SLERP +
+  `CAR_REC_TYPE_PART`, camera `SetFrameSector`, `S_cutscene_sound` 3D WAVs,
+  textured cutscene overlays, `S_cutscene_morph` facial morphs, gaze targets,
+  and 100% deterministic `BTreeMap`).
+- **M61 (`484d076` — 6-DOF Physics, Dynamic OBBs, Tactical AI, Witness Police &
+  Freeride World Depth):** 6-DOF vehicle dynamics (`step_vehicle_drive_6dof`:
+  slope gravity, airborne freefall + hard landing, 2D lateral drift/surface
+  grip, rollover + `R` recovery); dynamic tram & raised drawbridge OBB
+  collisions + mass-weighted PIT/T-bone impulses; 3D persistent world decals
+  (skidmarks, bullet holes, ground blood) + roof-occluded rain
+  (`is_camera_under_roof`); tactical cover/reload/LOS hostile AI; melee
+  blocking (`B`/RMB) & heavy charge + LOS-checked melee; pedestrian
+  panic/fleeing & drawbridge traffic yielding; witness-gated police tickets +
+  hit-and-run + `C_irenka` roadblock spike strips; 12 directional death
+  animations; `MAT_WATER_DEATH` drowning & `Do_Jump` ledge vaulting; animated
+  car boarding/exiting + door obstruction fallback + carjacking; player police
+  siren (`K`) & turn signals (`,`/`.`); extended `C_DropOut` parts; and
+  authentic 8-district Freeride taxi, `C_pumper`, and Lucas Bertone Workshop.
+- **M62 (`2385de7` — 20/20 Native VM Campaign, 18-Item Options, Keybinds,
+  Profile UI, Compass & Hardening):** 39 final setpiece/chapter/mode
+  `scene2.bin` opcodes (airplanes, wagons/railways, crates/trucks,
+  steamboat/bridge, actor dup/del, remote cross-script regs, NPC kill events,
+  `CTRL_READ*`, `TAXIDRIVER_ENABLE`, `PUMPER_CANWORK`, `CAR_INWATER`,
+  `FRAMEISTELEPHONE`), graduating **all 20/20 story chapters (63/63 story
+  scenes + 4 retail intermezzos)** to native `scene2.bin` VM; 18-item Czech
+  `GameOptions` adding `DisplayMode`, `ResolutionPreset`, `VSync`, and
+  remappable `KeyBindings` (13 `BindableAction`s); dedicated `2int.tga` 50×50
+  Compass dial; Profile create/custom-name/rename/delete UI; zero production
+  `.unwrap()`s in `main.rs` & `live_gameplay_host.rs`; and deterministic binary
+  parser fuzz suites (`crates/lhr-assets/tests/parser_fuzz.rs`,
+  `crates/lhr-engine/tests/parser_fuzz_and_perf.rs`), 120-tick headless
+  benchmark, and golden-pixel HUD regression test.
 
 **Remaining long-term native parity work** (detailed in [GOALS](GOALS.md) and
-[COVERAGE](../COVERAGE.md)): full native-script-only campaign execution without
-Rust host helpers, multi-light/cascaded D3D8 shadow parity, binary
-cross-compatibility with arbitrary retail `Game.exe` mid-mission VM/script save
-snapshots, and macOS/Linux interactive audio verification.
+[COVERAGE](../COVERAGE.md)): end-to-end installed-data playthrough verification
+across Chapters 4–5, 7, and 9–19, retiring remaining host gameplay helpers
+toward full native actor `GameInit`/tick parity, multi-light/cascaded D3D8
+shadow parity, binary cross-compatibility with arbitrary retail `Game.exe`
+mid-mission VM/script save snapshots, and macOS/Linux interactive audio and
+input verification.
 
 The live function rewrite dashboard is generated into [README.md](../README.md)
 by `scripts/rewrite_progress.py`. Full commit history lives in `git log`; the

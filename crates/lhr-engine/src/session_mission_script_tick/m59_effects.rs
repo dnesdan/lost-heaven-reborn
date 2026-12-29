@@ -586,9 +586,24 @@ pub(in crate::mission_load_session) fn handle_m59_effect(
                 let removed = m59.ai_groups_state.groups.remove(pos);
                 former_members.extend(removed.members.iter().map(|m| m.entity));
             }
+            for &(gid, actor) in m59.ai_groups.iter() {
+                if gid == group_id && !former_members.contains(&actor.identity()) {
+                    former_members.push(actor.identity());
+                }
+            }
             m59.ai_groups.retain(|(gid, _)| *gid != group_id);
             let _ = actions.groups;
             if !former_members.is_empty() {
+                m59.tactical_orders
+                    .retain(|(actor, _)| !former_members.contains(&actor.identity()));
+                m59.active_car_escapes
+                    .retain(|order| !former_members.contains(&order.actor.identity()));
+                m59.pending
+                    .group_alerts
+                    .retain(|(gid, _, _, _)| *gid != group_id);
+                for &id in &former_members {
+                    m59.entity_ai_states.remove(&id);
+                }
                 m59.pending.group_disbands.push(former_members);
             }
         }
@@ -647,13 +662,23 @@ pub(in crate::mission_load_session) fn handle_m59_effect(
             time_bits,
         } => {
             let raw_time = f32::from_bits(time_bits);
-            let duration_s = if raw_time.is_finite() && raw_time >= 0.0 {
+            let duration_s = if raw_time.is_finite() && raw_time > 0.0 {
                 raw_time
             } else {
                 0.0
             };
+            let duration_remaining_ms = if duration_s > 0.0 {
+                let ms = (f64::from(duration_s) * 1000.0).round();
+                if ms.is_finite() && ms >= 1.0 {
+                    ms.min(f64::from(u32::MAX)) as u32
+                } else {
+                    1
+                }
+            } else {
+                0
+            };
             m59.entity_ai_states
-                .insert(actor.identity(), (state, substate, time_bits));
+                .insert(actor.identity(), (state, substate, duration_remaining_ms));
             m59.pending
                 .entity_set_states
                 .push((actor, state, substate, duration_s));
@@ -1141,7 +1166,9 @@ impl MissionLoadSession {
             self.repair_script_car(car);
         }
 
-        // 8. `ENEMY_GROUP_NEW` / `ADD`: write live `entity.group_id`.
+        // 8. `ENEMY_GROUP_NEW` / `ADD` / `GROUP_DISBAND`: sync live `entity.group_id`
+        //    and clear former members' combat orders, targets, logs, and `ENTITYF_NOSTATESWITCH`.
+        let mut disbanded_actors = Vec::new();
         if let Some(loader) = self.loader.as_mut() {
             let world = &mut loader.content.actors.world;
             for (actor, group_id) in pending.group_memberships {
@@ -1152,12 +1179,64 @@ impl MissionLoadSession {
             for former_members in pending.group_disbands {
                 for entity_id in former_members {
                     if let Some(actor) = find_live_actor_by_identity(world, entity_id) {
-                        if let Ok(entity) = world.entity_mut(actor) {
-                            entity.game_init_state_mut().group_id = 0;
+                        if !disbanded_actors.contains(&actor) {
+                            disbanded_actors.push(actor);
                         }
                     }
                 }
             }
+        }
+        for actor in disbanded_actors {
+            if let Some(loader) = self.loader.as_mut() {
+                super::super::game_tick::script_actions::stop_order(
+                    &mut loader.content.actors.world,
+                    &mut self.ai_manager.follow,
+                    actor,
+                );
+                let world = &mut loader.content.actors.world;
+                if let Ok((human, entity)) = world.human_and_entity_mut(actor) {
+                    human.stop_script_motion();
+                    human.apply_do_aimed(false);
+                    {
+                        let ai = entity.game_init_state_mut();
+                        ai.group_id = 0;
+                        ai.fight_target = None;
+                        ai.flee_from = None;
+                        ai.logs.logs.clear();
+                        ai.action_manager.script_job = None;
+                        ai.action_manager.event_job = None;
+                        ai.ai_state_flags &= !ENTITYF_NOSTATESWITCH;
+                        if ai.ai_state == ENTITY_STATE_HOSTILE {
+                            ai.ai_state = ENTITY_STATE_SCRIPT;
+                            ai.ai_substate = 0;
+                        }
+                    }
+                    let mut proc_state = entity.process_state();
+                    proc_state.visibility_bits &= !ENTITYF_NOSTATESWITCH;
+                    entity.store_process_state(&proc_state);
+                } else if let Ok(entity) = world.entity_mut(actor) {
+                    {
+                        let ai = entity.game_init_state_mut();
+                        ai.group_id = 0;
+                        ai.fight_target = None;
+                        ai.flee_from = None;
+                        ai.logs.logs.clear();
+                        ai.action_manager.script_job = None;
+                        ai.action_manager.event_job = None;
+                        ai.ai_state_flags &= !ENTITYF_NOSTATESWITCH;
+                        if ai.ai_state == ENTITY_STATE_HOSTILE {
+                            ai.ai_state = ENTITY_STATE_SCRIPT;
+                            ai.ai_substate = 0;
+                        }
+                    }
+                    let mut proc_state = entity.process_state();
+                    proc_state.visibility_bits &= !ENTITYF_NOSTATESWITCH;
+                    entity.store_process_state(&proc_state);
+                }
+            }
+            state.tactical_orders.retain(|(a, _)| *a != actor);
+            state.active_car_escapes.retain(|o| o.actor != actor);
+            state.entity_ai_states.remove(&actor.identity());
         }
 
         // 9. `ENEMY_GROUP_CHCIPNI_HAJZLE`: alert owner and squad receivers into hostile combat.
@@ -1240,6 +1319,11 @@ impl MissionLoadSession {
         };
         let world = &mut loader.content.actors.world;
         if let Ok((human, entity)) = world.human_and_entity_mut(actor) {
+            {
+                let mut proc_state = entity.process_state();
+                proc_state.visibility_bits |= ENTITYF_NOSTATESWITCH;
+                entity.store_process_state(&proc_state);
+            }
             let ai = entity.game_init_state_mut();
             ai.ai_state = ai_state;
             ai.ai_substate = substate as i32;
@@ -1517,16 +1601,49 @@ impl MissionLoadSession {
         }
     }
 
-    /// Step active `ENEMY_CAR_ESCAPE` and tactical movement orders on each
-    /// script action tick.
+    /// Step active `ENEMY_CAR_ESCAPE`, timed `ENTITY_SETSTATE` durations, and
+    /// tactical movement orders on each script action tick.
     pub(in crate::mission_load_session) fn tick_m59_script_orders(
         &mut self,
         state: &mut MissionScriptTickState,
         dt_ms: u32,
     ) {
         state.tick_console_toasts(dt_ms);
+        self.tick_entity_set_state_timers(state, dt_ms);
         self.tick_car_escape_orders(state, dt_ms);
         self.tick_tactical_move_orders(state, dt_ms);
+    }
+
+    fn tick_entity_set_state_timers(&mut self, state: &mut MissionScriptTickState, dt_ms: u32) {
+        if state.entity_ai_states.is_empty() || dt_ms == 0 {
+            return;
+        }
+        let mut expired_actors = Vec::new();
+        for (&entity_id, &mut (_, _, ref mut remaining_ms)) in &mut state.entity_ai_states {
+            if *remaining_ms == 0 {
+                continue;
+            }
+            *remaining_ms = remaining_ms.saturating_sub(dt_ms);
+            if *remaining_ms == 0 {
+                expired_actors.push(entity_id);
+            }
+        }
+        if expired_actors.is_empty() {
+            return;
+        }
+        if let Some(loader) = self.loader.as_mut() {
+            let world = &mut loader.content.actors.world;
+            for entity_id in expired_actors {
+                if let Some(actor) = find_live_actor_by_identity(world, entity_id) {
+                    if let Ok(entity) = world.entity_mut(actor) {
+                        entity.game_init_state_mut().ai_state_flags &= !ENTITYF_NOSTATESWITCH;
+                        let mut proc_state = entity.process_state();
+                        proc_state.visibility_bits &= !ENTITYF_NOSTATESWITCH;
+                        entity.store_process_state(&proc_state);
+                    }
+                }
+            }
+        }
     }
 
     fn tick_car_escape_orders(&mut self, state: &mut MissionScriptTickState, dt_ms: u32) {
