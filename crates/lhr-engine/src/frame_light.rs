@@ -70,29 +70,7 @@ impl I3dLightState {
         }
     }
 }
-/// Descriptive owner for the original CRT rand stream used by light creation.
-/// It is explicit state, not a fixed random result or system RNG substitution.
-#[derive(Debug)]
-pub struct LightCrtRandom {
-    state: u32,
-}
-impl Default for LightCrtRandom {
-    fn default() -> Self {
-        Self { state: 1 }
-    }
-}
-impl LightCrtRandom {
-    pub fn seed(&mut self, state: u32) {
-        self.state = state;
-    }
-    pub fn state(&self) -> u32 {
-        self.state
-    }
-    pub(crate) fn next_value(&mut self) -> u32 {
-        self.state = self.state.wrapping_mul(214013).wrapping_add(2531011);
-        (self.state >> 16) & 0x7fff
-    }
-}
+pub use lhr_math_native::light_crt_random::LightCrtRandom;
 /// Fog-kind set shared by the sector owner (AddLight/DeleteLight/UpdateV
 /// fog arms, PC RVAs 0x4f3d0/0x4f550/0x20d10): FOG/POINTAMBIENT/POINTFOG.
 pub(crate) fn light_is_fog_kind(kind: u32) -> bool {

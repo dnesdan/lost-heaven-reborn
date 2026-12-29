@@ -2728,7 +2728,7 @@ impl MissionLoadSession {
 
     /// [`MissionLoadSession::player_navi_for_init`] with the host
     /// presentation receiving the loading screen's `Present`.
-    pub(crate) fn player_navi_for_init_presented(
+    pub fn player_navi_for_init_presented(
         &mut self,
         present: &mut dyn FnMut(
             crate::load_scene_callback::LoadingScreenFrame<'_>,

@@ -1,7 +1,28 @@
 //! Reusable engine components for the Rust rewrite.
 // Tests build exact native flag words as all-ones masks (`u32::MAX & !FLAG`)
 // so each cleared bit stays visible; production code keeps the lint.
+#![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::identity_op))]
+
+pub use lhr_ls3df::{
+    animation_set_keys, billboard_state, buffer_managers, driver_state, driver_strings,
+    driver_visual_factory, frame_delta, frame_dispatch, frame_name_comparison, frame_user,
+    frame_volume, i3d_object, interpolator, ishow_renderer, itexture, managed_visual_resources,
+    mesh_bounds, model_tick, presentation_material, projector_pass, render_clip, render_core,
+    render_ib, render_lod, render_state, render_vb, rotation_animation, scene_file_load,
+    scene_tick, shadow_pass, singlemesh_bounds, singlemesh_deformation, singlemorph_state,
+    singlemorph_visual, target_direction, texture_manager, visual_resources,
+};
+pub use lhr_math_native::{c_str, cpu_info, native_matrix, native_precision, native_transform};
+pub use lhr_script_vm::{
+    named_script, program_compiler, program_entity_parameters, program_instructions,
+    program_parameters, program_parser, program_zero_parameters,
+};
+pub use lhr_ui_hud::{
+    game_options, load_save_ui, mafia_hud_assets, main_menu, menu, menu_draw_resources,
+    menu_native_drawing, menu_rendering, menu_text_drawing, original_config, original_language,
+    text_database,
+};
 
 pub mod actor_animation;
 pub mod actor_frames;
@@ -21,11 +42,9 @@ pub mod animation_catalog;
 pub mod animation_controller;
 pub mod animation_index;
 pub mod animation_pose;
-pub mod animation_set_keys;
 pub mod animation_set_store;
 mod arena_frame_names;
 pub mod ballistics_fx;
-pub mod billboard_state;
 pub mod binary_savegame;
 pub mod box_new_actor;
 pub mod break_plain_glass;
@@ -33,8 +52,6 @@ pub mod break_plain_glass_lifecycle;
 pub mod break_plain_glass_merge;
 pub mod break_plain_glass_update;
 pub mod bridge_actor;
-pub mod buffer_managers;
-pub mod c_str;
 pub mod campaign_missions;
 pub mod canonical_city_cache;
 mod canonical_scene2_models;
@@ -70,7 +87,6 @@ pub mod collision_world;
 pub mod collision_world_driving;
 pub mod collision_world_driving_contacts;
 pub mod combat_gameplay;
-pub mod cpu_info;
 pub mod crash_actor;
 pub mod crash_actors;
 pub mod cutscene_camera;
@@ -85,9 +101,6 @@ pub mod dog_actor;
 pub mod door_actor;
 pub mod driver_lifecycle;
 pub mod driver_scene;
-pub mod driver_state;
-pub mod driver_strings;
-pub mod driver_visual_factory;
 pub mod driving_vehicle_tables;
 pub mod driving_world_assets;
 pub mod dyn_object_actor;
@@ -99,8 +112,6 @@ pub mod force_feedback;
 pub mod frame_area;
 pub mod frame_callback;
 pub mod frame_camera;
-pub mod frame_delta;
-pub mod frame_dispatch;
 pub mod frame_dummy;
 pub mod frame_emitor;
 pub mod frame_fast_lookup;
@@ -108,7 +119,6 @@ pub mod frame_hierarchy_bounds;
 pub mod frame_light;
 pub mod frame_lookup;
 pub mod frame_mirror;
-pub mod frame_name_comparison;
 pub mod frame_occluder;
 pub mod frame_portal;
 pub mod frame_projector;
@@ -116,8 +126,6 @@ pub mod frame_sector;
 pub mod frame_shadow;
 pub mod frame_sound;
 pub mod frame_transform;
-pub mod frame_user;
-pub mod frame_volume;
 pub mod freeride_gameplay;
 pub mod game_actor_lists;
 pub mod game_ai_segments;
@@ -139,7 +147,6 @@ pub mod game_inter_city;
 pub mod game_loadsave_controls;
 pub mod game_loadsave_lifecycle;
 pub mod game_mission_systems;
-pub mod game_options;
 pub mod game_spatial_sound;
 pub mod game_track_resources;
 pub mod game_weather_apply;
@@ -150,33 +157,19 @@ pub mod host_scene_adapters;
 pub mod human_actor;
 pub mod human_anim_blender;
 pub mod human_move_coll;
-pub mod i3d_object;
 pub mod indexed_sound_manager;
 pub mod indicators;
 pub mod input_keyboard;
 pub mod inspection_lod;
-pub mod interpolator;
 pub mod inventory_system;
-pub mod ishow_renderer;
-pub mod itexture;
 pub mod joint_state;
 pub mod landscape_roam;
 pub mod load_scene_callback;
 pub mod loaded_visual_resources;
-pub mod loading_surface;
-pub mod mafia_hud_assets;
-pub mod main_menu;
-pub mod managed_visual_resources;
 pub mod maps_dirs;
-pub mod menu;
-pub mod menu_draw_resources;
-pub mod menu_native_drawing;
-pub mod menu_rendering;
 pub mod menu_session_resources;
 pub mod menu_shared_resources;
 pub mod menu_startup_language;
-pub mod menu_text_drawing;
-pub mod mesh_bounds;
 pub mod mise01_mission;
 pub mod mission_actor_lists;
 pub mod mission_actor_stream;
@@ -198,16 +191,9 @@ pub mod mission_session_roads;
 pub mod mission_world_completeness;
 pub mod model_animation_runtime;
 pub mod model_loading;
-pub mod model_tick;
-pub mod named_script;
-pub mod native_matrix;
-pub mod native_precision;
-pub mod native_transform;
 pub mod null_material_lighting;
 mod occluder_visibility;
-pub mod original_config;
 mod original_data_chunk;
-pub mod original_language;
 pub mod original_logo;
 pub mod original_program;
 pub mod original_system;
@@ -224,15 +210,7 @@ pub mod police_pursuit;
 pub mod police_state;
 mod portal_visibility;
 mod presentation_lighting;
-pub mod presentation_material;
-pub mod program_compiler;
-pub mod program_entity_parameters;
-pub mod program_instructions;
-pub mod program_parameters;
-pub mod program_parser;
 pub mod program_patch;
-pub mod program_zero_parameters;
-pub mod projector_pass;
 pub mod pumper_actor;
 mod race_course;
 pub mod race_opponent;
@@ -242,27 +220,18 @@ pub mod racing_manager;
 pub mod racing_ui_camera;
 pub mod rail_generator;
 pub mod railway_actor;
-pub mod render_clip;
-pub mod render_core;
-pub mod render_ib;
-pub mod render_lod;
-pub mod render_state;
-pub mod render_vb;
 pub mod replay_state;
 pub mod rmorf;
 pub mod road_network;
-pub mod rotation_animation;
 pub mod runtime;
 pub mod runtime_audio;
 pub mod save_profile;
 pub mod scene_animation_runtime;
-pub mod scene_file_load;
 pub mod scene_lightness;
 pub mod scene_ownership;
 pub mod scene_projection;
 pub mod scene_render;
 pub mod scene_resources;
-pub mod scene_tick;
 pub mod scene_visibility;
 pub mod scene_weather;
 pub mod scene_weather_dummy;
@@ -278,14 +247,9 @@ pub mod session_input;
 pub mod session_vehicle_audio_bridge;
 pub mod session_world_fx;
 pub mod shadow_def_store;
-pub mod shadow_pass;
 pub mod singlemesh_binding;
-pub mod singlemesh_bounds;
-pub mod singlemesh_deformation;
 pub mod singlemesh_lifecycle;
 pub mod singlemesh_pose;
-pub mod singlemorph_state;
-pub mod singlemorph_visual;
 pub mod sledovacka;
 pub mod startup_asset_backend;
 pub mod traffic_car_actor;
@@ -297,10 +261,7 @@ pub mod vehicle_runtime_effects;
 
 pub mod skeletal_animation;
 pub mod skeletal_playback;
-pub mod target_direction;
 pub mod target_state;
-pub mod text_database;
-pub mod texture_manager;
 pub mod vehicle_bodycol;
 pub mod vehicle_bodycol_records;
 pub mod vehicle_car_body_dynamic;
@@ -338,55 +299,21 @@ pub mod weather_particles;
 pub mod web_path_graph;
 
 pub mod visual_replacement;
-pub mod visual_resources;
 
-// Wave 11 / Milestone 17 modules (390 Game.exe ports)
-pub mod ai_driver_ops;
-pub mod ai_entity_combat;
-pub mod ai_entity_core;
-pub mod ai_sensors_wayfind;
-pub mod camera_controller;
-pub mod car_actor_methods;
-pub mod collision_queries;
-pub mod game_mission_core;
-pub mod game_mission_world;
-pub mod load_save_ui;
-pub mod vehicle_effects_sounds;
-pub mod vehicle_runtime_ops;
-
-// Wave 12 / Milestone 18 modules (95 LS3DF.dll + 412 Game.exe = 507 ports)
-pub mod ai_groups_follow;
-pub mod ai_logs_fight_police;
-pub mod cache_chunk_i3d_helpers;
-pub mod game_free_helpers_a;
-pub mod game_free_helpers_b;
-pub mod ls3df_ishow_igraph;
-pub mod ls3df_mesh_list_ops;
-pub mod ls3df_scene_visual_ops;
-pub mod menu_stream_circuit;
-pub mod ph_things_wagon_seats;
-pub mod player_pumper_using;
-pub mod program_cutscene_effects;
-pub mod traffic_ped_ops;
-
-// Wave 13 / Milestone 19 modules (ALL 559 remaining non-STL/non-CRT Game.exe ports!)
-pub mod game_actors_combat_a;
-pub mod game_actors_combat_b;
-pub mod game_actors_misc;
-pub mod game_ai_fight_police;
-pub mod game_ai_roads_web;
-pub mod game_i3d_caches_core;
-pub mod game_mission_misc;
-pub mod game_mission_particles;
-pub mod game_rail_glass_veh;
-pub mod game_str_math_core;
-pub mod game_tail_helpers;
-pub mod game_ui_championship;
-pub mod game_ui_menu_misc;
-
-// Wave 14 / Milestone 20 modules (Final 15 Game.exe + Final 9 Setup.exe -> 100% non-STL/non-CRT across ALL 4 binaries!)
-pub mod game_final_parity;
-pub mod setup_czech_parity;
+// Wave 11–14 modules (39 pure-std modules extracted to lhr-decomp-parity;
+// load_save_ui extracted to lhr-ui-hud).
+pub use lhr_decomp_parity::{
+    ai_driver_ops, ai_entity_combat, ai_entity_core, ai_groups_follow, ai_logs_fight_police,
+    ai_sensors_wayfind, cache_chunk_i3d_helpers, camera_controller, car_actor_methods,
+    collision_queries, game_actors_combat_a, game_actors_combat_b, game_actors_misc,
+    game_ai_fight_police, game_ai_roads_web, game_final_parity, game_free_helpers_a,
+    game_free_helpers_b, game_i3d_caches_core, game_mission_core, game_mission_misc,
+    game_mission_particles, game_mission_world, game_rail_glass_veh, game_str_math_core,
+    game_tail_helpers, game_ui_championship, game_ui_menu_misc, ls3df_ishow_igraph,
+    ls3df_mesh_list_ops, ls3df_scene_visual_ops, menu_stream_circuit, ph_things_wagon_seats,
+    player_pumper_using, program_cutscene_effects, setup_czech_parity, traffic_ped_ops,
+    vehicle_effects_sounds, vehicle_runtime_ops,
+};
 
 /// Original engine-library namespace, without moving existing modules or
 /// claiming an additional DLL/Cargo package or a complete LS3DF reconstruction.

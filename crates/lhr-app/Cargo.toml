@@ -1,0 +1,38 @@
+[package]
+name = "lhr-app"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lhr-engine"
+path = "src/main.rs"
+
+[dependencies]
+lhr-assets = { path = "../lhr-assets" }
+lhr-render = { path = "../lhr-render" }
+lhr-engine = { path = "../lhr-engine" }
+wgpu = { version = "=24.0.5", default-features = false, features = ["wgsl", "metal"] }
+winit = { version = "=0.30.12", default-features = false, features = ["rwh_06", "x11"] }
+pollster = "=0.4.0"
+glam = "=0.29.3"
+png = "=0.17.16"
+egui = { version = "=0.31.1", optional = true }
+egui-wgpu = { version = "=0.31.1", optional = true }
+egui-winit = { version = "=0.31.1", default-features = false, optional = true }
+
+# Host local-time read for the HUD constructor's GetLocalTime (probe only;
+# see src/host_local_time.rs). Both versions are already in Cargo.lock.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.52.0", features = ["Win32_Foundation", "Win32_System_SystemInformation"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"
+
+[features]
+default = []
+engine-lab = ["dep:egui", "dep:egui-wgpu", "dep:egui-winit"]
+
+[lints]
+workspace = true

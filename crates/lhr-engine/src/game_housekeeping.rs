@@ -5702,23 +5702,6 @@ pub struct InvisibleActor {
 /// ring (mafia-re 2a0d9f5 game/tools.cpp:855-936, game/tools.h:197-226).
 pub use crate::game_tail_helpers::SoundArena;
 
-impl SoundArena {
-    /// Whether every member holds its `Init` zero.
-    pub fn is_cleared(&self) -> bool {
-        *self == Self::default()
-    }
-
-    /// Stage a nonempty ring before testing the game's Init reset.
-    #[cfg(test)]
-    pub(crate) fn stage(&mut self, id: u8, last: usize, next_clear: u32) {
-        for sound in &mut self.sounds {
-            sound.id = u32::from(id);
-        }
-        self.last = last;
-        self.next_clear = next_clear;
-    }
-}
-
 /// `C_game::S_enemy_talk` (mafia-re game/mission/game.h:291-295 at pin
 /// fe7e746, member names mafia-re's): a borrowed human and its
 /// dubbing channel.

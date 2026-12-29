@@ -90,7 +90,15 @@ RW_DATA_OWN_TOTAL = len(RW_DATA_OWN_RVAS) + RW_DATA_BINJA_ONLY_GAP  # 62
 OWN_TOTAL_BY_SHA = {RW_DATA_SHA256: RW_DATA_OWN_TOTAL}
 # Rust crate root per symbol prefix: rw_data ports live in lhr-assets, not
 # lhr-engine.
-CRATE_OF_SYMBOL_ROOT = {"lhr_engine": "lhr-engine", "lhr_assets": "lhr-assets"}
+CRATE_OF_SYMBOL_ROOT = {
+    "lhr_engine": "lhr-engine",
+    "lhr_assets": "lhr-assets",
+    "lhr_math_native": "lhr-math-native",
+    "lhr_decomp_parity": "lhr-decomp-parity",
+    "lhr_script_vm": "lhr-script-vm",
+    "lhr_ls3df": "lhr-ls3df",
+    "lhr_ui_hud": "lhr-ui-hud",
+}
 
 
 def load_ledger():

@@ -957,20 +957,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "lhr-assets"
-version = "0.1.0"
-
-[[package]]
-name = "lhr-engine"
+name = "lhr-app"
 version = "0.1.0"
 dependencies = [
- "cpal",
  "egui",
  "egui-wgpu",
  "egui-winit",
  "glam",
- "lewton",
  "lhr-assets",
+ "lhr-engine",
  "lhr-render",
  "libc",
  "png",
@@ -981,6 +976,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "lhr-assets"
+version = "0.1.0"
+
+[[package]]
+name = "lhr-decomp-parity"
+version = "0.1.0"
+
+[[package]]
+name = "lhr-engine"
+version = "0.1.0"
+dependencies = [
+ "cpal",
+ "glam",
+ "lewton",
+ "lhr-assets",
+ "lhr-decomp-parity",
+ "lhr-ls3df",
+ "lhr-math-native",
+ "lhr-render",
+ "lhr-script-vm",
+ "lhr-ui-hud",
+ "png",
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
+name = "lhr-ls3df"
+version = "0.1.0"
+dependencies = [
+ "lhr-assets",
+ "lhr-math-native",
+ "lhr-render",
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
+name = "lhr-math-native"
+version = "0.1.0"
+
+[[package]]
 name = "lhr-render"
 version = "0.1.0"
 dependencies = [
@@ -989,6 +1026,20 @@ dependencies = [
  "png",
  "pollster",
  "wgpu",
+]
+
+[[package]]
+name = "lhr-script-vm"
+version = "0.1.0"
+
+[[package]]
+name = "lhr-ui-hud"
+version = "0.1.0"
+dependencies = [
+ "lhr-assets",
+ "lhr-ls3df",
+ "lhr-math-native",
+ "lhr-render",
 ]
 
 [[package]]

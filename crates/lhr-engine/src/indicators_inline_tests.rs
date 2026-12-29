@@ -1745,3 +1745,184 @@ fn rva_1fb060_draw_all_emits_ordered_ops_and_clears_empty_mission_help() {
         HudDrawOp::DrawText { text, color: 0xffff_0000, .. } if text == "Out of City Limits"
     )));
 }
+
+#[test]
+fn indicators_load_save_stops_at_reset_values_after_loading_assets() {
+    use crate::game_loadsave_lifecycle::LoadSaveEffects;
+    use crate::itexture::{
+        CpuTextureStorage, CpuTextureSurface, TextureImageError, TextureImageSource, TextureKey,
+        TextureResources,
+    };
+    use crate::menu_draw_resources::{
+        CpuMenuTextureFactory, MenuDrawResources, MenuFontLanguage, MenuFontMetricsSource,
+        MenuTextDatabase, MenuTextureBackend,
+    };
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Event {
+        Create(Vec<u8>),
+        CreateIndicator(Vec<u8>, Option<Vec<u8>>, u32),
+        Release(TextureKey),
+        Read(Vec<u8>),
+    }
+
+    type Events = Rc<RefCell<Vec<Event>>>;
+
+    fn indicator_bmp(pixel: [u8; 3]) -> Vec<u8> {
+        let mut bytes = vec![0; 54];
+        bytes[..2].copy_from_slice(b"BM");
+        bytes[2..6].copy_from_slice(&70u32.to_le_bytes());
+        bytes[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bytes[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bytes[18..22].copy_from_slice(&2u32.to_le_bytes());
+        bytes[22..26].copy_from_slice(&2u32.to_le_bytes());
+        bytes[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bytes[28..30].copy_from_slice(&24u16.to_le_bytes());
+        for _ in 0..2 {
+            bytes.extend(pixel);
+            bytes.extend(pixel);
+            bytes.extend([0, 0]);
+        }
+        bytes
+    }
+
+    fn texture_image() -> Vec<u8> {
+        let mut bytes = vec![0; 18];
+        bytes[2] = 2;
+        bytes[12] = 2;
+        bytes[14] = 2;
+        bytes[16] = 32;
+        bytes[17] = 0x20;
+        bytes.extend_from_slice(&[3, 2, 1, 17, 6, 5, 4, 34, 9, 8, 7, 51, 12, 11, 10, 68]);
+        bytes
+    }
+
+    fn font_image(height: f32) -> Vec<u8> {
+        let mut bytes = vec![0; 0x101c];
+        bytes[..4].copy_from_slice(b"GFnt");
+        bytes[8..12].copy_from_slice(&height.to_le_bytes());
+        bytes[12..16].copy_from_slice(&1.0f32.to_le_bytes());
+        bytes[16..20].copy_from_slice(&0.1f32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&0.02f32.to_le_bytes());
+        bytes[24..28].copy_from_slice(&0.3f32.to_le_bytes());
+        bytes
+    }
+
+    fn language_image(suffix: &[u8], glyph: u16) -> Vec<u8> {
+        let mut bytes = vec![0; 56 + 256 * 2];
+        bytes[..6].copy_from_slice(b"Langxx");
+        bytes[8..12].copy_from_slice(b"Test");
+        bytes[40..40 + suffix.len()].copy_from_slice(suffix);
+        let offset = 56 + usize::from(b'A') * 2;
+        bytes[offset..offset + 2].copy_from_slice(&glyph.to_le_bytes());
+        bytes
+    }
+
+    struct Images;
+
+    impl TextureImageSource for Images {
+        fn read_image(&mut self, path: &[u8]) -> Result<Vec<u8>, TextureImageError> {
+            if path.ends_with(b".bmp") {
+                let pixels = if path.ends_with(b"+.bmp") {
+                    [64; 3]
+                } else {
+                    [3, 2, 1]
+                };
+                return Ok(indicator_bmp(pixels));
+            }
+            Ok(texture_image())
+        }
+    }
+
+    struct LoggedTextures {
+        factory: CpuMenuTextureFactory<Images>,
+        events: Events,
+    }
+
+    impl MenuTextureBackend for LoggedTextures {
+        fn create_alpha_texture(&mut self, name: &[u8]) -> Result<Option<TextureKey>, String> {
+            self.events.borrow_mut().push(Event::Create(name.to_vec()));
+            self.factory.create_alpha_texture(name)
+        }
+
+        fn create_indicator_texture(
+            &mut self,
+            name: &[u8],
+            alpha: Option<&[u8]>,
+            flags: u32,
+        ) -> Result<Option<TextureKey>, String> {
+            self.events.borrow_mut().push(Event::CreateIndicator(
+                name.to_vec(),
+                alpha.map(<[u8]>::to_vec),
+                flags,
+            ));
+            self.factory.create_indicator_texture(name, alpha, flags)
+        }
+
+        fn release_texture(&mut self, key: TextureKey) -> Result<(), String> {
+            self.events.borrow_mut().push(Event::Release(key));
+            self.factory.release_texture(key)
+        }
+
+        fn texture_surface(&self, key: TextureKey) -> Result<&CpuTextureSurface, String> {
+            self.factory.texture_surface(key)
+        }
+
+        fn cpu_texture_context(&self) -> Option<(&TextureResources, &CpuTextureStorage)> {
+            self.factory.cpu_texture_context()
+        }
+    }
+
+    struct Metrics {
+        result: Result<Option<Vec<u8>>, String>,
+        events: Events,
+    }
+
+    impl MenuFontMetricsSource for Metrics {
+        fn read_font_metrics(&mut self, path: &[u8]) -> Result<Option<Vec<u8>>, String> {
+            self.events.borrow_mut().push(Event::Read(path.to_vec()));
+            self.result.clone()
+        }
+    }
+
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let mut owner = MenuDrawResources::new(
+        MenuTextDatabase::new(),
+        LoggedTextures {
+            factory: CpuMenuTextureFactory::new(
+                TextureResources::new().unwrap(),
+                CpuTextureStorage::default(),
+                Images,
+            )
+            .unwrap(),
+            events: Rc::clone(&events),
+        },
+    );
+    owner
+        .install_language(MenuFontLanguage::Primary, &language_image(b"_en", 11))
+        .unwrap();
+    owner
+        .install_language(MenuFontLanguage::Credits, &language_image(b"_cz", 22))
+        .unwrap();
+    let mut state = IndicatorsState::constructed(TimerClock {
+        hour: 0,
+        minute: 0,
+        second: 0,
+    });
+    let mut metrics = Metrics {
+        result: Ok(Some(font_image(2.0))),
+        events: Rc::clone(&events),
+    };
+    let mut effects = IndicatorsLoadSave::new(&mut state).with_assets(&mut owner, &mut metrics);
+    assert_eq!(
+        effects.create_indicators(),
+        Err(IndicatorsEffectError::Unavailable(
+            "complete Indicators::ResetValues"
+        ))
+    );
+    assert_eq!(events.borrow().len(), 18);
+    effects.destroy_indicators().unwrap();
+    assert_eq!(events.borrow().len(), 32);
+}

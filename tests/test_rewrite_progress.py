@@ -1074,7 +1074,7 @@ class RewriteProgressTests(unittest.TestCase):
             "rva": "0x7a380",
             "va": "0x1007a380",
             "name": "CompressTexture test",
-            "symbol": "lhr_engine::itexture::texture_surface::compress_texture",
+            "symbol": "lhr_ls3df::itexture::texture_surface::compress_texture",
             "tier": "contract",
             "evidence": "test only",
         })
@@ -1090,7 +1090,7 @@ class RewriteProgressTests(unittest.TestCase):
             "rva": "0x78190",
             "va": "0x10078190",
             "name": "presaved test",
-            "symbol": "lhr_engine::itexture::presaved_dxt_filename",
+            "symbol": "lhr_ls3df::itexture::presaved_dxt_filename",
             "tier": "contract",
             "evidence": "test only",
         })
@@ -1107,7 +1107,7 @@ class RewriteProgressTests(unittest.TestCase):
             "rva": "0x78190",
             "va": "0x10078190",
             "name": "presaved test",
-            "symbol": "lhr_engine::texture_factory::presaved_dxt_filename",
+            "symbol": "lhr_ls3df::texture_factory::presaved_dxt_filename",
             "tier": "contract",
             "evidence": "test only",
         })
@@ -1119,7 +1119,7 @@ class RewriteProgressTests(unittest.TestCase):
             script.validate_overlay(bad, libraries, by_sha)
         # Bogus intermediate segment must fail: load_image lives in
         # texture_load_image.rs, not in bogus_mid.
-        bad["functions"][-1]["symbol"] = "lhr_engine::itexture::bogus_mid::load_image"
+        bad["functions"][-1]["symbol"] = "lhr_ls3df::itexture::bogus_mid::load_image"
         with self.assertRaises(ValueError):
             script.validate_overlay(bad, libraries, by_sha)
 

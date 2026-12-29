@@ -1,0 +1,15 @@
+[package]
+name = "lhr-ui-hud"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+lhr-assets = { path = "../lhr-assets" }
+lhr-math-native = { path = "../lhr-math-native" }
+lhr-render = { path = "../lhr-render" }
+lhr-ls3df = { path = "../lhr-ls3df" }
+
+[lints]
+workspace = true

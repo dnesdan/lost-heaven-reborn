@@ -1,5 +1,15 @@
 [workspace]
-members = ["crates/lhr-assets", "crates/lhr-render", "crates/lhr-engine"]
+members = [
+    "crates/lhr-assets",
+    "crates/lhr-math-native",
+    "crates/lhr-decomp-parity",
+    "crates/lhr-script-vm",
+    "crates/lhr-render",
+    "crates/lhr-ls3df",
+    "crates/lhr-ui-hud",
+    "crates/lhr-engine",
+    "crates/lhr-app",
+]
 resolver = "3"
 
 [workspace.package]
