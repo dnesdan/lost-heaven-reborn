@@ -47,6 +47,22 @@ pub(crate) const CONSOLE_TOAST_DURATION_MS: u32 = 3500;
 /// Maximum queued `CONSOLE_ADDTEXT` HUD toasts retained simultaneously.
 const MAX_PENDING_CONSOLE_TOASTS: usize = 16;
 
+/// Extended weather parameters controlled by `WEATHER_SETPARAM` (`208`) beyond
+/// the core on/count/density/wind/snow fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WeatherParamState {
+    pub speed: f32,
+    pub len: f32,
+    pub width: f32,
+    pub color_high: u32,
+    pub color_low: u32,
+    pub max_dist: f32,
+    pub max_height: f32,
+    pub sectors: bool,
+    pub dummies: bool,
+    pub mode: u32,
+}
+
 /// Live script weather override controlled by `WEATHER_RESET` (`207`) and
 /// `WEATHER_SETPARAM` (`208`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -58,6 +74,7 @@ pub struct ScriptWeatherOverride {
     pub wind: [f32; 3],
     pub snow: bool,
     pub rain_intensity_override: Option<f32>,
+    pub params: WeatherParamState,
 }
 
 impl ScriptWeatherOverride {
@@ -71,6 +88,88 @@ impl ScriptWeatherOverride {
         } else {
             self.rain_intensity_override = Some(0.65);
         }
+    }
+
+    pub(crate) fn apply_ws_param(&mut self, ws_param: WsParam, value_bits: u32) {
+        self.active = true;
+        match ws_param {
+            WsParam::On => {
+                self.on = value_bits != 0;
+            }
+            WsParam::SectorTest => {
+                self.params.sectors = value_bits != 0;
+            }
+            WsParam::DummyTest => {
+                self.params.dummies = value_bits != 0;
+            }
+            WsParam::Color => {
+                self.params.color_high = value_bits;
+            }
+            WsParam::Color2 => {
+                self.params.color_low = value_bits;
+            }
+            WsParam::Density => {
+                let d = f32::from_bits(value_bits);
+                if d.is_finite() {
+                    self.density = d.max(0.0);
+                }
+            }
+            WsParam::Size => {
+                let s = f32::from_bits(value_bits);
+                if s.is_finite() {
+                    let clamped = s.max(0.0);
+                    self.params.len = clamped;
+                    self.params.width = clamped;
+                }
+            }
+            WsParam::Speed => {
+                let spd = f32::from_bits(value_bits);
+                if spd.is_finite() {
+                    self.params.speed = spd.max(0.0);
+                }
+            }
+            WsParam::RangeX => {
+                let rx = f32::from_bits(value_bits);
+                if rx.is_finite() {
+                    self.params.max_dist = rx.max(0.0);
+                }
+            }
+            WsParam::RangeY => {
+                let ry = f32::from_bits(value_bits);
+                if ry.is_finite() {
+                    self.params.max_height = ry.max(0.0);
+                }
+            }
+            WsParam::Count => {
+                self.count = (value_bits as i32).max(0);
+            }
+            WsParam::WindX => {
+                let w = f32::from_bits(value_bits);
+                if w.is_finite() {
+                    self.wind[0] = w;
+                }
+            }
+            WsParam::WindY => {
+                let w = f32::from_bits(value_bits);
+                if w.is_finite() {
+                    self.wind[1] = w;
+                }
+            }
+            WsParam::WindZ => {
+                let w = f32::from_bits(value_bits);
+                if w.is_finite() {
+                    self.wind[2] = w;
+                }
+            }
+            WsParam::Snow => {
+                self.snow = value_bits != 0;
+            }
+            WsParam::Mode => {
+                self.params.mode = value_bits;
+            }
+            WsParam::Last => {}
+        }
+        self.recompute_rain_intensity();
     }
 }
 
@@ -695,6 +794,7 @@ pub(in crate::mission_load_session) fn handle_m59_effect(
                 wind: [0.0; 3],
                 snow: false,
                 rain_intensity_override: Some(0.0),
+                params: WeatherParamState::default(),
             };
             vehicles.gameplay.weather_particles.rain_scene = false;
             vehicles.gameplay.weather_particles.rain_intensity = 0.0;
@@ -703,44 +803,10 @@ pub(in crate::mission_load_session) fn handle_m59_effect(
             let weather = &mut *m59.script_weather;
             weather.active = true;
             if let Some(ws_param) = WsParam::from_word(param as u32) {
-                match ws_param {
-                    WsParam::On => {
-                        weather.on = value_bits != 0;
-                    }
-                    WsParam::Count => {
-                        weather.count = (value_bits as i32).max(0);
-                    }
-                    WsParam::Density => {
-                        let d = f32::from_bits(value_bits);
-                        if d.is_finite() {
-                            weather.density = d.max(0.0);
-                        }
-                    }
-                    WsParam::WindX => {
-                        let w = f32::from_bits(value_bits);
-                        if w.is_finite() {
-                            weather.wind[0] = w;
-                        }
-                    }
-                    WsParam::WindY => {
-                        let w = f32::from_bits(value_bits);
-                        if w.is_finite() {
-                            weather.wind[1] = w;
-                        }
-                    }
-                    WsParam::WindZ => {
-                        let w = f32::from_bits(value_bits);
-                        if w.is_finite() {
-                            weather.wind[2] = w;
-                        }
-                    }
-                    WsParam::Snow => {
-                        weather.snow = value_bits != 0;
-                    }
-                    _ => {}
-                }
+                weather.apply_ws_param(ws_param, value_bits);
+            } else {
+                weather.recompute_rain_intensity();
             }
-            weather.recompute_rain_intensity();
             vehicles.gameplay.weather_particles.rain_scene = weather.on;
             if let Some(intensity) = weather.rain_intensity_override {
                 vehicles.gameplay.weather_particles.rain_intensity = intensity;
@@ -2062,5 +2128,44 @@ impl MissionLoadSession {
             }
             let _ = world.sync_on_foot_collisions(&mut self.arena, &mut self.collision, actor);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weather_setparam_stores_extended_weather_param_state() {
+        let mut weather = ScriptWeatherOverride::default();
+        weather.apply_ws_param(WsParam::On, 1);
+        weather.apply_ws_param(WsParam::Speed, 14.5_f32.to_bits());
+        weather.apply_ws_param(WsParam::Size, 0.75_f32.to_bits());
+        weather.apply_ws_param(WsParam::Color, 0x8060_6060);
+        weather.apply_ws_param(WsParam::Color2, 0x0040_4040);
+        weather.apply_ws_param(WsParam::RangeX, 32.0_f32.to_bits());
+        weather.apply_ws_param(WsParam::RangeY, 18.0_f32.to_bits());
+        weather.apply_ws_param(WsParam::SectorTest, 1);
+        weather.apply_ws_param(WsParam::DummyTest, 1);
+        weather.apply_ws_param(WsParam::Mode, 2);
+
+        assert!(weather.active);
+        assert!(weather.on);
+        assert_eq!(weather.params.speed, 14.5);
+        assert_eq!(weather.params.len, 0.75);
+        assert_eq!(weather.params.width, 0.75);
+        assert_eq!(weather.params.color_high, 0x8060_6060);
+        assert_eq!(weather.params.color_low, 0x0040_4040);
+        assert_eq!(weather.params.max_dist, 32.0);
+        assert_eq!(weather.params.max_height, 18.0);
+        assert!(weather.params.sectors);
+        assert!(weather.params.dummies);
+        assert_eq!(weather.params.mode, 2);
+
+        // Non-finite values must not corrupt stored finite parameters.
+        weather.apply_ws_param(WsParam::Speed, f32::NAN.to_bits());
+        weather.apply_ws_param(WsParam::RangeX, f32::INFINITY.to_bits());
+        assert_eq!(weather.params.speed, 14.5);
+        assert_eq!(weather.params.max_dist, 32.0);
     }
 }

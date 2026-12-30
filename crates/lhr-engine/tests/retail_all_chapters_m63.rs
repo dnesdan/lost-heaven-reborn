@@ -21,11 +21,15 @@ use lhr_engine::derived_scene_actors::{
 };
 use lhr_engine::driver_scene::DriverSceneScreen;
 use lhr_engine::game_camera_projection::GameCameraProjection;
+use lhr_engine::game_init_order::{InitStep, PresentedFrame};
+use lhr_engine::game_loadsave_controls::profile_bindings_after_load_save_init;
+use lhr_engine::game_loadsave_lifecycle::ProfileFileIntake;
 use lhr_engine::host_message_pump::HostMessagePumpMode;
 use lhr_engine::indicators::{IndicatorsState, TimerClock};
 use lhr_engine::load_scene_callback::{LoadingScreenDevice, LoadingScreenFrame};
 use lhr_engine::mission_load_session::{
-    GameplayInputState, MissionLoadSession, MissionOwnedCounts,
+    FreerideAttempt, FreeridePresentation, FreerideRequest, FreerideResult, FreerideRunError,
+    FreerideStep, GameplayInputState, MissionLoadSession, MissionOwnedCounts,
 };
 use lhr_engine::mission_open_order::{OpenAttempt, OpenResult};
 use lhr_engine::model_loading::{ModelArena, ModelError};
@@ -37,7 +41,9 @@ use lhr_engine::original_program::{
 use lhr_engine::program_parameters::ScalarParameter;
 use lhr_engine::scene_ownership::SceneKey;
 use lhr_engine::scene_projection::SceneRenderBackend;
+use lhr_engine::scene_render::SceneSnapshotSequence;
 use lhr_engine::scene_resources::SceneScreen;
+use lhr_engine::session_input::KeyboardMouseInput;
 
 const EXTRA_RETAIL_SCENES: [&str; 5] = [
     "intermezzo02",
@@ -584,4 +590,184 @@ fn m63_retail_all_70_scenes_boot_game_init_tick_derived_actors_zero_leaks() {
             "expected at least one {required} instance across the 70 retail scenes, got {derived_counts:?}"
         );
     }
+}
+
+const RETAIL_FREERIDE_VARIANTS: [&str; 5] = [
+    "freeride",
+    "freeridenoc",
+    "freekrajina",
+    "freekrajinanoc",
+    "freeitaly",
+];
+
+#[test]
+fn retail_all_five_freeride_variants_spawn_and_survive_without_drowning() {
+    let Some(mafia_root) = retail_game_data_root() else {
+        eprintln!(
+            "[SKIP] retail_all_five_freeride_variants_spawn_and_survive_without_drowning: retail game data unavailable"
+        );
+        return;
+    };
+
+    let projection = GameCameraProjection {
+        global_mode: 0,
+        screen_flag_46f4: false,
+    };
+
+    for variant in RETAIL_FREERIDE_VARIANTS {
+        let installation = lhr_assets::Installation::open(&mafia_root)
+            .unwrap_or_else(|e| panic!("open installation for {variant}: {e:?}"));
+        let mut session = MissionLoadSession::new(installation, Pc24PrecisionState::new(false))
+            .unwrap_or_else(|e| panic!("MissionLoadSession::new for {variant}: {e:?}"));
+        session.set_permissive_original_data(true);
+        session
+            .select_host_message_pump(HostMessagePumpMode::NoWindow)
+            .unwrap_or_else(|e| panic!("select_host_message_pump for {variant}: {e:?}"));
+        session
+            .read_car_database_for_startup()
+            .unwrap_or_else(|e| panic!("read_car_database_for_startup for {variant}: {e}"));
+        // Default Freeride selection: car=1, flags=0, location=1, traffic/pedestrians/police=1.0.
+        session
+            .adopt_freeride_selection_host(1, 0, 1, 1.0, 1.0, 1.0)
+            .unwrap_or_else(|e| panic!("adopt_freeride_selection_host for {variant}: {e}"));
+        session
+            .install_indicators(IndicatorsState::constructed(TimerClock {
+                hour: 12,
+                minute: 0,
+                second: 0,
+            }))
+            .unwrap_or_else(|e| panic!("install_indicators for {variant}: {e:?}"));
+        session
+            .run_startup_prefix()
+            .unwrap_or_else(|e| panic!("run_startup_prefix for {variant}: {e}"));
+        session
+            .adopt_load_save_profile(ProfileFileIntake::NoProfileFile)
+            .unwrap_or_else(|e| panic!("adopt_load_save_profile for {variant}: {e}"));
+        let bindings = profile_bindings_after_load_save_init(ProfileFileIntake::NoProfileFile)
+            .unwrap_or_else(|e| panic!("profile_bindings_after_load_save_init for {variant}: {e}"));
+        let kb_input = KeyboardMouseInput::from_profile(bindings)
+            .unwrap_or_else(|e| panic!("KeyboardMouseInput::from_profile for {variant}: {e}"));
+        session
+            .adopt_keyboard_mouse_input(kb_input)
+            .unwrap_or_else(|e| panic!("adopt_keyboard_mouse_input for {variant}: {e}"));
+
+        let mut attempt = FreerideAttempt::default();
+        let mut screen = HeadlessScreen;
+        let mut renderer = HeadlessRenderer;
+        let mut sequence = SceneSnapshotSequence::default();
+        let mut present = |_frame: PresentedFrame<'_>| Ok(());
+        let start_result = session.start_freeride_mission_presented(
+            variant,
+            &mut attempt,
+            FreerideRequest {
+                model_directories: &[b"Models"],
+                projection,
+            },
+            &mut screen,
+            &mut renderer,
+            FreeridePresentation {
+                target: [1280, 720],
+                sequence: &mut sequence,
+                present: &mut present,
+            },
+        );
+
+        assert_eq!(
+            attempt.init().last(),
+            Some(InitStep::MarkInitialized),
+            "{variant}: Freeride GameInit did not reach MarkInitialized (result={start_result:?})"
+        );
+        match start_result {
+            Ok(FreerideResult::Returned) => {}
+            Err(FreerideRunError::Callback(failure))
+                if failure.step == FreerideStep::GameLoopSingle => {}
+            other => {
+                panic!("{variant}: start_freeride_mission_presented stopped unexpectedly: {other:?}")
+            }
+        }
+        assert!(
+            attempt.reached().contains(&FreerideStep::FreerideSetup),
+            "{variant}: expected FreerideSetup in reached steps: {:?}",
+            attempt.reached()
+        );
+        assert!(
+            attempt.reached().contains(&FreerideStep::FreerideSetupAfter),
+            "{variant}: expected FreerideSetupAfter in reached steps: {:?}",
+            attempt.reached()
+        );
+
+        let setup = session.freeride_setup_progress();
+        assert!(
+            setup.completed(),
+            "{variant}: FreerideSetup did not complete"
+        );
+        let player = setup
+            .player()
+            .unwrap_or_else(|| panic!("{variant}: Tommy player actor was not spawned"));
+        let car = setup
+            .car()
+            .unwrap_or_else(|| panic!("{variant}: TomyhoAuto car actor was not spawned"));
+        assert_eq!(
+            session.gameplay_tick_state().in_car,
+            Some(car),
+            "{variant}: Tommy ({player:?}) was not seated in TomyhoAuto ({car:?}) by FreerideSetupAfter"
+        );
+
+        let initial_pos = session
+            .player_select()
+            .map(|select| select.player_pos)
+            .unwrap_or([0.0; 3]);
+        let initial_yaw = session.gameplay_tick_state().player_yaw;
+        session.enable_mise01_mission(variant, initial_pos, initial_yaw);
+
+        let input = GameplayInputState::default();
+        for tick in 1..=30 {
+            let report = session
+                .tick_gameplay(16, &input)
+                .unwrap_or_else(|e| panic!("{variant}: tick_gameplay #{tick} failed: {e}"));
+            assert!(
+                !report.game_over,
+                "{variant}: Tommy died / drowned on tick #{tick} (player_pos={:?}, in_car={})",
+                report.player_pos, report.in_car
+            );
+        }
+
+        let gameplay = session.gameplay_tick_state();
+        assert_eq!(
+            gameplay.tick_count, 30,
+            "{variant}: expected 30 gameplay ticks"
+        );
+        assert!(
+            !gameplay.combat.game_over,
+            "{variant}: gameplay.combat.game_over became true after 30 ticks (hp={})",
+            gameplay.combat.player_health
+        );
+        assert!(
+            gameplay.combat.player_health > 0,
+            "{variant}: Tommy health dropped to {} after 30 ticks",
+            gameplay.combat.player_health
+        );
+
+        session
+            .discard_terminal_after_interrupted_init_host()
+            .unwrap_or_else(|e| {
+                panic!(
+                    "discard_terminal_after_interrupted_init_host({variant}) failed: {e:?}, detail={:?}",
+                    session.discard_failure()
+                )
+            });
+        let counts = session
+            .owned_counts()
+            .unwrap_or_else(|e| panic!("owned_counts({variant}) failed: {e:?}"));
+        let zero_leaks = counts == MissionOwnedCounts::default();
+        assert!(
+            zero_leaks,
+            "resource leak detected after tearing down {variant}: {counts:?}"
+        );
+    }
+
+    eprintln!(
+        "[Freeride E2E] Verified all {}/5 retail Freeride variants ({RETAIL_FREERIDE_VARIANTS:?}): Tommy + TomyhoAuto spawned & seated, 30 gameplay ticks survived with !game_over, zero_leaks=true",
+        RETAIL_FREERIDE_VARIANTS.len()
+    );
 }

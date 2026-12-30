@@ -13,7 +13,8 @@ use lhr_engine::{
     menu_gpu_widgets::{
         build_controls_gpu_batch, build_options_gpu_batch, MenuConflictPromptView,
         MenuControlsView, MenuLoadGameSlotView, MenuOptionsView, MenuRebindPromptView,
-        RetailMenuCatalog,
+        RetailMenuCatalog, MENU_DESIGN_HEIGHT, MENU_DESIGN_WIDTH, MENU_SCROLLBAR_WIDTH,
+        MENU_WINDOW_TITLE_HEIGHT,
     },
     save_profile::SaveSlotMetadata,
     session_hud_overlay::PauseMenuOverlay,
@@ -22,7 +23,7 @@ use lhr_render::{HudSpriteBatch, HudSpriteRun};
 use std::sync::Arc;
 use winit::{
     dpi::PhysicalSize,
-    event::{DeviceEvent, ElementState, MouseButton, WindowEvent},
+    event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent},
     keyboard::{KeyCode, PhysicalKey},
     window::Window,
 };
@@ -685,6 +686,730 @@ pub fn handle_options_modal_mouse(
     OptionsMenuKeyOutcome::RefreshOverlay { save: false }
 }
 
+// ============================================================================
+// Modal Mouse Hit-Testing & Pointer Helpers (matching `menu_gpu_widgets.rs`)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug)]
+struct ModalDesignTransform {
+    scale: f32,
+    offset_x: f32,
+    offset_y: f32,
+}
+
+impl ModalDesignTransform {
+    fn new(viewport: [u32; 2]) -> Option<Self> {
+        if viewport[0] == 0 || viewport[1] == 0 {
+            return None;
+        }
+        let vp_w = viewport[0] as f32;
+        let vp_h = viewport[1] as f32;
+        let scale = (vp_w / MENU_DESIGN_WIDTH).min(vp_h / MENU_DESIGN_HEIGHT);
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        Some(Self {
+            scale,
+            offset_x: (vp_w - MENU_DESIGN_WIDTH * scale) * 0.5,
+            offset_y: (vp_h - MENU_DESIGN_HEIGHT * scale) * 0.5,
+        })
+    }
+
+    fn rect(&self, design: [f32; 4]) -> [f32; 4] {
+        [
+            self.offset_x + design[0] * self.scale,
+            self.offset_y + design[1] * self.scale,
+            design[2] * self.scale,
+            design[3] * self.scale,
+        ]
+    }
+}
+
+fn point_in_rect(pos: [f32; 2], rect: [f32; 4]) -> bool {
+    pos[0].is_finite()
+        && pos[1].is_finite()
+        && rect[2] > 0.0
+        && rect[3] > 0.0
+        && pos[0] >= rect[0]
+        && pos[0] < rect[0] + rect[2]
+        && pos[1] >= rect[1]
+        && pos[1] < rect[1] + rect[3]
+}
+
+fn valid_window_rect(rect: [f32; 4]) -> bool {
+    rect.iter().all(|v| v.is_finite())
+        && rect[2] >= 40.0
+        && rect[3] >= 40.0
+        && rect[2] <= MENU_DESIGN_WIDTH
+        && rect[3] <= MENU_DESIGN_HEIGHT
+}
+
+fn valid_child_rect(rect: [f32; 4]) -> bool {
+    rect.iter().all(|v| v.is_finite())
+        && rect[2] >= 0.0
+        && rect[3] >= 0.0
+        && rect[2] <= MENU_DESIGN_WIDTH
+        && rect[3] <= MENU_DESIGN_HEIGHT
+}
+
+fn find_window_rect(
+    def: Option<&lhr_assets::MenuDefinition>,
+    target_id: Option<u32>,
+    fallback: [f32; 4],
+) -> [f32; 4] {
+    let Some(def) = def else {
+        return fallback;
+    };
+    if let Some(id) = target_id {
+        if let Some(item) = def.items.iter().find(|it| {
+            !it.is_upup() && it.kind == *b"dniw" && it.id == id && valid_window_rect(it.rect)
+        }) {
+            return item.rect;
+        }
+    }
+    def.items
+        .iter()
+        .find(|it| !it.is_upup() && it.kind == *b"dniw" && valid_window_rect(it.rect))
+        .map_or(fallback, |it| it.rect)
+}
+
+fn find_child_rect(
+    def: Option<&lhr_assets::MenuDefinition>,
+    id: u32,
+    kind: [u8; 4],
+    fallback: [f32; 4],
+) -> [f32; 4] {
+    let Some(def) = def else {
+        return fallback;
+    };
+    def.items
+        .iter()
+        .find(|it| !it.is_upup() && it.id == id && it.kind == kind && valid_child_rect(it.rect))
+        .map_or(fallback, |it| it.rect)
+}
+
+fn compute_scroll_window(selected: usize, total: usize, visible: usize) -> usize {
+    if total <= visible || visible == 0 {
+        return 0;
+    }
+    let half = visible / 2;
+    selected
+        .saturating_sub(half)
+        .min(total.saturating_sub(visible))
+}
+
+fn modal_header_height(win_h: f32, scale: f32) -> f32 {
+    (MENU_WINDOW_TITLE_HEIGHT * scale)
+        .min(win_h * 0.32)
+        .max(12.0)
+}
+
+/// Extract vertical scroll direction (`> 0` up, `< 0` down) from `MouseScrollDelta`.
+#[must_use]
+pub fn mouse_wheel_delta_y(delta: MouseScrollDelta) -> f32 {
+    match delta {
+        MouseScrollDelta::LineDelta(_, y) => y,
+        MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
+    }
+}
+
+/// Hit-test result for the unified Options / Controls / Conflict modal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OptionsModalHit {
+    OptionsRow(usize),
+    ControlsRow(usize),
+    ConflictButton { confirm_yes: bool },
+}
+
+/// Hit-test result for the Profile Selector and its Create/Rename/Delete child modals.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProfileModalHit {
+    Row(usize),
+    ConfirmButton,
+    CancelButton,
+}
+
+/// Hit-test a physical cursor coordinate against the GPU Pause Menu (`gamemenu.mnu`).
+#[must_use]
+pub fn hit_test_pause_menu_row(
+    catalog: &RetailMenuCatalog,
+    item_count: usize,
+    cursor_pos: [f32; 2],
+    viewport: [u32; 2],
+) -> Option<usize> {
+    if item_count == 0 {
+        return None;
+    }
+    let xf = ModalDesignTransform::new(viewport)?;
+    let retail_root = find_window_rect(
+        catalog.gamemenu.as_ref(),
+        Some(1),
+        [55.0, 60.0, 217.0, 190.0],
+    );
+    let row_h_design = 28.0f32;
+    let footer_h_design = 30.0f32;
+    let pad_y_design = 14.0f32;
+    let needed_h = MENU_WINDOW_TITLE_HEIGHT
+        + pad_y_design * 2.0
+        + (item_count.max(1) as f32) * row_h_design
+        + footer_h_design;
+    let win_w = retail_root[2].clamp(270.0, MENU_DESIGN_WIDTH - 40.0);
+    let win_h = retail_root[3].max(needed_h).min(MENU_DESIGN_HEIGHT - 40.0);
+    let win_x = retail_root[0].clamp(20.0, (MENU_DESIGN_WIDTH - win_w - 20.0).max(20.0));
+    let win_y = retail_root[1].clamp(20.0, (MENU_DESIGN_HEIGHT - win_h - 20.0).max(20.0));
+
+    let win = xf.rect([win_x, win_y, win_w, win_h]);
+    let header_h = modal_header_height(win[3], xf.scale);
+    let pad_x = 14.0 * xf.scale;
+    let footer_h = (footer_h_design * xf.scale).min((win[3] - header_h) * 0.25);
+    let footer_y = win[1] + win[3] - footer_h;
+    let list_top = win[1] + header_h + 10.0 * xf.scale;
+    let list_avail_h = (footer_y - list_top - 8.0 * xf.scale).max(12.0);
+    let row_h = (row_h_design * xf.scale).min(list_avail_h / (item_count.max(1) as f32));
+    let row_w = (win[2] - 2.0 * pad_x).max(8.0);
+
+    for idx in 0..item_count {
+        let ry = list_top + idx as f32 * row_h;
+        if ry + row_h > footer_y + 1.0 {
+            break;
+        }
+        if point_in_rect(cursor_pos, [win[0] + pad_x, ry, row_w, row_h]) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// Hit-test a physical cursor coordinate against the GPU Load/Save Game modal (`loadgame.mnu`).
+#[must_use]
+pub fn hit_test_load_game_row(
+    catalog: &RetailMenuCatalog,
+    slot_count: usize,
+    include_back_row: bool,
+    selected_index: usize,
+    cursor_pos: [f32; 2],
+    viewport: [u32; 2],
+) -> Option<usize> {
+    let total_rows = slot_count + usize::from(include_back_row);
+    if total_rows == 0 {
+        return None;
+    }
+    let xf = ModalDesignTransform::new(viewport)?;
+    let main_design = find_window_rect(
+        catalog.loadgame.as_ref(),
+        Some(2),
+        [307.0, 40.0, 450.0, 519.0],
+    );
+    let main_win = xf.rect(main_design);
+    let main_hdr_h = modal_header_height(main_win[3], xf.scale);
+
+    let list_rel = find_child_rect(
+        catalog.loadgame.as_ref(),
+        4,
+        *b"sniw",
+        [10.0, 17.0, 431.0, 422.0],
+    );
+    let client_x = main_win[0];
+    let client_y = main_win[1] + main_hdr_h;
+    let list_x = client_x + list_rel[0] * xf.scale;
+    let list_y = client_y + list_rel[1] * xf.scale;
+    let list_w = (list_rel[2] * xf.scale).min((main_win[2] - 20.0 * xf.scale).max(16.0));
+    let footer_h = 34.0 * xf.scale;
+    let max_list_h = (main_win[1] + main_win[3] - footer_h - list_y - 8.0 * xf.scale).max(20.0);
+    let list_h = (list_rel[3] * xf.scale).min(max_list_h);
+
+    let row_h = (28.0 * xf.scale).max(12.0);
+    let visible_rows = ((list_h / row_h).floor() as usize).max(1);
+    let selected = selected_index.min(total_rows.saturating_sub(1));
+    let scroll_start = compute_scroll_window(selected, total_rows, visible_rows);
+    let scrollable = total_rows > visible_rows;
+    let sb_w = if scrollable {
+        MENU_SCROLLBAR_WIDTH * xf.scale
+    } else {
+        0.0
+    };
+    let row_w = (list_w - sb_w - 4.0 * xf.scale).max(12.0);
+
+    for vis_idx in 0..visible_rows {
+        let row_idx = scroll_start + vis_idx;
+        if row_idx >= total_rows {
+            break;
+        }
+        let ry = list_y + vis_idx as f32 * row_h;
+        if point_in_rect(cursor_pos, [list_x, ry, row_w, row_h]) {
+            return Some(row_idx);
+        }
+    }
+    None
+}
+
+/// Hit-test a physical cursor coordinate against the GPU Profile Selector and its
+/// Create/Rename (`profilecreate.mnu`) or Confirm Delete (`profiledelete.mnu`) dialogs.
+#[must_use]
+pub fn hit_test_profile_select(
+    catalog: &RetailMenuCatalog,
+    profile_count: usize,
+    include_create_row: bool,
+    selected_index: usize,
+    editing_name: bool,
+    confirming_delete: bool,
+    cursor_pos: [f32; 2],
+    viewport: [u32; 2],
+) -> Option<ProfileModalHit> {
+    let xf = ModalDesignTransform::new(viewport)?;
+
+    if editing_name {
+        let modal_design = find_window_rect(
+            catalog.profilecreate.as_ref(),
+            Some(1),
+            [260.0, 220.0, 280.0, 160.0],
+        );
+        let mw = modal_design[2].max(320.0);
+        let mh = modal_design[3].max(176.0);
+        let mx = ((MENU_DESIGN_WIDTH - mw) * 0.5).max(20.0);
+        let my = ((MENU_DESIGN_HEIGHT - mh) * 0.5).max(20.0);
+        let mwin = xf.rect([mx, my, mw, mh]);
+        let mhdr = modal_header_height(mwin[3], xf.scale);
+
+        let edit_rel = find_child_rect(
+            catalog.profilecreate.as_ref(),
+            11,
+            *b"tide",
+            [15.0, 15.0, 250.0, 35.0],
+        );
+        let edit_x = mwin[0] + 16.0 * xf.scale;
+        let edit_y = mwin[1] + mhdr + 14.0 * xf.scale;
+        let edit_w = (mwin[2] - 32.0 * xf.scale).max(24.0);
+        let edit_h = (edit_rel[3] * xf.scale).clamp(20.0, 44.0);
+        let btn_y = edit_y + edit_h + 16.0 * xf.scale;
+        let btn_h = (26.0 * xf.scale).max(12.0);
+        let half_w = (edit_w * 0.5 - 6.0 * xf.scale).max(12.0);
+
+        if point_in_rect(cursor_pos, [edit_x, btn_y, half_w, btn_h]) {
+            return Some(ProfileModalHit::ConfirmButton);
+        }
+        if point_in_rect(
+            cursor_pos,
+            [edit_x + half_w + 12.0 * xf.scale, btn_y, half_w, btn_h],
+        ) {
+            return Some(ProfileModalHit::CancelButton);
+        }
+        return None;
+    }
+
+    if confirming_delete {
+        let modal_design = find_window_rect(
+            catalog.profiledelete.as_ref(),
+            Some(3),
+            [285.0, 170.0, 230.0, 180.0],
+        );
+        let mw = modal_design[2].max(320.0);
+        let mh = modal_design[3].max(185.0);
+        let mx = ((MENU_DESIGN_WIDTH - mw) * 0.5).max(20.0);
+        let my = ((MENU_DESIGN_HEIGHT - mh) * 0.5).max(20.0);
+        let mwin = xf.rect([mx, my, mw, mh]);
+        let mhdr = modal_header_height(mwin[3], xf.scale);
+        let inner_x = mwin[0] + 16.0 * xf.scale;
+        let inner_w = (mwin[2] - 32.0 * xf.scale).max(20.0);
+        let name_box_y = mwin[1] + mhdr + 12.0 * xf.scale;
+        let msg_y = name_box_y + 32.0 * xf.scale + 8.0 * xf.scale;
+        let btn_y = msg_y + 28.0 * xf.scale;
+        let btn_h = (26.0 * xf.scale).max(12.0);
+        let half_w = (inner_w * 0.5 - 6.0 * xf.scale).max(12.0);
+
+        if point_in_rect(cursor_pos, [inner_x, btn_y, half_w, btn_h]) {
+            return Some(ProfileModalHit::ConfirmButton);
+        }
+        if point_in_rect(
+            cursor_pos,
+            [inner_x + half_w + 12.0 * xf.scale, btn_y, half_w, btn_h],
+        ) {
+            return Some(ProfileModalHit::CancelButton);
+        }
+        return None;
+    }
+
+    let total_rows = profile_count + usize::from(include_create_row);
+    if total_rows == 0 {
+        return None;
+    }
+    let retail_win = find_window_rect(
+        catalog.profileselect.as_ref(),
+        Some(3),
+        [285.0, 170.0, 230.0, 180.0],
+    );
+    let win_w = retail_win[2].clamp(380.0, MENU_DESIGN_WIDTH - 40.0);
+    let win_h = retail_win[3].clamp(340.0, MENU_DESIGN_HEIGHT - 40.0);
+    let win_x = ((MENU_DESIGN_WIDTH - win_w) * 0.5).clamp(20.0, MENU_DESIGN_WIDTH - win_w - 20.0);
+    let win_y = ((MENU_DESIGN_HEIGHT - win_h) * 0.5).clamp(20.0, MENU_DESIGN_HEIGHT - win_h - 20.0);
+    let win = xf.rect([win_x, win_y, win_w, win_h]);
+    let header_h = modal_header_height(win[3], xf.scale);
+
+    let pad_x = 16.0 * xf.scale;
+    let inner_w = (win[2] - 2.0 * pad_x).max(12.0);
+    let footer_h = 34.0 * xf.scale;
+    let footer_y = win[1] + win[3] - footer_h;
+    let active_box_h = 34.0 * xf.scale;
+    let active_box_y = win[1] + header_h + 10.0 * xf.scale;
+    let list_y = active_box_y + active_box_h + 10.0 * xf.scale;
+    let list_h = (footer_y - list_y - 8.0 * xf.scale).max(16.0);
+
+    let row_h = (26.0 * xf.scale).max(12.0);
+    let visible_rows = ((list_h / row_h).floor() as usize).max(1);
+    let selected = selected_index.min(total_rows.saturating_sub(1));
+    let scroll_start = compute_scroll_window(selected, total_rows, visible_rows);
+    let scrollable = total_rows > visible_rows;
+    let sb_w = if scrollable {
+        MENU_SCROLLBAR_WIDTH * xf.scale
+    } else {
+        0.0
+    };
+    let row_w = (inner_w - sb_w - if scrollable { 4.0 * xf.scale } else { 0.0 }).max(12.0);
+
+    for vis_idx in 0..visible_rows {
+        let row_idx = scroll_start + vis_idx;
+        if row_idx >= total_rows {
+            break;
+        }
+        let ry = list_y + vis_idx as f32 * row_h;
+        if point_in_rect(cursor_pos, [win[0] + pad_x, ry, row_w, row_h]) {
+            return Some(ProfileModalHit::Row(row_idx));
+        }
+    }
+    None
+}
+
+/// Hit-test an 800x600 design-space cursor coordinate against the centered
+/// Scene Selector modal (`widgets_modals::modal_menu_geometry` on `800x600`).
+#[must_use]
+pub fn hit_test_scene_selector_row(
+    total_items: usize,
+    selected_index: usize,
+    design_pos: [f32; 2],
+) -> Option<usize> {
+    if total_items == 0 || !design_pos.into_iter().all(f32::is_finite) {
+        return None;
+    }
+    const W: f32 = MENU_DESIGN_WIDTH;
+    const H: f32 = MENU_DESIGN_HEIGHT;
+    const MAX_VISIBLE: usize = 10;
+    let msc = (W / 640.0).min(H / 360.0).clamp(0.25, 1.35);
+    let pad_x = (20.0 * msc.clamp(0.6, 1.2)).max(4.0);
+    let header_h = (26.0 * msc.clamp(0.75, 1.15)).max(14.0).min(H * 0.24);
+    let footer_h = (26.0 * msc.clamp(0.75, 1.15)).max(12.0).min(H * 0.18);
+    let list_pad_y = (10.0 * msc.clamp(0.6, 1.15)).max(3.0);
+    let row_h = (20.0 * msc.clamp(0.75, 1.15)).max(11.0);
+    let max_panel_h = (H * 0.88).max(24.0);
+    let avail_list_h = (max_panel_h - header_h - footer_h - 2.0 * list_pad_y).max(row_h);
+    let max_rows_by_h = (avail_list_h / row_h).floor().max(1.0) as usize;
+    let visible_rows = total_items.min(MAX_VISIBLE).min(max_rows_by_h);
+    if visible_rows == 0 {
+        return None;
+    }
+    let selected = selected_index.min(total_items - 1);
+    let scroll_start = compute_scroll_window(selected, total_items, visible_rows);
+
+    let max_panel_w = (W * 0.86).clamp(24.0, 760.0);
+    let min_panel_w = (300.0 * msc.clamp(0.75, 1.2)).min(max_panel_w);
+    // Scene selector labels are ~46..56 chars; clamp cleanly within panel bounds.
+    let panel_w = (460.0f32).clamp(min_panel_w, max_panel_w);
+    let panel_h = (header_h + 2.0 * list_pad_y + (visible_rows as f32) * row_h + footer_h)
+        .min(max_panel_h);
+    let x = ((W - panel_w) * 0.5).clamp(0.0, (W - panel_w).max(0.0));
+    let y = ((H - panel_h) * 0.5).clamp(0.0, (H - panel_h).max(0.0));
+    let list_y = y + header_h + list_pad_y;
+    let row_w = (panel_w - 2.0 * pad_x).max(8.0);
+
+    for vis_idx in 0..visible_rows {
+        let row_idx = scroll_start + vis_idx;
+        if row_idx >= total_items {
+            break;
+        }
+        let ry = list_y + vis_idx as f32 * row_h;
+        if point_in_rect(design_pos, [x + pad_x, ry, row_w, row_h]) {
+            return Some(row_idx);
+        }
+    }
+    None
+}
+
+/// Hit-test a physical cursor coordinate against the active Options, Controls, or
+/// Conflict confirmation modal (`optionsa.mnu` / `optionsc1.mnu` / `setcontroltovid.mnu`).
+#[must_use]
+pub fn hit_test_options_modal(
+    state: &OptionsModalState,
+    catalog: &RetailMenuCatalog,
+    cursor_pos: [f32; 2],
+    viewport: [u32; 2],
+) -> Option<OptionsModalHit> {
+    if !state.open || state.is_capturing() {
+        return None;
+    }
+    let xf = ModalDesignTransform::new(viewport)?;
+
+    if state.pending_conflict.is_some() {
+        let retail = find_window_rect(
+            catalog.setcontroltovid.as_ref(),
+            Some(1),
+            [220.0, 195.0, 360.0, 195.0],
+        );
+        let mw = retail[2].max(380.0);
+        let mh = retail[3].max(198.0);
+        let mx = ((MENU_DESIGN_WIDTH - mw) * 0.5).clamp(20.0, MENU_DESIGN_WIDTH - mw - 20.0);
+        let my = ((MENU_DESIGN_HEIGHT - mh) * 0.5).clamp(20.0, MENU_DESIGN_HEIGHT - mh - 20.0);
+        let win = xf.rect([mx, my, mw, mh]);
+        let hdr_h = modal_header_height(win[3], xf.scale);
+        let pad_x = 18.0 * xf.scale;
+        let inner_w = (win[2] - 2.0 * pad_x).max(20.0);
+        let cy = win[1] + hdr_h;
+        let btn_y = cy + 104.0 * xf.scale;
+        let btn_h = (28.0 * xf.scale).max(14.0);
+        let half_w = (inner_w * 0.5 - 8.0 * xf.scale).max(16.0);
+
+        // Retail `setcontroltovid.mnu` places No on left, Yes on right.
+        if point_in_rect(cursor_pos, [win[0] + pad_x, btn_y, half_w, btn_h]) {
+            return Some(OptionsModalHit::ConflictButton { confirm_yes: false });
+        }
+        if point_in_rect(
+            cursor_pos,
+            [
+                win[0] + pad_x + half_w + 16.0 * xf.scale,
+                btn_y,
+                half_w,
+                btn_h,
+            ],
+        ) {
+            return Some(OptionsModalHit::ConflictButton { confirm_yes: true });
+        }
+        return None;
+    }
+
+    if state.controls_open {
+        let retail_win = find_window_rect(
+            catalog.optionsc1.as_ref(),
+            Some(2),
+            [125.0, 20.0, 550.0, 550.0],
+        );
+        let win = xf.rect(retail_win);
+        let header_h = modal_header_height(win[3], xf.scale);
+        let pad_x = 18.0 * xf.scale;
+        let inner_x = win[0] + pad_x;
+        let inner_w = (win[2] - 2.0 * pad_x).max(24.0);
+        let col_hdr_y = win[1] + header_h + 8.0 * xf.scale;
+        let col_hdr_h = 20.0 * xf.scale;
+        let sb_reserve = (MENU_SCROLLBAR_WIDTH + 6.0) * xf.scale;
+        let table_w = (inner_w - sb_reserve).max(24.0);
+        let rule_y = col_hdr_y + col_hdr_h + 2.0 * xf.scale;
+        let footer_bar_h = 56.0 * xf.scale;
+        let footer_bar_y = win[1] + win[3] - footer_bar_h;
+        let list_y = rule_y + 6.0 * xf.scale;
+        let list_h = (footer_bar_y - list_y - 8.0 * xf.scale).max(20.0);
+
+        let total_rows = BindableAction::ALL.len();
+        let row_h = (22.0 * xf.scale).max(12.0);
+        let visible_rows = ((list_h / row_h).floor() as usize).max(1);
+        let selected = state
+            .controls_selected_index
+            .min(total_rows.saturating_sub(1));
+        let scroll_start = compute_scroll_window(selected, total_rows, visible_rows);
+
+        for vis_idx in 0..visible_rows {
+            let row_idx = scroll_start + vis_idx;
+            if row_idx >= total_rows {
+                break;
+            }
+            let ry = list_y + vis_idx as f32 * row_h;
+            if point_in_rect(cursor_pos, [inner_x, ry, table_w, row_h]) {
+                return Some(OptionsModalHit::ControlsRow(row_idx));
+            }
+        }
+
+        let btn_y = footer_bar_y + 4.0 * xf.scale;
+        let btn_h = 22.0 * xf.scale;
+        let action_w = (inner_w * 0.20).max(48.0);
+        let back_x = inner_x + inner_w - action_w;
+        let reset_x = back_x - action_w - 8.0 * xf.scale;
+        if point_in_rect(cursor_pos, [reset_x, btn_y, action_w, btn_h]) {
+            return Some(OptionsModalHit::ControlsRow(CONTROLS_ROW_RESET_DEFAULTS));
+        }
+        if point_in_rect(cursor_pos, [back_x, btn_y, action_w, btn_h]) {
+            return Some(OptionsModalHit::ControlsRow(CONTROLS_ROW_BACK));
+        }
+        return None;
+    }
+
+    // Root Options screen (19 rows).
+    let retail_win = find_window_rect(
+        catalog.optionsa.as_ref().or(catalog.optionsb.as_ref()),
+        Some(2),
+        [170.0, 20.0, 460.0, 540.0],
+    );
+    let win_w = retail_win[2].clamp(520.0, MENU_DESIGN_WIDTH - 40.0);
+    let win_h = retail_win[3].clamp(500.0, MENU_DESIGN_HEIGHT - 30.0);
+    let win_x = ((MENU_DESIGN_WIDTH - win_w) * 0.5).clamp(20.0, MENU_DESIGN_WIDTH - win_w - 20.0);
+    let win_y = ((MENU_DESIGN_HEIGHT - win_h) * 0.5).clamp(15.0, MENU_DESIGN_HEIGHT - win_h - 15.0);
+    let win = xf.rect([win_x, win_y, win_w, win_h]);
+    let header_h = modal_header_height(win[3], xf.scale);
+
+    let pad_x = 18.0 * xf.scale;
+    let footer_h = 34.0 * xf.scale;
+    let footer_y = win[1] + win[3] - footer_h;
+    let list_y = win[1] + header_h + 10.0 * xf.scale;
+    let list_h = (footer_y - list_y - 10.0 * xf.scale).max(20.0);
+
+    let total_rows = OPTIONS_MENU_EXTENDED_ITEM_COUNT;
+    let row_h = (26.0 * xf.scale).max(13.0);
+    let visible_rows = ((list_h / row_h).floor() as usize).max(1);
+    let selected = state.selected_index.min(total_rows.saturating_sub(1));
+    let scroll_start = compute_scroll_window(selected, total_rows, visible_rows);
+    let scrollable = total_rows > visible_rows;
+    let sb_w = if scrollable {
+        MENU_SCROLLBAR_WIDTH * xf.scale
+    } else {
+        0.0
+    };
+    let row_w =
+        (win[2] - 2.0 * pad_x - sb_w - if scrollable { 6.0 * xf.scale } else { 0.0 }).max(24.0);
+    let row_x = win[0] + pad_x;
+
+    for vis_idx in 0..visible_rows {
+        let row_idx = scroll_start + vis_idx;
+        if row_idx >= total_rows {
+            break;
+        }
+        let ry = list_y + vis_idx as f32 * row_h;
+        if point_in_rect(cursor_pos, [row_x, ry, row_w, row_h]) {
+            return Some(OptionsModalHit::OptionsRow(row_idx));
+        }
+    }
+    None
+}
+
+/// Update Options / Controls / Conflict hover selection from cursor position.
+/// Returns `true` when the highlighted row/button changed.
+pub fn handle_options_modal_hover(
+    state: &mut OptionsModalState,
+    catalog: &RetailMenuCatalog,
+    cursor_pos: [f32; 2],
+    viewport: [u32; 2],
+) -> bool {
+    let Some(hit) = hit_test_options_modal(state, catalog, cursor_pos, viewport) else {
+        return false;
+    };
+    match hit {
+        OptionsModalHit::ConflictButton { confirm_yes } => {
+            if let Some(conflict) = state.pending_conflict.as_mut() {
+                if conflict.confirm_yes != confirm_yes {
+                    conflict.confirm_yes = confirm_yes;
+                    return true;
+                }
+            }
+            false
+        }
+        OptionsModalHit::ControlsRow(row) => {
+            if state.controls_selected_index != row {
+                state.controls_selected_index = row;
+                state.status_message = None;
+                return true;
+            }
+            false
+        }
+        OptionsModalHit::OptionsRow(row) => {
+            if state.selected_index != row {
+                state.selected_index = row;
+                state.status_message = None;
+                return true;
+            }
+            false
+        }
+    }
+}
+
+/// Cursor-aware mouse click handler for the Options / Controls / Conflict modal.
+/// Preserves `awaiting_rebind` mouse capture, activates hovered rows on left-click
+/// (same action as `Enter`), and acts as `Esc`/Back on right-click.
+pub fn handle_options_modal_click(
+    state: &mut OptionsModalState,
+    options: &mut GameOptions,
+    catalog: &RetailMenuCatalog,
+    button: MouseButton,
+    cursor_pos: Option<[f32; 2]>,
+    viewport: [u32; 2],
+) -> OptionsMenuKeyOutcome {
+    if !state.open {
+        return OptionsMenuKeyOutcome::Ignored;
+    }
+    if state.awaiting_rebind.is_some() {
+        return handle_options_modal_mouse(state, options, button);
+    }
+    match button {
+        MouseButton::Right => {
+            handle_options_modal_key_inner(state, options, KeyCode::Escape, false, false)
+        }
+        MouseButton::Left => {
+            let Some(pos) = cursor_pos else {
+                return OptionsMenuKeyOutcome::RefreshOverlay { save: false };
+            };
+            match hit_test_options_modal(state, catalog, pos, viewport) {
+                Some(OptionsModalHit::ConflictButton { confirm_yes }) => {
+                    if let Some(conflict) = state.pending_conflict.as_mut() {
+                        conflict.confirm_yes = confirm_yes;
+                    }
+                    handle_options_modal_key_inner(state, options, KeyCode::Enter, false, false)
+                }
+                Some(OptionsModalHit::ControlsRow(row)) => {
+                    state.controls_selected_index = row.min(CONTROLS_ROW_COUNT - 1);
+                    handle_options_modal_key_inner(state, options, KeyCode::Enter, false, false)
+                }
+                Some(OptionsModalHit::OptionsRow(row)) => {
+                    let row = row.min(OPTIONS_MENU_EXTENDED_ITEM_COUNT - 1);
+                    state.selected_index = row;
+                    if row < OPTIONS_ROW_CONTROLS_SUBMENU {
+                        let _ = options.adjust_item(row, 1);
+                        OptionsMenuKeyOutcome::RefreshOverlay { save: true }
+                    } else {
+                        handle_options_modal_key_inner(state, options, KeyCode::Enter, false, false)
+                    }
+                }
+                None => OptionsMenuKeyOutcome::RefreshOverlay { save: false },
+            }
+        }
+        _ => OptionsMenuKeyOutcome::RefreshOverlay { save: false },
+    }
+}
+
+/// Navigate Options / Controls lists with the mouse wheel.
+pub fn handle_options_modal_wheel(
+    state: &mut OptionsModalState,
+    delta_y: f32,
+) -> OptionsMenuKeyOutcome {
+    if !state.open
+        || state.is_capturing()
+        || state.pending_conflict.is_some()
+        || !delta_y.is_finite()
+        || delta_y == 0.0
+    {
+        return OptionsMenuKeyOutcome::Ignored;
+    }
+    let step_up = delta_y > 0.0;
+    if state.controls_open {
+        state.controls_selected_index = if step_up {
+            (state.controls_selected_index + CONTROLS_ROW_COUNT - 1) % CONTROLS_ROW_COUNT
+        } else {
+            (state.controls_selected_index + 1) % CONTROLS_ROW_COUNT
+        };
+    } else {
+        let count = OPTIONS_MENU_EXTENDED_ITEM_COUNT;
+        state.selected_index = if step_up {
+            (state.selected_index + count - 1) % count
+        } else {
+            (state.selected_index + 1) % count
+        };
+    }
+    state.status_message = None;
+    OptionsMenuKeyOutcome::RefreshOverlay { save: false }
+}
+
 /// Handle a key press for the Main Menu Options modal (`O` / `6` / Nastavení).
 pub fn handle_options_menu_key(
     state: &mut OptionsModalState,
@@ -803,6 +1528,7 @@ pub enum BridgedWindowEventOutcome {
 pub struct LiveControllerEventBridge {
     window_focused: bool,
     raw_mouse_motion_seen: bool,
+    cursor_pos: Option<[f32; 2]>,
 }
 
 impl Default for LiveControllerEventBridge {
@@ -817,6 +1543,7 @@ impl LiveControllerEventBridge {
         Self {
             window_focused: true,
             raw_mouse_motion_seen: false,
+            cursor_pos: None,
         }
     }
 
@@ -889,17 +1616,211 @@ impl LiveControllerEventBridge {
                 Ok(BridgedWindowEventOutcome::Handled)
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if !controller.fmv.is_active() {
+                    let viewport = [
+                        controller.surface_config.width,
+                        controller.surface_config.height,
+                    ];
+                    if controller.options_state.open {
+                        if state == ElementState::Pressed {
+                            if let OptionsMenuKeyOutcome::RefreshOverlay { save } =
+                                handle_options_modal_click(
+                                    &mut controller.options_state,
+                                    &mut controller.options,
+                                    &controller.retail_menus,
+                                    button,
+                                    self.cursor_pos,
+                                    viewport,
+                                )
+                            {
+                                if save {
+                                    controller.apply_and_save_options();
+                                    WindowDisplaySync::sync_display_options(
+                                        controller,
+                                        window,
+                                        swapchain,
+                                        surface_config,
+                                    )?;
+                                }
+                            }
+                        } else {
+                            controller.handle_mouse_button(button, state);
+                        }
+                        return Ok(BridgedWindowEventOutcome::Handled);
+                    }
+                    if controller.save_slot_picker.is_some() {
+                        if state == ElementState::Pressed {
+                            let synth_key = match button {
+                                MouseButton::Left => self
+                                    .cursor_pos
+                                    .and_then(|pos| {
+                                        hit_test_load_game_row(
+                                            &controller.retail_menus,
+                                            controller.save_slot_entries.len(),
+                                            true,
+                                            controller.save_slot_picker_selected,
+                                            pos,
+                                            viewport,
+                                        )
+                                    })
+                                    .map(|row| {
+                                        controller.save_slot_picker_selected = row;
+                                        KeyCode::Enter
+                                    }),
+                                MouseButton::Right => Some(KeyCode::Escape),
+                                _ => None,
+                            };
+                            if let Some(code) = synth_key {
+                                return match self.forward_key_event(
+                                    controller,
+                                    Some(window),
+                                    Some(swapchain),
+                                    surface_config,
+                                    code,
+                                    ElementState::Pressed,
+                                    false,
+                                    false,
+                                )? {
+                                    Some(action) => {
+                                        Ok(BridgedWindowEventOutcome::PauseAction(action))
+                                    }
+                                    None => Ok(BridgedWindowEventOutcome::Handled),
+                                };
+                            }
+                        } else {
+                            controller.handle_mouse_button(button, state);
+                        }
+                        return Ok(BridgedWindowEventOutcome::Handled);
+                    }
+                    if controller.pause_menu_open {
+                        if state == ElementState::Pressed {
+                            let synth_key = match button {
+                                MouseButton::Left => self
+                                    .cursor_pos
+                                    .and_then(|pos| {
+                                        hit_test_pause_menu_row(
+                                            &controller.retail_menus,
+                                            super::key_dispatch::PAUSE_MENU_ITEM_COUNT,
+                                            pos,
+                                            viewport,
+                                        )
+                                    })
+                                    .map(|row| {
+                                        controller.pause_selected = row;
+                                        KeyCode::Enter
+                                    }),
+                                MouseButton::Right => Some(KeyCode::Escape),
+                                _ => None,
+                            };
+                            if let Some(code) = synth_key {
+                                return match self.forward_key_event(
+                                    controller,
+                                    Some(window),
+                                    Some(swapchain),
+                                    surface_config,
+                                    code,
+                                    ElementState::Pressed,
+                                    false,
+                                    false,
+                                )? {
+                                    Some(action) => {
+                                        Ok(BridgedWindowEventOutcome::PauseAction(action))
+                                    }
+                                    None => Ok(BridgedWindowEventOutcome::Handled),
+                                };
+                            }
+                        } else {
+                            controller.handle_mouse_button(button, state);
+                        }
+                        return Ok(BridgedWindowEventOutcome::Handled);
+                    }
+                }
                 controller.handle_mouse_button(button, state);
                 Ok(BridgedWindowEventOutcome::Handled)
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                if !controller.fmv.is_active() {
+                    let delta_y = mouse_wheel_delta_y(delta);
+                    if controller.options_state.open {
+                        let _ = handle_options_modal_wheel(&mut controller.options_state, delta_y);
+                        return Ok(BridgedWindowEventOutcome::Handled);
+                    }
+                    if controller.save_slot_picker.is_some()
+                        && delta_y.is_finite()
+                        && delta_y != 0.0
+                    {
+                        let total = controller.save_slot_entries.len() + 1;
+                        if total > 0 {
+                            controller.save_slot_picker_selected = if delta_y > 0.0 {
+                                (controller.save_slot_picker_selected + total - 1) % total
+                            } else {
+                                (controller.save_slot_picker_selected + 1) % total
+                            };
+                        }
+                        return Ok(BridgedWindowEventOutcome::Handled);
+                    }
+                    if controller.pause_menu_open && delta_y.is_finite() && delta_y != 0.0 {
+                        let total = super::key_dispatch::PAUSE_MENU_ITEM_COUNT;
+                        controller.pause_selected = if delta_y > 0.0 {
+                            (controller.pause_selected + total - 1) % total
+                        } else {
+                            (controller.pause_selected + 1) % total
+                        };
+                        return Ok(BridgedWindowEventOutcome::Handled);
+                    }
+                }
                 controller.handle_mouse_wheel(delta);
                 Ok(BridgedWindowEventOutcome::Handled)
             }
             WindowEvent::CursorMoved { position, .. } => {
+                let pos = [position.x as f32, position.y as f32];
+                self.cursor_pos = Some(pos);
+                if !controller.fmv.is_active() {
+                    let viewport = [
+                        controller.surface_config.width,
+                        controller.surface_config.height,
+                    ];
+                    if controller.options_state.open {
+                        let _ = handle_options_modal_hover(
+                            &mut controller.options_state,
+                            &controller.retail_menus,
+                            pos,
+                            viewport,
+                        );
+                        return Ok(BridgedWindowEventOutcome::Handled);
+                    }
+                    if controller.save_slot_picker.is_some() {
+                        if let Some(row) = hit_test_load_game_row(
+                            &controller.retail_menus,
+                            controller.save_slot_entries.len(),
+                            true,
+                            controller.save_slot_picker_selected,
+                            pos,
+                            viewport,
+                        ) {
+                            controller.save_slot_picker_selected = row;
+                        }
+                        return Ok(BridgedWindowEventOutcome::Handled);
+                    }
+                    if controller.pause_menu_open {
+                        if let Some(row) = hit_test_pause_menu_row(
+                            &controller.retail_menus,
+                            super::key_dispatch::PAUSE_MENU_ITEM_COUNT,
+                            pos,
+                            viewport,
+                        ) {
+                            controller.pause_selected = row;
+                        }
+                        return Ok(BridgedWindowEventOutcome::Handled);
+                    }
+                }
                 if self.should_forward_cursor_moved() {
                     controller.handle_cursor_moved(position.x, position.y);
                 }
+                Ok(BridgedWindowEventOutcome::Handled)
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.cursor_pos = None;
                 Ok(BridgedWindowEventOutcome::Handled)
             }
             WindowEvent::KeyboardInput {
@@ -1306,5 +2227,160 @@ mod tests {
             WindowDisplaySync::present_mode_for_vsync(false),
             wgpu::PresentMode::AutoNoVsync
         );
+    }
+
+    #[test]
+    fn modal_hit_testing_covers_pause_options_controls_load_profile_and_scene_selector() {
+        let catalog = RetailMenuCatalog::fallback();
+        let viewport = [800, 600];
+
+        // 1. Pause menu: default window is [55, 60, 270, 294]; list starts at y = 60 + 40 + 10 = 110, row_h = 28.
+        assert_eq!(
+            hit_test_pause_menu_row(&catalog, 7, [150.0, 115.0], viewport),
+            Some(0)
+        );
+        assert_eq!(
+            hit_test_pause_menu_row(&catalog, 7, [150.0, 115.0 + 6.0 * 28.0], viewport),
+            Some(6)
+        );
+        assert_eq!(
+            hit_test_pause_menu_row(&catalog, 7, [10.0, 10.0], viewport),
+            None
+        );
+
+        // 2. Options root -> hover, left-click toggle, wheel scroll, right-click close.
+        let mut options = GameOptions::default();
+        let mut state = OptionsModalState::default();
+        state.open_root();
+        let prev_music = options.music_volume;
+        // Options window centered 520x540 -> x=140, y=30, list_y = 30+40+10 = 80, row_h = 26.
+        assert!(handle_options_modal_hover(
+            &mut state,
+            &catalog,
+            [350.0, 80.0 + 2.0 * 26.0 + 5.0],
+            viewport
+        ));
+        assert_eq!(state.selected_index, 2);
+        // Click row 0 (music slider) -> activates row 0 and saves.
+        assert_eq!(
+            handle_options_modal_click(
+                &mut state,
+                &mut options,
+                &catalog,
+                MouseButton::Left,
+                Some([350.0, 85.0]),
+                viewport,
+            ),
+            OptionsMenuKeyOutcome::RefreshOverlay { save: true }
+        );
+        assert_eq!(state.selected_index, 0);
+        assert_ne!(options.music_volume, prev_music);
+
+        // Wheel navigates down then up.
+        assert_eq!(
+            handle_options_modal_wheel(&mut state, -1.0),
+            OptionsMenuKeyOutcome::RefreshOverlay { save: false }
+        );
+        assert_eq!(state.selected_index, 1);
+        assert_eq!(
+            handle_options_modal_wheel(&mut state, 1.0),
+            OptionsMenuKeyOutcome::RefreshOverlay { save: false }
+        );
+        assert_eq!(state.selected_index, 0);
+
+        // Controls sub-screen: clicking row 0 starts rebind, awaiting_rebind still captures MouseRight.
+        state.controls_open = true;
+        state.controls_selected_index = 0;
+        // Controls window [125, 20, 550, 550]: header=40, col_hdr=20+8+2, list_y=20+40+8+20+2+6=96.
+        assert_eq!(
+            handle_options_modal_click(
+                &mut state,
+                &mut options,
+                &catalog,
+                MouseButton::Left,
+                Some([250.0, 100.0]),
+                viewport,
+            ),
+            OptionsMenuKeyOutcome::RefreshOverlay { save: false }
+        );
+        assert_eq!(state.awaiting_rebind, Some(BindableAction::MoveForward));
+        // Right-click while awaiting_rebind captures MouseRight (opens conflict or binds), NOT Esc!
+        let _ = handle_options_modal_click(
+            &mut state,
+            &mut options,
+            &catalog,
+            MouseButton::Right,
+            Some([250.0, 100.0]),
+            viewport,
+        );
+        assert!(state.awaiting_rebind.is_none());
+        assert!(state.controls_open);
+        // Right-click outside rebind cancels conflict -> closes controls -> closes options.
+        if state.pending_conflict.is_some() {
+            let _ = handle_options_modal_click(
+                &mut state,
+                &mut options,
+                &catalog,
+                MouseButton::Right,
+                None,
+                viewport,
+            );
+            assert!(state.pending_conflict.is_none());
+        }
+        let _ = handle_options_modal_click(
+            &mut state,
+            &mut options,
+            &catalog,
+            MouseButton::Right,
+            None,
+            viewport,
+        );
+        assert!(!state.controls_open);
+        assert!(state.open);
+        assert_eq!(
+            handle_options_modal_click(
+                &mut state,
+                &mut options,
+                &catalog,
+                MouseButton::Right,
+                None,
+                viewport,
+            ),
+            OptionsMenuKeyOutcome::RefreshOverlay { save: true }
+        );
+        assert!(!state.open);
+
+        // 3. Load Game: main window [307, 40, 450, 519], list_x=317, list_y=40+40+17=97, row_h=28.
+        assert_eq!(
+            hit_test_load_game_row(&catalog, 6, true, 0, [400.0, 105.0], viewport),
+            Some(0)
+        );
+        assert_eq!(
+            hit_test_load_game_row(&catalog, 6, true, 0, [400.0, 105.0 + 6.0 * 28.0], viewport),
+            Some(6)
+        );
+
+        // 4. Profile Select: centered 380x340 -> x=210, y=130, list_y=130+40+10+34+10=224, row_h=26.
+        assert_eq!(
+            hit_test_profile_select(&catalog, 3, true, 0, false, false, [400.0, 230.0], viewport),
+            Some(ProfileModalHit::Row(0))
+        );
+        assert_eq!(
+            hit_test_profile_select(
+                &catalog,
+                3,
+                true,
+                0,
+                false,
+                false,
+                [400.0, 230.0 + 3.0 * 26.0],
+                viewport
+            ),
+            Some(ProfileModalHit::Row(3))
+        );
+
+        // 5. Scene Selector: centered 800x600 design space.
+        assert_eq!(hit_test_scene_selector_row(79, 0, [400.0, 200.0]), Some(0));
+        assert_eq!(hit_test_scene_selector_row(79, 0, [10.0, 10.0]), None);
     }
 }

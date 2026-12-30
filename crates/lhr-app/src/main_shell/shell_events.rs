@@ -2689,6 +2689,122 @@ impl MainShellApp {
         event_loop: &ActiveEventLoop,
         event: &WindowEvent,
     ) -> bool {
+        let viewport = self.menu_viewport();
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                let pos = [position.x as f32, position.y as f32];
+                let changed = if let Some(ps) = self.profile_select.as_mut() {
+                    if !ps.is_editing_name() && ps.confirm_delete.is_none() {
+                        if let Some(live_gameplay_host::shared_bridge::ProfileModalHit::Row(row)) =
+                            live_gameplay_host::shared_bridge::hit_test_profile_select(
+                                &self.retail_menus,
+                                ps.profiles.len(),
+                                true,
+                                ps.selected_index,
+                                false,
+                                false,
+                                pos,
+                                viewport,
+                            )
+                        {
+                            if ps.selected_index != row {
+                                ps.selected_index = row;
+                                ps.status_message = None;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if changed {
+                    self.refresh_menu_and_redraw(event_loop);
+                }
+                return true;
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if *state != ElementState::Pressed {
+                    return true;
+                }
+                let synth_key = match button {
+                    MouseButton::Right => Some(KeyCode::Escape),
+                    MouseButton::Left => {
+                        let pos = self.menu_pointer_physical;
+                        let ps = self.profile_select.as_mut();
+                        match (pos, ps) {
+                            (Some(pos), Some(ps)) => {
+                                match live_gameplay_host::shared_bridge::hit_test_profile_select(
+                                    &self.retail_menus,
+                                    ps.profiles.len(),
+                                    true,
+                                    ps.selected_index,
+                                    ps.is_editing_name(),
+                                    ps.confirm_delete.is_some(),
+                                    pos,
+                                    viewport,
+                                ) {
+                                    Some(
+                                        live_gameplay_host::shared_bridge::ProfileModalHit::Row(
+                                            row,
+                                        ),
+                                    ) => {
+                                        ps.selected_index = row;
+                                        Some(KeyCode::Enter)
+                                    }
+                                    Some(
+                                        live_gameplay_host::shared_bridge::ProfileModalHit::ConfirmButton,
+                                    ) => Some(KeyCode::Enter),
+                                    Some(
+                                        live_gameplay_host::shared_bridge::ProfileModalHit::CancelButton,
+                                    ) => Some(KeyCode::Escape),
+                                    None => None,
+                                }
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(code) = synth_key {
+                    let save_dir = lhr_engine::save_profile::default_save_dir();
+                    let outcome = self.profile_select.as_mut().map(|ps| {
+                        handle_profile_select_key_input(ps, &save_dir, code, None)
+                    });
+                    if let Some(outcome) = outcome {
+                        self.apply_profile_select_outcome(event_loop, outcome);
+                    }
+                }
+                return true;
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let delta_y = live_gameplay_host::shared_bridge::mouse_wheel_delta_y(*delta);
+                if delta_y.is_finite() && delta_y != 0.0 {
+                    let code = if delta_y > 0.0 {
+                        KeyCode::ArrowUp
+                    } else {
+                        KeyCode::ArrowDown
+                    };
+                    let save_dir = lhr_engine::save_profile::default_save_dir();
+                    let outcome = self.profile_select.as_mut().and_then(|ps| {
+                        (!ps.is_editing_name() && ps.confirm_delete.is_none()).then(|| {
+                            handle_profile_select_key_input(ps, &save_dir, code, None)
+                        })
+                    });
+                    if let Some(outcome) = outcome {
+                        self.apply_profile_select_outcome(event_loop, outcome);
+                    }
+                }
+                return true;
+            }
+            WindowEvent::KeyboardInput { .. } => {}
+            _ => return false,
+        }
         let WindowEvent::KeyboardInput {
             event: key_event,
             is_synthetic,
@@ -2737,13 +2853,23 @@ impl MainShellApp {
                 .map(|_| ProfileSelectKeyOutcome::RefreshOverlay),
             _ => None,
         };
-        let Some(outcome) = outcome else {
-            return true;
-        };
+        if let Some(outcome) = outcome {
+            self.apply_profile_select_outcome(event_loop, outcome);
+        }
+        true
+    }
+
+    fn apply_profile_select_outcome(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        outcome: ProfileSelectKeyOutcome,
+    ) {
         match outcome {
             ProfileSelectKeyOutcome::RefreshOverlay => {
-                self.active_profile_number = profile_state.active_profile_number;
-                self.active_profile_name = profile_state.active_profile_name.clone();
+                if let Some(profile_state) = self.profile_select.as_ref() {
+                    self.active_profile_number = profile_state.active_profile_number;
+                    self.active_profile_name = profile_state.active_profile_name.clone();
+                }
                 self.refresh_menu_and_redraw(event_loop);
             }
             ProfileSelectKeyOutcome::Selected { number, name } => {
@@ -2759,7 +2885,6 @@ impl MainShellApp {
                 self.dispatch_menu_transition(event_loop, MenuShellTransition::ReturnToMainMenu);
             }
         }
-        true
     }
 
     fn handle_load_game_browser_event(
@@ -2767,6 +2892,99 @@ impl MainShellApp {
         event_loop: &ActiveEventLoop,
         event: &WindowEvent,
     ) -> bool {
+        let viewport = self.menu_viewport();
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                let pos = [position.x as f32, position.y as f32];
+                let changed = if let Some(browser) = self.load_game_browser.as_mut() {
+                    if let Some(row) = live_gameplay_host::shared_bridge::hit_test_load_game_row(
+                        &self.retail_menus,
+                        browser.slots.len(),
+                        true,
+                        browser.selected_index,
+                        pos,
+                        viewport,
+                    ) {
+                        if browser.selected_index != row {
+                            browser.selected_index = row;
+                            browser.status_message = None;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if changed {
+                    self.refresh_menu_and_redraw(event_loop);
+                }
+                return true;
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if *state != ElementState::Pressed {
+                    return true;
+                }
+                let synth_key = match button {
+                    MouseButton::Right => Some(KeyCode::Escape),
+                    MouseButton::Left => match (
+                        self.menu_pointer_physical,
+                        self.load_game_browser.as_mut(),
+                    ) {
+                        (Some(pos), Some(browser)) => {
+                            live_gameplay_host::shared_bridge::hit_test_load_game_row(
+                                &self.retail_menus,
+                                browser.slots.len(),
+                                true,
+                                browser.selected_index,
+                                pos,
+                                viewport,
+                            )
+                            .map(|row| {
+                                browser.selected_index = row;
+                                KeyCode::Enter
+                            })
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(code) = synth_key {
+                    let save_dir = lhr_engine::save_profile::default_save_dir();
+                    let outcome = self
+                        .load_game_browser
+                        .as_mut()
+                        .map(|browser| handle_load_game_browser_key(browser, &save_dir, code));
+                    if let Some(outcome) = outcome {
+                        self.apply_load_game_browser_outcome(event_loop, outcome);
+                    }
+                }
+                return true;
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let delta_y = live_gameplay_host::shared_bridge::mouse_wheel_delta_y(*delta);
+                if delta_y.is_finite() && delta_y != 0.0 {
+                    let code = if delta_y > 0.0 {
+                        KeyCode::ArrowUp
+                    } else {
+                        KeyCode::ArrowDown
+                    };
+                    let save_dir = lhr_engine::save_profile::default_save_dir();
+                    let outcome = self
+                        .load_game_browser
+                        .as_mut()
+                        .map(|browser| handle_load_game_browser_key(browser, &save_dir, code));
+                    if let Some(outcome) = outcome {
+                        self.apply_load_game_browser_outcome(event_loop, outcome);
+                    }
+                }
+                return true;
+            }
+            WindowEvent::KeyboardInput { .. } => {}
+            _ => return false,
+        }
         let WindowEvent::KeyboardInput {
             event: key_event,
             is_synthetic,
@@ -2792,7 +3010,17 @@ impl MainShellApp {
         let Some(browser) = self.load_game_browser.as_mut() else {
             return true;
         };
-        match handle_load_game_browser_key(browser, &save_dir, code) {
+        let outcome = handle_load_game_browser_key(browser, &save_dir, code);
+        self.apply_load_game_browser_outcome(event_loop, outcome);
+        true
+    }
+
+    fn apply_load_game_browser_outcome(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        outcome: LoadGameBrowserKeyOutcome,
+    ) {
+        match outcome {
             LoadGameBrowserKeyOutcome::RefreshOverlay => self.refresh_menu_and_redraw(event_loop),
             LoadGameBrowserKeyOutcome::LoadSnapshot {
                 slot_index,
@@ -2820,7 +3048,6 @@ impl MainShellApp {
                 self.dispatch_menu_transition(event_loop, MenuShellTransition::ReturnToMainMenu);
             }
         }
-        true
     }
 
     fn handle_options_modal_event(
@@ -2828,7 +3055,19 @@ impl MainShellApp {
         event_loop: &ActiveEventLoop,
         event: &WindowEvent,
     ) -> bool {
+        let viewport = self.menu_viewport();
         match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                if live_gameplay_host::shared_bridge::handle_options_modal_hover(
+                    &mut self.options_state,
+                    &self.retail_menus,
+                    [position.x as f32, position.y as f32],
+                    viewport,
+                ) {
+                    self.refresh_menu_and_redraw(event_loop);
+                }
+                true
+            }
             WindowEvent::MouseInput { state, button, .. } => {
                 // Consume ALL mouse button events while Options/Controls/Rebind is open
                 // so clicks never leak into the underlying Main Menu.
@@ -2837,10 +3076,13 @@ impl MainShellApp {
                     let prev_resolution = self.options.resolution_preset;
                     let prev_vsync = self.options.vsync;
                     if let OptionsMenuKeyOutcome::RefreshOverlay { save } =
-                        live_gameplay_host::shared_bridge::handle_options_modal_mouse(
+                        live_gameplay_host::shared_bridge::handle_options_modal_click(
                             &mut self.options_state,
                             &mut self.options,
+                            &self.retail_menus,
                             *button,
+                            self.menu_pointer_physical,
+                            viewport,
                         )
                     {
                         if save {
@@ -2852,6 +3094,19 @@ impl MainShellApp {
                         }
                         self.refresh_menu_and_redraw(event_loop);
                     }
+                }
+                true
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let delta_y = live_gameplay_host::shared_bridge::mouse_wheel_delta_y(*delta);
+                if matches!(
+                    live_gameplay_host::shared_bridge::handle_options_modal_wheel(
+                        &mut self.options_state,
+                        delta_y,
+                    ),
+                    OptionsMenuKeyOutcome::RefreshOverlay { .. }
+                ) {
+                    self.refresh_menu_and_redraw(event_loop);
                 }
                 true
             }
@@ -2919,9 +3174,8 @@ impl MainShellApp {
         }
     }
 
-    fn handle_menu_redraw(&mut self, event_loop: &ActiveEventLoop) {
-        let viewport = self
-            .app
+    fn menu_viewport(&self) -> [u32; 2] {
+        self.app
             .config
             .as_ref()
             .map(|c| [c.width, c.height])
@@ -2931,7 +3185,11 @@ impl MainShellApp {
                     [s.width, s.height]
                 })
             })
-            .unwrap_or([640, 480]);
+            .unwrap_or([640, 480])
+    }
+
+    fn handle_menu_redraw(&mut self, event_loop: &ActiveEventLoop) {
+        let viewport = self.menu_viewport();
         let render_hud_batch = if self.uses_gpu_modal_overlay() {
             if let Some(batch) = self.build_active_gpu_modal_batch(viewport) {
                 if let Some(renderer) = self.app.renderer.as_mut() {
@@ -2998,6 +3256,69 @@ impl MainShellApp {
         event_loop: &ActiveEventLoop,
         event: &WindowEvent,
     ) -> bool {
+        let viewport = self.menu_viewport();
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                if !viewport.contains(&0) {
+                    let design_pos =
+                        menu::design_position([position.x as f32, position.y as f32], viewport);
+                    if let Some(row) =
+                        live_gameplay_host::shared_bridge::hit_test_scene_selector_row(
+                            VERIFIED_SCENES.len(),
+                            self.scene_selector_index,
+                            design_pos,
+                        )
+                    {
+                        if self.scene_selector_index != row {
+                            self.scene_selector_index = row;
+                            self.refresh_menu_and_redraw(event_loop);
+                        }
+                    }
+                }
+                return true;
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if *state != ElementState::Pressed {
+                    return true;
+                }
+                let synth_key = match button {
+                    MouseButton::Right => Some(KeyCode::Escape),
+                    MouseButton::Left if !viewport.contains(&0) => self
+                        .menu_pointer_physical
+                        .and_then(|pos| {
+                            let design_pos = menu::design_position(pos, viewport);
+                            live_gameplay_host::shared_bridge::hit_test_scene_selector_row(
+                                VERIFIED_SCENES.len(),
+                                self.scene_selector_index,
+                                design_pos,
+                            )
+                        })
+                        .map(|row| {
+                            self.scene_selector_index = row;
+                            KeyCode::Enter
+                        }),
+                    _ => None,
+                };
+                if let Some(code) = synth_key {
+                    self.apply_scene_selector_key(event_loop, code);
+                }
+                return true;
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let delta_y = live_gameplay_host::shared_bridge::mouse_wheel_delta_y(*delta);
+                if delta_y.is_finite() && delta_y != 0.0 {
+                    let code = if delta_y > 0.0 {
+                        KeyCode::ArrowUp
+                    } else {
+                        KeyCode::ArrowDown
+                    };
+                    self.apply_scene_selector_key(event_loop, code);
+                }
+                return true;
+            }
+            WindowEvent::KeyboardInput { .. } => {}
+            _ => return false,
+        }
         let WindowEvent::KeyboardInput {
             event: key_event,
             is_synthetic,
@@ -3021,6 +3342,11 @@ impl MainShellApp {
         if key_event.repeat && !allow_repeat {
             return true;
         }
+        self.apply_scene_selector_key(event_loop, code);
+        true
+    }
+
+    fn apply_scene_selector_key(&mut self, event_loop: &ActiveEventLoop, code: KeyCode) {
         match handle_scene_selector_key(
             &mut self.scene_selector_open,
             &mut self.scene_selector_index,
@@ -3039,7 +3365,6 @@ impl MainShellApp {
             }
             SceneSelectorKeyOutcome::Ignored => {}
         }
-        true
     }
 
     fn handle_main_menu_key_press(

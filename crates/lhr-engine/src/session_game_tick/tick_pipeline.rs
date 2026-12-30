@@ -47,6 +47,29 @@ pub(super) struct PlayerCombatStageOutput {
     pub(super) pending_shot: Option<gunshot::PlayerRound>,
 }
 
+/// Compute a bounded, NaN-safe sinusoidal camera sway offset for active
+/// `CAMERA_SETSWING` (`m62.camera_swing`).
+fn camera_swing_offset(
+    swing: mission_script_tick::CameraSwingState,
+) -> Option<[f32; 3]> {
+    if !swing.enabled || !swing.amplitude.is_finite() || swing.amplitude <= 0.0 {
+        return None;
+    }
+    let amp = (swing.amplitude * 0.35).clamp(0.0, 0.6);
+    let phase = if swing.phase_rad.is_finite() {
+        swing.phase_rad
+    } else {
+        0.0
+    };
+    let sw_x = flush_pc24(amp * phase.sin());
+    let sw_y = flush_pc24(amp * 0.5 * (phase * 0.85).cos());
+    if sw_x.is_finite() && sw_y.is_finite() {
+        Some([sw_x, sw_y, 0.0])
+    } else {
+        None
+    }
+}
+
 /// Returns `true` when `entity` is actively owned by a mission VM script
 /// (`script_job`, `script_walking != 0`, `ESCRIPTF_JOB_RUNNING`, `ESCRIPTF_ANIM`,
 /// or AI blocked).
@@ -1152,13 +1175,18 @@ impl MissionLoadSession {
                 player_alive: true,
                 cutscene_active,
             };
-            let web_view = self.navigation.web_path();
             let segments = &self.ai_manager.segments;
             let collision = &self.collision;
             let gt = &mut self.gameplay_tick;
+            gt.native_ai
+                .nav_cache
+                .ensure_initialized(self.navigation.web_path(), segments);
+            gt.native_ai
+                .nav_cache
+                .apply_blocked_web_nodes(&gt.mission_scripts.blocked_web_nodes);
             gt.native_ai.step_hostiles_native_ai_with_collision(
                 &native_input,
-                web_view,
+                self.navigation.web_path(),
                 segments,
                 collision,
                 &mut gt.hostile_ai,
@@ -1725,7 +1753,33 @@ impl MissionLoadSession {
             || car_transitioned
             || camera_cycled;
         let (camera_pos, camera_target) = match trigger_view {
-            Some(pose) => pose,
+            Some((mut pos, mut target)) => {
+                if let Some(offset) =
+                    camera_swing_offset(self.gameplay_tick.mission_scripts.m62.camera_swing)
+                {
+                    pos = [
+                        flush_pc24(pos[0] + offset[0]),
+                        flush_pc24(pos[1] + offset[1]),
+                        flush_pc24(pos[2] + offset[2]),
+                    ];
+                    target = [
+                        flush_pc24(target[0] + offset[0] * 0.5),
+                        flush_pc24(target[1] - offset[1] * 0.5),
+                        flush_pc24(target[2] + offset[2] * 0.5),
+                    ];
+                    if let Some(cam) = active_camera {
+                        let look_dir = sanitize_direction([
+                            target[0] - pos[0],
+                            target[1] - pos[1],
+                            target[2] - pos[2],
+                        ]);
+                        let _ = self.arena.set_frame_position(cam.frame(), pos);
+                        let _ = self.arena.set_frame_direction(cam.frame(), look_dir, 0.0);
+                        let _ = self.arena.update_frame(cam.frame());
+                    }
+                }
+                (pos, target)
+            }
             None => self.tick_chase_camera(
                 active_camera,
                 primary_sector,
@@ -2058,5 +2112,47 @@ mod tests {
             session.owned_counts().unwrap(),
             MissionOwnedCounts::default()
         );
+    }
+
+    #[test]
+    fn camera_swing_offset_is_bounded_and_nan_safe() {
+        let disabled = mission_script_tick::CameraSwingState::default();
+        assert_eq!(camera_swing_offset(disabled), None);
+
+        let zero_amp = mission_script_tick::CameraSwingState {
+            enabled: true,
+            amplitude: 0.0,
+            reference_frame: None,
+            phase_rad: 1.0,
+        };
+        assert_eq!(camera_swing_offset(zero_amp), None);
+
+        let nan_amp = mission_script_tick::CameraSwingState {
+            enabled: true,
+            amplitude: f32::NAN,
+            reference_frame: None,
+            phase_rad: 1.0,
+        };
+        assert_eq!(camera_swing_offset(nan_amp), None);
+
+        let huge_amp = mission_script_tick::CameraSwingState {
+            enabled: true,
+            amplitude: 100.0,
+            reference_frame: None,
+            phase_rad: std::f32::consts::FRAC_PI_2,
+        };
+        let off = camera_swing_offset(huge_amp).expect("active swing offset");
+        assert!(off.iter().all(|v| v.is_finite()));
+        assert!(off[0].abs() <= 0.6 + 1e-5);
+        assert!(off[1].abs() <= 0.3 + 1e-5);
+
+        let nan_phase = mission_script_tick::CameraSwingState {
+            enabled: true,
+            amplitude: 1.0,
+            reference_frame: None,
+            phase_rad: f32::NAN,
+        };
+        let off_nan = camera_swing_offset(nan_phase).expect("sanitized phase offset");
+        assert!(off_nan.iter().all(|v| v.is_finite()));
     }
 }

@@ -16,7 +16,7 @@
 //!   detection (`add_blocked_con` + repath), and a strict VM script-job/cutscene guard.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::PI;
 
 use lhr_decomp_parity::ai_entity_combat::{
@@ -266,6 +266,7 @@ pub(crate) struct SessionAiNavCache {
     initialized: bool,
     cached_web_nodes: u32,
     cached_segment_count: u32,
+    applied_blocked_nodes: BTreeSet<u16>,
 }
 
 impl SessionAiNavCache {
@@ -286,6 +287,7 @@ impl SessionAiNavCache {
             initialized: true,
             cached_web_nodes,
             cached_segment_count,
+            applied_blocked_nodes: BTreeSet::new(),
         }
     }
 
@@ -319,7 +321,27 @@ impl SessionAiNavCache {
             .filter(|view| view.node_count() > 0)
             .map(|view| Self::project_web_path(&view));
         self.clusters = Self::decode_check_seg_clusters(segments);
+        self.applied_blocked_nodes.clear();
         self.initialized = true;
+    }
+
+    /// Synchronizes script-blocked checkpoint node IDs (`ENTITY_BLOCK_CHECKPOINT`,
+    /// opcode `0x1030`) onto the cached `WebPath` by setting `WEBF_BLOCKED` on
+    /// every node whose `id` appears in `blocked_web_nodes`.
+    ///
+    /// Steady-state ticks where the blocked set has not changed return in O(1).
+    pub(crate) fn apply_blocked_web_nodes(&mut self, blocked_web_nodes: &BTreeSet<u16>) {
+        if self.applied_blocked_nodes == *blocked_web_nodes {
+            return;
+        }
+        if let Some(web) = self.web_path.as_mut() {
+            for node in &mut web.nodes {
+                if blocked_web_nodes.contains(&node.id) {
+                    node.flags |= ai_sensors_wayfind::WEBF_BLOCKED;
+                }
+            }
+        }
+        self.applied_blocked_nodes = blocked_web_nodes.clone();
     }
 
     /// Projects a live `WebPathView` (`check.bin`) into an `ai_sensors_wayfind::WebPath`,
@@ -588,6 +610,7 @@ impl SessionAiNavCache {
         self.initialized = false;
         self.cached_web_nodes = 0;
         self.cached_segment_count = 0;
+        self.applied_blocked_nodes.clear();
     }
 }
 
@@ -3585,5 +3608,25 @@ mod tests {
         ));
         assert!(state.brains[&1].heard_alert_until_ms > 0);
         assert!(tracker.shooters()[0].alerted);
+    }
+
+    #[test]
+    fn apply_blocked_web_nodes_sets_webf_blocked_on_matching_ids() {
+        let mut web = WebPath::new();
+        web.add_node(make_node(0.0, 0.0, 0.0, 10));
+        web.add_node(make_node(10.0, 0.0, 0.0, 20));
+        web.add_node(make_node(20.0, 0.0, 0.0, 30));
+        web.connect_both(0, 1, ai_sensors_wayfind::WEBF_PEDESTRIAN);
+        web.connect_both(1, 2, ai_sensors_wayfind::WEBF_PEDESTRIAN);
+
+        let mut cache = SessionAiNavCache::from_parts(Some(web), CheckSegClusters::default());
+        let mut blocked = BTreeSet::new();
+        blocked.insert(20);
+        cache.apply_blocked_web_nodes(&blocked);
+
+        let projected = cache.web_path().expect("cached web path");
+        assert_eq!(projected.nodes[0].flags & ai_sensors_wayfind::WEBF_BLOCKED, 0);
+        assert_ne!(projected.nodes[1].flags & ai_sensors_wayfind::WEBF_BLOCKED, 0);
+        assert_eq!(projected.nodes[2].flags & ai_sensors_wayfind::WEBF_BLOCKED, 0);
     }
 }

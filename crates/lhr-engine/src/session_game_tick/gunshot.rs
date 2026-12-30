@@ -120,6 +120,9 @@ impl MissionLoadSession {
         // the other side of the measured surface by proximity.
         if impact.is_none() {
             self.handle_gunfire_vehicle_and_glass_hits(&shot, round.active_slot)?;
+            if let Some(vehicle) = shot.vehicle {
+                self.apply_tank_hit_count_name_fallback(vehicle, shot.end, round.player_pos)?;
+            }
             let mut city_state = std::mem::take(&mut self.gameplay_tick.city_tick);
             city_tick::apply_ambient_impact(self, &mut city_state, shot.end, 1.8, 7.0);
             self.gameplay_tick.city_tick = city_state;
@@ -167,6 +170,110 @@ impl MissionLoadSession {
                         max_age_ms: 20_000,
                     },
                 );
+            }
+        }
+        Ok(())
+    }
+
+    /// Case-insensitive actor/frame-name fallback for `SETTANKHITCOUNT` (`191`)
+    /// when a gunshot hits a vehicle frame whose actor handle was not directly
+    /// resolved by `hit_car_actor` inside `damage_vehicle_on_shot`.
+    fn apply_tank_hit_count_name_fallback(
+        &mut self,
+        vehicle: super::destruction::VehicleMeshHit,
+        impact_pos: [f32; 3],
+        player_pos: [f32; 3],
+    ) -> Result<(), String> {
+        if self
+            .gameplay_tick
+            .mission_scripts
+            .car_tank_hit_counts
+            .is_empty()
+        {
+            return Ok(());
+        }
+        let root = vehicle.root();
+        if self.arena.frame(root).is_err() || self.gameplay_tick.vehicle_disabled(root) {
+            return Ok(());
+        }
+        // `damage_vehicle_on_shot` already decremented `car_tank_hit_counts`
+        // whenever `hit_car_actor(root)` or `in_car` resolved the car actor.
+        if self.hit_car_actor(root)?.is_some()
+            || self
+                .gameplay_tick
+                .in_car
+                .is_some_and(|car| self.resolve_live_actor_frame(car) == Some(root))
+        {
+            return Ok(());
+        }
+        let root_name = super::helpers::trim_nul_bytes(
+            self.arena.frame_name_or_empty(root).unwrap_or(&[]),
+        );
+        if root_name.is_empty() {
+            return Ok(());
+        }
+        let matched_actor_id = self.loader.as_ref().and_then(|loader| {
+            let world = &loader.content.actors.world;
+            self.gameplay_tick
+                .mission_scripts
+                .car_tank_hit_counts
+                .keys()
+                .copied()
+                .find(|&actor_id| {
+                    if self
+                        .gameplay_tick
+                        .mission_scripts
+                        .unbreakable_cars
+                        .contains(&actor_id)
+                    {
+                        return false;
+                    }
+                    world.owned_actor_references().any(|actor| {
+                        if actor.identity() != actor_id {
+                            return false;
+                        }
+                        let Some(frame_ref) = world.state(actor).ok().and_then(|s| s.frame_id())
+                        else {
+                            return false;
+                        };
+                        let key = crate::frame_transform::FrameKey(frame_ref.identity());
+                        if self.arena.lookup_reference(key) != frame_ref {
+                            return false;
+                        }
+                        let name = super::helpers::trim_nul_bytes(
+                            self.arena.frame_name_or_empty(key).unwrap_or(&[]),
+                        );
+                        !name.is_empty() && name.eq_ignore_ascii_case(root_name)
+                    })
+                })
+        });
+        let Some(actor_id) = matched_actor_id else {
+            return Ok(());
+        };
+        let tank_exploded = self
+            .gameplay_tick
+            .mission_scripts
+            .car_tank_hit_counts
+            .get_mut(&actor_id)
+            .is_some_and(|(hits_left, _)| {
+                if *hits_left > 0 {
+                    *hits_left -= 1;
+                    *hits_left == 0
+                } else {
+                    false
+                }
+            });
+        if tank_exploded && !self.gameplay_tick.vehicle_disabled(root) {
+            let center = self
+                .arena
+                .frame_world_position(root)
+                .ok()
+                .filter(|p| p.iter().all(|v| v.is_finite()))
+                .unwrap_or(impact_pos);
+            let root_ref = self.arena.lookup_reference(root);
+            if let Some(event) = self.begin_script_vehicle_blast(root_ref, center) {
+                self.finish_script_vehicle_parts(root, false);
+                self.apply_script_vehicle_host_reactions(event, player_pos);
             }
         }
         Ok(())
