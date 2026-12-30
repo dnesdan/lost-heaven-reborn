@@ -1323,7 +1323,14 @@ pub struct DetectorCollisionWords {
 }
 impl DetectorCollisionWords {
     fn from_seed(bytes: [u8; 16]) -> Self {
-        let word = |i: usize| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
+        let word = |i: usize| {
+            u32::from_le_bytes([
+                bytes[i * 4],
+                bytes[i * 4 + 1],
+                bytes[i * 4 + 2],
+                bytes[i * 4 + 3],
+            ])
+        };
         Self {
             colls: word(0),
             coll_matrices: word(1),
@@ -1365,7 +1372,12 @@ impl DetectorState {
         self.collisions = DetectorCollisionWords::default();
     }
     pub fn data_d8(&self) -> u32 {
-        u32::from_le_bytes(self.bytes_d8_ef[..4].try_into().unwrap())
+        u32::from_le_bytes([
+            self.bytes_d8_ef[0],
+            self.bytes_d8_ef[1],
+            self.bytes_d8_ef[2],
+            self.bytes_d8_ef[3],
+        ])
     }
     /// Projects live `DetectorState` fields into a [`DetectorSaveRecord`]
     /// (`using_object.item.ammo_loaded` lives at `+0x10c`, i.e. `words_108_114[1]`).
@@ -2700,13 +2712,17 @@ impl ActorWorld {
                 }
             })?;
             self.actors[i].car = Some(state);
+            let services = self.car_services.as_mut().ok_or(ActorWorldError::Effect {
+                stage: "car_resources",
+                detail: "Game car resource context unavailable".into(),
+            })?;
             let owner = &mut self.actors[i];
             let base = &mut owner.state;
             owner
                 .car
                 .as_mut()
-                .unwrap()
-                .construct(self.car_services.as_mut().unwrap(), || {
+                .ok_or(ActorWorldError::UnsupportedVtable)?
+                .construct(services, || {
                     base.vtable = ActorVtable::Car;
                     base.word_10 = 4;
                     Ok(())
@@ -2762,16 +2778,15 @@ impl ActorWorld {
         )? {
             return Ok(false);
         }
+        let services = self
+            .car_services
+            .as_mut()
+            .ok_or(ActorWorldError::InvalidBacking)?;
         self.actors[i]
             .car
             .as_mut()
-            .unwrap()
-            .finish_init(
-                self.car_services.as_mut().unwrap(),
-                arena,
-                installation,
-                model,
-            )
+            .ok_or(ActorWorldError::UnsupportedVtable)?
+            .finish_init(services, arena, installation, model)
             .map_err(|detail| ActorWorldError::Effect {
                 stage: "car_init",
                 detail,
@@ -2809,15 +2824,15 @@ impl ActorWorld {
             .as_mut()
             .ok_or(ActorWorldError::InvalidBacking)?;
         self.actors[i].phase = ActorPhase::Loading;
-        let result = self.actors[i]
-            .car
-            .as_mut()
-            .unwrap()
-            .load_source(car_services, arena, reader)
-            .map_err(|detail| ActorWorldError::Effect {
-                stage: "car_load_data",
-                detail,
-            });
+        let result = match self.actors[i].car.as_mut() {
+            Some(car) => car
+                .load_source(car_services, arena, reader)
+                .map_err(|detail| ActorWorldError::Effect {
+                    stage: "car_load_data",
+                    detail,
+                }),
+            None => Err(ActorWorldError::UnsupportedVtable),
+        };
         self.actors[i].phase = if result.is_err() {
             ActorPhase::LoadingInterrupted
         } else {
@@ -2954,8 +2969,10 @@ impl ActorWorld {
         seed.program.address_high_byte = (program_address >> 24) as u8;
         let actor = self.construct_base(identity, base, backend)?;
         let i = self.index(actor).expect("constructor owns actor");
+        let mut program = CProgram::construct(seed.program);
+        program.set_detector_vtable();
         self.actors[i].detector = Some(DetectorState {
-            program: Some(CProgram::construct(seed.program)),
+            program: Some(program),
             // The ctor (GAME 0x432880, mafia-re c894500
             // game/actors/C_detector.cpp:18-22) writes none of +0xdc..+0xdf
             // or +0x118..+0x124: they keep the allocation's bytes until
@@ -2975,14 +2992,6 @@ impl ActorWorld {
             bytes_105_107: seed.bytes_105_107,
             words_108_114: [0; 4],
         });
-        self.actors[i]
-            .detector
-            .as_mut()
-            .unwrap()
-            .program
-            .as_mut()
-            .unwrap()
-            .set_detector_vtable();
         self.actors[i].state.vtable = ActorVtable::Detector;
         self.actors[i].state.word_10 = 5;
         Ok(actor)
@@ -3127,7 +3136,10 @@ impl ActorWorld {
         self.actors[i]
             .railway
             .as_mut()
-            .unwrap()
+            .ok_or(ActorCreationError {
+                actor: Some(actor),
+                source: ActorWorldError::NotRailway,
+            })?
             .complete_constructor(identity);
         self.actors[i].state.vtable = ActorVtable::Railway;
         self.actors[i].state.word_10 = 8;
@@ -4666,13 +4678,17 @@ impl ActorWorld {
                 }
             })?;
             self.actors[i].car = Some(state);
+            let services = self.car_services.as_mut().ok_or(ActorWorldError::Effect {
+                stage: "car_resources",
+                detail: "Game car resource context unavailable".into(),
+            })?;
             let owner = &mut self.actors[i];
             let base = &mut owner.state;
             owner
                 .car
                 .as_mut()
-                .unwrap()
-                .construct(self.car_services.as_mut().unwrap(), || {
+                .ok_or(ActorWorldError::UnsupportedVtable)?
+                .construct(services, || {
                     base.vtable = ActorVtable::CarEx;
                     base.word_10 = 36;
                     Ok(())
@@ -4981,7 +4997,9 @@ impl ActorWorld {
         self.dyn_object(actor)
             .map_err(|e| format!("C_dyn_object::GameInit: {e:?}"))?;
         self.base_game_init(arena, scene, actor)?;
-        let i = self.index(actor).unwrap();
+        let i = self
+            .index(actor)
+            .map_err(|e| format!("C_dyn_object::GameInit: {e:?}"))?;
         let pos = self.actors[i].state.pos();
         let frame_ref = self.actors[i].state.frame;
         if let Some(frame_ref) = frame_ref {
@@ -5028,11 +5046,17 @@ impl ActorWorld {
                     }
                 }
             }
-            let dyn_obj = self.actors[i].dyn_object.as_mut().unwrap();
+            let dyn_obj = self.actors[i]
+                .dyn_object
+                .as_mut()
+                .ok_or_else(|| "C_dyn_object::GameInit: NotDynObject".to_string())?;
             dyn_obj.init_mass_from_bounds(bbox, scale);
             dyn_obj.reset_runtime_for_game_init(pos, world_mat, coll);
         } else {
-            let dyn_obj = self.actors[i].dyn_object.as_mut().unwrap();
+            let dyn_obj = self.actors[i]
+                .dyn_object
+                .as_mut()
+                .ok_or_else(|| "C_dyn_object::GameInit: NotDynObject".to_string())?;
             dyn_obj.clamp_physics_params();
             dyn_obj.reset_runtime_for_game_init(
                 pos,
@@ -5049,11 +5073,13 @@ impl ActorWorld {
     ) -> Result<(), String> {
         self.dyn_object(actor)
             .map_err(|e| format!("C_dyn_object::GameDone: {e:?}"))?;
-        let i = self.index(actor).unwrap();
+        let i = self
+            .index(actor)
+            .map_err(|e| format!("C_dyn_object::GameDone: {e:?}"))?;
         self.actors[i]
             .dyn_object
             .as_mut()
-            .unwrap()
+            .ok_or_else(|| "C_dyn_object::GameDone: NotDynObject".to_string())?
             .reset_for_game_done();
         self.base_game_done(arena, actor)
     }
@@ -5174,7 +5200,7 @@ impl ActorWorld {
         Ok(self.actors[i]
             .bottle
             .as_mut()
-            .unwrap()
+            .ok_or(ActorWorldError::NotBottle)?
             .load_data(&mut empty))
     }
     pub fn bottle_game_init(
@@ -5187,7 +5213,9 @@ impl ActorWorld {
         self.bottle(actor)
             .map_err(|e| format!("C_bottle::GameInit: {e:?}"))?;
         self.base_game_init(arena, scene, actor)?;
-        let i = self.index(actor).unwrap();
+        let i = self
+            .index(actor)
+            .map_err(|e| format!("C_bottle::GameInit: {e:?}"))?;
         let pos = self.actors[i].state.pos();
         let frame_ref = self.actors[i].state.frame;
         let (radius, axis) = if let Some(frame_ref) = frame_ref {
@@ -5228,7 +5256,7 @@ impl ActorWorld {
         self.actors[i]
             .bottle
             .as_mut()
-            .unwrap()
+            .ok_or_else(|| "C_bottle::GameInit: NotBottle".to_string())?
             .apply_game_init(pos, radius, axis, [0.0, 1.0, 0.0]);
         if let Some(changed) = act_state_changed {
             self.set_actor_act_state(actor, ACTSTATE_INACTIVE, Some(changed))
@@ -5245,11 +5273,13 @@ impl ActorWorld {
     ) -> Result<(), String> {
         self.bottle(actor)
             .map_err(|e| format!("C_bottle::GameDone: {e:?}"))?;
-        let i = self.index(actor).unwrap();
+        let i = self
+            .index(actor)
+            .map_err(|e| format!("C_bottle::GameDone: {e:?}"))?;
         self.actors[i]
             .bottle
             .as_mut()
-            .unwrap()
+            .ok_or_else(|| "C_bottle::GameDone: NotBottle".to_string())?
             .reset_for_game_done();
         self.base_game_done(arena, actor)
     }
@@ -5359,7 +5389,11 @@ impl ActorWorld {
         if self.actors[i].dog.is_none() || self.actors[i].state.vtable != ActorVtable::Dog {
             return Err(ActorWorldError::NotDog);
         }
-        Ok(self.actors[i].dog.as_mut().unwrap().load_data(reader))
+        Ok(self.actors[i]
+            .dog
+            .as_mut()
+            .ok_or(ActorWorldError::NotDog)?
+            .load_data(reader))
     }
     pub fn dog_game_init(
         &mut self,
@@ -5370,7 +5404,9 @@ impl ActorWorld {
         self.dog(actor)
             .map_err(|e| format!("C_dog::GameInit: {e:?}"))?;
         self.base_game_init(arena, scene, actor)?;
-        let i = self.index(actor).unwrap();
+        let i = self
+            .index(actor)
+            .map_err(|e| format!("C_dog::GameInit: {e:?}"))?;
         let dir = self.actors[i].state.dir();
         let frame_ref = self.actors[i].state.frame;
         let mut notify_frame = None;
@@ -5390,7 +5426,7 @@ impl ActorWorld {
         self.actors[i]
             .dog
             .as_mut()
-            .unwrap()
+            .ok_or_else(|| "C_dog::GameInit: NotDog".to_string())?
             .apply_game_init(dir, notify_frame);
         Ok(())
     }
@@ -5401,8 +5437,14 @@ impl ActorWorld {
     ) -> Result<(), String> {
         self.dog(actor)
             .map_err(|e| format!("C_dog::GameDone: {e:?}"))?;
-        let i = self.index(actor).unwrap();
-        self.actors[i].dog.as_mut().unwrap().reset_for_game_done();
+        let i = self
+            .index(actor)
+            .map_err(|e| format!("C_dog::GameDone: {e:?}"))?;
+        self.actors[i]
+            .dog
+            .as_mut()
+            .ok_or_else(|| "C_dog::GameDone: NotDog".to_string())?
+            .reset_for_game_done();
         self.base_game_done(arena, actor)
     }
     pub fn release_dog<F: ActorFrameBackend + ?Sized, B: ActorDeallocationBackend + ?Sized>(
@@ -5518,7 +5560,11 @@ impl ActorWorld {
         {
             return Err(ActorWorldError::NotAirplane);
         }
-        Ok(self.actors[i].airplane.as_mut().unwrap().load_data(reader))
+        Ok(self.actors[i]
+            .airplane
+            .as_mut()
+            .ok_or(ActorWorldError::NotAirplane)?
+            .load_data(reader))
     }
     pub fn airplane_game_init(
         &mut self,
@@ -5529,7 +5575,9 @@ impl ActorWorld {
         self.airplane(actor)
             .map_err(|e| format!("C_airplane::GameInit: {e:?}"))?;
         self.base_game_init(arena, scene, actor)?;
-        let i = self.index(actor).unwrap();
+        let i = self
+            .index(actor)
+            .map_err(|e| format!("C_airplane::GameInit: {e:?}"))?;
         let frame_ref = self.actors[i].state.frame;
         let mut vrt_frames = Vec::new();
         let mut on_vrt_frames = Vec::new();
@@ -5600,12 +5648,16 @@ impl ActorWorld {
             }
             debustize_frame(arena, Some(key))?;
         }
-        self.actors[i].airplane.as_mut().unwrap().apply_game_init(
-            vrt_frames,
-            on_vrt_frames,
-            propeller_axis,
-            part_frames,
-        );
+        self.actors[i]
+            .airplane
+            .as_mut()
+            .ok_or_else(|| "C_airplane::GameInit: NotAirplane".to_string())?
+            .apply_game_init(
+                vrt_frames,
+                on_vrt_frames,
+                propeller_axis,
+                part_frames,
+            );
         Ok(())
     }
     pub fn airplane_game_done(
@@ -5615,9 +5667,14 @@ impl ActorWorld {
     ) -> Result<(), String> {
         self.airplane(actor)
             .map_err(|e| format!("C_airplane::GameDone: {e:?}"))?;
-        let i = self.index(actor).unwrap();
+        let i = self
+            .index(actor)
+            .map_err(|e| format!("C_airplane::GameDone: {e:?}"))?;
         let (saved_vrt, saved_on_vrt) = {
-            let plane = self.actors[i].airplane.as_mut().unwrap();
+            let plane = self.actors[i]
+                .airplane
+                .as_mut()
+                .ok_or_else(|| "C_airplane::GameDone: NotAirplane".to_string())?;
             let a = std::mem::take(&mut plane.saved_vrt_on);
             let b = std::mem::take(&mut plane.saved_on_vrt_on);
             plane.reset_for_game_done();
@@ -5742,7 +5799,7 @@ impl ActorWorld {
         Ok(self.actors[i]
             .seagull
             .as_mut()
-            .unwrap()
+            .ok_or(ActorWorldError::NotSeagull)?
             .load_data(&mut empty))
     }
     pub fn seagull_game_init(
@@ -5754,9 +5811,15 @@ impl ActorWorld {
         self.seagull(actor)
             .map_err(|e| format!("C_seagull::GameInit: {e:?}"))?;
         self.base_game_init(arena, scene, actor)?;
-        let i = self.index(actor).unwrap();
+        let i = self
+            .index(actor)
+            .map_err(|e| format!("C_seagull::GameInit: {e:?}"))?;
         self.actors[i].state.set_not_saved(true);
-        self.actors[i].seagull.as_mut().unwrap().apply_game_init();
+        self.actors[i]
+            .seagull
+            .as_mut()
+            .ok_or_else(|| "C_seagull::GameInit: NotSeagull".to_string())?
+            .apply_game_init();
         Ok(())
     }
     pub fn seagull_game_done(
@@ -5766,11 +5829,13 @@ impl ActorWorld {
     ) -> Result<(), String> {
         self.seagull(actor)
             .map_err(|e| format!("C_seagull::GameDone: {e:?}"))?;
-        let i = self.index(actor).unwrap();
+        let i = self
+            .index(actor)
+            .map_err(|e| format!("C_seagull::GameDone: {e:?}"))?;
         self.actors[i]
             .seagull
             .as_mut()
-            .unwrap()
+            .ok_or_else(|| "C_seagull::GameDone: NotSeagull".to_string())?
             .reset_for_game_done();
         self.base_game_done(arena, actor)
     }
@@ -5883,7 +5948,11 @@ impl ActorWorld {
         if self.actors[i].turnout.is_none() || self.actors[i].state.vtable != ActorVtable::Turnout {
             return Err(ActorWorldError::NotTurnout);
         }
-        Ok(self.actors[i].turnout.as_mut().unwrap().load_data(reader))
+        Ok(self.actors[i]
+            .turnout
+            .as_mut()
+            .ok_or(ActorWorldError::NotTurnout)?
+            .load_data(reader))
     }
     pub fn turnout_game_init(
         &mut self,
@@ -5894,9 +5963,14 @@ impl ActorWorld {
         self.turnout(actor)
             .map_err(|e| format!("C_turnout::GameInit: {e:?}"))?;
         self.base_game_init(arena, scene, actor)?;
-        let i = self.index(actor).unwrap();
+        let i = self
+            .index(actor)
+            .map_err(|e| format!("C_turnout::GameInit: {e:?}"))?;
         let (rail1_name, rail2_name, switched) = {
-            let t = self.actors[i].turnout.as_ref().unwrap();
+            let t = self.actors[i]
+                .turnout
+                .as_ref()
+                .ok_or_else(|| "C_turnout::GameInit: NotTurnout".to_string())?;
             (
                 t.rail1_name_bytes().to_vec(),
                 t.rail2_name_bytes().to_vec(),
@@ -5922,7 +5996,10 @@ impl ActorWorld {
         let rail1 = resolve_rail(&rail1_name);
         let rail2 = resolve_rail(&rail2_name);
         let angle = {
-            let t = self.actors[i].turnout.as_mut().unwrap();
+            let t = self.actors[i]
+                .turnout
+                .as_mut()
+                .ok_or_else(|| "C_turnout::GameInit: NotTurnout".to_string())?;
             t.apply_game_init(rail1, rail2);
             t.angle
         };
@@ -5974,9 +6051,14 @@ impl ActorWorld {
     ) -> Result<(), String> {
         self.turnout(actor)
             .map_err(|e| format!("C_turnout::GameDone: {e:?}"))?;
-        let i = self.index(actor).unwrap();
+        let i = self
+            .index(actor)
+            .map_err(|e| format!("C_turnout::GameDone: {e:?}"))?;
         let (r1, r2) = {
-            let t = self.actors[i].turnout.as_mut().unwrap();
+            let t = self.actors[i]
+                .turnout
+                .as_mut()
+                .ok_or_else(|| "C_turnout::GameDone: NotTurnout".to_string())?;
             let a = t.rail1_frame.zip(t.saved_rail1_on);
             let b = t.rail2_frame.zip(t.saved_rail2_on);
             t.reset_for_game_done();
@@ -6100,7 +6182,11 @@ impl ActorWorld {
         if self.actors[i].scatter.is_none() || self.actors[i].state.vtable != ActorVtable::Scatter {
             return Err(ActorWorldError::NotScatter);
         }
-        Ok(self.actors[i].scatter.as_mut().unwrap().load_data(reader))
+        Ok(self.actors[i]
+            .scatter
+            .as_mut()
+            .ok_or(ActorWorldError::NotScatter)?
+            .load_data(reader))
     }
     pub fn scatter_game_init(
         &mut self,
@@ -6111,9 +6197,15 @@ impl ActorWorld {
         self.scatter(actor)
             .map_err(|e| format!("C_scatter::GameInit: {e:?}"))?;
         self.base_game_init(arena, scene, actor)?;
-        let i = self.index(actor).unwrap();
+        let i = self
+            .index(actor)
+            .map_err(|e| format!("C_scatter::GameInit: {e:?}"))?;
         self.actors[i].state.set_not_saved(true);
-        self.actors[i].scatter.as_mut().unwrap().apply_game_init();
+        self.actors[i]
+            .scatter
+            .as_mut()
+            .ok_or_else(|| "C_scatter::GameInit: NotScatter".to_string())?
+            .apply_game_init();
         Ok(())
     }
     pub fn scatter_game_done(
@@ -6123,11 +6215,13 @@ impl ActorWorld {
     ) -> Result<(), String> {
         self.scatter(actor)
             .map_err(|e| format!("C_scatter::GameDone: {e:?}"))?;
-        let i = self.index(actor).unwrap();
+        let i = self
+            .index(actor)
+            .map_err(|e| format!("C_scatter::GameDone: {e:?}"))?;
         self.actors[i]
             .scatter
             .as_mut()
-            .unwrap()
+            .ok_or_else(|| "C_scatter::GameDone: NotScatter".to_string())?
             .reset_for_game_done();
         self.base_game_done(arena, actor)
     }
@@ -6237,7 +6331,11 @@ impl ActorWorld {
             return Err(ActorWorldError::NotWagon);
         }
         let mut empty = ActorDataReader::new(&[]);
-        Ok(self.actors[i].wagon.as_mut().unwrap().load_data(&mut empty))
+        Ok(self.actors[i]
+            .wagon
+            .as_mut()
+            .ok_or(ActorWorldError::NotWagon)?
+            .load_data(&mut empty))
     }
     pub fn wagon_game_init(
         &mut self,
@@ -6248,7 +6346,9 @@ impl ActorWorld {
         self.wagon(actor)
             .map_err(|e| format!("C_wagon::GameInit: {e:?}"))?;
         self.base_game_init(arena, scene, actor)?;
-        let i = self.index(actor).unwrap();
+        let i = self
+            .index(actor)
+            .map_err(|e| format!("C_wagon::GameInit: {e:?}"))?;
         let pos = self.actors[i].state.pos();
         let dir = self.actors[i].state.dir();
         let frame_ref = self.actors[i].state.frame;
@@ -6288,12 +6388,11 @@ impl ActorWorld {
                 }
             }
         }
-        self.actors[i].wagon.as_mut().unwrap().apply_game_init(
-            pos,
-            dir,
-            wheel_frames,
-            inv_wheel_radius,
-        );
+        self.actors[i]
+            .wagon
+            .as_mut()
+            .ok_or_else(|| "C_wagon::GameInit: NotWagon".to_string())?
+            .apply_game_init(pos, dir, wheel_frames, inv_wheel_radius);
         Ok(())
     }
     pub fn wagon_game_done(
@@ -6303,8 +6402,14 @@ impl ActorWorld {
     ) -> Result<(), String> {
         self.wagon(actor)
             .map_err(|e| format!("C_wagon::GameDone: {e:?}"))?;
-        let i = self.index(actor).unwrap();
-        self.actors[i].wagon.as_mut().unwrap().reset_for_game_done();
+        let i = self
+            .index(actor)
+            .map_err(|e| format!("C_wagon::GameDone: {e:?}"))?;
+        self.actors[i]
+            .wagon
+            .as_mut()
+            .ok_or_else(|| "C_wagon::GameDone: NotWagon".to_string())?
+            .reset_for_game_done();
         self.base_game_done(arena, actor)
     }
     pub fn release_wagon<F: ActorFrameBackend + ?Sized, B: ActorDeallocationBackend + ?Sized>(
@@ -6416,7 +6521,7 @@ impl ActorWorld {
         Ok(self.actors[i]
             .irenka
             .as_mut()
-            .unwrap()
+            .ok_or(ActorWorldError::NotIrenka)?
             .load_data(&mut empty))
     }
     pub fn irenka_game_init(
@@ -6428,7 +6533,9 @@ impl ActorWorld {
         self.irenka(actor)
             .map_err(|e| format!("C_irenka::GameInit: {e:?}"))?;
         self.base_game_init(arena, scene, actor)?;
-        let i = self.index(actor).unwrap();
+        let i = self
+            .index(actor)
+            .map_err(|e| format!("C_irenka::GameInit: {e:?}"))?;
         let frame_ref = self.actors[i].state.frame;
         if let Some(frame_ref) = frame_ref {
             let key = live_frame_key(arena, frame_ref)?;
@@ -6446,19 +6553,22 @@ impl ActorWorld {
                 .graph
                 .frame_world_scale(key)
                 .unwrap_or([1.0, 1.0, 1.0]);
-            self.actors[i].irenka.as_mut().unwrap().apply_game_init(
-                bv.bbox,
-                bv.center,
-                world_mat,
-                world_scale,
-            );
+            self.actors[i]
+                .irenka
+                .as_mut()
+                .ok_or_else(|| "C_irenka::GameInit: NotIrenka".to_string())?
+                .apply_game_init(bv.bbox, bv.center, world_mat, world_scale);
         } else {
-            self.actors[i].irenka.as_mut().unwrap().apply_game_init(
-                [[-0.05, 0.0, -1.0], [0.05, 1.0, 1.0]],
-                [0.0; 3],
-                crate::native_transform::SMatrix::identity(),
-                [1.0, 1.0, 1.0],
-            );
+            self.actors[i]
+                .irenka
+                .as_mut()
+                .ok_or_else(|| "C_irenka::GameInit: NotIrenka".to_string())?
+                .apply_game_init(
+                    [[-0.05, 0.0, -1.0], [0.05, 1.0, 1.0]],
+                    [0.0; 3],
+                    crate::native_transform::SMatrix::identity(),
+                    [1.0, 1.0, 1.0],
+                );
         }
         self.actors[i].state.set_not_saved(true);
         Ok(())
@@ -6470,11 +6580,13 @@ impl ActorWorld {
     ) -> Result<(), String> {
         self.irenka(actor)
             .map_err(|e| format!("C_irenka::GameDone: {e:?}"))?;
-        let i = self.index(actor).unwrap();
+        let i = self
+            .index(actor)
+            .map_err(|e| format!("C_irenka::GameDone: {e:?}"))?;
         self.actors[i]
             .irenka
             .as_mut()
-            .unwrap()
+            .ok_or_else(|| "C_irenka::GameDone: NotIrenka".to_string())?
             .reset_for_game_done();
         self.base_game_done(arena, actor)
     }
@@ -6803,8 +6915,11 @@ impl ActorWorld {
         })?;
         let actor = self.construct_human(identity, base, seed.human, backend)?;
         let i = self.index(actor).expect("constructed player base");
-        let player =
-            PlayerState::construct(seed.allocator_tag, self.actors[i].human.as_mut().unwrap());
+        let human = self.actors[i].human.as_mut().ok_or(ActorCreationError {
+            actor: Some(actor),
+            source: ActorWorldError::NotHuman,
+        })?;
+        let player = PlayerState::construct(seed.allocator_tag, human);
         self.actors[i].player = Some(player);
         self.actors[i].state.vtable = ActorVtable::Player;
         self.actors[i].state.word_10 = 2;
@@ -7552,7 +7667,11 @@ impl ActorWorld {
                 return Ok(false);
             }
             let i = self.index(actor)?;
-            self.actors[i].human.as_mut().unwrap().human_type_mask = 0;
+            self.actors[i]
+                .human
+                .as_mut()
+                .ok_or(ActorWorldError::NotHuman)?
+                .human_type_mask = 0;
             for (name, target_e) in [
                 (b"targetE".as_slice(), true),
                 (b"targetN".as_slice(), false),
@@ -7568,7 +7687,10 @@ impl ActorWorld {
                         detail,
                     })?;
                 let i = self.index(actor)?;
-                let human = self.actors[i].human.as_mut().unwrap();
+                let human = self.actors[i]
+                    .human
+                    .as_mut()
+                    .ok_or(ActorWorldError::NotHuman)?;
                 if target_e {
                     human.target_e = found;
                 } else {
@@ -7602,9 +7724,17 @@ impl ActorWorld {
                     detail,
                 })?;
             let i = self.index(actor)?;
-            self.actors[i].human.as_mut().unwrap().base_frame = base;
+            self.actors[i]
+                .human
+                .as_mut()
+                .ok_or(ActorWorldError::NotHuman)?
+                .base_frame = base;
             if self.actors[i].player.is_some() {
-                self.actors[i].human.as_mut().unwrap().human_type_mask = 1;
+                self.actors[i]
+                    .human
+                    .as_mut()
+                    .ok_or(ActorWorldError::NotHuman)?
+                    .human_type_mask = 1;
             }
             Ok(true)
         })();
@@ -7630,9 +7760,12 @@ impl ActorWorld {
         let result = self.actors[i]
             .human
             .as_mut()
-            .unwrap()
-            .load_source_data(reader)
-            .map_err(ActorWorldError::HumanData);
+            .ok_or(ActorWorldError::NotHuman)
+            .and_then(|human| {
+                human
+                    .load_source_data(reader)
+                    .map_err(ActorWorldError::HumanData)
+            });
         self.actors[i].phase = if result.is_err() {
             ActorPhase::LoadingInterrupted
         } else {
@@ -7658,9 +7791,12 @@ impl ActorWorld {
         let result = self.actors[i]
             .human
             .as_mut()
-            .unwrap()
-            .load_source_data(reader)
-            .map_err(ActorWorldError::HumanData);
+            .ok_or(ActorWorldError::NotHuman)
+            .and_then(|human| {
+                human
+                    .load_source_data(reader)
+                    .map_err(ActorWorldError::HumanData)
+            });
         if let Err(error) = result {
             self.actors[i].phase = ActorPhase::LoadingInterrupted;
             return Err(error);
@@ -7668,20 +7804,23 @@ impl ActorWorld {
         // The derived version byte is ignored, including an unavailable bounded
         // read. CProgram sees the exact same cursor after this native operation.
         reader.read_bounded(&mut [0]);
-        let mut program = self.actors[i]
+        let Some(mut program) = self.actors[i]
             .entity
             .as_mut()
-            .unwrap()
-            .program
-            .take()
-            .expect("constructed entity program");
+            .and_then(|entity| entity.program.take())
+        else {
+            self.actors[i].phase = ActorPhase::LoadingInterrupted;
+            return Err(ActorWorldError::NotEntity);
+        };
         let mut context = ActorProgramContext {
             world: self,
             frames,
             mission_path,
         };
         let result = program.load_source_code(reader, replacements, &mut context, backend);
-        self.actors[i].entity.as_mut().unwrap().program = Some(program);
+        if let Some(entity) = self.actors[i].entity.as_mut() {
+            entity.program = Some(program);
+        }
         self.actors[i].phase = if result.is_err() {
             ActorPhase::LoadingInterrupted
         } else {
@@ -7760,13 +7899,17 @@ impl ActorWorld {
                     detail,
                 })?;
             let i = self.index(actor)?;
-            self.actors[i].human.as_mut().unwrap().clear_resource(slot);
+            self.actors[i]
+                .human
+                .as_mut()
+                .ok_or(ActorWorldError::NotHuman)?
+                .clear_resource(slot);
         }
         let i = self.index(actor)?;
         self.actors[i]
             .human
             .as_mut()
-            .unwrap()
+            .ok_or(ActorWorldError::NotHuman)?
             .animation_machine
             .destruct();
         backend
@@ -7779,7 +7922,7 @@ impl ActorWorld {
         self.actors[i]
             .human
             .as_mut()
-            .unwrap()
+            .ok_or(ActorWorldError::NotHuman)?
             .clear_resource(HumanResourceSlot::CustomAnimations);
         self.destroy_base_inner(actor, frames)
     }
@@ -7813,7 +7956,12 @@ impl ActorWorld {
                     detail,
                 })?;
             let i = self.index(actor)?;
-            self.actors[i].player.as_mut().unwrap().collection.clear();
+            self.actors[i]
+                .player
+                .as_mut()
+                .ok_or(ActorWorldError::NotPlayer)?
+                .collection
+                .clear();
             self.destroy_human_inner(actor, frames, backend)
         })();
         self.human_destruction_result(actor, result)
@@ -7833,7 +7981,7 @@ impl ActorWorld {
         self.actors[i]
             .entity
             .as_mut()
-            .unwrap()
+            .ok_or(ActorWorldError::NotEntity)?
             .program
             .as_mut()
             .expect("owned entity program")
@@ -7855,18 +8003,24 @@ impl ActorWorld {
                         detail,
                     })?;
                 let i = self.index(actor)?;
-                self.actors[i].entity.as_mut().unwrap().clear_resource(slot);
+                self.actors[i]
+                    .entity
+                    .as_mut()
+                    .ok_or(ActorWorldError::NotEntity)?
+                    .clear_resource(slot);
             }
             let i = self.index(actor)?;
             let mut program = self.actors[i]
                 .entity
                 .as_mut()
-                .unwrap()
+                .ok_or(ActorWorldError::NotEntity)?
                 .program
                 .take()
                 .expect("owned entity program");
             let result = program.destruct(backend);
-            self.actors[i].entity.as_mut().unwrap().program = Some(program);
+            if let Some(entity) = self.actors[i].entity.as_mut() {
+                entity.program = Some(program);
+            }
             result.map_err(ActorWorldError::Program)?;
             self.destroy_human_inner(actor, frames, backend)
         })();
@@ -8711,7 +8865,10 @@ impl ActorWorld {
             }
         }
         let i = self.index(actor)?;
-        let railway = self.actors[i].railway.as_mut().unwrap();
+        let railway = self.actors[i]
+            .railway
+            .as_mut()
+            .ok_or(ActorWorldError::NotRailway)?;
         railway.put_word(0x158, 0);
         railway.put_word(0x15c, 0);
         for slot in [
@@ -8732,7 +8889,11 @@ impl ActorWorld {
                     detail,
                 })?;
             let i = self.index(actor)?;
-            self.actors[i].railway.as_mut().unwrap().clear_vector(slot);
+            self.actors[i]
+                .railway
+                .as_mut()
+                .ok_or(ActorWorldError::NotRailway)?
+                .clear_vector(slot);
         }
         self.destroy_base_inner(actor, frames)
     }
@@ -8790,7 +8951,11 @@ impl ActorWorld {
         }
         self.actors[i].phase = ActorPhase::Loading;
         let read = reader.read_exact(&mut [0]).and_then(|()| {
-            reader.read_exact(&mut self.actors[i].detector.as_mut().unwrap().bytes_d8_ef[..4])
+            let detector = self.actors[i]
+                .detector
+                .as_mut()
+                .ok_or_else(|| "missing detector state".to_string())?;
+            reader.read_exact(&mut detector.bytes_d8_ef[..4])
         });
         if let Err(detail) = read {
             self.actors[i].phase = ActorPhase::LoadingInterrupted;
@@ -8799,20 +8964,23 @@ impl ActorWorld {
                 detail,
             });
         }
-        let mut program = self.actors[i]
+        let Some(mut program) = self.actors[i]
             .detector
             .as_mut()
-            .unwrap()
-            .program
-            .take()
-            .unwrap();
+            .and_then(|detector| detector.program.take())
+        else {
+            self.actors[i].phase = ActorPhase::LoadingInterrupted;
+            return Err(ActorWorldError::NotDetector);
+        };
         let mut context = ActorProgramContext {
             world: self,
             frames,
             mission_path,
         };
         let result = program.load_source_code(reader, replacements, &mut context, backend);
-        self.actors[i].detector.as_mut().unwrap().program = Some(program);
+        if let Some(detector) = self.actors[i].detector.as_mut() {
+            detector.program = Some(program);
+        }
         self.actors[i].phase = if result.is_ok() {
             ActorPhase::Ready
         } else {
@@ -8843,14 +9011,15 @@ impl ActorWorld {
         }
         self.actors[i].phase = ActorPhase::Destroying;
         self.actors[i].state.vtable = ActorVtable::Detector;
-        let result = self.actors[i]
+        let Some(program) = self.actors[i]
             .detector
             .as_mut()
-            .unwrap()
-            .program
-            .as_mut()
-            .unwrap()
-            .destruct(backend);
+            .and_then(|detector| detector.program.as_mut())
+        else {
+            self.actors[i].phase = ActorPhase::DestructionInterrupted;
+            return Err(ActorWorldError::NotDetector);
+        };
+        let result = program.destruct(backend);
         if let Err(error) = result {
             self.actors[i].phase = ActorPhase::DestructionInterrupted;
             return Err(ActorWorldError::Program(error));

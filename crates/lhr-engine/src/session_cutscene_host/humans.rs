@@ -218,22 +218,17 @@ impl LiveCutsceneHostAdapter<'_> {
         // even before its time. Only PlayRecord attempts to bind the clip.
         // mafia-re 2a0d9f5 game/mission/C_recorder.cpp:885-930.
         let clip = if index >= 0 && step.is_none() {
-            let missing = || {
-                let name = recording
-                    .get_anim_name(index)
-                    .unwrap_or_else(|| "<unnamed>".into());
-                format!("missing recorded clip {index} '{name}' at {} ms", rec.time)
-            };
-            let id = recording
+            // Retail `.rep` recordings (e.g. `MISE11-SALIERY` `record11a.rep`
+            // referencing `'klarinet A.I3D'`) can reference unloaded clips;
+            // skip binding missing clips cleanly instead of aborting the tick.
+            recording
                 .get_anim_by_index(index)
                 .and_then(|anim| anim.anim_set)
-                .ok_or_else(missing)?;
-            let key = *self.host.anim_id_to_key.get(&id).ok_or_else(missing)?;
-            self.arena
-                .animation_sets()
-                .get(key)
-                .map_err(|_| missing())?;
-            Some((id, key))
+                .and_then(|id| {
+                    let key = *self.host.anim_id_to_key.get(&id)?;
+                    self.arena.animation_sets().get(key).ok()?;
+                    Some((id, key))
+                })
         } else {
             if index < 0
                 && (human.animation_machine.owner() != Some(owner)

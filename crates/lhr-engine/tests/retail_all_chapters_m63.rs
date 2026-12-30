@@ -31,6 +31,9 @@ use lhr_engine::mission_load_session::{
     FreerideAttempt, FreeridePresentation, FreerideRequest, FreerideResult, FreerideRunError,
     FreerideStep, GameplayInputState, MissionLoadSession, MissionOwnedCounts,
 };
+use lhr_engine::mission_new_game_order::{
+    NewMissionAttempt, NewMissionRequest, NewMissionResult,
+};
 use lhr_engine::mission_open_order::{OpenAttempt, OpenResult};
 use lhr_engine::model_loading::{ModelArena, ModelError};
 use lhr_engine::native_precision::Pc24PrecisionState;
@@ -769,5 +772,146 @@ fn retail_all_five_freeride_variants_spawn_and_survive_without_drowning() {
     eprintln!(
         "[Freeride E2E] Verified all {}/5 retail Freeride variants ({RETAIL_FREERIDE_VARIANTS:?}): Tommy + TomyhoAuto spawned & seated, 30 gameplay ticks survived with !game_over, zero_leaks=true",
         RETAIL_FREERIDE_VARIANTS.len()
+    );
+}
+
+const RETAIL_REMAINING_14_CHAPTERS_PLUS_TUTORIAL_AND_EXTREME: [&str; 16] = [
+    "TUTORIAL",       // Chapter 0: Výuka — Sklad
+    "MISE04-SALIERY", // Chapter 4: Běžná rutina
+    "MISE05-SALIERY", // Chapter 5: Fairplay — Sabotáž
+    "MISE07-SALIERY", // Chapter 7: Sára & Radši si zvykej
+    "MISE09-SALIERY", // Chapter 9: Výlet do přírody
+    "MISE10-SALIERY", // Chapter 10: Omerta
+    "MISE11-SALIERY", // Chapter 11: Návštěva lepších lidí
+    "MISE12-SALIERY", // Chapter 12: Skvělý obchod
+    "mise13-mesto",   // Chapter 13: Bon Appétit
+    "MISE14-SALIERY", // Chapter 14: Všechno nejlepší
+    "mise15-saliery", // Chapter 15: Bastard se štěstím
+    "MISE16-SALIERY", // Chapter 16: Smetánka
+    "mise17-saliery", // Chapter 17: Volební kampaň
+    "MISE18-SALIERY", // Chapter 18: Jen tak pro radost
+    "MISE19-PAULI",   // Chapter 19: Melouch
+    "EXTREME",        // Chapter 99: Volná jízda — Extrémní
+];
+
+#[test]
+fn retail_remaining_14_chapters_plus_tutorial_and_extreme_tick_and_teardown_cleanly() {
+    let Some(mafia_root) = retail_game_data_root() else {
+        eprintln!(
+            "[SKIP] retail_remaining_14_chapters_plus_tutorial_and_extreme_tick_and_teardown_cleanly: retail game data unavailable"
+        );
+        return;
+    };
+
+    let projection = GameCameraProjection {
+        global_mode: 0,
+        screen_flag_46f4: false,
+    };
+
+    for scene_name in RETAIL_REMAINING_14_CHAPTERS_PLUS_TUTORIAL_AND_EXTREME {
+        let installation = lhr_assets::Installation::open(&mafia_root)
+            .unwrap_or_else(|e| panic!("open installation for {scene_name}: {e:?}"));
+        let mut session = MissionLoadSession::new(installation, Pc24PrecisionState::new(false))
+            .unwrap_or_else(|e| panic!("MissionLoadSession::new for {scene_name}: {e:?}"));
+        session.set_permissive_original_data(true);
+        session
+            .select_host_message_pump(HostMessagePumpMode::NoWindow)
+            .unwrap_or_else(|e| panic!("select_host_message_pump for {scene_name}: {e:?}"));
+        session
+            .read_car_database_for_startup()
+            .unwrap_or_else(|e| panic!("read_car_database_for_startup for {scene_name}: {e}"));
+        session
+            .install_indicators(IndicatorsState::constructed(TimerClock {
+                hour: 12,
+                minute: 0,
+                second: 0,
+            }))
+            .unwrap_or_else(|e| panic!("install_indicators for {scene_name}: {e:?}"));
+        session
+            .run_startup_prefix()
+            .unwrap_or_else(|e| panic!("run_startup_prefix for {scene_name}: {e}"));
+        session
+            .adopt_load_save_profile(ProfileFileIntake::NoProfileFile)
+            .unwrap_or_else(|e| panic!("adopt_load_save_profile for {scene_name}: {e}"));
+        let bindings = profile_bindings_after_load_save_init(ProfileFileIntake::NoProfileFile)
+            .unwrap_or_else(|e| {
+                panic!("profile_bindings_after_load_save_init for {scene_name}: {e}")
+            });
+        let kb_input = KeyboardMouseInput::from_profile(bindings)
+            .unwrap_or_else(|e| panic!("KeyboardMouseInput::from_profile for {scene_name}: {e}"));
+        session
+            .adopt_keyboard_mouse_input(kb_input)
+            .unwrap_or_else(|e| panic!("adopt_keyboard_mouse_input for {scene_name}: {e}"));
+
+        let mut attempt = NewMissionAttempt::default();
+        let mut screen = HeadlessScreen;
+        let mut renderer = HeadlessRenderer;
+        let mut sequence = SceneSnapshotSequence::default();
+        let start_result = session.start_new_game_mission_presented(
+            &mut attempt,
+            NewMissionRequest {
+                mission: scene_name,
+                model_directories: &[b"Models"],
+                projection,
+            },
+            &mut screen,
+            &mut renderer,
+            [1280, 720],
+            &mut sequence,
+            |_frame: PresentedFrame<'_>| Ok(()),
+        );
+
+        assert_eq!(
+            start_result,
+            Ok(NewMissionResult::InitReturned),
+            "{scene_name}: start_new_game_mission_presented failed"
+        );
+        assert_eq!(
+            attempt.init().last(),
+            Some(InitStep::MarkInitialized),
+            "{scene_name}: GameInit did not reach MarkInitialized"
+        );
+
+        let initial_pos = session
+            .player_select()
+            .map(|select| select.player_pos)
+            .unwrap_or([0.0; 3]);
+        let initial_yaw = session.gameplay_tick_state().player_yaw;
+        session.enable_mise01_mission(scene_name, initial_pos, initial_yaw);
+
+        let input = GameplayInputState::default();
+        for tick in 1..=30 {
+            session
+                .tick_gameplay(16, &input)
+                .unwrap_or_else(|e| panic!("{scene_name}: tick_gameplay #{tick} failed: {e}"));
+        }
+
+        let gameplay = session.gameplay_tick_state();
+        assert_eq!(
+            gameplay.tick_count, 30,
+            "{scene_name}: expected 30 gameplay ticks"
+        );
+
+        session
+            .discard_terminal_after_interrupted_init_host()
+            .unwrap_or_else(|e| {
+                panic!(
+                    "discard_terminal_after_interrupted_init_host({scene_name}) failed: {e:?}, detail={:?}",
+                    session.discard_failure()
+                )
+            });
+        let counts = session
+            .owned_counts()
+            .unwrap_or_else(|e| panic!("owned_counts({scene_name}) failed: {e:?}"));
+        let zero_leaks = counts == MissionOwnedCounts::default();
+        assert!(
+            zero_leaks,
+            "resource leak detected after tearing down {scene_name}: {counts:?}"
+        );
+    }
+
+    eprintln!(
+        "[Chapters E2E] Verified all {}/16 retail scenes ({RETAIL_REMAINING_14_CHAPTERS_PLUS_TUTORIAL_AND_EXTREME:?}): booted via start_new_game_mission_presented, 30 gameplay ticks with 0 fatal errors, zero_leaks=true",
+        RETAIL_REMAINING_14_CHAPTERS_PLUS_TUTORIAL_AND_EXTREME.len()
     );
 }

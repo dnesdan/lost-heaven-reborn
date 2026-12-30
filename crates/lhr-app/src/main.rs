@@ -565,7 +565,6 @@ fn close_car(car: &mut Option<lhr_engine::car_runtime::GuardedCarRuntime>) -> Re
     *car = None;
     Ok(())
 }
-#[allow(clippy::too_many_arguments)] // Existing driving inputs plus the actual startup owner.
 fn load_car(
     installation: lhr_assets::Installation,
     path: &str,

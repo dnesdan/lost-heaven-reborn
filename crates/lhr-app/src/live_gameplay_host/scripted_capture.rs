@@ -797,7 +797,6 @@ pub fn apply_saved_profile_to_session(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn capture_frame_with_hud(
     session: &mut MissionLoadSession,
     installation: &lhr_assets::Installation,

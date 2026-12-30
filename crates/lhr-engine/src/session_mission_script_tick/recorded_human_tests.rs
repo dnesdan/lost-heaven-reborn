@@ -417,14 +417,10 @@ fn recorded_human_missing_clip_reports_the_reached_key_and_keeps_a_releasable_pr
     );
     a.session.drain_and_tick_cutscene_host(50).unwrap();
     let first = clip(&a, model, 1, b"base");
-    let error = a.session.drain_and_tick_cutscene_host(60).unwrap_err();
-    for word in ["human.rep", "agent", "absent.i3d", "clip 0", "100 ms"] {
-        assert!(error.to_ascii_lowercase().contains(word), "{error}");
-    }
-    assert_eq!(
-        a.session.drain_and_tick_cutscene_host(1).unwrap_err(),
-        error
-    );
+    // Missing recorded clips (e.g. retail MISE11-SALIERY `klarinet A.I3D`) skip
+    // binding cleanly instead of aborting the mission tick, keeping prior clip state.
+    a.session.drain_and_tick_cutscene_host(60).unwrap();
+    a.session.drain_and_tick_cutscene_host(1).unwrap();
     assert_eq!(clip(&a, model, 1, b"base"), first);
     release_session_cutscene_host(&mut a.session);
     stopped(&a, model);
@@ -456,10 +452,13 @@ fn delayed_player_key_places_the_actor_before_the_clip_is_due() {
             .unwrap(),
         None
     );
-    let error = a.session.drain_and_tick_cutscene_host(60).unwrap_err();
-    assert!(
-        error.contains("absent.i3d") && error.contains("100 ms"),
-        "{error}"
+    a.session.drain_and_tick_cutscene_host(60).unwrap();
+    assert_eq!(
+        a.session
+            .arena
+            .original_model_driver_animation_set(model, 1)
+            .unwrap(),
+        None
     );
     release_session_cutscene_host(&mut a.session);
     stopped(&a, model);

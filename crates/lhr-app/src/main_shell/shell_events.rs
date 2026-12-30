@@ -619,7 +619,6 @@ pub(crate) struct MainShellApp {
 }
 
 impl MainShellApp {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         app: App,
         cached_installation: Option<Arc<lhr_assets::Installation>>,
