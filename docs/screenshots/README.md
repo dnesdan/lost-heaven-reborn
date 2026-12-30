@@ -1,6 +1,33 @@
-# Screenshot history
+# Screenshots
 
-Actual captures from the Rust application using supplied PC data or named public procedural scenes. Images are WebP previews or original PNGs. Scene previews normally stay within 960 pixels and 200 KiB; native UI captures may retain their full window dimensions for readability. Sanitized receipts can be published; original inputs and raw logs remain private. Add dated images for visible milestones. Game content retains its original ownership.
+Actual captures from the Rust `wgpu` engine using a user-supplied original PC
+Mafia installation. Game assets retain their original ownership.
+
+## 2026-12-30 — Live DX12 gameplay, night Freeride, MISE01 chase & Carcyclopedia
+
+Captured on Windows Direct3D 12 (`WGPU_BACKEND=dx12`) with bilinear texture
+filtering, parabolic `LS3DF.dll` `EnvProcess` reflections, post-reflection
+distance/height fog, and retail-aligned 2D HUD (`zero_leaks=true` on every run):
+
+| Freeride Day (`freeride`) | Freeride Night (`freeridenoc`) |
+| --- | --- |
+| ![Freeride day in Lost Heaven](2026-12-30-freeride-day.png) | ![Freeride night driving with headlights and streetlamps](2026-12-30-freeride-night.png) |
+
+| Story Ch. 1 Chase (`MISE01`) | Carcyclopedia (`autosalon`) |
+| --- | --- |
+| ![MISE01 taxi chase with Morello sedan](2026-12-30-mise01-chase.png) | ![Carcyclopedia Bolt Ace Pickup showroom](2026-12-30-carcyclopedia.png) |
+
+Reproduce from a local PC Mafia installation:
+
+```sh
+./scripts/run.sh --root /path/to/Mafia --mission freeride --gameplay-capture docs/screenshots/2026-12-30-freeride-day.png --gameplay-script city-showcase --gameplay-ticks 90
+./scripts/run.sh --root /path/to/Mafia --mission freeridenoc --gameplay-capture docs/screenshots/2026-12-30-freeride-night.png --gameplay-script board-and-drive --gameplay-ticks 90
+./scripts/run.sh --root /path/to/Mafia --mission mise01 --gameplay-capture docs/screenshots/2026-12-30-mise01-chase.png --gameplay-script mise01-playthrough --gameplay-ticks 1050
+./scripts/run.sh --root /path/to/Mafia --mission autosalon --gameplay-capture docs/screenshots/2026-12-30-carcyclopedia.png --gameplay-script carcyclopedia-showcase --gameplay-ticks 120
+```
+
+<details>
+<summary>Historical October 2026 bring-up captures (pre-gameplay)</summary>
 
 ## 2026-10-29 — mission car / replay / global-program checkpoint
 
@@ -427,9 +454,9 @@ Actual Linux software Vulkan captures from the release build at `bf8b170f7dada50
 Reproduce from a user's original installation:
 
 ```sh
-cargo run --locked --release -p lhr-engine -- --root /path/to/Mafia --model models/taxi00.4ds --car-inspection --steer -1 --steer-steps 120 --headless --capture /tmp/taxi-left.png
-cargo run --locked --release -p lhr-engine -- --root /path/to/Mafia --model models/taxi00.4ds --car-inspection --steer 1 --steer-steps 120 --headless --capture /tmp/taxi-right.png
-cargo run --locked --release -p lhr-engine -- --root /path/to/Mafia --model models/polcad00.4ds --car-inspection --steer 1 --steer-steps 120 --headless --capture /tmp/police-steering.png
+cargo run --locked --release -p lhr-app --bin lhr-engine -- --root /path/to/Mafia --model models/taxi00.4ds --car-inspection --steer -1 --steer-steps 120 --headless --capture /tmp/taxi-left.png
+cargo run --locked --release -p lhr-app --bin lhr-engine -- --root /path/to/Mafia --model models/taxi00.4ds --car-inspection --steer 1 --steer-steps 120 --headless --capture /tmp/taxi-right.png
+cargo run --locked --release -p lhr-app --bin lhr-engine -- --root /path/to/Mafia --model models/polcad00.4ds --car-inspection --steer 1 --steer-steps 120 --headless --capture /tmp/police-steering.png
 ```
 
 These captures use 120 controlled 16 ms host inspection-clock steps. `--steer-steps` defaults to 1 and accepts 0 through 600. Zero steering or zero steps reproduces the default image; repeated captures and debug/release RGB pixels agree. Omit the headless/capture arguments for interactive mode: hold A or D to steer, use arrows and W/S for the camera, and press R for explicit cleanup and reload. Key release, focus loss and reload reset live input.
@@ -514,3 +541,5 @@ Launch `--synthetic --lab`, select **Outdoor courtyard**, then **Rain** in
 Environment. Geometry and textures are generated public fixtures; no game
 installation is needed. Rain is a screen-space Lab preview. This capture does
 not establish original-data gameplay or native macOS/Metal behavior.
+
+</details>

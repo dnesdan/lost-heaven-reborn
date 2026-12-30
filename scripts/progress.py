@@ -565,9 +565,14 @@ def render_v3(snapshot, include_history=False):
             lines += ['', '| Rust contract | Source | Original entries | Native-derived cases | Runtime use | Verified scope |',
                       '| --- | --- | ---: | ---: | --- | --- |']
             for port in snapshot['scoped_ports']:
-                path = '../' + port['source_path']
+                source_path = port['source_path']
+                source_cell = (
+                    f"[{source_path}](../{source_path})"
+                    if (ROOT / source_path).exists()
+                    else f"`{source_path}`"
+                )
                 runtime_use = 'Static inspection' if port['integration'] == 'static_inspection' else 'No integration recorded'
-                lines.append(f"| {port['name']} | [{port['source_path']}]({path}) | {len(port['functions'])} | {port['cases']} | {runtime_use} | {port['scope']} |")
+                lines.append(f"| {port['name']} | {source_cell} | {len(port['functions'])} | {port['cases']} | {runtime_use} | {port['scope']} |")
             lines += ['', 'These rows describe only the reviewed bounded domains. Their native-derived cases do not establish whole-function completion.']
     if include_history:
         lines += ['', '| Frozen snapshot | As of | Retained static pseudocode | Scoped Rust entries | Complete systems |', '| --- | --- | --- | ---: | ---: |']

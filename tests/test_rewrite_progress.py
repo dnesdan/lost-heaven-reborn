@@ -27,7 +27,7 @@ class RewriteProgressTests(unittest.TestCase):
         script.validate_overlay(overlay, libraries, by_sha)
         cards = script.aggregate(libraries, ports, overlay)
         game = next(card for card in cards if card["name"] == "Game.exe")
-        self.assertEqual(game["total"], 4914)
+        self.assertEqual(game["total"], 4573)
         # Ledger base plus overlay entries, no overlap by construction.
         # +3 VM-adjacent actor/inventory remap (0x7b6d0 CanUseTruck working
         # name differential with REA body; 0x7aed0 S_GameItem ctor +
@@ -630,17 +630,21 @@ class RewriteProgressTests(unittest.TestCase):
         # plus +15 low-match non-STL Game.exe ports in M20.
         # M46 adds three contracts for C_detector::Update (0x32db0),
         # C_detector::S_hlp::cbDummyCreate (0x33670) and C_entity::CallBack (0x124070).
+        # Phase 3A remediation: removed duplicate corrupt Game.exe entries
+        # 0x4a9990 (C_actor::GetRendered, differential dup of 0xa9990) and
+        # 0x47220 (C_actor::SetFromMission, contract dup of 0x147220), and
+        # moved 0x7ad40 (I3D_face_group::GetMaterial) from Game.exe to LS3DF.dll.
         self.assertEqual(game["stubs"], 0)
-        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 + 3 + 4 + 4 + 16 + 9 + 1 + 5 - 3 - 2 + 189 + 287 + 390 + 412 + 559 + 15 + 3,
+        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 + 3 + 4 + 4 + 16 + 9 + 1 + 5 - 3 - 2 + 189 + 287 + 390 + 412 + 559 + 15 + 3 - 3,
                          "Game.exe port count must match the reviewed overlay entries")
         # C_car::IsCarUsable (0x29850) now checks live wheel contacts.
         # The old constant-result comparison does not verify that contract.
-        self.assertEqual(game["verified"], 149 + 531 - 2 - 2 - 2 - 1 - 3 - 1,
+        self.assertEqual(game["verified"], 149 + 531 - 2 - 2 - 2 - 1 - 3 - 1 - 1,
                          "count only functions with current differential evidence")
         self.assertLessEqual(game["verified"], game["ported"])
         self.assertLessEqual(game["ported"], game["total"])
         ls3df = next(card for card in cards if card["name"] == "LS3DF.dll")
-        self.assertEqual(ls3df["total"], 1714)
+        self.assertEqual(ls3df["total"], 1361)
         # 145 ledger differential + 149 overlay (17 texture: 9 differential +
         # 8 contract; 21 material: 19 differential + 2 contract; 22 mesh:
         # 6 differential + 16 contract; 22 frame: 8 differential +
@@ -825,8 +829,10 @@ class RewriteProgressTests(unittest.TestCase):
         # (33 IShow/IGraph/CTextureRenderer/free, 31 scene/visual/XSBTree,
         # 31 mesh/list/ISound/dtors) -> 100% non-STL mafia-re LS3DF parity.
         self.assertEqual(ls3df["stubs"], 0)
-        self.assertEqual(ls3df["ported"], 145 + 887 + 95)
+        self.assertEqual(ls3df["ported"], 145 + 887 + 95 + 1)
         self.assertEqual(ls3df["verified"], 145 + 458)
+        setup = next(card for card in cards if card["name"] == "Setup.exe (supplied configuration)")
+        self.assertEqual(setup["total"], 17)
 
     def test_overlay_rejects_duplicates_and_unknown_symbols(self):
         script = load_script()
@@ -1136,6 +1142,16 @@ class RewriteProgressTests(unittest.TestCase):
         svg = script.render_svg(first[0])
         self.assertIn("Implemented", svg)
         self.assertIn("Verified", svg)
+        self.assertIn("%)", svg)
+        self.assertIn("#60a5fa", svg)
+        self.assertIn("#2563eb", svg)
+        self.assertNotIn("#94a3b8", svg)
+        rw = next(card for card in first if card["name"] == "rw_data.dll")
+        rw_svg = script.render_svg(rw)
+        self.assertIn("#94a3b8", rw_svg)
+        self.assertIn("#60a5fa", rw_svg)
+        self.assertIn("#2563eb", rw_svg)
+        self.assertIn("construction-covered", rw_svg)
 
     def test_readme_check_passes_after_write(self):
         script = load_script()

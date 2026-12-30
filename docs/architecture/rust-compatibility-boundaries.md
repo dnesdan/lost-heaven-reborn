@@ -5,43 +5,36 @@ This is an architectural review of the PR stack and the named subsystems below,
 not a whole-repository unsafe-code proof or a completed rewrite. A local checkout
 scan, compilation, Miri and native platform execution were unavailable.
 
-## Progress update (M64–M69)
+## Post-audit boundary updates
 
-The historical 2026-10-27 audit record below is preserved verbatim for context.
-Subsequent refactoring and simulation milestones landed the major boundary
-targets described in this document:
+The historical 2026-10-27 audit record below is preserved for context, with
+moved module paths in the findings table updated to their current workspace
+locations. Subsequent refactoring landed the major boundary targets described
+in this document:
 
-- **9-crate acyclic workspace split (M64–M65):** following M64 god-file and
-  inline-test splits, M65 broke the monolithic `lhr-engine` crate into 9
-  acyclic workspace crates: `lhr-assets`, `lhr-math-native`,
+- **9-crate acyclic workspace split:** the monolithic `lhr-engine` crate was
+  split into 9 acyclic crates: `lhr-assets`, `lhr-math-native`,
   `lhr-decomp-parity`, `lhr-script-vm`, `lhr-render`, `lhr-ls3df`,
   `lhr-ui-hud`, `lhr-engine`, and `lhr-app` (providing binary `lhr-engine`).
-- **Crate-wide `#![forbid(unsafe_code)]` enforcement (M65):** enforced at the
-  crate root on 7 of the 9 crates (`lhr-engine`, `lhr-render`, `lhr-assets`,
-  `lhr-ls3df`, `lhr-ui-hud`, `lhr-script-vm`, and `lhr-decomp-parity`). 100% of
+- **Crate-wide `#![forbid(unsafe_code)]` enforcement:** enforced at the crate
+  root on 7 of the 9 crates (`lhr-assets`, `lhr-script-vm`, `lhr-ls3df`,
+  `lhr-ui-hud`, `lhr-render`, `lhr-decomp-parity`, and `lhr-engine`). All
   remaining `unsafe`/`asm!` code is isolated to `lhr-math-native` (contained
-  PC24/x87 numeric & `cpuid` compatibility backend) and
+  PC24/x87 numeric and `cpuid` compatibility backend) and
   `crates/lhr-app/src/host_local_time.rs` (platform local-time FFI probe).
-- **Typed vehicle views & native simulation boundaries (M68):**
+- **Typed vehicle and navigation boundaries:**
   `crates/lhr-engine/src/vehicle_layout.rs` (`VehicleView`, `VehicleMut`,
   `WheelRecordRef`, `WheelRecordMut`) encapsulates verified `C_Vehicle` and
-  `S_wheel` byte offsets behind zero-cost typed wrappers, eliminating 117 x86
-  register tokens and feeding live 4-wheel raycast suspension, native
-  drivetrain/clutch/gearbox/Ackermann steering, and pre-Lock crash vertex
-  deformation (`crates/lhr-engine/src/session_vehicle_native_sim.rs`). The
-  tactical AI director (`crates/lhr-engine/src/session_game_tick/native_ai.rs`)
-  consumes typed `WebPathView` and `clusters.seg` (`AiSegCorner`) records
-  without exposing native pointer words to gameplay AI.
-- **Typed error surfaces (M69):** core subsystems expose structured error enums
+  `S_wheel` byte offsets behind typed wrappers feeding live 4-wheel raycast
+  suspension, drivetrain/steering, and crash deformation. The tactical AI
+  director (`crates/lhr-engine/src/session_game_tick/native_ai.rs`) consumes
+  typed `WebPathView` and `clusters.seg` (`AiSegCorner`) records without
+  exposing native pointer words to gameplay AI.
+- **Typed error surfaces:** core subsystems expose structured error enums
   (`SaveGameError`, `CarSimError`, `ActorInitError`, `MissionSessionError`,
   `VideoDecodeError`) in place of ad-hoc string errors.
 - **Automated boundary verification:** `scripts/rust_boundaries.py` enforces
   zero boundary-token regressions against immutable baseline commits.
-
-Some file links in the preserved 2026-10-27 table below reflect pre-M65 module
-locations (for example, `native_precision.rs`, `native_transform.rs`, and
-`native_vector_x87.rs` now live in `crates/lhr-math-native/src/`, and
-`assembly.rs` now lives in `crates/lhr-app/src/`).
 
 ## Decision
 
@@ -67,8 +60,8 @@ All file links below refer to the existing implementation, not proposed modules.
 | [Scene loading](../../crates/lhr-engine/src/mission_scene_loading.rs), [audio](../../crates/lhr-engine/src/runtime_audio.rs) | Call sites pass numeric virtual-method slots and bit-pattern arguments through `sound_virtual`. | Move slot translation into one adapter; expose named sound operations to the loader. Keep precise flags and argument-bit semantics. |
 | [Model runtime](../../crates/lhr-engine/src/runtime.rs) | Original vtable addresses identify tick behavior, even though actual objects have Rust owners. | Dispatch through a typed class/operation enum or a narrow trait; retain address-to-operation mapping for evidence/replay only. |
 | [Navigation](../../crates/lhr-engine/src/mission_web_path.rs) | Owned packed arrays preserve allocation cookies, native pointer words and partial-read effects. Public views already borrow actual storage. | Keep the binary/compatibility decoder, then expose typed nodes/connections. Do not make AI interpret pointer words or recreate the packed allocation layout. |
-| [Precision](../../crates/lhr-engine/src/native_precision.rs), [transforms](../../crates/lhr-engine/src/native_transform.rs), [x87](../../crates/lhr-engine/src/native_vector_x87.rs) | Exact software arithmetic exists alongside production x86/x86_64 inline assembly; other targets use separate numeric paths. | Consolidate an explicit numeric policy and portable implementation. Retain x87 as a contained reference/compatibility backend until differential evidence permits moving it out of the default runtime. |
-| [Assembly](../../crates/lhr-engine/src/assembly.rs) | An `Arc` pointer value is used for source-identity accounting, not dereferenced through an integer. | Lower priority: use an owner-issued source ID if needed. Do not confuse safe `Arc::ptr_eq` tests with arbitrary memory access. |
+| [Precision](../../crates/lhr-math-native/src/native_precision.rs), [transforms](../../crates/lhr-math-native/src/native_transform.rs), [x87](../../crates/lhr-math-native/src/native_vector_x87.rs) | Exact software arithmetic exists alongside production x86/x86_64 inline assembly; other targets use separate numeric paths. | Consolidate an explicit numeric policy and portable implementation. Retain x87 as a contained reference/compatibility backend until differential evidence permits moving it out of the default runtime. |
+| [Assembly](../../crates/lhr-app/src/assembly.rs) | An `Arc` pointer value is used for source-identity accounting, not dereferenced through an integer. | Lower priority: use an owner-issued source ID if needed. Do not confuse safe `Arc::ptr_eq` tests with arbitrary memory access. |
 | [Morph owner](../../crates/lhr-engine/src/model_morph.rs), [startup leases](../../crates/lhr-engine/src/program_patch.rs) | Immutable definitions are shared while mutable instance state and startup-table lifetime have actual owners. | Preserve this design. Typed shared ownership and read-only inspector snapshots are useful, not debt to remove. |
 
 There is actual `unsafe` assembly in the numeric backend, but many values named

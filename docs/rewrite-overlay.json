@@ -1,7 +1,7 @@
 {
   "version": 1,
   "scope_note": "Post-snapshot (after 2026-10-25) function ports by the agents, keyed by original binary SHA-256 and entry RVA like the frozen ledger. Tier differential means original-data or instruction-level round-trip proof on top of tests; tier contract means reviewed upstream source plus Rust tests. Inline code regions without entries (recompile walk body, S_timer Reset/Tick, C_chunk::Write), explicit unsupported boundaries, and game-global stores without function entries are not counted as functions. VM script commands are tracked separately below, not as functions. Confirm-only bodies that corroborate a pre-existing port (new Ghidra-body evidence plus pinning tests on top) count as differential; one entry (LS3DF 0x54240) pins its Ghidra-body words via consts plus tests because the behavior has no single new-code owner, and counts as contract.",
-  "gap_note": "All 62 own functions address-evidenced and audited: 24 behavior ports with Rust code+tests plus 38 construction-covered (4 XCU thunks proven by the live .CRT$XCU table + raw CALL/JMP decode, 12 further CRT startup, empty/synthetic dtors, placement-delete no-op, 16 STL templates; covering symbols + transparent evidence, contract tier only). Region 0x1000-0x1170 fully mapped contiguous, no gaps; Binja-only gap is zero. Oct 26-Nov 3 non-rw_data intake batches (actor factories, VM families, vehicle owners) remain unaudited and count at zero.",
+  "gap_note": "Denominators use audited mafia-re (2a0d9f5, --nolib) own-function counts (no CRT or external libraries). rw_data.dll has 24 behavior ports + 38 construction-covered helpers (62/62). IJoy.dll (97 own functions: joystick/wheel/force-feedback) is not yet ported. ~1,438 contract-tier entries reside in lhr-decomp-parity (mostly standalone contract ports not yet wired into live gameplay).",
   "functions": [
     {
       "binary": "Game.exe",
@@ -11239,15 +11239,6 @@
     },
     {
       "binary": "Game.exe",
-      "rva": "0x4a9990",
-      "va": "0x8a9990",
-      "name": "C_actor::GetRendered",
-      "symbol": "lhr_engine::actor_world::BaseActorState::rendered",
-      "tier": "differential",
-      "evidence": "REA ev_c21a212f3b + complete walk 2 insns (MOV AL,[ECX+0x5f]; RET), rendered latch; pin tests actor_world"
-    },
-    {
-      "binary": "Game.exe",
       "rva": "0x7af20",
       "va": "0x47af20",
       "name": "C_actor::GetSubtype",
@@ -11281,15 +11272,6 @@
       "symbol": "lhr_engine::actor_world::BaseActorState::release_one",
       "tier": "differential",
       "evidence": "REA ev_e61d198223 + complete walk both branches (DEC word + TEST/JNZ; zero-path vcall delete + RET); pin tests actor_world"
-    },
-    {
-      "binary": "Game.exe",
-      "rva": "0x47220",
-      "va": "0x447220",
-      "name": "C_actor::SetFromMission",
-      "symbol": "lhr_engine::actor_world::BaseActorState::set_from_mission",
-      "tier": "contract",
-      "evidence": "Mission-file byte mark (GAME 0x547220). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "Game.exe",
@@ -34223,7 +34205,7 @@
       "evidence": "mafia-re ls3df/I3D/frames/I3d_sound.h (100% match) + Rust unit tests in game_tail_helpers"
     },
     {
-      "binary": "Game.exe",
+      "binary": "LS3DF.dll",
       "rva": "0x7ad40",
       "name": "I3D_face_group::GetMaterial",
       "symbol": "lhr_decomp_parity::game_tail_helpers::I3dFaceGroup::get_material",
@@ -34466,7 +34448,7 @@
   "vm": {
     "decoded_base": 398,
     "decoded_entity": 121,
-    "executing_frontier": "USE_LIGHTCACHE (180); GAME_NIGHTMISSION (81) executes; in Freeride, GameInitStart completes after SETTRAFFSECTORSND (317) and FREERIDE_TRAFFSETUP (389); MISE01 runs 300 live gameplay ticks across all 5 entities and 32 detectors (incl. supervisor/POLICEMANAGER_ADD, AUTOSAVEGAME 129, STREAM_CREATE 181) with 0 isolated frontiers, staging objective 1960001, subtitle 7200 ('Podzim 1930') and 5 police records",
-    "note": "executing frontier advances with the probe (USE_LIGHTCACHE (180); GAME_NIGHTMISSION (81) executes; both MISE01 and Freeride run 120+ live gameplay ticks with 0 isolated frontiers and 0 leaks across all entities and detectors, including CP1250 FINDFRAME (13), DETECTOR_WAITFORUSE (32), HUMAN_SET8SLOT (99), POLICEMANAGER_ADD, AUTOSAVEGAME (129), STREAM_CREATE (181), SETTRAFFSECTORSND (317), and FREERIDE_TRAFFSETUP (389))"
+    "executing_frontier": "all 328 observed retail scene2.bin opcodes dispatched across 70 retail A1.dta scenes; 6/20 story chapters + all 5/5 Freeride variants E2E-tested on retail data; some opcodes remain host-approximated or deferred",
+    "note": "All 328 observed retail scene2.bin opcodes are dispatched across 70 retail A1.dta scenes; 6/20 story chapters and all 5/5 Freeride variants are E2E-tested on retail data; some opcodes remain host-approximated or deferred."
   }
 }
