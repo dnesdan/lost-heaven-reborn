@@ -1634,7 +1634,7 @@ mod menu_live_gameplay_state_machine_tests {
         assert_eq!(overlay.title, "NASTAVENÍ");
         assert_eq!(overlay.items.len(), options.menu_items_extended().len());
         assert_eq!(overlay.items.len(), OPTIONS_MENU_EXTENDED_ITEM_COUNT);
-        assert_eq!(overlay.items.len(), 19);
+        assert_eq!(overlay.items.len(), 21);
         assert_eq!(overlay.selected_index, 2);
         assert_eq!(overlay.items[2], "Jednotky rychlosti: MPH");
         assert_eq!(

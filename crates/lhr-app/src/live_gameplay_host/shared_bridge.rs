@@ -596,7 +596,7 @@ fn handle_options_modal_key_inner(
         }
     }
 
-    // 4. Root Options screen (19 rows via `options.menu_items_extended()`).
+    // 4. Root Options screen (21 rows via `options.menu_items_extended()`).
     let item_count = OPTIONS_MENU_EXTENDED_ITEM_COUNT;
     match code {
         KeyCode::ArrowUp | KeyCode::KeyW => {
@@ -1280,7 +1280,7 @@ pub fn hit_test_options_modal(
         return None;
     }
 
-    // Root Options screen (19 rows).
+    // Root Options screen (21 rows).
     let retail_win = find_window_rect(
         catalog.optionsa.as_ref().or(catalog.optionsb.as_ref()),
         Some(2),
@@ -1978,7 +1978,21 @@ mod tests {
         assert!(state.open);
         assert!(!state.controls_open);
 
-        // Navigate to row 17 ("Nastavení kláves...") and open Controls sub-screen.
+        // Toggle row 17 ("Zvuk") and row 18 ("Pozastavit na pozadí") via keyboard.
+        state.selected_index = 17;
+        assert_eq!(
+            handle_options_modal_key(&mut state, &mut options, KeyCode::Enter, false),
+            OptionsMenuKeyOutcome::RefreshOverlay { save: true }
+        );
+        assert!(!options.audio_enabled);
+        state.selected_index = 18;
+        assert_eq!(
+            handle_options_modal_key(&mut state, &mut options, KeyCode::ArrowRight, false),
+            OptionsMenuKeyOutcome::RefreshOverlay { save: true }
+        );
+        assert!(!options.suspend_when_inactive);
+
+        // Navigate to row 19 ("Nastavení kláves...") and open Controls sub-screen.
         state.selected_index = OPTIONS_ROW_CONTROLS_SUBMENU;
         assert_eq!(
             handle_options_modal_key(&mut state, &mut options, KeyCode::Enter, false),

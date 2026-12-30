@@ -35,7 +35,8 @@ pub fn language_resource_paths(code: u32) -> Result<LanguageResourcePaths, &'sta
     {
         return Err("Unsupported language filename bytes");
     }
-    let language = std::str::from_utf8(&letters).unwrap();
+    let language =
+        std::str::from_utf8(&letters).map_err(|_| "Unsupported language filename bytes")?;
     Ok(LanguageResourcePaths {
         text_database: format!("tables/textdb_{language}.def"),
         primary_map: format!("tables/lang_{language}.def"),
@@ -64,7 +65,8 @@ pub fn menu_path_for_language(name: &str, language: u32) -> Result<Option<String
     {
         return Err("Unsupported language filename bytes");
     }
-    let language = std::str::from_utf8(&letters).unwrap();
+    let language =
+        std::str::from_utf8(&letters).map_err(|_| "Unsupported language filename bytes")?;
     Ok(Some(format!("tables\\menu\\{name}_{language}.mnu")))
 }
 

@@ -7,7 +7,7 @@ use lhr_engine::{
     car_database::CarDatabase,
     session_hud_overlay::{CarcyclopediaHudCard, HudTextLookup},
 };
-use winit::keyboard::KeyCode;
+use winit::{event::MouseButton, keyboard::KeyCode};
 
 /// Single car entry loaded from `tables/carindex.def` + `tables/carcyclopedia.def`.
 #[allow(dead_code)]
@@ -28,12 +28,14 @@ pub struct CarcyclopediaHostState {
     pub turntable_yaw: f32,
     pub zoom: f32,
     pub auto_rotate: bool,
+    pub dragging: bool,
+    pub last_cursor: Option<[f32; 2]>,
     pub entries: Vec<CarcyclopediaCard>,
 }
 
-/// Outcome of handling a keyboard press inside the Carcyclopedia showroom.
+/// Outcome of handling a keyboard or mouse input inside the Carcyclopedia showroom.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum CarcyclopediaKeyOutcome {
+pub enum CarcyclopediaKeyOutcome {
     Consumed,
     ExitToMainMenu,
 }
@@ -183,6 +185,8 @@ impl CarcyclopediaHostState {
             turntable_yaw: 0.55,
             zoom: 1.0,
             auto_rotate: true,
+            dragging: false,
+            last_cursor: None,
             entries,
         }
     }
@@ -211,11 +215,61 @@ impl CarcyclopediaHostState {
     }
 
     pub fn tick(&mut self, dt_ms: u32) {
-        if self.auto_rotate {
+        if self.auto_rotate && !self.dragging {
             let dt_s = (dt_ms as f32 * 0.001).clamp(0.0, 0.1);
             self.turntable_yaw =
                 (self.turntable_yaw + dt_s * 0.42).rem_euclid(std::f32::consts::TAU);
         }
+    }
+
+    pub fn handle_mouse_button(
+        &mut self,
+        button: MouseButton,
+        pressed: bool,
+    ) -> CarcyclopediaKeyOutcome {
+        match button {
+            MouseButton::Left => {
+                self.dragging = pressed;
+                if pressed {
+                    self.auto_rotate = false;
+                }
+                CarcyclopediaKeyOutcome::Consumed
+            }
+            MouseButton::Right if pressed => {
+                self.dragging = false;
+                self.last_cursor = None;
+                CarcyclopediaKeyOutcome::ExitToMainMenu
+            }
+            _ => CarcyclopediaKeyOutcome::Consumed,
+        }
+    }
+
+    pub fn handle_cursor_moved(&mut self, pos: [f32; 2]) -> bool {
+        if !pos[0].is_finite() || !pos[1].is_finite() {
+            return false;
+        }
+        let prev = self.last_cursor.replace(pos);
+        if !self.dragging {
+            return false;
+        }
+        let Some(prev) = prev else {
+            return false;
+        };
+        let dx = pos[0] - prev[0];
+        if !dx.is_finite() || dx == 0.0 {
+            return false;
+        }
+        self.turntable_yaw = (self.turntable_yaw + dx * 0.008).rem_euclid(std::f32::consts::TAU);
+        true
+    }
+
+    pub fn handle_mouse_wheel(&mut self, delta_y: f32) -> bool {
+        if !delta_y.is_finite() || delta_y == 0.0 {
+            return false;
+        }
+        let zoom_delta = (-delta_y * 0.08).clamp(-0.25, 0.25);
+        self.adjust_zoom(zoom_delta);
+        true
     }
 
     pub(super) fn handle_key(&mut self, code: KeyCode) -> Option<CarcyclopediaKeyOutcome> {
@@ -269,7 +323,9 @@ impl CarcyclopediaHostState {
             color_count: entry.color_count,
             description_lines,
             auto_rotate: self.auto_rotate,
-            footer_hint: CarcyclopediaHudCard::DEFAULT_FOOTER_HINT.to_string(),
+            footer_hint:
+                "Šipky / A-D: Vůz  |  LMB tažení: Otáčení  |  Kolečko: Zoom  |  R: Auto-rotace  |  Esc / RMB: Zpět"
+                    .to_string(),
         }
     }
 
@@ -369,5 +425,68 @@ impl CarcyclopediaHostState {
             near: 0.1,
             far: 400.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn carcyclopedia_mouse_drag_orbit_wheel_zoom_and_right_click_exit() {
+        let mut state = CarcyclopediaHostState::load_for_installation(None, None);
+        assert!(!state.dragging);
+        assert!(state.last_cursor.is_none());
+        assert!(state.auto_rotate);
+
+        // Left press starts dragging and pauses auto-rotate.
+        assert_eq!(
+            state.handle_mouse_button(MouseButton::Left, true),
+            CarcyclopediaKeyOutcome::Consumed
+        );
+        assert!(state.dragging);
+        assert!(!state.auto_rotate);
+
+        // First move seeds last_cursor; second move orbits smoothly by dx * 0.008.
+        let initial_yaw = state.turntable_yaw;
+        assert!(!state.handle_cursor_moved([200.0, 300.0]));
+        assert!(state.handle_cursor_moved([250.0, 300.0]));
+        let expected_yaw = (initial_yaw + 50.0 * 0.008).rem_euclid(std::f32::consts::TAU);
+        assert!((state.turntable_yaw - expected_yaw).abs() < 1e-5);
+
+        // Releasing left button stops dragging; further cursor movement does not orbit.
+        assert_eq!(
+            state.handle_mouse_button(MouseButton::Left, false),
+            CarcyclopediaKeyOutcome::Consumed
+        );
+        assert!(!state.dragging);
+        let yaw_after_release = state.turntable_yaw;
+        assert!(!state.handle_cursor_moved([320.0, 300.0]));
+        assert!((state.turntable_yaw - yaw_after_release).abs() < 1e-6);
+
+        // Mouse wheel zooms smoothly and clamps within [0.55, 1.85].
+        assert!(!state.handle_mouse_wheel(0.0));
+        assert!(!state.handle_mouse_wheel(f32::NAN));
+        let zoom_before = state.zoom;
+        assert!(state.handle_mouse_wheel(1.0));
+        assert!(state.zoom < zoom_before);
+        for _ in 0..20 {
+            assert!(state.handle_mouse_wheel(10.0));
+        }
+        assert!((state.zoom - 0.55).abs() < 1e-5);
+        for _ in 0..20 {
+            assert!(state.handle_mouse_wheel(-10.0));
+        }
+        assert!((state.zoom - 1.85).abs() < 1e-5);
+
+        // Right-click release is ignored; right-click press exits to main menu.
+        assert_eq!(
+            state.handle_mouse_button(MouseButton::Right, false),
+            CarcyclopediaKeyOutcome::Consumed
+        );
+        assert_eq!(
+            state.handle_mouse_button(MouseButton::Right, true),
+            CarcyclopediaKeyOutcome::ExitToMainMenu
+        );
     }
 }

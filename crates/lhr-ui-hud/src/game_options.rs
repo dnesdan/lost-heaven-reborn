@@ -39,14 +39,14 @@ const FALLBACK_SWAP_TOKENS: [&str; 19] = [
     "Numpad3",
 ];
 
-/// Row count returned by [`GameOptions::menu_items`] (legacy 18-row layout).
-pub const OPTIONS_MENU_ITEM_COUNT: usize = 18;
+/// Row count returned by [`GameOptions::menu_items`] (legacy 20-row layout).
+pub const OPTIONS_MENU_ITEM_COUNT: usize = 20;
 /// Row index for `"Nastavení kláves..."` in [`GameOptions::menu_items_extended`].
-pub const OPTIONS_ROW_CONTROLS_SUBMENU: usize = 17;
+pub const OPTIONS_ROW_CONTROLS_SUBMENU: usize = 19;
 /// Row index for `"Zpět"` in [`GameOptions::menu_items_extended`].
-pub const OPTIONS_ROW_BACK: usize = 18;
-/// Row count returned by [`GameOptions::menu_items_extended`] (19-row layout).
-pub const OPTIONS_MENU_EXTENDED_ITEM_COUNT: usize = 19;
+pub const OPTIONS_ROW_BACK: usize = 20;
+/// Row count returned by [`GameOptions::menu_items_extended`] (21-row layout).
+pub const OPTIONS_MENU_EXTENDED_ITEM_COUNT: usize = 21;
 
 /// Window / display presentation mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -842,16 +842,16 @@ impl KeyBindings {
 }
 
 /// Outcome returned by [`GameOptions::adjust_item_extended`] for the extended
-/// 19-row [`GameOptions::menu_items_extended`] layout.
+/// 21-row [`GameOptions::menu_items_extended`] layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExtendedOptionsAction {
-    /// A setting row (`0..17`) was adjusted, or a non-confirm / out-of-range
+    /// A setting row (`0..19`) was adjusted, or a non-confirm / out-of-range
     /// input required no screen transition.
     Stay,
-    /// Row [`OPTIONS_ROW_CONTROLS_SUBMENU`] (`17`, `"Nastavení kláves..."`)
+    /// Row [`OPTIONS_ROW_CONTROLS_SUBMENU`] (`19`, `"Nastavení kláves..."`)
     /// was confirmed with `delta == 0`.
     OpenControlsSubmenu,
-    /// Row [`OPTIONS_ROW_BACK`] (`18`, `"Zpět"`) was confirmed with
+    /// Row [`OPTIONS_ROW_BACK`] (`20`, `"Zpět"`) was confirmed with
     /// `delta == 0`.
     Back,
 }
@@ -989,7 +989,7 @@ impl GameOptions {
         )
     }
 
-    /// Returns the 18 Czech options menu rows in display order.
+    /// Returns the 20 Czech options menu rows in display order.
     pub fn menu_items(&self) -> Vec<String> {
         let music = sanitize_volume(self.music_volume, DEFAULT_MUSIC_VOLUME);
         let sfx = sanitize_volume(self.sfx_volume, DEFAULT_SFX_VOLUME);
@@ -1070,13 +1070,29 @@ impl GameOptions {
             format!("Rozlišení: {}", self.resolution_preset.label()),
             format!("VSync: {}", if self.vsync { "Zapnuto" } else { "Vypnuto" }),
             format!("Rozložení kláves: {}", self.key_bindings.preset_label()),
+            format!(
+                "Zvuk: {}",
+                if self.audio_enabled {
+                    "Zapnuto"
+                } else {
+                    "Vypnuto"
+                }
+            ),
+            format!(
+                "Pozastavit na pozadí: {}",
+                if self.suspend_when_inactive {
+                    "Zapnuto"
+                } else {
+                    "Vypnuto"
+                }
+            ),
             "Zpět".to_string(),
         ]
     }
 
-    /// Returns the extended 19-row Czech options menu inserting
-    /// `"Nastavení kláves..."` at [`OPTIONS_ROW_CONTROLS_SUBMENU`] (17) and
-    /// `"Zpět"` at [`OPTIONS_ROW_BACK`] (18).
+    /// Returns the extended 21-row Czech options menu inserting
+    /// `"Nastavení kláves..."` at [`OPTIONS_ROW_CONTROLS_SUBMENU`] (19) and
+    /// `"Zpět"` at [`OPTIONS_ROW_BACK`] (20).
     pub fn menu_items_extended(&self) -> Vec<String> {
         let mut items = self.menu_items();
         if let Some(back) = items.pop() {
@@ -1086,22 +1102,22 @@ impl GameOptions {
         items
     }
 
-    /// Adjusts the selected options row for the **legacy 18-row**
-    /// [`Self::menu_items`] layout ([`OPTIONS_MENU_ITEM_COUNT`] = `18`).
+    /// Adjusts the selected options row for the **legacy 20-row**
+    /// [`Self::menu_items`] layout ([`OPTIONS_MENU_ITEM_COUNT`] = `20`).
     ///
-    /// - Rows `0..=16`: adjust the corresponding option in place and return
+    /// - Rows `0..=18`: adjust the corresponding option in place and return
     ///   `false`.
-    /// - Row `17`: legacy `"Zpět"` row — returns `true` when confirmed with
+    /// - Row `19`: legacy `"Zpět"` row — returns `true` when confirmed with
     ///   `delta == 0`.
     ///
-    /// # Row-17 split with [`Self::menu_items_extended`]
+    /// # Row-19 split with [`Self::menu_items_extended`]
     ///
     /// [`Self::menu_items_extended`] ([`OPTIONS_MENU_EXTENDED_ITEM_COUNT`] =
-    /// `19`) inserts `"Nastavení kláves..."` at [`OPTIONS_ROW_CONTROLS_SUBMENU`]
-    /// (`17`) and shifts `"Zpět"` to [`OPTIONS_ROW_BACK`] (`18`). Callers
-    /// rendering the 19-row layout must use [`Self::adjust_item_extended`] (or
-    /// intercept rows `17` and `18` before delegating rows `0..17`), because
-    /// `adjust_item(17, 0)` treats row `17` as the legacy `"Zpět"` row rather
+    /// `21`) inserts `"Nastavení kláves..."` at [`OPTIONS_ROW_CONTROLS_SUBMENU`]
+    /// (`19`) and shifts `"Zpět"` to [`OPTIONS_ROW_BACK`] (`20`). Callers
+    /// rendering the 21-row layout must use [`Self::adjust_item_extended`] (or
+    /// intercept rows `19` and `20` before delegating rows `0..19`), because
+    /// `adjust_item(19, 0)` treats row `19` as the legacy `"Zpět"` row rather
     /// than `"Nastavení kláves..."`.
     pub fn adjust_item(&mut self, index: usize, delta: i32) -> bool {
         match index {
@@ -1194,21 +1210,29 @@ impl GameOptions {
                 self.key_bindings.cycle_preset(delta);
                 false
             }
-            17 => delta == 0,
+            17 => {
+                self.audio_enabled = !self.audio_enabled;
+                false
+            }
+            18 => {
+                self.suspend_when_inactive = !self.suspend_when_inactive;
+                false
+            }
+            19 => delta == 0,
             _ => false,
         }
     }
 
-    /// Adjusts the selected options row for the **extended 19-row**
+    /// Adjusts the selected options row for the **extended 21-row**
     /// [`Self::menu_items_extended`] layout ([`OPTIONS_MENU_EXTENDED_ITEM_COUNT`]
-    /// = `19`).
+    /// = `21`).
     ///
-    /// - Rows `0..17`: delegates to [`Self::adjust_item`] and returns
+    /// - Rows `0..19`: delegates to [`Self::adjust_item`] and returns
     ///   [`ExtendedOptionsAction::Stay`].
-    /// - Row [`OPTIONS_ROW_CONTROLS_SUBMENU`] (`17`, `"Nastavení kláves..."`):
+    /// - Row [`OPTIONS_ROW_CONTROLS_SUBMENU`] (`19`, `"Nastavení kláves..."`):
     ///   returns [`ExtendedOptionsAction::OpenControlsSubmenu`] when
     ///   `delta == 0`, otherwise [`ExtendedOptionsAction::Stay`].
-    /// - Row [`OPTIONS_ROW_BACK`] (`18`, `"Zpět"`): returns
+    /// - Row [`OPTIONS_ROW_BACK`] (`20`, `"Zpět"`): returns
     ///   [`ExtendedOptionsAction::Back`] when `delta == 0`, otherwise
     ///   [`ExtendedOptionsAction::Stay`].
     #[must_use]
@@ -1495,7 +1519,7 @@ mod tests {
         assert_eq!(opts.key_bindings, KeyBindings::classic_wasd());
 
         let items = opts.menu_items();
-        assert_eq!(items.len(), 18);
+        assert_eq!(items.len(), 20);
         assert_eq!(
             items,
             vec![
@@ -1516,6 +1540,8 @@ mod tests {
                 "Rozlišení: 1280x720",
                 "VSync: Zapnuto",
                 "Rozložení kláves: Klasické (WASD)",
+                "Zvuk: Zapnuto",
+                "Pozastavit na pozadí: Zapnuto",
                 "Zpět",
             ]
         );
@@ -1652,14 +1678,30 @@ mod tests {
         assert!(!opts.adjust_item(16, 0));
         assert_eq!(opts.key_bindings, KeyBindings::arrows_left_handed());
 
-        // Back row at index 17
+        // Audio enabled toggle (index 17)
         assert!(!opts.adjust_item(17, 1));
+        assert!(!opts.audio_enabled);
+        assert!(!opts.adjust_item(17, 0));
+        assert!(opts.audio_enabled);
         assert!(!opts.adjust_item(17, -1));
-        assert!(opts.adjust_item(17, 0));
+        assert!(!opts.audio_enabled);
+
+        // Suspend when inactive toggle (index 18)
+        assert!(!opts.adjust_item(18, 1));
+        assert!(!opts.suspend_when_inactive);
+        assert!(!opts.adjust_item(18, 0));
+        assert!(opts.suspend_when_inactive);
+        assert!(!opts.adjust_item(18, -1));
+        assert!(!opts.suspend_when_inactive);
+
+        // Back row at index 19
+        assert!(!opts.adjust_item(19, 1));
+        assert!(!opts.adjust_item(19, -1));
+        assert!(opts.adjust_item(19, 0));
         assert!(!opts.adjust_item(99, 0));
 
         let items = opts.menu_items();
-        assert_eq!(items.len(), 18);
+        assert_eq!(items.len(), 20);
         assert_eq!(items[2], "Jednotky rychlosti: MPH");
         assert_eq!(items[3], "Omezovač rychlosti (F5): ZAPNUTO");
         assert_eq!(items[4], "Efekty počasí a částic: VYPNUTO");
@@ -1675,7 +1717,9 @@ mod tests {
         assert_eq!(items[14], "Rozlišení: 3840x2160");
         assert_eq!(items[15], "VSync: Vypnuto");
         assert_eq!(items[16], "Rozložení kláves: Šipky / Levák");
-        assert_eq!(items[17], "Zpět");
+        assert_eq!(items[17], "Zvuk: Vypnuto");
+        assert_eq!(items[18], "Pozastavit na pozadí: Vypnuto");
+        assert_eq!(items[19], "Zpět");
     }
 
     #[test]
@@ -2154,7 +2198,7 @@ key_gunshop=F10
             "MouseRight"
         );
 
-        // Legacy 18-row menu_items() stays intact alongside 19-row menu_items_extended().
+        // Legacy 20-row menu_items() stays intact alongside 21-row menu_items_extended().
         assert_eq!(parsed.menu_items().len(), OPTIONS_MENU_ITEM_COUNT);
         let extended = parsed.menu_items_extended();
         assert_eq!(extended.len(), OPTIONS_MENU_EXTENDED_ITEM_COUNT);
@@ -2276,6 +2320,18 @@ key_gunshop=F10
             ExtendedOptionsAction::Stay
         );
         assert_eq!(opts.key_bindings, KeyBindings::arrows_left_handed());
+
+        assert_eq!(
+            opts.adjust_item_extended(17, 1),
+            ExtendedOptionsAction::Stay
+        );
+        assert!(!opts.audio_enabled);
+
+        assert_eq!(
+            opts.adjust_item_extended(18, 0),
+            ExtendedOptionsAction::Stay
+        );
+        assert!(!opts.suspend_when_inactive);
 
         assert_eq!(
             opts.adjust_item_extended(OPTIONS_ROW_CONTROLS_SUBMENU, -1),

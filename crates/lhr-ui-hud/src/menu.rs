@@ -185,7 +185,8 @@ impl MenuUi {
         {
             return Err("Unsupported menu font suffix".into());
         }
-        let suffix = std::str::from_utf8(suffix_bytes).unwrap();
+        let suffix =
+            std::str::from_utf8(suffix_bytes).map_err(|_| "Unsupported menu font suffix")?;
         let decode = |name: &str| lhr_assets::decode_tga(&read(name)?).map_err(|e| e.to_string());
         let selected = definition
             .items
@@ -419,7 +420,14 @@ impl MenuUi {
         } else {
             (&self.font, &self.atlas)
         };
-        let header = |p: usize| f32::from_le_bytes(font.raw_header[p..p + 4].try_into().unwrap());
+        let header = |p: usize| {
+            f32::from_le_bytes([
+                font.raw_header[p],
+                font.raw_header[p + 1],
+                font.raw_header[p + 2],
+                font.raw_header[p + 3],
+            ])
+        };
         let h = rect[3] * header(8);
         let tracking = h * font.tracking;
         let glyphs: Vec<_> = text

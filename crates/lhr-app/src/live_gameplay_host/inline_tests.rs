@@ -2023,16 +2023,18 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
     );
     assert_ne!(options.key_bindings.preset_label(), initial_preset);
 
-    // Row 17 = "Nastavení kláves..."; Enter opens Controls sub-screen, Esc returns to root.
-    handle_options_menu_key(
-        &mut state,
-        &mut options,
-        &mut input,
-        KeyCode::ArrowDown,
-        ElementState::Pressed,
-        false,
-        false,
-    );
+    // Advance past row 17 ("Zvuk") and row 18 ("Pozastavit na pozadí") to row 19 ("Nastavení kláves...").
+    for _ in 0..3 {
+        handle_options_menu_key(
+            &mut state,
+            &mut options,
+            &mut input,
+            KeyCode::ArrowDown,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+    }
     assert_eq!(state.selected_index, OPTIONS_ROW_CONTROLS_SUBMENU);
     handle_options_menu_key(
         &mut state,
@@ -2149,11 +2151,11 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
     );
     assert!(!state.open);
 
-    // Verify 19-row extended overlay shape matches Czech Options specification.
+    // Verify 21-row extended overlay shape matches Czech Options specification.
     let overlay = shared_bridge::build_options_menu_overlay(&options, &state);
     assert_eq!(overlay.title, "NASTAVENÍ");
     assert_eq!(overlay.items.len(), OPTIONS_MENU_EXTENDED_ITEM_COUNT);
-    assert_eq!(overlay.items.len(), 19);
+    assert_eq!(overlay.items.len(), 21);
     assert_eq!(overlay.items[2], "Jednotky rychlosti: MPH");
     assert_eq!(
         overlay.items[OPTIONS_ROW_CONTROLS_SUBMENU],
@@ -3189,7 +3191,7 @@ fn carcyclopedia_state_controls_orbit_camera_script_and_native_save_mirror() {
 
     let card = cc.to_hud_card();
     assert!(card.index_label.starts_with("1 / "));
-    assert_eq!(card.footer_hint, CarcyclopediaHudCard::DEFAULT_FOOTER_HINT);
+    assert!(card.footer_hint.contains("LMB") && card.footer_hint.contains("Zoom"));
 
     let pose = cc.compute_orbit_camera_pose(None, None, None);
     assert!(pose.eye_pc.iter().all(|v| v.is_finite()));

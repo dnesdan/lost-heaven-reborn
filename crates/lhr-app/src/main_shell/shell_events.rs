@@ -654,9 +654,8 @@ impl MainShellApp {
             None
         };
         if let Some(music) = menu_music.as_mut() {
-            music
-                .bridge
-                .set_volume_levels(options.music_volume, options.sfx_volume);
+            let (music_vol, sfx_vol) = options.effective_volume_levels();
+            music.bridge.set_volume_levels(music_vol, sfx_vol);
         }
         let freeride_preset_index = options.freeride_preset_index % FREERIDE_PRESETS.len();
         let menu_camera_base_eye =
@@ -1089,9 +1088,8 @@ impl MainShellApp {
         APP_NEXT_FRAME_AT.with(|slot| slot.set(Some(next_frame_at)));
         event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(next_frame_at));
         if let Some(music) = self.menu_music.as_mut() {
-            music
-                .bridge
-                .set_volume_levels(self.options.music_volume, self.options.sfx_volume);
+            let (music_vol, sfx_vol) = self.options.effective_volume_levels();
+            music.bridge.set_volume_levels(music_vol, sfx_vol);
             music.start_output();
         }
         if let Some(window) = self.app.window.as_ref() {
@@ -1558,9 +1556,8 @@ impl MainShellApp {
         APP_NEXT_FRAME_AT.with(|slot| slot.set(Some(next_frame_at)));
         event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(next_frame_at));
         if let Some(music) = self.menu_music.as_mut() {
-            music
-                .bridge
-                .set_volume_levels(self.options.music_volume, self.options.sfx_volume);
+            let (music_vol, sfx_vol) = self.options.effective_volume_levels();
+            music.bridge.set_volume_levels(music_vol, sfx_vol);
             music.start_output();
         }
         if let Some(window) = self.app.window.as_ref() {
@@ -3395,9 +3392,8 @@ impl MainShellApp {
         prev_vsync: bool,
     ) {
         if let Some(music) = self.menu_music.as_mut() {
-            music
-                .bridge
-                .set_volume_levels(self.options.music_volume, self.options.sfx_volume);
+            let (music_vol, sfx_vol) = self.options.effective_volume_levels();
+            music.bridge.set_volume_levels(music_vol, sfx_vol);
         }
         if self.options.display_mode != prev_display_mode
             || self.options.resolution_preset != prev_resolution

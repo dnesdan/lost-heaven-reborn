@@ -36,8 +36,7 @@ mod tests;
 #[path = "live_gameplay_host/window_tests.rs"]
 mod window_tests;
 
-pub use carcyclopedia_host::CarcyclopediaHostState;
-use carcyclopedia_host::CarcyclopediaKeyOutcome;
+pub use carcyclopedia_host::{CarcyclopediaHostState, CarcyclopediaKeyOutcome};
 pub(crate) use fmv_host::{
     advance_fmv_clock_ms, blit_video_frame_letterboxed_into, clear_fmv_canvas_opaque_black,
     fmv_frame_interval, resolve_mission_fmv_video, FmvOpenOutcome, FmvSkipInput, InWindowFmvPhase,
@@ -3175,7 +3174,8 @@ impl LiveGameplaySessionController {
             && !self.session.campaign_failed()
     }
 
-    /// Forward a mouse wheel scroll event to cycle owned weapons when no modal is open.
+    /// Forward a mouse wheel scroll event to Carcyclopedia zoom or cycle owned
+    /// weapons when no modal is open.
     pub fn handle_mouse_wheel(&mut self, delta: MouseScrollDelta) {
         if !self.mouse_look_enabled() {
             return;
@@ -3184,11 +3184,15 @@ impl LiveGameplaySessionController {
             MouseScrollDelta::LineDelta(_, y) => y,
             MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
         };
+        if let Some(cc) = self.carcyclopedia.as_mut() {
+            let _ = cc.handle_mouse_wheel(delta_y);
+            return;
+        }
         self.input.on_mouse_wheel(delta_y);
     }
 
     /// Forward one mouse button event to the active FMV, Options rebind modal,
-    /// or live gameplay input tracker.
+    /// Carcyclopedia showroom, or live gameplay input tracker.
     pub fn handle_mouse_button(&mut self, button: MouseButton, state: ElementState) {
         if self.fmv.is_active() {
             if state == ElementState::Pressed {
@@ -3221,6 +3225,20 @@ impl LiveGameplaySessionController {
             }
             return;
         }
+        if self.carcyclopedia.is_some() {
+            let enabled = self.mouse_look_enabled();
+            if let Some(cc) = self.carcyclopedia.as_mut() {
+                if enabled {
+                    let outcome = cc.handle_mouse_button(button, state == ElementState::Pressed);
+                    if outcome == CarcyclopediaKeyOutcome::ExitToMainMenu {
+                        self.pending_pause_action = Some(PauseMenuAction::ReturnToMainMenu);
+                    }
+                } else if state == ElementState::Released && button == MouseButton::Left {
+                    let _ = cc.handle_mouse_button(button, false);
+                }
+            }
+            return;
+        }
         if !self.mouse_look_enabled() {
             if state == ElementState::Released {
                 self.input
@@ -3232,7 +3250,8 @@ impl LiveGameplaySessionController {
             .on_mouse_button_with_bindings(button, state, &self.options.key_bindings);
     }
 
-    /// Forward a window cursor-position update to the live mouse-look tracker.
+    /// Forward a window cursor-position update to Carcyclopedia drag-to-orbit
+    /// or the live mouse-look tracker.
     /// Automatically suppressed once relative raw mouse motion events are active
     /// so physical mouse movement is never double-counted.
     pub fn handle_cursor_moved(&mut self, x: f64, y: f64) {
@@ -3240,14 +3259,48 @@ impl LiveGameplaySessionController {
             return;
         }
         let enabled = self.mouse_look_enabled();
+        if self.carcyclopedia.is_some() {
+            if enabled {
+                if let Some(cc) = self.carcyclopedia.as_mut() {
+                    if cc.handle_cursor_moved([x as f32, y as f32]) {
+                        if let Some(card) = cc.selected_card() {
+                            self.session.sync_carcyclopedia_car_model(
+                                &card.model_id,
+                                0,
+                                cc.turntable_yaw,
+                            );
+                        }
+                    }
+                }
+            }
+            return;
+        }
         self.input.on_cursor_moved(x, y, enabled);
     }
 
-    /// Forward relative raw mouse motion (`DeviceEvent::MouseMotion`) to the
-    /// live mouse-look tracker.
+    /// Forward relative raw mouse motion (`DeviceEvent::MouseMotion`) to
+    /// Carcyclopedia drag-to-orbit or the live mouse-look tracker.
     pub fn handle_raw_mouse_motion(&mut self, dx: f64, dy: f64) {
         self.raw_mouse_motion_seen = true;
         let enabled = self.mouse_look_enabled();
+        if self.carcyclopedia.is_some() {
+            if enabled && dx.is_finite() && dx != 0.0 {
+                if let Some(cc) = self.carcyclopedia.as_mut() {
+                    if cc.dragging {
+                        cc.turntable_yaw = (cc.turntable_yaw + (dx as f32) * 0.008)
+                            .rem_euclid(std::f32::consts::TAU);
+                        if let Some(card) = cc.selected_card() {
+                            self.session.sync_carcyclopedia_car_model(
+                                &card.model_id,
+                                0,
+                                cc.turntable_yaw,
+                            );
+                        }
+                    }
+                }
+            }
+            return;
+        }
         self.input.on_raw_mouse_motion(dx, dy, enabled);
     }
 
@@ -3256,6 +3309,10 @@ impl LiveGameplaySessionController {
     pub fn on_focus_lost(&mut self) {
         self.window_focused = false;
         self.input.on_focus_lost();
+        if let Some(cc) = self.carcyclopedia.as_mut() {
+            cc.dragging = false;
+            cc.last_cursor = None;
+        }
         self.gamepad.stop_rumble();
         if self.options.suspend_when_inactive {
             if let Some(output) = self.audio_output.as_mut() {
@@ -4263,7 +4320,15 @@ impl ApplicationHandler for InteractiveGameplayApp {
             Ok(BridgedWindowEventOutcome::CampaignFinished) => {
                 event_loop.exit();
             }
-            Ok(BridgedWindowEventOutcome::Handled | BridgedWindowEventOutcome::Unhandled) => {}
+            Ok(BridgedWindowEventOutcome::Handled | BridgedWindowEventOutcome::Unhandled) => {
+                if let Some(action) = self
+                    .controller
+                    .as_mut()
+                    .and_then(LiveGameplaySessionController::take_pause_action)
+                {
+                    self.handle_pause_action(event_loop, action);
+                }
+            }
             Err(error) => self.fail(event_loop, error),
         }
     }

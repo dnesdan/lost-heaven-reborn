@@ -654,6 +654,20 @@ impl MenuOptionsView {
                 },
                 enabled: true,
             },
+            MenuOptionRowView {
+                label: "Zvuk".to_string(),
+                widget: MenuOptionWidgetKind::Selector {
+                    value_label: bool_label(options.audio_enabled),
+                },
+                enabled: true,
+            },
+            MenuOptionRowView {
+                label: "Pozastavit na pozadí".to_string(),
+                widget: MenuOptionWidgetKind::Selector {
+                    value_label: bool_label(options.suspend_when_inactive),
+                },
+                enabled: true,
+            },
         ];
 
         if include_controls_row {
@@ -4722,7 +4736,15 @@ mod tests {
         };
         let options = GameOptions::default();
         let options_main = MenuOptionsView::from_game_options(&options, 0, true);
-        let mut options_controls = MenuOptionsView::from_game_options(&options, 17, true);
+        assert_eq!(
+            options_main.rows.len(),
+            crate::game_options::OPTIONS_MENU_EXTENDED_ITEM_COUNT
+        );
+        let mut options_controls = MenuOptionsView::from_game_options(
+            &options,
+            crate::game_options::OPTIONS_ROW_CONTROLS_SUBMENU,
+            true,
+        );
         options_controls.controls_submenu = Some(MenuControlsView::from_key_bindings(
             &options.key_bindings,
             4,
@@ -4731,7 +4753,11 @@ mod tests {
             BindableAction::Fire,
             "MouseLeft",
         ));
-        let mut options_conflict = MenuOptionsView::from_game_options(&options, 17, true);
+        let mut options_conflict = MenuOptionsView::from_game_options(
+            &options,
+            crate::game_options::OPTIONS_ROW_CONTROLS_SUBMENU,
+            true,
+        );
         options_conflict.controls_submenu = Some(MenuControlsView::from_key_bindings(
             &options.key_bindings,
             6,
