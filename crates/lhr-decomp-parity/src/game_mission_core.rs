@@ -16,7 +16,9 @@
 //!   `BoxPlacementReposeDestPlayer`, `BoxPlacement_SaveInfo`,
 //!   `BoxPlacement_DelInfo`
 
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::ops::{Add, Neg, Sub};
 
 // ============================================================================
@@ -5094,6 +5096,7 @@ enum TrackOrientation {
 // In-Memory Reference World (`DefaultMissionWorld`) for Runtime & Unit Tests
 // ============================================================================
 
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub struct FrameRecord {
     pub frame_type: u32,
@@ -5131,6 +5134,7 @@ pub struct FrameRecord {
     pub area_contains: bool,
 }
 
+#[cfg(test)]
 impl Default for FrameRecord {
     fn default() -> Self {
         Self {
@@ -5180,6 +5184,7 @@ impl Default for FrameRecord {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub struct ActorRecord {
     pub actor_type: u32,
@@ -5230,6 +5235,7 @@ pub struct ActorRecord {
     pub external_impulses: Vec<(Vec3, Vec3)>,
 }
 
+#[cfg(test)]
 impl Default for ActorRecord {
     fn default() -> Self {
         Self {
@@ -5283,6 +5289,7 @@ impl Default for ActorRecord {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub struct SoundRecord {
     pub on: bool,
@@ -5295,6 +5302,7 @@ pub struct SoundRecord {
     pub released: bool,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub struct LightRecord {
     pub on: bool,
@@ -5304,6 +5312,7 @@ pub struct LightRecord {
     pub diffuse_power: f32,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub struct DefaultMissionWorld {
     pub options: MissionOptions,
@@ -5384,6 +5393,7 @@ pub struct DefaultMissionWorld {
     pub can_hit_human: bool,
 }
 
+#[cfg(test)]
 impl DefaultMissionWorld {
     pub fn new() -> Self {
         Self {
@@ -5419,6 +5429,7 @@ impl DefaultMissionWorld {
     }
 }
 
+#[cfg(test)]
 impl MissionWorld for DefaultMissionWorld {
     fn options(&self) -> MissionOptions {
         self.options

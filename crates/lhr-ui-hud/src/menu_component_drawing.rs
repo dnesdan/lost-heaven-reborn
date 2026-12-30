@@ -487,6 +487,12 @@ impl MenuStack {
             .ok_or_else(|| "uncomposed menu has no native component lifecycle".to_owned())
     }
 
+    fn native_state_mut(&mut self) -> Result<&mut NativeMenuState, String> {
+        self.native
+            .as_mut()
+            .ok_or_else(|| "uncomposed menu has no native component lifecycle".to_owned())
+    }
+
     pub(super) fn require_native_ready(&self) -> Result<(), String> {
         if self.native_state()?.phase != NativeMenuPhase::Ready {
             return Err("native menu component construction/destruction is incomplete".to_owned());
@@ -533,7 +539,7 @@ impl MenuStack {
 
     pub fn create_empty_native(&mut self) -> Result<(), String> {
         self.begin_native_creation()?;
-        self.native.as_mut().unwrap().phase = NativeMenuPhase::Ready;
+        self.native_state_mut()?.phase = NativeMenuPhase::Ready;
         Ok(())
     }
 
@@ -608,7 +614,9 @@ impl MenuStack {
             } else {
                 resources.text(item.text_id)?
             };
-            let native = self.components[key.index].native.as_mut().unwrap();
+            let Some(native) = self.components[key.index].native.as_mut() else {
+                return Err("uncomposed allocation in native menu".to_owned());
+            };
             native.text = text;
             native.parent = parent;
             native.phase = NativeComponentPhase::Live;
@@ -618,10 +626,12 @@ impl MenuStack {
                     .children
                     .push(MenuComponentChild::Native(key));
             }
-            if self.native.as_ref().unwrap().root.is_none() {
-                self.native.as_mut().unwrap().root = Some(key);
+            if self.native_state()?.root.is_none() {
+                self.native_state_mut()?.root = Some(key);
                 parent = Some(key);
-                let native = self.components[key.index].native.as_mut().unwrap();
+                let Some(native) = self.components[key.index].native.as_mut() else {
+                    return Err("uncomposed allocation in native menu".to_owned());
+                };
                 native.geometry.relative_position[0] = add(
                     native.precision,
                     native.geometry.relative_position[0],
@@ -632,7 +642,7 @@ impl MenuStack {
                 parent = Some(key);
             }
         }
-        self.native.as_mut().unwrap().phase = NativeMenuPhase::Ready;
+        self.native_state_mut()?.phase = NativeMenuPhase::Ready;
         Ok(())
     }
 
@@ -653,7 +663,10 @@ impl MenuStack {
         } else {
             resources.text(text_id)?
         };
-        component.native.as_mut().unwrap().text = text;
+        let Some(native) = component.native.as_mut() else {
+            return Err("uncomposed allocation in native menu".to_owned());
+        };
+        native.text = text;
         Ok(())
     }
 
@@ -669,9 +682,10 @@ impl MenuStack {
         let Some(component) = self.find_component_by_id_mut(id) else {
             return Ok(());
         };
-        let NativeComponentPayload::RectangleTexture(texture) =
-            &mut component.native.as_mut().unwrap().payload
-        else {
+        let Some(native) = component.native.as_mut() else {
+            return Err("uncomposed allocation in native menu".to_owned());
+        };
+        let NativeComponentPayload::RectangleTexture(texture) = &mut native.payload else {
             return Ok(());
         };
         texture.release(resources)?;
@@ -690,11 +704,13 @@ impl MenuStack {
         &mut self,
         resources: &mut dyn MenuComponentResources,
     ) -> Result<(), String> {
-        self.native_state()?;
-        self.native.as_mut().unwrap().draw_liveness = None;
-        self.native.as_mut().unwrap().phase = NativeMenuPhase::Destroying;
-        while self.native.as_ref().unwrap().next_destroy < self.components.len() {
-            let index = self.native.as_ref().unwrap().next_destroy;
+        {
+            let state = self.native_state_mut()?;
+            state.draw_liveness = None;
+            state.phase = NativeMenuPhase::Destroying;
+        }
+        while self.native_state()?.next_destroy < self.components.len() {
+            let index = self.native_state()?.next_destroy;
             let component = &mut self.components[index];
             let native = component
                 .native
@@ -706,7 +722,7 @@ impl MenuStack {
             native.text = None;
             native.phase = NativeComponentPhase::Destroyed;
             component.children.clear();
-            self.native.as_mut().unwrap().next_destroy += 1;
+            self.native_state_mut()?.next_destroy += 1;
         }
         *self = Self::new();
         Ok(())
@@ -743,7 +759,10 @@ impl MenuStack {
         self.require_native_ready()?;
         let state = self.native_state()?;
         let owner = state.owner;
-        let owner_liveness = Arc::downgrade(state.draw_liveness.as_ref().unwrap());
+        let Some(draw_liveness) = state.draw_liveness.as_ref() else {
+            return Err("native menu component draw liveness is unavailable".to_owned());
+        };
+        let owner_liveness = Arc::downgrade(draw_liveness);
         let root = state.root;
         if let Some(root) = root {
             self.after_move_component_native(root)?;
@@ -821,15 +840,18 @@ impl MenuStack {
                         continue;
                     }
                     let filtered = draw_flags & (component.flags | 0xff00_0000);
-                    cursor.traversal.last_mut().unwrap().stage =
-                        if matches!(&native.payload, NativeComponentPayload::ProgressBar { .. }) {
-                            NativeDrawStage::ProgressRed(filtered)
-                        } else {
-                            NativeDrawStage::Children {
-                                draw_flags: filtered,
-                                next_child: 0,
-                            }
-                        };
+                    if let Some(top) = cursor.traversal.last_mut() {
+                        top.stage =
+                            if matches!(&native.payload, NativeComponentPayload::ProgressBar { .. })
+                            {
+                                NativeDrawStage::ProgressRed(filtered)
+                            } else {
+                                NativeDrawStage::Children {
+                                    draw_flags: filtered,
+                                    next_child: 0,
+                                }
+                            };
+                    }
                     (
                         filtered,
                         self.component_draw_arguments_native(frame.key, progress_texture)?,
@@ -848,10 +870,12 @@ impl MenuStack {
                         0xffff_0000,
                         Some(*value),
                     )?;
-                    cursor.traversal.last_mut().unwrap().stage = NativeDrawStage::Children {
-                        draw_flags: filtered,
-                        next_child: 0,
-                    };
+                    if let Some(top) = cursor.traversal.last_mut() {
+                        top.stage = NativeDrawStage::Children {
+                            draw_flags: filtered,
+                            next_child: 0,
+                        };
+                    }
                     (
                         filtered,
                         Some(NativeDrawArguments::Primitive {
@@ -866,10 +890,12 @@ impl MenuStack {
                     next_child,
                 } => {
                     if let Some(child) = self.native_child(frame.key, next_child)? {
-                        cursor.traversal.last_mut().unwrap().stage = NativeDrawStage::Children {
-                            draw_flags,
-                            next_child: next_child + 1,
-                        };
+                        if let Some(top) = cursor.traversal.last_mut() {
+                            top.stage = NativeDrawStage::Children {
+                                draw_flags,
+                                next_child: next_child + 1,
+                            };
+                        }
                         cursor.traversal.push(NativeDrawFrame {
                             key: child,
                             stage: NativeDrawStage::Enter(draw_flags),
@@ -920,17 +946,18 @@ impl MenuStack {
         let precision = native.precision;
         if let Some(parent) = parent {
             let origin = self.native_component(parent)?.geometry.position;
-            let geometry = &mut self.components[key.index].native.as_mut().unwrap().geometry;
+            let Some(native) = self.components[key.index].native.as_mut() else {
+                return Err("uncomposed allocation in native menu".to_owned());
+            };
+            let geometry = &mut native.geometry;
             geometry.position = origin;
             geometry.position[0] = add(precision, geometry.position[0], relative[0])?;
             geometry.position[1] = add(precision, geometry.position[1], relative[1])?;
         } else {
-            self.components[key.index]
-                .native
-                .as_mut()
-                .unwrap()
-                .geometry
-                .position = relative;
+            let Some(native) = self.components[key.index].native.as_mut() else {
+                return Err("uncomposed allocation in native menu".to_owned());
+            };
+            native.geometry.position = relative;
         }
         Ok(())
     }

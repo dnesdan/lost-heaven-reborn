@@ -2265,7 +2265,10 @@ impl MissionSceneLoader {
                     )
                 })?;
                 vertices.resize(count as usize, None);
-                self.pending_area_geometry.as_mut().unwrap().vertices = Some(vertices);
+                self.pending_area_geometry
+                    .as_mut()
+                    .ok_or_else(|| (0x543d7e, "missing pending AREA geometry".into()))?
+                    .vertices = Some(vertices);
                 let bytes = (count as usize)
                     .checked_mul(12)
                     .ok_or((0x543dc2, "AREA vertex read extent".into()))?;
@@ -2273,19 +2276,24 @@ impl MissionSceneLoader {
                 for (destination, raw) in self
                     .pending_area_geometry
                     .as_mut()
-                    .unwrap()
+                    .ok_or_else(|| (0x543dc2, "missing pending AREA geometry".into()))?
                     .vertices
                     .as_mut()
-                    .unwrap()
+                    .ok_or_else(|| (0x543dc2, "missing pending AREA vertices".into()))?
                     .iter_mut()
                     .zip(raw.as_chunks::<12>().0)
                 {
-                    *destination = Some(std::array::from_fn(|axis| {
-                        u32::from_le_bytes(raw[axis * 4..axis * 4 + 4].try_into().unwrap())
-                    }));
+                    *destination = Some([
+                        u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+                        u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+                        u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+                    ]);
                 }
                 let count = input.read_u32().map_err(|e| (0x543ddc, e))?;
-                self.pending_area_geometry.as_mut().unwrap().face_count = Some(count);
+                self.pending_area_geometry
+                    .as_mut()
+                    .ok_or_else(|| (0x543ddc, "missing pending AREA geometry".into()))?
+                    .face_count = Some(count);
                 if count > 1_000_000 {
                     return Err((
                         0x543dee,
@@ -2300,7 +2308,10 @@ impl MissionSceneLoader {
                     )
                 })?;
                 faces.resize(count as usize, None);
-                self.pending_area_geometry.as_mut().unwrap().faces = Some(faces);
+                self.pending_area_geometry
+                    .as_mut()
+                    .ok_or_else(|| (0x543dee, "missing pending AREA geometry".into()))?
+                    .faces = Some(faces);
                 let bytes = (count as usize)
                     .checked_mul(6)
                     .ok_or((0x543e0a, "AREA face read extent".into()))?;
@@ -2308,32 +2319,40 @@ impl MissionSceneLoader {
                 for (destination, raw) in self
                     .pending_area_geometry
                     .as_mut()
-                    .unwrap()
+                    .ok_or_else(|| (0x543e0a, "missing pending AREA geometry".into()))?
                     .faces
                     .as_mut()
-                    .unwrap()
+                    .ok_or_else(|| (0x543e0a, "missing pending AREA faces".into()))?
                     .iter_mut()
                     .zip(raw.as_chunks::<6>().0)
                 {
-                    *destination = Some(std::array::from_fn(|axis| {
-                        u16::from_le_bytes(raw[axis * 2..axis * 2 + 2].try_into().unwrap())
-                    }));
+                    *destination = Some([
+                        u16::from_le_bytes([raw[0], raw[1]]),
+                        u16::from_le_bytes([raw[2], raw[3]]),
+                        u16::from_le_bytes([raw[4], raw[5]]),
+                    ]);
                 }
-                let pending = self.pending_area_geometry.as_ref().unwrap();
+                let pending = self
+                    .pending_area_geometry
+                    .as_ref()
+                    .ok_or_else(|| (0x543e24, "missing pending AREA geometry".into()))?;
                 let vertices = pending
                     .vertices
                     .as_ref()
-                    .unwrap()
+                    .ok_or_else(|| (0x543e24, "missing pending AREA vertices".into()))?
                     .iter()
-                    .map(|v| v.unwrap().map(f32::from_bits))
-                    .collect::<Vec<_>>();
+                    .map(|v| {
+                        v.ok_or_else(|| (0x543e24, "incomplete AREA vertex data".into()))
+                            .map(|coords| coords.map(f32::from_bits))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
                 let faces = pending
                     .faces
                     .as_ref()
-                    .unwrap()
+                    .ok_or_else(|| (0x543e24, "missing pending AREA faces".into()))?
                     .iter()
-                    .map(|f| f.unwrap())
-                    .collect::<Vec<_>>();
+                    .map(|f| f.ok_or_else(|| (0x543e24, "incomplete AREA face data".into())))
+                    .collect::<Result<Vec<_>, _>>()?;
                 let area = arena
                     .area_key(key)
                     .map_err(|e| (0x543e24, format!("{e:?}")))?;
@@ -2389,14 +2408,22 @@ impl MissionSceneLoader {
             .0
             .iter()
             .map(|raw| {
-                std::array::from_fn(|n| {
-                    u32::from_le_bytes(raw[n * 4..n * 4 + 4].try_into().unwrap())
-                })
+                [
+                    u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+                    u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+                    u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+                ]
             })
             .collect::<Vec<_>>();
-        self.pending_occluder_geometry.as_mut().unwrap().vertices = Some(vertices);
+        self.pending_occluder_geometry
+            .as_mut()
+            .ok_or_else(|| (0x543c2b, "missing pending occluder geometry".into()))?
+            .vertices = Some(vertices);
         let count = input.read_u32().map_err(|e| (0x543c45, e))?;
-        self.pending_occluder_geometry.as_mut().unwrap().face_count = Some(count);
+        self.pending_occluder_geometry
+            .as_mut()
+            .ok_or_else(|| (0x543c45, "missing pending occluder geometry".into()))?
+            .face_count = Some(count);
         let bytes = usize::try_from(count)
             .ok()
             .and_then(|n| n.checked_mul(6))
@@ -2407,25 +2434,37 @@ impl MissionSceneLoader {
             .0
             .iter()
             .map(|raw| {
-                std::array::from_fn(|n| {
-                    u16::from_le_bytes(raw[n * 2..n * 2 + 2].try_into().unwrap())
-                })
+                [
+                    u16::from_le_bytes([raw[0], raw[1]]),
+                    u16::from_le_bytes([raw[2], raw[3]]),
+                    u16::from_le_bytes([raw[4], raw[5]]),
+                ]
             })
             .collect::<Vec<_>>();
-        self.pending_occluder_geometry.as_mut().unwrap().faces = Some(faces);
-        let pending = self.pending_occluder_geometry.as_ref().unwrap();
+        self.pending_occluder_geometry
+            .as_mut()
+            .ok_or_else(|| (0x543c73, "missing pending occluder geometry".into()))?
+            .faces = Some(faces);
+        let pending = self
+            .pending_occluder_geometry
+            .as_ref()
+            .ok_or_else(|| (0x543c8d, "missing pending occluder geometry".into()))?;
         let vertices = pending
             .vertices
             .as_ref()
-            .unwrap()
+            .ok_or_else(|| (0x543c8d, "missing pending occluder vertices".into()))?
             .iter()
             .map(|value| value.map(f32::from_bits))
             .collect::<Vec<_>>();
+        let faces = pending
+            .faces
+            .as_ref()
+            .ok_or_else(|| (0x543c8d, "missing pending occluder faces".into()))?;
         let occluder = arena
             .occluder_key(key)
             .map_err(|e| (0x543c8d, format!("{e:?}")))?;
         let result = arena
-            .occluder_build(occluder, &vertices, pending.faces.as_ref().unwrap())
+            .occluder_build(occluder, &vertices, faces)
             .map_err(|e| (0x543c8d, format!("{e:?}")))?;
         self.object_fields.geometry_build_result = Some(result);
         self.pending_occluder_geometry = None;

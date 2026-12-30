@@ -60,7 +60,6 @@ impl SceneProjector {
     /// Build a perspective projector frustum (`scale = z`, `x/z in [-1, 1]`,
     /// `y/z in [-1, 1]`, `z in [0, 1]`) from origin, forward direction, up hint,
     /// horizontal/vertical half-angle tangents, and far range.
-    #[allow(clippy::too_many_arguments)]
     pub fn perspective(
         origin: [f32; 3],
         direction: [f32; 3],
@@ -123,7 +122,6 @@ impl SceneProjector {
     }
 
     /// Build an orthographic projector box (`x in [-1, 1]`, `y in [-1, 1]`, `z in [0, 1]`).
-    #[allow(clippy::too_many_arguments)]
     pub fn orthographic(
         origin: [f32; 3],
         direction: [f32; 3],

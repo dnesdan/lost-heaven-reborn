@@ -2203,7 +2203,6 @@ impl Renderer {
             Some(camera.eye.to_array()),
         )
     }
-    #[allow(clippy::too_many_arguments)]
     fn render_layers_preview(
         &self,
         view: &wgpu::TextureView,
@@ -2801,7 +2800,6 @@ fn build_original_pipelines(
     original_pipelines
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_original_skinned_pipeline(
     device: &wgpu::Device,
     shader: &wgpu::ShaderModule,
@@ -2897,7 +2895,6 @@ fn build_original_skinned_pipeline(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn create_pass_uniform_slot(
     device: &wgpu::Device,
     camera_layout: &wgpu::BindGroupLayout,
@@ -2985,7 +2982,6 @@ fn create_pass_uniform_slot(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn create_scene_pass_resources(
     device: &wgpu::Device,
     shadow_camera_layout: &wgpu::BindGroupLayout,
@@ -3345,7 +3341,6 @@ fn should_generate_mipmaps(
     generate_mipmaps && !(matches!(material, RenderMaterial::Legacy) && !repeat[0] && !repeat[1])
 }
 
-#[allow(clippy::too_many_arguments)]
 fn upload_meshes(
     device: &wgpu::Device,
     queue: &wgpu::Queue,

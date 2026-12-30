@@ -3279,7 +3279,6 @@ fn emit_menu_window(
 
 /// Emits a selectable retail `ttub` / `meti` row with crimson highlight bar
 /// and authentic `1.5px` crimson underline when active.
-#[allow(clippy::too_many_arguments)]
 fn emit_selectable_row(
     batch: &mut HudSpriteBatch,
     catalog: &RetailMenuCatalog,
@@ -3604,7 +3603,6 @@ fn emit_text_edit_box(
 // Batched GPU Text Emission (`font0..2` CP1250 + Combining Accents / 5x7 Atlas)
 // ============================================================================
 
-#[allow(clippy::too_many_arguments)]
 fn emit_gpu_text(
     batch: &mut HudSpriteBatch,
     catalog: &RetailMenuCatalog,
@@ -3719,7 +3717,6 @@ fn emit_gpu_text(
 /// Emits glyph quads for `text` using `font`, where `origin_y` is the top edge
 /// of the glyph box (already vertically centered inside the target widget rect
 /// by [`emit_gpu_text`], so `font.metrics.baseline` is not re-added here).
-#[allow(clippy::too_many_arguments)]
 fn emit_mafia_font_pass(
     batch: &mut HudSpriteBatch,
     font: &GpuBitmapFont,
@@ -3805,7 +3802,6 @@ fn emit_mafia_font_pass(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_fallback_5x7_pass(
     batch: &mut HudSpriteBatch,
     atlas: &Arc<lhr_render::Texture>,
@@ -3867,7 +3863,6 @@ fn push_solid_clipped(batch: &mut HudSpriteBatch, rect: [f32; 4], color: [f32; 4
     batch.push_colored_quad(x0, y0, x1 - x0, y1 - y0, color);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn push_textured_clipped(
     batch: &mut HudSpriteBatch,
     rect: [f32; 4],

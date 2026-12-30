@@ -483,7 +483,7 @@ impl MissionLoadSession {
                     .trigger_pedestrian_panic(player_pos, 20.0);
                 if let Some(car_actor) = self.gameplay_tick.in_car {
                     if let Some(car_frame) = self.resolve_live_actor_frame(car_actor) {
-                        self.handle_car_crash_m42(car_frame, speed_drop, car_collision_res);
+                        self.handle_vehicle_crash(car_frame, speed_drop, car_collision_res);
                     }
                 }
             }

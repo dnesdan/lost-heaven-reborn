@@ -20,12 +20,7 @@ impl MissionLoadSession {
         std::mem::take(&mut self.gameplay_tick.pending_glass_shatter_sfx)
     }
 
-    // ========================================================================
-    // Milestone 42 Part B2: 3D Car Deformation, Punctured Tires, Glass Shatter
-    // & Facial/Jaw Lip-Sync Morphing (strict zero-leak restoration)
-    // ========================================================================
-
-    pub(super) fn handle_car_crash_m42(
+    pub(super) fn handle_vehicle_crash(
         &mut self,
         car_frame: FrameKey,
         speed_drop: f32,
@@ -207,7 +202,6 @@ impl MissionLoadSession {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn deform_car_body_meshes(
         &mut self,
         car_frame: FrameKey,
@@ -1650,7 +1644,7 @@ mod tests {
         let side_win = find_test_child(&session.arena, car_frame, b"WINDOW_L");
 
         // Moderate crash (6.5 < 8.0 <= 12.5) cracks windshield first (stays ON).
-        session.handle_car_crash_m42(car_frame, 8.0, None);
+        session.handle_vehicle_crash(car_frame, 8.0, None);
         assert!(session.arena.graph.frame_is_on(windshield).unwrap());
         assert!(session
             .gameplay_tick
@@ -1659,12 +1653,12 @@ mod tests {
             .any(|rec| rec.frame == windshield));
 
         // Second moderate crash shatters the already-cracked windshield.
-        session.handle_car_crash_m42(car_frame, 8.0, None);
+        session.handle_vehicle_crash(car_frame, 8.0, None);
         assert!(!session.arena.graph.frame_is_on(windshield).unwrap());
         assert!(session.arena.graph.frame_is_on(side_win).unwrap());
 
         // Severe crash (> 12.5) immediately shatters the remaining intact side window.
-        session.handle_car_crash_m42(car_frame, 14.0, None);
+        session.handle_vehicle_crash(car_frame, 14.0, None);
         assert!(!session.arena.graph.frame_is_on(side_win).unwrap());
 
         session.release_gameplay_tick_host().unwrap();

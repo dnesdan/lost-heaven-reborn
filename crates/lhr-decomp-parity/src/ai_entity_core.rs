@@ -5,7 +5,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_4, PI};
 use std::ops::{Add, Neg, Sub};
 
@@ -2893,6 +2895,7 @@ pub struct CornerSnapshot {
     pub valid_hide: bool,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActorSnapshot {
     pub id: ActorId,
@@ -2923,6 +2926,7 @@ pub struct ActorSnapshot {
     pub door_state: u32,
 }
 
+#[cfg(test)]
 impl Default for ActorSnapshot {
     fn default() -> Self {
         Self {
@@ -3095,6 +3099,7 @@ pub trait AiWorldContext {
     fn score_add(&mut self, delta: i32);
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Default)]
 pub struct MockWorld {
     pub time: u32,
@@ -3119,6 +3124,7 @@ pub struct MockWorld {
     pub follow_events: Vec<(u32, ActorId)>,
 }
 
+#[cfg(test)]
 impl MockWorld {
     pub fn new(time: u32) -> Self {
         Self {
@@ -3133,6 +3139,7 @@ impl MockWorld {
     }
 }
 
+#[cfg(test)]
 impl AiWorldContext for MockWorld {
     fn game_time(&self) -> u32 {
         self.time

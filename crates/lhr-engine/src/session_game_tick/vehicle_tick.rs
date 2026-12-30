@@ -1329,7 +1329,7 @@ impl MissionLoadSession {
                 }
                 if heavy_mag > 0.0 {
                     let drop = heavy_mag.clamp(4.0, 14.0);
-                    self.handle_car_crash_m42(car_frame, drop, None);
+                    self.handle_vehicle_crash(car_frame, drop, None);
                 }
             }
         }

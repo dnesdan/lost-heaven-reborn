@@ -306,7 +306,6 @@ impl WorldFxBatch {
 
     /// Push a camera-aligned textured billboard quad centered at `center`,
     /// supporting sprite-sheet sub-rectangles via `uv_min..uv_max`.
-    #[allow(clippy::too_many_arguments)]
     pub fn push_textured_billboard(
         &mut self,
         center: [f32; 3],
@@ -410,7 +409,6 @@ impl WorldFxBatch {
     }
 
     /// Push a ground-aligned 4-corner world quad centered at `center_rh`.
-    #[allow(clippy::too_many_arguments)]
     pub fn push_ground_quad(
         &mut self,
         center_rh: [f32; 3],
