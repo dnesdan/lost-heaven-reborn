@@ -1700,6 +1700,7 @@ impl MissionLoadSession {
         let colt_shot_fired =
             combat.shot_fired && active_slot == crate::combat_gameplay::SLOT_COLT_1911;
         self.sync_equipped_weapon_mesh(player_frame, dt_ms, colt_shot_fired)?;
+        self.drain_pending_human_model_swaps();
 
         // Smoothly update engine damage smoke telemetry when vehicle hull drops below 45%.
         let target_smoke = if in_car_now
@@ -1720,6 +1721,99 @@ impl MissionLoadSession {
             0.0
         };
         Ok(())
+    }
+
+    /// Drain queued `HUMAN_CHANGEMODEL` (`128`) requests from `pending_m59`
+    /// and load the requested `.4ds` / `.i3d` model onto the actor's model
+    /// frame via `self.caches.open_static_model`. Missing assets in synthetic
+    /// fixtures are ignored cleanly without interrupting the model cache or
+    /// leaking arena resources.
+    fn drain_pending_human_model_swaps(&mut self) {
+        let swaps = std::mem::take(
+            &mut self
+                .gameplay_tick
+                .mission_scripts
+                .pending_m59
+                .pending_human_model_swaps,
+        );
+        if swaps.is_empty()
+            || self
+                .caches
+                .is_interrupted(crate::mission_resources::MissionCacheKind::Model)
+        {
+            return;
+        }
+        let model_dirs = self
+            .caches
+            .directory_bytes(crate::mission_resources::MissionCacheKind::Model)
+            .unwrap_or_default();
+        for (actor_identity, raw_name) in swaps {
+            let trimmed = raw_name.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+            if trimmed.is_empty() || !trimmed.is_ascii() {
+                continue;
+            }
+            let actor = self.loader.as_ref().and_then(|loader| {
+                let world = &loader.content.actors.world;
+                world.owned_actor_references().find(|a| {
+                    a.identity() == actor_identity && world.phase(*a) == Ok(ActorPhase::Ready)
+                })
+            });
+            let Some(actor) = actor else {
+                continue;
+            };
+            let Some(frame_key) = self.resolve_live_actor_frame(actor) else {
+                continue;
+            };
+            let model_key = ModelKey(frame_key);
+            if self.arena.model(model_key).is_err() {
+                continue;
+            }
+            let open_name = weapon_open_input_name(trimmed);
+            let disk_name = if open_name.len() >= 4
+                && open_name[open_name.len() - 4..].eq_ignore_ascii_case(".i3d")
+            {
+                format!("{}.4ds", &open_name[..open_name.len() - 4])
+            } else {
+                open_name.clone()
+            };
+            let asset_exists_in_dirs = model_dirs.iter().any(|dir| {
+                let Ok(dir_str) = std::str::from_utf8(dir) else {
+                    return false;
+                };
+                let normalized_dir = dir_str.replace('\\', "/");
+                let candidate = format!("{normalized_dir}{disk_name}");
+                self.installation
+                    .read_optional(&candidate)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            });
+            let cached_entries = self
+                .caches
+                .len(crate::mission_resources::MissionCacheKind::Model);
+            if !asset_exists_in_dirs && cached_entries == 0 {
+                continue;
+            }
+            match self.caches.open_static_model(
+                &mut self.arena,
+                &self.installation,
+                model_key,
+                open_name.as_bytes(),
+                &mut self.cache_memory,
+            ) {
+                Ok(0) => {
+                    let _ = self.arena.update_frame(frame_key);
+                }
+                Ok(_) | Err(_) => {
+                    if self
+                        .caches
+                        .is_interrupted(crate::mission_resources::MissionCacheKind::Model)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     /// Stage 6: chase/orbit camera placement, cutscene host, glass shards,

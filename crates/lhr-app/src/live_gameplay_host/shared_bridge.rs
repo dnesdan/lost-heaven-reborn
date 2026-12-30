@@ -880,6 +880,48 @@ pub fn hit_test_pause_menu_row(
     None
 }
 
+/// Hit-test a physical cursor coordinate against the GPU Freeride Setup modal
+/// (`freeride.mnu`, rows `0..=7`: Mapa, Auto, Lokace, Provoz, Chodci, Policie,
+/// Spustit Volnou jízdu, Zpět).
+#[must_use]
+pub fn hit_test_freeride_setup_row(
+    catalog: &RetailMenuCatalog,
+    cursor_pos: [f32; 2],
+    viewport: [u32; 2],
+) -> Option<usize> {
+    let xf = ModalDesignTransform::new(viewport)?;
+    let retail_win = find_window_rect(
+        catalog.freeride.as_ref(),
+        Some(1),
+        [170.0, 80.0, 460.0, 440.0],
+    );
+    let win_w = retail_win[2].clamp(460.0, MENU_DESIGN_WIDTH - 40.0);
+    let win_h = retail_win[3].clamp(380.0, MENU_DESIGN_HEIGHT - 40.0);
+    let win_x = ((MENU_DESIGN_WIDTH - win_w) * 0.5).clamp(20.0, MENU_DESIGN_WIDTH - win_w - 20.0);
+    let win_y =
+        ((MENU_DESIGN_HEIGHT - win_h) * 0.5).clamp(20.0, MENU_DESIGN_HEIGHT - win_h - 20.0);
+    let win = xf.rect([win_x, win_y, win_w, win_h]);
+    let header_h = modal_header_height(win[3], xf.scale);
+
+    let pad_x = 18.0 * xf.scale;
+    let footer_h = 34.0 * xf.scale;
+    let footer_y = win[1] + win[3] - footer_h;
+    let list_y = win[1] + header_h + 14.0 * xf.scale;
+    let list_avail_h = (footer_y - list_y - 12.0 * xf.scale).max(24.0);
+    let action_gap = 12.0 * xf.scale;
+    let row_h = (34.0 * xf.scale).min(((list_avail_h - action_gap).max(16.0)) / 8.0);
+    let row_x = win[0] + pad_x;
+    let row_w = (win[2] - 2.0 * pad_x).max(24.0);
+
+    for idx in 0..8 {
+        let ry = list_y + (idx as f32) * row_h + if idx >= 6 { action_gap } else { 0.0 };
+        if point_in_rect(cursor_pos, [row_x, ry, row_w, row_h]) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
 /// Hit-test a physical cursor coordinate against the GPU Load/Save Game modal (`loadgame.mnu`).
 #[must_use]
 pub fn hit_test_load_game_row(
@@ -2382,5 +2424,35 @@ mod tests {
         // 5. Scene Selector: centered 800x600 design space.
         assert_eq!(hit_test_scene_selector_row(79, 0, [400.0, 200.0]), Some(0));
         assert_eq!(hit_test_scene_selector_row(79, 0, [10.0, 10.0]), None);
+
+        // 6. Freeride Setup: centered [170, 80, 460, 440], list_y=80+40+14=134, row_h=34, action_gap=12.
+        assert_eq!(
+            hit_test_freeride_setup_row(&catalog, [400.0, 140.0], viewport),
+            Some(0)
+        );
+        assert_eq!(
+            hit_test_freeride_setup_row(&catalog, [400.0, 134.0 + 5.0 * 34.0 + 5.0], viewport),
+            Some(5)
+        );
+        assert_eq!(
+            hit_test_freeride_setup_row(
+                &catalog,
+                [400.0, 134.0 + 6.0 * 34.0 + 12.0 + 5.0],
+                viewport
+            ),
+            Some(6)
+        );
+        assert_eq!(
+            hit_test_freeride_setup_row(
+                &catalog,
+                [400.0, 134.0 + 7.0 * 34.0 + 12.0 + 5.0],
+                viewport
+            ),
+            Some(7)
+        );
+        assert_eq!(
+            hit_test_freeride_setup_row(&catalog, [10.0, 10.0], viewport),
+            None
+        );
     }
 }

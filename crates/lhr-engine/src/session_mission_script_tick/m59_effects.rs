@@ -20,12 +20,13 @@ use crate::ai_logs_fight_police::{
     AiLogs as Relations, ENTITY_FACTION_FRIEND, LOGREL_ENEMY, LOGREL_FRIEND,
 };
 use crate::collision_queries::COLLHF_DISABLED;
+use crate::collision_query::{CollisionLineOutputs, CollisionLineRequest, CollisionTraversalState};
 use crate::dabing::{DabingFaceId, DabingFaceSink, DabingSpeakerId};
 use crate::door_actor::DoorMotionState;
 use crate::entity_actor::game_init::{AiCharacterLog, ENTITYF_NOSTATESWITCH};
 use crate::frame_lookup::MAX_LOOKUP_VISITS;
 use crate::frame_transform::FrameKey;
-use crate::game_collision::GameCollision;
+use crate::game_collision::{GameCollision, NoDynamicCollisionResolver};
 use crate::game_housekeeping::GameInlineState;
 use crate::human_actor::{
     ACTOR_CAR, ACTOR_ENTITY, ACTOR_HUMAN, ACTOR_PLAYER, HUMAN_PROPERTY_ENERGY, HUMAN_SEAT_NONE,
@@ -238,6 +239,7 @@ pub(crate) struct PendingM59WorldEffects {
     pub(crate) group_alerts: Vec<(u32, ActorReferenceId, ActorReferenceId, Vec<u32>)>,
     pub(crate) group_disbands: Vec<Vec<u32>>,
     pub(crate) console_toast_ids: Vec<u32>,
+    pub(crate) pending_human_model_swaps: Vec<(u32, String)>,
 }
 
 impl PendingM59WorldEffects {
@@ -255,6 +257,7 @@ impl PendingM59WorldEffects {
             && self.group_alerts.is_empty()
             && self.group_disbands.is_empty()
             && self.console_toast_ids.is_empty()
+            && self.pending_human_model_swaps.is_empty()
     }
 }
 
@@ -467,7 +470,10 @@ pub(in crate::mission_load_session) fn handle_m59_effect(
                 .to_owned();
             if !model_name.is_empty() {
                 m59.human_model_overrides
-                    .insert(actor.identity(), model_name);
+                    .insert(actor.identity(), model_name.clone());
+                m59.pending
+                    .pending_human_model_swaps
+                    .push((actor.identity(), model_name));
             }
         }
         HumanDeath { actor } => {
@@ -1095,6 +1101,104 @@ fn mark_entity_hostile_toward(
     entry.relation = LOGREL_ENEMY;
 }
 
+fn escape_flush_pc24(value: f32) -> f32 {
+    if !value.is_finite() || value.abs() < 1e-12 {
+        0.0
+    } else {
+        value.clamp(-1.0e10, 1.0e10)
+    }
+}
+
+/// Probe static level geometry along a horizontal ray for `ENEMY_CAR_ESCAPE`
+/// obstacle avoidance. Returns `Some((fraction, outward_normal))` for steep
+/// walls (`|normal.y| < 0.65`) and `None` for open space or drivable slopes.
+fn escape_probe_wall(
+    collision: &GameCollision,
+    origin: [f32; 3],
+    dir_xz: [f32; 2],
+    dist: f32,
+) -> Option<(f32, [f32; 3])> {
+    if !collision.loaded_level() || !dist.is_finite() || dist <= 1e-4 {
+        return None;
+    }
+    let clean_origin = [
+        escape_flush_pc24(origin[0]),
+        escape_flush_pc24(origin[1]),
+        escape_flush_pc24(origin[2]),
+    ];
+    let delta = [
+        escape_flush_pc24(dir_xz[0] * dist),
+        0.0,
+        escape_flush_pc24(dir_xz[1] * dist),
+    ];
+    if delta[0] * delta[0] + delta[2] * delta[2] < 1e-10 {
+        return None;
+    }
+    let request = CollisionLineRequest {
+        origin: clean_origin,
+        delta,
+        selector: -1,
+        reject_mask: 0,
+    };
+    let mut outputs = CollisionLineOutputs {
+        point: Some([0.0; 3]),
+        normal: Some([0.0; 3]),
+    };
+    let mut traversal = CollisionTraversalState::default();
+    let mut resolver = NoDynamicCollisionResolver;
+    let hit = match collision.test_line_v(&request, &mut outputs, &mut traversal, &mut resolver) {
+        Ok(Some(hit)) if hit.fraction.is_finite() && hit.fraction >= 0.0 && hit.fraction < 1.0 => {
+            hit
+        }
+        _ => return None,
+    };
+    let normal = outputs
+        .normal
+        .filter(|n| n.iter().all(|v| v.is_finite()) && (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]) > 1e-8)
+        .unwrap_or([-dir_xz[0], 0.0, -dir_xz[1]]);
+    if normal[1].abs() >= 0.65 {
+        return None;
+    }
+    Some((hit.fraction, normal))
+}
+
+/// Cast a downward static collision ray to keep fleeing cars grounded on roads
+/// and slopes instead of floating or sinking through terrain.
+fn escape_query_ground_y(collision: &GameCollision, x: f32, ref_y: f32, z: f32) -> Option<f32> {
+    if !collision.loaded_level() {
+        return None;
+    }
+    let origin = [
+        escape_flush_pc24(x),
+        escape_flush_pc24(ref_y + 1.5),
+        escape_flush_pc24(z),
+    ];
+    let delta = [0.0, -5.0, 0.0];
+    let request = CollisionLineRequest {
+        origin,
+        delta,
+        selector: -1,
+        reject_mask: 0,
+    };
+    let mut outputs = CollisionLineOutputs {
+        point: Some([0.0; 3]),
+        normal: None,
+    };
+    let mut traversal = CollisionTraversalState::default();
+    let mut resolver = NoDynamicCollisionResolver;
+    let hit = match collision.test_line_v(&request, &mut outputs, &mut traversal, &mut resolver) {
+        Ok(Some(hit)) if hit.fraction.is_finite() => hit,
+        _ => return None,
+    };
+    if let Some(pt) = outputs.point {
+        if pt[1].is_finite() {
+            return Some(escape_flush_pc24(pt[1]));
+        }
+    }
+    let hit_y = origin[1] + delta[1] * hit.fraction;
+    hit_y.is_finite().then(|| escape_flush_pc24(hit_y))
+}
+
 impl MissionLoadSession {
     /// Synchronously apply all deferred M59-B world/arena/HUD mutations queued
     /// during the preceding VM execution segment.
@@ -1103,10 +1207,15 @@ impl MissionLoadSession {
         state: &mut MissionScriptTickState,
         report: &mut MissionScriptTickReport,
     ) {
+        // Preserve `pending_human_model_swaps` for `tick_pipeline.rs` to drain
+        // during the gameplay tick pass (when caches and arena are ready).
+        let pending_swaps = std::mem::take(&mut state.pending_m59.pending_human_model_swaps);
         if state.pending_m59.is_empty() {
+            state.pending_m59.pending_human_model_swaps = pending_swaps;
             return;
         }
         let pending = std::mem::take(&mut state.pending_m59);
+        state.pending_m59.pending_human_model_swaps = pending_swaps;
 
         // 1. `DISABLECOLLS`: mark static volumes in subtree and disable actor colliders.
         for frame in pending.disable_colls {
@@ -1785,14 +1894,96 @@ impl MissionLoadSession {
                 kept.push(order);
                 continue;
             }
-            let dir = [dx / len, 0.0, dz / len];
+            let desired_dir = [dx / len, 0.0, dz / len];
             let speed = order.speed_mps * order.factor;
-            let step = (speed * dt_s).min(len);
-            let next_pos = [
-                car_pos[0] + dir[0] * step,
-                car_pos[1],
-                car_pos[2] + dir[2] * step,
-            ];
+            let mut step = (speed * dt_s).min(len);
+            let mut dir = desired_dir;
+
+            if self.collision.loaded_level() {
+                let probe_dist = (step + 3.2).clamp(3.2, 8.0);
+                let probe_origin = [car_pos[0], car_pos[1] + 0.65, car_pos[2]];
+                if let Some((hit_frac, wall_normal)) = escape_probe_wall(
+                    &self.collision,
+                    probe_origin,
+                    [desired_dir[0], desired_dir[2]],
+                    probe_dist,
+                ) {
+                    // Prefer turning toward the side aligned with the car's current heading
+                    // or wall tangent so escape steering smoothly wraps around corners.
+                    let cur_fwd = self
+                        .arena
+                        .frame_world_direction(car_frame)
+                        .ok()
+                        .filter(|d| {
+                            d[0].is_finite() && d[2].is_finite() && (d[0] * d[0] + d[2] * d[2]) > 1e-6
+                        })
+                        .unwrap_or(desired_dir);
+                    let cross = cur_fwd[0] * desired_dir[2] - cur_fwd[2] * desired_dir[0];
+                    let wall_cross =
+                        wall_normal[0] * desired_dir[2] - wall_normal[2] * desired_dir[0];
+                    let preferred_sign: f32 = if cross.abs() > 0.08 {
+                        if cross >= 0.0 {
+                            1.0
+                        } else {
+                            -1.0
+                        }
+                    } else if wall_cross >= 0.0 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+
+                    let mut best_dir = desired_dir;
+                    let mut best_clear_dist = hit_frac * probe_dist;
+                    let mut found_clear = false;
+                    for deg in [25.0_f32, 50.0, 75.0, 100.0] {
+                        for sign in [preferred_sign, -preferred_sign] {
+                            let theta = (deg * sign).to_radians();
+                            let (s, c) = theta.sin_cos();
+                            let cand_x = desired_dir[0] * c - desired_dir[2] * s;
+                            let cand_z = desired_dir[0] * s + desired_dir[2] * c;
+                            match escape_probe_wall(
+                                &self.collision,
+                                probe_origin,
+                                [cand_x, cand_z],
+                                probe_dist,
+                            ) {
+                                None => {
+                                    best_dir = [cand_x, 0.0, cand_z];
+                                    best_clear_dist = probe_dist;
+                                    found_clear = true;
+                                    break;
+                                }
+                                Some((frac, _)) => {
+                                    let clear_dist = frac * probe_dist;
+                                    if clear_dist > best_clear_dist {
+                                        best_clear_dist = clear_dist;
+                                        best_dir = [cand_x, 0.0, cand_z];
+                                    }
+                                }
+                            }
+                        }
+                        if found_clear {
+                            break;
+                        }
+                    }
+                    dir = best_dir;
+                    if !found_clear {
+                        step = step.min((best_clear_dist - 2.05).max(0.0));
+                    }
+                }
+            }
+
+            let next_x = car_pos[0] + dir[0] * step;
+            let next_z = car_pos[2] + dir[2] * step;
+            let next_y = if self.collision.loaded_level() {
+                escape_query_ground_y(&self.collision, next_x, car_pos[1], next_z)
+                    .filter(|&gy| (gy - car_pos[1]).abs() <= 2.5)
+                    .unwrap_or(car_pos[1])
+            } else {
+                car_pos[1]
+            };
+            let next_pos = [next_x, next_y, next_z];
             if !next_pos.iter().all(|v| v.is_finite()) {
                 kept.push(order);
                 continue;

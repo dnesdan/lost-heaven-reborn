@@ -128,6 +128,129 @@ pub const FREERIDE_PRESETS: &[(&str, &str)] = &[
     ("freekrajinanoc", "Venkov — Noc"),
 ];
 
+const FREERIDE_CARS: &[(u32, &str)] = &[
+    (1, "Bolt Ace"),
+    (2, "Schubert Six"),
+    (3, "Lassiter V16"),
+    (4, "Bolt Model B"),
+    (5, "Celeste Marque"),
+    (6, "Silver Fletcher"),
+];
+
+const FREERIDE_LOCATIONS: &[(u32, &str)] = &[
+    (1, "Malá Itálie"),
+    (2, "Centrum"),
+    (3, "Hoboken"),
+    (4, "New Ark"),
+    (5, "Works Quarter"),
+    (6, "Chinatown"),
+];
+
+const FREERIDE_SETUP_ROW_COUNT: usize = 8;
+const FREERIDE_SETUP_ROW_LAUNCH: usize = 6;
+const FREERIDE_SETUP_ROW_BACK: usize = 7;
+
+/// Interactive modal state for the Czech Freeride Setup dialog
+/// (`GM_FreeRide` / `freeride.mnu`) in the Main Menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FreerideSetupModalState {
+    pub(crate) open: bool,
+    pub(crate) selected_index: usize,
+    pub(crate) map_index: usize,
+    pub(crate) car_index: usize,
+    pub(crate) location_index: usize,
+    pub(crate) traffic_pct: u8,
+    pub(crate) pedestrians_pct: u8,
+    pub(crate) police_pct: u8,
+}
+
+impl Default for FreerideSetupModalState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            selected_index: 0,
+            map_index: 0,
+            car_index: 0,
+            location_index: 0,
+            traffic_pct: 100,
+            pedestrians_pct: 100,
+            police_pct: 100,
+        }
+    }
+}
+
+impl FreerideSetupModalState {
+    fn open_with_preset(&mut self, preset_index: usize) {
+        self.open = true;
+        self.selected_index = 0;
+        self.map_index = preset_index % FREERIDE_PRESETS.len();
+    }
+
+    fn close(&mut self) {
+        self.open = false;
+    }
+
+    fn adjust_row(&mut self, row: usize, delta: i32) {
+        let cycle = |idx: &mut usize, len: usize, d: i32| {
+            if len == 0 {
+                return;
+            }
+            if d < 0 {
+                *idx = (*idx + len - 1) % len;
+            } else {
+                *idx = (*idx + 1) % len;
+            }
+        };
+        let adjust_pct = |pct: &mut u8, d: i32| {
+            if d < 0 {
+                *pct = pct.saturating_sub(10);
+            } else if d > 0 {
+                *pct = (*pct).saturating_add(10).min(100);
+            } else if *pct >= 100 {
+                *pct = 0;
+            } else {
+                *pct = (*pct).saturating_add(10).min(100);
+            }
+        };
+        match row {
+            0 => cycle(&mut self.map_index, FREERIDE_PRESETS.len(), delta),
+            1 => cycle(&mut self.car_index, FREERIDE_CARS.len(), delta),
+            2 => cycle(&mut self.location_index, FREERIDE_LOCATIONS.len(), delta),
+            3 => adjust_pct(&mut self.traffic_pct, delta),
+            4 => adjust_pct(&mut self.pedestrians_pct, delta),
+            5 => adjust_pct(&mut self.police_pct, delta),
+            _ => {}
+        }
+    }
+
+    fn to_freeride_state(self) -> lhr_engine::game_loadsave_lifecycle::FreerideState {
+        let car_id = FREERIDE_CARS[self.car_index % FREERIDE_CARS.len()].0;
+        let location_id = FREERIDE_LOCATIONS[self.location_index % FREERIDE_LOCATIONS.len()].0;
+        let mut state = lhr_engine::game_loadsave_lifecycle::FreerideState::default();
+        state.store_a(
+            car_id,
+            0,
+            f32::from(self.traffic_pct.min(100)) / 100.0,
+            f32::from(self.pedestrians_pct.min(100)) / 100.0,
+            f32::from(self.police_pct.min(100)) / 100.0,
+        );
+        state.store_b(location_id);
+        state
+    }
+
+    fn to_gpu_view(self) -> lhr_engine::menu_gpu_widgets::MenuFreerideSetupView<'static> {
+        lhr_engine::menu_gpu_widgets::MenuFreerideSetupView {
+            map_label: FREERIDE_PRESETS[self.map_index % FREERIDE_PRESETS.len()].1,
+            car_label: FREERIDE_CARS[self.car_index % FREERIDE_CARS.len()].1,
+            location_label: FREERIDE_LOCATIONS[self.location_index % FREERIDE_LOCATIONS.len()].1,
+            traffic_pct: self.traffic_pct.min(100),
+            pedestrians_pct: self.pedestrians_pct.min(100),
+            police_pct: self.police_pct.min(100),
+            selected_index: self.selected_index.min(FREERIDE_SETUP_ROW_COUNT - 1),
+        }
+    }
+}
+
 /// Live gameplay mission target launched directly from the Czech Main Menu.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum MenuGameplayLaunch {
@@ -473,6 +596,7 @@ pub(crate) struct MainShellApp {
     scene_selector_index: usize,
     options: lhr_engine::game_options::GameOptions,
     options_state: live_gameplay_host::shared_bridge::OptionsModalState,
+    freeride_setup_modal: FreerideSetupModalState,
     credits_screen: Option<CreditsScreenState>,
     profile_select: Option<ProfileSelectState>,
     load_game_browser: Option<LoadGameBrowserState>,
@@ -586,6 +710,7 @@ impl MainShellApp {
             scene_selector_index: 0,
             options,
             options_state: live_gameplay_host::shared_bridge::OptionsModalState::default(),
+            freeride_setup_modal: FreerideSetupModalState::default(),
             credits_screen: None,
             profile_select: None,
             load_game_browser: None,
@@ -633,6 +758,9 @@ impl MainShellApp {
     fn menu_camera_selection_index(&self) -> usize {
         if self.load_game_browser.is_some() {
             return 1;
+        }
+        if self.freeride_setup_modal.open {
+            return 2;
         }
         if self.scene_selector_open {
             return 4;
@@ -740,7 +868,8 @@ impl MainShellApp {
             && (self.credits_screen.is_some()
                 || self.profile_select.is_some()
                 || self.load_game_browser.is_some()
-                || self.options_state.open)
+                || self.options_state.open
+                || self.freeride_setup_modal.open)
     }
 
     fn build_active_gpu_modal_batch(
@@ -865,6 +994,17 @@ impl MainShellApp {
             );
         }
 
+        if self.freeride_setup_modal.open {
+            let view = self.freeride_setup_modal.to_gpu_view();
+            return Some(
+                lhr_engine::menu_gpu_widgets::build_freeride_setup_gpu_batch(
+                    &self.retail_menus,
+                    &view,
+                    viewport,
+                ),
+            );
+        }
+
         None
     }
 
@@ -872,6 +1012,7 @@ impl MainShellApp {
         if self.uses_gpu_modal_overlay()
             || (!self.scene_selector_open
                 && !self.options_state.open
+                && !self.freeride_setup_modal.open
                 && self.credits_screen.is_none()
                 && self.profile_select.is_none()
                 && self.load_game_browser.is_none())
@@ -988,6 +1129,9 @@ impl MainShellApp {
         match transition {
             MenuShellTransition::NoOp => {}
             MenuShellTransition::ExitApp => event_loop.exit(),
+            MenuShellTransition::EnterLiveGameplay(MenuGameplayLaunch::FreeRide) => {
+                self.open_freeride_setup_modal(event_loop);
+            }
             MenuShellTransition::EnterLiveGameplay(launch) => {
                 self.start_live_gameplay(event_loop, launch);
             }
@@ -996,6 +1140,7 @@ impl MainShellApp {
             }
             MenuShellTransition::OpenOptions => {
                 self.scene_selector_open = false;
+                self.freeride_setup_modal.close();
                 self.credits_screen = None;
                 self.profile_select = None;
                 self.load_game_browser = None;
@@ -1009,6 +1154,7 @@ impl MainShellApp {
             }
             MenuShellTransition::OpenCredits => {
                 self.scene_selector_open = false;
+                self.freeride_setup_modal.close();
                 self.options_state.close();
                 self.profile_select = None;
                 self.load_game_browser = None;
@@ -1031,6 +1177,7 @@ impl MainShellApp {
             }
             MenuShellTransition::OpenProfileSelect => {
                 self.scene_selector_open = false;
+                self.freeride_setup_modal.close();
                 self.options_state.close();
                 self.credits_screen = None;
                 self.load_game_browser = None;
@@ -1075,6 +1222,7 @@ impl MainShellApp {
                     self.profile_select = None;
                     self.load_game_browser = None;
                     self.options_state.close();
+                    self.freeride_setup_modal.close();
                     self.scene_selector_open = false;
                     if let Err(error) = self.refresh_menu_overlay() {
                         self.app.fail(event_loop, &error);
@@ -1087,8 +1235,20 @@ impl MainShellApp {
         }
     }
 
+    fn open_freeride_setup_modal(&mut self, event_loop: &ActiveEventLoop) {
+        self.scene_selector_open = false;
+        self.options_state.close();
+        self.credits_screen = None;
+        self.profile_select = None;
+        self.load_game_browser = None;
+        self.freeride_setup_modal
+            .open_with_preset(self.freeride_preset_index);
+        self.refresh_menu_and_redraw(event_loop);
+    }
+
     fn open_load_game_browser(&mut self, event_loop: &ActiveEventLoop) {
         self.scene_selector_open = false;
+        self.freeride_setup_modal.close();
         self.options_state.close();
         self.credits_screen = None;
         self.profile_select = None;
@@ -1114,7 +1274,7 @@ impl MainShellApp {
     }
 
     fn start_live_gameplay(&mut self, event_loop: &ActiveEventLoop, launch: MenuGameplayLaunch) {
-        self.start_live_gameplay_with_state(event_loop, launch, None, None);
+        self.start_live_gameplay_with_state(event_loop, launch, None, None, None);
     }
 
     fn start_live_gameplay_with_state(
@@ -1123,6 +1283,7 @@ impl MainShellApp {
         launch: MenuGameplayLaunch,
         pending_binary_save: Option<lhr_engine::binary_savegame::BinarySaveSnapshot>,
         incoming_change: Option<live_gameplay_host::CampaignArrival>,
+        freeride_selection_override: Option<lhr_engine::game_loadsave_lifecycle::FreerideState>,
     ) {
         let launch = launch.resolved_with_freeride_preset(self.freeride_preset_index);
         let Some(root) = self.app.options.root.clone() else {
@@ -1165,6 +1326,9 @@ impl MainShellApp {
             live_gameplay_host::present_mode_for_vsync(self.options.vsync);
         let mut gameplay_config =
             launch.build_config(root, [width, height], self.app.options.linear);
+        if let Some(freeride_selection) = freeride_selection_override {
+            gameplay_config.freeride_selection = Some(freeride_selection);
+        }
         gameplay_config.active_profile_number = self.active_profile_number;
         gameplay_config.active_profile_name = self.active_profile_name.clone();
         gameplay_config.pending_binary_save = pending_binary_save;
@@ -1198,6 +1362,7 @@ impl MainShellApp {
                 self.active_launch = Some(launch);
                 self.scene_selector_open = false;
                 self.options_state.close();
+                self.freeride_setup_modal.close();
                 self.load_game_browser = None;
                 self.app.keys.clear();
                 self.app.menu_shift = false;
@@ -1263,7 +1428,7 @@ impl MainShellApp {
             }
         }
         self.active_launch = None;
-        self.start_live_gameplay_with_state(event_loop, relaunch, None, incoming);
+        self.start_live_gameplay_with_state(event_loop, relaunch, None, incoming, None);
     }
 
     fn transition_to_next_mission(&mut self, event_loop: &ActiveEventLoop, next_scene: String) {
@@ -1307,6 +1472,7 @@ impl MainShellApp {
             MenuGameplayLaunch::CustomMission(next_scene),
             None,
             incoming,
+            None,
         );
     }
 
@@ -1344,7 +1510,7 @@ impl MainShellApp {
         } else {
             MenuGameplayLaunch::CustomMission(mission_name)
         };
-        self.start_live_gameplay_with_state(event_loop, launch, Some(snapshot), None);
+        self.start_live_gameplay_with_state(event_loop, launch, Some(snapshot), None, None);
     }
 
     fn return_to_main_menu(&mut self, event_loop: &ActiveEventLoop) {
@@ -2602,6 +2768,11 @@ impl MainShellApp {
         if self.options_state.open && self.handle_options_modal_event(event_loop, event) {
             return true;
         }
+        if self.freeride_setup_modal.open
+            && self.handle_freeride_setup_modal_event(event_loop, event)
+        {
+            return true;
+        }
         if self.scene_selector_open && self.handle_scene_selector_modal_event(event_loop, event) {
             return true;
         }
@@ -2627,6 +2798,7 @@ impl MainShellApp {
             WindowEvent::CursorMoved { .. } => {
                 self.scene_selector_open
                     || self.options_state.open
+                    || self.freeride_setup_modal.open
                     || self.load_game_browser.is_some()
                     || self.credits_screen.is_some()
                     || self.profile_select.is_some()
@@ -3042,7 +3214,7 @@ impl MainShellApp {
                 } else {
                     MenuGameplayLaunch::CustomMission(snapshot.mission_name.clone())
                 };
-                self.start_live_gameplay_with_state(event_loop, launch, Some(*snapshot), None);
+                self.start_live_gameplay_with_state(event_loop, launch, Some(*snapshot), None, None);
             }
             LoadGameBrowserKeyOutcome::CloseToMainMenu => {
                 self.dispatch_menu_transition(event_loop, MenuShellTransition::ReturnToMainMenu);
@@ -3251,6 +3423,169 @@ impl MainShellApp {
         }
     }
 
+    fn launch_freeride_from_setup_modal(&mut self, event_loop: &ActiveEventLoop) {
+        self.freeride_preset_index = self.freeride_setup_modal.map_index % FREERIDE_PRESETS.len();
+        let selection = self.freeride_setup_modal.to_freeride_state();
+        self.freeride_setup_modal.close();
+        self.start_live_gameplay_with_state(
+            event_loop,
+            MenuGameplayLaunch::FreeRide,
+            None,
+            None,
+            Some(selection),
+        );
+    }
+
+    fn handle_freeride_setup_modal_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        event: &WindowEvent,
+    ) -> bool {
+        let viewport = self.menu_viewport();
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                let pos = [position.x as f32, position.y as f32];
+                if let Some(row) = live_gameplay_host::shared_bridge::hit_test_freeride_setup_row(
+                    &self.retail_menus,
+                    pos,
+                    viewport,
+                ) {
+                    if self.freeride_setup_modal.selected_index != row {
+                        self.freeride_setup_modal.selected_index = row;
+                        self.refresh_menu_and_redraw(event_loop);
+                    }
+                }
+                true
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if *state != ElementState::Pressed {
+                    return true;
+                }
+                match button {
+                    MouseButton::Right => {
+                        self.freeride_setup_modal.close();
+                        self.refresh_menu_and_redraw(event_loop);
+                    }
+                    MouseButton::Left => {
+                        if let Some(pos) = self.menu_pointer_physical {
+                            if let Some(row) =
+                                live_gameplay_host::shared_bridge::hit_test_freeride_setup_row(
+                                    &self.retail_menus,
+                                    pos,
+                                    viewport,
+                                )
+                            {
+                                self.freeride_setup_modal.selected_index = row;
+                                if row < FREERIDE_SETUP_ROW_LAUNCH {
+                                    self.freeride_setup_modal.adjust_row(row, 0);
+                                    self.refresh_menu_and_redraw(event_loop);
+                                } else if row == FREERIDE_SETUP_ROW_LAUNCH {
+                                    self.launch_freeride_from_setup_modal(event_loop);
+                                } else {
+                                    self.freeride_setup_modal.close();
+                                    self.refresh_menu_and_redraw(event_loop);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                true
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let delta_y = live_gameplay_host::shared_bridge::mouse_wheel_delta_y(*delta);
+                if delta_y.is_finite() && delta_y != 0.0 {
+                    if delta_y > 0.0 {
+                        self.freeride_setup_modal.selected_index =
+                            (self.freeride_setup_modal.selected_index + FREERIDE_SETUP_ROW_COUNT
+                                - 1)
+                                % FREERIDE_SETUP_ROW_COUNT;
+                    } else {
+                        self.freeride_setup_modal.selected_index =
+                            (self.freeride_setup_modal.selected_index + 1)
+                                % FREERIDE_SETUP_ROW_COUNT;
+                    }
+                    self.refresh_menu_and_redraw(event_loop);
+                }
+                true
+            }
+            WindowEvent::KeyboardInput {
+                event: key_event,
+                is_synthetic,
+                ..
+            } => {
+                if key_event.state != ElementState::Pressed || *is_synthetic {
+                    return true;
+                }
+                let PhysicalKey::Code(code) = key_event.physical_key else {
+                    return true;
+                };
+                let allow_repeat = matches!(
+                    code,
+                    KeyCode::ArrowUp
+                        | KeyCode::ArrowDown
+                        | KeyCode::ArrowLeft
+                        | KeyCode::ArrowRight
+                        | KeyCode::KeyW
+                        | KeyCode::KeyS
+                        | KeyCode::KeyA
+                        | KeyCode::KeyD
+                );
+                if key_event.repeat && !allow_repeat {
+                    return true;
+                }
+                match code {
+                    KeyCode::ArrowUp | KeyCode::KeyW => {
+                        self.freeride_setup_modal.selected_index =
+                            (self.freeride_setup_modal.selected_index + FREERIDE_SETUP_ROW_COUNT
+                                - 1)
+                                % FREERIDE_SETUP_ROW_COUNT;
+                        self.refresh_menu_and_redraw(event_loop);
+                    }
+                    KeyCode::ArrowDown | KeyCode::KeyS => {
+                        self.freeride_setup_modal.selected_index =
+                            (self.freeride_setup_modal.selected_index + 1)
+                                % FREERIDE_SETUP_ROW_COUNT;
+                        self.refresh_menu_and_redraw(event_loop);
+                    }
+                    KeyCode::ArrowLeft | KeyCode::KeyA => {
+                        let row = self.freeride_setup_modal.selected_index;
+                        if row < FREERIDE_SETUP_ROW_LAUNCH {
+                            self.freeride_setup_modal.adjust_row(row, -1);
+                            self.refresh_menu_and_redraw(event_loop);
+                        }
+                    }
+                    KeyCode::ArrowRight | KeyCode::KeyD => {
+                        let row = self.freeride_setup_modal.selected_index;
+                        if row < FREERIDE_SETUP_ROW_LAUNCH {
+                            self.freeride_setup_modal.adjust_row(row, 1);
+                            self.refresh_menu_and_redraw(event_loop);
+                        }
+                    }
+                    KeyCode::Enter | KeyCode::NumpadEnter => {
+                        let row = self.freeride_setup_modal.selected_index;
+                        if row < FREERIDE_SETUP_ROW_LAUNCH {
+                            self.freeride_setup_modal.adjust_row(row, 0);
+                            self.refresh_menu_and_redraw(event_loop);
+                        } else if row == FREERIDE_SETUP_ROW_LAUNCH {
+                            self.launch_freeride_from_setup_modal(event_loop);
+                        } else if row == FREERIDE_SETUP_ROW_BACK {
+                            self.freeride_setup_modal.close();
+                            self.refresh_menu_and_redraw(event_loop);
+                        }
+                    }
+                    KeyCode::Escape => {
+                        self.freeride_setup_modal.close();
+                        self.refresh_menu_and_redraw(event_loop);
+                    }
+                    _ => {}
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn handle_scene_selector_modal_event(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -3456,6 +3791,7 @@ impl MainShellApp {
     fn handle_main_menu_left_click(&mut self, event_loop: &ActiveEventLoop) {
         if self.scene_selector_open
             || self.options_state.open
+            || self.freeride_setup_modal.open
             || self.load_game_browser.is_some()
             || self.credits_screen.is_some()
             || self.profile_select.is_some()

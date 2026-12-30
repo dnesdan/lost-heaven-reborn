@@ -196,6 +196,7 @@ pub struct RetailMenuCatalog {
     pub profilecreate: Option<MenuDefinition>,
     pub profiledelete: Option<MenuDefinition>,
     pub carcyclopedia: Option<MenuDefinition>,
+    pub freeride: Option<MenuDefinition>,
 
     /// Built-in 1x1 opaque white texture (`[255, 255, 255, 255]`).
     pub white_1x1: Arc<lhr_render::Texture>,
@@ -275,6 +276,7 @@ impl RetailMenuCatalog {
             profilecreate: None,
             profiledelete: None,
             carcyclopedia: None,
+            freeride: None,
             white_1x1,
             fallback_font_5x7,
             menu_paper: assets
@@ -325,6 +327,7 @@ impl RetailMenuCatalog {
         catalog.profilecreate = load_menu_def(installation, "profilecreate", lang_code);
         catalog.profiledelete = load_menu_def(installation, "profiledelete", lang_code);
         catalog.carcyclopedia = load_menu_def(installation, "carcyclopedia", lang_code);
+        catalog.freeride = load_menu_def(installation, "freeride", lang_code);
         catalog
     }
 
@@ -353,6 +356,7 @@ impl RetailMenuCatalog {
             "profilecreate" => self.profilecreate.as_ref(),
             "profiledelete" => self.profiledelete.as_ref(),
             "carcyclopedia" => self.carcyclopedia.as_ref(),
+            "freeride" => self.freeride.as_ref(),
             _ => None,
         }
     }
@@ -374,6 +378,7 @@ impl RetailMenuCatalog {
             self.profilecreate.is_some(),
             self.profiledelete.is_some(),
             self.carcyclopedia.is_some(),
+            self.freeride.is_some(),
         ]
         .into_iter()
         .filter(|&present| present)
@@ -897,6 +902,19 @@ pub struct MenuCreditsView {
     pub scroll_y: f32,
     pub total_height: f32,
     pub footer_hint: String,
+}
+
+/// View model for the interactive Czech Freeride Setup modal
+/// (`GM_FreeRide` / `tables/menu/freeride.mnu`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MenuFreerideSetupView<'a> {
+    pub map_label: &'a str,
+    pub car_label: &'a str,
+    pub location_label: &'a str,
+    pub traffic_pct: u8,
+    pub pedestrians_pct: u8,
+    pub police_pct: u8,
+    pub selected_index: usize,
 }
 
 // ============================================================================
@@ -2344,6 +2362,274 @@ pub fn build_credits_gpu_batch(
             vp_clip,
         );
     }
+
+    batch
+}
+
+/// Builds a batched GPU [`HudSpriteBatch`] for the interactive Czech Freeride
+/// Setup modal (`GM_FreeRide` / `freeride.mnu`), with 6 adjustable rows
+/// (`Mapa`, `Auto`, `Lokace`, `Provoz`, `Chodci`, `Policie`) and 2 action rows
+/// (`Spustit Volnou jízdu`, `Zpět`).
+#[must_use]
+pub fn build_freeride_setup_gpu_batch(
+    catalog: &RetailMenuCatalog,
+    view: &MenuFreerideSetupView<'_>,
+    viewport: [u32; 2],
+) -> HudSpriteBatch {
+    let mut batch = HudSpriteBatch::new();
+    let Some(xf) = DesignTransform::new(viewport) else {
+        return batch;
+    };
+
+    emit_fullscreen_scrim(&mut batch, &xf, COL_SCRIM_MENU);
+
+    let retail_win = find_window_rect(
+        catalog.freeride.as_ref(),
+        Some(1),
+        [170.0, 80.0, 460.0, 440.0],
+    );
+    let win_w = retail_win[2].clamp(460.0, MENU_DESIGN_WIDTH - 40.0);
+    let win_h = retail_win[3].clamp(380.0, MENU_DESIGN_HEIGHT - 40.0);
+    let win_x = ((MENU_DESIGN_WIDTH - win_w) * 0.5).clamp(20.0, MENU_DESIGN_WIDTH - win_w - 20.0);
+    let win_y =
+        ((MENU_DESIGN_HEIGHT - win_h) * 0.5).clamp(20.0, MENU_DESIGN_HEIGHT - win_h - 20.0);
+
+    let win = xf.rect([win_x, win_y, win_w, win_h]);
+    let header_h = emit_menu_window(
+        &mut batch,
+        catalog,
+        &xf,
+        win,
+        "VOLNÁ JÍZDA — NASTAVENÍ",
+        true,
+    );
+
+    let pad_x = 18.0 * xf.scale;
+    let footer_h = 34.0 * xf.scale;
+    let footer_y = win[1] + win[3] - footer_h;
+    let list_y = win[1] + header_h + 14.0 * xf.scale;
+    let list_avail_h = (footer_y - list_y - 12.0 * xf.scale).max(24.0);
+    let action_gap = 12.0 * xf.scale;
+    let row_h = (34.0 * xf.scale).min(((list_avail_h - action_gap).max(16.0)) / 8.0);
+    let row_x = win[0] + pad_x;
+    let row_w = (win[2] - 2.0 * pad_x).max(24.0);
+    let selected = view.selected_index.min(7);
+    let font_h = (13.5 * xf.scale).clamp(8.5, 17.0);
+
+    // Rows 0..=2: Czech selector rows (Mapa, Auto, Lokace).
+    let selector_rows = [
+        (0usize, "Mapa", view.map_label),
+        (1usize, "Auto", view.car_label),
+        (2usize, "Lokace", view.location_label),
+    ];
+    for (idx, label, value) in selector_rows {
+        let ry = list_y + (idx as f32) * row_h;
+        let is_selected = idx == selected;
+        if is_selected {
+            push_solid_clipped(
+                &mut batch,
+                [row_x, ry + 1.0, row_w, (row_h - 2.0).max(2.0)],
+                COL_CRIMSON_SELECT_FILL,
+                xf.viewport_clip(),
+            );
+            push_solid_clipped(
+                &mut batch,
+                [
+                    row_x,
+                    ry + 1.0,
+                    (3.0 * xf.scale).max(2.0),
+                    (row_h - 2.0).max(2.0),
+                ],
+                COL_CRIMSON,
+                xf.viewport_clip(),
+            );
+        }
+        let label_w = row_w * 0.42;
+        let text_col = row_text_color(is_selected, true);
+        emit_gpu_text(
+            &mut batch,
+            catalog,
+            catalog.resolved_menu_font(),
+            &xf,
+            [
+                row_x + 8.0 * xf.scale,
+                ry,
+                (label_w - 10.0 * xf.scale).max(8.0),
+                row_h,
+            ],
+            label,
+            font_h,
+            TextAlign::Left,
+            text_col,
+            false,
+            xf.viewport_clip(),
+        );
+        let sel_text = if is_selected {
+            format!("< {value} >")
+        } else {
+            value.to_string()
+        };
+        let val_x = row_x + label_w + 4.0 * xf.scale;
+        let val_w = (row_w - label_w - 10.0 * xf.scale).max(16.0);
+        let measured = emit_gpu_text(
+            &mut batch,
+            catalog,
+            catalog.resolved_menu_font(),
+            &xf,
+            [val_x, ry, val_w, row_h],
+            &sel_text,
+            font_h,
+            TextAlign::Right,
+            if is_selected {
+                COL_INK_CRIMSON
+            } else {
+                text_col
+            },
+            false,
+            xf.viewport_clip(),
+        );
+        if is_selected && measured > 0.0 {
+            let uw = measured.min(val_w);
+            emit_underline(
+                &mut batch,
+                &xf,
+                val_x + val_w - uw,
+                ry + row_h - 2.5 * xf.scale,
+                uw,
+            );
+        }
+    }
+
+    // Rows 3..=5: Density sliders (Provoz, Chodci, Policie).
+    let slider_rows = [
+        (3usize, "Provoz", view.traffic_pct.min(100)),
+        (4usize, "Chodci", view.pedestrians_pct.min(100)),
+        (5usize, "Policie", view.police_pct.min(100)),
+    ];
+    for (idx, label, pct) in slider_rows {
+        let ry = list_y + (idx as f32) * row_h;
+        let is_selected = idx == selected;
+        if is_selected {
+            push_solid_clipped(
+                &mut batch,
+                [row_x, ry + 1.0, row_w, (row_h - 2.0).max(2.0)],
+                COL_CRIMSON_SELECT_FILL,
+                xf.viewport_clip(),
+            );
+            push_solid_clipped(
+                &mut batch,
+                [
+                    row_x,
+                    ry + 1.0,
+                    (3.0 * xf.scale).max(2.0),
+                    (row_h - 2.0).max(2.0),
+                ],
+                COL_CRIMSON,
+                xf.viewport_clip(),
+            );
+        }
+        let label_w = row_w * 0.42;
+        let text_col = row_text_color(is_selected, true);
+        let measured = emit_gpu_text(
+            &mut batch,
+            catalog,
+            catalog.resolved_menu_font(),
+            &xf,
+            [
+                row_x + 8.0 * xf.scale,
+                ry,
+                (label_w - 10.0 * xf.scale).max(8.0),
+                row_h,
+            ],
+            label,
+            font_h,
+            TextAlign::Left,
+            text_col,
+            false,
+            xf.viewport_clip(),
+        );
+        if is_selected && measured > 0.0 {
+            emit_underline(
+                &mut batch,
+                &xf,
+                row_x + 8.0 * xf.scale,
+                ry + row_h - 2.5 * xf.scale,
+                measured.min(label_w - 10.0 * xf.scale),
+            );
+        }
+        let val_w = 54.0 * xf.scale;
+        let slider_x = row_x + label_w + 4.0 * xf.scale;
+        let slider_w = (row_w - label_w - val_w - 12.0 * xf.scale).max(28.0);
+        let slider_h = (row_h * 0.56).clamp(9.0, 18.0);
+        let slider_y = ry + (row_h - slider_h) * 0.5;
+        emit_slider_widget(
+            &mut batch,
+            &xf,
+            [slider_x, slider_y, slider_w, slider_h],
+            f32::from(pct) / 100.0,
+            is_selected,
+            true,
+        );
+        emit_gpu_text(
+            &mut batch,
+            catalog,
+            catalog.resolved_hud_font(),
+            &xf,
+            [slider_x + slider_w + 4.0 * xf.scale, ry, val_w, row_h],
+            &format!("{pct} %"),
+            font_h * 0.92,
+            TextAlign::Right,
+            text_col,
+            false,
+            xf.viewport_clip(),
+        );
+    }
+
+    // Subtle divider separating settings from Launch / Back action buttons.
+    emit_divider_line(
+        &mut batch,
+        &xf,
+        [row_x, list_y + 6.0 * row_h + action_gap * 0.5, row_w, 0.0],
+        false,
+    );
+
+    // Rows 6..=7: Action buttons.
+    let action_rows = [(6usize, "Spustit Volnou jízdu"), (7usize, "Zpět")];
+    for (idx, label) in action_rows {
+        let ry = list_y + (idx as f32) * row_h + action_gap;
+        emit_selectable_row(
+            &mut batch,
+            catalog,
+            &xf,
+            [row_x, ry, row_w, row_h],
+            label,
+            font_h,
+            TextAlign::Center,
+            idx == selected,
+            true,
+        );
+    }
+
+    // Bottom divider + Czech footer hint.
+    emit_divider_line(&mut batch, &xf, [row_x, footer_y, row_w, 0.0], false);
+    emit_gpu_text(
+        &mut batch,
+        catalog,
+        catalog.resolved_hud_font(),
+        &xf,
+        [
+            row_x,
+            footer_y + 2.0 * xf.scale,
+            row_w,
+            (footer_h - 4.0 * xf.scale).max(8.0),
+        ],
+        "[Šipky/Myš] Upravit  [Enter/Klik] Spustit  [Esc] Zpět",
+        (10.5 * xf.scale).clamp(7.5, 13.5),
+        TextAlign::Center,
+        COL_INK_MUTED,
+        false,
+        xf.viewport_clip(),
+    );
 
     batch
 }
@@ -5211,6 +5497,27 @@ mod tests {
                     v.position
                 );
             }
+        }
+    }
+
+    #[test]
+    fn freeride_setup_gpu_batch_emits_valid_nonempty_sprites() {
+        let view = MenuFreerideSetupView {
+            map_label: "Město — Den",
+            car_label: "Bolt Ace",
+            location_label: "Malá Itálie",
+            traffic_pct: 80,
+            pedestrians_pct: 60,
+            police_pct: 40,
+            selected_index: 6,
+        };
+        for catalog in [RetailMenuCatalog::fallback(), synthetic_retail_catalog()] {
+            for vp in [[1280, 720], [800, 600], [64, 64]] {
+                let batch = build_freeride_setup_gpu_batch(&catalog, &view, vp);
+                assert!(!batch.is_empty());
+                assert_valid_gpu_batch(&batch, vp);
+            }
+            assert!(build_freeride_setup_gpu_batch(&catalog, &view, [0, 600]).is_empty());
         }
     }
 }

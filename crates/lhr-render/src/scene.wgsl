@@ -643,13 +643,21 @@ fn apply_reflection(world: vec3<f32>, normal: vec3<f32>, base_rgb: vec3<f32>, ba
 }
 
 fn apply_dynamic_mesh_lighting(input: Output, normal: vec3<f32>, base_rgb: vec3<f32>, mat: MaterialParameters) -> vec3<f32> {
- if lab.water_uv_scroll.w < 0.5 || mat.cutoff.y != 0.0 || dot(input.normal, input.normal) <= 1e-4 {
+ if lab.water_uv_scroll.w < 0.5 || mat.cutoff.y != 0.0 {
    return base_rgb;
  }
  if lab.controls.x != 0.0 && lab.controls.w != 0.0 {
    return base_rgb;
  }
  let amb = lab.sun_direction_ambient.w;
+ if dot(input.normal, input.normal) <= 1e-4 {
+   let fallback_irr = clamp(
+     vec3<f32>(amb * 0.78) + lab.sun_color_intensity.rgb * (min(lab.sun_color_intensity.w, 1.0) * 0.30),
+     vec3<f32>(0.06),
+     vec3<f32>(1.15),
+   );
+   return clamp(base_rgb * fallback_irr, vec3<f32>(0.0), vec3<f32>(1.0));
+ }
  let sky_tint = mix(
    vec3<f32>(0.88, 0.94, 1.05),
    clamp(lab.fog_color_start.rgb * 1.35 + vec3<f32>(0.25), vec3<f32>(0.5), vec3<f32>(1.15)),

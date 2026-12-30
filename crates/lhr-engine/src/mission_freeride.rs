@@ -764,6 +764,77 @@ impl MissionLoadSession {
             .map_err(FreerideSetupError::StartFrameLookup)
     }
 
+    /// Host equivalent of `C_car::OdjebajTuStrechu`: hide convertible roof
+    /// subframes (`strecha` / `roof` / `cabrio`) beneath `car_root` without
+    /// mutating the root frame itself. Returns the number of hidden subframes.
+    pub fn hide_convertible_roof_subframes(&mut self, car_root: FrameKey) -> usize {
+        fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+            if needle.is_empty() || haystack.len() < needle.len() {
+                return false;
+            }
+            haystack
+                .windows(needle.len())
+                .any(|w| w.eq_ignore_ascii_case(needle))
+        }
+
+        if self.arena.frame(car_root).is_err() {
+            return 0;
+        }
+        let mut stack = Vec::new();
+        if let Ok(links) = self.arena.links(car_root) {
+            let mut child = links.child;
+            while let Some(next) = child {
+                if stack.len() >= crate::frame_lookup::MAX_LOOKUP_VISITS {
+                    break;
+                }
+                stack.push(next);
+                child = self.arena.links(next).ok().and_then(|l| l.next);
+            }
+        }
+        let mut visited = std::collections::BTreeSet::new();
+        visited.insert(car_root.0);
+        let mut to_hide = Vec::new();
+        while let Some(key) = stack.pop() {
+            if !visited.insert(key.0)
+                || visited.len() > crate::frame_lookup::MAX_LOOKUP_VISITS
+            {
+                break;
+            }
+            if let Ok(raw_name) = self.arena.frame_name_or_empty(key) {
+                let trimmed = match raw_name.iter().position(|&b| b == 0) {
+                    Some(nul) => &raw_name[..nul],
+                    None => raw_name,
+                };
+                if contains_ascii_ci(trimmed, b"strecha")
+                    || contains_ascii_ci(trimmed, b"roof")
+                    || contains_ascii_ci(trimmed, b"cabrio")
+                {
+                    to_hide.push(key);
+                }
+            }
+            if let Ok(links) = self.arena.links(key) {
+                let mut child = links.child;
+                while let Some(next) = child {
+                    if stack.len() >= crate::frame_lookup::MAX_LOOKUP_VISITS {
+                        break;
+                    }
+                    stack.push(next);
+                    child = self.arena.links(next).ok().and_then(|l| l.next);
+                }
+            }
+        }
+        let mut hidden = 0usize;
+        for key in to_hide {
+            if self.arena.set_frame_on(key, 0).is_ok() {
+                hidden += 1;
+            }
+        }
+        if hidden > 0 {
+            let _ = self.arena.update_frame(car_root);
+        }
+        hidden
+    }
+
     pub(super) fn release_freeride_model_creators(&mut self) -> Result<(), ModelError> {
         for slot in [
             &mut self.freeride_setup.car_model,

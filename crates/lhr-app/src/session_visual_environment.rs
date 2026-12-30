@@ -170,6 +170,11 @@ fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     ]
 }
 
+/// Returns `true` for the Autoencyklopedie / Carcyclopedia indoor showroom (`autosalon`).
+pub fn is_showroom_mission(mission_name: &str) -> bool {
+    mission_name.trim().eq_ignore_ascii_case("autosalon")
+}
+
 /// Returns `true` for night missions (names containing `"night"` or `"noc"`,
 /// or night story chapters `mise01`, `mise04`, `mise07`, `mise10`, `mise12`,
 /// `mise15`, `mise16`, `mise18` including suffixed variants such as
@@ -561,9 +566,15 @@ pub fn build_lab_environment_with_draw_distance(
         .filter(|&c| rgb_is_nonzero(c));
     let ambient_from_scene = ambient_color.is_some();
 
-    let night_hint = match ambient_color {
-        Some(amb) => rgb_luminance(amb) < DAYTIME_AMBIENT_LUMINANCE_THRESHOLD,
-        None => is_night_mission(mission_name),
+    let showroom = is_showroom_mission(mission_name);
+
+    let night_hint = if showroom {
+        false
+    } else {
+        match ambient_color {
+            Some(amb) => rgb_luminance(amb) < DAYTIME_AMBIENT_LUMINANCE_THRESHOLD,
+            None => is_night_mission(mission_name),
+        }
     };
 
     let defaults = LabEnvironment::default();
@@ -657,9 +668,12 @@ pub fn build_lab_environment_with_draw_distance(
     };
 
     // 3. Directional sun/moon & ambient balance for live dynamic mesh lighting
-    //    (keeps daytime cars/humans crisp and sunlit while nighttime actors stay
+    //    (keeps daytime cars/humans crisp and sunlit, gives the Autoencyklopedie
+    //    indoor showroom bright warm gallery lighting, and keeps nighttime actors
     //    realistically dark-ambient lit so headlights & streetlamps illuminate them).
-    let (sun_color, sun_intensity, sun_azimuth_degrees, sun_elevation_degrees) =
+    let (sun_color, sun_intensity, sun_azimuth_degrees, sun_elevation_degrees) = if showroom {
+        ([1.0, 0.96, 0.90], 0.75, -25.0, 48.0)
+    } else {
         match atmosphere.sun_light {
             Some(sun) => {
                 let (az, el) = sun_angles_from_direction(sun.direction);
@@ -680,12 +694,17 @@ pub fn build_lab_environment_with_draw_distance(
             }
             None if night_hint => ([0.54, 0.60, 0.68], 0.22, -30.0, 50.0),
             None => ([1.0, 0.95, 0.85], 0.75, -35.0, 45.0),
-        };
-    let ambient_scalar = match ambient_color {
-        Some(amb) if night_hint => rgb_luminance(amb).clamp(0.10, 0.24),
-        Some(amb) => rgb_luminance(amb).clamp(0.35, 0.65),
-        None if night_hint => 0.18,
-        None => 0.50,
+        }
+    };
+    let ambient_scalar = if showroom {
+        0.72
+    } else {
+        match ambient_color {
+            Some(amb) if night_hint => rgb_luminance(amb).clamp(0.10, 0.24),
+            Some(amb) => rgb_luminance(amb).clamp(0.35, 0.65),
+            None if night_hint => 0.18,
+            None => 0.50,
+        }
     };
 
     // 4. Live rain/snow precipitation from LS3DF scene weather words.
@@ -865,8 +884,9 @@ pub fn apply_session_visual_environment_with_draw_distance(
         ];
     }
     let night = is_night_mission(mission_name);
+    let showroom = is_showroom_mission(mission_name);
     renderer.set_shadow_map(lhr_render::ShadowMapConfig {
-        enabled: !night,
+        enabled: !night && !showroom,
         resolution: 1024,
         half_extent: 65.0,
         bias: 0.0018,
@@ -1346,8 +1366,31 @@ mod tests {
             "mise02-mesto",
             "mise06-autodrom",
             "mise20-galery",
+            "autosalon",
         ] {
             assert!(!is_night_mission(day), "expected daytime mission: {day}");
         }
+    }
+
+    #[test]
+    fn autosalon_uses_bright_indoor_showroom_lighting_preset() {
+        assert!(is_showroom_mission("autosalon"));
+        assert!(is_showroom_mission("AUTOSALON"));
+        assert!(!is_showroom_mission("freeride"));
+
+        // Even if the indoor scene has dim ambient and no directional light,
+        // the showroom preset keeps vehicles brightly and warmly lit.
+        let dim_interior = ExtractedSceneAtmosphere {
+            ambient_color: Some([0.08, 0.08, 0.08]),
+            sun_light: None,
+            ..ExtractedSceneAtmosphere::default()
+        };
+        let (env, _, _, _) = build_lab_environment(&dim_interior, "autosalon");
+        assert!(env.validate().is_ok());
+        assert!(env.dynamic_mesh_lighting);
+        assert!((env.ambient - 0.72).abs() < 1e-6);
+        assert!((env.sun_intensity - 0.75).abs() < 1e-6);
+        assert!(env.sun_color[0] >= 0.95 && env.sun_color[1] >= 0.90);
+        assert!(env.sun_elevation_degrees >= 40.0 && env.sun_elevation_degrees <= 60.0);
     }
 }

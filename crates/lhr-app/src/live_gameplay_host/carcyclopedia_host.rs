@@ -274,10 +274,11 @@ impl CarcyclopediaHostState {
     }
 
     /// Compute a smooth finite showroom camera pose strictly inside the
-    /// `autosalon` showroom walls, anchored to `"NGon02"` + `[0.0, 0.85, 0.0]`
+    /// `autosalon` showroom walls, anchored to `"NGon02"` + `[0.0, 0.90, 0.0]`
     /// and derived from `"autosalon2"` / `"autosalon"` camera height & radius,
-    /// with a slight rightward look-at shift so the 3D car centers cleanly in
-    /// the left 62% of the viewport next to the parchment Carcyclopedia plate.
+    /// with a gentle rightward look-at shift so the 3D car sits centered in
+    /// the left 60% of the viewport without left-edge cropping while keeping
+    /// the showroom background and mirror cleanly visible.
     pub(super) fn compute_orbit_camera_pose(
         &self,
         turntable_anchor_pc: Option<[f32; 3]>,
@@ -288,7 +289,7 @@ impl CarcyclopediaHostState {
             .filter(|p| vec3_is_finite(*p))
             .unwrap_or([0.0, 0.0, 0.0]);
         let car_target_pc =
-            glam::Vec3::new(turntable_pc[0], turntable_pc[1] + 0.85, turntable_pc[2]);
+            glam::Vec3::new(turntable_pc[0], turntable_pc[1] + 0.90, turntable_pc[2]);
 
         let zoom = if self.zoom.is_finite() {
             self.zoom.clamp(0.55, 1.85)
@@ -314,30 +315,30 @@ impl CarcyclopediaHostState {
                 0.55
             };
             let radius = if horiz.is_finite() && horiz > 1.0 {
-                horiz.clamp(6.5, 7.6)
+                horiz.clamp(7.0, 7.9)
             } else {
-                7.0
+                7.5
             };
             let rel_y = cam[1] - turntable_pc[1];
             let height = if rel_y.is_finite() && rel_y > 0.5 {
-                rel_y.clamp(2.2, 3.4)
+                rel_y.clamp(1.85, 2.30)
             } else {
-                2.55
+                2.05
             };
             (az, radius, height)
         } else {
-            (0.55_f32, 7.0_f32, 2.55_f32)
+            (0.55_f32, 7.5_f32, 2.05_f32)
         };
 
         let (sin_az, cos_az) = base_azimuth.sin_cos();
-        let horiz_r = (base_radius * zoom).clamp(3.8, 7.8);
-        let eye_rel_y = (base_height * (0.78 + 0.22 * zoom)).clamp(1.8, 3.4);
+        let horiz_r = (base_radius * zoom).clamp(4.2, 8.0);
+        let eye_rel_y = (base_height * (0.85 + 0.15 * zoom)).clamp(1.70, 2.45);
         let mut offset = glam::Vec3::new(sin_az * horiz_r, eye_rel_y, cos_az * horiz_r);
         let dist = offset.length();
         if dist > 8.2 {
             offset *= 8.2 / dist;
-        } else if dist < 3.8 {
-            offset *= 3.8 / dist.max(1e-4);
+        } else if dist < 4.2 {
+            offset *= 4.2 / dist.max(1e-4);
         }
 
         let eye_pc_vec = glam::Vec3::from_array(turntable_pc) + offset;
@@ -349,7 +350,7 @@ impl CarcyclopediaHostState {
             .cross(raw_fwd_pc)
             .try_normalize()
             .unwrap_or(glam::Vec3::X);
-        let right_shift_m = (offset.length() * 0.20).clamp(0.75, 1.55);
+        let right_shift_m = (offset.length() * 0.14).clamp(0.65, 1.25);
         let framed_target_pc = car_target_pc + right_pc * right_shift_m;
         let fwd_pc = (framed_target_pc - eye_pc_vec)
             .try_normalize()
@@ -364,7 +365,7 @@ impl CarcyclopediaHostState {
             eye_pc: eye_pc_vec.to_array(),
             forward_pc: fwd_pc.to_array(),
             up_pc: [0.0, 1.0, 0.0],
-            vertical_fov_radians: 46.0_f32.to_radians(),
+            vertical_fov_radians: 48.0_f32.to_radians(),
             near: 0.1,
             far: 400.0,
         }
