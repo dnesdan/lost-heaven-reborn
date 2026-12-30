@@ -17,22 +17,17 @@
 
 #![forbid(unsafe_code)]
 
-use super::bitmap_font::{fold_hud_char, glyph_5x7};
 use super::telemetry::PoliceAlertKind;
 use crate::mafia_hud_assets::{MafiaBitmapFont, MafiaHudAssets};
+pub use lhr_ui_hud::bitmap_atlas::{
+    fallback_glyph_uv, is_colorkey_pixel, FALLBACK_FONT_ATLAS_HEIGHT, FALLBACK_FONT_ATLAS_WIDTH,
+};
+use lhr_ui_hud::bitmap_atlas::{
+    bake_alpha_texture, bake_colorkey_texture, bake_fallback_font_5x7_atlas,
+    bake_font_alpha_mask_texture, validate_rgba_slice,
+};
 use std::fmt;
 use std::sync::{Arc, Mutex, Weak};
-
-/// Dimensions of the built-in 5x7 ASCII fallback font atlas (`16x6` cells of `8x10` px).
-pub const FALLBACK_FONT_ATLAS_WIDTH: u32 = 128;
-pub const FALLBACK_FONT_ATLAS_HEIGHT: u32 = 64;
-const FALLBACK_CELL_COLS: u32 = 16;
-const FALLBACK_CELL_W: u32 = 8;
-const FALLBACK_CELL_H: u32 = 10;
-const FALLBACK_GLYPH_PAD_X: u32 = 1;
-const FALLBACK_GLYPH_PAD_Y: u32 = 1;
-const FALLBACK_GLYPH_W: u32 = 5;
-const FALLBACK_GLYPH_H: u32 = 7;
 
 struct CachedCutsceneOverlay {
     src_ptr: usize,
@@ -132,14 +127,6 @@ pub struct PositionedGlyphQuad {
     pub size: [f32; 2],
     /// Normalized texture UV rectangle `[u0, v0, u1, v1]`.
     pub uv: [f32; 4],
-}
-
-/// Mafia 1 `ITC_COLORKEY` pixel classifier (matches `mafia_hud_assets::is_colorkey_pixel`):
-/// near-black `(r,g,b <= 8)` or classic magenta `(r >= 245, g <= 10, b >= 245)`.
-#[inline]
-pub fn is_colorkey_pixel(rgba: [u8; 4]) -> bool {
-    let [r, g, b, _] = rgba;
-    (r <= 8 && g <= 8 && b <= 8) || (r >= 245 && g <= 10 && b >= 245)
 }
 
 impl GpuHudAtlasCache {
@@ -339,36 +326,10 @@ impl GpuHudAtlasCache {
 
     /// Return the normalized UV rectangle `[u0, v0, u1, v1]` for `ch` inside
     /// [`Self::fallback_font_5x7`], folding Czech/Latin-1 diacritics via
-    /// [`fold_hud_char`]. Returns `None` for control or unmapped non-ASCII chars.
+    /// [`super::bitmap_font::fold_hud_char`]. Returns `None` for control or unmapped non-ASCII chars.
     pub fn fallback_glyph_uv(ch: char) -> Option<[f32; 4]> {
         fallback_glyph_uv(ch)
     }
-}
-
-/// Return the normalized UV rectangle `[u0, v0, u1, v1]` for `ch` inside the
-/// `128x64` `fallback_font_5x7` atlas (`16x6` cells of `8x10` px, with each
-/// `5x7` glyph placed at `(+1, +1)` inside its cell for clean bilinear padding).
-pub fn fallback_glyph_uv(ch: char) -> Option<[f32; 4]> {
-    let folded = fold_hud_char(ch);
-    let code = folded as u32;
-    if !(32..=127).contains(&code) {
-        return None;
-    }
-    let idx = code - 32;
-    let col = idx % FALLBACK_CELL_COLS;
-    let row = idx / FALLBACK_CELL_COLS;
-    let x0 = col * FALLBACK_CELL_W + FALLBACK_GLYPH_PAD_X;
-    let y0 = row * FALLBACK_CELL_H + FALLBACK_GLYPH_PAD_Y;
-    let x1 = x0 + FALLBACK_GLYPH_W;
-    let y1 = y0 + FALLBACK_GLYPH_H;
-    let inv_w = 1.0 / (FALLBACK_FONT_ATLAS_WIDTH as f32);
-    let inv_h = 1.0 / (FALLBACK_FONT_ATLAS_HEIGHT as f32);
-    Some([
-        x0 as f32 * inv_w,
-        y0 as f32 * inv_h,
-        x1 as f32 * inv_w,
-        y1 as f32 * inv_h,
-    ])
 }
 
 /// Convert a texel rectangle `[sx, sy, sw, sh]` in a `(tex_w, tex_h)` atlas
@@ -715,23 +676,10 @@ pub fn layout_fallback_text_glyphs(
     }
 }
 
-fn validate_rgba_slice(src: &lhr_assets::Texture) -> Option<&[u8]> {
-    if src.width == 0 || src.height == 0 {
-        return None;
-    }
-    let required = (src.width as usize)
-        .checked_mul(src.height as usize)?
-        .checked_mul(4)?;
-    src.rgba.get(..required)
-}
-
 fn convert_cutscene_overlay_texture(
     src: &lhr_assets::Texture,
     force_opaque: bool,
 ) -> Option<Arc<lhr_render::Texture>> {
-    if src.width == 0 || src.height == 0 || src.width > 8192 || src.height > 8192 {
-        return None;
-    }
     let slice = validate_rgba_slice(src)?;
     let mut rgba = slice.to_vec();
     if force_opaque {
@@ -745,139 +693,6 @@ fn convert_cutscene_overlay_texture(
         rgba,
         repeat: [false, false],
     }))
-}
-
-fn bake_alpha_texture(src: &lhr_assets::Texture) -> Option<Arc<lhr_render::Texture>> {
-    let pixels = validate_rgba_slice(src)?;
-    Some(Arc::new(lhr_render::Texture {
-        width: src.width,
-        height: src.height,
-        rgba: pixels.to_vec(),
-        repeat: [false, false],
-    }))
-}
-
-fn bake_font_alpha_mask_texture(src: &lhr_assets::Texture) -> Option<Arc<lhr_render::Texture>> {
-    let pixels = validate_rgba_slice(src)?;
-    let mut rgba = Vec::with_capacity(pixels.len());
-    for px in pixels.as_chunks::<4>().0 {
-        rgba.extend_from_slice(&[255, 255, 255, px[3]]);
-    }
-    Some(Arc::new(lhr_render::Texture {
-        width: src.width,
-        height: src.height,
-        rgba,
-        repeat: [false, false],
-    }))
-}
-
-fn bake_colorkey_texture(src: &lhr_assets::Texture) -> Option<Arc<lhr_render::Texture>> {
-    let pixels = validate_rgba_slice(src)?;
-    let w = src.width;
-    let h = src.height;
-    let pixel_chunks = pixels.as_chunks::<4>().0;
-    let uniform_zero_alpha = pixel_chunks.iter().all(|px| px[3] == 0);
-
-    // Pass 1: resolve colorkey alpha (including `uniform_zero_alpha` 32-bit TGAs).
-    let mut pass1 = Vec::with_capacity(pixels.len());
-    for &p in pixel_chunks {
-        let a = if is_colorkey_pixel(p) {
-            0
-        } else if uniform_zero_alpha {
-            255
-        } else {
-            p[3]
-        };
-        pass1.extend_from_slice(&[p[0], p[1], p[2], a]);
-    }
-
-    // Pass 2: 1-pass transparent-neighbor RGB bleed to eliminate dark/magenta
-    // halos around colorkey edges under GPU bilinear filtering.
-    let mut out = pass1.clone();
-    for y in 0..h {
-        let y0 = y.saturating_sub(1);
-        let y1 = (y + 1).min(h - 1);
-        for x in 0..w {
-            let idx = ((y * w + x) as usize) * 4;
-            if pass1[idx + 3] != 0 {
-                continue;
-            }
-            let x0 = x.saturating_sub(1);
-            let x1 = (x + 1).min(w - 1);
-            let mut sum_r = 0u64;
-            let mut sum_g = 0u64;
-            let mut sum_b = 0u64;
-            let mut sum_w = 0u64;
-            for ny in y0..=y1 {
-                for nx in x0..=x1 {
-                    if nx == x && ny == y {
-                        continue;
-                    }
-                    let n_idx = ((ny * w + nx) as usize) * 4;
-                    let na = u64::from(pass1[n_idx + 3]);
-                    if na > 0 {
-                        sum_r += u64::from(pass1[n_idx]) * na;
-                        sum_g += u64::from(pass1[n_idx + 1]) * na;
-                        sum_b += u64::from(pass1[n_idx + 2]) * na;
-                        sum_w += na;
-                    }
-                }
-            }
-            if let Some(nz_w) = std::num::NonZeroU64::new(sum_w) {
-                let half = sum_w / 2;
-                out[idx] = ((sum_r + half) / nz_w).min(255) as u8;
-                out[idx + 1] = ((sum_g + half) / nz_w).min(255) as u8;
-                out[idx + 2] = ((sum_b + half) / nz_w).min(255) as u8;
-            }
-        }
-    }
-
-    Some(Arc::new(lhr_render::Texture {
-        width: w,
-        height: h,
-        rgba: out,
-        repeat: [false, false],
-    }))
-}
-
-fn bake_fallback_font_5x7_atlas() -> lhr_render::Texture {
-    let w = FALLBACK_FONT_ATLAS_WIDTH;
-    let h = FALLBACK_FONT_ATLAS_HEIGHT;
-    let mut rgba = vec![0u8; (w * h * 4) as usize];
-    // Pre-fill RGB with white (255, 255, 255, 0) so bilinear filtering near
-    // glyph edges never blends toward black.
-    for px in rgba.as_chunks_mut::<4>().0 {
-        px[0] = 255;
-        px[1] = 255;
-        px[2] = 255;
-        px[3] = 0;
-    }
-
-    for code in 32u8..=127u8 {
-        let idx = u32::from(code - 32);
-        let col = idx % FALLBACK_CELL_COLS;
-        let row = idx / FALLBACK_CELL_COLS;
-        let cell_x = col * FALLBACK_CELL_W + FALLBACK_GLYPH_PAD_X;
-        let cell_y = row * FALLBACK_CELL_H + FALLBACK_GLYPH_PAD_Y;
-        let bitmap = glyph_5x7(char::from(code));
-        for (ry, &row_bits) in bitmap.iter().enumerate() {
-            for cx in 0..FALLBACK_GLYPH_W {
-                if (row_bits & (1 << (4 - cx))) != 0 {
-                    let px_x = cell_x + cx;
-                    let px_y = cell_y + ry as u32;
-                    let offset = ((px_y * w + px_x) as usize) * 4;
-                    rgba[offset + 3] = 255;
-                }
-            }
-        }
-    }
-
-    lhr_render::Texture {
-        width: w,
-        height: h,
-        rgba,
-        repeat: [false, false],
-    }
 }
 
 #[cfg(test)]

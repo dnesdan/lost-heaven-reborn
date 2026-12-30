@@ -15,9 +15,9 @@ jízda*, the Autodrom racing championship, or *Autoencyklopedie*.
 - **Story campaign.** Retail `scene2.bin` scripts drive objectives, detectors,
   cutscene recordings (`.rep`), failure states, and mission transitions across
   all 20 story chapters (70 retail `A1.dta` scenes), with mid-mission save/load
-  and autosaves. End-to-end automated campaign verification currently covers
-  Chapters 1, 2, 3, 6, 8, and 20 plus all 5 Freeride variants; Chapters 4–5, 7,
-  and 9–19 are not yet verified end-to-end.
+  and autosaves. Automated interactive playthrough tests cover Chapters 1, 2, 3,
+  6, 8, and 20; all remaining 14 chapters plus `TUTORIAL`, `EXTREME`, and all 5
+  Freeride variants pass 30-tick live retail E2E boot and zero-leak checks.
 - **City, driving, and combat.** Drive across Lost Heaven with 6-DOF vehicle
   handling, optional manual transmission, fuel consumption, crash deformation,
   2-stage cracked glass, dynamic trams and drawbridges, ambient traffic and
@@ -33,10 +33,11 @@ jízda*, the Autodrom racing championship, or *Autoencyklopedie*.
   All 37 retail `.ogg` music tracks and PCM WAV effects decode natively in pure
   Rust; compressed `.bik` and Indeo `.avi` FMVs require optional `ffmpeg` on
   `PATH`.
-- **Known limits.** Gamepad/steering-wheel hardware and force feedback
-  (`IJoy.dll`), standalone `Setup.exe` UI, and binary `Game.exe` savegame
-  compatibility are not implemented. See [Coverage](COVERAGE.md) for the full
-  breakdown of live paths vs. remaining gaps.
+- **Known limits.** Linux/macOS gamepad and DirectInput steering-wheel hardware
+  (`IJoy.dll`; Windows XInput gamepad + rumble is live), standalone `Setup.exe`
+  UI, and binary `Game.exe` savegame compatibility are not implemented. See
+  [Coverage](COVERAGE.md) for the full breakdown of live paths vs. remaining
+  gaps.
 
 ## How to read the evidence
 

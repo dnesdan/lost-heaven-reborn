@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::identity_op))]
 
+pub mod bitmap_atlas;
 pub mod game_options;
 pub mod load_save_types;
 pub mod load_save_ui;

@@ -31,7 +31,8 @@ and [campaign_tests.rs](crates/lhr-app/src/live_gameplay_host/campaign_tests.rs)
 | Chapter 6 | Reach Fairplay, win after saving/reloading, lose, retry, return the Phaeton, and continue to Chapter 7; lockpick detection | City and race checks are separate; automated driver sends steering/pedals to the 5-lap race |
 | Chapter 8 | Carry health and inventory through hotel and church, heal, fight reinforcements, return, and trigger next interlude; bomb failure | Interior encounters use checkpoint setups; door motion and collision precede entry |
 | Chapter 20 | Leave apartment, visit gunsmith, enter gallery, fight guards, recover ammo, trigger both final encounters, and finish credits | Entrance uses gameplay inputs; later test positions at detectors/firing spots, skips middle recordings, and plays the ending in full |
-| Freeride (5/5 variants) | Boot and exercise all 5 Freeride map variants on retail data with traffic, city services, and clean teardown | Automated E2E harness (`e2e_smoke_harness`); does not replace manual long-session play |
+| Ch. 4–5, 7, 9–19 + `TUTORIAL` + `EXTREME` | All 16 remaining retail scenes boot via `start_new_game_mission_presented`, run 30 live gameplay ticks with 0 fatal errors, and tear down cleanly (`zero_leaks=true`) | 30-tick live boot & teardown harness (`retail_all_chapters_m63.rs`); full multi-minute objective playthroughs remain to be added |
+| Freeride (5/5 variants) | `freeride`, `freeridenoc`, `freekrajina`, `freekrajinanoc`, `freeitaly` spawn Tommy + `TomyhoAuto` via `FreerideSetup`/`FreerideSetupAfter`, survive 30 ticks (`!game_over`), and tear down cleanly (`zero_leaks=true`) | Interactive Czech `GM_FreeRide` setup modal wired in main menu; does not replace manual long-session play |
 
 **Scene count reconciliation:** Retail `A1.dta` contains **70 scenes** (63
 story scenes across 20 chapters + 4 intermezzos + `fmv konec` + `TUTORIAL` +
@@ -39,10 +40,11 @@ story scenes across 20 chapters + 4 intermezzos + `fmv konec` + `TUTORIAL` +
 script compilation (3,606 scripts, 95,612 instructions, 0 unsupported opcodes),
 actor instantiation, 5-tick boot, and zero-leak teardown in
 [retail_all_chapters_m63.rs](crates/lhr-engine/tests/retail_all_chapters_m63.rs).
-End-to-end interactive playthrough tests currently cover **6/20 story chapters
-and 5/5 Freeride variants**; the remaining **14/20 story chapters are untested
-end-to-end**, and `Game.exe` has not been run as a side-by-side oracle for
-these routes.
+End-to-end interactive playthrough tests cover **6/20 story chapters** (Ch. 1, 2,
+3, 6, 8, 20), while all **remaining 14/20 story chapters + `TUTORIAL` + `EXTREME`
+(16/16 scenes) and all 5/5 Freeride variants** pass 30-tick live gameplay +
+zero-leak retail E2E tests; `Game.exe` has not been run as a side-by-side oracle
+for these routes.
 
 Notes on retail data edge cases observed during checks:
 - In Chapter 1, the tested installation lacks scene/diff programs for four
@@ -60,7 +62,7 @@ Notes on retail data edge cases observed during checks:
 | Movement and combat | Static/dynamic collision, waypoint navigation, 15-weapon arsenal with Mosin-Nagant scope, vertical aiming, cover-using tactical AI, melee block/heavy strikes, drowning, ledge vaulting, panic/fleeing, 100% retail `MISE01`–`MISE20` opcodes | End-to-end playthrough verification for Chapters 4–5, 7, and 9–19; rigid-body contact parity; item physics |
 | Vehicles and police | 4-wheel raycast suspension, drivetrain/clutch/gearbox/Ackermann steering, crash deformation, 6-DOF drift/slopes/rollover, fuel stall, cracked glass, tram/drawbridge collisions, manual transmission, Autodrom racing, 3-tier police with spike strips, Freeride services | Traffic lane changes, multi-unit officer coordination, side-by-side original tire/suspension curve comparison |
 | Graphics and UI | `wgpu` renderer (Vulkan/DX12/Metal), dynamic lights, sun shadows, planar water and mirror reflections, headlight projectors, environment maps, fog, decals, roof-occluded rain, lensflares, Czech menus/HUD, Options/Controls, Profiles | Multi-light/cascaded shadow parity, pixel-level comparison with the original renderer, standalone `Setup.exe` UI not wired |
-| Input, audio, and video | Keyboard and mouse with interactive rebinding, native Wayland/X11, pure-Rust `.ogg` music, WAV streaming, uncompressed AVI, spatial 3D voice-overs with lip-sync, vehicle/world SFX, surface footsteps, Doppler/reverb, 14-track city radio | No `IJoy.dll` gamepad or steering-wheel support; compressed `.bik`/Indeo `.avi` FMVs require external `ffmpeg` on `PATH`; macOS/Linux interactive audio/input verification |
+| Input, audio, and video | Keyboard and mouse with interactive rebinding, Windows XInput gamepad + rumble force feedback, native Wayland/X11, pure-Rust `.ogg` music, WAV streaming, uncompressed AVI, DTA-backed FMV video resolution, spatial 3D voice-overs with lip-sync, vehicle/world SFX, surface footsteps, Doppler/reverb, 14-track city radio | Linux/macOS gamepad support and DirectInput steering-wheel FFB (`IJoy.dll`); compressed `.bik`/Indeo `.avi` FMVs require external `ffmpeg` on `PATH`; macOS/Linux interactive audio/input verification |
 | Saves and parity | Multi-slot + autosave browser (slots 0–5), cross-mission reload, mid-mission VM/world state, vehicle damage/garage/arsenal persistence, Options/Controls persistence, Profile CRUD, standalone contract ports in `lhr-decomp-parity` | Binary `Game.exe` savegames are not compatible; `lhr-decomp-parity` standalone contracts still need full live-host wiring where host substitutes remain |
 
 Automated synthetic suites ([e2e_smoke_harness.rs](crates/lhr-engine/tests/e2e_smoke_harness.rs),

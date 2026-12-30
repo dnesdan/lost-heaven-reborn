@@ -14,10 +14,10 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::fs;
-use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom};
+use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -467,6 +467,188 @@ fn candidate_video_dirs(root: &Path) -> Vec<PathBuf> {
         }
     }
     dirs
+}
+
+static EXTRACTED_VIDEO_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug)]
+enum ResolvedVideoSource {
+    Loose(PathBuf),
+    ExtractedTemp(PathBuf),
+}
+
+/// Resolved video file ready for playback.
+///
+/// Holds either a loose file path on disk (zero temp-file overhead) or a
+/// temporary file extracted from a Mafia `A*.dta` archive that is automatically
+/// removed when this handle is dropped.
+#[derive(Debug)]
+pub struct ResolvedVideoFile {
+    source: ResolvedVideoSource,
+}
+
+impl ResolvedVideoFile {
+    /// Wraps a loose video file path on disk.
+    #[must_use]
+    pub fn loose(path: PathBuf) -> Self {
+        Self {
+            source: ResolvedVideoSource::Loose(path),
+        }
+    }
+
+    /// Wraps a temporary video file extracted from a DTA archive.
+    /// The temporary file is removed automatically when this handle is dropped.
+    #[must_use]
+    pub fn extracted(temp_path: PathBuf) -> Self {
+        Self {
+            source: ResolvedVideoSource::ExtractedTemp(temp_path),
+        }
+    }
+
+    /// Returns the path to the resolved video file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        match &self.source {
+            ResolvedVideoSource::Loose(path) | ResolvedVideoSource::ExtractedTemp(path) => {
+                path.as_path()
+            }
+        }
+    }
+
+    /// Returns `true` when this video was extracted from a DTA archive into a
+    /// temporary file, or `false` when it references a loose file on disk.
+    #[must_use]
+    pub fn is_extracted_from_dta(&self) -> bool {
+        matches!(self.source, ResolvedVideoSource::ExtractedTemp(_))
+    }
+}
+
+impl AsRef<Path> for ResolvedVideoFile {
+    fn as_ref(&self) -> &Path {
+        self.path()
+    }
+}
+
+impl Drop for ResolvedVideoFile {
+    fn drop(&mut self) {
+        if let ResolvedVideoSource::ExtractedTemp(ref path) = self.source {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn write_extracted_video_temp_file(bytes: &[u8], ext: &str) -> Option<PathBuf> {
+    let sanitized_ext: String = ext
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let suffix = if sanitized_ext.is_empty() {
+        "bin"
+    } else {
+        sanitized_ext.as_str()
+    };
+    let temp_dir = std::env::temp_dir();
+    let pid = std::process::id();
+
+    for _ in 0..64 {
+        let seq = EXTRACTED_VIDEO_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp_path = temp_dir.join(format!("lhr-fmv-{pid}-{seq}.{suffix}"));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&temp_path) {
+            Ok(mut file) => {
+                if file.write_all(bytes).is_err() {
+                    drop(file);
+                    let _ = fs::remove_file(&temp_path);
+                    return None;
+                }
+                return Some(temp_path);
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Resolves a video from loose files under `root` first, falling back to
+/// Mafia `A*.dta` archives via `installation`.
+///
+/// - Rejects empty names, null bytes, and path traversal (`..`).
+/// - First calls [`resolve_video_path`] — if a loose file exists on disk,
+///   returns [`ResolvedVideoFile::loose`] immediately with zero temp-file
+///   overhead.
+/// - Otherwise probes `installation.read_optional(&candidate)` across standard
+///   Mafia video paths (`videos/<stem>.avi`, `videos/<stem>.bik`,
+///   `videos/<stem>.mp4`, `movies/<stem>.avi`, `movies/<stem>.bik`,
+///   `movies/<stem>.mp4`, `<stem>.avi`, `<stem>.bik`, `<stem>.mp4` — or
+///   `<name>` directly if it already has an extension).
+/// - If found in a DTA archive, writes the bytes to a unique private temporary
+///   file preserving the original extension and returns
+///   [`ResolvedVideoFile::extracted`], which deletes the temp file on [`Drop`].
+#[must_use]
+pub fn resolve_video_from_installation(
+    installation: &lhr_assets::Installation,
+    root: &Path,
+    name: &str,
+) -> Option<ResolvedVideoFile> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || contains_path_traversal(trimmed) {
+        return None;
+    }
+
+    if let Some(loose) = resolve_video_path(root, trimmed) {
+        return Some(ResolvedVideoFile::loose(loose));
+    }
+
+    let name_path = Path::new(trimmed);
+    if has_root_or_prefix(name_path) {
+        return None;
+    }
+
+    let normalized = trimmed.replace('\\', "/");
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    if let Some(ext_os) = Path::new(&normalized).extension() {
+        let ext = ext_os.to_str().unwrap_or("bin").to_string();
+        if normalized.contains('/') {
+            candidates.push((normalized, ext));
+        } else {
+            candidates.push((format!("videos/{normalized}"), ext.clone()));
+            candidates.push((format!("movies/{normalized}"), ext.clone()));
+            candidates.push((normalized, ext));
+        }
+    } else {
+        let stem = normalized.strip_suffix('.').unwrap_or(&normalized);
+        if stem.is_empty() {
+            return None;
+        }
+        if stem.contains('/') {
+            for ext in ["avi", "bik", "mp4"] {
+                candidates.push((format!("{stem}.{ext}"), ext.to_string()));
+            }
+        } else {
+            for prefix in ["videos/", "movies/", ""] {
+                for ext in ["avi", "bik", "mp4"] {
+                    candidates.push((format!("{prefix}{stem}.{ext}"), ext.to_string()));
+                }
+            }
+        }
+    }
+
+    for (candidate, ext) in candidates {
+        if let Ok(Some(bytes)) = installation.read_optional(&candidate) {
+            let temp_path = write_extracted_video_temp_file(&bytes, &ext)?;
+            return Some(ResolvedVideoFile::extracted(temp_path));
+        }
+    }
+
+    None
 }
 
 /// Decoded in-memory video frames in tightly packed RGBA8 format (`width * height * 4` bytes each)
@@ -4985,5 +5167,140 @@ mod tests {
             .expect("bounded read of infinite stream should succeed")
             .expect_err("infinite stream must trigger bounded-size error");
         assert_eq!(exceeded, 129);
+    }
+
+    fn build_synthetic_a1_dta(entry_name: &[u8], content: &[u8]) -> Vec<u8> {
+        let k1: u32 = 0x3d98_766c;
+        let k2: u32 = 0xde70_09cd;
+        let mut key = [0_u8; 8];
+        key[..4].copy_from_slice(&k2.to_le_bytes());
+        key[4..].copy_from_slice(&k1.to_le_bytes());
+        let xor_key = |buf: &mut [u8]| {
+            for (i, byte) in buf.iter_mut().enumerate() {
+                *byte ^= key[i % 8];
+            }
+        };
+
+        let mut name = entry_name.to_vec();
+        if !name.ends_with(&[0]) {
+            name.push(0);
+        }
+        let data_offset = 20 + 32 + name.len();
+        let payload_length = content.len() + 1;
+        let mut bytes = vec![0_u8; 20];
+        bytes[..4].copy_from_slice(b"ISD0");
+
+        let mut record = vec![0_u8; 32];
+        for (offset, word) in [
+            (0, (32 + name.len() + 4 + payload_length) as u32),
+            (4, 32),
+            (16, content.len() as u32),
+            (20, 1),
+        ] {
+            record[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        record[24..26].copy_from_slice(&(name.len() as u16 | 0x8000).to_le_bytes());
+        xor_key(&mut record);
+        bytes.extend(record);
+
+        let mut encoded_name = name.clone();
+        xor_key(&mut encoded_name);
+        bytes.extend(encoded_name);
+
+        bytes.extend((payload_length as u32).to_le_bytes());
+        let mut payload = vec![0_u8];
+        payload.extend_from_slice(content);
+        xor_key(&mut payload);
+        bytes.extend(payload);
+
+        let table_offset = bytes.len();
+        let mut row = vec![0_u8; 28];
+        let upper = name[..name.len() - 1].to_ascii_uppercase();
+        let hash =
+            ((upper.len() as u32) << 16) | upper.iter().map(|&v| u32::from(v)).sum::<u32>();
+        row[..4].copy_from_slice(&hash.to_le_bytes());
+        row[4..8].copy_from_slice(&20_u32.to_le_bytes());
+        row[8..12].copy_from_slice(&(data_offset as u32).to_le_bytes());
+        let suffix = &upper[upper.len().saturating_sub(16)..];
+        row[12..12 + suffix.len()].copy_from_slice(suffix);
+        xor_key(&mut row);
+        bytes.extend(row);
+
+        let mut header = Vec::new();
+        for word in [1_u32, table_offset as u32, 28, 0] {
+            header.extend(word.to_le_bytes());
+        }
+        xor_key(&mut header);
+        bytes[4..20].copy_from_slice(&header);
+        bytes
+    }
+
+    #[test]
+    fn resolved_video_file_cleans_up_extracted_temp_and_prefers_loose_files() {
+        let root = unique_temp_dir("resolved_video_dta");
+        let videos_dir = root.join("videos");
+        fs::create_dir_all(&videos_dir).expect("create videos dir");
+
+        // 1. Loose file on disk is preferred directly without creating a temp file or deleting on Drop.
+        let loose_path = videos_dir.join("logo1.avi");
+        fs::write(&loose_path, b"LOOSE_AVI").expect("write loose logo1.avi");
+
+        // 2. DTA-only video lives inside A1.dta (no loose file on disk).
+        let dta_payload = b"BIKi_SYNTHETIC_DTA_VIDEO_PAYLOAD";
+        let dta_bytes = build_synthetic_a1_dta(b"videos\\intro.bik", dta_payload);
+        fs::write(root.join("A1.dta"), &dta_bytes).expect("write synthetic A1.dta");
+
+        let installation = lhr_assets::Installation::open(&root).expect("open installation");
+
+        // Traversal / empty / NUL names are rejected.
+        assert!(resolve_video_from_installation(&installation, &root, "").is_none());
+        assert!(resolve_video_from_installation(&installation, &root, "   ").is_none());
+        assert!(resolve_video_from_installation(&installation, &root, "../intro").is_none());
+        assert!(resolve_video_from_installation(&installation, &root, "intro\0.bik").is_none());
+
+        // Loose file resolves directly with is_extracted_from_dta() == false and survives Drop.
+        {
+            let resolved_loose = resolve_video_from_installation(&installation, &root, "logo1")
+                .expect("resolve loose logo1");
+            assert!(!resolved_loose.is_extracted_from_dta());
+            assert_eq!(resolved_loose.path(), loose_path.as_path());
+        }
+        assert!(
+            loose_path.is_file(),
+            "loose video file must not be deleted on ResolvedVideoFile::drop"
+        );
+
+        // DTA-only video extracts to a unique temp file preserving .bik extension and cleans up on Drop.
+        let extracted_path = {
+            let resolved_dta = resolve_video_from_installation(&installation, &root, "intro")
+                .expect("resolve DTA-backed intro");
+            assert!(resolved_dta.is_extracted_from_dta());
+            let path = resolved_dta.path().to_path_buf();
+            assert_eq!(path.extension().and_then(|e| e.to_str()), Some("bik"));
+            assert!(path.is_file(), "extracted temp file must exist while handle is alive");
+            assert_eq!(
+                fs::read(&path).expect("read extracted temp file"),
+                dta_payload
+            );
+            path
+        };
+        assert!(
+            !extracted_path.exists(),
+            "extracted temp file must be removed automatically on ResolvedVideoFile::drop"
+        );
+
+        // Direct explicit-extension DTA lookup also works and cleans up on Drop.
+        let explicit_path = {
+            let resolved_explicit =
+                resolve_video_from_installation(&installation, &root, "intro.bik")
+                    .expect("resolve explicit DTA-backed intro.bik");
+            assert!(resolved_explicit.is_extracted_from_dta());
+            let path = resolved_explicit.path().to_path_buf();
+            assert!(path.is_file());
+            path
+        };
+        assert!(!explicit_path.exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -76,6 +76,24 @@ pub(crate) fn resolve_mission_fmv_video(root: &Path, mission: &str) -> Option<(S
     None
 }
 
+/// Resolves the first matching video file for an FMV mission scene from loose
+/// files under `root` or DTA archives in `installation`.
+#[allow(dead_code)]
+pub(crate) fn resolve_mission_fmv_video_from_installation(
+    installation: &lhr_assets::Installation,
+    root: &Path,
+    mission: &str,
+) -> Option<(String, lhr_engine::video_player::ResolvedVideoFile)> {
+    for candidate in fmv_video_candidates_for_mission(mission) {
+        if let Some(resolved) =
+            lhr_engine::video_player::resolve_video_from_installation(installation, root, &candidate)
+        {
+            return Some((candidate, resolved));
+        }
+    }
+    None
+}
+
 /// Fills `canvas` with opaque black (`[0, 0, 0, 255]`) at `dst_w x dst_h`,
 /// resizing in-place without reallocating when capacity is already sufficient.
 pub(crate) fn clear_fmv_canvas_opaque_black(canvas: &mut Vec<u8>, dst_w: u32, dst_h: u32) {
@@ -276,6 +294,10 @@ impl<P> From<Option<P>> for FmvOpenOutcome<P> {
 /// [`LiveGameplaySessionController`] and `MainShellApp`.
 pub(crate) struct InWindowFmvStateMachine<P> {
     active: Option<(String, P)>,
+    /// Optional resolved video file handle kept alive for the duration of the
+    /// active FMV (declared after `active` so the player drops and closes file
+    /// handles before any extracted DTA temporary file is removed).
+    active_video_file: Option<lhr_engine::video_player::ResolvedVideoFile>,
     queue: std::collections::VecDeque<QueuedFmvEntry>,
     logged_missing_ffmpeg_hint: bool,
     pending_status_toast: Option<String>,
@@ -291,10 +313,31 @@ impl<P> InWindowFmvStateMachine<P> {
     pub(crate) fn new() -> Self {
         Self {
             active: None,
+            active_video_file: None,
             queue: std::collections::VecDeque::new(),
             logged_missing_ffmpeg_hint: false,
             pending_status_toast: None,
         }
+    }
+
+    /// Associates a [`lhr_engine::video_player::ResolvedVideoFile`] with the
+    /// currently playing FMV so extracted DTA temporary files stay alive while
+    /// playback runs and are cleaned up automatically on skip, finish,
+    /// shutdown, or drop.
+    #[allow(dead_code)]
+    pub(crate) fn set_active_video_file(
+        &mut self,
+        file: Option<lhr_engine::video_player::ResolvedVideoFile>,
+    ) {
+        self.active_video_file = file;
+    }
+
+    /// Returns the resolved video file handle attached to the active FMV, if any.
+    #[allow(dead_code)]
+    pub(crate) fn active_video_file(
+        &self,
+    ) -> Option<&lhr_engine::video_player::ResolvedVideoFile> {
+        self.active_video_file.as_ref()
     }
 
     pub(crate) fn phase(&self) -> InWindowFmvPhase {
@@ -385,6 +428,7 @@ impl<P> InWindowFmvStateMachine<P> {
             if let Some((_, mut player)) = self.active.take() {
                 on_skip(&mut player);
             }
+            self.active_video_file = None;
             self.queue.clear();
         }
         true
@@ -400,6 +444,7 @@ impl<P> InWindowFmvStateMachine<P> {
         if let Some((_, mut player)) = self.active.take() {
             on_finish(&mut player);
         }
+        self.active_video_file = None;
         self.start_next_available(open)
     }
 
@@ -408,6 +453,7 @@ impl<P> InWindowFmvStateMachine<P> {
         if let Some((_, mut player)) = self.active.take() {
             on_stop(&mut player);
         }
+        self.active_video_file = None;
         self.queue.clear();
     }
 }
@@ -456,6 +502,9 @@ pub(crate) fn fmv_frame_interval(fps: f32) -> Duration {
 /// window's `RenderDevice` without disturbing the 3D scene renderer.
 pub(crate) struct InWindowFmvPlayer {
     playback: lhr_engine::video_player::InteractiveVideoPlayback,
+    /// Keeps any DTA-extracted temporary video file alive for the lifetime of
+    /// `playback`; declared after `playback` so decoder handles close first.
+    _resolved_file: Option<lhr_engine::video_player::ResolvedVideoFile>,
     rect: lhr_engine::video_player::VideoRect,
     renderer: Renderer,
     canvas_rgba: Vec<u8>,
@@ -476,11 +525,45 @@ impl InWindowFmvPlayer {
         format: wgpu::TextureFormat,
         linear: bool,
     ) -> FmvOpenOutcome<Self> {
-        let Some(resolved) = lhr_engine::video_player::resolve_video_path(root, &entry.name) else {
+        Self::try_open_typed_with_installation(None, root, entry, gpu, format, linear)
+    }
+
+    /// Resolves `entry.name` from loose files under `root` or (when
+    /// `installation` is provided) Mafia `A*.dta` archives, keeping any
+    /// extracted temporary file alive until the player closes or drops.
+    #[allow(dead_code)]
+    pub(crate) fn try_open_typed_with_installation(
+        installation: Option<&lhr_assets::Installation>,
+        root: &Path,
+        entry: &QueuedFmvEntry,
+        gpu: lhr_render::RenderDevice,
+        format: wgpu::TextureFormat,
+        linear: bool,
+    ) -> FmvOpenOutcome<Self> {
+        let resolved = match installation {
+            Some(inst) => lhr_engine::video_player::resolve_video_from_installation(
+                inst,
+                root,
+                &entry.name,
+            ),
+            None => lhr_engine::video_player::resolve_video_path(root, &entry.name)
+                .map(lhr_engine::video_player::ResolvedVideoFile::loose),
+        };
+        let Some(resolved) = resolved else {
             return FmvOpenOutcome::Skipped;
         };
+        Self::open_resolved_typed(resolved, entry, gpu, format, linear)
+    }
+
+    fn open_resolved_typed(
+        resolved: lhr_engine::video_player::ResolvedVideoFile,
+        entry: &QueuedFmvEntry,
+        gpu: lhr_render::RenderDevice,
+        format: wgpu::TextureFormat,
+        linear: bool,
+    ) -> FmvOpenOutcome<Self> {
         let mut playback =
-            match lhr_engine::video_player::InteractiveVideoPlayback::open_typed(&resolved) {
+            match lhr_engine::video_player::InteractiveVideoPlayback::open_typed(resolved.path()) {
                 Ok(playback) => playback,
                 Err(error) => {
                     let tls_hint = lhr_engine::video_player::take_last_missing_external_tool_hint();
@@ -534,15 +617,17 @@ impl InWindowFmvPlayer {
             }
         };
         println!(
-            "Playing in-window FMV: {} ({}x{} @{:.2}fps streaming={})",
-            resolved.display(),
+            "Playing in-window FMV: {} ({}x{} @{:.2}fps streaming={} dta={})",
+            resolved.path().display(),
             src_w,
             src_h,
             playback.fps(),
-            playback.is_streaming()
+            playback.is_streaming(),
+            resolved.is_extracted_from_dta()
         );
         FmvOpenOutcome::Opened(Self {
             playback,
+            _resolved_file: Some(resolved),
             rect,
             renderer,
             canvas_rgba,

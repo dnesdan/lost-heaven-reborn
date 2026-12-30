@@ -14,6 +14,7 @@ mod engine_lab;
 #[path = "engine_lab_disabled.rs"]
 mod engine_lab;
 mod freeride_window;
+mod host_gamepad;
 mod host_local_time;
 #[cfg(test)]
 #[path = "main_shell/inline_tests.rs"]

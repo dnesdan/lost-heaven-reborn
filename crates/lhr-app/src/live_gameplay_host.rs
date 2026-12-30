@@ -2199,6 +2199,7 @@ pub struct LiveGameplaySessionController {
     audio_output: Option<DeviceAudioOutput>,
     sequence: SceneSnapshotSequence,
     input: InteractiveInputTracker,
+    gamepad: crate::host_gamepad::HostGamepad,
     summary: TickSummary,
     has_ticked: bool,
     last_redraw: Option<Instant>,
@@ -2560,6 +2561,7 @@ impl LiveGameplaySessionController {
             audio_output,
             sequence: bundle.sequence,
             input: InteractiveInputTracker::default(),
+            gamepad: crate::host_gamepad::HostGamepad::new(),
             summary,
             has_ticked: false,
             last_redraw: Some(now),
@@ -3243,6 +3245,7 @@ impl LiveGameplaySessionController {
     /// Clear held movement/vehicle keys when the host window loses focus.
     pub fn on_focus_lost(&mut self) {
         self.input.on_focus_lost();
+        self.gamepad.stop_rumble();
     }
 
     /// Update the gameplay presentation viewport after a window resize.
@@ -3336,6 +3339,7 @@ impl LiveGameplaySessionController {
         }
         self.sync_display_options(window, swapchain)?;
         if self.fmv.is_active() {
+            self.gamepad.stop_rumble();
             self.step_and_present_active_fmv(window, swapchain)?;
             let interval = self.fmv.active().map_or(
                 Duration::from_millis(u64::from(FIXED_TICK_MS)),
@@ -3361,6 +3365,7 @@ impl LiveGameplaySessionController {
             || self.gameplay_stopped()
         {
             // A modal return or a scene change must not release a burst of old ticks.
+            self.gamepad.stop_rumble();
             self.last_redraw = Some(now);
             self.accumulated_ms = 0;
         } else {
@@ -3432,11 +3437,30 @@ impl LiveGameplaySessionController {
                             .combat
                             .set_toast(format!("RÁDIO: {track_title}"), 2600);
                     }
-                    let input = self.input.take_tick_input_with_options(&self.options);
+                    let mut input = self.input.take_tick_input_with_options(&self.options);
+                    let in_car_now = self.session.gameplay_tick_state().in_car.is_some();
+                    let gamepad_outcome = self.gamepad.poll_and_merge(&mut input, in_car_now);
+                    if gamepad_outcome.pause_pressed {
+                        self.pause_menu_open = true;
+                        self.full_map_open = false;
+                        self.input.on_focus_lost();
+                        self.gamepad.stop_rumble();
+                        break;
+                    }
+                    let prev_shots_fired = self.summary.shots_fired;
                     let report = self
                         .session
                         .tick_gameplay(FIXED_TICK_MS, &input)
                         .map_err(|error| format!("tick_gameplay failed: {error}"))?;
+                    if report.shots_fired > prev_shots_fired {
+                        self.gamepad.trigger_rumble(0.35, 0.75, 90);
+                    }
+                    let crash_intensity = self.session.gameplay_tick_state().crash_audio_intensity;
+                    if crash_intensity > 0.0 {
+                        let rumble = crash_intensity.clamp(0.2, 1.0);
+                        self.gamepad.trigger_rumble(rumble, rumble * 0.7, 180);
+                    }
+                    self.gamepad.step_rumble(report.dt_ms);
                     self.audio.on_gameplay_tick(
                         &mut self.session,
                         &self.summary,
@@ -3485,6 +3509,7 @@ impl LiveGameplaySessionController {
         }
 
         if self.fmv.is_active() {
+            self.gamepad.stop_rumble();
             self.step_and_present_active_fmv(window, swapchain)?;
             let interval = self.fmv.active().map_or(
                 Duration::from_millis(u64::from(FIXED_TICK_MS)),
@@ -3863,6 +3888,7 @@ impl LiveGameplaySessionController {
     /// Wait for GPU work to finish, drain live CPAL audio, release the host
     /// audio bridge, and run terminal disposal verifying zero leaks.
     pub fn shutdown(mut self) -> Result<LiveGameplayShutdownReport, String> {
+        self.gamepad.stop_rumble();
         self.fmv.shutdown(InWindowFmvPlayer::stop);
         self.renderer.device.poll(wgpu::Maintain::Wait);
         self.gpu_sync.clear_resident_pool(&mut self.renderer);
