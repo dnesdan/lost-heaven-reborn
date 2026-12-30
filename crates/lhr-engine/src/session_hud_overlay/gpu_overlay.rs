@@ -1446,7 +1446,6 @@ fn active_font_for_kind<'a>(
 /// Uses `layout_mafia_font_glyphs` + the baked retail font atlas (full Czech
 /// CP1250 + combining accents) when loaded, falling back cleanly to
 /// `layout_fallback_text_glyphs` + `atlas.fallback_font_5x7` (`HudFilterMode::Nearest`).
-#[allow(clippy::too_many_arguments)]
 fn emit_gpu_text(
     batch: &mut HudSpriteBatch,
     x: f32,
@@ -1661,7 +1660,6 @@ fn gpu_fill_circle_clipped(
 }
 
 /// Emit a closed circular ring quad strip (`segments` quads) between `r_in` and `r_out`.
-#[allow(clippy::too_many_arguments)]
 fn gpu_stroke_ring(
     batch: &mut HudSpriteBatch,
     cx: f32,
@@ -1708,7 +1706,6 @@ fn gpu_stroke_ring(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn gpu_stroke_dial_arc(
     batch: &mut HudSpriteBatch,
     cx: f32,
@@ -1838,7 +1835,6 @@ fn gpu_fill_diamond(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn gpu_textured_rect(
     batch: &mut HudSpriteBatch,
     x: f32,
@@ -4726,7 +4722,6 @@ fn emit_gpu_session_messages(
     emit_gpu_objective_card(batch, width, height, layout, telemetry, assets, atlas);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_gpu_striped_siren_bar(
     batch: &mut HudSpriteBatch,
     x: f32,
@@ -5497,7 +5492,6 @@ fn emit_gpu_status_toast(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_gpu_centered_text(
     batch: &mut HudSpriteBatch,
     text: &str,
@@ -5549,7 +5543,6 @@ fn emit_gpu_centered_text(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_gpu_notice_band(
     batch: &mut HudSpriteBatch,
     band_x: f32,
@@ -5592,7 +5585,6 @@ fn emit_gpu_notice_band(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_gpu_fire_warning(
     batch: &mut HudSpriteBatch,
     width: u32,
@@ -5629,7 +5621,6 @@ fn emit_gpu_fire_warning(
     emit_gpu_notice_band(batch, band_x, y, band_w, sc, h, &label, true, assets, atlas);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_gpu_race_strip(
     batch: &mut HudSpriteBatch,
     width: u32,
@@ -6074,7 +6065,6 @@ fn emit_gpu_lockpick_progress_bar(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_gpu_prompt_pill(
     batch: &mut HudSpriteBatch,
     x: f32,

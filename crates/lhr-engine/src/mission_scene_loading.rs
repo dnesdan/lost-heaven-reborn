@@ -1077,7 +1077,6 @@ impl MissionSceneLoader {
         )
     }
     /// Use the same cache owner/directories as startup and mission UnInit.
-    #[allow(clippy::too_many_arguments)] // Original invocation plus explicit resource owners.
     pub fn load_prefix_with_model_cache<
         S: SceneScreen,
         B: crate::mission_resources::MissionCacheAllocator,
@@ -1125,7 +1124,6 @@ impl MissionSceneLoader {
     }
     /// Ordered static scene ingestion with the real model and sound cache
     /// owners. Both cache calls borrow the same MissionCaches and allocator.
-    #[allow(clippy::too_many_arguments)]
     pub fn load_prefix_with_resource_cache<
         S: SceneScreen,
         B: crate::mission_resources::MissionCacheAllocator,
@@ -1160,7 +1158,6 @@ impl MissionSceneLoader {
     }
     /// Borrow the actual startup table for this entire ordered input. Mission
     /// content stores no table snapshot; each reached root reads this owner.
-    #[allow(clippy::too_many_arguments)]
     pub fn load_prefix_with_resource_cache_and_patches<
         S: SceneScreen,
         B: crate::mission_resources::MissionCacheAllocator,
@@ -1210,7 +1207,6 @@ impl MissionSceneLoader {
             Some(installation),
         )
     }
-    #[allow(clippy::too_many_arguments)] // Original invocation plus explicit resource owners.
     fn load_prefix_inner<S: SceneScreen>(
         &mut self,
         driver: &mut DriverSceneOwner,
@@ -1325,7 +1321,6 @@ impl MissionSceneLoader {
             .map_err(|e| self.error(0x54161d, format!("{e:?}")))?;
         Ok(())
     }
-    #[allow(clippy::too_many_arguments)] // Original invocation plus explicit resource owners.
     fn read_root<S: SceneScreen>(
         &mut self,
         driver: &mut DriverSceneOwner,
@@ -1575,7 +1570,6 @@ impl MissionSceneLoader {
         self.pending_sound_area_links.clear();
         Ok(())
     }
-    #[allow(clippy::too_many_arguments)] // Original invocation plus explicit screen and owners.
     fn read_objects<S: SceneScreen>(
         &mut self,
         driver: &mut DriverSceneOwner,

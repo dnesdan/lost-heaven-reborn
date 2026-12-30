@@ -1778,7 +1778,6 @@ impl CutsceneRecorder {
     }
 
     /// Internal `C_cutscene_recording::AddEntry` helper (`C_recorder.cpp:2271-2308`).
-    #[allow(clippy::too_many_arguments)]
     fn add_recording_entry(
         &mut self,
         add: bool,
@@ -3815,7 +3814,6 @@ mod tests {
 
     type TestRepActorSpec<'a> = (&'a str, &'a str, RecordSizes, i32, i32, i32, Vec<u8>);
 
-    #[allow(clippy::too_many_arguments)]
     fn build_rep_file(
         anim_names: &[(i32, &str)],
         actors: &[TestRepActorSpec<'_>],

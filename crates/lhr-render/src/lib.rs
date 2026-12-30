@@ -302,7 +302,7 @@ struct MainPassBindGroupCache {
     bind_group: wgpu::BindGroup,
 }
 
-struct ScenePassResources {
+pub(crate) struct ScenePassResources {
     shadow_camera_buffer: wgpu::Buffer,
     shadow_camera_group: wgpu::BindGroup,
     planar_backdrop: PassUniformSlot,
@@ -312,6 +312,55 @@ struct ScenePassResources {
     main_lab_buffer: wgpu::Buffer,
     main_group_cache: RefCell<Option<MainPassBindGroupCache>>,
     near: PassUniformSlot,
+}
+
+/// Source-inspired host ordering: opaque, color-keyed opaque, then blended
+/// groups back-to-front by projected view depth of their supplied bounds.
+/// The source's known opaque key0 (NULL material or no effective texture)
+/// precedes nonzero texture keys. Render builds sort entries in reverse
+/// face-group order; stable radix passes preserve that order for key0 ties.
+/// Concrete texture UID batching and quantized depth keys remain separate.
+pub(crate) fn compare_material_draw_order(
+    mat_a: RenderMaterial,
+    a: usize,
+    mat_b: RenderMaterial,
+    b: usize,
+    matrix: Mat4,
+) -> std::cmp::Ordering {
+    let queue = |mat: RenderMaterial| match mat {
+        RenderMaterial::Legacy => MaterialQueue::Opaque,
+        RenderMaterial::Original(m) => m.queue,
+        RenderMaterial::OriginalNull { .. } => MaterialQueue::Opaque,
+    };
+    let depth = |mat: RenderMaterial| match mat {
+        RenderMaterial::Legacy => 0.0,
+        RenderMaterial::OriginalNull { sort_center, .. } => {
+            (matrix * Vec3::from_array(sort_center).extend(1.0)).z
+        }
+        RenderMaterial::Original(m) => (matrix * Vec3::from_array(m.sort_center).extend(1.0)).z,
+    };
+    let qa = queue(mat_a);
+    let qb = queue(mat_b);
+    qa.cmp(&qb).then_with(|| {
+        if qa == MaterialQueue::Transparent {
+            depth(mat_b).total_cmp(&depth(mat_a)).then_with(|| b.cmp(&a))
+        } else {
+            let zero_order = if qa == MaterialQueue::Opaque {
+                mat_b
+                    .opaque_sort_zero()
+                    .cmp(&mat_a.opaque_sort_zero())
+            } else {
+                std::cmp::Ordering::Equal
+            };
+            zero_order.then_with(|| {
+                if mat_a.opaque_sort_zero() && mat_b.opaque_sort_zero() {
+                    b.cmp(&a)
+                } else {
+                    a.cmp(&b)
+                }
+            })
+        }
+    })
 }
 
 struct PlanarReflectionTarget {
@@ -2362,48 +2411,96 @@ impl Renderer {
             pass.draw_indexed(0..draw.count, 0, 0..1);
         }
     }
-    /// Source-inspired host ordering: opaque, color-keyed opaque, then blended
-    /// groups back-to-front by projected view depth of their supplied bounds.
-    /// The source's known opaque key0 (NULL material or no effective texture)
-    /// precedes nonzero texture keys. Render builds sort entries in reverse
-    /// face-group order; stable radix passes preserve that order for key0 ties.
-    /// Concrete texture UID batching and quantized depth keys remain separate.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_main_pass_bind_group(
+        &self,
+        passes: &ScenePassResources,
+        label: &str,
+        instances_buffer: &wgpu::Buffer,
+        bones_buffer: &wgpu::Buffer,
+        planar: Option<(&wgpu::TextureView, u64)>,
+        shadow: Option<(&wgpu::TextureView, u64)>,
+    ) -> wgpu::BindGroup {
+        let desired_planar_id = planar.map(|(_, gen)| gen);
+        let desired_shadow_id = shadow.map(|(_, gen)| gen);
+        let mut cache = passes.main_group_cache.borrow_mut();
+        let rebuild = match cache.as_ref() {
+            Some(entry) => {
+                entry.planar_id != desired_planar_id || entry.shadow_id != desired_shadow_id
+            }
+            None => true,
+        };
+        if rebuild {
+            let refl_tex_view = planar
+                .map(|(v, _)| v)
+                .unwrap_or(&self.planar_fallback_view);
+            let shadow_tex_view = shadow
+                .map(|(v, _)| v)
+                .unwrap_or(&self.shadow_fallback_view);
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &self.camera_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: passes.main_camera_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: passes.main_lab_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.dynamic_lights_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(refl_tex_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Sampler(&self.planar_reflection_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(shadow_tex_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: instances_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: bones_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: self.projectors_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: wgpu::BindingResource::TextureView(&self.projector_atlas_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: wgpu::BindingResource::Sampler(&self.projector_sampler),
+                    },
+                ],
+            });
+            *cache = Some(MainPassBindGroupCache {
+                planar_id: desired_planar_id,
+                shadow_id: desired_shadow_id,
+                bind_group,
+            });
+        }
+        cache.as_ref().expect("populated cache").bind_group.clone()
+    }
     fn compare_draw_order(&self, a: usize, b: usize, matrix: Mat4) -> std::cmp::Ordering {
-        let queue = |index: usize| match self.draws[index].policy {
-            RenderMaterial::Legacy => MaterialQueue::Opaque,
-            RenderMaterial::Original(m) => m.queue,
-            RenderMaterial::OriginalNull { .. } => MaterialQueue::Opaque,
-        };
-        let depth = |index: usize| match self.draws[index].policy {
-            RenderMaterial::Legacy => 0.,
-            RenderMaterial::OriginalNull { sort_center, .. } => {
-                (matrix * Vec3::from_array(sort_center).extend(1.)).z
-            }
-            RenderMaterial::Original(m) => (matrix * Vec3::from_array(m.sort_center).extend(1.)).z,
-        };
-        queue(a).cmp(&queue(b)).then_with(|| {
-            if queue(a) == MaterialQueue::Transparent {
-                depth(b).total_cmp(&depth(a)).then_with(|| b.cmp(&a))
-            } else {
-                let zero_order = if queue(a) == MaterialQueue::Opaque {
-                    self.draws[b]
-                        .policy
-                        .opaque_sort_zero()
-                        .cmp(&self.draws[a].policy.opaque_sort_zero())
-                } else {
-                    std::cmp::Ordering::Equal
-                };
-                zero_order.then_with(|| {
-                    if self.draws[a].policy.opaque_sort_zero()
-                        && self.draws[b].policy.opaque_sort_zero()
-                    {
-                        b.cmp(&a)
-                    } else {
-                        a.cmp(&b)
-                    }
-                })
-            }
-        })
+        compare_material_draw_order(self.draws[a].policy, a, self.draws[b].policy, b, matrix)
     }
     fn draw_order(&self, count: usize, matrix: Mat4) -> Vec<usize> {
         let mut order: Vec<_> = (0..count).collect();

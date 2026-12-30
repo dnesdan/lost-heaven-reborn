@@ -414,7 +414,6 @@ fn sun_shadow_offset_xz(sun_dir_pc: [f32; 3], caster_height_m: f32) -> [f32; 2] 
     ]
 }
 
-#[allow(clippy::too_many_arguments)]
 fn push_human_shadow_quad(
     batch: &mut WorldFxBatch,
     pos_pc: [f32; 3],
@@ -1356,7 +1355,6 @@ pub fn build_session_projectors(
 
 /// Summary-based variant of [`build_session_projectors`] for host callers that
 /// hold a [`GameplayTickSummary`] rather than a full [`GameTickReport`].
-#[allow(clippy::too_many_arguments)]
 pub fn build_session_projectors_for_summary(
     session: &MissionLoadSession,
     summary: &GameplayTickSummary,

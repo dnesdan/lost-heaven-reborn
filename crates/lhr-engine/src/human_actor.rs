@@ -11879,7 +11879,6 @@ impl HumanState {
     /// `HIT_*` kinds, handles invulnerability, agony termination, car-seat
     /// delegation, pending vehicle actions, blood/FF/wingman updates, hit
     /// throttling, and hit/death animation step selection.
-    #[allow(clippy::too_many_arguments)]
     pub fn hit(
         &mut self,
         hit_type: i32,
@@ -12678,7 +12677,6 @@ impl HumanState {
     /// applies shot/in-car damage to a seated passenger/driver, notifies entity
     /// attacker, plays seated death animation & sets driver-killed/score on
     /// energy depletion, screams, and updates wingman HUD lives.
-    #[allow(clippy::too_many_arguments)]
     pub fn hit_in_car(
         &mut self,
         hit_type: i32,
@@ -12778,7 +12776,6 @@ impl HumanState {
     /// instant-lethal for wagons), slower cars push aside + side-jump, high-speed
     /// impacts (`> 5.0` after subtract) play `SOUND_RUN_OVER`, and car kills
     /// notify police.
-    #[allow(clippy::too_many_arguments)]
     pub fn collision(
         &mut self,
         actor: Option<ActorReferenceId>,

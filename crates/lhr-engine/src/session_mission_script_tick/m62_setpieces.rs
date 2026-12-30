@@ -797,7 +797,6 @@ pub(crate) fn wildcard_match_ascii_ci(pattern: &str, text: &str) -> bool {
 /// Execute any M62-A `SetpieceOp`, `SetNpcKillEvent`, or `RemoteRegisterWrite`
 /// effect immediately on the borrowed session owners and queue world/arena
 /// mutations onto `pending` for synchronous drain right after VM dispatch.
-#[allow(clippy::too_many_arguments)]
 pub(in crate::mission_load_session) fn handle_m62_effect(
     effect: RuntimeEffect,
     m62: &mut M62SetpieceState,

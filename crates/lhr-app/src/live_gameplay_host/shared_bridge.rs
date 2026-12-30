@@ -1652,7 +1652,9 @@ impl LiveControllerEventBridge {
             WindowEvent::CloseRequested => Ok(BridgedWindowEventOutcome::CloseRequested),
             WindowEvent::Focused(focused) => {
                 self.window_focused = focused;
-                if !focused {
+                if focused {
+                    controller.on_focus_gained();
+                } else {
                     controller.on_focus_lost();
                 }
                 Ok(BridgedWindowEventOutcome::Handled)

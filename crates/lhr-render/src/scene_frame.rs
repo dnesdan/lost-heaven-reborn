@@ -482,91 +482,14 @@ impl Renderer {
             0,
             bytemuck::bytes_of(&main_lab),
         );
-        let desired_planar_id = planar_view_for_main.as_ref().map(|(_, gen)| *gen);
-        let desired_shadow_id = shadow_map_for_main.as_ref().map(|(_, gen, _)| *gen);
-        let main_bind_group = {
-            let mut cache = self.scene_passes.main_group_cache.borrow_mut();
-            let rebuild = match cache.as_ref() {
-                Some(entry) => {
-                    entry.planar_id != desired_planar_id || entry.shadow_id != desired_shadow_id
-                }
-                None => true,
-            };
-            if rebuild {
-                let refl_tex_view = planar_view_for_main
-                    .as_ref()
-                    .map(|(v, _)| v)
-                    .unwrap_or(&self.planar_fallback_view);
-                let shadow_tex_view = shadow_map_for_main
-                    .as_ref()
-                    .map(|(v, _, _)| v)
-                    .unwrap_or(&self.shadow_fallback_view);
-                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("Canonical Scene main pass camera"),
-                    layout: &self.camera_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.scene_passes.main_camera_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: self.scene_passes.main_lab_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: self.dynamic_lights_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(refl_tex_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: wgpu::BindingResource::Sampler(
-                                &self.planar_reflection_sampler,
-                            ),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: wgpu::BindingResource::TextureView(shadow_tex_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 6,
-                            resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 7,
-                            resource: self.identity_draw_instance_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 8,
-                            resource: self.identity_bone_palette_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 9,
-                            resource: self.projectors_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 10,
-                            resource: wgpu::BindingResource::TextureView(
-                                &self.projector_atlas_view,
-                            ),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 11,
-                            resource: wgpu::BindingResource::Sampler(&self.projector_sampler),
-                        },
-                    ],
-                });
-                *cache = Some(MainPassBindGroupCache {
-                    planar_id: desired_planar_id,
-                    shadow_id: desired_shadow_id,
-                    bind_group,
-                });
-            }
-            cache.as_ref().expect("populated cache").bind_group.clone()
-        };
+        let main_bind_group = self.build_main_pass_bind_group(
+            &self.scene_passes,
+            "Canonical Scene main pass camera",
+            &self.identity_draw_instance_buffer,
+            &self.identity_bone_palette_buffer,
+            planar_view_for_main.as_ref().map(|(v, gen)| (v, *gen)),
+            shadow_map_for_main.as_ref().map(|(v, gen, _)| (v, *gen)),
+        );
 
         self.queue.write_buffer(
             &self.scene_passes.near.camera_buffer,

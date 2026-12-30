@@ -4071,7 +4071,14 @@ impl I3dFrameGraph {
                 }
                 relative
             };
-            self.assign_position(child, relative.elements[12..15].try_into().unwrap())?;
+            self.assign_position(
+                child,
+                [
+                    relative.elements[12],
+                    relative.elements[13],
+                    relative.elements[14],
+                ],
+            )?;
             let scale = if self.permissive_original_data {
                 relative.try_get_scale().unwrap_or([1.0, 1.0, 1.0])
             } else {
@@ -4082,8 +4089,16 @@ impl I3dFrameGraph {
             // This setter intentionally derives any missing quaternion from the
             // previous local matrix, before SetDir3 replaces the basis.
             self.assign_scale(child, scale)?;
-            let dir: [f32; 3] = relative.elements[8..11].try_into().unwrap();
-            let up: [f32; 3] = relative.elements[4..7].try_into().unwrap();
+            let dir: [f32; 3] = [
+                relative.elements[8],
+                relative.elements[9],
+                relative.elements[10],
+            ];
+            let up: [f32; 3] = [
+                relative.elements[4],
+                relative.elements[5],
+                relative.elements[6],
+            ];
             if self.permissive_original_data {
                 if self
                     .node_mut(child)?
@@ -4454,8 +4469,7 @@ impl I3dFrameGraph {
             let target = node
                 .joint
                 .as_mut()
-                .unwrap()
-                .invalidate_for_update(node.state.flags);
+                .and_then(|joint| joint.invalidate_for_update(node.state.flags));
             if let Some(target) = target {
                 let target_node = self.node_mut(target)?;
                 let singlemesh = target_node
@@ -4562,8 +4576,7 @@ impl I3dFrameGraph {
                         s.flags = (s.flags & 0xfffffedf) | 0x2000;
                     }
                     visits.push(self.enter_update(child)?);
-                } else {
-                    let done = visits.pop().unwrap();
+                } else if let Some(done) = visits.pop() {
                     if let Some(p) = visits.last_mut() {
                         let linked_fog = self.state(done.key)?.kind == FrameKind::Light
                             && (5..=7).contains(&self.light_state(done.key)?.light_type)

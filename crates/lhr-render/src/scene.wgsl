@@ -1,3 +1,17 @@
+fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
+ return select(
+   rgb / 12.92,
+   pow((rgb + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)),
+   rgb > vec3<f32>(0.04045),
+ );
+}
+fn linear_to_srgb(rgb: vec3<f32>) -> vec3<f32> {
+ return select(
+   rgb * 12.92,
+   1.055 * pow(max(rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - 0.055,
+   rgb > vec3<f32>(0.0031308),
+ );
+}
 struct Camera { view_projection: mat4x4<f32> };
 @group(0) @binding(0) var<uniform> camera: Camera;
 // Host inspection only. The default and all overlays retain source behavior.
@@ -548,7 +562,7 @@ fn apply_reflection(world: vec3<f32>, normal: vec3<f32>, base_rgb: vec3<f32>, ba
      refl_uv = clamp(refl_uv, vec2<f32>(0.002), vec2<f32>(0.998));
      planar_rgb = textureSampleLevel(planar_reflection_texture, planar_reflection_sampler, refl_uv, 0.0).rgb;
      if lab.viewport_wind.w != 0.0 {
-       planar_rgb = select(planar_rgb * 12.92, 1.055 * pow(max(planar_rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - 0.055, planar_rgb > vec3<f32>(0.0031308));
+       planar_rgb = linear_to_srgb(planar_rgb);
      }
    }
  }
@@ -706,7 +720,7 @@ fn shade_original(input: Output) -> vec4<f32> {
 @fragment fn fragment_original_srgb(input: Output) -> @location(0) vec4<f32> {
  if lab.planar_reflection.w > 0.5 && (dot(input.world, lab.planar_plane.xyz) + lab.planar_plane.w) < 0.0 { discard; }
  let color = shade_original(input);
- let rgb = select(color.rgb / 12.92, pow((color.rgb + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), color.rgb > vec3<f32>(0.04045));
+ let rgb = srgb_to_linear(color.rgb);
  return vec4<f32>(rgb, color.a);
 }
 
@@ -715,7 +729,7 @@ fn shade_original(input: Output) -> vec4<f32> {
 // before alpha compositing onto that target.
 @fragment fn fragment_overlay_unorm(input: Output) -> @location(0) vec4<f32> {
  let color = textureSample(color_texture, color_sampler, input.uv);
- let encoded = select(color.rgb * 12.92, 1.055 * pow(color.rgb, vec3<f32>(1.0 / 2.4)) - 0.055, color.rgb > vec3<f32>(0.0031308));
+ let encoded = linear_to_srgb(color.rgb);
  return vec4<f32>(encoded, color.a);
 }
 
@@ -760,7 +774,7 @@ fn weather_hash(cell: vec2<f32>) -> f32 {
  var color = select(vec3<f32>(0.65, 0.78, 0.9), vec3<f32>(0.95, 0.97, 1.0), snow);
  // Match code values on both sRGB presentation and normalized capture targets.
  if lab.viewport_wind.w != 0.0 {
-   color = select(color / 12.92, pow((color + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), color > vec3<f32>(0.04045));
+   color = srgb_to_linear(color);
  }
  return vec4<f32>(color, alpha);
 }
@@ -936,7 +950,7 @@ struct WorldFxOutput {
  if alpha < 0.002 { discard; }
  var out_rgb = max(rgb, vec3<f32>(0.0));
  if lab.viewport_wind.w != 0.0 {
-   out_rgb = select(out_rgb / 12.92, pow((out_rgb + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), out_rgb > vec3<f32>(0.04045));
+   out_rgb = srgb_to_linear(out_rgb);
  }
  return vec4<f32>(out_rgb, clamp(alpha, 0.0, 1.0));
 }
@@ -995,7 +1009,7 @@ struct TexturedWorldFxOutput {
  }
  var out_rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
  if lab.viewport_wind.w != 0.0 {
-   out_rgb = select(out_rgb / 12.92, pow((out_rgb + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), out_rgb > vec3<f32>(0.04045));
+   out_rgb = srgb_to_linear(out_rgb);
  }
  return vec4<f32>(out_rgb, clamp(sampled.a, 0.0, 1.0));
 }

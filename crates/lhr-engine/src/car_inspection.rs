@@ -2279,7 +2279,6 @@ fn mix64(mut h: u64, values: &[u64]) -> u64 {
     h
 }
 
-#[allow(clippy::too_many_arguments)]
 fn resident_texture_identity(
     texture_identity: Option<crate::visual_resources::TextureKey>,
     pixels: Option<&Arc<CpuTexturePixels>>,
@@ -2550,7 +2549,6 @@ pub fn snapshot_resident_frames_with_view_and_camera(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn snapshot_resident_frames_into(
     arena: &mut ModelArena,
     roots: &[FrameKey],

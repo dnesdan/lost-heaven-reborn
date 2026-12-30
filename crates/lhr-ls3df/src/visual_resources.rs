@@ -2149,7 +2149,7 @@ impl VisualResources {
                 .material(destination)?
                 .animation
                 .as_ref()
-                .unwrap()
+                .ok_or(VisualResourceError::AnimatedMaterialRequiresDerivedCopy)?
                 .textures
                 .len();
             for index in (0..old_color_count).rev() {
@@ -2157,7 +2157,7 @@ impl VisualResources {
                     .material(destination)?
                     .animation
                     .as_ref()
-                    .unwrap()
+                    .ok_or(VisualResourceError::AnimatedMaterialRequiresDerivedCopy)?
                     .textures[index];
                 if let Some(texture) = texture {
                     self.backend(backend.release_texture(texture))?;
@@ -2165,14 +2165,17 @@ impl VisualResources {
             }
             {
                 let material = self.material_mut(destination)?;
-                material.animation.as_mut().unwrap().textures.clear();
+                let Some(animation) = material.animation.as_mut() else {
+                    return Err(VisualResourceError::AnimatedMaterialRequiresDerivedCopy.into());
+                };
+                animation.textures.clear();
                 material.texture = None;
             }
             let old_env_count = self
                 .material(destination)?
                 .animation
                 .as_ref()
-                .unwrap()
+                .ok_or(VisualResourceError::AnimatedMaterialRequiresDerivedCopy)?
                 .env_textures
                 .len();
             for index in (0..old_env_count).rev() {
@@ -2180,7 +2183,7 @@ impl VisualResources {
                     .material(destination)?
                     .animation
                     .as_ref()
-                    .unwrap()
+                    .ok_or(VisualResourceError::AnimatedMaterialRequiresDerivedCopy)?
                     .env_textures[index];
                 if let Some(texture) = texture {
                     self.backend(backend.release_texture(texture))?;
@@ -2188,7 +2191,10 @@ impl VisualResources {
             }
             {
                 let material = self.material_mut(destination)?;
-                material.animation.as_mut().unwrap().env_textures.clear();
+                let Some(animation) = material.animation.as_mut() else {
+                    return Err(VisualResourceError::AnimatedMaterialRequiresDerivedCopy.into());
+                };
+                animation.env_textures.clear();
                 material.env_texture = None;
             }
             {
@@ -2848,7 +2854,9 @@ impl VisualResources {
             self.backend(backend.retain_texture(texture))?;
         }
         let material = self.material_mut(key)?;
-        let frames = material.animation.as_mut().unwrap();
+        let Some(frames) = material.animation.as_mut() else {
+            return Err(VisualResourceError::InvalidExternalIdentity.into());
+        };
         if environment {
             frames.env_textures.push(texture);
             if first {

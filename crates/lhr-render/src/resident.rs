@@ -492,39 +492,7 @@ fn compare_resident_draw_order(
     b: usize,
     matrix: Mat4,
 ) -> std::cmp::Ordering {
-    let queue = |index: usize| match draws[index].material {
-        RenderMaterial::Legacy => MaterialQueue::Opaque,
-        RenderMaterial::Original(m) => m.queue,
-        RenderMaterial::OriginalNull { .. } => MaterialQueue::Opaque,
-    };
-    let depth = |index: usize| match draws[index].material {
-        RenderMaterial::Legacy => 0.0,
-        RenderMaterial::OriginalNull { sort_center, .. } => {
-            (matrix * Vec3::from_array(sort_center).extend(1.0)).z
-        }
-        RenderMaterial::Original(m) => (matrix * Vec3::from_array(m.sort_center).extend(1.0)).z,
-    };
-    queue(a).cmp(&queue(b)).then_with(|| {
-        if queue(a) == MaterialQueue::Transparent {
-            depth(b).total_cmp(&depth(a)).then_with(|| b.cmp(&a))
-        } else {
-            let zero_order = if queue(a) == MaterialQueue::Opaque {
-                draws[b]
-                    .material
-                    .opaque_sort_zero()
-                    .cmp(&draws[a].material.opaque_sort_zero())
-            } else {
-                std::cmp::Ordering::Equal
-            };
-            zero_order.then_with(|| {
-                if draws[a].material.opaque_sort_zero() && draws[b].material.opaque_sort_zero() {
-                    b.cmp(&a)
-                } else {
-                    a.cmp(&b)
-                }
-            })
-        }
-    })
+    compare_material_draw_order(draws[a].material, a, draws[b].material, b, matrix)
 }
 
 impl Renderer {
@@ -1761,92 +1729,17 @@ impl Renderer {
             bytemuck::bytes_of(&main_lab),
         );
 
-        let desired_planar_id = planar_view_for_main.as_ref().map(|(_, gen)| *gen);
-        let desired_shadow_id = shadow_map_for_main.as_ref().map(|(_, gen, _)| *gen);
         let main_bind_group = {
-            let mut cache = resident_passes.main_group_cache.borrow_mut();
-            let rebuild = match cache.as_ref() {
-                Some(entry) => {
-                    entry.planar_id != desired_planar_id || entry.shadow_id != desired_shadow_id
-                }
-                None => true,
-            };
-            if rebuild {
-                let refl_tex_view = planar_view_for_main
-                    .as_ref()
-                    .map(|(v, _)| v)
-                    .unwrap_or(&self.planar_fallback_view);
-                let shadow_tex_view = shadow_map_for_main
-                    .as_ref()
-                    .map(|(v, _, _)| v)
-                    .unwrap_or(&self.shadow_fallback_view);
-                let inst_buf = self.resident_instances_buffer.borrow();
-                let bone_buf = self.resident_bones_buffer.borrow();
-                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("Resident Scene main pass camera"),
-                    layout: &self.camera_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: resident_passes.main_camera_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: resident_passes.main_lab_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: self.dynamic_lights_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(refl_tex_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: wgpu::BindingResource::Sampler(
-                                &self.planar_reflection_sampler,
-                            ),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: wgpu::BindingResource::TextureView(shadow_tex_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 6,
-                            resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 7,
-                            resource: inst_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 8,
-                            resource: bone_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 9,
-                            resource: self.projectors_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 10,
-                            resource: wgpu::BindingResource::TextureView(
-                                &self.projector_atlas_view,
-                            ),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 11,
-                            resource: wgpu::BindingResource::Sampler(&self.projector_sampler),
-                        },
-                    ],
-                });
-                *cache = Some(MainPassBindGroupCache {
-                    planar_id: desired_planar_id,
-                    shadow_id: desired_shadow_id,
-                    bind_group,
-                });
-            }
-            cache.as_ref().expect("populated cache").bind_group.clone()
+            let inst_buf = self.resident_instances_buffer.borrow();
+            let bone_buf = self.resident_bones_buffer.borrow();
+            self.build_main_pass_bind_group(
+                &resident_passes,
+                "Resident Scene main pass camera",
+                &inst_buf,
+                &bone_buf,
+                planar_view_for_main.as_ref().map(|(v, gen)| (v, *gen)),
+                shadow_map_for_main.as_ref().map(|(v, gen, _)| (v, *gen)),
+            )
         };
 
         self.queue.write_buffer(

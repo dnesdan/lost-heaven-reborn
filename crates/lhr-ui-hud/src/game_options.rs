@@ -124,9 +124,12 @@ impl DisplayMode {
     }
 }
 
-/// Supported 16:9 display resolution presets.
+/// Supported classic 4:3 and widescreen 16:9 display resolution presets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ResolutionPreset {
+    R800x600,
+    R1024x768,
+    R1280x1024,
     #[default]
     R1280x720,
     R1600x900,
@@ -136,8 +139,11 @@ pub enum ResolutionPreset {
 }
 
 impl ResolutionPreset {
-    /// All resolution presets in ascending cycle order.
-    pub const ALL: [Self; 5] = [
+    /// All resolution presets in cycle order (classic 4:3 presets followed by 16:9 presets).
+    pub const ALL: [Self; 8] = [
+        Self::R800x600,
+        Self::R1024x768,
+        Self::R1280x1024,
         Self::R1280x720,
         Self::R1600x900,
         Self::R1920x1080,
@@ -149,6 +155,9 @@ impl ResolutionPreset {
     #[must_use]
     pub const fn dimensions(&self) -> [u32; 2] {
         match self {
+            Self::R800x600 => [800, 600],
+            Self::R1024x768 => [1024, 768],
+            Self::R1280x1024 => [1280, 1024],
             Self::R1280x720 => [1280, 720],
             Self::R1600x900 => [1600, 900],
             Self::R1920x1080 => [1920, 1080],
@@ -161,6 +170,9 @@ impl ResolutionPreset {
     #[must_use]
     pub const fn label(&self) -> &'static str {
         match self {
+            Self::R800x600 => "800x600",
+            Self::R1024x768 => "1024x768",
+            Self::R1280x1024 => "1280x1024",
             Self::R1280x720 => "1280x720",
             Self::R1600x900 => "1600x900",
             Self::R1920x1080 => "1920x1080",
@@ -172,34 +184,43 @@ impl ResolutionPreset {
     /// Parses a serialized resolution preset token (e.g. `"1920x1080"` or `"R1920x1080"`).
     pub fn parse_token(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "800x600" | "r800x600" => Ok(Self::R800x600),
+            "1024x768" | "r1024x768" => Ok(Self::R1024x768),
+            "1280x1024" | "r1280x1024" => Ok(Self::R1280x1024),
             "1280x720" | "r1280x720" => Ok(Self::R1280x720),
             "1600x900" | "r1600x900" => Ok(Self::R1600x900),
             "1920x1080" | "r1920x1080" => Ok(Self::R1920x1080),
             "2560x1440" | "r2560x1440" => Ok(Self::R2560x1440),
             "3840x2160" | "r3840x2160" => Ok(Self::R3840x2160),
             _ => Err(format!(
-                "unsupported resolution_preset '{raw}': expected 1280x720, 1600x900, 1920x1080, 2560x1440, or 3840x2160"
+                "unsupported resolution_preset '{raw}': expected 800x600, 1024x768, 1280x1024, 1280x720, 1600x900, 1920x1080, 2560x1440, or 3840x2160"
             )),
         }
     }
 
-    /// Advances to the next higher resolution preset, wrapping around.
+    /// Advances to the next resolution preset, wrapping around.
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
+            Self::R800x600 => Self::R1024x768,
+            Self::R1024x768 => Self::R1280x1024,
+            Self::R1280x1024 => Self::R1280x720,
             Self::R1280x720 => Self::R1600x900,
             Self::R1600x900 => Self::R1920x1080,
             Self::R1920x1080 => Self::R2560x1440,
             Self::R2560x1440 => Self::R3840x2160,
-            Self::R3840x2160 => Self::R1280x720,
+            Self::R3840x2160 => Self::R800x600,
         }
     }
 
-    /// Steps to the previous lower resolution preset, wrapping around.
+    /// Steps to the previous resolution preset, wrapping around.
     #[must_use]
     pub const fn prev(self) -> Self {
         match self {
-            Self::R1280x720 => Self::R3840x2160,
+            Self::R800x600 => Self::R3840x2160,
+            Self::R1024x768 => Self::R800x600,
+            Self::R1280x1024 => Self::R1024x768,
+            Self::R1280x720 => Self::R1280x1024,
             Self::R1600x900 => Self::R1280x720,
             Self::R1920x1080 => Self::R1600x900,
             Self::R2560x1440 => Self::R1920x1080,
@@ -838,6 +859,8 @@ pub enum ExtendedOptionsAction {
 /// Persistent player preferences for audio, HUD units, driving assists, effects, graphics, display, and controls.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GameOptions {
+    pub audio_enabled: bool,
+    pub suspend_when_inactive: bool,
     pub music_volume: f32,
     pub sfx_volume: f32,
     pub speedometer_mph: bool,
@@ -861,6 +884,8 @@ pub struct GameOptions {
 impl Default for GameOptions {
     fn default() -> Self {
         Self {
+            audio_enabled: true,
+            suspend_when_inactive: true,
             music_volume: DEFAULT_MUSIC_VOLUME,
             sfx_volume: DEFAULT_SFX_VOLUME,
             speedometer_mph: false,
@@ -951,6 +976,19 @@ fn step_volume(current: f32, fallback: f32, delta: i32) -> f32 {
 }
 
 impl GameOptions {
+    /// Returns effective `(music_volume, sfx_volume)` honoring the master
+    /// `audio_enabled` toggle. Returns `(0.0, 0.0)` when `audio_enabled` is `false`.
+    #[must_use]
+    pub fn effective_volume_levels(&self) -> (f32, f32) {
+        if !self.audio_enabled {
+            return (0.0, 0.0);
+        }
+        (
+            sanitize_volume(self.music_volume, DEFAULT_MUSIC_VOLUME),
+            sanitize_volume(self.sfx_volume, DEFAULT_SFX_VOLUME),
+        )
+    }
+
     /// Returns the 18 Czech options menu rows in display order.
     pub fn menu_items(&self) -> Vec<String> {
         let music = sanitize_volume(self.music_volume, DEFAULT_MUSIC_VOLUME);
@@ -1208,6 +1246,8 @@ impl GameOptions {
         let mouse_sens = sanitize_mouse_sensitivity(self.mouse_sensitivity);
         let mut out = String::with_capacity(768);
         let _ = writeln!(out, "{OPTIONS_HEADER_V2}");
+        let _ = writeln!(out, "audio_enabled={}", self.audio_enabled);
+        let _ = writeln!(out, "suspend_when_inactive={}", self.suspend_when_inactive);
         let _ = writeln!(out, "music_volume={music:.4}");
         let _ = writeln!(out, "sfx_volume={sfx:.4}");
         let _ = writeln!(out, "speedometer_mph={}", self.speedometer_mph);
@@ -1264,6 +1304,16 @@ impl GameOptions {
             let key = key.trim();
             let value = value.trim();
             match key {
+                "audio_enabled" => {
+                    options.audio_enabled = value
+                        .parse::<bool>()
+                        .map_err(|e| format!("invalid audio_enabled '{value}': {e}"))?;
+                }
+                "suspend_when_inactive" => {
+                    options.suspend_when_inactive = value
+                        .parse::<bool>()
+                        .map_err(|e| format!("invalid suspend_when_inactive '{value}': {e}"))?;
+                }
                 "music_volume" => {
                     let parsed = value
                         .parse::<f32>()
@@ -1422,6 +1472,8 @@ mod tests {
     #[test]
     fn defaults_and_menu_items_match_spec() {
         let opts = GameOptions::default();
+        assert!(opts.audio_enabled);
+        assert!(opts.suspend_when_inactive);
         assert_eq!(opts.music_volume, 0.75);
         assert_eq!(opts.sfx_volume, 0.85);
         assert!(!opts.speedometer_mph);
@@ -1566,7 +1618,7 @@ mod tests {
         assert!(!opts.adjust_item(13, -1));
         assert_eq!(opts.display_mode, DisplayMode::Borderless);
 
-        // Resolution preset cycle (index 14): 720p -> 900p -> 1080p -> 1440p -> 2160p -> 720p
+        // Resolution preset cycle (index 14): 720p -> 900p -> 1080p -> 900p -> 720p -> 1280x1024 -> 1024x768 -> 800x600 -> 2160p
         assert!(!opts.adjust_item(14, 1));
         assert_eq!(opts.resolution_preset, ResolutionPreset::R1600x900);
         assert!(!opts.adjust_item(14, 1));
@@ -1575,6 +1627,12 @@ mod tests {
         assert_eq!(opts.resolution_preset, ResolutionPreset::R1600x900);
         assert!(!opts.adjust_item(14, -1));
         assert_eq!(opts.resolution_preset, ResolutionPreset::R1280x720);
+        assert!(!opts.adjust_item(14, -1));
+        assert_eq!(opts.resolution_preset, ResolutionPreset::R1280x1024);
+        assert!(!opts.adjust_item(14, -1));
+        assert_eq!(opts.resolution_preset, ResolutionPreset::R1024x768);
+        assert!(!opts.adjust_item(14, -1));
+        assert_eq!(opts.resolution_preset, ResolutionPreset::R800x600);
         assert!(!opts.adjust_item(14, -1));
         assert_eq!(opts.resolution_preset, ResolutionPreset::R3840x2160);
 
@@ -1628,6 +1686,8 @@ mod tests {
         assert!(custom_keys.rebind(BindableAction::Garage, "F8"));
 
         let opts = GameOptions {
+            audio_enabled: false,
+            suspend_when_inactive: false,
             music_volume: 0.4,
             sfx_volume: 0.9,
             speedometer_mph: true,
@@ -1734,8 +1794,10 @@ mod tests {
         assert!(GameOptions::parse("LHR_OPTIONS_V2\nsun_shadows=maybe\n").is_err());
         assert!(GameOptions::parse("LHR_OPTIONS_V2\nplanar_reflections=2\n").is_err());
         assert!(GameOptions::parse("LHR_OPTIONS_V2\ndisplay_mode=ultrawide\n").is_err());
-        assert!(GameOptions::parse("LHR_OPTIONS_V2\nresolution_preset=800x600\n").is_err());
+        assert!(GameOptions::parse("LHR_OPTIONS_V2\nresolution_preset=640x480\n").is_err());
         assert!(GameOptions::parse("LHR_OPTIONS_V2\nvsync=maybe\n").is_err());
+        assert!(GameOptions::parse("LHR_OPTIONS_V2\naudio_enabled=maybe\n").is_err());
+        assert!(GameOptions::parse("LHR_OPTIONS_V2\nsuspend_when_inactive=2\n").is_err());
         assert!(GameOptions::parse("LHR_OPTIONS_V2\nkey_interact=\n").is_err());
         assert!(GameOptions::parse("LHR_OPTIONS_V2\nkey_reload=bad token\n").is_err());
         assert!(GameOptions::parse("WRONG_HEADER\nmusic_volume=0.5\n").is_err());
@@ -1755,6 +1817,9 @@ mod tests {
         assert_eq!(DisplayMode::Borderless.prev(), DisplayMode::Windowed);
 
         let expected_res = [
+            (ResolutionPreset::R800x600, [800, 600], "800x600"),
+            (ResolutionPreset::R1024x768, [1024, 768], "1024x768"),
+            (ResolutionPreset::R1280x1024, [1280, 1024], "1280x1024"),
             (ResolutionPreset::R1280x720, [1280, 720], "1280x720"),
             (ResolutionPreset::R1600x900, [1600, 900], "1600x900"),
             (ResolutionPreset::R1920x1080, [1920, 1080], "1920x1080"),
@@ -1832,6 +1897,8 @@ mod tests {
         let mut custom_keys = KeyBindings::arrows_left_handed();
         assert!(custom_keys.rebind(BindableAction::Reload, "KeyU"));
         let expected = GameOptions {
+            audio_enabled: false,
+            suspend_when_inactive: false,
             music_volume: 0.35,
             sfx_volume: 0.6,
             speedometer_mph: true,
@@ -2240,5 +2307,102 @@ key_gunshop=F10
             opts.adjust_item_extended(OPTIONS_MENU_EXTENDED_ITEM_COUNT, 0),
             ExtendedOptionsAction::Stay
         );
+    }
+
+    #[test]
+    fn classic_4_3_resolutions_parse_cycle_and_preserve_default() {
+        assert_eq!(ResolutionPreset::default(), ResolutionPreset::R1280x720);
+        assert_eq!(ResolutionPreset::ALL.len(), 8);
+
+        // Classic 4:3 tokens parse case-insensitively with or without leading 'R'.
+        assert_eq!(
+            ResolutionPreset::parse_token("800x600"),
+            Ok(ResolutionPreset::R800x600)
+        );
+        assert_eq!(
+            ResolutionPreset::parse_token("R800x600"),
+            Ok(ResolutionPreset::R800x600)
+        );
+        assert_eq!(
+            ResolutionPreset::parse_token("1024x768"),
+            Ok(ResolutionPreset::R1024x768)
+        );
+        assert_eq!(
+            ResolutionPreset::parse_token("r1024x768"),
+            Ok(ResolutionPreset::R1024x768)
+        );
+        assert_eq!(
+            ResolutionPreset::parse_token("1280x1024"),
+            Ok(ResolutionPreset::R1280x1024)
+        );
+        assert_eq!(
+            ResolutionPreset::parse_token("R1280X1024"),
+            Ok(ResolutionPreset::R1280x1024)
+        );
+
+        // Forward and reverse wrap-around across the 4:3 / 16:9 boundary.
+        assert_eq!(ResolutionPreset::R3840x2160.next(), ResolutionPreset::R800x600);
+        assert_eq!(ResolutionPreset::R800x600.prev(), ResolutionPreset::R3840x2160);
+        assert_eq!(ResolutionPreset::R800x600.next(), ResolutionPreset::R1024x768);
+        assert_eq!(
+            ResolutionPreset::R1024x768.next(),
+            ResolutionPreset::R1280x1024
+        );
+        assert_eq!(
+            ResolutionPreset::R1280x1024.next(),
+            ResolutionPreset::R1280x720
+        );
+        assert_eq!(
+            ResolutionPreset::R1280x720.prev(),
+            ResolutionPreset::R1280x1024
+        );
+
+        // Full LHR_OPTIONS_V2 round-trip for every 4:3 preset.
+        for preset in [
+            ResolutionPreset::R800x600,
+            ResolutionPreset::R1024x768,
+            ResolutionPreset::R1280x1024,
+        ] {
+            let opts = GameOptions {
+                resolution_preset: preset,
+                ..GameOptions::default()
+            };
+            let raw = opts.serialize();
+            assert!(raw.contains(&format!("resolution_preset={}\n", preset.label())));
+            let parsed = GameOptions::parse(&raw).expect("4:3 resolution should round-trip");
+            assert_eq!(parsed.resolution_preset, preset);
+        }
+    }
+
+    #[test]
+    fn audio_enabled_and_suspend_when_inactive_roundtrip_and_defaults() {
+        // Default values are both true and effective_volume_levels honors audio_enabled.
+        let mut opts = GameOptions::default();
+        assert!(opts.audio_enabled);
+        assert!(opts.suspend_when_inactive);
+        assert_eq!(opts.effective_volume_levels(), (0.75, 0.85));
+
+        opts.audio_enabled = false;
+        assert_eq!(opts.effective_volume_levels(), (0.0, 0.0));
+
+        opts.suspend_when_inactive = false;
+        let raw = opts.serialize();
+        assert!(raw.contains("audio_enabled=false\n"));
+        assert!(raw.contains("suspend_when_inactive=false\n"));
+        let parsed = GameOptions::parse(&raw).expect("V2 with audio_enabled/suspend should parse");
+        assert!(!parsed.audio_enabled);
+        assert!(!parsed.suspend_when_inactive);
+        assert_eq!(parsed.effective_volume_levels(), (0.0, 0.0));
+
+        // Legacy V1 and earlier V2 files without these keys default both to true.
+        let legacy_v1 = GameOptions::parse("LHR_OPTIONS_V1\nmusic_volume=0.5\n")
+            .expect("legacy V1 should default audio_enabled and suspend_when_inactive to true");
+        assert!(legacy_v1.audio_enabled);
+        assert!(legacy_v1.suspend_when_inactive);
+
+        let legacy_v2 = GameOptions::parse("LHR_OPTIONS_V2\nresolution_preset=1280x720\n")
+            .expect("legacy V2 should default audio_enabled and suspend_when_inactive to true");
+        assert!(legacy_v2.audio_enabled);
+        assert!(legacy_v2.suspend_when_inactive);
     }
 }

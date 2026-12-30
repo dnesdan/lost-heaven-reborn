@@ -2220,6 +2220,7 @@ pub struct LiveGameplaySessionController {
     applied_display_mode: DisplayMode,
     applied_resolution_preset: ResolutionPreset,
     applied_vsync: bool,
+    window_focused: bool,
     options_state: shared_bridge::OptionsModalState,
     active_radio_track: Option<String>,
     full_map_open: bool,
@@ -2439,15 +2440,16 @@ impl LiveGameplaySessionController {
         if !options.sun_shadows {
             bundle.renderer.set_shadow_map(ShadowMapConfig::default());
         }
+        let (eff_music, eff_sfx) = options.effective_volume_levels();
         bundle
             .audio
             .bridge
-            .set_volume_levels(options.music_volume, options.sfx_volume);
+            .set_volume_levels(eff_music, eff_sfx);
         {
             let tick_state = bundle.session.gameplay_tick_state_mut();
             tick_state
                 .audio_bridge
-                .set_volume_levels(options.music_volume, options.sfx_volume);
+                .set_volume_levels(eff_music, eff_sfx);
             tick_state.rain_effects_enabled = options.rain_effects_enabled;
         }
         if config
@@ -2580,6 +2582,7 @@ impl LiveGameplaySessionController {
             applied_display_mode: options.display_mode,
             applied_resolution_preset: options.resolution_preset,
             applied_vsync: options.vsync,
+            window_focused: true,
             options,
             options_state: shared_bridge::OptionsModalState::default(),
             active_radio_track: None,
@@ -3072,15 +3075,21 @@ impl LiveGameplaySessionController {
 
     fn apply_and_save_options(&mut self) {
         apply_renderer_graphics_options(&mut self.renderer, &self.options, &self.config.mission);
+        let (eff_music, eff_sfx) = self.options.effective_volume_levels();
         self.audio
             .bridge
-            .set_volume_levels(self.options.music_volume, self.options.sfx_volume);
+            .set_volume_levels(eff_music, eff_sfx);
         {
             let tick_state = self.session.gameplay_tick_state_mut();
             tick_state
                 .audio_bridge
-                .set_volume_levels(self.options.music_volume, self.options.sfx_volume);
+                .set_volume_levels(eff_music, eff_sfx);
             tick_state.rain_effects_enabled = self.options.rain_effects_enabled;
+        }
+        if !self.options.audio_enabled {
+            if let Some(output) = self.audio_output.as_mut() {
+                let _ = output.clear_queue();
+            }
         }
         let _ = self.options.save_to_dir(&save_profile::default_save_dir());
     }
@@ -3242,10 +3251,25 @@ impl LiveGameplaySessionController {
         self.input.on_raw_mouse_motion(dx, dy, enabled);
     }
 
-    /// Clear held movement/vehicle keys when the host window loses focus.
+    /// Clear held movement/vehicle keys when the host window loses focus, and
+    /// drain queued audio if `suspend_when_inactive` is enabled.
     pub fn on_focus_lost(&mut self) {
+        self.window_focused = false;
         self.input.on_focus_lost();
         self.gamepad.stop_rumble();
+        if self.options.suspend_when_inactive {
+            if let Some(output) = self.audio_output.as_mut() {
+                let _ = output.clear_queue();
+            }
+        }
+    }
+
+    /// Restore focus tracking when the host window regains focus without
+    /// releasing a burst of catch-up ticks.
+    pub fn on_focus_gained(&mut self) {
+        self.window_focused = true;
+        self.last_redraw = Some(Instant::now());
+        self.accumulated_ms = 0;
     }
 
     /// Update the gameplay presentation viewport after a window resize.
@@ -3358,13 +3382,15 @@ impl LiveGameplaySessionController {
             let tick = self.session.gameplay_tick_state();
             tick.salieri_garage.modal_open || tick.yellow_pete_gunshop.modal_open
         };
+        let suspended_inactive = !self.window_focused && self.options.suspend_when_inactive;
         let now = Instant::now();
         if self.pause_menu_open
             || self.options_state.open
             || city_service_modal_open
             || self.gameplay_stopped()
+            || suspended_inactive
         {
-            // A modal return or a scene change must not release a burst of old ticks.
+            // A modal return, inactive suspension, or scene change must not release a burst of old ticks.
             self.gamepad.stop_rumble();
             self.last_redraw = Some(now);
             self.accumulated_ms = 0;
@@ -3813,6 +3839,7 @@ impl LiveGameplaySessionController {
             && !self.options_state.open
             && !city_service_modal_open
             && !self.gameplay_stopped()
+            && !suspended_inactive
             && !self.session.present_mission_frame()?
         {
             self.next_frame_at = Instant::now() + Duration::from_millis(u64::from(FIXED_TICK_MS));
