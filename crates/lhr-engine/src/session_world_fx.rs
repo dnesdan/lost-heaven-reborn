@@ -9,25 +9,32 @@
 
 use crate::actor_world::{ActorSource, ActorVtable};
 use crate::collision_query::{CollisionLineOutputs, CollisionLineRequest, CollisionTraversalState};
+use crate::frame_emitor::{I3dEmitorState, PARTF_ALPHA_MASK};
+use crate::frame_light::{LIGHTMODE_DYNAMIC_LM, LIGHTMODE_LIGHTMAP};
 use crate::frame_lookup::ModelFrameLookup;
+use crate::frame_sector::sector_is_visible;
 use crate::frame_transform::{frm_wmat_valid, FrameKey, FrameKind};
 use crate::game_collision::{GameCollision, NoDynamicCollisionResolver};
 use crate::grenade_explosions::ThrowableKind;
 use crate::mission_load_session::{GameTickReport, MissionLoadSession};
-use crate::model_loading::ModelKey;
-use crate::scene_ownership::SectorKey;
-use glam::Vec3;
+use crate::model_loading::{ModelArena, ModelKey};
+use crate::scene_ownership::{SceneKey, SectorKey};
+use crate::session_effects::TexturedParticleVisual;
+use glam::{Mat4, Vec3};
 use lhr_render::{
-    DynamicLight, Renderer, WorldFxBatch, WorldFxBlend, WorldFxKind, MAX_DYNAMIC_LIGHTS,
+    DynamicLight, ProjectorMode, Renderer, SceneProjector, Texture, WorldFxBatch, WorldFxBlend,
+    WorldFxKind, MAX_DYNAMIC_LIGHTS, MAX_PROJECTORS,
 };
+use std::collections::HashSet;
 use std::f32::consts::TAU;
+use std::sync::Arc;
 
 /// Maximum coordinate magnitude accepted for reflected GPU coordinates.
 const MAX_WORLD_COORD: f32 = 1.0e8;
 /// Maximum distance (meters) from the camera for ambient night traffic car headlight spots.
-const MAX_TRAFFIC_HEADLIGHT_DIST_M: f32 = 45.0;
+const MAX_TRAFFIC_HEADLIGHT_DIST_M: f32 = 65.0;
 /// Maximum number of nearby night traffic cars that receive dynamic headlight spot lights.
-const MAX_TRAFFIC_HEADLIGHT_CARS: usize = 2;
+const MAX_TRAFFIC_HEADLIGHT_CARS: usize = 12;
 /// Default directional sun vector in PC space when no scene directional light is active.
 const DEFAULT_SUN_DIR_PC: [f32; 3] = [-0.35, -0.85, -0.35];
 /// Vertical lift (meters) applied to ground contact shadow quads to prevent Z-fighting.
@@ -690,8 +697,210 @@ fn for_each_police_beacon(
     }
 }
 
+/// Collect active non-baked `FrameKind::Light` point (`light_type == 1`) &
+/// spot (`light_type == 2`) lights from visible/active sectors in `arena`,
+/// sorted by ascending squared distance to `cam_pc` and truncated to
+/// `remaining_slots`.
+///
+/// Baked static lightmap lights (`LIGHTMODE_LIGHTMAP` without
+/// `LIGHTMODE_DYNAMIC_LM`) are strictly skipped so static lightmaps are never
+/// double-lit.
+fn collect_scene_dynamic_lights(
+    arena: &ModelArena,
+    scene_key: SceneKey,
+    cam_pc: [f32; 3],
+    remaining_slots: usize,
+) -> Vec<DynamicLight> {
+    if remaining_slots == 0 {
+        return Vec::new();
+    }
+    let Ok(scene) = arena.scene(scene_key) else {
+        return Vec::new();
+    };
+
+    let mut candidate_sectors: Vec<SectorKey> = Vec::with_capacity(16);
+    let mut push_sector = |sk: SectorKey, require_visible: bool| {
+        if candidate_sectors.contains(&sk) {
+            return;
+        }
+        let Ok(st) = arena.state(sk.frame()) else {
+            return;
+        };
+        if (st.flags & 1) == 0 {
+            return;
+        }
+        let Ok(sec) = arena.sector(sk) else {
+            return;
+        };
+        if require_visible && !sector_is_visible(sec.sector_flags) {
+            return;
+        }
+        candidate_sectors.push(sk);
+    };
+
+    if let Some(cam_sec) = arena
+        .scene_active_camera(scene_key)
+        .ok()
+        .flatten()
+        .and_then(|cam| arena.camera(cam).ok())
+        .and_then(|cam| cam.sector)
+    {
+        push_sector(cam_sec, false);
+    }
+    // Primary (0), Omni (2), and Near (3) retained sectors.
+    for retained in [scene.sectors[0], scene.sectors[2], scene.sectors[3]] {
+        push_sector(retained, false);
+    }
+    // Walk visible subsectors registered in the scene's sector ring.
+    let mut cursor = scene.sector_head;
+    for _ in 0..scene.sector_count {
+        let Some(sk) = cursor else {
+            break;
+        };
+        push_sector(sk, true);
+        cursor = arena.sector(sk).ok().and_then(|s| s.geometry.next);
+    }
+
+    let mut seen_lights: HashSet<u32> = HashSet::new();
+    let mut candidates: Vec<(f32, DynamicLight)> = Vec::new();
+
+    for sector_key in candidate_sectors {
+        let Ok(sector) = arena.sector(sector_key) else {
+            continue;
+        };
+        for &light_key in &sector.lights {
+            if !seen_lights.insert(light_key.0) {
+                continue;
+            }
+            let Ok(st) = arena.state(light_key) else {
+                continue;
+            };
+            if st.kind != FrameKind::Light || (st.flags & 1) == 0 {
+                continue;
+            }
+            let Ok(light) = arena.light(light_key) else {
+                continue;
+            };
+            if !matches!(light.light_type, 1 | 2) {
+                continue;
+            }
+            // Skip static baked lightmap lights so baked lightmaps are never double-lit.
+            let is_dynamic_candidate =
+                (light.mode & LIGHTMODE_LIGHTMAP == 0) || (light.mode & LIGHTMODE_DYNAMIC_LM != 0);
+            if !is_dynamic_candidate {
+                continue;
+            }
+
+            let pos_pc = if frm_wmat_valid(st.flags) {
+                [
+                    st.world.elements[12],
+                    st.world.elements[13],
+                    st.world.elements[14],
+                ]
+            } else if is_finite_vec3(light.position)
+                && (light.position[0] != 0.0
+                    || light.position[1] != 0.0
+                    || light.position[2] != 0.0)
+            {
+                light.position
+            } else {
+                [
+                    st.local.elements[12],
+                    st.local.elements[13],
+                    st.local.elements[14],
+                ]
+            };
+            if !is_finite_vec3(pos_pc) {
+                continue;
+            }
+
+            let raw_radius = if light.far_scaled.is_finite() && light.far_scaled > 0.0 {
+                light.far_scaled
+            } else {
+                light.range[1]
+            };
+            if !raw_radius.is_finite() || raw_radius <= 0.05 {
+                continue;
+            }
+            let radius = raw_radius.clamp(0.1, 250.0);
+
+            let dist_sq = dist_sq_3d(pos_pc, cam_pc);
+            let max_cull = radius + 180.0;
+            if !dist_sq.is_finite() || dist_sq > max_cull * max_cull {
+                continue;
+            }
+
+            let r = sanitize_finite(light.color[0]).clamp(0.0, 4.0);
+            let g = sanitize_finite(light.color[1]).clamp(0.0, 4.0);
+            let b = sanitize_finite(light.color[2]).clamp(0.0, 4.0);
+            if r.max(g).max(b) <= 0.001 {
+                continue;
+            }
+            let intensity = sanitize_finite(light.intensity).clamp(0.0, 8.0);
+            if intensity <= 0.005 {
+                continue;
+            }
+
+            let dyn_light = if light.light_type == 1 {
+                DynamicLight::point(reflect_z(pos_pc), radius, [r, g, b], intensity)
+            } else {
+                let raw_dir_pc = if is_finite_vec3(light.direction)
+                    && Vec3::from_array(light.direction).length_squared() > 1e-6
+                {
+                    light.direction
+                } else if frm_wmat_valid(st.flags) {
+                    [
+                        st.world.elements[8],
+                        st.world.elements[9],
+                        st.world.elements[10],
+                    ]
+                } else {
+                    [
+                        st.local.elements[8],
+                        st.local.elements[9],
+                        st.local.elements[10],
+                    ]
+                };
+                let dir_pc = Vec3::from_array(raw_dir_pc)
+                    .try_normalize()
+                    .unwrap_or(Vec3::NEG_Y);
+                let inner_half_deg = if light.cone[0].is_finite() && light.cone[0] > 0.0 {
+                    (light.cone[0] * 0.5).to_degrees().clamp(1.0, 88.0)
+                } else {
+                    15.0
+                };
+                let outer_half_deg = if light.cone[1].is_finite() && light.cone[1] > 0.0 {
+                    (light.cone[1] * 0.5)
+                        .to_degrees()
+                        .clamp(inner_half_deg + 0.5, 89.5)
+                } else {
+                    (inner_half_deg + 10.0).clamp(16.0, 89.5)
+                };
+                DynamicLight::spot(
+                    reflect_z(pos_pc),
+                    reflect_z(dir_pc.to_array()),
+                    radius,
+                    [r, g, b],
+                    intensity,
+                    inner_half_deg,
+                    outer_half_deg,
+                )
+            };
+
+            candidates.push((dist_sq, dyn_light));
+        }
+    }
+
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+    candidates
+        .into_iter()
+        .take(remaining_slots)
+        .map(|(_, light)| light)
+        .collect()
+}
+
 /// Build prioritized dynamic world-space point & spot lights in GPU RH space
-/// (`[x, y, -z]`), capped cleanly at [`MAX_DYNAMIC_LIGHTS`] (`8`).
+/// (`[x, y, -z]`), capped cleanly at [`MAX_DYNAMIC_LIGHTS`] (`64`).
 ///
 /// Priority order:
 /// 1. Active `NewExplosion` flash lights
@@ -699,7 +908,8 @@ fn for_each_police_beacon(
 /// 3. Player vehicle headlights (left & right spots when in car & headlights active)
 /// 4. Burning engines and Molotov fire zones (main pools before scatter fires)
 /// 5. Active police beacons
-/// 6. Nearby night traffic car headlights (up to 2 nearest within 45 m of camera)
+/// 6. Nearby night traffic car headlights (up to 12 nearest within 65 m of camera)
+/// 7. Active non-baked scene `FrameKind::Light` point & spot lights from visible/active sectors
 pub fn build_session_dynamic_lights(
     session: &MissionLoadSession,
     summary: &GameplayTickSummary,
@@ -841,14 +1051,14 @@ pub fn build_session_dynamic_lights(
         });
     }
 
-    // 6. Nearby night traffic car headlights (up to 2 nearest within 45 m of camera).
+    // 6. Nearby night traffic car headlights (up to 12 nearest within 65 m of camera).
+    let cam_pc = sanitize_vec3(summary.camera_pos);
     if lights.len() < MAX_DYNAMIC_LIGHTS
         && session.city_traffic_visible()
         && session.game_state().night_mission()
     {
-        let cam_pc = sanitize_vec3(summary.camera_pos);
         let max_dist_sq = MAX_TRAFFIC_HEADLIGHT_DIST_M * MAX_TRAFFIC_HEADLIGHT_DIST_M;
-        let mut nearest: [Option<(f32, usize)>; MAX_TRAFFIC_HEADLIGHT_CARS] = [None; 2];
+        let mut nearest: Vec<(f32, usize)> = Vec::new();
 
         for (idx, car) in gs.city_tick.traffic_cars.iter().enumerate() {
             if (gs.in_car.is_some() && car.car_actor == gs.in_car)
@@ -869,15 +1079,13 @@ pub fn build_session_dynamic_lights(
             if !dist_sq.is_finite() || dist_sq > max_dist_sq {
                 continue;
             }
-            if nearest[0].is_none_or(|(d0, _)| dist_sq < d0) {
-                nearest[1] = nearest[0];
-                nearest[0] = Some((dist_sq, idx));
-            } else if nearest[1].is_none_or(|(d1, _)| dist_sq < d1) {
-                nearest[1] = Some((dist_sq, idx));
-            }
+            nearest.push((dist_sq, idx));
         }
 
-        for (_, idx) in nearest.into_iter().flatten() {
+        nearest.sort_by(|a, b| a.0.total_cmp(&b.0));
+        nearest.truncate(MAX_TRAFFIC_HEADLIGHT_CARS);
+
+        for (_, idx) in nearest {
             if lights.len() >= MAX_DYNAMIC_LIGHTS {
                 break;
             }
@@ -910,7 +1118,441 @@ pub fn build_session_dynamic_lights(
         }
     }
 
+    // 7. Active non-baked scene `FrameKind::Light` point & spot lights from visible/active sectors.
+    if lights.len() < MAX_DYNAMIC_LIGHTS {
+        if let Ok(Some(scene_key)) = session.scene() {
+            let remaining = MAX_DYNAMIC_LIGHTS - lights.len();
+            for scene_light in
+                collect_scene_dynamic_lights(session.arena(), scene_key, cam_pc, remaining)
+            {
+                push_light_capped(&mut lights, scene_light);
+            }
+        }
+    }
+
     lights
+}
+
+/// Extract orthonormal 3D world `(pos, right, up, fwd)` in PC LH space from a
+/// live arena frame transform (`Row 0 = +X right`, `Row 1 = +Y up`,
+/// `Row 2 = +Z fwd`, `Row 3 = translation`).
+fn frame_world_basis_pc(arena: &ModelArena, frame: FrameKey) -> Option<(Vec3, Vec3, Vec3, Vec3)> {
+    let state = arena.state(frame).ok()?;
+    let m = if frm_wmat_valid(state.flags) {
+        state.world.elements
+    } else {
+        state.local.elements
+    };
+    let pos = [m[12], m[13], m[14]];
+    let right_raw = [m[0], m[1], m[2]];
+    let up_raw = [m[4], m[5], m[6]];
+    let fwd_raw = [m[8], m[9], m[10]];
+    if !is_finite_vec3(pos)
+        || !is_finite_vec3(right_raw)
+        || !is_finite_vec3(up_raw)
+        || !is_finite_vec3(fwd_raw)
+    {
+        return None;
+    }
+    let fwd = Vec3::from_array(fwd_raw).try_normalize()?;
+    let up_hint = Vec3::from_array(up_raw)
+        .try_normalize()
+        .filter(|u| u.cross(fwd).length_squared() > 1e-6)
+        .unwrap_or_else(|| if fwd.y.abs() < 0.99 { Vec3::Y } else { Vec3::Z });
+    let right = up_hint
+        .cross(fwd)
+        .try_normalize()
+        .or_else(|| Vec3::from_array(right_raw).try_normalize())?;
+    let up = fwd.cross(right).try_normalize()?;
+    Some((Vec3::from_array(sanitize_vec3(pos)), right, up, fwd))
+}
+
+/// Build orthonormal 3D `(right, up, fwd)` in PC LH space from yaw, nose-up
+/// pitch (`+` uphill/squat, `-` downhill/dive), and roll around forward.
+fn basis_from_yaw_pitch_roll_pc(yaw_rad: f32, pitch_rad: f32, roll_rad: f32) -> (Vec3, Vec3, Vec3) {
+    let (fwd_h, right_h) = horizontal_basis_pc(yaw_rad);
+    let fwd0 = Vec3::from_array(fwd_h);
+    let right0 = Vec3::from_array(right_h);
+    let up0 = Vec3::Y;
+
+    let (sin_p, cos_p) = sanitize_finite(pitch_rad).clamp(-1.35, 1.35).sin_cos();
+    let fwd1 = (fwd0 * cos_p + up0 * sin_p).try_normalize().unwrap_or(fwd0);
+    let up1 = (up0 * cos_p - fwd0 * sin_p).try_normalize().unwrap_or(up0);
+
+    let (sin_r, cos_r) = sanitize_finite(roll_rad).sin_cos();
+    let right = (right0 * cos_r + up1 * sin_r)
+        .try_normalize()
+        .unwrap_or(right0);
+    let up = (up1 * cos_r - right0 * sin_r)
+        .try_normalize()
+        .unwrap_or(up1);
+    (right, up, fwd1)
+}
+
+/// Build orthonormal 3D `(right, up, fwd)` in PC LH space from a 3D forward vector.
+fn basis_from_dir_3d_pc(dir: [f32; 3]) -> Option<(Vec3, Vec3, Vec3)> {
+    if !is_finite_vec3(dir) {
+        return None;
+    }
+    let fwd = Vec3::from_array(dir).try_normalize()?;
+    let up_hint = if fwd.y.abs() < 0.99 { Vec3::Y } else { Vec3::Z };
+    let right = up_hint.cross(fwd).try_normalize()?;
+    let up = fwd.cross(right).try_normalize()?;
+    Some((right, up, fwd))
+}
+
+fn resolve_player_car_frame(session: &MissionLoadSession) -> Option<FrameKey> {
+    let gs = session.gameplay_tick_state();
+    let car_actor = gs.in_car?;
+    if let Some(loader) = session.loader() {
+        if let Ok(base) = loader.content.actors.world.state(car_actor) {
+            if let Some(frame_ref) = base.frame_id() {
+                let key = FrameKey(frame_ref.identity());
+                let lookup = ModelFrameLookup::borrow(session.arena(), true);
+                if lookup.reference(key).ok() == Some(frame_ref) {
+                    return Some(key);
+                }
+            }
+        }
+    }
+    if let Some((car_frame, _)) = gs.active_car_brake_lights.as_ref() {
+        if session.arena().frame(*car_frame).is_ok() {
+            return Some(*car_frame);
+        }
+    }
+    gs.city_tick
+        .traffic_cars
+        .iter()
+        .find(|car| car.car_actor == Some(car_actor))
+        .map(|car| car.frame)
+        .filter(|&f| session.arena().frame(f).is_ok())
+}
+
+fn resolve_player_car_basis_pc(
+    session: &MissionLoadSession,
+    summary: &GameplayTickSummary,
+) -> (Vec3, Vec3, Vec3, Vec3) {
+    let summary_pos = Vec3::from_array(sanitize_vec3(summary.player_pos));
+    if let Some(car_frame) = resolve_player_car_frame(session) {
+        if let Some((frame_pos, right, up, fwd)) = frame_world_basis_pc(session.arena(), car_frame)
+        {
+            let pos = if (frame_pos - summary_pos).length_squared() <= 16.0 {
+                frame_pos
+            } else {
+                summary_pos
+            };
+            return (pos, right, up, fwd);
+        }
+    }
+    let gs = session.gameplay_tick_state();
+    let (right, up, fwd) = basis_from_yaw_pitch_roll_pc(
+        summary.player_yaw,
+        gs.vehicle_drive.body_pitch_rad,
+        gs.vehicle_drive.body_roll_rad + gs.vehicle_drive.rollover_angle_rad,
+    );
+    (summary_pos, right, up, fwd)
+}
+
+/// Pitch a PC-space `(fwd, up)` frame downward by `pitch_deg` (negative values
+/// tilt the beam downward toward the road surface).
+fn pitch_beam_pc(fwd_pc: Vec3, up_pc: Vec3, pitch_deg: f32) -> (Vec3, Vec3) {
+    let (sin_p, cos_p) = pitch_deg.to_radians().sin_cos();
+    let beam_dir = (fwd_pc * cos_p + up_pc * sin_p)
+        .try_normalize()
+        .unwrap_or(fwd_pc);
+    let beam_up = (up_pc * cos_p - fwd_pc * sin_p)
+        .try_normalize()
+        .unwrap_or(up_pc);
+    (beam_dir, beam_up)
+}
+
+fn player_car_braking_or_reversing(
+    session: &MissionLoadSession,
+    in_car: bool,
+    car_gear: i32,
+    brake_input: f32,
+    handbrake: bool,
+) -> (bool, bool) {
+    let gs = session.gameplay_tick_state();
+    if (!in_car && gs.in_car.is_none()) || gs.player_vehicle_disabled() {
+        return (false, false);
+    }
+    let reversing = car_gear < 0
+        || gs.car_gear < 0
+        || gs.vehicle_drive.gear < 0
+        || (gs.car_speed_mps.is_finite() && gs.car_speed_mps < -0.25);
+    let brake_lights_on = gs
+        .active_car_brake_lights
+        .as_ref()
+        .is_some_and(|(_, frames)| {
+            frames
+                .iter()
+                .any(|&f| session.arena().graph.frame_is_on(f).unwrap_or(false))
+        });
+    let decelerating = gs.car_speed_mps.is_finite()
+        && gs.prev_car_speed_mps.is_finite()
+        && gs.car_speed_mps > 0.4
+        && gs.car_speed_mps + 0.05 < gs.prev_car_speed_mps;
+    let braking = (brake_input.is_finite() && brake_input > 0.05)
+        || handbrake
+        || brake_lights_on
+        || decelerating
+        || (gs.vehicle_drive.reverse_hold_s.is_finite() && gs.vehicle_drive.reverse_hold_s > 0.0)
+        || (gs.vehicle_drive.body_pitch_rad.is_finite()
+            && gs.vehicle_drive.body_pitch_rad < -0.015)
+        || (gs.vehicle_drive.drift_slip.is_finite() && gs.vehicle_drive.drift_slip > 0.15);
+    (braking, reversing)
+}
+
+fn push_projector_slot(
+    out_projectors: &mut Vec<SceneProjector>,
+    out_textures: &mut Vec<Option<Arc<Texture>>>,
+    mut projector: SceneProjector,
+    texture: Option<Arc<Texture>>,
+) {
+    if out_projectors.len() >= MAX_PROJECTORS {
+        return;
+    }
+    if !projector.alpha.is_finite() || projector.alpha <= 0.0 {
+        return;
+    }
+    let slot = out_projectors.len() as u32;
+    projector.texture_layer = texture.as_ref().map(|_| slot);
+    out_projectors.push(projector);
+    out_textures.push(texture);
+}
+
+/// Build up to [`MAX_PROJECTORS`] (`8`) prioritized 3D GPU world-space
+/// projectors and paired optional atlas textures for the current frame:
+///
+/// 1. Visible native `FrameKind::Projector` frames nearest camera from
+///    `scene_projectors`.
+/// 2. Player car headlights when [`MissionLoadSession::headlights_active`] is
+///    true, using the car's full 3D pitch/roll/yaw orientation pitched down
+///    `-7°`, perspective scale `(4.2, 2.6, 26.0)`, [`ProjectorMode::AddFade`],
+///    and `default_headlight_tex` (or `analytic_shape = 0`).
+/// 3. Player car rear brake/reverse projection when braking or reversing
+///    (`analytic_shape = 1`, [`ProjectorMode::AddFade`]).
+/// 4. Up to 4 nearest night traffic vehicles with headlights ON using their
+///    real 3D orientation (`default_headlight_tex` or `analytic_shape = 0`).
+pub fn build_session_projectors(
+    session: &MissionLoadSession,
+    summary: &GameTickReport,
+    scene_projectors: &[(SceneProjector, Option<Arc<Texture>>)],
+    default_headlight_tex: Option<&Arc<Texture>>,
+) -> (Vec<SceneProjector>, Vec<Option<Arc<Texture>>>) {
+    let fx_summary = GameplayTickSummary::from_report(summary);
+    build_session_projectors_for_summary(
+        session,
+        &fx_summary,
+        summary.in_car,
+        summary.car_gear,
+        summary.audio_input.brake_input,
+        summary.audio_input.handbrake,
+        scene_projectors,
+        default_headlight_tex,
+    )
+}
+
+/// Summary-based variant of [`build_session_projectors`] for host callers that
+/// hold a [`GameplayTickSummary`] rather than a full [`GameTickReport`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_session_projectors_for_summary(
+    session: &MissionLoadSession,
+    summary: &GameplayTickSummary,
+    in_car: bool,
+    car_gear: i32,
+    brake_input: f32,
+    handbrake: bool,
+    scene_projectors: &[(SceneProjector, Option<Arc<Texture>>)],
+    default_headlight_tex: Option<&Arc<Texture>>,
+) -> (Vec<SceneProjector>, Vec<Option<Arc<Texture>>>) {
+    let mut out_projectors = Vec::with_capacity(MAX_PROJECTORS);
+    let mut out_textures = Vec::with_capacity(MAX_PROJECTORS);
+    let cam_pc = sanitize_vec3(summary.camera_pos);
+    let cam_gpu = Vec3::from_array(reflect_z(cam_pc));
+
+    // 1. Visible native `FrameKind::Projector` frames nearest camera.
+    if !scene_projectors.is_empty() {
+        let mut native_sorted: Vec<(f32, usize)> = Vec::with_capacity(scene_projectors.len());
+        for (idx, (proj, _)) in scene_projectors.iter().enumerate() {
+            if !proj.alpha.is_finite()
+                || proj.alpha <= 0.0
+                || !proj.reverse.is_finite()
+                || proj.inv_world.iter().flatten().any(|v| !v.is_finite())
+                || proj.direction.iter().any(|v| !v.is_finite())
+                || proj.color.iter().any(|v| !v.is_finite())
+            {
+                continue;
+            }
+            let inv_world = Mat4::from_cols_array_2d(&proj.inv_world);
+            let det = inv_world.determinant();
+            if !det.is_finite() || det.abs() <= 1e-12 {
+                continue;
+            }
+            let origin_gpu = inv_world.inverse().w_axis.truncate();
+            if !origin_gpu.is_finite() {
+                continue;
+            }
+            let dist_sq = (origin_gpu - cam_gpu).length_squared();
+            if dist_sq.is_finite() {
+                native_sorted.push((dist_sq, idx));
+            }
+        }
+        native_sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, idx) in native_sorted {
+            if out_projectors.len() >= MAX_PROJECTORS {
+                break;
+            }
+            let (proj, tex) = &scene_projectors[idx];
+            push_projector_slot(&mut out_projectors, &mut out_textures, *proj, tex.clone());
+        }
+    }
+
+    // 2. Player car headlights when active (3D pitch/roll/yaw, -7° down, scale 4.2 x 2.6 x 26.0).
+    let mut cached_player_basis: Option<(Vec3, Vec3, Vec3, Vec3)> = None;
+    if out_projectors.len() < MAX_PROJECTORS && session.headlights_active() {
+        let basis = resolve_player_car_basis_pc(session, summary);
+        cached_player_basis = Some(basis);
+        let (car_pos_pc, _right_pc, up_pc, fwd_pc) = basis;
+        let origin_pc = car_pos_pc + fwd_pc * 2.15 + up_pc * 0.78;
+        let (beam_dir_pc, beam_up_pc) = pitch_beam_pc(fwd_pc, up_pc, -7.0);
+        let mut proj = SceneProjector::perspective(
+            reflect_z(origin_pc.to_array()),
+            reflect_z(beam_dir_pc.to_array()),
+            reflect_z(beam_up_pc.to_array()),
+            4.2 / 26.0,
+            2.6 / 26.0,
+            26.0,
+            [1.0, 0.94, 0.76],
+            0.85,
+            ProjectorMode::AddFade,
+            None,
+            0,
+        );
+        proj.reverse = 0.05;
+        push_projector_slot(
+            &mut out_projectors,
+            &mut out_textures,
+            proj,
+            default_headlight_tex.cloned(),
+        );
+    }
+
+    // 3. Player car rear brake/reverse projection when braking or reversing.
+    if out_projectors.len() < MAX_PROJECTORS {
+        let (braking, reversing) =
+            player_car_braking_or_reversing(session, in_car, car_gear, brake_input, handbrake);
+        if braking || reversing {
+            let (car_pos_pc, _right_pc, up_pc, fwd_pc) = cached_player_basis
+                .unwrap_or_else(|| resolve_player_car_basis_pc(session, summary));
+            let origin_pc = car_pos_pc - fwd_pc * 2.15 + up_pc * 0.72;
+            let (beam_dir_pc, beam_up_pc) = pitch_beam_pc(-fwd_pc, up_pc, -18.0);
+            let (color, alpha, half_w, half_h, range) = match (braking, reversing) {
+                (true, true) => ([1.0, 0.32, 0.18], 0.78, 2.0, 1.5, 7.0),
+                (true, false) => ([1.0, 0.08, 0.05], 0.72, 1.9, 1.4, 6.5),
+                (false, true) => ([1.0, 0.94, 0.80], 0.68, 2.1, 1.5, 7.5),
+                (false, false) => unreachable!(),
+            };
+            let mut proj = SceneProjector::perspective(
+                reflect_z(origin_pc.to_array()),
+                reflect_z(beam_dir_pc.to_array()),
+                reflect_z(beam_up_pc.to_array()),
+                half_w / range,
+                half_h / range,
+                range,
+                color,
+                alpha,
+                ProjectorMode::AddFade,
+                None,
+                1,
+            );
+            proj.reverse = 0.05;
+            push_projector_slot(&mut out_projectors, &mut out_textures, proj, None);
+        }
+    }
+
+    // 4. Up to 4 nearest night traffic vehicles with headlights ON (real 3D orientation).
+    let gs = session.gameplay_tick_state();
+    if out_projectors.len() < MAX_PROJECTORS
+        && session.city_traffic_visible()
+        && session.game_state().night_mission()
+    {
+        let max_dist_sq = MAX_TRAFFIC_HEADLIGHT_DIST_M * MAX_TRAFFIC_HEADLIGHT_DIST_M;
+        let mut nearest: Vec<(f32, usize)> = Vec::new();
+        for (idx, car) in gs.city_tick.traffic_cars.iter().enumerate() {
+            if (gs.in_car.is_some() && car.car_actor == gs.in_car)
+                || gs.vehicle_disabled(car.frame)
+                || !is_finite_vec3(car.pos)
+                || !is_finite_vec3(car.dir)
+            {
+                continue;
+            }
+            if Vec3::from_array(car.dir).length_squared() < 1e-6 {
+                continue;
+            }
+            let d_sq = dist_sq_3d(car.pos, cam_pc);
+            if !d_sq.is_finite() || d_sq > max_dist_sq {
+                continue;
+            }
+            nearest.push((d_sq, idx));
+        }
+        nearest.sort_by(|a, b| a.0.total_cmp(&b.0));
+        nearest.truncate(4);
+
+        let arena = session.arena();
+        for (d_sq, idx) in nearest {
+            if out_projectors.len() >= MAX_PROJECTORS {
+                break;
+            }
+            let car = &gs.city_tick.traffic_cars[idx];
+            let car_pos_fallback = Vec3::from_array(sanitize_vec3(car.pos));
+            let basis = frame_world_basis_pc(arena, car.frame)
+                .map(|(fpos, right, up, fwd)| {
+                    let pos = if (fpos - car_pos_fallback).length_squared() <= 16.0 {
+                        fpos
+                    } else {
+                        car_pos_fallback
+                    };
+                    (pos, right, up, fwd)
+                })
+                .or_else(|| {
+                    basis_from_dir_3d_pc(car.dir).map(|(r, u, f)| (car_pos_fallback, r, u, f))
+                });
+            let Some((car_pos_pc, _right_pc, up_pc, fwd_pc)) = basis else {
+                continue;
+            };
+            let fade = shadow_distance_fade(d_sq, MAX_TRAFFIC_HEADLIGHT_DIST_M);
+            let alpha = (0.68 * fade).clamp(0.0, 0.75);
+            if alpha <= 0.01 {
+                continue;
+            }
+            let origin_pc = car_pos_pc + fwd_pc * 2.1 + up_pc * 0.76;
+            let (beam_dir_pc, beam_up_pc) = pitch_beam_pc(fwd_pc, up_pc, -7.0);
+            let mut proj = SceneProjector::perspective(
+                reflect_z(origin_pc.to_array()),
+                reflect_z(beam_dir_pc.to_array()),
+                reflect_z(beam_up_pc.to_array()),
+                3.4 / 20.0,
+                2.1 / 20.0,
+                20.0,
+                [1.0, 0.90, 0.68],
+                alpha,
+                ProjectorMode::AddFade,
+                None,
+                0,
+            );
+            proj.reverse = 0.05;
+            push_projector_slot(
+                &mut out_projectors,
+                &mut out_textures,
+                proj,
+                default_headlight_tex.cloned(),
+            );
+        }
+    }
+
+    (out_projectors, out_textures)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -949,57 +1591,380 @@ fn rotated_billboard_axes(right: [f32; 3], up: [f32; 3], angle_rad: f32) -> ([f3
     (rot_r.to_array(), rot_u.to_array())
 }
 
-// Host visualization of the live C_Particle instances. WorldFx supplies
-// procedural shapes. LS3DF mesh and material animation remain outside it.
-// Preserve world position, scale, facing, opacity and the blend family
+// Host visualization of live `C_effects` (`effects.bin` static & script
+// `C_Particle`) instances. Uses decoded static/animated sprite textures via
+// `WorldFxBatch::push_textured_billboard` when available, falling back to
+// procedural WorldFx shapes only when the template material carries no texture
 // (mafia-re 2a0d9f5 ls3df/I3D/visuals/I3d_particle.h:7-13).
+fn push_textured_particle_visuals(
+    batch: &mut WorldFxBatch,
+    visuals: impl IntoIterator<Item = TexturedParticleVisual>,
+    cam: &CameraBasisRh,
+    time: f32,
+) {
+    for visual in visuals {
+        if batch.len() >= lhr_render::MAX_WORLD_FX_QUADS {
+            break;
+        }
+        let alpha = (sanitize_finite(visual.color[3]) * sanitize_finite(visual.transparency))
+            .clamp(0.0, 1.0);
+        if alpha <= 0.0 || !is_finite_vec3(visual.pos) {
+            continue;
+        }
+        let (right, up, x, y) = if visual.billboard {
+            let (right, up) = rotated_billboard_axes(cam.right, cam.up, visual.roll_rad);
+            (right, up, 0usize, 1usize)
+        } else {
+            // Project the two broad axes of a mesh in its own orientation.
+            let q = visual.rot;
+            let raw_rot = glam::Quat::from_xyzw(
+                sanitize_finite(q.v.x),
+                sanitize_finite(q.v.y),
+                sanitize_finite(q.v.z),
+                sanitize_finite(q.s),
+            );
+            let rotation = if raw_rot.length_squared() > 1e-12 {
+                raw_rot.normalize()
+            } else {
+                glam::Quat::IDENTITY
+            };
+            let mut axes = [0usize, 1, 2];
+            axes.sort_by(|&a, &b| visual.size[b].total_cmp(&visual.size[a]));
+            let axis = |i: usize| reflect_z((rotation * Vec3::AXES[i]).to_array());
+            (axis(axes[0]), axis(axes[1]), axes[0], axes[1])
+        };
+        let half_w = 0.5 * sanitize_finite(visual.size[x]) * sanitize_finite(visual.scale[x]);
+        let half_h = 0.5 * sanitize_finite(visual.size[y]) * sanitize_finite(visual.scale[y]);
+        if !half_w.is_finite() || !half_h.is_finite() || half_w <= 0.0 || half_h <= 0.0 {
+            continue;
+        }
+        if let Some(texture) = visual.texture {
+            let blend = if visual.additive {
+                WorldFxBlend::Additive
+            } else {
+                WorldFxBlend::Alpha
+            };
+            batch.push_textured_billboard(
+                reflect_z(visual.pos),
+                right,
+                up,
+                half_w,
+                half_h,
+                [0.0, 0.0],
+                [1.0, 1.0],
+                [1.0, 1.0, 1.0, alpha],
+                blend,
+                texture,
+            );
+        } else {
+            let color = [
+                sanitize_finite(visual.color[0]).clamp(0.0, 1.0),
+                sanitize_finite(visual.color[1]).clamp(0.0, 1.0),
+                sanitize_finite(visual.color[2]).clamp(0.0, 1.0),
+                alpha,
+            ];
+            let (blend, kind) = match visual.part_flags & 3 {
+                0 if visual.animated => (WorldFxBlend::Additive, WorldFxKind::Flame),
+                0 => (WorldFxBlend::Additive, WorldFxKind::Glow),
+                2 if visual.billboard => (WorldFxBlend::Alpha, WorldFxKind::Smoke),
+                _ => (WorldFxBlend::Alpha, WorldFxKind::Solid),
+            };
+            batch.push_billboard(
+                reflect_z(visual.pos),
+                right,
+                up,
+                half_w,
+                half_h,
+                color,
+                kind,
+                blend,
+                time,
+            );
+        }
+    }
+}
+
 fn push_script_particles(
     batch: &mut WorldFxBatch,
     session: &MissionLoadSession,
     cam: &CameraBasisRh,
     time: f32,
 ) {
-    for (visual, sprite) in session.effects().particle_visuals() {
+    push_textured_particle_visuals(
+        batch,
+        session.effects().textured_particle_visuals(),
+        cam,
+        time,
+    );
+}
+
+struct EmitorSpriteInfo {
+    half_w: f32,
+    half_h: f32,
+    color: [f32; 4],
+    additive: bool,
+    texture: Option<Arc<Texture>>,
+}
+
+fn decode_emitor_texture(
+    owner: &crate::loaded_visual_resources::LoadedVisualResources,
+    tex_key: crate::visual_resources::TextureKey,
+    material_flags: u32,
+    effects: &crate::session_effects::SessionEffects,
+) -> Option<Arc<Texture>> {
+    const MATF_TXT_ALPHA: u32 = 0x4000_0000;
+    const MATF_CKEY_ALPHA: u32 = 0x2000_0000;
+    let preserve_color_alpha = (material_flags & (MATF_CKEY_ALPHA | MATF_TXT_ALPHA)) != 0;
+    let cache_key = (tex_key.0, u32::from(preserve_color_alpha));
+    effects.get_or_cache_emitor_texture(cache_key, || {
+        let pixels = owner.inspection_texture_pixels(tex_key).ok()?;
+        let color = &pixels.color;
+        let width = color.width;
+        let height = color.height;
+        let size = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        if width == 0 || height == 0 || color.rgba.len() != size {
+            return None;
+        }
+        let mut rgba = Vec::new();
+        rgba.try_reserve_exact(size).ok()?;
+        rgba.extend_from_slice(&color.rgba);
+        if let Some(mask) = pixels.alpha.as_ref() {
+            if (mask.width, mask.height) == (width, height) && mask.rgba.len() == size {
+                let gray = mask
+                    .rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| pixel[0] == pixel[1] && pixel[1] == pixel[2]);
+                for (index, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    pixel[3] = if gray { mask.rgba[index * 4] } else { 255 };
+                }
+            }
+        } else if !preserve_color_alpha {
+            for pixel in rgba.as_chunks_mut::<4>().0.iter_mut() {
+                pixel[3] = 255;
+            }
+        }
+        Some(Arc::new(Texture {
+            width,
+            height,
+            rgba,
+            repeat: [false, false],
+        }))
+    })
+}
+
+fn resolve_emitor_sprite_info(
+    arena: &ModelArena,
+    emitor: &I3dEmitorState,
+    effects: &crate::session_effects::SessionEffects,
+) -> EmitorSpriteInfo {
+    const MATF_ADD_MODE: u32 = 0x8000_0000;
+    let scale = sanitize_finite(emitor.scale).abs().clamp(0.05, 10.0);
+    let mut half_w = 0.35 * scale;
+    let mut half_h = 0.35 * scale;
+    let mut additive = (emitor.part_flags & PARTF_ALPHA_MASK) == 0;
+    let mut alpha = 0.78_f32;
+    let mut texture = None;
+
+    if let (Some(mesh_handle), Some(owner)) = (emitor.mesh, arena.loaded_visual_resources()) {
+        let resources = owner.objects().managed().resources();
+        if let Some(level_key) = resources
+            .mesh_object(mesh_handle.0)
+            .ok()
+            .and_then(|mesh| mesh.levels[0])
+        {
+            if let Ok(lod) = resources.mesh_level(level_key) {
+                let sx = sanitize_finite(lod.bbox[1][0] - lod.bbox[0][0]).abs();
+                let sy = sanitize_finite(lod.bbox[1][1] - lod.bbox[0][1]).abs();
+                let sz = sanitize_finite(lod.bbox[1][2] - lod.bbox[0][2]).abs();
+                let fallback = 0.5 * sx.max(sy).max(sz).max(0.25);
+                half_w = if sx > 1e-4 { 0.5 * sx } else { fallback };
+                half_h = if sy > 1e-4 { 0.5 * sy } else { fallback };
+
+                if let Some(material) = lod
+                    .fgroups
+                    .and_then(|group| resources.face_group_material(group).ok().flatten())
+                    .and_then(|mat_key| resources.material(mat_key).ok())
+                {
+                    if (material.flags & MATF_ADD_MODE) != 0 {
+                        additive = true;
+                    }
+                    alpha = sanitize_finite(material.alpha).clamp(0.0, 1.0);
+                    let tex_key = material.texture.or_else(|| {
+                        material
+                            .animation
+                            .as_ref()
+                            .and_then(|anim| anim.textures.iter().flatten().copied().next())
+                    });
+                    if let Some(tex_key) = tex_key {
+                        texture = decode_emitor_texture(owner, tex_key, material.flags, effects);
+                    }
+                }
+            }
+        }
+    }
+
+    let color = [
+        sanitize_finite(emitor.color[0]).clamp(0.0, 1.0),
+        sanitize_finite(emitor.color[1]).clamp(0.0, 1.0),
+        sanitize_finite(emitor.color[2]).clamp(0.0, 1.0),
+        alpha,
+    ];
+    EmitorSpriteInfo {
+        half_w,
+        half_h,
+        color,
+        additive,
+        texture,
+    }
+}
+
+/// Emit live active element billboards for every ON `I3D_emitor` frame in
+/// `arena` (frames with `loaded.emitor.is_some()`), using decoded sprite
+/// textures cached on `effects` via [`WorldFxBatch::push_textured_billboard`]
+/// when available and procedural smoke/glow fallback otherwise.
+fn push_frame_emitor_particles_from_arena(
+    batch: &mut WorldFxBatch,
+    arena: &ModelArena,
+    effects: &crate::session_effects::SessionEffects,
+    cam: &CameraBasisRh,
+    cam_pc: [f32; 3],
+    safe_time: f32,
+) {
+    const MAX_EMITOR_DIST_SQ: f32 = 180.0 * 180.0;
+
+    for loaded in &arena.frames {
         if batch.len() >= lhr_render::MAX_WORLD_FX_QUADS {
             break;
         }
-        let pos = [visual.pos.x, visual.pos.y, visual.pos.z];
-        let mut color = sprite.color;
-        color[3] = (color[3] * visual.transparency).clamp(0.0, 1.0);
-        if color[3] <= 0.0 || !is_finite_vec3(pos) {
+        if !loaded.is_alive() {
             continue;
         }
-        let q = visual.rot;
-        let (right, up, x, y) = if visual.billboard {
-            let roll = 2.0 * q.v.z.atan2(q.s);
-            let (right, up) = rotated_billboard_axes(cam.right, cam.up, roll);
-            (right, up, 0, 1)
+        let Some(emitor) = loaded.emitor.as_ref() else {
+            continue;
+        };
+        if emitor.elements.is_empty() {
+            continue;
+        }
+        let Ok(emitor_state) = arena.state(loaded.key) else {
+            continue;
+        };
+        if (emitor_state.flags & 1) == 0 {
+            continue;
+        }
+
+        let sprite = resolve_emitor_sprite_info(arena, emitor, effects);
+        if sprite.color[3] <= 0.01 {
+            continue;
+        }
+        let blend = if sprite.additive {
+            WorldFxBlend::Additive
         } else {
-            // Project the two broad axes of a mesh in its own orientation.
-            let rotation = glam::Quat::from_xyzw(q.v.x, q.v.y, q.v.z, q.s);
-            let mut axes = [0, 1, 2];
-            axes.sort_by(|&a, &b| sprite.size[b].total_cmp(&sprite.size[a]));
-            let axis = |i: usize| reflect_z((rotation * Vec3::AXES[i]).to_array());
-            (axis(axes[0]), axis(axes[1]), axes[0], axes[1])
+            WorldFxBlend::Alpha
         };
-        let (blend, kind) = match visual.part_flags & 3 {
-            0 if sprite.animated => (WorldFxBlend::Additive, WorldFxKind::Flame),
-            0 => (WorldFxBlend::Additive, WorldFxKind::Glow),
-            2 if visual.billboard => (WorldFxBlend::Alpha, WorldFxKind::Smoke),
-            _ => (WorldFxBlend::Alpha, WorldFxKind::Solid),
-        };
-        batch.push_billboard(
-            reflect_z(pos),
-            right,
-            up,
-            0.5 * sprite.size[x] * visual.scale.component(x),
-            0.5 * sprite.size[y] * visual.scale.component(y),
-            color,
-            kind,
-            blend,
-            time,
-        );
+
+        for &elem_key in &emitor.elements {
+            if batch.len() >= lhr_render::MAX_WORLD_FX_QUADS {
+                break;
+            }
+            let Ok(elem_state) = arena.state(elem_key) else {
+                continue;
+            };
+            if (elem_state.flags & 1) == 0 {
+                continue;
+            }
+            let m = if frm_wmat_valid(elem_state.flags) {
+                elem_state.world.elements
+            } else {
+                elem_state.local.elements
+            };
+            let pos_pc = [m[12], m[13], m[14]];
+            if !is_finite_vec3(pos_pc) {
+                continue;
+            }
+            let dist_sq = dist_sq_3d(pos_pc, cam_pc);
+            if !dist_sq.is_finite() || dist_sq > MAX_EMITOR_DIST_SQ {
+                continue;
+            }
+
+            let sx = Vec3::new(m[0], m[1], m[2]).length();
+            let sy = Vec3::new(m[4], m[5], m[6]).length();
+            let scale_x = if sx.is_finite() && sx > 1e-4 { sx } else { 1.0 };
+            let scale_y = if sy.is_finite() && sy > 1e-4 { sy } else { 1.0 };
+            let half_w = (sprite.half_w * scale_x).clamp(0.02, 25.0);
+            let half_h = (sprite.half_h * scale_y).clamp(0.02, 25.0);
+
+            let (right, up) = if emitor.billboard {
+                (cam.right, cam.up)
+            } else {
+                let r_raw = [m[0], m[1], m[2]];
+                let u_raw = [m[4], m[5], m[6]];
+                let r = is_finite_vec3(r_raw)
+                    .then(|| Vec3::from_array(reflect_z(r_raw)).try_normalize())
+                    .flatten()
+                    .map(|v| v.to_array())
+                    .unwrap_or(cam.right);
+                let u = is_finite_vec3(u_raw)
+                    .then(|| Vec3::from_array(reflect_z(u_raw)).try_normalize())
+                    .flatten()
+                    .map(|v| v.to_array())
+                    .unwrap_or(cam.up);
+                (r, u)
+            };
+
+            if let Some(ref texture) = sprite.texture {
+                batch.push_textured_billboard(
+                    reflect_z(pos_pc),
+                    right,
+                    up,
+                    half_w,
+                    half_h,
+                    [0.0, 0.0],
+                    [1.0, 1.0],
+                    sprite.color,
+                    blend,
+                    Arc::clone(texture),
+                );
+            } else {
+                let kind = if sprite.additive {
+                    WorldFxKind::Glow
+                } else {
+                    WorldFxKind::Smoke
+                };
+                batch.push_billboard(
+                    reflect_z(pos_pc),
+                    right,
+                    up,
+                    half_w,
+                    half_h,
+                    sprite.color,
+                    kind,
+                    blend,
+                    safe_time + (elem_key.0 as f32) * 0.17,
+                );
+            }
+        }
     }
+}
+
+fn push_frame_emitor_particles(
+    batch: &mut WorldFxBatch,
+    session: &MissionLoadSession,
+    cam: &CameraBasisRh,
+    cam_pc: [f32; 3],
+    safe_time: f32,
+) {
+    push_frame_emitor_particles_from_arena(
+        batch,
+        session.arena(),
+        session.effects(),
+        cam,
+        cam_pc,
+        safe_time,
+    );
 }
 
 /// Build the Z-buffered 3D GPU world FX quad batch in RH render space
@@ -1805,7 +2770,7 @@ pub fn build_session_world_fx(
     // 10b. Persistent 3D world decals (tire skidmarks, bullet holes, 3D ground blood pools).
     push_persistent_decals_to_batch(&mut batch, &gs.world_decals);
 
-    // 11. Projective ground headlight cones (`WorldFxKind::HeadlightCone`) & headlight lensflares.
+    // 11. Headlight lensflares (ground headlight beams use real 3D `SceneProjector`s via `build_session_projectors`).
     let collision = session.collision();
     let cam_eye_pc = reflect_z(cam.eye);
     // 10c. Roof-occluded 3D world-space raindrop streaks (suppressed indoors / under tunnels).
@@ -1839,23 +2804,6 @@ pub fn build_session_world_fx(
     if session.headlights_active() {
         let car_pos = sanitize_vec3(summary.player_pos);
         let (fwd_pc, right_pc) = horizontal_basis_pc(summary.player_yaw);
-        let half_len = 8.5_f32;
-        let cone_center_pc = [
-            car_pos[0] + fwd_pc[0] * (2.2 + half_len),
-            car_pos[1] + 0.045,
-            car_pos[2] + fwd_pc[2] * (2.2 + half_len),
-        ];
-        batch.push_ground_quad(
-            reflect_z(cone_center_pc),
-            reflect_z(right_pc),
-            reflect_z(fwd_pc),
-            2.6,
-            half_len,
-            [1.0, 0.93, 0.74, 0.34],
-            WorldFxKind::HeadlightCone,
-            WorldFxBlend::Additive,
-            0.0,
-        );
         // Subtle twin headlight lensflares on the player car lamps.
         for side_sign in [-1.0_f32, 1.0_f32] {
             let lamp_pc = [
@@ -1888,7 +2836,8 @@ pub fn build_session_world_fx(
         }
     }
 
-    // Nearest night traffic cars receive ground headlight cones and front-facing lamp lensflares.
+    // Nearest night traffic cars receive front-facing lamp lensflares
+    // (ground beams are emitted by `build_session_projectors`).
     if session.city_traffic_visible() && session.game_state().night_mission() {
         let max_dist_sq = MAX_TRAFFIC_HEADLIGHT_DIST_M * MAX_TRAFFIC_HEADLIGHT_DIST_M;
         let mut nearest: [Option<(f32, usize)>; 4] = [None; 4];
@@ -1922,23 +2871,6 @@ pub fn build_session_world_fx(
             let car = &gs.city_tick.traffic_cars[idx];
             let (fwd_pc, right_pc) = horizontal_basis_from_dir_pc(car.dir);
             let fade = shadow_distance_fade(d_sq, MAX_TRAFFIC_HEADLIGHT_DIST_M);
-            let half_len = 6.5_f32;
-            let cone_center_pc = [
-                car.pos[0] + fwd_pc[0] * (2.1 + half_len),
-                car.pos[1] + 0.045,
-                car.pos[2] + fwd_pc[2] * (2.1 + half_len),
-            ];
-            batch.push_ground_quad(
-                reflect_z(cone_center_pc),
-                reflect_z(right_pc),
-                reflect_z(fwd_pc),
-                2.1,
-                half_len,
-                [1.0, 0.90, 0.68, (0.26 * fade).clamp(0.0, 0.35)],
-                WorldFxKind::HeadlightCone,
-                WorldFxBlend::Additive,
-                0.0,
-            );
             let fwd_rh = Vec3::from_array(reflect_z(fwd_pc));
             for side_sign in [-1.0_f32, 1.0_f32] {
                 let lamp_pc = [
@@ -2047,6 +2979,7 @@ pub fn build_session_world_fx(
     }
 
     push_script_particles(&mut batch, session, &cam, safe_time);
+    push_frame_emitor_particles(&mut batch, session, &cam, cam_pc, safe_time);
 
     batch
 }
@@ -2121,7 +3054,8 @@ mod tests {
             gs.in_car = Some(ActorReferenceId::from_existing(1));
             gs.combat.muzzle_flash_ms = 60;
 
-            // Add 2 explosions (priority 1), 6 fire zones (priority 4), and 4 traffic cars (priority 5).
+            // Add 2 explosions (priority 1), Molotov fire zones (priority 4) exceeding the 64 cap,
+            // and 14 traffic cars (priority 6).
             let _ = gs
                 .grenade_explosions
                 .trigger_explosion([10.0, 1.0, 30.0], 15.0, 400.0);
@@ -2129,7 +3063,14 @@ mod tests {
                 .grenade_explosions
                 .trigger_explosion([14.0, 1.0, 32.0], 10.0, 200.0);
             let _ = gs.grenade_explosions.trigger_molotov_fire([8.0, 1.0, 28.0]);
-            for i in 0..4 {
+            let base_fire = gs.grenade_explosions.fire_zones[0];
+            for i in 0..70 {
+                let mut extra = base_fire;
+                extra.pos = [8.0 + (i as f32) * 0.5, 1.0, 28.0 + (i as f32) * 0.25];
+                extra.is_small_fire = i % 2 == 1;
+                gs.grenade_explosions.fire_zones.push(extra);
+            }
+            for i in 0..14 {
                 gs.city_tick.traffic_cars.push(ActiveTrafficCarState {
                     pool_index: i,
                     frame: FrameKey(i as u32 + 1),
@@ -2138,7 +3079,7 @@ mod tests {
                     to_id: 1,
                     seg_progress: 0.0,
                     seg_length: 20.0,
-                    pos: [10.0 + (i as f32) * 5.0, 1.0, 25.0 + (i as f32) * 4.0],
+                    pos: [10.0 + (i as f32) * 2.0, 1.0, 25.0 + (i as f32) * 2.0],
                     dir: [0.0, 0.0, 1.0],
                     speed_mps: 8.0,
                     target_speed_mps: 8.0,
@@ -2150,6 +3091,7 @@ mod tests {
         }
 
         let lights = build_session_dynamic_lights(&session, &summary, 1.25);
+        assert_eq!(MAX_DYNAMIC_LIGHTS, 64);
         assert_eq!(lights.len(), MAX_DYNAMIC_LIGHTS);
         // Priority 1: first three lights are explosion point lights (2 frag + 1 Molotov impact burst).
         assert!(lights[0].spot_outer_cos <= -1.0);
@@ -2171,9 +3113,11 @@ mod tests {
             "headlights should aim forward (-Z in RH) and slightly downward: {:?}",
             lights[4].direction
         );
-        // Remaining 2 slots filled by fire zones (main fire first).
+        // Remaining 58 slots filled by fire zones (main fire pools prioritized before small fires).
         assert!(lights[6].spot_outer_cos <= -1.0);
         assert_eq!(lights[6].color, [1.0, 0.44, 0.12]);
+        assert!(lights[63].spot_outer_cos <= -1.0);
+        assert_eq!(lights[63].color, [1.0, 0.44, 0.12]);
 
         // Verify all fields are strictly finite.
         for light in &lights {
@@ -2193,9 +3137,16 @@ mod tests {
         let summary = default_summary();
         session.game_inline_mut().set_night_mission(true);
 
+        // Camera is at [10, 3, 14]; MAX_TRAFFIC_HEADLIGHT_DIST_M = 65 m -> z up to ~78.9 m.
+        // Push 16 cars out of order: 14 within 65 m (including several between 45 m and 65 m)
+        // plus 2 out of range (z = 95 m and z = 120 m).
+        let z_coords: [f32; 16] = [
+            95.0, 62.0, 22.0, 74.0, 34.0, 120.0, 46.0, 18.0, 68.0, 26.0, 54.0, 38.0, 70.0, 30.0,
+            50.0, 42.0,
+        ];
         {
             let gs = session.gameplay_tick_state_mut();
-            for (idx, z) in [(0, 100.0_f32), (1, 30.0), (2, 22.0), (3, 40.0)] {
+            for (idx, z) in z_coords.into_iter().enumerate() {
                 gs.city_tick.traffic_cars.push(ActiveTrafficCarState {
                     pool_index: idx,
                     frame: FrameKey(idx as u32 + 10),
@@ -2216,15 +3167,149 @@ mod tests {
         }
 
         let lights = build_session_dynamic_lights(&session, &summary, 0.5);
-        assert_eq!(lights.len(), 2);
-        // Closest car is at z = 22 (+ 2.1m front offset -> z = 24.1 -> RH -24.1).
-        assert!((lights[0].position[2] - (-24.1)).abs() < 1e-3);
-        // Second closest is at z = 30 (+ 2.1m -> RH -32.1).
-        assert!((lights[1].position[2] - (-32.1)).abs() < 1e-3);
-        assert!(lights[0].spot_outer_cos > -1.0);
-        assert!(lights[1].spot_outer_cos > -1.0);
+        assert_eq!(MAX_TRAFFIC_HEADLIGHT_CARS, 12);
+        assert_eq!(lights.len(), MAX_TRAFFIC_HEADLIGHT_CARS);
+        // Expected 12 nearest z coords: 18, 22, 26, 30, 34, 38, 42, 46, 50, 54, 62, 68
+        // (70 & 74 are 13th/14th closest; 95 & 120 are beyond 65 m).
+        // Each spot is shifted +2.1 m forward (+Z) and reflected to RH (-Z).
+        let expected_z: [f32; 12] = [
+            18.0, 22.0, 26.0, 30.0, 34.0, 38.0, 42.0, 46.0, 50.0, 54.0, 62.0, 68.0,
+        ];
+        for (i, z) in expected_z.into_iter().enumerate() {
+            let expected_rh_z = -(z + 2.1);
+            assert!(
+                (lights[i].position[2] - expected_rh_z).abs() < 1e-3,
+                "slot {i}: expected RH z={expected_rh_z}, got {}",
+                lights[i].position[2]
+            );
+            assert!(lights[i].spot_outer_cos > -1.0);
+        }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scene_dynamic_lights_collect_non_baked_point_and_spot_sorted_nearest_first() {
+        use crate::frame_light::{LIGHTMODE_DEFAULT, LIGHTMODE_VERTEX};
+
+        let mut arena = ModelArena::default();
+        let scene = arena.construct_scene_owner_prefix().unwrap();
+        let primary = arena.scene_primary_sector(scene).unwrap();
+        let subsector = arena.create_scene_sector(scene).unwrap();
+
+        // 1. Baked static lightmap point light (LIGHTMODE_DEFAULT has LIGHTMODE_LIGHTMAP without
+        //    LIGHTMODE_DYNAMIC_LM) right next to the camera: must NEVER be double-lit.
+        let baked = arena.create_light().unwrap();
+        arena.graph.set_light_type(baked, 1).unwrap();
+        arena
+            .graph
+            .set_light_mode(baked, LIGHTMODE_DEFAULT)
+            .unwrap();
+        arena
+            .graph
+            .set_light_diffuse(baked, [1.0, 1.0, 1.0])
+            .unwrap();
+        arena.graph.set_light_range(baked, 1.0, 25.0).unwrap();
+        arena.set_frame_position(baked, [10.0, 3.0, 16.0]).unwrap();
+        arena.graph.update_light_v(baked).unwrap();
+        arena.sector_add_light(primary, baked).unwrap();
+
+        // 2. Disabled dynamic point light: must be ignored.
+        let off_light = arena.create_light().unwrap();
+        arena.graph.set_light_type(off_light, 1).unwrap();
+        arena
+            .graph
+            .set_light_mode(off_light, LIGHTMODE_VERTEX)
+            .unwrap();
+        arena.graph.set_light_range(off_light, 1.0, 20.0).unwrap();
+        arena
+            .set_frame_position(off_light, [10.0, 3.0, 17.0])
+            .unwrap();
+        arena.set_light_on(off_light, false).unwrap();
+        arena.sector_add_light(primary, off_light).unwrap();
+
+        // 3. Directional sun light: must be ignored (only point & spot).
+        let sun = arena.create_light().unwrap();
+        arena.graph.set_light_type(sun, 3).unwrap();
+        arena.graph.set_light_mode(sun, LIGHTMODE_VERTEX).unwrap();
+        arena.graph.update_light_v(sun).unwrap();
+        arena.sector_add_light(primary, sun).unwrap();
+
+        // 4. Active non-baked dynamic point light (farther: z = 30 -> dist 16 m).
+        let dyn_point = arena.create_light().unwrap();
+        arena.graph.set_light_type(dyn_point, 1).unwrap();
+        arena
+            .graph
+            .set_light_mode(dyn_point, LIGHTMODE_VERTEX)
+            .unwrap();
+        arena
+            .graph
+            .set_light_diffuse(dyn_point, [1.0, 0.72, 0.35])
+            .unwrap();
+        arena.graph.set_light_diffuse_power(dyn_point, 1.4).unwrap();
+        arena.graph.set_light_range(dyn_point, 1.0, 18.0).unwrap();
+        arena
+            .set_frame_position(dyn_point, [10.0, 4.0, 30.0])
+            .unwrap();
+        arena.graph.update_light_v(dyn_point).unwrap();
+        // Add to BOTH primary and visible subsector to verify deduplication.
+        arena.sector_add_light(primary, dyn_point).unwrap();
+        arena.sector_add_light(subsector, dyn_point).unwrap();
+
+        // 5. Active DYNAMIC_LM spot light in visible subsector (closer: z = 22 -> dist ~8.2 m).
+        let dyn_spot = arena.create_light().unwrap();
+        arena.graph.set_light_type(dyn_spot, 2).unwrap();
+        arena
+            .graph
+            .set_light_mode(dyn_spot, LIGHTMODE_LIGHTMAP | LIGHTMODE_DYNAMIC_LM)
+            .unwrap();
+        arena
+            .graph
+            .set_light_diffuse(dyn_spot, [0.8, 0.9, 1.0])
+            .unwrap();
+        arena.graph.set_light_diffuse_power(dyn_spot, 2.0).unwrap();
+        arena.graph.set_light_range(dyn_spot, 1.0, 24.0).unwrap();
+        arena.graph.set_light_cone(dyn_spot, 0.4, 0.9).unwrap();
+        arena
+            .set_frame_position(dyn_spot, [10.0, 5.0, 22.0])
+            .unwrap();
+        arena
+            .set_frame_direction(dyn_spot, [0.0, -0.8, 0.6], 0.0)
+            .unwrap();
+        arena.graph.update_light_v(dyn_spot).unwrap();
+        arena.sector_add_light(subsector, dyn_spot).unwrap();
+
+        let cam_pc = [10.0, 3.0, 14.0];
+        let collected = collect_scene_dynamic_lights(&arena, scene, cam_pc, MAX_DYNAMIC_LIGHTS);
+        assert_eq!(
+            collected.len(),
+            2,
+            "expected exactly 2 dynamic scene lights (spot + point), got {}",
+            collected.len()
+        );
+
+        // Closest first: spot light at [10, 5, 22] -> RH [10, 5, -22].
+        assert_eq!(collected[0].position, reflect_z([10.0, 5.0, 22.0]));
+        assert!(collected[0].spot_outer_cos > -1.0);
+        assert!(collected[0].spot_inner_cos > collected[0].spot_outer_cos);
+        assert!(
+            collected[0].direction[1] < -0.5 && collected[0].direction[2] < -0.3,
+            "spot direction should reflect PC +Z into GPU RH -Z: {:?}",
+            collected[0].direction
+        );
+        assert!((collected[0].radius - 24.0).abs() < 1e-3);
+        assert!((collected[0].intensity - 2.0).abs() < 1e-3);
+
+        // Second closest: point light at [10, 4, 30] -> RH [10, 4, -30] (deduplicated).
+        assert_eq!(collected[1].position, reflect_z([10.0, 4.0, 30.0]));
+        assert!(collected[1].spot_outer_cos <= -1.0);
+        assert!((collected[1].radius - 18.0).abs() < 1e-3);
+        assert!((collected[1].intensity - 1.4).abs() < 1e-3);
+
+        // Remaining slot cap truncates cleanly to nearest lights only.
+        let capped = collect_scene_dynamic_lights(&arena, scene, cam_pc, 1);
+        assert_eq!(capped.len(), 1);
+        assert_eq!(capped[0].position, reflect_z([10.0, 5.0, 22.0]));
     }
 
     #[test]
@@ -2635,10 +3720,30 @@ mod tests {
             .filter(|q| q.kind == WorldFxKind::Lensflare)
             .collect();
         assert!(
-            cones.len() >= 2,
-            "expected player + traffic headlight cones, got {}",
+            cones.is_empty(),
+            "flat horizontal HeadlightCone quads must be replaced by real 3D projectors, got {}",
             cones.len()
         );
+        let tick_report = GameTickReport {
+            player_pos: summary.player_pos,
+            player_yaw: summary.player_yaw,
+            in_car: true,
+            camera_pos: summary.camera_pos,
+            camera_target: summary.camera_target,
+            ..Default::default()
+        };
+        let (projectors, projector_textures) =
+            build_session_projectors(&session, &tick_report, &[], None);
+        assert_eq!(projectors.len(), projector_textures.len());
+        assert_eq!(
+            projectors.len(),
+            2,
+            "expected player + traffic headlight projectors, got {}",
+            projectors.len()
+        );
+        assert!(projectors
+            .iter()
+            .all(|p| p.mode == ProjectorMode::AddFade && p.analytic_shape == 0));
         assert!(
             !decals.is_empty(),
             "expected scorch decals under explosion & fire zones"
@@ -2984,5 +4089,649 @@ mod tests {
 
         // Non-finite camera coordinates fail safely to `false`.
         assert!(!is_camera_under_roof(&roof, [f32::NAN, 1.5, 0.0]));
+    }
+
+    #[test]
+    fn session_projectors_respect_priority_cap_and_3d_slope_orientation() {
+        let (mut session, root) = make_empty_session("m67-projectors-priority-slope");
+        let summary = default_summary();
+        session.game_inline_mut().set_night_mission(true);
+
+        let uphill_rad = 15.0_f32.to_radians();
+        {
+            let gs = session.gameplay_tick_state_mut();
+            gs.in_car = Some(ActorReferenceId::from_existing(7));
+            gs.vehicle_drive.body_pitch_rad = uphill_rad;
+            // Push 5 night traffic cars out of order; only the 4 nearest should fit.
+            let traffic_specs: [(f32, [f32; 3]); 5] = [
+                (55.0, [0.0, 0.0, 1.0]),
+                (25.0, [0.0, uphill_rad.sin(), uphill_rad.cos()]), // nearest, climbing +15° hill
+                (45.0, [0.0, 0.0, 1.0]),
+                (30.0, [0.0, 0.0, 1.0]),
+                (35.0, [0.0, 0.0, 1.0]),
+            ];
+            for (idx, (z, dir)) in traffic_specs.into_iter().enumerate() {
+                gs.city_tick.traffic_cars.push(ActiveTrafficCarState {
+                    pool_index: idx,
+                    frame: FrameKey(200 + idx as u32),
+                    car_actor: None,
+                    from_id: 0,
+                    to_id: 1,
+                    seg_progress: 0.0,
+                    seg_length: 20.0,
+                    pos: [10.0, 1.0, z],
+                    dir,
+                    speed_mps: 8.0,
+                    target_speed_mps: 8.0,
+                    lane_offset_m: 0.0,
+                    wheel_spin_rad: 0.0,
+                    wheel_frames: Vec::new(),
+                });
+            }
+        }
+
+        let native_tex = Arc::new(Texture {
+            width: 2,
+            height: 2,
+            rgba: vec![255; 16],
+            repeat: [false, false],
+        });
+        let headlight_tex = Arc::new(Texture {
+            width: 2,
+            height: 2,
+            rgba: [255, 240, 200, 255].repeat(4),
+            repeat: [false, false],
+        });
+
+        let far_native = SceneProjector::orthographic(
+            [10.0, 3.0, -40.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, -1.0],
+            2.0,
+            2.0,
+            10.0,
+            [0.2, 0.4, 1.0],
+            0.9,
+            ProjectorMode::Blend,
+            None,
+            2,
+        );
+        let near_native = SceneProjector::orthographic(
+            [10.0, 3.0, -20.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, -1.0],
+            2.0,
+            2.0,
+            10.0,
+            [1.0, 0.8, 0.2],
+            0.95,
+            ProjectorMode::Add,
+            None,
+            1,
+        );
+        let scene_projectors = [
+            (far_native, None),
+            (near_native, Some(Arc::clone(&native_tex))),
+        ];
+
+        let mut report = GameTickReport {
+            player_pos: summary.player_pos,
+            player_yaw: summary.player_yaw,
+            in_car: true,
+            camera_pos: summary.camera_pos,
+            camera_target: summary.camera_target,
+            ..Default::default()
+        };
+        report.audio_input.brake_input = 0.85;
+
+        let (projectors, textures) =
+            build_session_projectors(&session, &report, &scene_projectors, Some(&headlight_tex));
+        assert_eq!(projectors.len(), MAX_PROJECTORS);
+        assert_eq!(textures.len(), MAX_PROJECTORS);
+
+        // Priority 1: nearest native projector first (with texture_layer = Some(0)), then farther native.
+        assert_eq!(projectors[0].mode, ProjectorMode::Add);
+        assert_eq!(projectors[0].color, [1.0, 0.8, 0.2]);
+        assert_eq!(projectors[0].texture_layer, Some(0));
+        assert!(Arc::ptr_eq(textures[0].as_ref().unwrap(), &native_tex));
+        assert_eq!(projectors[1].mode, ProjectorMode::Blend);
+        assert_eq!(projectors[1].texture_layer, None);
+        assert!(textures[1].is_none());
+
+        // Priority 2: player headlights with +15° uphill slope pitched down -7° => net +8° elevation!
+        let player_hl = &projectors[2];
+        assert_eq!(player_hl.mode, ProjectorMode::AddFade);
+        assert_eq!(player_hl.analytic_shape, 0);
+        assert_eq!(player_hl.texture_layer, Some(2));
+        assert!(Arc::ptr_eq(textures[2].as_ref().unwrap(), &headlight_tex));
+        let expected_pitch = 8.0_f32.to_radians();
+        assert!(
+            (player_hl.direction[1] - expected_pitch.sin()).abs() < 1e-3,
+            "expected +8° uphill beam y={}, got {:?}",
+            expected_pitch.sin(),
+            player_hl.direction
+        );
+        assert!(
+            (player_hl.direction[2] - (-expected_pitch.cos())).abs() < 1e-3,
+            "expected RH forward -Z beam component, got {:?}",
+            player_hl.direction
+        );
+        // Verify perspective scale (4.2, 2.6, 26.0): far-right-top frustum corner maps to (1, 1, 1).
+        let inv_w = Mat4::from_cols_array_2d(&player_hl.inv_world);
+        let origin_gpu = inv_w.inverse().w_axis.truncate();
+        let fwd_gpu = Vec3::from_array(player_hl.direction).normalize();
+        let right_gpu = fwd_gpu.cross(Vec3::Y).normalize();
+        let up_gpu = right_gpu.cross(fwd_gpu).normalize();
+        let corner = origin_gpu + fwd_gpu * 26.0 + right_gpu * 4.2 + up_gpu * 2.6;
+        let corner_local = inv_w.transform_point3(corner);
+        assert!(
+            (corner_local - Vec3::ONE).length() < 1e-3,
+            "expected perspective corner (4.2, 2.6, 26.0) -> (1, 1, 1), got {corner_local:?}"
+        );
+
+        // Priority 3: player rear brake projection (`analytic_shape = 1`, red, backward +Z in RH).
+        let brake_proj = &projectors[3];
+        assert_eq!(brake_proj.mode, ProjectorMode::AddFade);
+        assert_eq!(brake_proj.analytic_shape, 1);
+        assert_eq!(brake_proj.texture_layer, None);
+        assert!(textures[3].is_none());
+        assert!(brake_proj.color[0] > 0.9 && brake_proj.color[1] < 0.2);
+        assert!(
+            brake_proj.direction[2] > 0.7,
+            "rear brake projector must face backward (+Z in RH), got {:?}",
+            brake_proj.direction
+        );
+
+        // Priority 4: 4 nearest night traffic cars (z = 25, 30, 35, 45; z = 55 excluded).
+        // Nearest traffic car (slot 4) climbs +15° hill -> net +8° beam elevation.
+        let nearest_traffic = &projectors[4];
+        assert_eq!(nearest_traffic.mode, ProjectorMode::AddFade);
+        assert_eq!(nearest_traffic.analytic_shape, 0);
+        assert_eq!(nearest_traffic.texture_layer, Some(4));
+        assert!(Arc::ptr_eq(textures[4].as_ref().unwrap(), &headlight_tex));
+        assert!(
+            (nearest_traffic.direction[1] - expected_pitch.sin()).abs() < 1e-3,
+            "traffic uphill beam should track 3D slope (+8°), got {:?}",
+            nearest_traffic.direction
+        );
+        for (slot, proj) in projectors.iter().enumerate().take(8).skip(4) {
+            assert_eq!(proj.texture_layer, Some(slot as u32));
+            let origin = Mat4::from_cols_array_2d(&proj.inv_world)
+                .inverse()
+                .w_axis
+                .truncate();
+            assert!(
+                origin.z > -50.0,
+                "farthest traffic car at z=55 must be excluded, slot {slot} origin={origin:?}"
+            );
+        }
+
+        // Strict MAX_PROJECTORS cap when 10 native projectors are supplied.
+        let ten_native: Vec<_> = (0..10)
+            .map(|i| {
+                (
+                    SceneProjector::orthographic(
+                        [10.0, 3.0, -(15.0 + i as f32 * 3.0)],
+                        [0.0, -1.0, 0.0],
+                        [0.0, 0.0, -1.0],
+                        1.5,
+                        1.5,
+                        8.0,
+                        [1.0, 1.0, 1.0],
+                        0.5,
+                        ProjectorMode::Add,
+                        None,
+                        1,
+                    ),
+                    None,
+                )
+            })
+            .collect();
+        let (capped, capped_tex) =
+            build_session_projectors(&session, &report, &ten_native, Some(&headlight_tex));
+        assert_eq!(capped.len(), MAX_PROJECTORS);
+        assert_eq!(capped_tex.len(), MAX_PROJECTORS);
+
+        // Reversing without braking emits warm-white rear projection and falls back to analytic_shape = 0 when default_headlight_tex is None.
+        report.audio_input.brake_input = 0.0;
+        report.car_gear = -1;
+        let (rev_projs, rev_texs) = build_session_projectors(&session, &report, &[], None);
+        assert_eq!(rev_projs[0].texture_layer, None);
+        assert!(rev_texs[0].is_none());
+        assert_eq!(rev_projs[0].analytic_shape, 0);
+        assert_eq!(rev_projs[1].analytic_shape, 1);
+        assert_eq!(rev_projs[1].mode, ProjectorMode::AddFade);
+        assert!(
+            rev_projs[1].color[0] > 0.9
+                && rev_projs[1].color[1] > 0.85
+                && rev_projs[1].color[2] > 0.7,
+            "reverse lamp should emit warm white, got {:?}",
+            rev_projs[1].color
+        );
+
+        // Direct 3D matrix extraction on a live sloped & rolled arena frame.
+        let mut arena = ModelArena::default();
+        let model = arena.create_model().unwrap();
+        let car_frame = model.root();
+        arena
+            .set_frame_position(car_frame, [5.0, 2.0, 12.0])
+            .unwrap();
+        arena
+            .set_frame_direction(car_frame, [0.0, uphill_rad.sin(), uphill_rad.cos()], 0.2)
+            .unwrap();
+        arena.update_frame(car_frame).unwrap();
+        let _ = arena.world_matrix(car_frame).unwrap();
+        let (pos, right, _up, fwd) = frame_world_basis_pc(&arena, car_frame).unwrap();
+        assert!((pos - Vec3::new(5.0, 2.0, 12.0)).length() < 1e-4);
+        assert!((fwd.y - uphill_rad.sin()).abs() < 1e-3);
+        assert!(right.y.abs() > 0.1, "rolled frame must tilt right vector");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn world_fx_emits_textured_effects_bin_particles_and_frame_emitor_elements() {
+        use crate::effects_table::{Effect, EffectPart, EffectSubpart};
+        use crate::frame_emitor::EmitorMeshHandle;
+        use crate::game_housekeeping::GameInlineState;
+        use crate::mission_effects::EffectsTableBackend;
+        use crate::session_effects::SessionEffects;
+
+        struct StaticTable(Vec<Effect>);
+        impl EffectsTableBackend<Effect> for StaticTable {
+            type Error = String;
+            fn load_effects_table(&mut self, effects: &mut Vec<Effect>) -> Result<(), String> {
+                *effects = self.0.clone();
+                Ok(())
+            }
+        }
+
+        fn make_bmp_24(rgb: [u8; 3]) -> Vec<u8> {
+            let mut bytes = vec![0u8; 70];
+            bytes[..2].copy_from_slice(b"BM");
+            bytes[2..6].copy_from_slice(&70u32.to_le_bytes());
+            bytes[10..14].copy_from_slice(&54u32.to_le_bytes());
+            bytes[14..18].copy_from_slice(&40u32.to_le_bytes());
+            bytes[18..22].copy_from_slice(&2i32.to_le_bytes());
+            bytes[22..26].copy_from_slice(&2i32.to_le_bytes());
+            bytes[26..28].copy_from_slice(&1u16.to_le_bytes());
+            bytes[28..30].copy_from_slice(&24u16.to_le_bytes());
+            let bgr = [rgb[2], rgb[1], rgb[0]];
+            for row in 0..2 {
+                let base = 54 + row * 8;
+                bytes[base..base + 3].copy_from_slice(&bgr);
+                bytes[base + 3..base + 6].copy_from_slice(&bgr);
+            }
+            bytes
+        }
+
+        fn make_material(
+            flags: u32,
+            emission: [f32; 3],
+            texture: &str,
+            alpha_tex: Option<&str>,
+            anim: Option<(u8, u32, u32)>,
+        ) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend(flags.to_le_bytes());
+            for v in [
+                1.0f32,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                emission[0],
+                emission[1],
+                emission[2],
+                1.0,
+            ] {
+                out.extend(v.to_le_bytes());
+            }
+            out.push(u8::try_from(texture.len()).unwrap());
+            out.extend_from_slice(texture.as_bytes());
+            if let Some(a) = alpha_tex {
+                out.push(u8::try_from(a.len()).unwrap());
+                out.extend_from_slice(a.as_bytes());
+            }
+            if let Some((num_frames, loop_frame, delay)) = anim {
+                out.push(num_frames);
+                out.push(0);
+                out.extend(loop_frame.to_le_bytes());
+                out.extend(delay.to_le_bytes());
+                out.extend(0u32.to_le_bytes());
+                out.extend(0u32.to_le_bytes());
+            }
+            out
+        }
+
+        fn make_mesh_frame(name: &[u8], mat_id: u16) -> Vec<u8> {
+            let verts = [[-1.0f32, -0.5, 0.0], [1.0, -0.5, 0.0], [0.0, 0.5, 0.0]];
+            let mut b = vec![1u8, 0, 0, 0];
+            b.extend(0u16.to_le_bytes());
+            for v in [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0] {
+                b.extend(v.to_le_bytes());
+            }
+            b.push(0x11);
+            b.push(u8::try_from(name.len()).unwrap());
+            b.extend_from_slice(name);
+            b.push(0);
+            b.extend(0u16.to_le_bytes());
+            b.push(1);
+            b.extend(0.0f32.to_le_bytes());
+            b.extend(3u16.to_le_bytes());
+            for v in verts {
+                for c in [v[0], v[1], v[2], 0.0, 1.0, 0.0, 0.0, 0.0] {
+                    b.extend(c.to_le_bytes());
+                }
+            }
+            b.push(1);
+            b.extend(1u16.to_le_bytes());
+            for idx in [0u16, 1, 2] {
+                b.extend(idx.to_le_bytes());
+            }
+            b.extend(mat_id.to_le_bytes());
+            b
+        }
+
+        fn make_4ds(materials: &[Vec<u8>], frames: &[Vec<u8>]) -> Vec<u8> {
+            let mut out = b"4DS\0".to_vec();
+            out.extend(29u16.to_le_bytes());
+            out.extend([0u8; 8]);
+            out.extend(u16::try_from(materials.len()).unwrap().to_le_bytes());
+            for m in materials {
+                out.extend_from_slice(m);
+            }
+            out.extend(u16::try_from(frames.len()).unwrap().to_le_bytes());
+            for f in frames {
+                out.extend_from_slice(f);
+            }
+            out.push(0);
+            out
+        }
+
+        fn make_chunk(kind: u16, body: &[u8]) -> Vec<u8> {
+            let mut out = kind.to_le_bytes().to_vec();
+            out.extend(((body.len() + 6) as i32).to_le_bytes());
+            out.extend_from_slice(body);
+            out
+        }
+
+        fn make_effect_chunk(effect_id: i32, pos: [f32; 3]) -> Vec<u8> {
+            let mut m = [0.0f32; 16];
+            m[0] = 1.0;
+            m[5] = 1.0;
+            m[10] = 1.0;
+            m[12] = pos[0];
+            m[13] = pos[1];
+            m[14] = pos[2];
+            m[15] = 1.0;
+            let mut body = Vec::with_capacity(0x44);
+            for v in m {
+                body.extend(v.to_le_bytes());
+            }
+            body.extend(effect_id.to_le_bytes());
+            make_chunk(0x3e8, &body)
+        }
+
+        fn make_effect(frame: &[u8], blend: u32) -> Effect {
+            let mut sub = EffectSubpart::default();
+            sub.parameter_words[9] = 3000;
+            sub.parameter_words[17] = 1.0f32.to_bits();
+            sub.parameter_words[21] = 0x20;
+            let mut part = EffectPart {
+                frame: frame.to_vec(),
+                ..EffectPart::default()
+            };
+            part.parameter_words[12] = 0.0f32.to_bits();
+            part.parameter_words[20] = 1.0f32.to_bits();
+            part.parameter_words[22] = 0.0f32.to_bits();
+            part.parameter_words[23] = 1;
+            part.parameter_words[26] = 0.0f32.to_bits();
+            part.parameter_words[28] = blend;
+            part.parameter_words[30] = 1;
+            part.subparts.push(sub);
+            Effect {
+                model: b"fx_tex.i3d".to_vec(),
+                parts: vec![part],
+                ..Effect::default()
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "lhr-world-fx-textured-particles-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("maps")).unwrap();
+        std::fs::create_dir_all(root.join("models")).unwrap();
+        std::fs::write(
+            root.join("maps/FLAME_0000.bmp"),
+            make_bmp_24([240, 120, 20]),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("maps/FLAME_0001.bmp"),
+            make_bmp_24([255, 220, 60]),
+        )
+        .unwrap();
+        std::fs::write(root.join("maps/smoke.bmp"), make_bmp_24([160, 160, 160])).unwrap();
+        std::fs::write(root.join("maps/smoke+.bmp"), make_bmp_24([128, 128, 128])).unwrap();
+
+        let flame_mat = make_material(
+            0x8404_0000,
+            [0.6, 0.2, 0.0],
+            "FLAME_0000.bmp",
+            None,
+            Some((2, 0, 180)),
+        );
+        let smoke_mat = make_material(
+            0x4004_0000,
+            [0.0, 0.0, 0.0],
+            "smoke.bmp",
+            Some("smoke+.bmp"),
+            None,
+        );
+        std::fs::write(
+            root.join("models/fx_tex.4ds"),
+            make_4ds(
+                &[flame_mat, smoke_mat],
+                &[make_mesh_frame(b"Flame", 1), make_mesh_frame(b"Smoke", 2)],
+            ),
+        )
+        .unwrap();
+
+        let installation = lhr_assets::Installation::open(&root).unwrap();
+        let mut arena = ModelArena::default();
+        let mut effects = SessionEffects::construct_with(&mut StaticTable(vec![
+            make_effect(b"flame", 2),
+            make_effect(b"smoke", 1),
+        ]))
+        .unwrap();
+        assert!(effects
+            .mission_start_with(&mut StaticTable(Vec::new()))
+            .unwrap());
+
+        let mut bin_body = make_effect_chunk(0, [10.0, 2.0, 22.0]);
+        bin_body.extend(make_effect_chunk(1, [12.0, 2.0, 24.0]));
+        let effects_bin = make_chunk(0x64, &bin_body);
+        effects
+            .load_static_particles_with_permissive(Some(&effects_bin), |_| Ok(None), true)
+            .unwrap();
+        assert_eq!(
+            effects.hydrate_static_emitters(&mut arena, &installation),
+            2
+        );
+
+        let mut game = GameInlineState::default();
+        game.seed_random(7);
+        effects.tick_particles(&mut arena, &game, 16).unwrap();
+
+        let summary = default_summary();
+        let cam = derive_camera_basis_rh(&summary);
+        let mut batch = WorldFxBatch::new();
+        push_textured_particle_visuals(&mut batch, effects.textured_particle_visuals(), &cam, 0.0);
+
+        // Both textured particles must emit into `batch.textured_quads` with zero procedural fallbacks.
+        assert!(
+            batch.quads.is_empty(),
+            "textured effects.bin particles must not emit procedural fallback quads"
+        );
+        assert_eq!(batch.textured_quads.len(), 2);
+        let q_flame = &batch.textured_quads[0];
+        let q_smoke = &batch.textured_quads[1];
+        assert_eq!(q_flame.blend, WorldFxBlend::Additive);
+        assert_eq!(q_flame.color, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(&q_flame.texture.rgba[..4], &[240, 120, 20, 255]);
+        assert_eq!(q_smoke.blend, WorldFxBlend::Alpha);
+        assert_eq!(&q_smoke.texture.rgba[..4], &[160, 160, 160, 128]);
+
+        // Advance 180 ms -> flame swaps to frame 1 texture!
+        effects.tick_particles(&mut arena, &game, 180).unwrap();
+        let mut batch_t1 = WorldFxBatch::new();
+        push_textured_particle_visuals(
+            &mut batch_t1,
+            effects.textured_particle_visuals(),
+            &cam,
+            0.18,
+        );
+        assert_eq!(batch_t1.textured_quads.len(), 2);
+        assert_eq!(
+            &batch_t1.textured_quads[0].texture.rgba[..4],
+            &[255, 220, 60, 255]
+        );
+
+        // Verify live `I3D_emitor` elements in `ModelArena`: textured emitor emits textured
+        // billboards for ON elements only, and untextured emitor falls back to procedural Smoke.
+        arena.set_permissive_original_data(true);
+        if let Ok(visuals) = arena.visual_resource_owner_mut() {
+            let _ = visuals.enable_inspection_rgba8_color_key();
+        }
+        let model = arena.create_model().unwrap();
+        arena
+            .open_original_cache_model(model, &installation, "models/fx_tex.i3d")
+            .unwrap();
+        let smoke_mesh_frame = arena
+            .model(model)
+            .unwrap()
+            .frames
+            .iter()
+            .copied()
+            .find(|&f| {
+                arena
+                    .frame_orig_name_or_empty(f)
+                    .ok()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(b"Smoke"))
+            })
+            .unwrap();
+        let obj_key = arena
+            .frame_object_resources(smoke_mesh_frame)
+            .unwrap()
+            .unwrap();
+        let mesh_key = arena
+            .loaded_visual_resources()
+            .unwrap()
+            .objects()
+            .object(obj_key)
+            .unwrap()
+            .mesh
+            .unwrap();
+
+        let tex_emitor = arena.create_emitor_frame_with_id(|| 1).unwrap();
+        arena
+            .emitor_set_mesh(tex_emitor, Some(EmitorMeshHandle(mesh_key)))
+            .unwrap();
+        arena.emitor_set_on(tex_emitor, true).unwrap();
+        let elem_on = arena.create_model().unwrap().root();
+        let elem_off = arena.create_model().unwrap().root();
+        arena
+            .set_frame_position(elem_on, [11.0, 2.0, 21.0])
+            .unwrap();
+        arena
+            .set_frame_position(elem_off, [13.0, 2.0, 21.0])
+            .unwrap();
+        arena.set_frame_on(elem_on, 1).unwrap();
+        arena.set_frame_on(elem_off, 0).unwrap();
+        arena.update_frame(elem_on).unwrap();
+        arena.update_frame(elem_off).unwrap();
+        arena
+            .frames
+            .iter_mut()
+            .find(|f| f.is_alive() && f.key == tex_emitor)
+            .unwrap()
+            .emitor
+            .as_mut()
+            .unwrap()
+            .elements
+            .extend([elem_on, elem_off]);
+
+        let fallback_emitor = arena.create_emitor_frame_with_id(|| 2).unwrap();
+        arena.emitor_set_on(fallback_emitor, true).unwrap();
+        let elem_fallback = arena.create_model().unwrap().root();
+        arena
+            .set_frame_position(elem_fallback, [9.0, 2.0, 21.0])
+            .unwrap();
+        arena.set_frame_on(elem_fallback, 1).unwrap();
+        arena.update_frame(elem_fallback).unwrap();
+        {
+            let em = arena
+                .frames
+                .iter_mut()
+                .find(|f| f.is_alive() && f.key == fallback_emitor)
+                .unwrap()
+                .emitor
+                .as_mut()
+                .unwrap();
+            em.part_flags |= crate::frame_emitor::PARTF_ALPHA;
+            em.elements.push(elem_fallback);
+        }
+
+        let mut emitor_batch = WorldFxBatch::new();
+        push_frame_emitor_particles_from_arena(
+            &mut emitor_batch,
+            &arena,
+            &effects,
+            &cam,
+            summary.camera_pos,
+            0.5,
+        );
+        assert_eq!(
+            emitor_batch.textured_quads.len(),
+            1,
+            "textured emitor must emit only the ON element"
+        );
+        assert_eq!(
+            &emitor_batch.textured_quads[0].texture.rgba[..4],
+            &[160, 160, 160, 128]
+        );
+        assert_eq!(emitor_batch.quads.len(), 1);
+        assert_eq!(emitor_batch.quads[0].kind, WorldFxKind::Smoke);
+        assert_eq!(effects.cached_emitor_texture_count(), 1);
+
+        // Second frame must reuse the cached Arc<Texture> with stable Arc::as_ptr.
+        let mut emitor_batch_2 = WorldFxBatch::new();
+        push_frame_emitor_particles_from_arena(
+            &mut emitor_batch_2,
+            &arena,
+            &effects,
+            &cam,
+            summary.camera_pos,
+            0.516,
+        );
+        assert_eq!(emitor_batch_2.textured_quads.len(), 1);
+        assert!(
+            Arc::ptr_eq(
+                &emitor_batch.textured_quads[0].texture,
+                &emitor_batch_2.textured_quads[0].texture
+            ),
+            "emitor billboard texture Arc pointer must remain stable across frames"
+        );
+
+        // Mission teardown clears cached emitor billboard textures cleanly.
+        assert!(effects.mission_done());
+        assert_eq!(effects.cached_emitor_texture_count(), 0);
+        assert_eq!(effects.live_mission_entries(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

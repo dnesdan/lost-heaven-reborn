@@ -20,8 +20,8 @@ pub use lhr_script_vm::{
 };
 pub use lhr_ui_hud::{
     game_options, load_save_ui, mafia_hud_assets, main_menu, menu, menu_draw_resources,
-    menu_native_drawing, menu_rendering, menu_text_drawing, original_config, original_language,
-    text_database,
+    menu_gpu_widgets, menu_native_drawing, menu_rendering, menu_text_drawing, original_config,
+    original_language, text_database,
 };
 
 pub mod actor_animation;
@@ -245,6 +245,7 @@ pub mod session_effects;
 pub mod session_hud_overlay;
 pub mod session_input;
 pub mod session_vehicle_audio_bridge;
+pub mod session_vehicle_native_sim;
 pub mod session_world_fx;
 pub mod shadow_def_store;
 pub mod singlemesh_binding;
@@ -286,6 +287,7 @@ pub mod vehicle_dynamics_wheel_forces;
 pub mod vehicle_engine_state;
 pub mod vehicle_frame_backend;
 pub mod vehicle_init;
+pub mod vehicle_layout;
 pub mod vehicle_owner;
 pub mod vehicle_small_accessors;
 pub mod vehicle_sound;

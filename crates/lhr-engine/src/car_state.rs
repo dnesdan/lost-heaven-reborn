@@ -9,12 +9,12 @@ pub struct CarInitScratch {
     pub address: u32,
     pub bytes: [u8; CAR_INIT_STACK_BYTES],
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CarInitRegisters {
-    pub ebx: u32,
-    pub ebp: u32,
-    pub esi: u32,
-    pub edi: u32,
+    pub saved_base: u32,
+    pub saved_frame: u32,
+    pub saved_source: u32,
+    pub saved_dest: u32,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct CarInitOwned {
@@ -220,10 +220,10 @@ mod tests {
                 bytes: [0x7d; CAR_INIT_STACK_BYTES],
             },
             CarInitRegisters {
-                ebx: 1,
-                ebp: 2,
-                esi: 3,
-                edi: 4,
+                saved_base: 1,
+                saved_frame: 2,
+                saved_source: 3,
+                saved_dest: 4,
             },
         )
     }

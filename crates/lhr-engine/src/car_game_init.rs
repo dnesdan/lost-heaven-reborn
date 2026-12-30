@@ -791,10 +791,10 @@ impl VehicleInitState {
             stack,
         };
         for (o, v) in [
-            (0, registers.edi),
-            (4, registers.esi),
-            (8, registers.ebp),
-            (12, registers.ebx),
+            (0, registers.saved_dest),
+            (4, registers.saved_source),
+            (8, registers.saved_frame),
+            (12, registers.saved_base),
         ] {
             call.put(stack + o, v)?;
         }
@@ -903,10 +903,10 @@ mod tests {
                 bytes: [0; CAR_INIT_STACK_BYTES],
             },
             CarInitRegisters {
-                ebx: 0,
-                ebp: 0,
-                esi: 0,
-                edi: 0,
+                saved_base: 0,
+                saved_frame: 0,
+                saved_source: 0,
+                saved_dest: 0,
             },
         )
         .unwrap();
@@ -922,10 +922,10 @@ mod tests {
             },
             stack: 0x100140,
             registers: CarInitRegisters {
-                ebx: 1,
-                ebp: 2,
-                esi: 3,
-                edi: 4,
+                saved_base: 1,
+                saved_frame: 2,
+                saved_source: 3,
+                saved_dest: 4,
             },
         };
         (state, host, scratch)

@@ -47,6 +47,24 @@ pub(super) struct PlayerCombatStageOutput {
     pub(super) pending_shot: Option<gunshot::PlayerRound>,
 }
 
+/// Returns `true` when `entity` is actively owned by a mission VM script
+/// (`script_job`, `script_walking != 0`, `ESCRIPTF_JOB_RUNNING`, `ESCRIPTF_ANIM`,
+/// or AI blocked).
+///
+/// `C_entity::GameInit` initializes `process_flags = ESCRIPTF_STOPPED` (`0x10`)
+/// to indicate the entity is NOT running a script action, so `ESCRIPTF_STOPPED`
+/// must never exclude a combatant from native AI.
+pub(super) fn entity_is_vm_script_controlled(entity: &crate::entity_actor::EntityState) -> bool {
+    let init = entity.game_init_state();
+    let has_script_job = init.action_manager.script_job.is_some();
+    let script_walking = init.script_walking != 0;
+    let running_script_flag = (entity.script_flags()
+        & (crate::ai_entity_core::ESCRIPTF_JOB_RUNNING | crate::ai_entity_core::ESCRIPTF_ANIM))
+        != 0;
+    let ai_blocked = entity.is_ai_blocked();
+    has_script_job || script_walking || running_script_flag || ai_blocked
+}
+
 impl MissionLoadSession {
     /// Stage 1: live car/tram frame validation, `E` interaction, doors, vehicle
     /// controls (speed limiter, siren, blinkers), camera orbit/cycle, weapon
@@ -284,6 +302,20 @@ impl MissionLoadSession {
         }
 
         let in_car_now = self.gameplay_tick.in_car.is_some();
+        // Broadcast sprinting footstep noise (`ARENA_SOUND_STEP`) to nearby native AI hostiles.
+        if !in_car_now
+            && self.gameplay_tick.in_tram.is_none()
+            && self.gameplay_tick.player_moving
+            && input.sprint_or_handbrake
+            && !self.gameplay_tick.crouching
+            && !self.gameplay_tick.airborne
+            && !self.gameplay_tick.combat.game_over
+        {
+            let now_ms = self.gameplay_tick.elapsed_ms as u32;
+            self.gameplay_tick
+                .native_ai
+                .record_player_sprint_step(player_pos, now_ms);
+        }
         // Water drowning check (`MAT_WATER_DEATH` or submerging below `detected_water_plane_y`).
         if !self.gameplay_tick.combat.game_over
             && on_foot::check_water_drowning(
@@ -855,6 +887,7 @@ impl MissionLoadSession {
             }
         }
         if combat_out.shot_fired {
+            self.record_player_firearm_shot_noise(player_pos);
             self.gameplay_tick
                 .city_tick
                 .trigger_pedestrian_panic(player_pos, 32.0);
@@ -1072,91 +1105,221 @@ impl MissionLoadSession {
         let pre_strafe_positions: Vec<(u32, [f32; 3])> =
             ai.shooters().iter().map(|s| (s.id, s.pos)).collect();
         let player_crouching = self.gameplay_tick.crouching;
-        let hostile_events = if self.gameplay_tick.combat.game_over {
+        let cutscene_active = self.gameplay_tick.cutscene_host.is_playing()
+            || self.gameplay_tick.mission_scripts.cutscene_playing_flag;
+        // Strict VM script-job guard: never hijack scripted mission NPCs that own
+        // an active `script_job`, are script-walking, have `ESCRIPTF_JOB_RUNNING`
+        // or `ESCRIPTF_ANIM` set, or have AI blocked.
+        let script_controlled_ids: BTreeSet<u32> = if let Some(loader) = self.loader.as_ref() {
+            let world = &loader.content.actors.world;
+            self.gameplay_tick
+                .hostile_visuals
+                .iter()
+                .filter_map(|binding| {
+                    let actor = binding.actor?;
+                    let entity = world.entity(actor).ok()?;
+                    entity_is_vm_script_controlled(entity).then_some(binding.hostile_id)
+                })
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+
+        let mut hostile_events = Vec::new();
+        let used_native = if self.gameplay_tick.combat.game_over {
             self.gameplay_tick.hostile_ai.blood_splash_ms = self
                 .gameplay_tick
                 .hostile_ai
                 .blood_splash_ms
                 .saturating_sub(dt_ms);
-            Vec::new()
+            true
         } else {
-            let collision = &self.collision;
-            self.gameplay_tick.hostile_ai.step_hostiles_tactical_by_id(
+            let now_ms = self.gameplay_tick.elapsed_ms as u32;
+            let active_spec = crate::combat_gameplay::weapon_spec_for_item_id(
+                self.gameplay_tick.weapons.active_item_id(),
+            );
+            let native_input = native_ai::NativeAiTickInput {
                 dt_ms,
+                now_ms,
                 player_pos,
+                player_yaw: self.gameplay_tick.player_yaw,
                 player_crouching,
-                |shooter_id, muzzle, target| {
-                    if blocked_police_ids.contains(&shooter_id) {
-                        return false;
-                    }
-                    raycast_static_fraction_in_collision(
+                player_aiming: !self.gameplay_tick.weapons.holstered
+                    && !in_car_now
+                    && self.gameplay_tick.in_tram.is_none(),
+                player_weapon_range_m: active_spec.range_m,
+                player_weapon_spread: active_spec.spread_rad,
+                player_alive: true,
+                cutscene_active,
+            };
+            let web_view = self.navigation.web_path();
+            let segments = &self.ai_manager.segments;
+            let collision = &self.collision;
+            let gt = &mut self.gameplay_tick;
+            gt.native_ai.step_hostiles_native_ai_with_collision(
+                &native_input,
+                web_view,
+                segments,
+                collision,
+                &mut gt.hostile_ai,
+                &mut hostile_events,
+                |shooter_id| script_controlled_ids.contains(&shooter_id),
+                |shooter_id| !pursuit::is_patrol_officer(shooter_id),
+                |shooter_id| !blocked_police_ids.contains(&shooter_id),
+                |cur_pos, desired_pos| {
+                    let res = super::super::collision_response::resolve_on_foot_move(
                         collision,
-                        muzzle,
-                        target,
-                        crate::collision_queries::COLF2_SEE_THROUGH,
-                    )
-                    .is_none_or(|f| f >= 0.99)
+                        cur_pos,
+                        desired_pos,
+                        super::super::collision_response::PLAYER_COLLISION_RADIUS_M,
+                    );
+                    if collision.loaded_level() {
+                        match on_foot::query_ground_hit_y_and_material(
+                            collision,
+                            [res.pos[0], cur_pos[1], res.pos[2]],
+                        ) {
+                            Some((_, Some(mat)))
+                                if i32::from(mat) == crate::car_actor_methods::MAT_WATER_DEATH =>
+                            {
+                                cur_pos
+                            }
+                            Some((ground_y, _)) if (cur_pos[1] - ground_y) > 1.0 => cur_pos,
+                            None => cur_pos,
+                            _ => res.pos,
+                        }
+                    } else {
+                        res.pos
+                    }
                 },
             )
         };
-        // Collision-clamp lateral strafing offsets produced by `step_hostiles_tactical_by_id`
-        // via `resolve_session_npc_move` + steep drop-off check so hostiles never strafe
-        // through walls or walk off rooftops/ledges, flipping strafe direction when blocked.
-        if !pre_strafe_positions.is_empty() {
-            let mut clamped_moves: Vec<(u32, [f32; 3], bool)> = Vec::new();
-            for shooter in self.gameplay_tick.hostile_ai.shooters() {
-                let Some(&(_, old_pos)) = pre_strafe_positions
-                    .iter()
-                    .find(|&&(id, _)| id == shooter.id)
-                else {
-                    continue;
-                };
-                let desired = shooter.pos;
-                let step_xz = (desired[0] - old_pos[0]).hypot(desired[2] - old_pos[2]);
-                if !step_xz.is_finite() || step_xz < 1e-5 {
-                    continue;
-                }
-                let res = self.resolve_session_npc_move(old_pos, desired);
-                let drop_blocked = if self.collision.loaded_level() {
-                    match on_foot::query_ground_hit_y_and_material(
-                        &self.collision,
-                        [res.pos[0], old_pos[1], res.pos[2]],
-                    ) {
-                        Some((_, Some(mat)))
-                            if i32::from(mat) == crate::car_actor_methods::MAT_WATER_DEATH =>
-                        {
-                            true
-                        }
-                        Some((ground_y, _)) => (old_pos[1] - ground_y) > 1.0,
-                        None => true,
-                    }
-                } else {
-                    false
-                };
-                let (final_pos, blocked) = if drop_blocked {
-                    (old_pos, true)
-                } else {
-                    let moved_xz = (res.pos[0] - old_pos[0]).hypot(res.pos[2] - old_pos[2]);
-                    let blocked = res.hit_wall || res.hit_step || moved_xz < step_xz * 0.5;
-                    (res.pos, blocked)
-                };
-                clamped_moves.push((shooter.id, final_pos, blocked));
-            }
-            for (sid, final_pos, blocked) in clamped_moves {
-                if let Some(shooter) = self
+
+        if !used_native {
+            if cutscene_active {
+                self.gameplay_tick.hostile_ai.blood_splash_ms = self
                     .gameplay_tick
                     .hostile_ai
-                    .shooters_mut()
-                    .iter_mut()
-                    .find(|s| s.id == sid)
-                {
-                    shooter.pos = final_pos;
-                    if blocked {
-                        shooter.tactical_strafe_dir = if shooter.tactical_strafe_dir >= 0.0 {
-                            -1.0
-                        } else {
-                            1.0
+                    .blood_splash_ms
+                    .saturating_sub(dt_ms);
+            } else {
+                // Snapshot VM-scripted combatants so the fallback tactical loop
+                // never fires, strafes, or mutates cover/alert state on them.
+                let saved_script_controlled: Vec<crate::combat_gameplay::HostileCombatant> =
+                    if script_controlled_ids.is_empty() {
+                        Vec::new()
+                    } else {
+                        self.gameplay_tick
+                            .hostile_ai
+                            .shooters()
+                            .iter()
+                            .copied()
+                            .filter(|s| script_controlled_ids.contains(&s.id))
+                            .collect()
+                    };
+                let collision = &self.collision;
+                hostile_events = self.gameplay_tick.hostile_ai.step_hostiles_tactical_by_id(
+                    dt_ms,
+                    player_pos,
+                    player_crouching,
+                    |shooter_id, muzzle, target| {
+                        if blocked_police_ids.contains(&shooter_id)
+                            || script_controlled_ids.contains(&shooter_id)
+                        {
+                            return false;
+                        }
+                        raycast_static_fraction_in_collision(
+                            collision,
+                            muzzle,
+                            target,
+                            crate::collision_queries::COLF2_SEE_THROUGH,
+                        )
+                        .is_none_or(|f| f >= 0.99)
+                    },
+                );
+                for saved in saved_script_controlled {
+                    if let Some(shooter) = self
+                        .gameplay_tick
+                        .hostile_ai
+                        .shooters_mut()
+                        .iter_mut()
+                        .find(|s| s.id == saved.id)
+                    {
+                        *shooter = saved;
+                    }
+                }
+                // Collision-clamp lateral strafing offsets produced by `step_hostiles_tactical_by_id`
+                // via `resolve_session_npc_move` + steep drop-off check so hostiles never strafe
+                // through walls or walk off rooftops/ledges, flipping strafe direction when blocked.
+                // Police-managed dismounted patrol officers are pinned here because `update_police_response`
+                // owns their single movement step per tick.
+                if !pre_strafe_positions.is_empty() {
+                    let mut clamped_moves: Vec<(u32, [f32; 3], bool)> = Vec::new();
+                    for shooter in self.gameplay_tick.hostile_ai.shooters() {
+                        if script_controlled_ids.contains(&shooter.id) {
+                            continue;
+                        }
+                        let Some(&(_, old_pos)) = pre_strafe_positions
+                            .iter()
+                            .find(|&&(id, _)| id == shooter.id)
+                        else {
+                            continue;
                         };
+                        if pursuit::is_patrol_officer(shooter.id) {
+                            if shooter.pos != old_pos {
+                                clamped_moves.push((shooter.id, old_pos, false));
+                            }
+                            continue;
+                        }
+                        let desired = shooter.pos;
+                        let step_xz = (desired[0] - old_pos[0]).hypot(desired[2] - old_pos[2]);
+                        if !step_xz.is_finite() || step_xz < 1e-5 {
+                            continue;
+                        }
+                        let res = self.resolve_session_npc_move(old_pos, desired);
+                        let drop_blocked = if self.collision.loaded_level() {
+                            match on_foot::query_ground_hit_y_and_material(
+                                &self.collision,
+                                [res.pos[0], old_pos[1], res.pos[2]],
+                            ) {
+                                Some((_, Some(mat)))
+                                    if i32::from(mat)
+                                        == crate::car_actor_methods::MAT_WATER_DEATH =>
+                                {
+                                    true
+                                }
+                                Some((ground_y, _)) => (old_pos[1] - ground_y) > 1.0,
+                                None => true,
+                            }
+                        } else {
+                            false
+                        };
+                        let (final_pos, blocked) = if drop_blocked {
+                            (old_pos, true)
+                        } else {
+                            let moved_xz = (res.pos[0] - old_pos[0]).hypot(res.pos[2] - old_pos[2]);
+                            let blocked = res.hit_wall || res.hit_step || moved_xz < step_xz * 0.5;
+                            (res.pos, blocked)
+                        };
+                        clamped_moves.push((shooter.id, final_pos, blocked));
+                    }
+                    for (sid, final_pos, blocked) in clamped_moves {
+                        if let Some(shooter) = self
+                            .gameplay_tick
+                            .hostile_ai
+                            .shooters_mut()
+                            .iter_mut()
+                            .find(|s| s.id == sid)
+                        {
+                            shooter.pos = final_pos;
+                            if blocked {
+                                shooter.tactical_strafe_dir = if shooter.tactical_strafe_dir >= 0.0
+                                {
+                                    -1.0
+                                } else {
+                                    1.0
+                                };
+                            }
+                        }
                     }
                 }
             }
@@ -1312,6 +1475,8 @@ impl MissionLoadSession {
         if police_ev.spawn_roadblock_requested {
             self.spawn_police_roadblock(primary_sector, player_pos);
         }
+        // Unified single-move-per-tick patrol controller (handles both direct pursuit
+        // and cached `WebPath` corner routing for obstructed dismounted officers).
         self.update_police_response(player_pos, dt_ms);
         self.gameplay_tick.police_alert = self.gameplay_tick.police.alert_kind();
         self.gameplay_tick.police_progress = self.gameplay_tick.police.progress();
@@ -1606,5 +1771,292 @@ impl MissionLoadSession {
             shot_fired,
             pending_shot,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{open_gameplay_test_session, spawn_dummy_actor, TestFixture};
+    use super::*;
+    use crate::ai_entity_core::{ESCRIPTF_ANIM, ESCRIPTF_JOB_RUNNING};
+    use crate::ai_sensors_wayfind::{
+        CheckSegClusters, Vec3 as WayVec3, WebNode, WebPath, WEBF_PEDESTRIAN,
+    };
+    use crate::combat_gameplay::{HitZone, HostileCombatant};
+    use crate::entity_actor::game_init::{
+        EntityGameInitTailInput, ScriptActionJob, ESCRIPTF_STOPPED, HUMAN_TYPE_MAFIA,
+    };
+    use crate::mission_load_session::MissionOwnedCounts;
+    use crate::original_program::ScriptEntityAction;
+
+    fn bind_entity_hostile(
+        session: &mut MissionLoadSession,
+        hostile_id: u32,
+        actor: ActorReferenceId,
+        frame: FrameKey,
+        pos: [f32; 3],
+    ) {
+        let mut shooter = HostileCombatant::new(hostile_id, pos, 100);
+        shooter.fire_timer_ms = 0;
+        assert!(session.gameplay_tick.hostile_ai.register_shooter(shooter));
+        session
+            .gameplay_tick
+            .hostile_visuals
+            .push(HostileVisualBinding {
+                hostile_id,
+                actor: Some(actor),
+                frame,
+                owned_model: None,
+                blender: HumanAnimBlender::new(),
+                saved_frame: None,
+                saved_orig_pos_dir: None,
+                hit_anim_ms: 0,
+                fire_anim_ms: 0,
+                defeated: false,
+                last_health: 100,
+                last_shots_fired: 0,
+                last_pos: pos,
+                weapon_drop_spawned: false,
+                weapon_item_id: None,
+                death_anim_code: None,
+                last_hit_zone: HitZone::Body,
+                last_hit_from_front: true,
+                last_crouching: false,
+            });
+    }
+
+    #[test]
+    fn vm_script_guard_allows_default_stopped_entity_and_guards_active_script_states() {
+        let fixture = TestFixture::new("vm-script-guard-predicate");
+        let (mut session, scene, _) = open_gameplay_test_session(&fixture);
+        let (player, _) =
+            spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        session.game_inline.set_player(Some(player));
+
+        // Spawn 5 live `C_entity` actors (kind 27) and initialize every one with
+        // authentic `C_entity::GameInit` (`process_flags = ESCRIPTF_STOPPED`).
+        let spawns: [(u32, [f32; 3]); 5] = [
+            (101, [20.0, 0.0, 0.0]),  // default ESCRIPTF_STOPPED -> MUST be steered by AI
+            (102, [20.0, 0.0, 2.0]),  // ESCRIPTF_JOB_RUNNING -> MUST be guarded
+            (103, [20.0, 0.0, -2.0]), // ESCRIPTF_ANIM -> MUST be guarded
+            (104, [20.0, 0.0, 4.0]),  // script_walking != 0 -> MUST be guarded
+            (105, [20.0, 0.0, -4.0]), // active script_job -> MUST be guarded
+        ];
+        let mut actors = Vec::new();
+        for (idx, &(hid, pos)) in spawns.iter().enumerate() {
+            let (actor, frame) = spawn_dummy_actor(&mut session, scene, 27, pos, [-1.0, 0.0, 0.0]);
+            {
+                let world = &mut session.loader.as_mut().unwrap().content.actors.world;
+                let entity = world.entity_mut(actor).unwrap();
+                let mut rnd = |n: u32| n / 2;
+                entity.apply_game_init_tail(
+                    EntityGameInitTailInput {
+                        actor,
+                        human_type: HUMAN_TYPE_MAFIA,
+                        frame_dir: [-1.0, 0.0, 0.0],
+                        game_time: 1000,
+                        use_ab_param: None,
+                        has_hit_from_player: false,
+                        neck_frame: None,
+                    },
+                    &mut rnd,
+                );
+                assert_eq!(entity.script_flags(), ESCRIPTF_STOPPED);
+                match idx {
+                    0 => {} // leave default ESCRIPTF_STOPPED untouched
+                    1 => {
+                        let mut proc = entity.process_state();
+                        proc.process_flags = ESCRIPTF_JOB_RUNNING;
+                        entity.store_process_state(&proc);
+                    }
+                    2 => {
+                        let mut proc = entity.process_state();
+                        proc.process_flags = ESCRIPTF_ANIM;
+                        entity.store_process_state(&proc);
+                    }
+                    3 => {
+                        entity.game_init_state_mut().script_walking = 1;
+                    }
+                    4 => {
+                        entity.game_init_state_mut().action_manager.script_job =
+                            Some(ScriptActionJob {
+                                uid: 1,
+                                program_counter: 0,
+                                action: ScriptEntityAction::Move {
+                                    node_id: 1,
+                                    run: false,
+                                },
+                                restore_crouch: false,
+                                approach_run: None,
+                                cooldown_ms: 0,
+                                reload_weapon: None,
+                            });
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            bind_entity_hostile(&mut session, hid, actor, frame, pos);
+            actors.push((hid, actor, pos));
+        }
+
+        // Verify the predicate directly against all 5 live `C_entity` actors.
+        let script_controlled_ids: BTreeSet<u32> = {
+            let world = &session.loader.as_ref().unwrap().content.actors.world;
+            assert!(!entity_is_vm_script_controlled(
+                world.entity(actors[0].1).unwrap()
+            ));
+            for &(_, actor, _) in &actors[1..] {
+                assert!(entity_is_vm_script_controlled(world.entity(actor).unwrap()));
+            }
+            session
+                .gameplay_tick
+                .hostile_visuals
+                .iter()
+                .filter_map(|binding| {
+                    let entity = world.entity(binding.actor?).ok()?;
+                    entity_is_vm_script_controlled(entity).then_some(binding.hostile_id)
+                })
+                .collect()
+        };
+        assert!(!script_controlled_ids.contains(&101));
+        for guarded_id in [102, 103, 104, 105] {
+            assert!(script_controlled_ids.contains(&guarded_id));
+        }
+
+        // Part A: Native AI path with `WebPath` loaded steers `101` (`ESCRIPTF_STOPPED`)
+        // toward Tommy while strictly guarding `102..=105`.
+        let make_node = |x: f32, z: f32, id: u16| WebNode {
+            pos: WayVec3::new(x, 0.0, z),
+            flags: WEBF_PEDESTRIAN,
+            id,
+            width: 100,
+            packed_desc: 0,
+            conns: Vec::new(),
+        };
+        let mut web = WebPath::new();
+        web.add_node(make_node(0.0, 0.0, 0));
+        web.add_node(make_node(10.0, 0.0, 1));
+        web.add_node(make_node(20.0, 0.0, 2));
+        web.connect_both(0, 1, WEBF_PEDESTRIAN);
+        web.connect_both(1, 2, WEBF_PEDESTRIAN);
+        session.gameplay_tick.native_ai.nav_cache =
+            native_ai::SessionAiNavCache::from_parts(Some(web), CheckSegClusters::default());
+
+        {
+            let mut world = native_ai::SessionWayfindWorld::new(&session.collision, 1000, 1);
+            let mut events = Vec::new();
+            let input = native_ai::NativeAiTickInput {
+                dt_ms: 200,
+                now_ms: 1000,
+                player_pos: [0.0, 0.0, 0.0],
+                ..Default::default()
+            };
+            let gt = &mut session.gameplay_tick;
+            assert!(gt.native_ai.step_hostiles_native_ai(
+                &input,
+                &mut gt.hostile_ai,
+                &mut events,
+                &mut world,
+                |id| script_controlled_ids.contains(&id),
+                |_| true,
+                |_, desired| desired,
+            ));
+        }
+        assert!(
+            !session.gameplay_tick.native_ai.brains[&101].script_guarded_last_tick,
+            "default ESCRIPTF_STOPPED entity must NOT be script-guarded"
+        );
+        let shooter_101 = session
+            .gameplay_tick
+            .hostile_ai
+            .shooters()
+            .iter()
+            .find(|s| s.id == 101)
+            .unwrap();
+        assert!(
+            shooter_101.pos[0] < 20.0,
+            "default ESCRIPTF_STOPPED entity must be steered by native AI (pos={:?})",
+            shooter_101.pos
+        );
+        for &(guarded_id, _, start_pos) in &actors[1..] {
+            assert!(
+                session.gameplay_tick.native_ai.brains[&guarded_id].script_guarded_last_tick,
+                "entity {guarded_id} must be script-guarded in native AI"
+            );
+            let s = session
+                .gameplay_tick
+                .hostile_ai
+                .shooters()
+                .iter()
+                .find(|s| s.id == guarded_id)
+                .unwrap();
+            assert_eq!(s.pos, start_pos);
+        }
+
+        // Part B: `!used_native` fallback (`tick_gameplay` with no mission `WebPath`)
+        // also steers `101` while keeping `102..=105` completely untouched.
+        session.gameplay_tick.native_ai.nav_cache.clear();
+        session.gameplay_tick.combat.player_health = 100;
+        for shooter in session.gameplay_tick.hostile_ai.shooters_mut() {
+            shooter.fire_timer_ms = 0;
+        }
+        let pre_fallback_101 = session
+            .gameplay_tick
+            .hostile_ai
+            .shooters()
+            .iter()
+            .find(|s| s.id == 101)
+            .unwrap()
+            .pos;
+        session
+            .tick_gameplay(100, &GameplayInputState::default())
+            .unwrap();
+        let post_101 = session
+            .gameplay_tick
+            .hostile_ai
+            .shooters()
+            .iter()
+            .find(|s| s.id == 101)
+            .unwrap();
+        assert!(
+            post_101.alerted && (post_101.pos != pre_fallback_101 || post_101.shots_fired > 0),
+            "default ESCRIPTF_STOPPED entity must remain active in !used_native fallback"
+        );
+        for &(guarded_id, _, start_pos) in &actors[1..] {
+            let s = session
+                .gameplay_tick
+                .hostile_ai
+                .shooters()
+                .iter()
+                .find(|s| s.id == guarded_id)
+                .unwrap();
+            assert_eq!(
+                s.pos, start_pos,
+                "guarded entity {guarded_id} must not move in !used_native fallback"
+            );
+            assert_eq!(
+                s.shots_fired, 0,
+                "guarded entity {guarded_id} must not fire in !used_native fallback"
+            );
+            assert!(
+                !s.alerted,
+                "guarded entity {guarded_id} must not be alerted in !used_native fallback"
+            );
+        }
+
+        // Blocking AI also guards an otherwise default `ESCRIPTF_STOPPED` entity.
+        {
+            let world = &mut session.loader.as_mut().unwrap().content.actors.world;
+            let entity = world.entity_mut(actors[0].1).unwrap();
+            entity.block_ai();
+            assert!(entity_is_vm_script_controlled(entity));
+        }
+
+        session.release_gameplay_tick_host().unwrap();
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
     }
 }

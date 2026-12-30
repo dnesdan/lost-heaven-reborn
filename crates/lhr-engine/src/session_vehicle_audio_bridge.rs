@@ -65,16 +65,13 @@ use crate::mission_load_session::MissionLoadSession;
 #[cfg(test)]
 use crate::runtime_audio::{PlaybackQuery, RuntimeAudio, SoundKind};
 #[cfg(test)]
+use crate::vehicle_layout::VehicleSpecBuilder;
+#[cfg(test)]
 use crate::vehicle_owner::VehicleOwnerState;
 #[cfg(test)]
 use std::f32::consts::{SQRT_2, TAU};
 #[cfg(test)]
-use vehicle_6dof::{
-    DEFAULT_IDLE_RPM, VEH_OFF_DRIVE_WHEEL_RADIUS, VEH_OFF_FRONT_AXLE_POS, VEH_OFF_GEAR_RATIOS,
-    VEH_OFF_MASS, VEH_OFF_MAX_ROTATIONS, VEH_OFF_MAX_SPEED, VEH_OFF_MIN_ROTATIONS,
-    VEH_OFF_NUM_GEARS, VEH_OFF_REAR_AXLE_POS, VEH_OFF_REVERSE_GEAR_RATIO, VEH_OFF_STEER_MAX_FAST,
-    VEH_OFF_STEER_MAX_SLOW, VEH_OFF_TOP_GEAR_SPEED,
-};
+use vehicle_6dof::DEFAULT_IDLE_RPM;
 /// Persistent gameplay audio state and leak-tracked `RuntimeAudio` slot
 /// bindings for engine loop, tire skid, horn, gear-shift, and rhythmic
 /// footstep playback.

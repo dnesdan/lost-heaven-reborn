@@ -414,11 +414,11 @@ pub fn vehicle_breakage_dispatch<B: VehicleInitBackend>(
     /// sign-bias correction), replicated with wrapping arithmetic.
     fn breakage_count(span: u32) -> i32 {
         let product = (0x92492493u32 as i32 as i64).wrapping_mul(span as i32 as i64);
-        let mut edx = (product >> 32) as i32;
-        edx = edx.wrapping_add(span as i32);
-        edx >>= 4;
-        let bias = ((edx as u32) >> 31) as i32;
-        edx.wrapping_add(bias)
+        let mut breakage = (product >> 32) as i32;
+        breakage = breakage.wrapping_add(span as i32);
+        breakage >>= 4;
+        let bias = ((breakage as u32) >> 31) as i32;
+        breakage.wrapping_add(bias)
     }
     let mut calls = Vec::new();
     let begin = word(b, vehicle.wrapping_add(0x110))?;

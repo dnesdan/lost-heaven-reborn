@@ -7,6 +7,12 @@ pub struct PlanarReflectionConfig {
     pub plane_y: f32,
     pub ripple_strength: f32,
     pub scale_divisor: u32,
+    /// Unit normal of the reflection plane (defaults to `[0.0, 1.0, 0.0]`).
+    pub plane_normal: [f32; 3],
+    /// Plane offset `d` in `n · x + d = 0`. When `None`, resolves to `(Vec3::Y, -self.plane_y)`.
+    pub plane_d: Option<f32>,
+    /// `true` for horizontal water (enables ripples & water UV scroll), `false` for solid mirrors (`I3D_mirror`).
+    pub is_water: bool,
 }
 
 impl Default for PlanarReflectionConfig {
@@ -16,18 +22,131 @@ impl Default for PlanarReflectionConfig {
             plane_y: 0.0,
             ripple_strength: 0.012,
             scale_divisor: 2,
+            plane_normal: [0.0, 1.0, 0.0],
+            plane_d: None,
+            is_water: true,
         }
     }
 }
 
-fn flip_front_face(face: FrontFace) -> FrontFace {
+impl PlanarReflectionConfig {
+    /// Construct an enabled planar reflection configuration for an arbitrary plane
+    /// passing through `point` with surface normal `normal`.
+    pub fn from_plane(
+        normal: [f32; 3],
+        point: [f32; 3],
+        is_water: bool,
+        ripple_strength: f32,
+        scale_divisor: u32,
+    ) -> Self {
+        let n = Vec3::from_array(normal.map(|v| if v.is_finite() { v } else { 0.0 }))
+            .try_normalize()
+            .unwrap_or(Vec3::Y);
+        let p = Vec3::from_array(point.map(|v| if v.is_finite() { v } else { 0.0 }));
+        let d = -n.dot(p);
+        let ripple = if ripple_strength.is_finite() {
+            ripple_strength.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
+        Self {
+            enabled: true,
+            plane_y: p.y,
+            ripple_strength: ripple,
+            scale_divisor: scale_divisor.clamp(1, 8),
+            plane_normal: n.to_array(),
+            plane_d: Some(d),
+            is_water,
+        }
+    }
+
+    /// Resolve the reflection plane equation `n · x + d = 0` with unit normal `n`.
+    /// When `plane_d` is `None`, resolves to `(Vec3::Y, -self.plane_y)`.
+    pub fn resolved_plane(&self) -> (Vec3, f32) {
+        if let Some(d) = self.plane_d {
+            if d.is_finite() {
+                let n_raw = Vec3::from_array(self.plane_normal);
+                if n_raw.is_finite() {
+                    if let Some(n) = n_raw.try_normalize() {
+                        return (n, d);
+                    }
+                }
+            }
+        }
+        let py = if self.plane_y.is_finite() {
+            self.plane_y
+        } else {
+            0.0
+        };
+        (Vec3::Y, -py)
+    }
+}
+
+/// Compute exact Householder reflection matrix `mirror_mat`, translation-free
+/// `backdrop_mirror`, reflected camera eye `refl_eye`, and oriented plane
+/// `[nx, ny, nz, d]` with `n · eye + d >= 0`.
+pub(crate) fn householder_reflection_matrices(
+    n_raw: Vec3,
+    d_raw: f32,
+    eye: Vec3,
+) -> (Mat4, Mat4, Vec3, [f32; 4]) {
+    let mut n = n_raw.try_normalize().unwrap_or(Vec3::Y);
+    let mut d = if d_raw.is_finite() { d_raw } else { 0.0 };
+    if n.dot(eye) + d < -1e-6 {
+        n = -n;
+        d = -d;
+    }
+    let nx = n.x;
+    let ny = n.y;
+    let nz = n.z;
+    let backdrop_mirror = Mat4::from_cols_array(&[
+        1.0 - 2.0 * nx * nx,
+        -2.0 * ny * nx,
+        -2.0 * nz * nx,
+        0.0,
+        -2.0 * nx * ny,
+        1.0 - 2.0 * ny * ny,
+        -2.0 * nz * ny,
+        0.0,
+        -2.0 * nx * nz,
+        -2.0 * ny * nz,
+        1.0 - 2.0 * nz * nz,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+    ]);
+    let mirror_mat = Mat4::from_cols_array(&[
+        1.0 - 2.0 * nx * nx,
+        -2.0 * ny * nx,
+        -2.0 * nz * nx,
+        0.0,
+        -2.0 * nx * ny,
+        1.0 - 2.0 * ny * ny,
+        -2.0 * nz * ny,
+        0.0,
+        -2.0 * nx * nz,
+        -2.0 * ny * nz,
+        1.0 - 2.0 * nz * nz,
+        0.0,
+        -2.0 * d * nx,
+        -2.0 * d * ny,
+        -2.0 * d * nz,
+        1.0,
+    ]);
+    let refl_eye = eye - 2.0 * (n.dot(eye) + d) * n;
+    (mirror_mat, backdrop_mirror, refl_eye, [nx, ny, nz, d])
+}
+
+pub(crate) fn flip_front_face(face: FrontFace) -> FrontFace {
     match face {
         FrontFace::CounterClockwise => FrontFace::Clockwise,
         FrontFace::Clockwise => FrontFace::CounterClockwise,
     }
 }
 
-fn camera_forward_from_vp(vp: Mat4) -> Option<Vec3> {
+pub(crate) fn camera_forward_from_vp(vp: Mat4) -> Option<Vec3> {
     // For right-handed perspective_rh * look_at_rh, row 3 xyz equals +camera_forward.
     // Orthographic matrices have row 3 xyz == 0 and return None.
     let fwd = Vec3::new(vp.x_axis.w, vp.y_axis.w, vp.z_axis.w);
@@ -88,7 +207,7 @@ impl Renderer {
                 .main
                 .draws
                 .iter()
-                .any(|&i| self.draws[i].reflection_parameters[3] > 0.001);
+                .any(|&i| self.draws[i].is_planar_reflector);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let shadow_map_for_main = if self.shadow_map.enabled && !frame.main.draws.is_empty() {
@@ -167,31 +286,10 @@ impl Renderer {
             let (refl_color, refl_msaa, refl_depth, planar_gen) =
                 self.planar_reflection_target(refl_w, refl_h);
 
-            let plane_y = self.planar_reflection.plane_y;
-            let mirror_mat = Mat4::from_cols_array(&[
-                1.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                -1.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                1.0,
-                0.0,
-                0.0,
-                2.0 * plane_y,
-                0.0,
-                1.0,
-            ]);
-            let backdrop_mirror = Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0));
-            let refl_eye = [
-                self.lab_eye[0],
-                2.0 * plane_y - self.lab_eye[1],
-                self.lab_eye[2],
-            ];
+            let (plane_n, plane_d) = self.planar_reflection.resolved_plane();
+            let (mirror_mat, backdrop_mirror, refl_eye_vec, oriented_plane) =
+                householder_reflection_matrices(plane_n, plane_d, Vec3::from_array(self.lab_eye));
+            let refl_eye = refl_eye_vec.to_array();
             let r_left = (left * refl_w / width).min(refl_w.saturating_sub(1));
             let r_top = (top * refl_h / height).min(refl_h.saturating_sub(1));
             let r_right = (right * refl_w / width).clamp(r_left + 1, refl_w);
@@ -220,6 +318,7 @@ impl Renderer {
                 );
                 let mut refl_lab =
                     self.lab_uniform(refl_w, refl_h, is_main, false, Some(refl_eye), false);
+                refl_lab.planar_plane = oriented_plane;
                 if is_main {
                     refl_lab.planar_reflection[3] = 1.0;
                 }
@@ -300,8 +399,9 @@ impl Renderer {
                         if let RenderMaterial::Original(m) = draw.policy {
                             refl_cull = (!m.two_sided).then_some(m.front_face);
                         }
-                        // Skip strongly reflective surfaces (water/mirrors) to prevent self-reflection.
-                        if is_main && draw.reflection_parameters[3] > 0.5 {
+                        // Skip planar reflector surfaces (water / I3D_mirror) to prevent self-reflection
+                        // while preserving env-mapped chrome vehicles in the mirror reflection.
+                        if is_main && draw.is_planar_reflector {
                             continue;
                         }
                         match draw.policy {
@@ -434,6 +534,28 @@ impl Renderer {
                         wgpu::BindGroupEntry {
                             binding: 6,
                             resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: self.identity_draw_instance_buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 8,
+                            resource: self.identity_bone_palette_buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 9,
+                            resource: self.projectors_buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 10,
+                            resource: wgpu::BindingResource::TextureView(
+                                &self.projector_atlas_view,
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 11,
+                            resource: wgpu::BindingResource::Sampler(&self.projector_sampler),
                         },
                     ],
                 });
@@ -585,6 +707,40 @@ impl Renderer {
         let mut encoder = self.render_scene_frame(view, width, height, frame)?;
         self.render_overlay(&mut encoder, view, width, height, design);
         Ok(encoder)
+    }
+    pub fn render_scene_frame_with_hud_batch(
+        &self,
+        view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        frame: &SceneRenderFrame,
+        canvas: [f32; 2],
+    ) -> Result<wgpu::CommandEncoder, String> {
+        let mut encoder = self.render_scene_frame(view, width, height, frame)?;
+        self.render_hud_batch_over(&mut encoder, view, width, height, canvas)?;
+        Ok(encoder)
+    }
+    pub fn readback_scene_frame_with_hud_batch(
+        &self,
+        width: u32,
+        height: u32,
+        frame: &SceneRenderFrame,
+        canvas: [f32; 2],
+    ) -> Result<Vec<u8>, String> {
+        self.readback_using(width, height, |view| {
+            self.render_scene_frame_with_hud_batch(view, width, height, frame, canvas)
+        })
+    }
+    pub fn capture_scene_frame_with_hud_batch(
+        &self,
+        width: u32,
+        height: u32,
+        frame: &SceneRenderFrame,
+        canvas: [f32; 2],
+        path: &Path,
+    ) -> Result<(), String> {
+        let rgba = self.readback_scene_frame_with_hud_batch(width, height, frame, canvas)?;
+        write_capture(width, height, &rgba, path)
     }
     pub fn capture_scene_frame_with_overlay(
         &self,
@@ -1180,6 +1336,7 @@ mod tests {
         renderer
             .set_mesh_reflection(0, 0.85, [1.0, 1.0, 1.0])
             .unwrap();
+        renderer.set_mesh_planar_reflector(0, true);
         let eye = Vec3::new(0.0, 1.2, 2.0);
         let target = Vec3::new(0.0, 0.0, -4.0);
         let vp = Mat4::perspective_rh(50f32.to_radians(), 1.0, 0.1, 50.0)
@@ -1219,6 +1376,7 @@ mod tests {
             plane_y: 0.0,
             ripple_strength: 0.0,
             scale_divisor: 2,
+            ..Default::default()
         });
         let disabled = renderer.readback_scene_frame(64, 64, &frame).unwrap();
         assert_eq!(baseline, disabled);
@@ -1229,6 +1387,7 @@ mod tests {
             plane_y: 0.0,
             ripple_strength: 0.0,
             scale_divisor: 2,
+            ..Default::default()
         });
         let reflected = renderer.readback_scene_frame(64, 64, &frame).unwrap();
         assert_ne!(baseline, reflected);
@@ -1779,5 +1938,298 @@ mod tests {
             lm_shadow_px[0] > opaque_shadow_px[0].saturating_add(30) && lm_shadow_px[0] < 200,
             "expected gentler shadow attenuation on lightmapped floor: unlit={opaque_shadow_px:?}, lightmapped={lm_shadow_px:?}"
         );
+    }
+
+    #[test]
+    fn planar_reflection_config_resolves_horizontal_and_householder_vertical_planes() {
+        let legacy = PlanarReflectionConfig {
+            enabled: true,
+            plane_y: -4.5,
+            ripple_strength: 0.01,
+            scale_divisor: 2,
+            ..Default::default()
+        };
+        assert!(legacy.is_water);
+        let (n, d) = legacy.resolved_plane();
+        assert_eq!(n, Vec3::Y);
+        assert!((d - 4.5).abs() < 1e-6);
+
+        let wall =
+            PlanarReflectionConfig::from_plane([-2.0, 0.0, 0.0], [3.0, 1.0, 2.0], false, 0.0, 2);
+        assert!(!wall.is_water);
+        let (wn, wd) = wall.resolved_plane();
+        assert!((wn - Vec3::new(-1.0, 0.0, 0.0)).length() < 1e-6);
+        assert!((wd - 3.0).abs() < 1e-6);
+
+        // Verify exact Householder involution M * M == I and camera-side orientation.
+        let (m, b, refl_eye, plane) = householder_reflection_matrices(
+            Vec3::new(1.0, 0.0, 0.0),
+            0.0,
+            Vec3::new(-4.0, 1.0, 3.0),
+        );
+        // Camera is on -X side, so plane flips to (-1, 0, 0, 0).
+        assert_eq!(plane, [-1.0, 0.0, 0.0, 0.0]);
+        assert!((refl_eye - Vec3::new(4.0, 1.0, 3.0)).length() < 1e-5);
+        assert!((m * m).abs_diff_eq(Mat4::IDENTITY, 1e-5));
+        assert!((b * b).abs_diff_eq(Mat4::IDENTITY, 1e-5));
+        assert!(
+            (m.transform_point3(Vec3::new(-2.0, 0.5, -1.5)) - Vec3::new(2.0, 0.5, -1.5)).length()
+                < 1e-5
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan or Metal adapter; run with --ignored"]
+    fn vertical_wall_mirror_reflects_chrome_cube_clips_behind_wall_blocker_and_skips_scroll() {
+        let instance = instance();
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+
+        let make_orig_mat = |color: [f32; 4], center: [f32; 3]| {
+            RenderMaterial::Original(OriginalMaterial {
+                color,
+                alpha: AlphaMode::Opaque,
+                queue: MaterialQueue::Opaque,
+                has_texture: true,
+                color_key_reference: 0,
+                two_sided: true,
+                front_face: FrontFace::CounterClockwise,
+                visual_z_bias: false,
+                sort_center: center,
+            })
+        };
+        let white_tex = Arc::new(Texture {
+            width: 1,
+            height: 1,
+            rgba: vec![255, 255, 255, 255],
+            repeat: [false; 2],
+        });
+
+        // Vertical wall mirror on x = 0, facing -X, covering y in [-3, 3], z in [-3, 3].
+        let mirror_wall = Mesh {
+            vertices: [
+                [0.0, -3.0, -3.0],
+                [0.0, -3.0, 3.0],
+                [0.0, 3.0, 3.0],
+                [0.0, 3.0, -3.0],
+            ]
+            .map(|position| Vertex {
+                position,
+                uv: [0.5, 0.5],
+            })
+            .to_vec(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            texture: Some(Arc::clone(&white_tex)),
+            material: make_orig_mat([0.05, 0.05, 0.05, 1.0], [0.0, 0.0, 0.0]),
+        };
+
+        // Front bright RED chrome quad at P = (-2.0, 0.0, -1.5) (in front of mirror, x < 0).
+        // With camera at eye = (-4.0, 0.0, 3.0) looking at (0, 0, 0), mirror_mat * P = (+2.0, 0.0, -1.5)
+        // lies dead-center along the reflection ray! Crucially, it has env_alpha = 0.9 and
+        // is_planar_reflector = false, so it MUST NOT be hidden by self-reflection skip!
+        let chrome_front = Mesh {
+            vertices: [
+                [-2.0, -1.2, -2.5],
+                [-2.0, -1.2, -0.5],
+                [-2.0, 1.2, -0.5],
+                [-2.0, 1.2, -2.5],
+            ]
+            .map(|position| Vertex {
+                position,
+                uv: [0.5, 0.5],
+            })
+            .to_vec(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            texture: Some(Arc::new(Texture {
+                width: 1,
+                height: 1,
+                rgba: vec![255, 15, 15, 255],
+                repeat: [false; 2],
+            })),
+            material: make_orig_mat([1.0, 1.0, 1.0, 1.0], [-2.0, 0.0, -1.5]),
+        };
+
+        // Behind-wall bright BLUE blocker at B = (+2.0, 0.0, +1.5) (behind mirror wall, x > 0).
+        // mirror_mat * B = (-2.0, 0.0, +1.5) lies CLOSER on the center ray than P', so if the
+        // arbitrary clip plane failed to clip behind-wall geometry, blue would overwrite the red reflection!
+        let behind_blocker = Mesh {
+            vertices: [
+                [2.0, -1.5, 0.5],
+                [2.0, -1.5, 2.5],
+                [2.0, 1.5, 2.5],
+                [2.0, 1.5, 0.5],
+            ]
+            .map(|position| Vertex {
+                position,
+                uv: [0.5, 0.5],
+            })
+            .to_vec(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            texture: Some(Arc::new(Texture {
+                width: 1,
+                height: 1,
+                rgba: vec![10, 20, 255, 255],
+                repeat: [false; 2],
+            })),
+            material: make_orig_mat([1.0, 1.0, 1.0, 1.0], [2.0, 0.0, 1.5]),
+        };
+
+        let eye = Vec3::new(-4.0, 0.0, 3.0);
+        let vp = Mat4::perspective_rh(55f32.to_radians(), 1.0, 0.1, 100.0)
+            * Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
+
+        for format in [
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        ] {
+            let scene = Scene {
+                meshes: vec![
+                    Mesh {
+                        vertices: mirror_wall.vertices.clone(),
+                        indices: mirror_wall.indices.clone(),
+                        texture: mirror_wall.texture.clone(),
+                        material: mirror_wall.material,
+                    },
+                    Mesh {
+                        vertices: chrome_front.vertices.clone(),
+                        indices: chrome_front.indices.clone(),
+                        texture: chrome_front.texture.clone(),
+                        material: chrome_front.material,
+                    },
+                    Mesh {
+                        vertices: behind_blocker.vertices.clone(),
+                        indices: behind_blocker.indices.clone(),
+                        texture: behind_blocker.texture.clone(),
+                        material: behind_blocker.material,
+                    },
+                ],
+            };
+            let mut renderer =
+                pollster::block_on(Renderer::with_adapter(&adapter, &scene, format, false))
+                    .unwrap();
+            renderer
+                .set_mesh_normals(0, &[[-1.0, 0.0, 0.0]; 4])
+                .unwrap();
+            renderer
+                .set_mesh_reflection(0, 0.95, [1.0, 1.0, 1.0])
+                .unwrap();
+            renderer.set_mesh_planar_reflector(0, true);
+            // Chrome front quad has high reflection (0.9) with is_planar_reflector = false!
+            renderer
+                .set_mesh_reflection(1, 0.9, [1.0, 1.0, 1.0])
+                .unwrap();
+            renderer.set_mesh_planar_reflector(1, false);
+
+            renderer
+                .set_lab_environment(
+                    LabEnvironment {
+                        enabled: true,
+                        background: [0.0, 0.0, 0.0],
+                        sun_intensity: 0.0,
+                        water_uv_scroll: [0.5, 0.5],
+                        ..Default::default()
+                    },
+                    eye.to_array(),
+                    0.0,
+                )
+                .unwrap();
+            renderer.set_planar_reflection(PlanarReflectionConfig::from_plane(
+                [-1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                false,
+                0.0,
+                1,
+            ));
+
+            let frame = SceneRenderFrame {
+                initial_cull: None,
+                viewport: [0, 0, 64, 64],
+                backdrop: SceneRenderPass {
+                    view_projection: Mat4::IDENTITY,
+                    draws: vec![],
+                },
+                main: SceneRenderPass {
+                    view_projection: vp,
+                    draws: vec![0, 1, 2],
+                },
+                near: SceneRenderPass {
+                    view_projection: Mat4::IDENTITY,
+                    draws: vec![],
+                },
+            };
+
+            let rgba = renderer.readback_scene_frame(64, 64, &frame).unwrap();
+            let center = &rgba[(32 * 64 + 32) * 4..(32 * 64 + 32) * 4 + 4];
+            assert!(
+                center[0] > 110 && center[0] > center[2].saturating_add(40),
+                "vertical mirror must reflect front env_alpha=0.9 chrome cube and clip behind-wall blue blocker ({format:?}): center={center:?}"
+            );
+
+            // Also verify identical vertical wall mirror behavior on the GPU-resident path!
+            let r_mirror = renderer
+                .upload_resident_mesh(&ResidentMeshDesc {
+                    vertices: &mirror_wall.vertices,
+                    indices: &mirror_wall.indices,
+                    normals: Some(&[[-1.0, 0.0, 0.0]; 4]),
+                    lighting: None,
+                    skin_weights: None,
+                    texture: mirror_wall.texture.clone(),
+                    srgb_texture: false,
+                    generate_mipmaps: false,
+                    env_map: None,
+                })
+                .unwrap();
+            let r_chrome = renderer
+                .upload_resident_mesh(&ResidentMeshDesc {
+                    vertices: &chrome_front.vertices,
+                    indices: &chrome_front.indices,
+                    normals: None,
+                    lighting: None,
+                    skin_weights: None,
+                    texture: chrome_front.texture.clone(),
+                    srgb_texture: false,
+                    generate_mipmaps: false,
+                    env_map: None,
+                })
+                .unwrap();
+            let r_behind = renderer
+                .upload_resident_mesh(&ResidentMeshDesc {
+                    vertices: &behind_blocker.vertices,
+                    indices: &behind_blocker.indices,
+                    normals: None,
+                    lighting: None,
+                    skin_weights: None,
+                    texture: behind_blocker.texture.clone(),
+                    srgb_texture: false,
+                    generate_mipmaps: false,
+                    env_map: None,
+                })
+                .unwrap();
+            let mut d_mirror = DrawInstance::new(r_mirror, Mat4::IDENTITY, mirror_wall.material);
+            d_mirror.reflection = [1.0, 1.0, 1.0, 0.95];
+            d_mirror.is_planar_reflector = true;
+            let mut d_chrome = DrawInstance::new(r_chrome, Mat4::IDENTITY, chrome_front.material);
+            d_chrome.reflection = [1.0, 1.0, 1.0, 0.9];
+            d_chrome.is_planar_reflector = false;
+            let d_behind = DrawInstance::new(r_behind, Mat4::IDENTITY, behind_blocker.material);
+            let res_frame = ResidentSceneFrame {
+                viewport: [0, 0, 64, 64],
+                initial_cull: None,
+                backdrop: ResidentScenePass::default(),
+                main: ResidentScenePass {
+                    view_projection: vp,
+                    draws: vec![d_mirror, d_chrome, d_behind],
+                },
+                near: ResidentScenePass::default(),
+                bones: Vec::new(),
+            };
+            let res_rgba = renderer
+                .readback_resident_scene_frame(64, 64, &res_frame)
+                .unwrap();
+            let res_center = &res_rgba[(32 * 64 + 32) * 4..(32 * 64 + 32) * 4 + 4];
+            assert!(
+                res_center[0] > 110 && res_center[0] > res_center[2].saturating_add(40),
+                "resident vertical mirror must reflect front chrome cube and clip behind-wall blocker ({format:?}): center={res_center:?}"
+            );
+        }
     }
 }

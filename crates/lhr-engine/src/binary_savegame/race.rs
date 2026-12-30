@@ -50,10 +50,10 @@ impl SavedRace {
         }
     }
 
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), SaveGameError> {
         let run = &self.run;
         let (rivals, laps) = if let Some(settings) = self.script {
-            settings.validate()?;
+            settings.validate().map_err(SaveGameError::Validation)?;
             if run.sign != 1.0
                 || self.phase != Phase::Racing
                 || self.class != Class::default()
@@ -64,7 +64,9 @@ impl SavedRace {
                 || (run.elapsed_ms > 0
                     && run.position != run.player_position(run.laps_done == settings.laps))
             {
-                return Err("inconsistent mission race state".into());
+                return Err(SaveGameError::Validation(
+                    "inconsistent mission race state".into(),
+                ));
             }
             (settings.opponents as usize, settings.laps)
         } else {
@@ -83,7 +85,9 @@ impl SavedRace {
             || self.places.iter().any(|&p| p > 4)
             || !matches!(run.sign, -1.0 | 1.0)
         {
-            return Err("invalid race timing or gate state".into());
+            return Err(SaveGameError::Validation(
+                "invalid race timing or gate state".into(),
+            ));
         }
         // A start position can be just ahead of gate zero or behind it.
         // Only the latter adds an extra crossing before the first timed lap.
@@ -101,7 +105,9 @@ impl SavedRace {
                 .best_ms
                 .is_some_and(|time| time == 0 || time > run.elapsed_ms)
         {
-            return Err("inconsistent race crossings".into());
+            return Err(SaveGameError::Validation(
+                "inconsistent race crossings".into(),
+            ));
         }
         for r in &run.rivals {
             if !(-1.0..=1.0).contains(&r.lane)
@@ -111,14 +117,18 @@ impl SavedRace {
                 || r.lap_start_ms > run.elapsed_ms
                 || r.finish_ms.is_some_and(|t| t > run.elapsed_ms)
             {
-                return Err("invalid race opponent state".into());
+                return Err(SaveGameError::Validation(
+                    "invalid race opponent state".into(),
+                ));
             }
             if self.script.is_some()
                 && (r.best_ms.is_some_and(|t| t == 0 || t > r.lap_start_ms)
                     || r.finish_ms
                         .is_some_and(|t| t == 0 || t < r.lap_start_ms || r.best_ms.is_none()))
             {
-                return Err("inconsistent mission opponent timing".into());
+                return Err(SaveGameError::Validation(
+                    "inconsistent mission opponent timing".into(),
+                ));
             }
         }
         Ok(())
@@ -130,7 +140,7 @@ impl SavedRace {
         &self,
         length: f32,
         player_slot: usize,
-    ) -> Result<(), String> {
+    ) -> Result<(), SaveGameError> {
         let Some(settings) = self.script else {
             return Ok(());
         };
@@ -156,23 +166,31 @@ impl SavedRace {
                 wrong_side || r.meters < -length || (run.elapsed_ms == 0 && r.speed != 0.0)
             })
         {
-            return Err("mission race progress does not match the installed course".into());
+            return Err(SaveGameError::Validation(
+                "mission race progress does not match the installed course".into(),
+            ));
         }
         Ok(())
     }
 
-    pub(crate) fn validate_round(&self, championship: bool, round: u32) -> Result<(), String> {
+    pub(crate) fn validate_round(
+        &self,
+        championship: bool,
+        round: u32,
+    ) -> Result<(), SaveGameError> {
         use crate::racing_championship::CHAMPIONSHIP_ROUNDS;
         self.validate()?;
         let (laps, reverse) = if let Some(settings) = self.script {
             if championship {
-                return Err("mission race cannot restore a championship".into());
+                return Err(SaveGameError::Validation(
+                    "mission race cannot restore a championship".into(),
+                ));
             }
             (settings.laps, false)
         } else if championship {
             let spec = CHAMPIONSHIP_ROUNDS
                 .get(round as usize)
-                .ok_or("invalid championship round")?;
+                .ok_or_else(|| SaveGameError::Validation("invalid championship round".into()))?;
             (spec.laps, spec.reversed)
         } else {
             (crate::campaign_missions::AUTODROM_TOTAL_LAPS, false)
@@ -207,7 +225,9 @@ impl SavedRace {
             || (finished
                 && (run.lap_ms != 0 || run.next != if reverse { self.gates - 1 } else { 1 }))
         {
-            return Err("race phase does not match the saved round".into());
+            return Err(SaveGameError::Validation(
+                "race phase does not match the saved round".into(),
+            ));
         }
         Ok(())
     }
@@ -287,11 +307,11 @@ impl SavedRace {
         b
     }
 
-    pub(super) fn decode(bytes: &[u8]) -> Result<Self, String> {
+    pub(super) fn decode(bytes: &[u8]) -> Result<Self, SaveGameError> {
         Self::decode_field(Cursor::new(bytes), None)
     }
 
-    pub(super) fn decode_script(bytes: &[u8]) -> Result<Self, String> {
+    pub(super) fn decode_script(bytes: &[u8]) -> Result<Self, SaveGameError> {
         let mut c = Cursor::new(bytes);
         let settings = ScriptRaceSettings {
             laps: c.read_u32("race laps")?,
@@ -299,15 +319,26 @@ impl SavedRace {
             circuit: c.read_u32("circuit index")?,
             car_id: c.read_u32("player race car")?,
         };
-        settings.validate()?;
+        settings.validate().map_err(SaveGameError::Validation)?;
         Self::decode_field(c, Some(settings))
     }
 
-    fn decode_field(mut c: Cursor<'_>, script: Option<ScriptRaceSettings>) -> Result<Self, String> {
+    fn decode_field(
+        mut c: Cursor<'_>,
+        script: Option<ScriptRaceSettings>,
+    ) -> Result<Self, SaveGameError> {
         // Validate the bounded count and exact extent before allocating.
         let opponents = script.map_or(LEGACY_RIVALS, |s| s.opponents as usize);
-        if c.remaining() != FIXED_BYTES + opponents * RIVAL_BYTES {
-            return Err("race payload size does not match the grid".into());
+        let expected_len = FIXED_BYTES + opponents * RIVAL_BYTES;
+        if c.remaining() < expected_len {
+            return Err(SaveGameError::Truncated(
+                "race payload size does not match the grid".into(),
+            ));
+        }
+        if c.remaining() > expected_len {
+            return Err(SaveGameError::TrailingData(
+                "race payload size does not match the grid".into(),
+            ));
         }
         let gates = c.read_u32("course size")? as usize;
         let class = match c.read_u8("race car")? {
@@ -315,20 +346,20 @@ impl SavedRace {
             1 => Class::CarrozellaCOtto4wd,
             2 => Class::TrautenbergRacer4wd,
             3 => Class::Caesar8cMostro,
-            _ => return Err("unknown race car".into()),
+            _ => return Err(SaveGameError::Validation("unknown race car".into())),
         };
         let difficulty = match c.read_u8("race difficulty")? {
             0 => Difficulty::Easy,
             1 => Difficulty::Normal,
             2 => Difficulty::Hard,
-            _ => return Err("unknown race difficulty".into()),
+            _ => return Err(SaveGameError::Validation("unknown race difficulty".into())),
         };
         let phase = match c.read_u8("race phase")? {
             0 => Phase::PreRaceSetup,
             1 => Phase::Racing,
             2 => Phase::RoundStandings,
             3 => Phase::PodiumFinish,
-            _ => return Err("unknown race phase".into()),
+            _ => return Err(SaveGameError::Validation("unknown race phase".into())),
         };
         let time = |ms| (ms != 0).then_some(ms);
         let mut run = RaceRun {
@@ -360,7 +391,9 @@ impl SavedRace {
             places[i] = c.read_u32("round place")?;
         }
         if c.remaining() != 0 {
-            return Err("trailing bytes in race state".into());
+            return Err(SaveGameError::TrailingData(
+                "trailing bytes in race state".into(),
+            ));
         }
         let saved = Self {
             script,
@@ -667,6 +700,7 @@ mod tests {
         write_u32(&mut encoded, 0);
         assert!(decode_extensions(&mut Cursor::new(&encoded))
             .unwrap_err()
+            .to_string()
             .contains("conflicting"));
     }
 }

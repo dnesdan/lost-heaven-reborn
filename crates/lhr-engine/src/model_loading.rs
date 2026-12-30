@@ -142,7 +142,15 @@ pub struct LoadedModel {
     /// A failed lazy refresh retains its owned prefix and cannot be replayed
     /// as a successful bound merely because the graph set its valid bit.
     skin_pose_error: Option<SkinPoseError>,
+    /// Set when [`ModelArena::prepare_singlemesh_gpu_palette`] refreshed live
+    /// bounds after joint motion without running CPU vertex deformation; tells
+    /// CPU vertex consumers (`prepare_owned_selected_singlemesh_lod`) to
+    /// rebuild `skin_pose` on demand while leaving bounds-only queries fast.
+    skin_pose_cpu_stale: bool,
     morph_poses: Vec<Option<MorphPose>>,
+    /// Lazy GPU-skinning rest-pose morph caches for `Singlemorph`
+    /// (`visual == Some(3)`) frames, keyed by `(source_index, lod_index)`.
+    singlemorph_gpu_poses: std::collections::BTreeMap<(usize, usize), SinglemorphGpuPose>,
 }
 impl LoadedModel {
     pub fn capacity(&self) -> usize {
@@ -342,6 +350,106 @@ impl StaticModelLoadProfile {
         self == Self::CacheThunkNoOuter
     }
 }
+/// Column-major position and normal transform matrices for one GPU-skinning
+/// bone palette slot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SinglemeshGpuBoneMatrix {
+    pub pos_mat: [[f32; 4]; 4],
+    pub norm_mat: [[f32; 4]; 4],
+}
+
+impl SinglemeshGpuBoneMatrix {
+    pub const IDENTITY: Self = Self {
+        pos_mat: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        norm_mat: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+    };
+}
+
+/// Rest-pose per-vertex skinning indices and primary blend weight for GPU
+/// skinning. Palette index `0` is always Identity; indices `1..=bones.len()`
+/// address `SkinLodDefinition.bones[index - 1]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SinglemeshRestWeight {
+    pub joints: [u16; 2],
+    pub weight: f32,
+}
+
+/// Per-frame GPU-skinning palette extracted for a `Singlemesh` / `Singlemorph`
+/// frame at a selected LOD.
+#[derive(Clone, Debug)]
+pub struct SinglemeshGpuPalette {
+    /// Entry 0 is always Identity; entries 1..=bones.len() are bone 0..bones.len().
+    pub bones: Vec<SinglemeshGpuBoneMatrix>,
+    /// Optional morphed rest-pose vertices when `Singlemorph` LOD0 updated this frame.
+    pub morphed_vertices: Option<Vec<lhr_assets::Vertex>>,
+    /// World-space bounding box `(min, max)` in PC coords for shadow/frustum culling.
+    pub world_bounds_pc: Option<([f32; 3], [f32; 3])>,
+}
+
+#[derive(Debug)]
+struct SinglemorphGpuPose {
+    state: crate::singlemorph_state::SinglemorphState,
+    vertices: Vec<lhr_assets::Vertex>,
+}
+
+impl SinglemorphGpuPose {
+    fn storage_bytes(&self) -> Option<usize> {
+        self.vertices
+            .capacity()
+            .checked_mul(std::mem::size_of::<lhr_assets::Vertex>())?
+            .checked_add(self.state.storage_bytes())
+    }
+}
+
+#[inline]
+fn sanitize_skin_scalar(v: f32) -> f32 {
+    if !v.is_finite() || v.abs() < 1e-11 {
+        0.0
+    } else {
+        v.clamp(-1e11, 1e11)
+    }
+}
+
+#[inline]
+fn sanitize_skin_matrix(matrix: &SMatrix) -> SMatrix {
+    SMatrix {
+        elements: matrix.elements.map(sanitize_skin_scalar),
+    }
+}
+
+fn mul_affine_permissive(lhs: &SMatrix, rhs: &SMatrix) -> SMatrix {
+    let a = sanitize_skin_matrix(lhs);
+    let b = sanitize_skin_matrix(rhs);
+    if let Ok(product) = a.try_mul_affine(&b) {
+        return sanitize_skin_matrix(&product);
+    }
+    let ae = &a.elements;
+    let be = &b.elements;
+    let mut result = SMatrix::identity();
+    for row in 0..4 {
+        for col in 0..3 {
+            let mut sum = f64::from(ae[row * 4]) * f64::from(be[col])
+                + f64::from(ae[row * 4 + 1]) * f64::from(be[4 + col])
+                + f64::from(ae[row * 4 + 2]) * f64::from(be[8 + col]);
+            if row == 3 {
+                sum += f64::from(be[12 + col]);
+            }
+            result.elements[row * 4 + col] = sanitize_skin_scalar(sum as f32);
+        }
+    }
+    result
+}
+
 /// Stable keys are never reused. The graph owns transform caches; this arena
 /// owns reference counts, model/scene membership, names and fast-tree links.
 #[derive(Debug, Default)]
@@ -486,13 +594,14 @@ impl<'a> SharedAnimationModel<'a> {
     pub(crate) fn update_animation_model(&mut self) -> Result<(), ModelError> {
         self.arena.update_frame(self.model.root())
     }
-    pub(crate) fn prepare_skin_pose(&mut self) -> Result<(), ModelError> {
+    pub(crate) fn prepare_skin_pose(&mut self, force_cpu_rebuild: bool) -> Result<(), ModelError> {
         // Shared rendering owns its real pose and refreshes lazily after Joint
         // invalidation. Never build the detached MaterializedModel pose here.
         let (_, keys) = self.source_mapping()?;
         for key in keys {
             if self.arena.state(key)?.kind == FrameKind::Singlemesh {
-                self.arena.refresh_owned_singlemesh_pose(key)?;
+                self.arena
+                    .refresh_owned_singlemesh_pose_inner(key, force_cpu_rebuild)?;
             }
         }
         Ok(())
@@ -1152,7 +1261,9 @@ impl ModelArena {
             original_ipol_set: None,
             skin_pose: None,
             skin_pose_error: None,
+            skin_pose_cpu_stale: false,
             morph_poses: Vec::new(),
+            singlemorph_gpu_poses: std::collections::BTreeMap::new(),
         });
         Ok(key)
     }
@@ -3392,12 +3503,155 @@ impl ModelArena {
         self.frame_index(key)?;
         Ok(self.graph.joint_state(key)?)
     }
+    /// Refresh only the native singlemesh bounding volume for `key` via
+    /// `d_build_loaded_singlemesh` / `update_singlemesh_loaded_bounds_cached`
+    /// without running full CPU vertex skinning. When joint changes refresh
+    /// bounds, marks the owned CPU skin pose stale so later CPU vertex readers
+    /// must explicitly rebuild via `prepare_owned_selected_singlemesh_lod` or
+    /// `SharedAnimationModel::prepare_skin_pose(true)`.
+    pub(crate) fn refresh_owned_singlemesh_bounds(
+        &mut self,
+        key: FrameKey,
+    ) -> Result<(), ModelError> {
+        let frame = self.frame(key)?;
+        if self.state(key)?.kind != FrameKind::Singlemesh || frame.object_resources.is_none() {
+            return Err(ModelError::VisualBoundsUnavailable(key));
+        }
+        let model = match frame.owner {
+            Some(crate::scene_ownership::FrameOwner::Model(model)) => model,
+            _ => return Err(ModelError::VisualBoundsUnavailable(key)),
+        };
+        let source = frame
+            .source
+            .as_ref()
+            .cloned()
+            .ok_or(ModelError::VisualBoundsUnavailable(key))?;
+        let source_index = frame
+            .source_index
+            .ok_or(ModelError::VisualBoundsUnavailable(key))?;
+        let mi = self.model_index(model)?;
+        if self.models[mi].closing || self.models[mi].skin_pose.is_none() {
+            return Err(ModelError::SkinPose(SkinPoseError::Source(
+                "owned singlemesh pose unavailable",
+            )));
+        }
+        if let Some(error) = self.models[mi].skin_pose_error.clone() {
+            return Err(ModelError::SkinPose(error));
+        }
+        if self.state(key)?.visual_flags & 0x20000 != 0 {
+            return Ok(());
+        }
+        let bounds_result: Result<bool, SkinPoseError> = (|| {
+            let source_frame = source
+                .frames
+                .get(source_index)
+                .ok_or(SkinPoseError::Source("selected frame index"))?;
+            if !matches!((source_frame.kind, source_frame.visual), (1, Some(2 | 3))) {
+                return Err(SkinPoseError::Source("selected singlemesh owner"));
+            }
+            if source_frame.instance.is_some() || source_frame.render_flags & 0x40 != 0 {
+                return Err(SkinPoseError::Source("instance or world-space singlemesh"));
+            }
+            let skin = source_frame
+                .skin
+                .as_ref()
+                .ok_or(SkinPoseError::Source("skin record"))?;
+            if skin.lods.len() != source_frame.lods.len() {
+                return Err(SkinPoseError::Source("skin/geometry LOD count"));
+            }
+            let lod0 = source_frame
+                .lods
+                .first()
+                .ok_or(SkinPoseError::Source("first LOD"))?;
+            let lod0_def = skin
+                .lods
+                .first()
+                .and_then(|lod| lod.definition.as_ref())
+                .ok_or(SkinPoseError::Source("first skin definition unavailable"))?;
+            if lod0_def.bones.iter().any(|bone| {
+                bone.weighted_vertex_count as usize != bone.weights.len()
+                    || (!bone.weights.is_empty()
+                        && bone.blend_joint_index as usize > lod0_def.bones.len())
+            }) {
+                return Err(SkinPoseError::Source("weight count or blend reference"));
+            }
+            let bbox = |raw: [f32; 6]| crate::singlemesh_bounds::SinglemeshBoundingBox {
+                min: [raw[0], raw[1], raw[2]],
+                max: [raw[3], raw[4], raw[5]],
+            };
+            let joint_boxes: Vec<_> = lod0_def
+                .bones
+                .iter()
+                .map(|bone| bbox(bone.bounds))
+                .collect();
+            let bounds_updated = if self.graph.singlemesh_binding(key)?.joints().is_empty() {
+                if !self.graph.d_build_loaded_singlemesh(
+                    key,
+                    bbox(lod0_def.bounds),
+                    &joint_boxes,
+                )? {
+                    return Err(SkinPoseError::Source(
+                        "singlemesh has no mesh or descendant joints",
+                    ));
+                }
+                true
+            } else {
+                let stored = self.graph.singlemesh_binding(key)?.bvol_joints_changed();
+                let changed = self
+                    .graph
+                    .singlemesh_invalidation_state(key)?
+                    .joints_changed;
+                self.graph.update_singlemesh_loaded_bounds_cached(
+                    key,
+                    bbox(lod0_def.bounds),
+                    &joint_boxes,
+                )?;
+                stored != changed
+            };
+            if !self.graph.permissive_original_data() {
+                let moved = lod0_def.bones.iter().try_fold(0usize, |total, bone| {
+                    total
+                        .checked_add(bone.rigid_vertex_count as usize)?
+                        .checked_add(bone.weights.len())
+                });
+                if moved.and_then(|count| count.checked_add(lod0_def.root_vertex_count as usize))
+                    != Some(lod0.vertices.len())
+                {
+                    return Err(SkinPoseError::Deformation(
+                        crate::singlemesh_deformation::DeformationUnavailable::VertexCount,
+                    ));
+                }
+            }
+            Ok(bounds_updated)
+        })();
+        match bounds_result {
+            Ok(bounds_updated) => {
+                if bounds_updated {
+                    self.models[mi].skin_pose_cpu_stale = true;
+                }
+                Ok(())
+            }
+            Err(error) => {
+                self.models[mi].skin_pose_error = Some(error.clone());
+                Err(ModelError::SkinPose(error))
+            }
+        }
+    }
+
     /// Rebuild the retained first-LOD pose only when an owned Joint update has
     /// invalidated a Singlemesh bound. The source Arc and source-index mapping
     /// are required; an incomplete model cannot invent a definition or joints.
     pub(crate) fn refresh_owned_singlemesh_pose(
         &mut self,
         key: FrameKey,
+    ) -> Result<(), ModelError> {
+        self.refresh_owned_singlemesh_pose_inner(key, false)
+    }
+
+    fn refresh_owned_singlemesh_pose_inner(
+        &mut self,
+        key: FrameKey,
+        force_cpu_rebuild: bool,
     ) -> Result<(), ModelError> {
         let frame = self.frame(key)?;
         if self.state(key)?.kind != FrameKind::Singlemesh || frame.object_resources.is_none() {
@@ -3421,7 +3675,9 @@ impl ModelArena {
         if let Some(error) = self.models[mi].skin_pose_error.clone() {
             return Err(ModelError::SkinPose(error));
         }
-        if self.state(key)?.visual_flags & 0x20000 != 0 {
+        if self.state(key)?.visual_flags & 0x20000 != 0
+            && !(force_cpu_rebuild && self.models[mi].skin_pose_cpu_stale)
+        {
             return Ok(());
         }
         let mut ordered = vec![None; source.frames.len()];
@@ -3464,6 +3720,7 @@ impl ModelArena {
             }
         };
         self.models[mi].skin_pose = Some(pose);
+        self.models[mi].skin_pose_cpu_stale = false;
         Ok(())
     }
     /// Host render-admission guard after a Tick wrote a pose but could not
@@ -3489,7 +3746,7 @@ impl ModelArena {
         key: FrameKey,
         lod_index: u32,
     ) -> Result<(), ModelError> {
-        self.refresh_owned_singlemesh_pose(key)?;
+        self.refresh_owned_singlemesh_pose_inner(key, true)?;
         if lod_index == 0 {
             return Ok(());
         }
@@ -3525,6 +3782,465 @@ impl ModelArena {
         Ok(())
     }
 
+    /// Evaluate the GPU-skinning bone palette for a `Singlemesh` or
+    /// `Singlemorph` frame at `lod_index` without running CPU vertex
+    /// deformation.
+    ///
+    /// Keeps live singlemesh bounds current via `d_build_loaded_singlemesh` /
+    /// `update_singlemesh_loaded_bounds_cached`, evaluates joint matrices in
+    /// native first-use order, converts `(bind * joint, normal_mat)` to
+    /// column-major `[[f32; 4]; 4]` with Identity at slot `0`, and applies
+    /// `Singlemorph` (`visual == Some(3)`) rest-pose deformation when dirty.
+    pub fn prepare_singlemesh_gpu_palette(
+        &mut self,
+        key: FrameKey,
+        lod_index: u32,
+    ) -> Result<SinglemeshGpuPalette, ModelError> {
+        let fi = self.frame_index(key)?;
+        if self.state(key)?.kind != FrameKind::Singlemesh {
+            return Err(ModelError::VisualBoundsUnavailable(key));
+        }
+        let owner = self.frames[fi].owner;
+        let owner_model = match owner {
+            Some(crate::scene_ownership::FrameOwner::Model(model)) => {
+                Some(self.model_index(model)?)
+            }
+            _ => None,
+        };
+        if let Some(mi) = owner_model {
+            if self.models[mi].closing {
+                return Err(ModelError::SkinPose(SkinPoseError::Source(
+                    "owned singlemesh pose unavailable",
+                )));
+            }
+            if let Some(error) = self.models[mi].skin_pose_error.clone() {
+                return Err(ModelError::SkinPose(error));
+            }
+        }
+        let source = self.frames[fi]
+            .source
+            .as_ref()
+            .cloned()
+            .ok_or(ModelError::VisualBoundsUnavailable(key))?;
+        let source_index = self.frames[fi]
+            .source_index
+            .ok_or(ModelError::VisualBoundsUnavailable(key))?;
+        let source_frame =
+            source
+                .frames
+                .get(source_index)
+                .ok_or(ModelError::SkinPose(SkinPoseError::Source(
+                    "selected frame index",
+                )))?;
+        if !matches!((source_frame.kind, source_frame.visual), (1, Some(2 | 3))) {
+            return Err(ModelError::SkinPose(SkinPoseError::Source(
+                "selected singlemesh owner",
+            )));
+        }
+        if source_frame.instance.is_some() || source_frame.render_flags & 0x40 != 0 {
+            return Err(ModelError::SkinPose(SkinPoseError::Source(
+                "instance or world-space singlemesh",
+            )));
+        }
+        let skin = source_frame
+            .skin
+            .as_ref()
+            .ok_or(ModelError::SkinPose(SkinPoseError::Source("skin record")))?;
+        if skin.lods.len() != source_frame.lods.len() {
+            return Err(ModelError::SkinPose(SkinPoseError::Source(
+                "skin/geometry LOD count",
+            )));
+        }
+        let lod0_def = skin
+            .lods
+            .first()
+            .and_then(|lod| lod.definition.as_ref())
+            .ok_or(ModelError::SkinPose(SkinPoseError::Source(
+                "first skin definition unavailable",
+            )))?;
+        let sel_lod_idx = lod_index as usize;
+        let sel_lod = source_frame
+            .lods
+            .get(sel_lod_idx)
+            .ok_or(ModelError::SkinPose(SkinPoseError::Source(
+                "selected geometry LOD",
+            )))?;
+        let sel_def = skin
+            .lods
+            .get(sel_lod_idx)
+            .and_then(|lod| lod.definition.as_ref())
+            .ok_or(ModelError::SkinPose(SkinPoseError::Source(
+                "selected skin definition unavailable",
+            )))?;
+        if sel_def.bones.iter().any(|bone| {
+            bone.weighted_vertex_count as usize != bone.weights.len()
+                || (!bone.weights.is_empty()
+                    && bone.blend_joint_index as usize > sel_def.bones.len())
+        }) {
+            return Err(ModelError::SkinPose(SkinPoseError::Source(
+                "weight count or blend reference",
+            )));
+        }
+
+        let bbox = |raw: [f32; 6]| crate::singlemesh_bounds::SinglemeshBoundingBox {
+            min: [raw[0], raw[1], raw[2]],
+            max: [raw[3], raw[4], raw[5]],
+        };
+        let joint_boxes: Vec<_> = lod0_def
+            .bones
+            .iter()
+            .map(|bone| bbox(bone.bounds))
+            .collect();
+        let bounds_updated = if self.graph.singlemesh_binding(key)?.joints().is_empty() {
+            if !self
+                .graph
+                .d_build_loaded_singlemesh(key, bbox(lod0_def.bounds), &joint_boxes)?
+            {
+                return Err(ModelError::SkinPose(SkinPoseError::Source(
+                    "singlemesh has no mesh or descendant joints",
+                )));
+            }
+            true
+        } else {
+            let stored = self.graph.singlemesh_binding(key)?.bvol_joints_changed();
+            let changed = self
+                .graph
+                .singlemesh_invalidation_state(key)?
+                .joints_changed;
+            self.graph.update_singlemesh_loaded_bounds_cached(
+                key,
+                bbox(lod0_def.bounds),
+                &joint_boxes,
+            )?;
+            stored != changed
+        };
+        if bounds_updated {
+            if let Some(mi) = owner_model {
+                self.models[mi].skin_pose_cpu_stale = true;
+            }
+        }
+        if let Ok(bounds) = self.graph.singlemesh_bound_volume(key) {
+            if self.state(key)?.visual_flags & 0x40 == 0 {
+                self.frames[fi].visual_bounds = Some(crate::mesh_bounds::MeshBoundVolume {
+                    bbox: [bounds.bbox.min, bounds.bbox.max],
+                    center: bounds.center,
+                    radius: bounds.radius,
+                });
+            }
+        }
+
+        let morphed_vertices = if source_frame.visual == Some(3) {
+            let record = source_frame
+                .morph
+                .as_ref()
+                .ok_or(ModelError::SkinPose(SkinPoseError::Source("morph record")))?;
+            let has_morph_lod = record
+                .definition
+                .as_ref()
+                .is_some_and(|def| def.lods.get(sel_lod_idx).is_some());
+            if has_morph_lod {
+                if let Some(mi) = owner_model {
+                    let cache = match self.models[mi]
+                        .singlemorph_gpu_poses
+                        .entry((source_index, sel_lod_idx))
+                    {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            let state =
+                                crate::singlemorph_state::SinglemorphState::from_record(record)
+                                    .map_err(|e| ModelError::SkinPose(SkinPoseError::Morph(e)))?;
+                            entry.insert(SinglemorphGpuPose {
+                                state,
+                                vertices: sel_lod.vertices.clone(),
+                            })
+                        }
+                    };
+                    let updated = cache
+                        .state
+                        .update_morph_lod(record, sel_lod_idx, &mut cache.vertices)
+                        .map_err(|e| ModelError::SkinPose(SkinPoseError::Morph(e)))?;
+                    if updated {
+                        Some(cache.vertices.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    let mut state = crate::singlemorph_state::SinglemorphState::from_record(record)
+                        .map_err(|e| ModelError::SkinPose(SkinPoseError::Morph(e)))?;
+                    let mut vertices = sel_lod.vertices.clone();
+                    let updated = state
+                        .update_morph_lod(record, sel_lod_idx, &mut vertices)
+                        .map_err(|e| ModelError::SkinPose(SkinPoseError::Morph(e)))?;
+                    if updated {
+                        Some(vertices)
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            if source_frame.morph.is_some() {
+                return Err(ModelError::SkinPose(SkinPoseError::Source(
+                    "morph on non-singlemorph frame",
+                )));
+            }
+            None
+        };
+
+        let joints: Vec<_> = self
+            .graph
+            .singlemesh_binding(key)?
+            .joints()
+            .iter()
+            .copied()
+            .collect::<Option<Vec<_>>>()
+            .ok_or(ModelError::SkinPose(SkinPoseError::Source(
+                "unwritten native joint slot",
+            )))?;
+        if joints.len() != sel_def.bones.len() {
+            return Err(ModelError::SkinPose(SkinPoseError::Source(
+                "bound joint/definition count",
+            )));
+        }
+        // Preserve native first-use order: primary matrix, then its blend
+        // target (`singlemesh_pose.rs:186-197`).
+        let mut joint_matrices = vec![None; joints.len()];
+        for (group_index, bone) in sel_def.bones.iter().enumerate() {
+            if bone.rigid_vertex_count != 0 || !bone.weights.is_empty() {
+                joint_matrices[group_index] =
+                    Some(self.graph.get_joint_matrix(joints[group_index])?);
+            }
+            if !bone.weights.is_empty() {
+                if let Some(other) = bone.blend_joint_index.checked_sub(1).map(|i| i as usize) {
+                    joint_matrices[other] = Some(self.graph.get_joint_matrix(joints[other])?);
+                }
+            }
+        }
+
+        let mut bones = Vec::new();
+        bones
+            .try_reserve_exact(1 + sel_def.bones.len())
+            .map_err(|_| ModelError::AllocationOverflow)?;
+        bones.push(SinglemeshGpuBoneMatrix::IDENTITY);
+        for (bone, joint_opt) in sel_def.bones.iter().zip(joint_matrices) {
+            let entry = match joint_opt {
+                Some(joint_mat) => {
+                    let bind_mat = SMatrix {
+                        elements: bone.matrix,
+                    };
+                    let pos = mul_affine_permissive(&bind_mat, &joint_mat);
+                    let norm = crate::singlemesh_deformation::skin_normal_matrix_permissive(&pos);
+                    SinglemeshGpuBoneMatrix {
+                        pos_mat: glam::Mat4::from_cols_array(&pos.elements).to_cols_array_2d(),
+                        norm_mat: glam::Mat4::from_cols_array(&norm.elements).to_cols_array_2d(),
+                    }
+                }
+                None => SinglemeshGpuBoneMatrix::IDENTITY,
+            };
+            bones.push(entry);
+        }
+
+        let local_vol = self.graph.singlemesh_bound_volume(key).ok();
+        let world_mat = self.world_matrix(key).ok();
+        let world_bounds_pc = match (local_vol, world_mat) {
+            (Some(vol), Some(world)) => {
+                let min = vol.bbox.min;
+                let max = vol.bbox.max;
+                if min.iter().all(|v| v.is_finite())
+                    && max.iter().all(|v| v.is_finite())
+                    && min[0] <= max[0]
+                    && min[1] <= max[1]
+                    && min[2] <= max[2]
+                {
+                    let mut wmin = [f32::INFINITY; 3];
+                    let mut wmax = [f32::NEG_INFINITY; 3];
+                    let mut all_finite = true;
+                    'corners: for x in [min[0], max[0]] {
+                        for y in [min[1], max[1]] {
+                            for z in [min[2], max[2]] {
+                                let p = [
+                                    x * world.elements[0]
+                                        + y * world.elements[4]
+                                        + z * world.elements[8]
+                                        + world.elements[12],
+                                    x * world.elements[1]
+                                        + y * world.elements[5]
+                                        + z * world.elements[9]
+                                        + world.elements[13],
+                                    x * world.elements[2]
+                                        + y * world.elements[6]
+                                        + z * world.elements[10]
+                                        + world.elements[14],
+                                ];
+                                if !p.iter().all(|v| v.is_finite()) {
+                                    all_finite = false;
+                                    break 'corners;
+                                }
+                                for axis in 0..3 {
+                                    wmin[axis] = wmin[axis].min(p[axis]);
+                                    wmax[axis] = wmax[axis].max(p[axis]);
+                                }
+                            }
+                        }
+                    }
+                    if all_finite
+                        && wmin.iter().all(|v| v.is_finite())
+                        && wmax.iter().all(|v| v.is_finite())
+                    {
+                        Some((wmin, wmax))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        Ok(SinglemeshGpuPalette {
+            bones,
+            morphed_vertices,
+            world_bounds_pc,
+        })
+    }
+
+    /// Expand `SkinLodDefinition` for `key` at `lod_index` into per-vertex
+    /// GPU-skinning weights of exact length `lod.vertices.len()`.
+    ///
+    /// - Rigid vertices in bone group `g`: `joints: [g + 1, 0], weight: 1.0`.
+    /// - Blended vertices in bone group `g`:
+    ///   `joints: [g + 1, bone.blend_joint_index as u16], weight: sanitize_skin_scalar(w)`.
+    /// - Trailing `root_vertex_count` vertices: `joints: [0, 0], weight: 1.0`.
+    pub fn extract_singlemesh_rest_weights(
+        &self,
+        key: FrameKey,
+        lod_index: u32,
+    ) -> Result<Vec<SinglemeshRestWeight>, ModelError> {
+        let frame = self.frame(key)?;
+        if self.state(key)?.kind != FrameKind::Singlemesh {
+            return Err(ModelError::VisualBoundsUnavailable(key));
+        }
+        let source = frame
+            .source
+            .as_ref()
+            .ok_or(ModelError::VisualBoundsUnavailable(key))?;
+        let source_index = frame
+            .source_index
+            .ok_or(ModelError::VisualBoundsUnavailable(key))?;
+        let source_frame =
+            source
+                .frames
+                .get(source_index)
+                .ok_or(ModelError::SkinPose(SkinPoseError::Source(
+                    "selected frame index",
+                )))?;
+        if !matches!((source_frame.kind, source_frame.visual), (1, Some(2 | 3))) {
+            return Err(ModelError::SkinPose(SkinPoseError::Source(
+                "selected singlemesh owner",
+            )));
+        }
+        let lod_idx = lod_index as usize;
+        let lod =
+            source_frame
+                .lods
+                .get(lod_idx)
+                .ok_or(ModelError::SkinPose(SkinPoseError::Source(
+                    "selected geometry LOD",
+                )))?;
+        let skin = source_frame
+            .skin
+            .as_ref()
+            .ok_or(ModelError::SkinPose(SkinPoseError::Source("skin record")))?;
+        if skin.lods.len() != source_frame.lods.len() {
+            return Err(ModelError::SkinPose(SkinPoseError::Source(
+                "skin/geometry LOD count",
+            )));
+        }
+        let definition = skin
+            .lods
+            .get(lod_idx)
+            .and_then(|record| record.definition.as_ref())
+            .ok_or(ModelError::SkinPose(SkinPoseError::Source(
+                "selected skin definition unavailable",
+            )))?;
+        if definition.bones.iter().any(|bone| {
+            bone.weighted_vertex_count as usize != bone.weights.len()
+                || (!bone.weights.is_empty()
+                    && bone.blend_joint_index as usize > definition.bones.len())
+        }) {
+            return Err(ModelError::SkinPose(SkinPoseError::Source(
+                "weight count or blend reference",
+            )));
+        }
+        let moved = definition.bones.iter().try_fold(0usize, |total, bone| {
+            total
+                .checked_add(bone.rigid_vertex_count as usize)?
+                .checked_add(bone.weights.len())
+        });
+        if moved.and_then(|count| count.checked_add(definition.root_vertex_count as usize))
+            != Some(lod.vertices.len())
+        {
+            return Err(ModelError::SkinPose(SkinPoseError::Deformation(
+                crate::singlemesh_deformation::DeformationUnavailable::VertexCount,
+            )));
+        }
+        let mut weights = Vec::new();
+        weights
+            .try_reserve_exact(lod.vertices.len())
+            .map_err(|_| ModelError::AllocationOverflow)?;
+        for (g, bone) in definition.bones.iter().enumerate() {
+            let primary = u16::try_from(g + 1)
+                .map_err(|_| ModelError::SkinPose(SkinPoseError::Source("bone index overflow")))?;
+            for _ in 0..bone.rigid_vertex_count {
+                weights.push(SinglemeshRestWeight {
+                    joints: [primary, 0],
+                    weight: 1.0,
+                });
+            }
+            if !bone.weights.is_empty() {
+                let secondary = u16::try_from(bone.blend_joint_index).map_err(|_| {
+                    ModelError::SkinPose(SkinPoseError::Source("blend joint index overflow"))
+                })?;
+                for &w in &bone.weights {
+                    weights.push(SinglemeshRestWeight {
+                        joints: [primary, secondary],
+                        weight: sanitize_skin_scalar(w),
+                    });
+                }
+            }
+        }
+        for _ in 0..definition.root_vertex_count {
+            weights.push(SinglemeshRestWeight {
+                joints: [0, 0],
+                weight: 1.0,
+            });
+        }
+        Ok(weights)
+    }
+
+    /// Borrow the cached morphed rest-pose vertices for a `Singlemorph`
+    /// frame/LOD previously evaluated by [`Self::prepare_singlemesh_gpu_palette`].
+    pub fn singlemesh_cached_morphed_vertices(
+        &self,
+        key: FrameKey,
+        lod_index: u32,
+    ) -> Option<&[lhr_assets::Vertex]> {
+        let frame = self.frame(key).ok()?;
+        let model = match frame.owner {
+            Some(crate::scene_ownership::FrameOwner::Model(model)) => model,
+            _ => return None,
+        };
+        let source_index = frame.source_index?;
+        let mi = self.model_index(model).ok()?;
+        self.models[mi]
+            .singlemorph_gpu_poses
+            .get(&(source_index, lod_index as usize))
+            .map(|pose| pose.vertices.as_slice())
+    }
+
     /// Borrow the committed CPU result for the exact live selected LOD.
     /// Geometry, UVs and material groups remain owned by ObjectResources;
     /// this supplies only evaluated position and normal pairs.
@@ -3548,6 +4264,11 @@ impl ModelArena {
         if self.state(key)?.visual_flags & 0x20000 == 0 {
             return Err(ModelError::Frame(FrameError::SinglemeshBoundsUnavailable(
                 key,
+            )));
+        }
+        if self.models[mi].skin_pose_cpu_stale {
+            return Err(ModelError::SkinPose(SkinPoseError::Source(
+                "owned singlemesh CPU pose is stale after bounds-only or GPU update",
             )));
         }
         let index = frame
@@ -4068,7 +4789,9 @@ impl ModelArena {
         self.models[mi].frames.clear();
         self.models[mi].skin_pose = None;
         self.models[mi].skin_pose_error = None;
+        self.models[mi].skin_pose_cpu_stale = false;
         self.models[mi].morph_poses.clear();
+        self.models[mi].singlemorph_gpu_poses.clear();
         self.models[mi].close_cursor = 0;
         self.models[mi].closing = false;
         // PC Close33500 releases filename only after the forward frame loop.
@@ -4264,6 +4987,11 @@ impl ModelArena {
                 .checked_mul(std::mem::size_of::<Option<MorphPose>>())
                 .ok_or(ModelError::AllocationOverflow)?)?;
             for morph in m.morph_poses.iter().flatten() {
+                add(morph
+                    .storage_bytes()
+                    .ok_or(ModelError::AllocationOverflow)?)?;
+            }
+            for morph in m.singlemorph_gpu_poses.values() {
                 add(morph
                     .storage_bytes()
                     .ok_or(ModelError::AllocationOverflow)?)?;

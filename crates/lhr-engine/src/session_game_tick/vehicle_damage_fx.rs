@@ -3,6 +3,16 @@
 
 use super::*;
 
+/// Cracked glass diffuse/alpha map names and flags (`VE_BreakageGlass` / `C_railway`).
+const CRACKED_GLASS_DIFFUSE: &str = "2ft19r.bmp";
+const CRACKED_GLASS_ALPHA: &str = "2ft19r+.bmp";
+const CRACKED_GLASS_TEXTURE_FLAGS: u32 = 4;
+/// Number of small initial glass chips emitted on Stage 1 crack before full shatter.
+const GLASS_CRACK_CHIP_COUNT: usize = 4;
+/// Speed drop threshold above which a severe crash shatters glass immediately
+/// instead of cracking it first (`6.5 < speed_drop <= 12.5` cracks first).
+const SEVERE_CRASH_GLASS_SHATTER_SPEED_DROP: f32 = 12.5;
+
 impl MissionLoadSession {
     /// Consume the one-shot glass-shatter audio trigger set when a vehicle
     /// windshield/window or scene glass frame shatters from a heavy crash or gunfire.
@@ -86,17 +96,84 @@ impl MissionLoadSession {
             };
 
         // 1. Real 3D car body vertex deformation + metal-scrape sparks.
-        self.deform_car_body_meshes(
-            car_frame,
-            car_local_impact,
-            car_local_inward,
-            world_impact,
-            world_inward,
-            has_explicit_hit,
-            intensity,
-            None,
-        );
+        //    Prefer ported `vehicle_damage::vehicle_do_damage` (`SessionVehicleDamageBackend`)
+        //    with pre-Lock pristine vertex backup when the car has live deform zones;
+        //    fall back cleanly to `deform_car_body_meshes` for synthetic test cars.
         let world_outward = sanitize_direction([-world_inward[0], 0.25, -world_inward[2]]);
+        let crash_seed = (self.gameplay_tick.tick_count as u32).wrapping_add(1);
+        let car_actor = self.hit_car_actor(car_frame).ok().flatten();
+        let native_outcome = if let (Some(actor), Some(loader)) = (car_actor, self.loader.as_mut())
+        {
+            if let Ok((car, services)) = loader.content.actors.world.car_and_services_mut(actor) {
+                let radius = (0.70 + intensity * 0.75).clamp(0.70, 1.45);
+                let strength = (speed_drop * 180.0).clamp(150.0, 4500.0);
+                crate::session_vehicle_native_sim::apply_native_vehicle_damage(
+                    car,
+                    services,
+                    &mut self.arena,
+                    Some(self.installation.as_ref()),
+                    &mut self.gameplay_tick.vehicle_deform_backup,
+                    world_impact,
+                    world_inward,
+                    radius,
+                    strength,
+                    crash_seed,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut glass_handled_by_native = false;
+        let mut parts_handled_by_native = false;
+        if let Some(outcome) = native_outcome {
+            if outcome.vertices_modified {
+                let _ = self.arena.publish_runtime_buffers();
+                self.record_vehicle_dent(
+                    car_frame,
+                    crate::binary_savegame::BinaryVehicleDent {
+                        local_point: car_local_impact,
+                        local_inward: car_local_inward,
+                        intensity,
+                        seed: crash_seed,
+                    },
+                );
+            }
+            if !outcome.glass_breaks.is_empty() {
+                let force_shatter = speed_drop > SEVERE_CRASH_GLASS_SHATTER_SPEED_DROP;
+                self.shatter_car_windshield_or_nearest_glass(
+                    car_frame,
+                    world_impact,
+                    world_outward,
+                    force_shatter,
+                );
+                glass_handled_by_native = true;
+            }
+            if !outcome.part_detaches.is_empty() {
+                self.detach_crash_parts(car_frame, world_impact, speed_drop.max(10.0));
+                parts_handled_by_native = true;
+            }
+            for wheel_detach in &outcome.wheel_detaches {
+                self.puncture_vehicle_wheel(car_frame, (wheel_detach.wheel_index as usize).min(3));
+            }
+            if outcome.engine_smoke_triggered {
+                self.gameplay_tick.engine_smoke_alpha =
+                    self.gameplay_tick.engine_smoke_alpha.max(0.55);
+            }
+        } else {
+            self.deform_car_body_meshes(
+                car_frame,
+                car_local_impact,
+                car_local_inward,
+                world_impact,
+                world_inward,
+                has_explicit_hit,
+                intensity,
+                None,
+            );
+        }
         self.emit_crash_metal_sparks(world_impact, world_outward, 7);
 
         // 2. Heavy crash tire puncture (`speed_drop > 9.5` or `car_health < 35.0`).
@@ -113,11 +190,21 @@ impl MissionLoadSession {
             self.tuck_punctured_wheel_slot_under_car(car_frame, flat_slot);
         }
 
-        // 3. Heavy crash windshield / nearest intact glass frame shatter (`speed_drop > 6.5`).
-        if speed_drop > 6.5 {
-            self.shatter_car_windshield_or_nearest_glass(car_frame, world_impact, world_outward);
+        // 3. Heavy crash windshield / nearest intact glass frame damage (`speed_drop > 6.5`):
+        // moderate crash (`6.5 < speed_drop <= 12.5`) cracks first; severe crash
+        // (`speed_drop > 12.5`) shatters immediately (`force_shatter = true`).
+        if !glass_handled_by_native && speed_drop > 6.5 {
+            let force_shatter = speed_drop > SEVERE_CRASH_GLASS_SHATTER_SPEED_DROP;
+            self.shatter_car_windshield_or_nearest_glass(
+                car_frame,
+                world_impact,
+                world_outward,
+                force_shatter,
+            );
         }
-        self.detach_crash_parts(car_frame, world_impact, speed_drop);
+        if !parts_handled_by_native {
+            self.detach_crash_parts(car_frame, world_impact, speed_drop);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -529,6 +616,7 @@ impl MissionLoadSession {
         car_frame: FrameKey,
         world_impact: [f32; 3],
         world_outward: [f32; 3],
+        force_shatter: bool,
     ) {
         let mut glass_frames: Vec<FrameKey> = Vec::new();
         let mut stack: Vec<FrameKey> = Vec::new();
@@ -586,8 +674,333 @@ impl MissionLoadSession {
                 best.map(|(f, _)| f)
             });
         if let Some(target) = chosen {
-            let _ = self.shatter_glass_frame(target, world_outward);
+            let _ = self.crack_or_shatter_glass_frame(target, world_outward, force_shatter);
         }
+    }
+
+    /// Authentic 2-stage glass damage (`VE_BreakageGlass` / `2ft19r.bmp`):
+    /// Stage 1 cracks an intact pane (swapping every face group across all
+    /// LODs to isolated cracked-glass materials while keeping the frame ON and
+    /// emitting 4 initial glass chips); Stage 2 (or `force_shatter == true`, or
+    /// fallback when retail `2ft19r.bmp` is absent) shatters and hides the pane
+    /// with a full shard burst.
+    pub fn crack_or_shatter_glass_frame(
+        &mut self,
+        frame: FrameKey,
+        burst_dir: [f32; 3],
+        force_shatter: bool,
+    ) -> bool {
+        if self.arena.frame(frame).is_err() {
+            return false;
+        }
+        if self
+            .gameplay_tick
+            .shattered_glass_frames
+            .iter()
+            .any(|&(f, _)| f == frame)
+        {
+            return false;
+        }
+        if !self.arena.graph.frame_is_on(frame).unwrap_or(false) {
+            return false;
+        }
+        let already_cracked = self
+            .gameplay_tick
+            .cracked_glass_frames
+            .iter()
+            .any(|rec| rec.frame == frame);
+        if !already_cracked && !force_shatter && self.try_crack_glass_frame(frame, burst_dir) {
+            return true;
+        }
+        self.shatter_glass_frame(frame, burst_dir)
+    }
+
+    fn try_crack_glass_frame(&mut self, frame: FrameKey, burst_dir: [f32; 3]) -> bool {
+        let Some(object) = self.arena.frame_object_resources(frame).ok().flatten() else {
+            return false;
+        };
+        let preflight = {
+            let Some(res) = self.arena.loaded_visual_resources() else {
+                return false;
+            };
+            if res.has_incomplete_admission() {
+                return false;
+            }
+            let Ok(obj) = res.objects().object(object) else {
+                return false;
+            };
+            if !matches!(
+                obj.visual_type(),
+                crate::i3d_object::ObjectVisualType::Plain
+                    | crate::i3d_object::ObjectVisualType::Billboard
+            ) {
+                return false;
+            }
+            let Some(orig_mesh) = obj.mesh else {
+                return false;
+            };
+            let Ok(mesh_obj) = res.objects().managed().resources().mesh_object(orig_mesh) else {
+                return false;
+            };
+            let mut is_shared = mesh_obj.references > 1;
+            let mut planned_swaps: Vec<(u32, u32, FaceGroupKey, MaterialKey)> = Vec::new();
+            let mut level_keys: Vec<MeshLevelKey> = Vec::new();
+            for (level_idx, level_opt) in mesh_obj
+                .levels
+                .iter()
+                .take(mesh_obj.num_lods as usize)
+                .enumerate()
+            {
+                let Some(level_key) = *level_opt else {
+                    continue;
+                };
+                let Ok(level) = res.objects().managed().resources().mesh_level(level_key) else {
+                    return false;
+                };
+                if level.references > 1 {
+                    is_shared = true;
+                }
+                level_keys.push(level_key);
+                let mut next_fg = level.fgroups;
+                let mut fg_idx = 0u32;
+                while let Some(fg_key) = next_fg {
+                    let Ok(fg) = res.objects().managed().resources().face_group(fg_key) else {
+                        return false;
+                    };
+                    if let Some(orig_material) = fg.material {
+                        let Ok(mat_data) =
+                            res.objects().managed().resources().material(orig_material)
+                        else {
+                            return false;
+                        };
+                        if mat_data.animation.is_some() {
+                            return false;
+                        }
+                        planned_swaps.push((level_idx as u32, fg_idx, fg_key, orig_material));
+                    }
+                    next_fg = fg.next;
+                    fg_idx = fg_idx.saturating_add(1);
+                }
+            }
+            if planned_swaps.is_empty() {
+                return false;
+            }
+            if is_shared {
+                if res.mesh_bounds(orig_mesh).is_err() {
+                    return false;
+                }
+                for lod_key in level_keys {
+                    let Ok(lod) = res.objects().managed().resources().mesh_level(lod_key) else {
+                        return false;
+                    };
+                    if lod.num_vertices != 0 && res.game_level_vertex_window(lod_key).is_err() {
+                        return false;
+                    }
+                    let mut next_fg = lod.fgroups;
+                    while let Some(fg_key) = next_fg {
+                        let Ok(fg) = res.objects().managed().resources().face_group(fg_key) else {
+                            return false;
+                        };
+                        if fg.num_faces != 0 && fg.index_buffer.graphics.is_none() {
+                            return false;
+                        }
+                        next_fg = fg.next;
+                    }
+                }
+            }
+            Some((orig_mesh, planned_swaps, is_shared))
+        };
+        let Some((orig_mesh, planned_swaps, is_shared)) = preflight else {
+            return false;
+        };
+
+        let tex = if let Some(cached) = self.gameplay_tick.cracked_glass_texture {
+            cached
+        } else {
+            let installation = &self.installation;
+            let Some(res) = self.arena.loaded_visual_resources_mut() else {
+                return false;
+            };
+            let Ok(loaded) = res.game_load_glass_texture(
+                installation,
+                CRACKED_GLASS_DIFFUSE,
+                CRACKED_GLASS_ALPHA,
+                CRACKED_GLASS_TEXTURE_FLAGS,
+            ) else {
+                return false;
+            };
+            self.gameplay_tick.cracked_glass_texture = Some(loaded);
+            loaded
+        };
+
+        let mut material_map: Vec<(MaterialKey, MaterialKey)> = Vec::new();
+        {
+            let Some(res) = self.arena.loaded_visual_resources_mut() else {
+                return false;
+            };
+            for &(_, _, _, orig_material) in &planned_swaps {
+                if material_map.iter().any(|&(orig, _)| orig == orig_material) {
+                    continue;
+                }
+                let Ok(mat) = res.deform_create_material() else {
+                    for &(_, created) in &material_map {
+                        let _ = res.deform_release_material(created);
+                    }
+                    return false;
+                };
+                if res
+                    .deform_set_material_copy(mat, Some(orig_material))
+                    .is_err()
+                    || res.game_set_material_texture(mat, Some(tex)).is_err()
+                {
+                    let _ = res.deform_release_material(mat);
+                    for &(_, created) in &material_map {
+                        let _ = res.deform_release_material(created);
+                    }
+                    return false;
+                }
+                material_map.push((orig_material, mat));
+            }
+        }
+        let cracked_materials: Vec<MaterialKey> =
+            material_map.iter().map(|&(_, created)| created).collect();
+        let lookup_cracked = |orig: MaterialKey| -> MaterialKey {
+            material_map
+                .iter()
+                .find_map(|&(o, c)| (o == orig).then_some(c))
+                .expect("every planned original material has a cracked material clone")
+        };
+
+        let (saved_orig_mesh, saved_cracked_mesh, swaps) = if is_shared {
+            let isolated = {
+                let Some(res) = self.arena.loaded_visual_resources_mut() else {
+                    return false;
+                };
+                let release_created =
+                    |res: &mut crate::loaded_visual_resources::LoadedVisualResources| {
+                        for &cm in &cracked_materials {
+                            let _ = res.deform_release_material(cm);
+                        }
+                    };
+                let Ok(cracked_mesh) = res.deform_create_empty_mesh() else {
+                    release_created(res);
+                    return false;
+                };
+                if res
+                    .deform_duplicate_mesh(cracked_mesh, Some(orig_mesh))
+                    .is_err()
+                {
+                    let _ = res.deform_release_mesh(cracked_mesh);
+                    release_created(res);
+                    return false;
+                }
+                let mut swaps = Vec::with_capacity(planned_swaps.len());
+                for &(level_idx, fg_idx, _, orig_material) in &planned_swaps {
+                    let dup_fg = res
+                        .deform_mesh_lod(cracked_mesh, 0, level_idx)
+                        .ok()
+                        .flatten()
+                        .and_then(|lvl| res.deform_lod_face_group(lvl, fg_idx).ok().flatten());
+                    let Some(dup_fg) = dup_fg else {
+                        let _ = res.deform_release_mesh(cracked_mesh);
+                        release_created(res);
+                        return false;
+                    };
+                    let cracked_mat = lookup_cracked(orig_material);
+                    if res
+                        .game_set_group_material(dup_fg, Some(cracked_mat))
+                        .is_err()
+                    {
+                        let _ = res.deform_release_mesh(cracked_mesh);
+                        release_created(res);
+                        return false;
+                    }
+                    swaps.push(CrackedGlassGroupSwap {
+                        level_idx,
+                        face_group_idx: fg_idx,
+                        face_group: dup_fg,
+                        orig_material,
+                        cracked_material: cracked_mat,
+                    });
+                }
+                if res.retain_mesh_object(orig_mesh).is_err() {
+                    let _ = res.deform_release_mesh(cracked_mesh);
+                    release_created(res);
+                    return false;
+                }
+                (cracked_mesh, swaps)
+            };
+            let (cracked_mesh, swaps) = isolated;
+            if self
+                .arena
+                .set_frame_mesh(frame, Some(cracked_mesh), false)
+                .is_err()
+            {
+                if let Some(res) = self.arena.loaded_visual_resources_mut() {
+                    let _ = res.release_mesh_object(orig_mesh);
+                    let _ = res.deform_release_mesh(cracked_mesh);
+                    for &cm in &cracked_materials {
+                        let _ = res.deform_release_material(cm);
+                    }
+                }
+                return false;
+            }
+            (Some(orig_mesh), Some(cracked_mesh), swaps)
+        } else {
+            let Some(res) = self.arena.loaded_visual_resources_mut() else {
+                return false;
+            };
+            let mut swaps: Vec<CrackedGlassGroupSwap> = Vec::with_capacity(planned_swaps.len());
+            let mut failed = false;
+            for &(level_idx, fg_idx, orig_fg, orig_material) in &planned_swaps {
+                if res.deform_retain_material(orig_material).is_err() {
+                    failed = true;
+                    break;
+                }
+                let cracked_mat = lookup_cracked(orig_material);
+                if res
+                    .game_set_group_material(orig_fg, Some(cracked_mat))
+                    .is_err()
+                {
+                    let _ = res.deform_release_material(orig_material);
+                    failed = true;
+                    break;
+                }
+                swaps.push(CrackedGlassGroupSwap {
+                    level_idx,
+                    face_group_idx: fg_idx,
+                    face_group: orig_fg,
+                    orig_material,
+                    cracked_material: cracked_mat,
+                });
+            }
+            if failed {
+                for swap in swaps.into_iter().rev() {
+                    let _ = res.game_set_group_material(swap.face_group, Some(swap.orig_material));
+                    let _ = res.deform_release_material(swap.orig_material);
+                }
+                for &cm in &cracked_materials {
+                    let _ = res.deform_release_material(cm);
+                }
+                return false;
+            }
+            (None, None, swaps)
+        };
+
+        self.gameplay_tick
+            .cracked_glass_frames
+            .push(CrackedGlassRecord {
+                frame,
+                object,
+                orig_mesh: saved_orig_mesh,
+                cracked_mesh: saved_cracked_mesh,
+                swaps,
+                cracked_materials,
+            });
+        let _ = self.arena.set_frame_on(frame, 1);
+        self.spawn_glass_shards(frame, burst_dir, GLASS_CRACK_CHIP_COUNT, true);
+        self.gameplay_tick.pending_glass_shatter_sfx = true;
+        true
     }
 
     pub(super) fn shatter_glass_frame(&mut self, frame: FrameKey, burst_dir: [f32; 3]) -> bool {
@@ -619,6 +1032,27 @@ impl MissionLoadSession {
             .push((frame, orig_on));
         let _ = self.arena.set_frame_on(frame, 0);
 
+        if let Some(pos) = self
+            .gameplay_tick
+            .cracked_glass_frames
+            .iter()
+            .position(|rec| rec.frame == frame)
+        {
+            let rec = self.gameplay_tick.cracked_glass_frames.swap_remove(pos);
+            self.restore_cracked_glass_record(rec);
+        }
+
+        self.spawn_glass_shards(frame, burst_dir, GLASS_SHATTER_SHARD_COUNT, false);
+        true
+    }
+
+    fn spawn_glass_shards(
+        &mut self,
+        frame: FrameKey,
+        burst_dir: [f32; 3],
+        count: usize,
+        small_chips: bool,
+    ) {
         let origin = self
             .arena
             .frame_world_position(frame)
@@ -631,20 +1065,36 @@ impl MissionLoadSession {
             .wrapping_mul(31)
             .wrapping_add(frame.0);
 
-        for i in 0..GLASS_SHATTER_SHARD_COUNT {
+        for i in 0..count {
             let h0 = deform_hash_signed(i, seed_base);
             let h1 = deform_hash_signed(i, seed_base.wrapping_add(5));
             let h2 = deform_hash_signed(i, seed_base.wrapping_add(11));
             let h3 = deform_hash_signed(i, seed_base.wrapping_add(19));
 
+            let spread = if small_chips { 0.08 } else { 0.22 };
+            let vert_spread = if small_chips { 0.06 } else { 0.16 };
             let pos = flush_vec3([
-                origin[0] + right[0] * (h0 * 0.22) + dir[0] * 0.05,
-                origin[1] + h1 * 0.16,
-                origin[2] + right[2] * (h0 * 0.22) + dir[2] * 0.05,
+                origin[0] + right[0] * (h0 * spread) + dir[0] * 0.05,
+                origin[1] + h1 * vert_spread,
+                origin[2] + right[2] * (h0 * spread) + dir[2] * 0.05,
             ]);
-            let fwd_spd = 1.4 + (h2 * 0.5 + 0.5) * 3.2;
-            let lat_spd = h0 * 2.4;
-            let up_spd = 0.8 + (h1 * 0.5 + 0.5) * 2.6;
+            let (fwd_spd, lat_spd, up_spd, half_size, lifetime_ms) = if small_chips {
+                (
+                    0.9 + (h2 * 0.5 + 0.5) * 1.8,
+                    h0 * 1.2,
+                    0.5 + (h1 * 0.5 + 0.5) * 1.4,
+                    flush_pc24(0.015 + (h2 * 0.5 + 0.5) * 0.025),
+                    600 + ((i as u32 * 53 + seed_base) % 501),
+                )
+            } else {
+                (
+                    1.4 + (h2 * 0.5 + 0.5) * 3.2,
+                    h0 * 2.4,
+                    0.8 + (h1 * 0.5 + 0.5) * 2.6,
+                    flush_pc24(0.03 + (h2 * 0.5 + 0.5) * 0.06),
+                    1200 + ((i as u32 * 53 + seed_base) % 1001),
+                )
+            };
             let vel = flush_vec3([
                 dir[0] * fwd_spd + right[0] * lat_spd,
                 dir[1] * fwd_spd + up_spd,
@@ -656,8 +1106,6 @@ impl MissionLoadSession {
             } else {
                 -4.5 + h3 * 9.0
             });
-            let half_size = flush_pc24(0.03 + (h2 * 0.5 + 0.5) * 0.06);
-            let lifetime_ms = 1200 + ((i as u32 * 53 + seed_base) % 1001);
 
             let shards = &mut self.gameplay_tick.glass_shards;
             while shards.len() >= MAX_GLASS_SHARDS {
@@ -673,7 +1121,47 @@ impl MissionLoadSession {
                 lifetime_ms,
             });
         }
-        true
+    }
+
+    pub(super) fn restore_cracked_glass_record(&mut self, rec: CrackedGlassRecord) {
+        let frame_alive = self.arena.frame(rec.frame).is_ok()
+            && self.arena.frame_object_resources(rec.frame).ok().flatten() == Some(rec.object);
+
+        if let (Some(orig_mesh), Some(cracked_mesh)) = (rec.orig_mesh, rec.cracked_mesh) {
+            if frame_alive {
+                let _ = self.arena.set_frame_mesh(rec.frame, Some(orig_mesh), false);
+            }
+            if let Some(res) = self.arena.loaded_visual_resources_mut() {
+                let _ = res.release_mesh_object(orig_mesh);
+                let _ = res.deform_release_mesh(cracked_mesh);
+                for cm in rec.cracked_materials {
+                    let _ = res.deform_release_material(cm);
+                }
+            }
+        } else if let Some(res) = self.arena.loaded_visual_resources_mut() {
+            let object_alive = frame_alive && res.objects().object(rec.object).is_ok();
+            for swap in rec.swaps {
+                if object_alive {
+                    let _ = res.game_set_group_material(swap.face_group, Some(swap.orig_material));
+                }
+                let _ = res.deform_release_material(swap.orig_material);
+            }
+            for cm in rec.cracked_materials {
+                let _ = res.deform_release_material(cm);
+            }
+        }
+    }
+
+    pub(super) fn restore_cracked_glass_frames(&mut self) {
+        let cracked = std::mem::take(&mut self.gameplay_tick.cracked_glass_frames);
+        for rec in cracked {
+            self.restore_cracked_glass_record(rec);
+        }
+        if let Some(tex) = self.gameplay_tick.cracked_glass_texture.take() {
+            if let Some(res) = self.arena.loaded_visual_resources_mut() {
+                let _ = res.release_cpu_texture(tex);
+            }
+        }
     }
 
     pub(super) fn tick_glass_shards(&mut self, dt_ms: u32, dt_sec: f32, fallback_ground_y: f32) {
@@ -719,6 +1207,7 @@ impl MissionLoadSession {
     }
 
     pub(super) fn restore_shattered_glass_frames(&mut self) {
+        self.restore_cracked_glass_frames();
         let frames = std::mem::take(&mut self.gameplay_tick.shattered_glass_frames);
         for (frame, orig_on) in frames {
             if self.arena.frame(frame).is_ok() {
@@ -863,8 +1352,562 @@ impl MissionLoadSession {
         }
 
         if let Some((glass_frame, _)) = best_glass {
-            let _ = self.shatter_glass_frame(glass_frame, aim_dir);
+            let _ = self.crack_or_shatter_glass_frame(glass_frame, aim_dir, false);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{
+        find_test_child, four_ds_with_material, mesh_frame_bytes, open_gameplay_test_session,
+        spawn_dummy_actor, spawn_model_actor, TestFixture,
+    };
+    use super::*;
+    use crate::mission_load_session::MissionOwnedCounts;
+
+    fn make_test_bmp(value: u8) -> Vec<u8> {
+        let mut bytes = vec![0u8; 58];
+        bytes[..2].copy_from_slice(b"BM");
+        bytes[2..6].copy_from_slice(&58u32.to_le_bytes());
+        bytes[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bytes[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bytes[18..22].copy_from_slice(&1u32.to_le_bytes());
+        bytes[22..26].copy_from_slice(&1u32.to_le_bytes());
+        bytes[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bytes[28..30].copy_from_slice(&24u16.to_le_bytes());
+        bytes[54..57].fill(value);
+        bytes
+    }
+
+    fn spawn_cached_car_actor(
+        session: &mut MissionLoadSession,
+        scene: SceneKey,
+        cache_name: &[u8],
+        pos: [f32; 3],
+    ) -> (ActorReferenceId, FrameKey) {
+        let sector = session.arena.scene_primary_sector(scene).unwrap().frame();
+        let model = session
+            .driver
+            .create_model_frame(&mut session.arena, &session.resources, scene)
+            .unwrap();
+        assert_eq!(
+            session
+                .caches
+                .open_static_model(
+                    &mut session.arena,
+                    &session.installation,
+                    model,
+                    cache_name,
+                    &mut session.cache_memory,
+                )
+                .unwrap(),
+            0
+        );
+        let frame = model.root();
+        session.arena.link_frame(frame, Some(sector), 0).unwrap();
+        session.arena.set_frame_position(frame, pos).unwrap();
+        session
+            .arena
+            .set_frame_direction(frame, [0.0, 0.0, 1.0], 0.0)
+            .unwrap();
+        session.arena.set_frame_on(frame, 1).unwrap();
+        session.arena.update_frame(frame).unwrap();
+        session.arena.scene_add_frame(scene, frame).unwrap();
+        session.arena.release(frame).unwrap();
+        let frame_ref = session.arena.lookup_reference(frame);
+        let actor = session
+            .loader
+            .as_mut()
+            .unwrap()
+            .content
+            .create_mission_actor_for_test(4);
+        let base = session
+            .loader
+            .as_mut()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .base_state_mut_for_test(actor);
+        base.frame = Some(frame_ref);
+        base.set_pos(pos);
+        base.set_dir([0.0, 0.0, 1.0]);
+        (actor, frame)
+    }
+
+    fn frame_lod0_mesh_and_material(
+        session: &MissionLoadSession,
+        frame: FrameKey,
+    ) -> (MeshObjectKey, MaterialKey) {
+        let object = session
+            .arena
+            .frame_object_resources(frame)
+            .unwrap()
+            .unwrap();
+        let res = session.arena.loaded_visual_resources().unwrap();
+        let mesh = res.object_mesh(object).unwrap().unwrap();
+        let level = res.deform_mesh_lod(mesh, 0, 0).unwrap().unwrap();
+        let group = res.deform_lod_face_group(level, 0).unwrap().unwrap();
+        let mat = res.deform_face_group_material(group).unwrap().unwrap();
+        (mesh, mat)
+    }
+
+    #[test]
+    fn m67_two_stage_crack_before_shatter_isolates_shared_meshes_with_zero_leaks() {
+        let fixture = TestFixture::new("m67-crack-glass-shared");
+        let pane_verts = [[-0.3, 0.0, 0.2], [0.3, 0.0, 0.2], [0.0, 0.4, 0.0]];
+        let pane_tris = [[0, 1, 2]];
+        let car_4ds = four_ds_with_material(&[mesh_frame_bytes(
+            0,
+            [0.0, 1.0, 0.8],
+            b"WINDOW_F",
+            &pane_verts,
+            &pane_tris,
+            None,
+        )]);
+        fixture.write("Models/SharedGlassCar.4ds", &car_4ds);
+        fixture.write("maps/2ft19r.bmp", &make_test_bmp(210));
+        fixture.write("maps/2ft19r+.bmp", &make_test_bmp(128));
+
+        let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+        let (player, _) =
+            spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        session.game_inline.set_player(Some(player));
+
+        let (_car_a, frame_a) =
+            spawn_cached_car_actor(&mut session, scene, b"SharedGlassCar.i3d", [2.0, 0.0, 4.0]);
+        let (_car_b, frame_b) =
+            spawn_cached_car_actor(&mut session, scene, b"SharedGlassCar.i3d", [8.0, 0.0, 4.0]);
+
+        let win_a = find_test_child(&session.arena, frame_a, b"WINDOW_F");
+        let win_b = find_test_child(&session.arena, frame_b, b"WINDOW_F");
+
+        let (orig_mesh_a, orig_mat_a) = frame_lod0_mesh_and_material(&session, win_a);
+        let (orig_mesh_b, orig_mat_b) = frame_lod0_mesh_and_material(&session, win_b);
+        assert_eq!(orig_mesh_a, orig_mesh_b);
+        assert_eq!(orig_mat_a, orig_mat_b);
+        assert!(
+            session
+                .arena
+                .loaded_visual_resources()
+                .unwrap()
+                .mesh_object_references(orig_mesh_a)
+                .unwrap()
+                >= 2
+        );
+
+        // Stage 1: first hit cracks Car A's windshield, keeping it ON and isolating its mesh.
+        assert!(session.crack_or_shatter_glass_frame(win_a, [0.0, 0.0, 1.0], false));
+        assert!(
+            session.arena.graph.frame_is_on(win_a).unwrap(),
+            "Stage 1 cracked glass must keep frame ON"
+        );
+        assert_eq!(session.gameplay_tick.cracked_glass_frames.len(), 1);
+        assert!(session.gameplay_tick.shattered_glass_frames.is_empty());
+        assert_eq!(
+            session.gameplay_tick_state().glass_shards().len(),
+            GLASS_CRACK_CHIP_COUNT
+        );
+        assert!(session.take_glass_shatter_audio_trigger());
+
+        let cracked_tex = session
+            .gameplay_tick
+            .cracked_glass_texture
+            .expect("2ft19r.bmp cracked glass texture must be cached");
+        let (cracked_mesh_a, cracked_mat_a) = frame_lod0_mesh_and_material(&session, win_a);
+        assert_ne!(
+            cracked_mesh_a, orig_mesh_a,
+            "shared mesh must be isolated into a private MeshObject before swapping material"
+        );
+        assert_ne!(cracked_mat_a, orig_mat_a);
+        {
+            let res = session.arena.loaded_visual_resources().unwrap();
+            let mat = res
+                .objects()
+                .managed()
+                .resources()
+                .material(cracked_mat_a)
+                .unwrap();
+            assert_eq!(mat.texture, Some(cracked_tex));
+            assert_ne!(
+                mat.flags & 0x4000_0000,
+                0,
+                "cracked glass material must preserve alpha-texture flag for 2ft19r+.bmp cutout"
+            );
+        }
+
+        // Sibling Car B sharing the original cached model must remain completely unaffected.
+        let (after_mesh_b, after_mat_b) = frame_lod0_mesh_and_material(&session, win_b);
+        assert_eq!(after_mesh_b, orig_mesh_b);
+        assert_eq!(after_mat_b, orig_mat_b);
+        assert!(session.arena.graph.frame_is_on(win_b).unwrap());
+
+        // Stage 2: second hit shatters Car A's windshield (hides frame + full 20-shard burst).
+        assert!(session.crack_or_shatter_glass_frame(win_a, [0.0, 0.0, 1.0], false));
+        assert!(
+            !session.arena.graph.frame_is_on(win_a).unwrap(),
+            "Stage 2 shattered glass must hide frame"
+        );
+        assert!(session.gameplay_tick.cracked_glass_frames.is_empty());
+        assert_eq!(
+            session.gameplay_tick.shattered_glass_frames,
+            vec![(win_a, 1)]
+        );
+        assert_eq!(
+            session.gameplay_tick_state().glass_shards().len(),
+            GLASS_CRACK_CHIP_COUNT + GLASS_SHATTER_SHARD_COUNT
+        );
+        assert!(session.take_glass_shatter_audio_trigger());
+        assert!(
+            !session.crack_or_shatter_glass_frame(win_a, [0.0, 0.0, 1.0], false),
+            "already shattered glass must return false"
+        );
+
+        // Crack Car B too, then verify restore_shattered_glass_frames restores both cars & zero leaks.
+        assert!(session.crack_or_shatter_glass_frame(win_b, [0.0, 0.0, 1.0], false));
+        assert!(session.arena.graph.frame_is_on(win_b).unwrap());
+        assert_eq!(session.gameplay_tick.cracked_glass_frames.len(), 1);
+
+        session.restore_shattered_glass_frames();
+        assert!(session.arena.graph.frame_is_on(win_a).unwrap());
+        assert!(session.arena.graph.frame_is_on(win_b).unwrap());
+        assert_eq!(
+            frame_lod0_mesh_and_material(&session, win_a),
+            (orig_mesh_a, orig_mat_a)
+        );
+        assert_eq!(
+            frame_lod0_mesh_and_material(&session, win_b),
+            (orig_mesh_b, orig_mat_b)
+        );
+        assert!(session.gameplay_tick.cracked_glass_frames.is_empty());
+        assert!(session.gameplay_tick.cracked_glass_texture.is_none());
+        assert_eq!(
+            session
+                .arena
+                .loaded_visual_resources()
+                .unwrap()
+                .backend()
+                .live_textures(),
+            0,
+            "restore_shattered_glass_frames must release cached 2ft19r.bmp texture cleanly"
+        );
+
+        session.release_gameplay_tick_host().unwrap();
+        assert_eq!(
+            *session.gameplay_tick_state(),
+            GameplaySessionState::default()
+        );
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn m67_crash_thresholds_crack_on_moderate_and_shatter_on_severe_impact() {
+        let fixture = TestFixture::new("m67-crash-glass-thresholds");
+        let pane_verts = [[-0.3, 0.0, 0.2], [0.3, 0.0, 0.2], [0.0, 0.4, 0.0]];
+        let pane_tris = [[0, 1, 2]];
+        let car_4ds = four_ds_with_material(&[
+            mesh_frame_bytes(
+                0,
+                [0.0, 1.0, 0.8],
+                b"WINDOW_F",
+                &pane_verts,
+                &pane_tris,
+                None,
+            ),
+            mesh_frame_bytes(
+                0,
+                [-0.7, 1.0, 0.0],
+                b"WINDOW_L",
+                &pane_verts,
+                &pane_tris,
+                None,
+            ),
+        ]);
+        fixture.write("Models/CrashGlassCar.4ds", &car_4ds);
+        fixture.write("maps/2ft19r.bmp", &make_test_bmp(190));
+        fixture.write("maps/2ft19r+.bmp", &make_test_bmp(110));
+
+        let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+        let (player, _) =
+            spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let (_car, car_frame, _) = spawn_model_actor(
+            &mut session,
+            scene,
+            4,
+            "Models/CrashGlassCar.4ds",
+            [1.5, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+        );
+        session.game_inline.set_player(Some(player));
+
+        let windshield = find_test_child(&session.arena, car_frame, b"WINDOW_F");
+        let side_win = find_test_child(&session.arena, car_frame, b"WINDOW_L");
+
+        // Moderate crash (6.5 < 8.0 <= 12.5) cracks windshield first (stays ON).
+        session.handle_car_crash_m42(car_frame, 8.0, None);
+        assert!(session.arena.graph.frame_is_on(windshield).unwrap());
+        assert!(session
+            .gameplay_tick
+            .cracked_glass_frames
+            .iter()
+            .any(|rec| rec.frame == windshield));
+
+        // Second moderate crash shatters the already-cracked windshield.
+        session.handle_car_crash_m42(car_frame, 8.0, None);
+        assert!(!session.arena.graph.frame_is_on(windshield).unwrap());
+        assert!(session.arena.graph.frame_is_on(side_win).unwrap());
+
+        // Severe crash (> 12.5) immediately shatters the remaining intact side window.
+        session.handle_car_crash_m42(car_frame, 14.0, None);
+        assert!(!session.arena.graph.frame_is_on(side_win).unwrap());
+
+        session.release_gameplay_tick_host().unwrap();
+        assert!(session.arena.graph.frame_is_on(windshield).unwrap());
+        assert!(session.arena.graph.frame_is_on(side_win).unwrap());
+        assert_eq!(
+            session
+                .arena
+                .loaded_visual_resources()
+                .unwrap()
+                .backend()
+                .live_textures(),
+            0
+        );
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    fn multi_lod_multi_group_glass_4ds() -> Vec<u8> {
+        let make_mat = |diffuse_r: f32| -> Vec<u8> {
+            let mut m = Vec::new();
+            m.extend(0u32.to_le_bytes()); // flags
+            for v in [1.0f32, 1.0, 1.0, diffuse_r, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0] {
+                m.extend(v.to_le_bytes());
+            }
+            m.push(0); // empty texture name
+            m
+        };
+        let verts = [
+            [-0.3f32, 0.0, 0.2],
+            [0.3, 0.0, 0.2],
+            [0.0, 0.4, 0.0],
+            [0.3, 0.4, 0.0],
+        ];
+        let mut frame = vec![1u8, 0u8, 0u8, 0u8]; // Mesh, plain visual
+        frame.extend(0u16.to_le_bytes()); // parent = 0
+        for v in [0.0f32, 1.0, 0.8, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0] {
+            frame.extend(v.to_le_bytes());
+        }
+        frame.push(0x11); // visible/on
+        frame.push(b"WINDOW_F".len() as u8);
+        frame.extend_from_slice(b"WINDOW_F");
+        frame.push(0); // properties
+        frame.extend(0u16.to_le_bytes()); // instance_id = 0
+        frame.push(2); // 2 LODs
+        for distance in [0.0f32, 15.0f32] {
+            frame.extend(distance.to_le_bytes());
+            frame.extend((verts.len() as u16).to_le_bytes());
+            for v in verts {
+                for c in [v[0], v[1], v[2], 0.0, 1.0, 0.0, 0.0, 0.0] {
+                    frame.extend(c.to_le_bytes());
+                }
+            }
+            frame.push(2); // 2 face groups per LOD using materials 1 and 2
+            for (tri, mat_id) in [([0u16, 1, 2], 1u16), ([1u16, 3, 2], 2u16)] {
+                frame.extend(1u16.to_le_bytes()); // 1 triangle
+                for idx in tri {
+                    frame.extend(idx.to_le_bytes());
+                }
+                frame.extend(mat_id.to_le_bytes());
+            }
+        }
+        let mut bytes = b"4DS\0".to_vec();
+        bytes.extend(29u16.to_le_bytes());
+        bytes.extend([0u8; 8]);
+        bytes.extend(2u16.to_le_bytes()); // 2 distinct glass materials
+        bytes.extend(make_mat(0.8));
+        bytes.extend(make_mat(0.5));
+        bytes.extend(1u16.to_le_bytes()); // 1 frame
+        bytes.extend(frame);
+        bytes.push(0); // LoadAnimCount
+        bytes
+    }
+
+    fn frame_all_lod_group_materials(
+        session: &MissionLoadSession,
+        frame: FrameKey,
+    ) -> (MeshObjectKey, Vec<(u32, u32, MaterialKey)>) {
+        let object = session
+            .arena
+            .frame_object_resources(frame)
+            .unwrap()
+            .unwrap();
+        let res = session.arena.loaded_visual_resources().unwrap();
+        let mesh = res.object_mesh(object).unwrap().unwrap();
+        let lod_count = res.deform_mesh_lod_count(mesh, 0).unwrap();
+        let mut out = Vec::new();
+        for lod_idx in 0..lod_count {
+            let level = res.deform_mesh_lod(mesh, 0, lod_idx).unwrap().unwrap();
+            let mut fg_idx = 0u32;
+            while let Some(fg) = res.deform_lod_face_group(level, fg_idx).unwrap() {
+                let mat = res.deform_face_group_material(fg).unwrap().unwrap();
+                out.push((lod_idx, fg_idx, mat));
+                fg_idx += 1;
+            }
+        }
+        (mesh, out)
+    }
+
+    #[test]
+    fn stage1_cracked_multi_lod_multi_group_glass_restores_cleanly_on_vehicle_repair() {
+        let fixture = TestFixture::new("m67-crack-multi-lod-repair");
+        let car_4ds = multi_lod_multi_group_glass_4ds();
+        fixture.write("Models/MultiLodGlassCar.4ds", &car_4ds);
+        fixture.write("maps/2ft19r.bmp", &make_test_bmp(210));
+        fixture.write("maps/2ft19r+.bmp", &make_test_bmp(128));
+
+        let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+        let (player, _) =
+            spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        session.game_inline.set_player(Some(player));
+
+        // 1. Shared cached car pair: cracking Car A swaps all 2 LODs x 2 face groups on an
+        //    isolated mesh, leaving sibling Car B pristine; repairing Car A restores everything.
+        let (car_a, frame_a) = spawn_cached_car_actor(
+            &mut session,
+            scene,
+            b"MultiLodGlassCar.i3d",
+            [2.0, 0.0, 4.0],
+        );
+        let (_car_b, frame_b) = spawn_cached_car_actor(
+            &mut session,
+            scene,
+            b"MultiLodGlassCar.i3d",
+            [8.0, 0.0, 4.0],
+        );
+        let win_a = find_test_child(&session.arena, frame_a, b"WINDOW_F");
+        let win_b = find_test_child(&session.arena, frame_b, b"WINDOW_F");
+
+        let (orig_mesh_a, orig_mats_a) = frame_all_lod_group_materials(&session, win_a);
+        let (orig_mesh_b, orig_mats_b) = frame_all_lod_group_materials(&session, win_b);
+        assert_eq!(orig_mesh_a, orig_mesh_b);
+        assert_eq!(orig_mats_a.len(), 4);
+        assert_eq!(orig_mats_a, orig_mats_b);
+
+        assert!(session.crack_or_shatter_glass_frame(win_a, [0.0, 0.0, 1.0], false));
+        assert_eq!(session.gameplay_tick.cracked_glass_frames.len(), 1);
+        assert_eq!(session.gameplay_tick.cracked_glass_frames[0].swaps.len(), 4);
+        assert_eq!(
+            session.gameplay_tick.cracked_glass_frames[0]
+                .cracked_materials
+                .len(),
+            2
+        );
+
+        let cracked_tex = session
+            .gameplay_tick
+            .cracked_glass_texture
+            .expect("cracked glass texture cached");
+        let (cracked_mesh_a, cracked_mats_a) = frame_all_lod_group_materials(&session, win_a);
+        assert_ne!(cracked_mesh_a, orig_mesh_a);
+        assert_eq!(cracked_mats_a.len(), 4);
+        for (&(_, _, orig_m), &(_, _, cracked_m)) in orig_mats_a.iter().zip(&cracked_mats_a) {
+            assert_ne!(cracked_m, orig_m);
+            let mat = session
+                .arena
+                .loaded_visual_resources()
+                .unwrap()
+                .objects()
+                .managed()
+                .resources()
+                .material(cracked_m)
+                .unwrap();
+            assert_eq!(mat.texture, Some(cracked_tex));
+        }
+        // Sibling Car B must remain completely untouched across all LODs and face groups.
+        assert_eq!(
+            frame_all_lod_group_materials(&session, win_b),
+            (orig_mesh_b, orig_mats_b)
+        );
+
+        // Vehicle repair must restore Stage-1 cracked glass cleanly and drop unused texture.
+        session.repair_script_car(car_a);
+        assert!(session.gameplay_tick.cracked_glass_frames.is_empty());
+        assert!(session.gameplay_tick.cracked_glass_texture.is_none());
+        assert_eq!(
+            frame_all_lod_group_materials(&session, win_a),
+            (orig_mesh_a, orig_mats_a)
+        );
+        assert_eq!(
+            session
+                .arena
+                .loaded_visual_resources()
+                .unwrap()
+                .backend()
+                .live_textures(),
+            0
+        );
+
+        // 2. Unshared car (in-place multi-LOD/multi-group material swap) -> vehicle repair.
+        let (unshared_car, unshared_frame, _) = spawn_model_actor(
+            &mut session,
+            scene,
+            4,
+            "Models/MultiLodGlassCar.4ds",
+            [14.0, 0.0, 4.0],
+            [0.0, 0.0, 1.0],
+        );
+        let win_u = find_test_child(&session.arena, unshared_frame, b"WINDOW_F");
+        let (orig_mesh_u, orig_mats_u) = frame_all_lod_group_materials(&session, win_u);
+        assert_eq!(orig_mats_u.len(), 4);
+
+        assert!(session.crack_or_shatter_glass_frame(win_u, [0.0, 0.0, 1.0], false));
+        assert_eq!(session.gameplay_tick.cracked_glass_frames.len(), 1);
+        assert!(session.gameplay_tick.cracked_glass_frames[0]
+            .orig_mesh
+            .is_none());
+        assert_eq!(session.gameplay_tick.cracked_glass_frames[0].swaps.len(), 4);
+        let (after_mesh_u, cracked_mats_u) = frame_all_lod_group_materials(&session, win_u);
+        assert_eq!(after_mesh_u, orig_mesh_u);
+        for (&(_, _, orig_m), &(_, _, cracked_m)) in orig_mats_u.iter().zip(&cracked_mats_u) {
+            assert_ne!(cracked_m, orig_m);
+        }
+
+        session.repair_script_car(unshared_car);
+        assert!(session.gameplay_tick.cracked_glass_frames.is_empty());
+        assert!(session.gameplay_tick.cracked_glass_texture.is_none());
+        assert_eq!(
+            frame_all_lod_group_materials(&session, win_u),
+            (orig_mesh_u, orig_mats_u)
+        );
+        assert_eq!(
+            session
+                .arena
+                .loaded_visual_resources()
+                .unwrap()
+                .backend()
+                .live_textures(),
+            0
+        );
+
+        session.release_gameplay_tick_host().unwrap();
+        assert_eq!(
+            *session.gameplay_tick_state(),
+            GameplaySessionState::default()
+        );
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
     }
 }

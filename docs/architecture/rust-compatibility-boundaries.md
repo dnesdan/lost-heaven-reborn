@@ -5,6 +5,44 @@ This is an architectural review of the PR stack and the named subsystems below,
 not a whole-repository unsafe-code proof or a completed rewrite. A local checkout
 scan, compilation, Miri and native platform execution were unavailable.
 
+## Progress update (M64–M69)
+
+The historical 2026-10-27 audit record below is preserved verbatim for context.
+Subsequent refactoring and simulation milestones landed the major boundary
+targets described in this document:
+
+- **9-crate acyclic workspace split (M64–M65):** following M64 god-file and
+  inline-test splits, M65 broke the monolithic `lhr-engine` crate into 9
+  acyclic workspace crates: `lhr-assets`, `lhr-math-native`,
+  `lhr-decomp-parity`, `lhr-script-vm`, `lhr-render`, `lhr-ls3df`,
+  `lhr-ui-hud`, `lhr-engine`, and `lhr-app` (providing binary `lhr-engine`).
+- **Crate-wide `#![forbid(unsafe_code)]` enforcement (M65):** enforced at the
+  crate root on 7 of the 9 crates (`lhr-engine`, `lhr-render`, `lhr-assets`,
+  `lhr-ls3df`, `lhr-ui-hud`, `lhr-script-vm`, and `lhr-decomp-parity`). 100% of
+  remaining `unsafe`/`asm!` code is isolated to `lhr-math-native` (contained
+  PC24/x87 numeric & `cpuid` compatibility backend) and
+  `crates/lhr-app/src/host_local_time.rs` (platform local-time FFI probe).
+- **Typed vehicle views & native simulation boundaries (M68):**
+  `crates/lhr-engine/src/vehicle_layout.rs` (`VehicleView`, `VehicleMut`,
+  `WheelRecordRef`, `WheelRecordMut`) encapsulates verified `C_Vehicle` and
+  `S_wheel` byte offsets behind zero-cost typed wrappers, eliminating 117 x86
+  register tokens and feeding live 4-wheel raycast suspension, native
+  drivetrain/clutch/gearbox/Ackermann steering, and pre-Lock crash vertex
+  deformation (`crates/lhr-engine/src/session_vehicle_native_sim.rs`). The
+  tactical AI director (`crates/lhr-engine/src/session_game_tick/native_ai.rs`)
+  consumes typed `WebPathView` and `clusters.seg` (`AiSegCorner`) records
+  without exposing native pointer words to gameplay AI.
+- **Typed error surfaces (M69):** core subsystems expose structured error enums
+  (`SaveGameError`, `CarSimError`, `ActorInitError`, `MissionSessionError`,
+  `VideoDecodeError`) in place of ad-hoc string errors.
+- **Automated boundary verification:** `scripts/rust_boundaries.py` enforces
+  zero boundary-token regressions against immutable baseline commits.
+
+Some file links in the preserved 2026-10-27 table below reflect pre-M65 module
+locations (for example, `native_precision.rs`, `native_transform.rs`, and
+`native_vector_x87.rs` now live in `crates/lhr-math-native/src/`, and
+`assembly.rs` now lives in `crates/lhr-app/src/`).
+
 ## Decision
 
 Reproduce observable game behavior, not the original process's memory layout.

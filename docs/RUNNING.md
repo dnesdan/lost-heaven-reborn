@@ -37,19 +37,27 @@ jump / ledge-vault (`Do_Jump`) or apply the handbrake. Press E to interact,
 board/exit or carjack a vehicle (animated entry/exit with door-obstruction
 fallback). When stealing a car, the vehicle and the player's permissions
 determine whether the attempt can start and how long it takes. Press E again
-to enter after opening the lock. While driving (6-DOF dynamics with slope
-gravity, airborne freefall + hard landing, 2D lateral drift/surface grip,
-fuel stall at `car_fuel <= 0`, and tram/drawbridge OBB collisions), use H for
-the horn, L for headlights, F5 for the speed limiter, K for the player police
-siren, `,` / `.` for left/right turn signals, R to recover a rolled-over car,
-X / PageUp and V / PageDown to shift gears up/down when manual transmission is
-enabled in Options (`gear1.wav` SFX, redline speed cap, Reverse `-1`), and
-N / B to switch across the 14-track Lost Heaven city radio.
+to enter after opening the lock. While driving — powered by Native Simulation
+2.0 (`vehicle_layout` typed `VehicleView`/`VehicleMut` views, live `C_Vehicle`
+4-wheel raycast suspension, native drivetrain/clutch/gearbox/Ackermann
+steering, and pre-Lock crash vertex deformation) alongside 6-DOF vehicle
+dynamics (slope gravity, airborne freefall + hard landing, 2D lateral
+drift/surface grip, fuel stall at `car_fuel <= 0`, 2-stage cracked glass via
+`maps/2ft19r.bmp` + `2ft19r+.bmp` incl. tram `RWINDOW_CRACKED`, and
+tram/drawbridge OBB collisions) — use H for the horn, L for headlights, F5 for
+the speed limiter, K for the player police siren, `,` / `.` for left/right turn
+signals, R to recover a rolled-over car, X / PageUp and V / PageDown to shift
+gears up/down when manual transmission is enabled in Options (`gear1.wav` SFX,
+redline speed cap, Reverse `-1`), and N / B to switch across the 14-track Lost
+Heaven city radio.
 
 Select a weapon family with 1–6, or cycle across the full 15-weapon
 `predmety.def` arsenal with `[` / `]` or the mouse wheel (cooldown, recoil,
 damage, ballistic spread, and shotgun pellets dispatch by `active_item_id()`,
-with true 3D ray-capsule vertical aiming on `CombatTarget`s). Press the same
+with true 3D ray-capsule vertical aiming on `CombatTarget`s and a native
+`WebPath` + `clusters.seg` (`AiSegCorner`) tactical AI director featuring
+`AiSensors`, cover crouch/peek, `beware_cross_fire` evasion, and a strict VM
+`script_job` guard). Press the same
 number key again to cycle through weapons in that family. Scripted chapters
 use the character's inventory, so a slot may be empty. Press Q to holster or
 draw, F or the left mouse button to fire or strike (hold for heavy melee
@@ -73,38 +81,59 @@ FMV (`357 PLAY_AVI_INTRO`, `--play-intro-logos`, `fmv konec`,
 multi-slot + autosave Save/Load metadata browser and *Nastavení*). R retries
 after a mission failure or arrest. In the main menu, an animated `00menu` 3D
 office camera smoothly frames each menu selection at 60 FPS `WaitUntil` pacing
-with cached `Arc<Installation>` lookups. All **20/20 story chapters (63/63
-story scenes + 4 retail intermezzos)** are owned by native `scene2.bin` VM
-programs, which request each transition; Enter does not skip an objective in
-script-driven scenes.
+with cached `Arc<Installation>` lookups and native `.mnu`-anchored GPU UI
+widgets (`RetailMenuCatalog` + `*b"pupu"` fix across all 95 retail `.mnu`
+files). All **65/65 catalogued scenes** (all 20/20 story chapters / 63 story
+scenes + retail 4-chapter intermezzo chain + graduated `TUTORIAL` & `EXTREME`,
+with 100% retail `MISE01`–`MISE20` VM opcodes `328/328` + `199 CAR_SETPROJECTOR`
+and all `27/27` `C_mission::CreateActor` classes, verified across 70/70 retail
+`A1.dta` scenes) are owned by native `scene2.bin` VM programs, which request
+each transition; Enter does not skip an objective in script-driven scenes.
 
-The **18-item Czech Options menu (`LHR_OPTIONS_V2`)** configures music/SFX
-volume, MPH/KMH speedometer, speed limiter default, weather effects, MSAA 4×,
-anisotropic filtering (1×/4×/16× with CPU alpha-aware box-filter mipmaps),
-draw-distance multiplier, `mouse_sensitivity`, `invert_mouse_y`,
-`manual_transmission`, `sun_shadows` (Shadow Map 2.0: `AlphaMode::ColorKey`
-cutout pass, forward frustum shift, light-space texel snapping, bounding-sphere
-culling, lightmap attenuation), `planar_reflections` (half-res mirror/water
-reflections with `C_tshift` water UV scrolling and dynamic median water plane
-detection), `DisplayMode` (Windowed/Borderless/Fullscreen), `ResolutionPreset`
-(1280×720 to 3840×2160), `VSync`, and remappable `KeyBindings` (13
-`BindableAction`s). Rendering adds smooth GPU vertex normals, opt-in
-directional + hemispheric dynamic mesh lighting, no-Z-write `Blend`/`Additive`
-transparency, 3D persistent world decals (skidmarks, bullet holes, ground
-blood), roof-occluded rain (`is_camera_under_roof`), `TestLineV` LOS-occluded
-lensflares, fixed retail HUD UV slicing (`1int.tga`/`0textura.tga`/`2int*.tga`
-MPH dials + analog RPM/Fuel needles + speed-limiter lamp + dedicated
-`2int.tga` 50×50 Compass dial), responsive 1080p–4K/ultrawide HUD scaling, and
-reusable HUD dirty-skip buffers. Audio decodes all 37 retail `.ogg` music
-tracks natively in **pure Rust via `lewton` (`=0.10.2`)** with non-blocking
-`AsyncMusicTrackLoader` (zero `ffmpeg` dependency for music), per-vehicle
-`C_Vehicle_sounds` banks + real `A0.dta` traffic/tram/police/explosion WAVs,
-surface-material-aware footsteps (`FootstepSurface`), 4-channel 3D spatial
-voice-overs & concurrent lip-sync (`ActiveSpeechPool`), and `runtime_audio`
-Doppler, 4-point Catmull-Rom resampling, opt-in occlusion LPF/Schroeder reverb,
-and soft limiter. Optional `ffmpeg` is used only for compressed `.bik`/`.avi`
-FMV playback (`--play-video`, `--play-intro-logos`, `357 PLAY_AVI_INTRO`),
-streaming audio (~1.06 MiB peak RAM) with audio-clock A/V sync.
+The **19-row Czech Options menu & 21-row Controls submenu (`LHR_OPTIONS_V2`)**
+configures music/SFX volume, MPH/KMH speedometer, speed limiter default,
+weather effects, MSAA 4×, anisotropic filtering (1×/4×/16× with CPU
+alpha-aware box-filter mipmaps), draw-distance multiplier, `mouse_sensitivity`,
+`invert_mouse_y`, `manual_transmission`, `sun_shadows` (Shadow Map 2.0:
+`AlphaMode::ColorKey` cutout pass, GPU skinned shadow pass
+`vs_shadow_skinned`/`vs_shadow_cutout_skinned`, forward frustum shift,
+light-space texel snapping, bounding-sphere culling, lightmap attenuation),
+`planar_reflections` (arbitrary-plane Householder planar reflections covering
+both vertical wall mirrors such as `autosalon/zrcadlo.4ds` and horizontal water
+with `C_tshift` UV scrolling and dynamic median water plane detection),
+`DisplayMode` (Windowed/Borderless/Fullscreen), `ResolutionPreset`
+(1280×720 to 3840×2160), `VSync`, and interactive keyboard & mouse rebinding
+for **19 `BindableAction`s** (including WASD, Fire/Aim, and mouse buttons) with
+context-aware conflict swapping (`rebind_with_swap`). GPU Architecture 3.0 and
+Visual 3.0 add `MAX_DYNAMIC_LIGHTS = 64` storage-buffer lights, a static GPU
+mesh residency pool (`ResidentSceneSnapshot` / `SceneGpuSync` with 300-frame
+hysteresis + VB/IB revision tracking), GPU skeletal skinning
+(`SkinWeightVertex` + `GpuBoneMatrixPair`), batched GPU 2D HUD
+(`HudSpriteBatch` with circular radar clip & retail bitmap font atlas), up to 8
+real 3D world-space projectors (`SceneProjector`, `maps/9projector.bmp`
+headlight beams, brake/reverse projections, native `FrameKind::Projector`),
+real 4DS `env_texture` (`maps/env2.bmp`, exact LS3DF `ENVMODE_*`/
+`ENVBLEND_*`), static `effects.bin` textured animated particles &
+`FrameKind::Emitor` billboards, per-sector `FogMode::{Linear, Exp, Exp2}` +
+`VISF_NO_FOG`, 2-stage cracked glass (`maps/2ft19r.bmp` + `2ft19r+.bmp`),
+smooth GPU vertex normals, opt-in directional + hemispheric dynamic mesh
+lighting, no-Z-write `Blend`/`Additive` transparency, 3D persistent world
+decals (skidmarks, bullet holes, ground blood), roof-occluded rain
+(`is_camera_under_roof`), `TestLineV` LOS-occluded lensflares, fixed retail HUD
+UV slicing (`1int.tga`/`0textura.tga`/`2int*.tga` MPH dials + analog RPM/Fuel
+needles + speed-limiter lamp + dedicated `2int.tga` 50×50 Compass dial), and
+responsive 1080p–4K/ultrawide HUD scaling. Audio and video decode all 37 retail
+`.ogg` music tracks natively in **pure Rust via `lewton` (`=0.10.2`)** with
+non-blocking `AsyncMusicTrackLoader`, stream PCM WAV natively in pure Rust, and
+decode/stream uncompressed RIFF/AVI (`BI_RGB` + `01wb` PCM audio) natively in
+pure Rust via `VideoDecoderBackend`, alongside per-vehicle `C_Vehicle_sounds`
+banks + real `A0.dta` traffic/tram/police/explosion WAVs, surface-material-aware
+footsteps (`FootstepSurface`), 4-channel 3D spatial voice-overs & concurrent
+lip-sync (`ActiveSpeechPool`), and `runtime_audio` Doppler, 4-point Catmull-Rom
+resampling, opt-in occlusion LPF/Schroeder reverb, and soft limiter. Optional
+`ffmpeg` is used only for compressed `.bik`/`.avi` FMV playback
+(`--play-video`, `--play-intro-logos`, `357 PLAY_AVI_INTRO`), streaming audio
+(~1.06 MiB peak RAM) with audio-clock A/V sync.
 
 In story mode, reach Fairplay through the preceding scene for the
 five-lap race on the installed Autodrom circuit against twelve 3D opponents.
@@ -135,7 +164,7 @@ snapshots remain outside the supported restore path.
 | 1 | Start the story |
 | 2 or F, 4 or N | Start Freeride or cycle its preset |
 | 3 or S | Open the scene selector |
-| 5 or L, 6 or O | Open the multi-slot + autosave load browser (`Delete`/`Backspace` deletes) or 18-item options |
+| 5 or L, 6 or O | Open the multi-slot + autosave load browser (`Delete`/`Backspace` deletes) or 19-row options / 21-row controls |
 | 7 or T, 8 or X | Start training or Extreme |
 | G | Choose championship class with Left/Right and difficulty with Up/Down, then start with Enter |
 | C or 9, P or 0 | Credits or Profiles (`N` create custom name, `F2`/`R` rename, `Delete` delete, `Enter` select) |
@@ -150,7 +179,7 @@ separate test installation or a working copy of the game data.
 
 ```powershell
 $env:LHR_GAME_ROOT = 'D:\Games\Mafia'
-cargo test --release --locked -p lhr-engine --bin lhr-engine campaign_tests:: -- --ignored --test-threads=1
+cargo test --release --locked -p lhr-app --bin lhr-engine campaign_tests:: -- --ignored --test-threads=1
 ```
 
 These opt-in tests load original scenes through the gameplay host without a
@@ -168,13 +197,14 @@ The default is the system temporary directory.
 
 ```powershell
 $env:WGPU_BACKEND = 'dx12'
-cargo test --release --locked -p lhr-engine --bin lhr-engine window_tests::installed_window_taxi_failure_and_retry -- --ignored --nocapture --test-threads=1
+cargo test --release --locked -p lhr-app --bin lhr-engine window_tests::installed_window_taxi_failure_and_retry -- --ignored --nocapture --test-threads=1
 ```
 
-An automated synthetic and opt-in retail E2E smoke harness also lives in
-`crates/lhr-engine/tests/e2e_smoke_harness.rs`, alongside deterministic binary
-parser fuzz suites, a 120-tick headless benchmark, and a golden-pixel HUD
-regression test:
+An automated synthetic and opt-in retail E2E smoke harness lives in
+`crates/lhr-engine/tests/e2e_smoke_harness.rs`, alongside the 70-scene retail
+`A1.dta` VM/actor verification suite (`crates/lhr-engine/tests/retail_all_chapters_m63.rs`,
+auto-skipping when game data is absent), deterministic binary parser fuzz
+suites, a 120-tick headless benchmark, and a golden-pixel HUD regression test:
 
 ```powershell
 cargo test --locked -p lhr-engine --test e2e_smoke_harness
@@ -182,6 +212,7 @@ cargo test --locked -p lhr-assets --test parser_fuzz
 cargo test --locked -p lhr-engine --test parser_fuzz_and_perf
 $env:LHR_GAME_ROOT = 'D:\Games\Mafia'
 cargo test --release --locked -p lhr-engine --test e2e_smoke_harness -- --ignored --test-threads=1
+cargo test --release --locked -p lhr-engine --test retail_all_chapters_m63 -- --nocapture --test-threads=1
 ```
 
 ### Headless `--gameplay-script` showcases
@@ -877,10 +908,11 @@ interactive Freeride, player/car coupling, traffic or runtime parity is claimed.
 ## Linux — tested with Vulkan
 
 Install a C compiler and linker, `pkg-config`, ALSA development headers, a
-Vulkan loader and driver, X11 or XWayland, Python 3 and `curl`. On Debian,
-`build-essential pkg-config libasound2-dev` supplies the build-side packages;
-install a Vulkan driver and X11 runtime suitable for your machine. The project
-uses X11 through winit; its Wayland backend is not enabled.
+Vulkan loader and driver, Wayland and/or X11 runtime libraries, Python 3 and
+`curl`. On Debian, `build-essential pkg-config libasound2-dev` supplies the
+build-side packages; install a Vulkan driver and display runtime suitable for
+your machine. `lhr-app` enables both native Wayland (`wayland`,
+`wayland-dlopen`, `wayland-csd-adwaita`) and X11 through `winit`.
 
 For a Debian desktop, one package example is:
 
@@ -902,7 +934,7 @@ From the repository root:
 ./scripts/run.sh --root /path/to/Mafia --mission mise01 --mission-load-probe --probe-model-dir Models
 ./scripts/run.sh --root /path/to/Mafia --mission intro --mission-load-probe --probe-model-dir Models
 source scripts/common.sh
-cargo run --locked -p lhr-engine --features engine-lab -- --root /path/to/Mafia --model models/taxi00.4ds --car-driving --lab
+cargo run --locked -p lhr-app --features engine-lab -- --root /path/to/Mafia --model models/taxi00.4ds --car-driving --lab
 ```
 
 `setup.sh` downloads the pinned Rust toolchain and locked crates; it does not
@@ -1091,38 +1123,60 @@ before launching. Remove the variable to restore the Vulkan default.
 rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
 cargo +1.99.1 fetch --locked
 cargo +1.99.1 build --workspace --locked
-cargo +1.99.1 run --locked -p lhr-engine -- --root "C:\Games\Mafia"
-cargo +1.99.1 run --locked -p lhr-engine -- --root "C:\Games\Mafia" --model models/taxi00.4ds --car-driving
-cargo +1.99.1 run --locked -p lhr-engine -- --root "C:\Games\Mafia" --mission mise01 --mission-load-probe --probe-model-dir Models
-cargo +1.99.1 run --locked -p lhr-engine --features engine-lab -- --root "C:\Games\Mafia" --model models/taxi00.4ds --car-driving --lab
+cargo +1.99.1 run --locked -p lhr-app -- --root "C:\Games\Mafia"
+cargo +1.99.1 run --locked -p lhr-app -- --root "C:\Games\Mafia" --model models/taxi00.4ds --car-driving
+cargo +1.99.1 run --locked -p lhr-app -- --root "C:\Games\Mafia" --mission mise01 --mission-load-probe --probe-model-dir Models
+cargo +1.99.1 run --locked -p lhr-app --features engine-lab -- --root "C:\Games\Mafia" --model models/taxi00.4ds --car-driving --lab
 ```
 
-These commands follow the current CLI and dependency configuration. Initial
-native Windows baseline results at `5d22891` (Rust 1.99.1 MSVC + VS Build
-Tools, RX 6700 XT) verified `cargo check`/`cargo test`/`cargo build`, the
+These commands follow the current CLI and dependency configuration (application
+binary `lhr-engine` is built from package `lhr-app` in the 9-crate workspace).
+Initial native Windows baseline results at `5d22891` (Rust 1.99.1 MSVC + VS
+Build Tools, RX 6700 XT) verified `cargo check`/`cargo test`/`cargo build`, the
 MISE01 CPU `--mission-load-probe` (`3183` objects / `293` actors,
-`PrefixComplete`), and headless captures. Subsequent Milestones 22–62 verified
+`PrefixComplete`), and headless captures. Subsequent Milestones 22–69 verified
 native Windows Vulkan / Direct3D 12 (`WGPU_BACKEND=dx12`) interactive gameplay,
-Czech Main Menu with animated `00menu` 3D office camera & 60 FPS `WaitUntil`
-pacing, Profile create/rename/delete UI, 79/79 retail scenes, all 20/20 story
-chapters (63 scenes + 4 intermezzos) graduated to native `scene2.bin` VM,
-`.rep` Cutscenes 2.0, pure-Rust `lewton` Ogg Vorbis music + async loading
-(optional `ffmpeg` only for compressed `.bik`/`.avi` FMVs with ~1.06 MiB
-streaming audio and skippable in-window playback), per-vehicle/`A0.dta` SFX,
-surface-aware footsteps, 4-channel 3D spatial speech & lip-sync, `runtime_audio`
-DSP, Graphics & Perf 2.0 (smooth normals, dynamic mesh lighting, no-Z-write
-blending, CPU alpha-aware mipmaps, Shadow Map 2.0, planar reflections, 3D
-persistent decals + roof-occluded rain, GPU buffer reuse, HUD UV fixes + 50×50
-Compass + dirty-skip), 18-item Czech Options (`DisplayMode`,
-`ResolutionPreset`, `VSync`, `sun_shadows`, `planar_reflections`, remappable
-`KeyBindings`), 6-DOF vehicle dynamics, dynamic tram/drawbridge OBBs, tactical
-AI, witness-gated police + spike strips, `VMS2`+`WRL1` mid-mission VM saves +
-disk `AUTOSAVEGAME` + multi-slot metadata browser with cross-mission reload,
-zero production `.unwrap()`s in `main.rs`/`live_gameplay_host.rs`, deterministic
-parser fuzzing / 120-tick benchmark / golden-pixel HUD regression tests,
-synthetic + retail E2E smoke harness (`LHR_GAME_ROOT`),
-`#![forbid(unsafe_code)]` on `lhr-assets` & `lhr-render`, and `zero_leaks=true`
-teardown.
+Czech Main Menu with native `.mnu`-anchored GPU UI widgets (`RetailMenuCatalog`
++ `*b"pupu"` fix for all 95 retail `.mnu` files), animated `00menu` 3D office
+camera & 60 FPS `WaitUntil` pacing, Profile create/rename/delete UI, 79/79
+retail scenes, **100% retail `MISE01`–`MISE20` VM opcodes (`328/328` +
+`199 CAR_SETPROJECTOR`)** and **27/27 `C_mission::CreateActor` classes** across
+all 65/65 catalogued scenes (20/20 story chapters + 4-chapter intermezzo chain
++ `TUTORIAL` & `EXTREME`, verified across 70/70 retail `A1.dta` scenes with
+`3,606` scripts, `95,612` instructions, 0 unsupported opcodes, and
+`zero_leaks=true`), `.rep` Cutscenes 2.0, pure-Rust `lewton` Ogg Vorbis music +
+async loading, pure-Rust PCM WAV streaming & uncompressed RIFF/AVI (`BI_RGB` +
+`01wb` PCM) decoding via `VideoDecoderBackend` (optional `ffmpeg` only for
+compressed `.bik`/`.avi` FMVs with ~1.06 MiB streaming audio and skippable
+in-window playback), per-vehicle/`A0.dta` SFX, surface-aware footsteps,
+4-channel 3D spatial speech & lip-sync, `runtime_audio` DSP, GPU Architecture
+3.0 (`MAX_DYNAMIC_LIGHTS = 64` storage buffer, `ResidentSceneSnapshot`/
+`SceneGpuSync` static mesh residency pool with 300-frame hysteresis + VB/IB
+revision tracking, GPU skeletal skinning + skinned shadow pass, batched GPU 2D
+HUD `HudSpriteBatch` with circular radar clip & retail bitmap font atlas),
+Visual 3.0 (up to 8 world-space `SceneProjector`s with `maps/9projector.bmp` +
+`FrameKind::Projector`, arbitrary-plane Householder planar reflections incl.
+vertical mirrors like `autosalon/zrcadlo.4ds` & horizontal water, real 4DS
+`env_texture` `maps/env2.bmp` + `ENVMODE_*`/`ENVBLEND_*`, static `effects.bin`
+textured animated particles & `FrameKind::Emitor` billboards, per-sector
+`FogMode::{Linear, Exp, Exp2}` + `VISF_NO_FOG`, 2-stage cracked glass
+`maps/2ft19r.bmp`+`2ft19r+.bmp` incl. tram `RWINDOW_CRACKED`, smooth normals,
+dynamic mesh lighting, no-Z-write blending, CPU alpha-aware mipmaps, Shadow Map
+2.0, 3D persistent decals + roof-occluded rain), Native Simulation 2.0 (typed
+`vehicle_layout` views `VehicleView`/`VehicleMut`, live `C_Vehicle` 4-wheel
+raycast suspension + drivetrain/clutch/gearbox/Ackermann + pre-Lock vertex
+deformation, native `WebPath` + `clusters.seg` `AiSegCorner` tactical AI
+director), 19-row Czech Options & 21-row Controls with interactive keyboard &
+mouse rebinding (19 `BindableAction`s + conflict swap), 6-DOF vehicle dynamics,
+dynamic tram/drawbridge OBBs, witness-gated police + spike strips, `VMS2`+`WRL1`
+mid-mission VM saves + disk `AUTOSAVEGAME` + multi-slot metadata browser with
+cross-mission reload, typed error enums (`SaveGameError`, `CarSimError`,
+`ActorInitError`, `MissionSessionError`, `VideoDecodeError`), 9-crate acyclic
+workspace split with `#![forbid(unsafe_code)]` on 7 crates (incl. `lhr-engine`),
+zero production `.unwrap()`s in `lhr-app`'s `main.rs`/`live_gameplay_host.rs`,
+deterministic parser fuzzing / 120-tick benchmark / golden-pixel HUD regression
+tests, synthetic + retail E2E smoke harness (`LHR_GAME_ROOT`), and
+`zero_leaks=true` teardown.
 `cargo +1.99.1 test --workspace --locked` runs the Rust tests, but does not
 replace all checks in `scripts/test.sh`.
 
@@ -1183,7 +1237,7 @@ python3 scripts/progress.py --check
 ./scripts/run.sh --root /path/to/Mafia
 ./scripts/run.sh --root /path/to/Mafia --model models/taxi00.4ds --car-driving
 ./scripts/run.sh --root /path/to/Mafia --mission mise01 --mission-load-probe --probe-model-dir Models
-cargo run --locked -p lhr-engine --features engine-lab -- --root /path/to/Mafia --model models/taxi00.4ds --car-driving --lab
+cargo run --locked -p lhr-app --features engine-lab -- --root /path/to/Mafia --model models/taxi00.4ds --car-driving --lab
 ```
 
 Native macOS Apple Silicon builds and Metal rendering are verified (see below);
@@ -1216,9 +1270,9 @@ Build the optional native panel with the same locked dependencies:
 
 ```sh
 source scripts/common.sh
-cargo run --locked -p lhr-engine --features engine-lab -- --synthetic --lab
-cargo run --locked -p lhr-engine --features engine-lab -- --synthetic --lab --root /path/to/Mafia
-cargo run --locked -p lhr-engine --features engine-lab -- --root /path/to/Mafia --mission mise01 --lab
+cargo run --locked -p lhr-app --features engine-lab -- --synthetic --lab
+cargo run --locked -p lhr-app --features engine-lab -- --synthetic --lab --root /path/to/Mafia
+cargo run --locked -p lhr-app --features engine-lab -- --root /path/to/Mafia --mission mise01 --lab
 ```
 
 | Tab | Controls |
@@ -1254,10 +1308,11 @@ simulation step. Installed mission names accept the same bounded ASCII letters,
 digits, underscores and hyphens as the command-line probe.
 
 Material rows show the last resolved state; a draw must reach its lazy getter
-before a texture frame changes. Environment animation state is retained, but
-environment-map rendering remains unsupported. Diagnostics distinguish source
-intake from authored mission execution and report the exact retained loading
-boundary. Inspection never retries or clears an interrupted cleanup owner.
+before a texture frame changes. Environment animation state is retained, and
+4DS `env_texture` maps (`ENVMODE_*`/`ENVBLEND_*`) are bound in scene frames by
+`lhr-render`. Diagnostics distinguish source intake from authored mission
+execution and report the exact retained loading boundary. Inspection never
+retries or clears an interrupted cleanup owner.
 
 The catalog reads selected archive names and bounded loose directories without
 loading every asset. Discovered content can still be unsupported by the original
@@ -1274,8 +1329,8 @@ For reproducible scene-only captures (no panel), choose a public scene and an
 optional saved preset:
 
 ```sh
-cargo run --locked -p lhr-engine -- --synthetic --lab-scene courtyard --headless --capture /tmp/courtyard.png
-cargo run --locked -p lhr-engine -- --synthetic --lab-scene lights --lab-preset /tmp/mist.lhr-lab --headless --capture /tmp/mist.png
+cargo run --locked -p lhr-app -- --synthetic --lab-scene courtyard --headless --capture /tmp/courtyard.png
+cargo run --locked -p lhr-app -- --synthetic --lab-scene lights --lab-preset /tmp/mist.lhr-lab --headless --capture /tmp/mist.png
 ```
 
 Scene names are `gallery`, `courtyard`, `primitives` and `lights`. Without
@@ -1293,8 +1348,8 @@ visibility. Source restores the loaded appearance; model/camera resets are separ
 After `scripts/test.sh`, check the optional profile explicitly:
 
 ```sh
-cargo test --workspace --locked --features lhr-engine/engine-lab
-cargo clippy --workspace --all-targets --locked --features lhr-engine/engine-lab -- -D warnings
+cargo test --workspace --locked --features lhr-app/engine-lab
+cargo clippy --workspace --all-targets --locked --features lhr-app/engine-lab -- -D warnings
 cargo test -p lhr-render --locked -- --ignored --test-threads=1
 ```
 

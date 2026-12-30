@@ -22,7 +22,7 @@ use crate::police_pursuit::{
 use crate::road_network::{RoadNetwork, ROAD_INVALID_NODE, ROAD_ZONE_BIT};
 use glam::Vec3;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 
 #[path = "pursuit/forced_arrest.rs"]
 mod forced_arrest;
@@ -34,6 +34,12 @@ const MAX_DISPATCH_DISTANCE: f32 = 200.0;
 const MAX_FOOT_APPROACH: f32 = 44.0;
 const OFFICER_HEALTH: i32 = 85;
 const STOPPED_MPS: f32 = 0.45;
+/// Cooldown between full `WebPath` A* repath queries for a single dismounted patrol officer.
+const PATROL_REPATH_COOLDOWN_MS: u32 = 750;
+/// Maximum full `WebPath` A* searches executed across all patrol officers in a single tick.
+const MAX_PATROL_WEB_SEARCHES_PER_TICK: usize = 2;
+/// Minimum horizontal goal drift (meters) that triggers a repath once cooldown expires.
+const PATROL_REPATH_GOAL_DRIFT_M: f32 = 2.0;
 
 /// An explicit officer order can still use the host surrender meter when
 /// the scene has disabled automatic policing. It must not enable new crimes.
@@ -79,6 +85,49 @@ pub(super) fn is_police_officer(id: u32) -> bool {
 
 fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
     Vec3::from_array(a).distance(Vec3::from_array(b))
+}
+
+/// Selects the next forward finite waypoint along `waypoints` beyond `0.65 m`
+/// from `officer_pos`, returning `(waypoint, is_last)` without backtracking to
+/// already-passed corner nodes.
+#[allow(dead_code)]
+fn select_next_patrol_waypoint(
+    officer_pos: [f32; 3],
+    waypoints: &[[f32; 3]],
+) -> Option<([f32; 3], bool)> {
+    let last_idx = waypoints.len().checked_sub(1)?;
+    let (nearest_idx, nearest_wp) = waypoints
+        .iter()
+        .enumerate()
+        .filter(|(_, wp)| wp.iter().all(|v| v.is_finite()))
+        .min_by(|(_, a), (_, b)| {
+            let da = (a[0] - officer_pos[0]).hypot(a[2] - officer_pos[2]);
+            let db = (b[0] - officer_pos[0]).hypot(b[2] - officer_pos[2]);
+            da.total_cmp(&db)
+        })?;
+    let mut start_idx = nearest_idx;
+    if let Some(next_wp) = waypoints
+        .get(nearest_idx + 1)
+        .filter(|wp| wp.iter().all(|v| v.is_finite()))
+    {
+        let seg_x = next_wp[0] - nearest_wp[0];
+        let seg_z = next_wp[2] - nearest_wp[2];
+        let off_x = officer_pos[0] - nearest_wp[0];
+        let off_z = officer_pos[2] - nearest_wp[2];
+        if off_x * seg_x + off_z * seg_z > 0.0 {
+            start_idx = nearest_idx + 1;
+        }
+    }
+    for (idx, &wp) in waypoints.iter().enumerate().skip(start_idx) {
+        if !wp.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let horiz = (wp[0] - officer_pos[0]).hypot(wp[2] - officer_pos[2]);
+        if horiz.is_finite() && horiz > 0.65 {
+            return Some((wp, idx == last_idx));
+        }
+    }
+    None
 }
 
 /// A missing police model must not produce an invisible arrest or attack.
@@ -378,6 +427,14 @@ impl Patrol {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+struct PatrolOfficerPathCache {
+    cached_waypoints: Vec<[f32; 3]>,
+    cached_waypoint_idx: usize,
+    cached_goal: [f32; 3],
+    repath_cooldown_ms: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct PolicePatrols {
     cars: [Option<Patrol>; MAX_PATROLS],
     /// Losing a cruiser leaves its dismounted officers under combat control.
@@ -385,6 +442,11 @@ pub(super) struct PolicePatrols {
     retired_seats: Vec<HiddenSeat>,
     route: Option<Route>,
     player: PlayerMotion,
+    /// Per-officer cached `WebPath` waypoints & repath cooldowns (keyed by hostile ID).
+    officer_paths: BTreeMap<u32, PatrolOfficerPathCache>,
+    /// Diagnostic count of full `WebPath` A* searches executed for patrol officers.
+    #[cfg(test)]
+    patrol_web_searches_total: usize,
 }
 
 impl GameplaySessionState {
@@ -575,6 +637,7 @@ impl MissionLoadSession {
             || !gt.police_patrols.retired_seats.is_empty()
             || gt.police_patrols.route.is_some()
             || gt.police_patrols.player != PlayerMotion::default()
+            || !gt.police_patrols.officer_paths.is_empty()
             || gt.police_roadblock_pos.is_some()
             || !gt.police_roadblock_models.is_empty()
             || gt
@@ -1096,8 +1159,237 @@ impl MissionLoadSession {
         }
     }
 
+    /// Moves a dismounted patrol officer along `WebPath` `waypoints` around corners
+    /// when straight-line movement toward the goal is obstructed, falling back
+    /// cleanly to [`Self::move_patrol_officer`] when unobstructed or when no
+    /// waypoints are available. Returns `true` when waypoint steering was used.
+    #[allow(dead_code)]
+    pub(crate) fn move_patrol_officer_along_waypoints(
+        &mut self,
+        officer: HostileCombatant,
+        player_pos: [f32; 3],
+        player_driving: bool,
+        side: [f32; 3],
+        door: Option<[f32; 3]>,
+        waypoints: &[[f32; 3]],
+        dt_ms: u32,
+    ) -> bool {
+        if !officer.pos.iter().all(|v| v.is_finite())
+            || !player_pos.iter().all(|v| v.is_finite())
+            || !side.iter().all(|v| v.is_finite())
+        {
+            return false;
+        }
+        let player = PlayerMotion {
+            pos: player_pos,
+            velocity: Vec3::ZERO,
+            driving: player_driving,
+        };
+        let side_vec = Vec3::from_array(side);
+        let (goal, hold) = if let Some(door) = door {
+            (Vec3::from_array(door), 0.25)
+        } else {
+            let hold = if self.gameplay_tick.police.tier() == PoliceTier::Shootout {
+                9.0
+            } else if player.driving {
+                2.4
+            } else {
+                1.35
+            };
+            (Vec3::from_array(player.pos) + side_vec * 0.95, hold)
+        };
+        let goal_arr = goal.to_array();
+        let goal_delta = Vec3::new(goal.x - officer.pos[0], 0.0, goal.z - officer.pos[2]);
+        if goal_delta.length() <= hold {
+            return false;
+        }
+        let waist_clear = raycast_static_fraction_in_collision(
+            &self.collision,
+            [officer.pos[0], officer.pos[1] + 0.55, officer.pos[2]],
+            [goal_arr[0], goal_arr[1] + 0.55, goal_arr[2]],
+            0,
+        )
+        .is_none_or(|f| f >= 0.99);
+        let straight_clear = visible(&self.collision, officer.pos, goal_arr) && waist_clear;
+        if straight_clear || waypoints.is_empty() {
+            self.move_patrol_officer(officer, player, side_vec, door, dt_ms);
+            return false;
+        }
+        let Some((next_wp, is_last)) = select_next_patrol_waypoint(officer.pos, waypoints) else {
+            self.move_patrol_officer(officer, player, side_vec, door, dt_ms);
+            return false;
+        };
+        let wp_delta = Vec3::new(
+            next_wp[0] - officer.pos[0],
+            0.0,
+            next_wp[2] - officer.pos[2],
+        );
+        let wp_dist = wp_delta.length();
+        let wp_hold = if is_last { hold } else { 0.0 };
+        let step = (wp_dist - wp_hold).clamp(0.0, 4.1 * dt_ms as f32 * 0.001);
+        if step > 0.0 {
+            let desired = Vec3::from_array(officer.pos) + wp_delta.normalize_or_zero() * step;
+            let moved = self.resolve_session_npc_move(officer.pos, desired.to_array());
+            self.gameplay_tick
+                .hostile_ai
+                .update_shooter_pos_only(officer.id, moved.pos);
+        }
+        true
+    }
+
+    /// Executes AT MOST ONE movement step for a dismounted patrol officer this tick.
+    ///
+    /// Uses direct movement when straight-line LOS and waist raycasts are clear,
+    /// and otherwise steers along per-officer cached `WebPath` waypoints refreshed
+    /// behind a [`PATROL_REPATH_COOLDOWN_MS`] cooldown and capped at
+    /// [`MAX_PATROL_WEB_SEARCHES_PER_TICK`] full A* searches per tick.
+    #[allow(clippy::too_many_arguments)]
+    fn step_patrol_officer_once(
+        &mut self,
+        officer: HostileCombatant,
+        player: PlayerMotion,
+        side: Vec3,
+        door: Option<[f32; 3]>,
+        dt_ms: u32,
+        officer_paths: &mut BTreeMap<u32, PatrolOfficerPathCache>,
+        web_searches_this_tick: &mut usize,
+    ) {
+        let (goal, hold) = if let Some(door) = door {
+            (Vec3::from_array(door), 0.25)
+        } else {
+            let hold = if self.gameplay_tick.police.tier() == PoliceTier::Shootout {
+                9.0
+            } else if player.driving {
+                2.4
+            } else {
+                1.35
+            };
+            (Vec3::from_array(player.pos) + side * 0.95, hold)
+        };
+        let goal_arr = goal.to_array();
+        if !officer.pos.iter().all(|v| v.is_finite())
+            || !goal_arr.iter().all(|v| v.is_finite())
+            || !side.to_array().iter().all(|v| v.is_finite())
+        {
+            return;
+        }
+        let goal_delta = Vec3::new(goal.x - officer.pos[0], 0.0, goal.z - officer.pos[2]);
+        if goal_delta.length() <= hold {
+            if let Some(cache) = officer_paths.get_mut(&officer.id) {
+                cache.cached_waypoints.clear();
+                cache.cached_waypoint_idx = 0;
+            }
+            return;
+        }
+
+        let has_web = self.gameplay_tick.native_ai.nav_cache.has_web_path();
+        let straight_clear = if !has_web {
+            true
+        } else {
+            let waist_clear = raycast_static_fraction_in_collision(
+                &self.collision,
+                [officer.pos[0], officer.pos[1] + 0.55, officer.pos[2]],
+                [goal_arr[0], goal_arr[1] + 0.55, goal_arr[2]],
+                0,
+            )
+            .is_none_or(|f| f >= 0.99);
+            visible(&self.collision, officer.pos, goal_arr) && waist_clear
+        };
+        if straight_clear {
+            if let Some(cache) = officer_paths.get_mut(&officer.id) {
+                cache.cached_waypoints.clear();
+                cache.cached_waypoint_idx = 0;
+            }
+            self.move_patrol_officer(officer, player, side, door, dt_ms);
+            return;
+        }
+
+        let cache = officer_paths.entry(officer.id).or_default();
+        while let Some(&wp) = cache.cached_waypoints.get(cache.cached_waypoint_idx) {
+            if !wp.iter().all(|v| v.is_finite()) {
+                cache.cached_waypoint_idx += 1;
+                continue;
+            }
+            let horiz = (wp[0] - officer.pos[0]).hypot(wp[2] - officer.pos[2]);
+            if !horiz.is_finite() || horiz <= 0.65 {
+                cache.cached_waypoint_idx += 1;
+            } else {
+                break;
+            }
+        }
+
+        let cache_exhausted = cache.cached_waypoint_idx >= cache.cached_waypoints.len();
+        let goal_drifted = !cache.cached_waypoints.is_empty()
+            && (cache.cached_goal[0] - goal_arr[0]).hypot(cache.cached_goal[2] - goal_arr[2])
+                >= PATROL_REPATH_GOAL_DRIFT_M;
+        if (cache_exhausted || goal_drifted)
+            && cache.repath_cooldown_ms == 0
+            && *web_searches_this_tick < MAX_PATROL_WEB_SEARCHES_PER_TICK
+        {
+            *web_searches_this_tick += 1;
+            cache.repath_cooldown_ms = PATROL_REPATH_COOLDOWN_MS;
+            cache.cached_goal = goal_arr;
+            let now_ms = self.gameplay_tick.elapsed_ms as u32;
+            let tick_counter = self.gameplay_tick.native_ai.tick_counter;
+            let world = native_ai::SessionWayfindWorld::new(&self.collision, now_ms, tick_counter);
+            if let Some(waypoints) = self
+                .gameplay_tick
+                .native_ai
+                .nav_cache
+                .query_shortest_waypoints(officer.pos, goal_arr, &world)
+            {
+                cache.cached_waypoints = waypoints;
+                cache.cached_waypoint_idx = 0;
+                while let Some(&wp) = cache.cached_waypoints.get(cache.cached_waypoint_idx) {
+                    if !wp.iter().all(|v| v.is_finite()) {
+                        cache.cached_waypoint_idx += 1;
+                        continue;
+                    }
+                    let horiz = (wp[0] - officer.pos[0]).hypot(wp[2] - officer.pos[2]);
+                    if !horiz.is_finite() || horiz <= 0.65 {
+                        cache.cached_waypoint_idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(&next_wp) = cache.cached_waypoints.get(cache.cached_waypoint_idx) {
+            let is_last = cache.cached_waypoint_idx + 1 >= cache.cached_waypoints.len();
+            let wp_delta = Vec3::new(
+                next_wp[0] - officer.pos[0],
+                0.0,
+                next_wp[2] - officer.pos[2],
+            );
+            let wp_dist = wp_delta.length();
+            let wp_hold = if is_last { hold } else { 0.0 };
+            let step = (wp_dist - wp_hold).clamp(0.0, 4.1 * dt_ms as f32 * 0.001);
+            if step > 0.0 {
+                let desired = Vec3::from_array(officer.pos) + wp_delta.normalize_or_zero() * step;
+                let moved = self.resolve_session_npc_move(officer.pos, desired.to_array());
+                self.gameplay_tick
+                    .hostile_ai
+                    .update_shooter_pos_only(officer.id, moved.pos);
+            }
+        } else {
+            self.move_patrol_officer(officer, player, side, door, dt_ms);
+        }
+    }
+
     fn update_patrol_crews(&mut self, response: &mut PolicePatrols, dt_ms: u32) {
         let player = response.player;
+        for cache in response.officer_paths.values_mut() {
+            cache.repath_cooldown_ms = cache.repath_cooldown_ms.saturating_sub(dt_ms);
+        }
+        {
+            let shooters = self.gameplay_tick.hostile_ai.shooters();
+            response
+                .officer_paths
+                .retain(|&id, _| shooters.iter().any(|s| s.id == id && s.health > 0));
+        }
+        let mut web_searches_this_tick = 0usize;
+
         for (slot, unit) in response.cars.iter_mut().enumerate() {
             let Some(patrol) = unit else {
                 // A save carries combatants but no reusable car handles.
@@ -1112,7 +1404,15 @@ impl MissionLoadSession {
                         .copied()
                     {
                         let side = if seat == 0 { Vec3::NEG_X } else { Vec3::X };
-                        self.move_patrol_officer(officer, player, side, None, dt_ms);
+                        self.step_patrol_officer_once(
+                            officer,
+                            player,
+                            side,
+                            None,
+                            dt_ms,
+                            &mut response.officer_paths,
+                            &mut web_searches_this_tick,
+                        );
                     }
                 }
                 continue;
@@ -1165,11 +1465,20 @@ impl MissionLoadSession {
                     if return_to_car && distance(door, officer.pos) < 0.65 {
                         patrol.crew[seat] = Occupant::Seated(officer.health);
                         patrol.restore_seat(&mut self.arena, seat);
+                        response.officer_paths.remove(&id);
                         self.release_police_officers(|who| who == id);
                         continue;
                     }
                     let goal = if return_to_car { Some(door) } else { None };
-                    self.move_patrol_officer(officer, player, right * side, goal, dt_ms);
+                    self.step_patrol_officer_once(
+                        officer,
+                        player,
+                        right * side,
+                        goal,
+                        dt_ms,
+                        &mut response.officer_paths,
+                        &mut web_searches_this_tick,
+                    );
                 } else if patrol.crew[seat] == Occupant::OnFoot {
                     patrol.crew[seat] = Occupant::Defeated;
                 } else if let Occupant::Seated(health) = patrol.crew[seat] {
@@ -1188,6 +1497,10 @@ impl MissionLoadSession {
                         seated_model.and_then(|key| HiddenSeat::hide(&mut self.arena, key));
                 }
             }
+        }
+        #[cfg(test)]
+        {
+            response.patrol_web_searches_total += web_searches_this_tick;
         }
     }
 
@@ -2258,6 +2571,316 @@ mod tests {
         assert_eq!(s.gameplay_tick.police_officer_count(), 0);
         assert!(!s.gameplay_tick.police_siren_active());
         s.gameplay_tick.city_tick.commandeered_traffic_cars.clear();
+        close(s);
+    }
+
+    #[test]
+    fn patrol_officer_waypoint_selection_and_unobstructed_fallback() {
+        let wps = [[0.0, 0.0, 0.0], [0.0, 0.0, 6.0], [10.0, 0.0, 6.0]];
+        assert_eq!(
+            select_next_patrol_waypoint([0.1, 0.0, 0.1], &wps),
+            Some(([0.0, 0.0, 6.0], false))
+        );
+        assert_eq!(
+            select_next_patrol_waypoint([0.0, 0.0, 2.5], &wps),
+            Some(([0.0, 0.0, 6.0], false))
+        );
+        assert_eq!(
+            select_next_patrol_waypoint([0.0, 0.0, 5.8], &wps),
+            Some(([10.0, 0.0, 6.0], true))
+        );
+        assert_eq!(select_next_patrol_waypoint([10.0, 0.0, 6.0], &wps), None);
+        assert_eq!(select_next_patrol_waypoint([0.0, 0.0, 0.0], &[]), None);
+
+        let f = TestFixture::new("pursuit-waypoints-fallback");
+        let (mut s, _, _) = open_gameplay_test_session(&f);
+        let officer = HostileCombatant::new(FIRST_PATROL_OFFICER, [0.0, 0.0, 0.0], OFFICER_HEALTH);
+        s.gameplay_tick.hostile_ai.register_shooter(officer);
+        // Without a loaded collision level, straight line is clear -> falls back to direct step.
+        let used_wps = s.move_patrol_officer_along_waypoints(
+            officer,
+            [10.0, 0.0, 0.0],
+            false,
+            [0.0, 0.0, 0.0],
+            None,
+            &wps,
+            200,
+        );
+        assert!(!used_wps);
+        let moved = s.gameplay_tick.hostile_ai.shooters()[0];
+        assert!(moved.pos[0] > 0.5);
+        close(s);
+    }
+
+    fn build_wall_and_floor_klz() -> GameCollision {
+        use crate::game_collision::{
+            CollisionLevelScene, LoadCollisionOutcome, LodVertexBuffer, KLZ_LEVEL_VERTICES,
+            KLZ_MAGIC,
+        };
+        use lhr_assets::klz::PrimitiveKind;
+        use std::convert::Infallible;
+
+        struct KlzScene {
+            bytes: Vec<u8>,
+        }
+        impl CollisionLevelScene for KlzScene {
+            type Error = Infallible;
+            fn read_source(&mut self, _name: &str) -> Result<Option<Vec<u8>>, Self::Error> {
+                Ok(Some(self.bytes.clone()))
+            }
+            fn find_frame_fast(&mut self, _name: &[u8]) -> Result<Option<FrameKey>, Self::Error> {
+                Ok(None)
+            }
+            fn frame_type(&mut self, _frame: FrameKey) -> Result<u32, Self::Error> {
+                Ok(0)
+            }
+            fn set_visual_space_world(&mut self, _frame: FrameKey) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn lock_lod0_vertices(
+                &mut self,
+                _frame: FrameKey,
+            ) -> Result<Option<LodVertexBuffer>, Self::Error> {
+                Ok(None)
+            }
+        }
+
+        let quad = |p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], p3: [f32; 3], normal: [f32; 3]| {
+            [([p0, p1, p2], normal), ([p0, p2, p3], normal)]
+        };
+        let mut tris: Vec<([[f32; 3]; 3], [f32; 3])> = Vec::new();
+        // Flat floor covering [-20..20] in X/Z at y = 0.
+        tris.extend(quad(
+            [-20.0, 0.0, -20.0],
+            [-20.0, 0.0, 20.0],
+            [20.0, 0.0, 20.0],
+            [20.0, 0.0, -20.0],
+            [0.0, 1.0, 0.0],
+        ));
+        // Double-sided vertical blocking wall at x = 5.0, z in [-4..4], y in [0..3].
+        tris.extend(quad(
+            [5.0, 0.0, -4.0],
+            [5.0, 3.0, -4.0],
+            [5.0, 3.0, 4.0],
+            [5.0, 0.0, 4.0],
+            [-1.0, 0.0, 0.0],
+        ));
+        tris.extend(quad(
+            [5.0, 0.0, 4.0],
+            [5.0, 3.0, 4.0],
+            [5.0, 3.0, -4.0],
+            [5.0, 0.0, -4.0],
+            [1.0, 0.0, 0.0],
+        ));
+        for (verts, _) in &mut tris {
+            verts.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        }
+        tris.sort_by(|a, b| a.0[0][0].total_cmp(&b.0[0][0]));
+
+        let push_u32 = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
+        let push_f32 = |out: &mut Vec<u8>, v: f32| out.extend_from_slice(&v.to_le_bytes());
+
+        let face_count = tris.len() as u32;
+        let vertex_count = face_count * 3;
+        let mut data = Vec::new();
+        push_f32(&mut data, -50.0);
+        push_f32(&mut data, -50.0);
+        push_f32(&mut data, 50.0);
+        push_f32(&mut data, 50.0);
+        push_f32(&mut data, 100.0);
+        push_f32(&mut data, 100.0);
+        push_u32(&mut data, 1);
+        push_u32(&mut data, 1);
+        push_f32(&mut data, 100.0);
+        for _ in 0..3 {
+            push_u32(&mut data, 0);
+        }
+        push_u32(&mut data, face_count);
+        for _ in 0..11 {
+            push_u32(&mut data, 0);
+        }
+        push_u32(&mut data, vertex_count);
+        push_u32(&mut data, 0);
+        data.resize(data.len() + 20, 0);
+
+        for (idx, (verts, normal)) in tris.iter().enumerate() {
+            let v_base = (idx * 3) as u32;
+            let stored_n = [-normal[0], -normal[1], -normal[2]];
+            let p0 = verts[0];
+            let d = -(stored_n[0] * p0[0] + stored_n[1] * p0[1] + stored_n[2] * p0[2]);
+            push_u32(&mut data, 0);
+            push_u32(&mut data, (u32::from(KLZ_LEVEL_VERTICES) << 16) | v_base);
+            push_u32(&mut data, v_base + 1);
+            push_u32(&mut data, v_base + 2);
+            push_f32(&mut data, stored_n[0]);
+            push_f32(&mut data, stored_n[1]);
+            push_f32(&mut data, stored_n[2]);
+            push_f32(&mut data, d);
+        }
+        for (verts, _) in &tris {
+            for v in verts {
+                push_f32(&mut data, v[0]);
+                push_f32(&mut data, v[1]);
+                push_f32(&mut data, v[2]);
+            }
+        }
+        push_u32(&mut data, 0);
+        push_u32(&mut data, face_count);
+        push_u32(&mut data, 0);
+        push_u32(&mut data, 0);
+        push_f32(&mut data, 20.0);
+        for idx in 0..tris.len() {
+            let offset = (idx * 32) as u32;
+            push_u32(
+                &mut data,
+                (u32::from(PrimitiveKind::Triangle.tag()) << 24) | offset,
+            );
+        }
+        let pad = face_count as usize + (((4 - (face_count & 3)) & 3) as usize);
+        data.resize(data.len() + pad, 0);
+
+        let mut file = Vec::new();
+        push_u32(&mut file, KLZ_MAGIC);
+        push_u32(&mut file, 5);
+        push_u32(&mut file, 0x18);
+        push_u32(&mut file, 0);
+        push_u32(&mut file, 0);
+        push_u32(&mut file, 0);
+        file.extend_from_slice(&data);
+
+        let mut collision = GameCollision::default();
+        let mut scene = KlzScene { bytes: file };
+        assert_eq!(
+            collision.load_collision("patrol_wall.klz", false, &mut scene),
+            Ok(LoadCollisionOutcome::Installed)
+        );
+        collision
+    }
+
+    #[test]
+    fn dismounted_patrol_officer_moves_once_per_tick_and_reuses_cached_waypoints() {
+        use crate::ai_sensors_wayfind::{
+            CheckSegClusters, Vec3 as WayVec3, WebNode, WebPath, WEBF_PEDESTRIAN,
+        };
+
+        let f = TestFixture::new("pursuit-cached-waypoints");
+        let (mut s, _, _) = open_gameplay_test_session(&f);
+        s.collision = build_wall_and_floor_klz();
+        let player_pos = [10.0, 0.0, 0.0];
+        assert!(
+            !visible(&s.collision, [0.0, 0.0, 0.0], player_pos),
+            "wall at x=5 must obstruct direct LOS between officer and player"
+        );
+
+        let make_node = |x: f32, z: f32, id: u16| WebNode {
+            pos: WayVec3::new(x, 0.0, z),
+            flags: WEBF_PEDESTRIAN,
+            id,
+            width: 80,
+            packed_desc: 0,
+            conns: Vec::new(),
+        };
+        let mut web = WebPath::new();
+        web.add_node(make_node(0.0, 0.0, 0));
+        web.add_node(make_node(0.0, 6.0, 1));
+        web.add_node(make_node(10.0, 6.0, 2));
+        web.add_node(make_node(10.0, 0.0, 3));
+        web.connect_both(0, 1, WEBF_PEDESTRIAN);
+        web.connect_both(1, 2, WEBF_PEDESTRIAN);
+        web.connect_both(2, 3, WEBF_PEDESTRIAN);
+        s.gameplay_tick.native_ai.nav_cache =
+            native_ai::SessionAiNavCache::from_parts(Some(web), CheckSegClusters::default());
+        s.gameplay_tick
+            .police
+            .restore_from_save(PoliceTier::Arrest.as_u8(), 1.0);
+
+        let start_pos = [0.0, 0.0, 0.0];
+        s.gameplay_tick
+            .hostile_ai
+            .register_shooter(HostileCombatant::new(
+                FIRST_PATROL_OFFICER,
+                start_pos,
+                OFFICER_HEALTH,
+            ));
+
+        // 1. Verify native AI movement exclusion keeps patrol officer stationary
+        //    so `step_hostiles_native_ai` + `update_police_response` never double-move.
+        {
+            let mut world = native_ai::SessionWayfindWorld::new(&s.collision, 100, 1);
+            let mut events = Vec::new();
+            let native_input = native_ai::NativeAiTickInput {
+                dt_ms: 100,
+                now_ms: 100,
+                player_pos,
+                ..Default::default()
+            };
+            let gt = &mut s.gameplay_tick;
+            assert!(gt.native_ai.step_hostiles_native_ai_with_move_gate(
+                &native_input,
+                &mut gt.hostile_ai,
+                &mut events,
+                &mut world,
+                |_| false,
+                |id| !is_patrol_officer(id),
+                |_| false,
+                |_, desired| desired,
+            ));
+        }
+        assert_eq!(
+            s.gameplay_tick.hostile_ai.shooters()[0].pos,
+            start_pos,
+            "native AI must not move police-managed dismounted patrol officers"
+        );
+
+        // 2. Across 4 consecutive 100 ms ticks, the obstructed officer moves AT MOST
+        //    ONCE per tick (`<= 4.1 * 0.1 = 0.41 m/tick`), routes around the wall (+Z),
+        //    and reuses its cached waypoints with only 1 total WebPath A* search.
+        let mut prev_pos = start_pos;
+        let max_single_step = 4.1 * 0.1 + 1e-3;
+        for _ in 0..4 {
+            s.gameplay_tick.elapsed_ms += 100;
+            s.update_police_response(player_pos, 100);
+            let cur_pos = s.gameplay_tick.hostile_ai.shooters()[0].pos;
+            let step_dist = distance(prev_pos, cur_pos);
+            assert!(
+                step_dist > 0.25 && step_dist <= max_single_step,
+                "dismounted patrol officer must move exactly once per tick (step={step_dist})"
+            );
+            assert!(
+                cur_pos[2] > prev_pos[2] + 0.25,
+                "obstructed officer should advance along cached corner waypoints (+Z): {prev_pos:?} -> {cur_pos:?}"
+            );
+            assert_eq!(
+                s.gameplay_tick.police_patrols.patrol_web_searches_total, 1,
+                "cached waypoints must be reused without redundant full A* searches during cooldown"
+            );
+            prev_pos = cur_pos;
+        }
+
+        // 3. Per-tick budget caps full WebPath searches across 4 obstructed officers at 2/tick.
+        for offset in 1..4u32 {
+            s.gameplay_tick
+                .hostile_ai
+                .register_shooter(HostileCombatant::new(
+                    FIRST_PATROL_OFFICER + offset,
+                    [0.0, 0.0, offset as f32 * 0.2],
+                    OFFICER_HEALTH,
+                ));
+        }
+        s.gameplay_tick.police_patrols.officer_paths.clear();
+        s.gameplay_tick.police_patrols.patrol_web_searches_total = 0;
+        s.gameplay_tick.elapsed_ms += 100;
+        s.update_police_response(player_pos, 100);
+        assert_eq!(
+            s.gameplay_tick.police_patrols.patrol_web_searches_total,
+            MAX_PATROL_WEB_SEARCHES_PER_TICK,
+            "patrol WebPath searches must be capped per tick"
+        );
+
+        // 4. Police pursuit reset clears cached patrol waypoints cleanly.
+        s.disable_police_response();
+        assert!(s.gameplay_tick.police_patrols.officer_paths.is_empty());
+        assert_eq!(s.gameplay_tick.police_patrols.patrol_web_searches_total, 0);
         close(s);
     }
 }

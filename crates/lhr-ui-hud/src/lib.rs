@@ -12,6 +12,7 @@ pub mod mafia_hud_assets;
 pub mod main_menu;
 pub mod menu;
 pub mod menu_draw_resources;
+pub mod menu_gpu_widgets;
 pub mod menu_native_drawing;
 pub mod menu_rendering;
 pub mod menu_text_drawing;

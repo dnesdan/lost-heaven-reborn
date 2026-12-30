@@ -133,7 +133,12 @@ impl VehicleInitState {
                 return Err(VehicleCarCallerUnavailable::Storage);
             }
             let regs = owned.registers;
-            for (offset, value) in [(0, regs.edi), (4, regs.esi), (8, regs.ebp), (12, regs.ebx)] {
+            for (offset, value) in [
+                (0, regs.saved_dest),
+                (4, regs.saved_source),
+                (8, regs.saved_frame),
+                (12, regs.saved_base),
+            ] {
                 owned.scratch.bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
             }
             if u32::from_le_bytes(owned.scratch.bytes[0x26c..0x270].try_into().unwrap()) != model {

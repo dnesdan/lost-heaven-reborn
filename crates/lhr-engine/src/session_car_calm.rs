@@ -21,59 +21,18 @@ use crate::native_transform::{SMatrix, SQuat};
 use crate::scene_ownership::SceneKey;
 use crate::script_scheduler::ActorReferenceId;
 use crate::vehicle_frame_backend::VehicleFrameMemory;
-use crate::vehicle_init::{
-    VehicleComponentTailScratch, VehicleInitBackend, VEHICLE_INIT_STACK_BYTES,
-};
+use crate::vehicle_layout::WheelRecordMut;
+use crate::vehicle_small_accessors::{WHEELF_COLLISION, WHEELF_DROPPED_OUT};
 
 /// Host safety cap passed to [`calm_vehicle`] so deterministic runs and large
 /// `time_ms` budgets finish rapidly and never hang.
 const CALM_VEHICLE_MAX_TICKS: u32 = 64;
-/// Scratch address for projected `VehicleComponentTailMemory` borrows.
-const CALM_SCRATCH_ADDRESS: u32 = 0x007f_c400;
 /// Substeps per `83 ms` settling tick for stiff-suspension numerical stability.
 const CALM_SUBSTEPS: u32 = 4;
 /// Standard gravity acceleration (m/s^2).
 const GRAVITY_MPS2: f32 = 9.81;
 /// Maximum number of wheel probes read from `C_Vehicle::wheels`.
 const MAX_WHEEL_PROBES: usize = 16;
-
-// Vehicle-relative offsets (relative to `vehicle = car + 0x70`).
-const VEH_OFF_VEHICLE_FLAGS: u32 = 0x1a4;
-const VEH_OFF_MODEL_POS: u32 = 0x320;
-const VEH_OFF_VELOCITY_DIR: u32 = 0x358;
-const VEH_OFF_WORLD_POS: u32 = 0x398;
-const VEH_OFF_CENTER_OF_MASS: u32 = 0x3f8;
-const VEH_OFF_ANGULAR_VELOCITY: u32 = 0x420;
-const VEH_OFF_NUM_WHEELS: u32 = 0x4c4;
-const VEH_OFF_SPEED: u32 = 0x59c;
-const VEH_OFF_MASS: u32 = 0x5f4;
-const VEH_OFF_WHEELS_PTR: u32 = 0xc38;
-const VEH_OFF_MODEL_DIR: u32 = 0xc3c;
-const VEH_OFF_MODEL_RIGHT: u32 = 0xc48;
-const VEH_OFF_MODEL_UP: u32 = 0xc54;
-const VEH_OFF_WAKE_REQUEST: u32 = 0xc60;
-const VEH_OFF_MODEL_MATRIX: u32 = 0xce8;
-const VEH_OFF_INV_MODEL_MATRIX: u32 = 0xd28;
-const VEH_OFF_MODEL_ROT_MATRIX: u32 = 0xd68;
-const VEH_OFF_INV_MODEL_ROT_MATRIX: u32 = 0xda8;
-const VEH_OFF_VELOCITY: u32 = 0x1f90;
-
-// `S_wheel` field offsets in `CarActorServices::memory`.
-const WHEEL_OFF_CAM_OFFSET: u32 = 0x0c;
-const WHEEL_OFF_POS: u32 = 0x10;
-const WHEEL_OFF_CONTACT_POS: u32 = 0x28;
-const WHEEL_OFF_GROUND_NORMAL: u32 = 0x40;
-const WHEEL_OFF_SPRING_STIFFNESS: u32 = 0x88;
-const WHEEL_OFF_SPRING_LENGTH: u32 = 0x8c;
-const WHEEL_OFF_SPRING_FORCE: u32 = 0x90;
-const WHEEL_OFF_COMPRESSION: u32 = 0x94;
-const WHEEL_OFF_DAMPING_EXTEND: u32 = 0x98;
-const WHEEL_OFF_DAMPING_COMPRESS: u32 = 0x9c;
-const WHEEL_OFF_RADIUS: u32 = 0x10c;
-const WHEEL_OFF_FLAGS: u32 = 0x120;
-
-const WHEELF_COLLISION: u32 = 0x8;
-const WHEELF_DROPPED_OUT: u32 = 0x4000_0000;
 
 #[derive(Clone, Copy, Debug)]
 struct CalmWheelProbe {
@@ -165,137 +124,66 @@ fn rotate_vec_axis_angle(v: [f32; 3], axis: [f32; 3], angle: f32) -> [f32; 3] {
     ]
 }
 
-fn read_vehicle_word(car: &CarActorState, offset: u32) -> Option<u32> {
-    let bytes = car.known_vehicle_range(offset as usize, 4)?;
-    Some(u32::from_le_bytes(bytes.try_into().unwrap()))
-}
-
-fn read_vehicle_f32(car: &CarActorState, offset: u32) -> Option<f32> {
-    read_vehicle_word(car, offset).map(f32::from_bits)
-}
-
-fn read_vehicle_vec3(car: &CarActorState, offset: u32) -> Option<[f32; 3]> {
-    let bytes = car.known_vehicle_range(offset as usize, 12)?;
-    Some([
-        f32::from_le_bytes(bytes[0..4].try_into().unwrap()),
-        f32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-        f32::from_le_bytes(bytes[8..12].try_into().unwrap()),
-    ])
-}
-
-fn write_vehicle_words(car: &mut CarActorState, offset: u32, words: &[u32]) {
-    let Some(vehicle) = car.vehicle_state_mut() else {
-        return;
-    };
-    let mut scratch = VehicleComponentTailScratch {
-        address: CALM_SCRATCH_ADDRESS,
-        bytes: [0; VEHICLE_INIT_STACK_BYTES],
-    };
-    let Some(mut memory) = vehicle.car_live_memory(&mut scratch) else {
-        return;
-    };
-    let base = memory.vehicle_address().wrapping_add(offset);
-    for (index, &word) in words.iter().enumerate() {
-        let _ = memory.write_word(base.wrapping_add((index as u32).wrapping_mul(4)), word);
-    }
-}
-
-fn write_vehicle_byte(car: &mut CarActorState, offset: u32, value: u8) {
-    let Some(vehicle) = car.vehicle_state_mut() else {
-        return;
-    };
-    let mut scratch = VehicleComponentTailScratch {
-        address: CALM_SCRATCH_ADDRESS,
-        bytes: [0; VEHICLE_INIT_STACK_BYTES],
-    };
-    let Some(mut memory) = vehicle.car_live_memory(&mut scratch) else {
-        return;
-    };
-    let address = memory.vehicle_address().wrapping_add(offset);
-    let _ = memory.write_byte(address, value);
-}
-
-fn write_vehicle_vec3(car: &mut CarActorState, offset: u32, v: [f32; 3]) {
-    let words = v.map(f32::to_bits);
-    write_vehicle_words(car, offset, &words);
-}
-
-fn write_vehicle_matrix(car: &mut CarActorState, offset: u32, m: &SMatrix) {
-    let words = m.elements.map(f32::to_bits);
-    write_vehicle_words(car, offset, &words);
-}
-
-fn read_memory_f32(memory: &mut VehicleFrameMemory, addr: u32) -> Option<f32> {
-    VehicleInitBackend::read_word(memory, addr)
-        .ok()
-        .map(f32::from_bits)
-}
-
-fn read_memory_vec3(memory: &mut VehicleFrameMemory, addr: u32) -> Option<[f32; 3]> {
-    Some([
-        read_memory_f32(memory, addr)?,
-        read_memory_f32(memory, addr.wrapping_add(4))?,
-        read_memory_f32(memory, addr.wrapping_add(8))?,
-    ])
-}
-
-fn collect_wheel_probes(
-    car: &CarActorState,
-    memory: &mut VehicleFrameMemory,
-) -> Vec<CalmWheelProbe> {
+fn collect_wheel_probes(car: &CarActorState, memory: &VehicleFrameMemory) -> Vec<CalmWheelProbe> {
     let mut probes = Vec::new();
-    let num_wheels = read_vehicle_word(car, VEH_OFF_NUM_WHEELS)
+    let view = car.vehicle_view();
+    let num_wheels = view
+        .wheel_count()
         .map_or(0, |w| (w as i32).clamp(0, MAX_WHEEL_PROBES as i32) as usize);
-    let wheels_ptr = read_vehicle_word(car, VEH_OFF_WHEELS_PTR).unwrap_or(0);
+    let wheels_ptr = view.wheel_order_ptr().unwrap_or(0);
 
     if num_wheels > 0 && wheels_ptr != 0 {
         for index in 0..num_wheels {
-            let Ok(wheel_addr) =
-                VehicleInitBackend::read_word(memory, wheels_ptr.wrapping_add((index as u32) * 4))
-            else {
+            let Ok(wheel) = view.wheel(memory, index as u32) else {
                 break;
             };
-            if wheel_addr == 0 {
+            if wheel.addr() == 0 {
                 continue;
             }
-            let Ok(flags) =
-                VehicleInitBackend::read_word(memory, wheel_addr.wrapping_add(WHEEL_OFF_FLAGS))
-            else {
+            let Ok(flags) = wheel.flags() else {
                 continue;
             };
             if flags & WHEELF_DROPPED_OUT != 0 {
                 continue;
             }
-            let Some(pos) = read_memory_vec3(memory, wheel_addr.wrapping_add(WHEEL_OFF_POS)) else {
+            let Ok(pos) = wheel.local_pos() else {
                 continue;
             };
             if !pos.iter().all(|v| v.is_finite()) {
                 continue;
             }
-            let cam_offset = read_memory_f32(memory, wheel_addr.wrapping_add(WHEEL_OFF_CAM_OFFSET))
+            let cam_offset = wheel
+                .cam_offset()
+                .ok()
                 .filter(|v| v.is_finite())
                 .unwrap_or(0.0);
-            let radius = read_memory_f32(memory, wheel_addr.wrapping_add(WHEEL_OFF_RADIUS))
+            let radius = wheel
+                .radius()
+                .ok()
                 .filter(|v| v.is_finite() && *v > 0.01)
                 .unwrap_or(0.35);
-            let spring_length =
-                read_memory_f32(memory, wheel_addr.wrapping_add(WHEEL_OFF_SPRING_LENGTH))
-                    .filter(|v| v.is_finite() && *v > 0.01)
-                    .unwrap_or(0.25);
-            let spring_stiffness =
-                read_memory_f32(memory, wheel_addr.wrapping_add(WHEEL_OFF_SPRING_STIFFNESS))
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .unwrap_or(0.0);
-            let damping_extend =
-                read_memory_f32(memory, wheel_addr.wrapping_add(WHEEL_OFF_DAMPING_EXTEND))
-                    .filter(|v| v.is_finite() && *v >= 0.0)
-                    .unwrap_or(0.0);
-            let damping_compress =
-                read_memory_f32(memory, wheel_addr.wrapping_add(WHEEL_OFF_DAMPING_COMPRESS))
-                    .filter(|v| v.is_finite() && *v >= 0.0)
-                    .unwrap_or(0.0);
+            let spring_length = wheel
+                .spring_length()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.01)
+                .unwrap_or(0.25);
+            let spring_stiffness = wheel
+                .spring_stiffness()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0);
+            let damping_extend = wheel
+                .damping_extend()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(0.0);
+            let damping_compress = wheel
+                .damping_compress()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(0.0);
             probes.push(CalmWheelProbe {
-                memory_addr: Some(wheel_addr),
+                memory_addr: Some(wheel.addr()),
                 cam_offset,
                 pos,
                 radius,
@@ -441,46 +329,18 @@ impl SessionVehicleCalmBackend<'_> {
             let Some(addr) = wheel.memory_addr else {
                 continue;
             };
-            let _ = VehicleInitBackend::write_word(
-                self.services_memory,
-                addr.wrapping_add(WHEEL_OFF_COMPRESSION),
-                wheel.compression.to_bits(),
-            );
-            let _ = VehicleInitBackend::write_word(
-                self.services_memory,
-                addr.wrapping_add(WHEEL_OFF_SPRING_FORCE),
-                wheel.spring_force.to_bits(),
-            );
-            for (axis, value) in wheel.contact_pos.iter().enumerate() {
-                let _ = VehicleInitBackend::write_word(
-                    self.services_memory,
-                    addr.wrapping_add(WHEEL_OFF_CONTACT_POS)
-                        .wrapping_add((axis as u32) * 4),
-                    value.to_bits(),
-                );
-            }
-            for (axis, value) in wheel.ground_normal.iter().enumerate() {
-                let _ = VehicleInitBackend::write_word(
-                    self.services_memory,
-                    addr.wrapping_add(WHEEL_OFF_GROUND_NORMAL)
-                        .wrapping_add((axis as u32) * 4),
-                    value.to_bits(),
-                );
-            }
-            if let Ok(flags) = VehicleInitBackend::read_word(
-                self.services_memory,
-                addr.wrapping_add(WHEEL_OFF_FLAGS),
-            ) {
+            let mut record = WheelRecordMut::new(addr, self.services_memory);
+            let _ = record.set_compression(wheel.compression);
+            let _ = record.set_spring_force(wheel.spring_force);
+            let _ = record.set_contact_pos(wheel.contact_pos);
+            let _ = record.set_ground_normal(wheel.ground_normal);
+            if let Ok(flags) = record.flags() {
                 let updated = if wheel.grounded {
                     flags | WHEELF_COLLISION
                 } else {
                     flags & !WHEELF_COLLISION
                 };
-                let _ = VehicleInitBackend::write_word(
-                    self.services_memory,
-                    addr.wrapping_add(WHEEL_OFF_FLAGS),
-                    updated,
-                );
+                let _ = record.set_flags(updated);
             }
         }
     }
@@ -522,11 +382,11 @@ impl VehicleCalmBackend for SessionVehicleCalmBackend<'_> {
 
     fn set_vehicle_flags(&mut self, flags: u32) {
         self.vehicle_flags = flags;
-        write_vehicle_words(self.car, VEH_OFF_VEHICLE_FLAGS, &[flags]);
+        let _ = self.car.vehicle_mut().set_vehicle_flags(flags);
     }
 
     fn set_wake_request(&mut self, on: bool) {
-        write_vehicle_byte(self.car, VEH_OFF_WAKE_REQUEST, u8::from(on));
+        let _ = self.car.vehicle_mut().set_wake_request(on);
     }
 
     fn velocity(&self) -> [f32; 3] {
@@ -535,12 +395,15 @@ impl VehicleCalmBackend for SessionVehicleCalmBackend<'_> {
 
     fn set_velocity_raw(&mut self, velocity: [f32; 3]) {
         self.velocity = velocity;
-        write_vehicle_vec3(self.car, VEH_OFF_VELOCITY, velocity);
+        let _ = self.car.vehicle_mut().set_velocity(velocity);
     }
 
     fn set_angular_velocity(&mut self, angular_velocity: [f32; 3]) {
         self.angular_velocity = angular_velocity;
-        write_vehicle_vec3(self.car, VEH_OFF_ANGULAR_VELOCITY, angular_velocity);
+        let _ = self
+            .car
+            .vehicle_mut()
+            .set_angular_velocity(angular_velocity);
     }
 
     fn set_velocity_with_speed(&mut self, velocity: [f32; 3]) {
@@ -548,15 +411,18 @@ impl VehicleCalmBackend for SessionVehicleCalmBackend<'_> {
         let speed = vec_len(velocity);
         self.speed = speed;
         let dir = vec_normalize(velocity, [0.0; 3]);
-        write_vehicle_vec3(self.car, VEH_OFF_VELOCITY, velocity);
-        write_vehicle_vec3(self.car, VEH_OFF_VELOCITY_DIR, dir);
-        write_vehicle_words(self.car, VEH_OFF_SPEED, &[speed.to_bits()]);
+        {
+            let mut vehicle = self.car.vehicle_mut();
+            let _ = vehicle.set_velocity(velocity);
+            let _ = vehicle.set_velocity_dir(dir);
+            let _ = vehicle.set_speed(speed);
+        }
         self.car.set_script_speed_mps(speed);
     }
 
     fn set_speed(&mut self, speed: f32) {
         self.speed = speed;
-        write_vehicle_words(self.car, VEH_OFF_SPEED, &[speed.to_bits()]);
+        let _ = self.car.vehicle_mut().set_speed(speed);
         self.car.set_script_speed_mps(speed);
     }
 
@@ -722,9 +588,12 @@ impl VehicleCalmBackend for SessionVehicleCalmBackend<'_> {
         }
 
         self.speed = vec_len(self.velocity);
-        write_vehicle_vec3(self.car, VEH_OFF_VELOCITY, self.velocity);
-        write_vehicle_vec3(self.car, VEH_OFF_ANGULAR_VELOCITY, self.angular_velocity);
-        write_vehicle_words(self.car, VEH_OFF_SPEED, &[self.speed.to_bits()]);
+        {
+            let mut vehicle = self.car.vehicle_mut();
+            let _ = vehicle.set_velocity(self.velocity);
+            let _ = vehicle.set_angular_velocity(self.angular_velocity);
+            let _ = vehicle.set_speed(self.speed);
+        }
         self.car.set_script_speed_mps(self.speed);
         self.sync_wheels_to_memory();
         self.sync_frame_to_arena()?;
@@ -780,33 +649,16 @@ impl VehicleCalmBackend for SessionVehicleCalmBackend<'_> {
         inv_rot.elements[13] = 0.0;
         inv_rot.elements[14] = 0.0;
 
-        write_vehicle_matrix(self.car, VEH_OFF_MODEL_MATRIX, &matrix);
-        write_vehicle_matrix(self.car, VEH_OFF_INV_MODEL_MATRIX, &inv);
-        write_vehicle_matrix(self.car, VEH_OFF_MODEL_ROT_MATRIX, &rot);
-        write_vehicle_matrix(self.car, VEH_OFF_INV_MODEL_ROT_MATRIX, &inv_rot);
-        write_vehicle_vec3(
-            self.car,
-            VEH_OFF_MODEL_RIGHT,
-            [matrix.elements[0], matrix.elements[1], matrix.elements[2]],
-        );
-        write_vehicle_vec3(
-            self.car,
-            VEH_OFF_MODEL_UP,
-            [matrix.elements[4], matrix.elements[5], matrix.elements[6]],
-        );
-        write_vehicle_vec3(
-            self.car,
-            VEH_OFF_MODEL_DIR,
-            [matrix.elements[8], matrix.elements[9], matrix.elements[10]],
-        );
-        write_vehicle_vec3(self.car, VEH_OFF_MODEL_POS, world_pos);
         let world_com =
             if self.center_of_mass.iter().all(|v| v.is_finite()) && matrix.is_verified_input() {
                 matrix.transform_point(self.center_of_mass)
             } else {
                 world_pos
             };
-        write_vehicle_vec3(self.car, VEH_OFF_WORLD_POS, world_com);
+        let _ = self
+            .car
+            .vehicle_mut()
+            .set_pose_matrices(&matrix, &inv, &rot, &inv_rot, world_pos, world_com);
         Ok(())
     }
 
@@ -917,23 +769,26 @@ impl MissionLoadSession {
         let services_memory = services.memory_mut();
         let wheels = collect_wheel_probes(car, services_memory);
 
-        let mass = read_vehicle_f32(car, VEH_OFF_MASS)
+        let view = car.vehicle_view();
+        let mass = view
+            .mass()
             .filter(|v| v.is_finite() && *v > 50.0)
             .unwrap_or(1200.0);
-        let center_of_mass = read_vehicle_vec3(car, VEH_OFF_CENTER_OF_MASS)
+        let center_of_mass = view
+            .center_of_mass()
             .filter(|v| v.iter().all(|lane| lane.is_finite()))
             .unwrap_or([0.0; 3]);
         let detail_flags = car.detail_flags().unwrap_or(0xdfff);
-        let vehicle_flags = read_vehicle_word(car, VEH_OFF_VEHICLE_FLAGS).unwrap_or(0);
-        let velocity = read_vehicle_vec3(car, VEH_OFF_VELOCITY)
+        let vehicle_flags = view.vehicle_flags().unwrap_or(0);
+        let velocity = view
+            .velocity()
             .filter(|v| v.iter().all(|lane| lane.is_finite()))
             .unwrap_or([0.0; 3]);
-        let angular_velocity = read_vehicle_vec3(car, VEH_OFF_ANGULAR_VELOCITY)
+        let angular_velocity = view
+            .angular_velocity()
             .filter(|v| v.iter().all(|lane| lane.is_finite()))
             .unwrap_or([0.0; 3]);
-        let speed = read_vehicle_f32(car, VEH_OFF_SPEED)
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0);
+        let speed = view.speed().filter(|v| v.is_finite()).unwrap_or(0.0);
 
         let mut backend = SessionVehicleCalmBackend {
             car,

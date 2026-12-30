@@ -232,6 +232,15 @@ impl DeviceAudioOutput {
     }
 }
 
+impl Drop for DeviceAudioOutput {
+    fn drop(&mut self) {
+        if self.started {
+            let _ = self.stream.pause();
+            self.started = false;
+        }
+    }
+}
+
 fn build<T: Sample + SizedSample + FromSample<f32>>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,

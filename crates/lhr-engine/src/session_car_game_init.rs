@@ -49,32 +49,6 @@ const CAR_SHADOW_LIST_TYPE: i32 = 1;
 /// `models\alfaS.i3d`, when the full 43-entry `INIT_SHADOW_MODELS` table is loaded).
 const CAR_SHADOW_DEFAULT_TEMPLATE: i32 = 4;
 
-// Vehicle-relative offsets (relative to `vehicle = car + 0x70`).
-const VEH_OFF_VEHICLE_FLAGS: u32 = 0x1a4;
-const VEH_OFF_MODEL_POS: u32 = 0x320;
-const VEH_OFF_VELOCITY_DIR: u32 = 0x358;
-const VEH_OFF_BOX_MIN: u32 = 0x364;
-const VEH_OFF_BOX_MAX: u32 = 0x370;
-const VEH_OFF_WORLD_POS: u32 = 0x398;
-const VEH_OFF_CENTER_OF_MASS: u32 = 0x3f8;
-const VEH_OFF_ANGULAR_VELOCITY: u32 = 0x420;
-const VEH_OFF_SPEED: u32 = 0x59c;
-const VEH_OFF_MODEL_DIR: u32 = 0xc3c;
-const VEH_OFF_MODEL_RIGHT: u32 = 0xc48;
-const VEH_OFF_MODEL_UP: u32 = 0xc54;
-const VEH_OFF_WAKE_REQUEST: u32 = 0xc60;
-const VEH_OFF_MODEL_MATRIX: u32 = 0xce8;
-const VEH_OFF_INV_MODEL_MATRIX: u32 = 0xd28;
-const VEH_OFF_MODEL_ROT_MATRIX: u32 = 0xd68;
-const VEH_OFF_INV_MODEL_ROT_MATRIX: u32 = 0xda8;
-const VEH_OFF_VELOCITY: u32 = 0x1f90;
-// Car-tail offsets relative to `vehicle = car + 0x70`.
-const VEH_OFF_CAR_ACTUAL_LEVEL: u32 = 0x213c; // car + 0x21ac
-const VEH_OFF_CAR_V_LEVELS_BEGIN: u32 = 0x2144; // car + 0x21b4
-const VEH_OFF_CAR_V_LEVELS_END: u32 = 0x2148; // car + 0x21b8
-const VEH_OFF_CAR_SEAT_OBJECTS: u32 = 0x2150; // car + 0x21c0
-const VEH_OFF_CAR_ENTER_PROTECT: u32 = 0x2154; // car + 0x21c4
-
 /// Diagnostic report returned by [`MissionLoadSession::car_game_init_in_session`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct CarGameInitSessionReport {
@@ -242,62 +216,6 @@ fn car_bounds_sphere_radius(min: [f32; 3], max: [f32; 3]) -> f32 {
     add(max_radius, f32::from_bits(0x3dcc_cccd)) // + 0.1f
 }
 
-fn read_vehicle_word(car: &CarActorState, offset: u32) -> Option<u32> {
-    let bytes = car.known_vehicle_range(offset as usize, 4)?;
-    Some(u32::from_le_bytes(bytes.try_into().ok()?))
-}
-
-fn read_vehicle_vec3(car: &CarActorState, offset: u32) -> Option<[f32; 3]> {
-    let bytes = car.known_vehicle_range(offset as usize, 12)?;
-    Some([
-        f32::from_le_bytes(bytes[0..4].try_into().ok()?),
-        f32::from_le_bytes(bytes[4..8].try_into().ok()?),
-        f32::from_le_bytes(bytes[8..12].try_into().ok()?),
-    ])
-}
-
-fn write_vehicle_words(car: &mut CarActorState, offset: u32, words: &[u32]) {
-    let Some(vehicle) = car.vehicle_state_mut() else {
-        return;
-    };
-    let mut scratch = VehicleComponentTailScratch {
-        address: CAR_GAME_INIT_SCRATCH,
-        bytes: [0; VEHICLE_INIT_STACK_BYTES],
-    };
-    let Some(mut memory) = vehicle.car_live_memory(&mut scratch) else {
-        return;
-    };
-    let base = memory.vehicle_address().wrapping_add(offset);
-    for (index, &word) in words.iter().enumerate() {
-        let _ = memory.write_word(base.wrapping_add((index as u32).wrapping_mul(4)), word);
-    }
-}
-
-fn write_vehicle_byte(car: &mut CarActorState, offset: u32, value: u8) {
-    let Some(vehicle) = car.vehicle_state_mut() else {
-        return;
-    };
-    let mut scratch = VehicleComponentTailScratch {
-        address: CAR_GAME_INIT_SCRATCH,
-        bytes: [0; VEHICLE_INIT_STACK_BYTES],
-    };
-    let Some(mut memory) = vehicle.car_live_memory(&mut scratch) else {
-        return;
-    };
-    let address = memory.vehicle_address().wrapping_add(offset);
-    let _ = memory.write_byte(address, value);
-}
-
-fn write_vehicle_vec3(car: &mut CarActorState, offset: u32, value: [f32; 3]) {
-    let words = value.map(f32::to_bits);
-    write_vehicle_words(car, offset, &words);
-}
-
-fn write_vehicle_matrix(car: &mut CarActorState, offset: u32, matrix: &SMatrix) {
-    let words = matrix.elements.map(f32::to_bits);
-    write_vehicle_words(car, offset, &words);
-}
-
 fn car_local_bbox(car: &CarActorState) -> ([f32; 3], [f32; 3]) {
     if let (Some(size), Some(pivot)) = (car.vehicle_size(false), car.pivot_pos(false)) {
         let nonzero = size.iter().any(|&v| v != 0.0 && v.is_finite());
@@ -311,10 +229,8 @@ fn car_local_bbox(car: &CarActorState) -> ([f32; 3], [f32; 3]) {
             return (min, max);
         }
     }
-    if let (Some(min), Some(max)) = (
-        read_vehicle_vec3(car, VEH_OFF_BOX_MIN),
-        read_vehicle_vec3(car, VEH_OFF_BOX_MAX),
-    ) {
+    let view = car.vehicle_view();
+    if let (Some(min), Some(max)) = (view.box_min(), view.box_max()) {
         if min.iter().all(|v| v.is_finite()) && max.iter().all(|v| v.is_finite()) {
             return (min, max);
         }
@@ -515,7 +431,7 @@ impl MissionLoadSession {
         }
         if let Some(loader) = self.loader.as_mut() {
             if let Ok(car) = loader.content.actors.world.car_mut(actor) {
-                write_vehicle_words(car, VEH_OFF_CAR_SEAT_OBJECTS, &[0]);
+                let _ = car.vehicle_mut().set_car_seat_objects_mask(0);
             }
         }
         Ok(())
@@ -594,7 +510,9 @@ impl MissionLoadSession {
     /// The constructor uses -1 until a level table has been applied.
     pub fn car_driving_level(&self, actor: ActorReferenceId) -> Option<u32> {
         let car = self.loader.as_ref()?.content.actors.world.car(actor).ok()?;
-        read_vehicle_word(car, VEH_OFF_CAR_ACTUAL_LEVEL).filter(|level| *level != u32::MAX)
+        car.vehicle_view()
+            .car_actual_level()
+            .filter(|level| *level != u32::MAX)
     }
 
     /// Select a loaded driving setup. Out-of-range levels leave the car alone.
@@ -716,8 +634,11 @@ impl MissionLoadSession {
             car.session_handles_mut().deactivated = false;
             car.session_handles_mut().pool_entry_protection = false;
             car.session_handles_mut().calm_report = None;
-            write_vehicle_words(car, VEH_OFF_CAR_ACTUAL_LEVEL, &[u32::MAX]);
-            write_vehicle_words(car, VEH_OFF_CAR_ENTER_PROTECT, &[u32::MAX]);
+            {
+                let mut vehicle = car.vehicle_mut();
+                let _ = vehicle.set_car_actual_level(u32::MAX);
+                let _ = vehicle.set_car_enter_protect(u32::MAX);
+            }
             car.set_enter_protect_flag(false)?;
             car.model_name().unwrap_or_default().to_vec()
         };
@@ -815,52 +736,27 @@ impl MissionLoadSession {
             inv_rot.elements[13] = 0.0;
             inv_rot.elements[14] = 0.0;
 
-            write_vehicle_matrix(car, VEH_OFF_MODEL_MATRIX, &model_matrix);
-            write_vehicle_matrix(car, VEH_OFF_INV_MODEL_MATRIX, &inv_model_matrix);
-            write_vehicle_matrix(car, VEH_OFF_MODEL_ROT_MATRIX, &rot);
-            write_vehicle_matrix(car, VEH_OFF_INV_MODEL_ROT_MATRIX, &inv_rot);
-            write_vehicle_vec3(
-                car,
-                VEH_OFF_MODEL_RIGHT,
-                [
-                    model_matrix.elements[0],
-                    model_matrix.elements[1],
-                    model_matrix.elements[2],
-                ],
-            );
-            write_vehicle_vec3(
-                car,
-                VEH_OFF_MODEL_UP,
-                [
-                    model_matrix.elements[4],
-                    model_matrix.elements[5],
-                    model_matrix.elements[6],
-                ],
-            );
-            write_vehicle_vec3(
-                car,
-                VEH_OFF_MODEL_DIR,
-                [
-                    model_matrix.elements[8],
-                    model_matrix.elements[9],
-                    model_matrix.elements[10],
-                ],
-            );
-            write_vehicle_vec3(car, VEH_OFF_MODEL_POS, world_pos);
-            let com = read_vehicle_vec3(car, VEH_OFF_CENTER_OF_MASS).unwrap_or([0.0; 3]);
+            let com = car.vehicle_view().center_of_mass().unwrap_or([0.0; 3]);
             let world_com = if com.iter().all(|v| v.is_finite()) && model_matrix.is_verified_input()
             {
                 model_matrix.transform_point(com)
             } else {
                 world_pos
             };
-            write_vehicle_vec3(car, VEH_OFF_WORLD_POS, world_com);
-            write_vehicle_words(car, VEH_OFF_VEHICLE_FLAGS, &[VEHF_AWAKE]);
-            write_vehicle_byte(car, VEH_OFF_WAKE_REQUEST, 0);
-            write_vehicle_vec3(car, VEH_OFF_VELOCITY, [0.0; 3]);
-            write_vehicle_vec3(car, VEH_OFF_VELOCITY_DIR, [0.0; 3]);
-            write_vehicle_vec3(car, VEH_OFF_ANGULAR_VELOCITY, [0.0; 3]);
-            write_vehicle_words(car, VEH_OFF_SPEED, &[0.0_f32.to_bits()]);
+            {
+                let mut vehicle = car.vehicle_mut();
+                let _ = vehicle.set_pose_matrices(
+                    &model_matrix,
+                    &inv_model_matrix,
+                    &rot,
+                    &inv_rot,
+                    world_pos,
+                    world_com,
+                );
+                let _ = vehicle.set_vehicle_flags(VEHF_AWAKE);
+                let _ = vehicle.set_wake_request(false);
+                let _ = vehicle.set_kinematics([0.0; 3], [0.0; 3], [0.0; 3], 0.0);
+            }
             car.set_script_speed_mps(0.0);
             let _ = car.set_gear(1);
             car.reset_light_controls(self.game_inline.night_mission())?;
@@ -956,7 +852,7 @@ impl MissionLoadSession {
                 .car_mut(actor)
                 .map_err(|error| format!("C_car::GameInit: {error:?}"))?;
             car.session_handles_mut().using_objects = seat_ids;
-            write_vehicle_words(car, VEH_OFF_CAR_SEAT_OBJECTS, &[seat_mask]);
+            let _ = car.vehicle_mut().set_car_seat_objects_mask(seat_mask);
         }
 
         // 5. Register car frame for shadow (`add_frame_for_shadow_live`) and lightness
@@ -1263,8 +1159,8 @@ impl MissionLoadSession {
                 .world
                 .car_mut(actor)
                 .map_err(|error| format!("C_car::GameDone: {error:?}"))?;
-            if let Some(begin) = read_vehicle_word(car, VEH_OFF_CAR_V_LEVELS_BEGIN) {
-                write_vehicle_words(car, VEH_OFF_CAR_V_LEVELS_END, &[begin]);
+            if let Some(begin) = car.vehicle_view().car_v_levels_begin() {
+                let _ = car.vehicle_mut().set_car_v_levels_end(begin);
             }
             let handles = car.session_handles_mut();
             handles.driver.destroy();
@@ -1377,9 +1273,12 @@ impl MissionLoadSession {
         let pool_protected =
             car.traffic_car() == Some(true) && car.enter_protect_flag() == Some(true);
         car.session_handles_mut().pool_entry_protection = pool_protected;
-        write_vehicle_vec3(car, VEH_OFF_VELOCITY, [0.0; 3]);
-        write_vehicle_vec3(car, VEH_OFF_ANGULAR_VELOCITY, [0.0; 3]);
-        write_vehicle_words(car, VEH_OFF_SPEED, &[0.0_f32.to_bits()]);
+        {
+            let mut vehicle = car.vehicle_mut();
+            let _ = vehicle.set_velocity([0.0; 3]);
+            let _ = vehicle.set_angular_velocity([0.0; 3]);
+            let _ = vehicle.set_speed(0.0);
+        }
         car.set_script_speed_mps(0.0);
         Ok(())
     }

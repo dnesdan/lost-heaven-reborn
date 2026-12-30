@@ -6,8 +6,8 @@
 //!   `intermezzo4`, `fmv intermezzo05`) + ending (`fmv konec`)
 //! - `TUTORIAL` and `EXTREME`
 //!
-//! Gracefully skips when `F:\LH-Fresh-Start\game-data\hra` / `LHR_GAME_DATA` /
-//! `LHR_GAME_ROOT` is unavailable.
+//! Gracefully skips when `LHR_GAME_ROOT` / `LHR_GAME_DATA` / `LHR_MAFIA_ROOT`
+//! is unset or unavailable.
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
@@ -59,13 +59,8 @@ fn retail_game_data_root() -> Option<PathBuf> {
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var_os("LHR_GAME_ROOT").filter(|v| !v.is_empty()))
         .or_else(|| std::env::var_os("LHR_MAFIA_ROOT").filter(|v| !v.is_empty()))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"F:\LH-Fresh-Start\game-data\hra"));
-    if candidate.is_dir() {
-        Some(candidate)
-    } else {
-        None
-    }
+        .map(PathBuf::from)?;
+    candidate.is_dir().then_some(candidate)
 }
 
 struct HeadlessScreen;

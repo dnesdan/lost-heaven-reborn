@@ -22,6 +22,15 @@ pub enum DebugView {
     Uv,
 }
 
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FogMode {
+    #[default]
+    Linear = 0,
+    Exp = 1,
+    Exp2 = 2,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LabEnvironment {
     pub enabled: bool,
@@ -37,6 +46,8 @@ pub struct LabEnvironment {
     pub fog_end: f32,
     pub fog_color: [f32; 3],
     pub fog_enabled: bool,
+    pub fog_mode: FogMode,
+    pub fog_density: f32,
     pub weather: Weather,
     pub precipitation: f32,
     pub wind: f32,
@@ -65,6 +76,8 @@ impl Default for LabEnvironment {
             fog_end: 150.,
             fog_color: [0.55, 0.62, 0.7],
             fog_enabled: false,
+            fog_mode: FogMode::Linear,
+            fog_density: 0.01,
             weather: Weather::Clear,
             precipitation: 0.5,
             wind: 0.15,
@@ -100,6 +113,7 @@ impl LabEnvironment {
             || !within(self.fog_start, 0., 100_000.)
             || !within(self.fog_end, 0., 100_000.)
             || self.fog_end <= self.fog_start
+            || !within(self.fog_density, 0., 10.)
             || !within(self.precipitation, 0., 1.)
             || !within(self.wind, -2., 2.)
             || !within(self.layered_fog_bottom_y, -100_000., 100_000.)
@@ -126,13 +140,20 @@ pub(super) struct LabUniform {
     fog_color_start: [f32; 4],
     fog: [f32; 4],
     viewport_wind: [f32; 4],
+    /// `[enabled, is_water, ripple_strength, clip_active]`
     pub(super) planar_reflection: [f32; 4],
     layered_fog_color_density: [f32; 4],
     layered_fog_heights_enabled: [f32; 4],
     pub(super) sun_view_proj: [[f32; 4]; 4],
     pub(super) shadow_params: [f32; 4],
     water_uv_scroll: [f32; 4],
+    /// Oriented reflection plane equation `[nx, ny, nz, d]` (`n·p + d >= 0` on camera side).
+    pub(super) planar_plane: [f32; 4],
+    /// `[fog_mode (0=Linear, 1=Exp, 2=Exp2), fog_density, 0, 0]`
+    fog_mode_density: [f32; 4],
 }
+
+const _: () = assert!(std::mem::size_of::<LabUniform>() == 352);
 
 impl Renderer {
     /// Opt-in presentation only; does not mutate the original Scene or lights.
@@ -190,6 +211,13 @@ impl Renderer {
         let azimuth = e.sun_azimuth_degrees.to_radians();
         let elevation = e.sun_elevation_degrees.to_radians();
         let pr = self.planar_reflection;
+        let (plane_n_raw, plane_d_raw) = pr.resolved_plane();
+        let real_eye = Vec3::from_array(self.lab_eye);
+        let (plane_n, plane_d) = if plane_n_raw.dot(real_eye) + plane_d_raw < -1e-6 {
+            (-plane_n_raw, -plane_d_raw)
+        } else {
+            (plane_n_raw, plane_d_raw)
+        };
         LabUniform {
             model: if transform {
                 self.lab_model_transform
@@ -240,7 +268,7 @@ impl Renderer {
             ],
             planar_reflection: [
                 u8::from(active && planar_reflection_active && pr.enabled) as f32,
-                pr.plane_y,
+                u8::from(pr.is_water) as f32,
                 pr.ripple_strength,
                 0.,
             ],
@@ -264,6 +292,17 @@ impl Renderer {
                 u8::from(active && (e.water_uv_scroll[0] != 0.0 || e.water_uv_scroll[1] != 0.0))
                     as f32,
                 u8::from(active && e.dynamic_mesh_lighting) as f32,
+            ],
+            planar_plane: [plane_n.x, plane_n.y, plane_n.z, plane_d],
+            fog_mode_density: [
+                match e.fog_mode {
+                    FogMode::Linear => 0.,
+                    FogMode::Exp => 1.,
+                    FogMode::Exp2 => 2.,
+                },
+                e.fog_density,
+                0.,
+                0.,
             ],
         }
     }
@@ -384,6 +423,24 @@ mod tests {
             wind: -2.,
             ambient: 2.,
             sun_intensity: 4.,
+            ..defaults
+        }
+        .validate()
+        .is_ok());
+        assert_eq!(defaults.fog_mode, FogMode::Linear);
+        assert_eq!(defaults.fog_density, 0.01);
+        assert_eq!(std::mem::size_of::<LabUniform>(), 352);
+        for bad_density in [f32::NAN, f32::INFINITY, -0.01, 10.1] {
+            assert!(LabEnvironment {
+                fog_density: bad_density,
+                ..defaults
+            }
+            .validate()
+            .is_err());
+        }
+        assert!(LabEnvironment {
+            fog_mode: FogMode::Exp2,
+            fog_density: 10.0,
             ..defaults
         }
         .validate()
@@ -899,6 +956,254 @@ mod gpu_tests {
             close(
                 center(&renderer.readback(64, 64, &view).unwrap()),
                 [220, 220, 220, 255],
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan or Metal adapter; run with --ignored"]
+    fn fog_modes_linear_exp_exp2_curves_and_no_fog_flag_exempts_beyond_fog_end() {
+        let make_quad_at = |x_center: f32, z: f32, color: [u8; 4]| Mesh {
+            vertices: [
+                ([x_center - 4.0, -5.0, z], [0.0, 1.0]),
+                ([x_center + 4.0, -5.0, z], [1.0, 1.0]),
+                ([x_center + 4.0, 5.0, z], [1.0, 0.0]),
+                ([x_center - 4.0, 5.0, z], [0.0, 0.0]),
+            ]
+            .map(|(position, uv)| Vertex { position, uv })
+            .to_vec(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            texture: Some(Arc::new(Texture {
+                width: 1,
+                height: 1,
+                rgba: color.to_vec(),
+                repeat: [false; 2],
+            })),
+            material: RenderMaterial::Original(OriginalMaterial {
+                color: [1.0; 4],
+                alpha: AlphaMode::Opaque,
+                queue: MaterialQueue::Opaque,
+                has_texture: true,
+                color_key_reference: 0,
+                two_sided: true,
+                front_face: FrontFace::CounterClockwise,
+                sort_center: [x_center, 0.0, z],
+                visual_z_bias: false,
+            }),
+        };
+
+        let pixel = |rgba: &[u8], x: usize, y: usize| -> [u8; 4] {
+            rgba[(y * 64 + x) * 4..(y * 64 + x) * 4 + 4]
+                .try_into()
+                .unwrap()
+        };
+
+        for format in [
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        ] {
+            // Part A: dist = 10.0 (density * dist = 0.5 < 1 -> Exp foggier than Exp2, Linear = 0)
+            let scene_near = Scene {
+                meshes: vec![make_quad_at(0.0, -10.0, [255, 0, 0, 255])],
+            };
+            let cam_near = Camera {
+                eye: Vec3::ZERO,
+                target: Vec3::new(0.0, 0.0, -10.0),
+                up: Vec3::Y,
+                near: 0.1,
+                far: 200.0,
+                vertical_fov_radians: 45f32.to_radians(),
+            };
+            let mut r_near = renderer(&scene_near, format);
+            let base_env = LabEnvironment {
+                enabled: true,
+                fog_enabled: true,
+                fog_start: 15.0,
+                fog_end: 30.0,
+                fog_color: [0.0, 0.0, 1.0],
+                fog_density: 0.05,
+                ..Default::default()
+            };
+
+            r_near
+                .set_lab_environment(
+                    LabEnvironment {
+                        fog_mode: FogMode::Linear,
+                        ..base_env
+                    },
+                    cam_near.eye.to_array(),
+                    0.0,
+                )
+                .unwrap();
+            let lin_near = pixel(&r_near.readback(64, 64, &cam_near).unwrap(), 32, 32);
+
+            r_near
+                .set_lab_environment(
+                    LabEnvironment {
+                        fog_mode: FogMode::Exp,
+                        ..base_env
+                    },
+                    cam_near.eye.to_array(),
+                    0.0,
+                )
+                .unwrap();
+            let exp_near = pixel(&r_near.readback(64, 64, &cam_near).unwrap(), 32, 32);
+
+            r_near
+                .set_lab_environment(
+                    LabEnvironment {
+                        fog_mode: FogMode::Exp2,
+                        ..base_env
+                    },
+                    cam_near.eye.to_array(),
+                    0.0,
+                )
+                .unwrap();
+            let exp2_near = pixel(&r_near.readback(64, 64, &cam_near).unwrap(), 32, 32);
+
+            // At dist=10 < fog_start=15: Linear = 0% blue, Exp2 ~= 22% blue (~56), Exp ~= 39% blue (~100).
+            assert!(
+                lin_near[0] > 250 && lin_near[2] < 3,
+                "Linear fog before fog_start should be clear ({format:?}): {lin_near:?}"
+            );
+            assert!(
+                exp2_near[2] > 40 && exp_near[2] > exp2_near[2] + 30 && exp_near[2] < 120,
+                "Exp should exceed Exp2 when density*dist < 1 ({format:?}): exp={exp_near:?}, exp2={exp2_near:?}"
+            );
+
+            // Part B: dist = 40.0 (beyond fog_end = 30.0, density * dist = 2.0 > 1 -> Exp2 > Exp).
+            // Left quad has no_fog = false (fully fogged); right quad has no_fog = true (completely unfogged!).
+            let scene_far = Scene {
+                meshes: vec![
+                    make_quad_at(-5.0, -40.0, [255, 0, 0, 255]),
+                    make_quad_at(5.0, -40.0, [255, 0, 0, 255]),
+                ],
+            };
+            let cam_far = Camera {
+                eye: Vec3::ZERO,
+                target: Vec3::new(0.0, 0.0, -40.0),
+                up: Vec3::Y,
+                near: 0.1,
+                far: 200.0,
+                vertical_fov_radians: 30f32.to_radians(),
+            };
+            let mut r_far = renderer(&scene_far, format);
+            r_far.set_mesh_no_fog(1, true);
+
+            // Even with BOTH distance fog AND layered fog enabled, no_fog quad stays pure red!
+            let far_env = LabEnvironment {
+                enabled: true,
+                fog_enabled: true,
+                fog_start: 15.0,
+                fog_end: 30.0,
+                fog_color: [0.0, 0.0, 1.0],
+                fog_density: 0.05,
+                layered_fog_enabled: true,
+                layered_fog_color: [0.0, 1.0, 0.0],
+                layered_fog_bottom_y: -10.0,
+                layered_fog_top_y: 10.0,
+                layered_fog_density: 0.25,
+                ..Default::default()
+            };
+            r_far
+                .set_lab_environment(
+                    LabEnvironment {
+                        fog_mode: FogMode::Linear,
+                        ..far_env
+                    },
+                    cam_far.eye.to_array(),
+                    0.0,
+                )
+                .unwrap();
+            let far_lin = r_far.readback(64, 64, &cam_far).unwrap();
+            let fogged_px = pixel(&far_lin, 18, 32);
+            let no_fog_px = pixel(&far_lin, 46, 32);
+            assert!(
+                fogged_px[0] < 5 && (fogged_px[1] > 100 || fogged_px[2] > 100),
+                "Normal quad beyond fog_end should be completely fogged ({format:?}): {fogged_px:?}"
+            );
+            assert!(
+                no_fog_px[0] > 250 && no_fog_px[1] < 3 && no_fog_px[2] < 3,
+                "no_fog=true quad must stay completely unfogged beyond fog_end ({format:?}): {no_fog_px:?}"
+            );
+
+            // Compare Exp vs Exp2 at dist = 40 (density*dist = 2.0 > 1 -> Exp2 foggier than Exp, layered off).
+            let far_dist_only = LabEnvironment {
+                layered_fog_enabled: false,
+                ..far_env
+            };
+            r_far
+                .set_lab_environment(
+                    LabEnvironment {
+                        fog_mode: FogMode::Exp,
+                        ..far_dist_only
+                    },
+                    cam_far.eye.to_array(),
+                    0.0,
+                )
+                .unwrap();
+            let exp_far = pixel(&r_far.readback(64, 64, &cam_far).unwrap(), 18, 32);
+            r_far
+                .set_lab_environment(
+                    LabEnvironment {
+                        fog_mode: FogMode::Exp2,
+                        ..far_dist_only
+                    },
+                    cam_far.eye.to_array(),
+                    0.0,
+                )
+                .unwrap();
+            let exp2_far = pixel(&r_far.readback(64, 64, &cam_far).unwrap(), 18, 32);
+            assert!(
+                exp2_far[2] > exp_far[2] + 15 && exp_far[0] > exp2_far[0] + 15,
+                "Exp2 should exceed Exp when density*dist > 1 ({format:?}): exp={exp_far:?}, exp2={exp2_far:?}"
+            );
+
+            // Also verify DrawInstance::no_fog on resident path!
+            let res_quad = r_far
+                .upload_resident_mesh(&ResidentMeshDesc {
+                    vertices: &scene_far.meshes[1].vertices,
+                    indices: &scene_far.meshes[1].indices,
+                    normals: None,
+                    lighting: None,
+                    skin_weights: None,
+                    texture: scene_far.meshes[1].texture.clone(),
+                    srgb_texture: false,
+                    generate_mipmaps: false,
+                    env_map: None,
+                })
+                .unwrap();
+            r_far
+                .set_lab_environment(
+                    LabEnvironment {
+                        fog_mode: FogMode::Linear,
+                        ..far_env
+                    },
+                    cam_far.eye.to_array(),
+                    0.0,
+                )
+                .unwrap();
+            let mut inst_no_fog =
+                DrawInstance::new(res_quad, Mat4::IDENTITY, scene_far.meshes[1].material);
+            inst_no_fog.no_fog = true;
+            let res_frame = ResidentSceneFrame {
+                viewport: [0, 0, 64, 64],
+                initial_cull: None,
+                backdrop: ResidentScenePass::default(),
+                main: ResidentScenePass {
+                    view_projection: cam_far.matrix(1.0),
+                    draws: vec![inst_no_fog],
+                },
+                near: ResidentScenePass::default(),
+                bones: Vec::new(),
+            };
+            let res_img = r_far
+                .readback_resident_scene_frame(64, 64, &res_frame)
+                .unwrap();
+            let res_px = pixel(&res_img, 46, 32);
+            assert!(
+                res_px[0] > 250 && res_px[1] < 3 && res_px[2] < 3,
+                "Resident DrawInstance::no_fog must stay completely unfogged ({format:?}): {res_px:?}"
             );
         }
     }

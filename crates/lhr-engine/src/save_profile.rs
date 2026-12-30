@@ -7,6 +7,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+pub use crate::binary_savegame::SaveGameError;
+
 /// Current on-disk format version for legacy `.lhrsave` files (`LHR_SAVE_V1`).
 pub const SAVE_PROFILE_VERSION: u32 = 1;
 /// Extended format version supporting `garage_cars` and `unlocked_weapons_mask` (`LHR_SAVE_V2`).
@@ -58,18 +60,28 @@ pub struct GameSaveProfile {
 }
 
 impl GameSaveProfile {
-    /// A legacy position has neither a suspended VM nor a race owner.
-    pub fn validate_gameplay_restore(&self) -> Result<(), String> {
+    /// Typed variant of [`Self::validate_gameplay_restore`] returning structured [`SaveGameError`]
+    /// diagnostics.
+    pub fn validate_gameplay_restore_typed(&self) -> Result<(), SaveGameError> {
         let name = self.mission_name.trim();
         if is_non_playable_scene(name) {
-            return Err(format!("cannot restore non-playable scene '{name}'"));
+            return Err(SaveGameError::Validation(format!(
+                "cannot restore non-playable scene '{name}'"
+            )));
         }
         if crate::campaign_missions::script_owns_chapter(name)
             || name.eq_ignore_ascii_case("championship")
         {
-            return Err(format!("cannot restore '{name}' from a pose-only save"));
+            return Err(SaveGameError::Validation(format!(
+                "cannot restore '{name}' from a pose-only save"
+            )));
         }
         Ok(())
+    }
+
+    /// A legacy position has neither a suspended VM nor a race owner.
+    pub fn validate_gameplay_restore(&self) -> Result<(), String> {
+        self.validate_gameplay_restore_typed().map_err(String::from)
     }
 
     /// Human-readable one-line summary for save/load slot UIs.
@@ -143,14 +155,21 @@ pub fn default_save_dir() -> PathBuf {
     )
 }
 
-/// Validates `slot` (`1..=3`) and returns the corresponding `.lhrsave` file path.
-pub fn slot_path(dir: &Path, slot: u8) -> Result<PathBuf, String> {
+/// Typed variant of [`slot_path`] validating `slot` (`1..=3`) and returning the corresponding
+/// `.lhrsave` file path.
+pub fn slot_path_typed(dir: &Path, slot: u8) -> Result<PathBuf, SaveGameError> {
     if !(MIN_SLOT..=MAX_SLOT).contains(&slot) {
-        return Err(format!(
-            "invalid save slot {slot}: expected {MIN_SLOT}..={MAX_SLOT}"
-        ));
+        return Err(SaveGameError::InvalidSlotNumber {
+            slot: u32::from(slot),
+            detail: format!("invalid save slot {slot}: expected {MIN_SLOT}..={MAX_SLOT}"),
+        });
     }
     Ok(dir.join(format!("slot_{slot}.lhrsave")))
+}
+
+/// Validates `slot` (`1..=3`) and returns the corresponding `.lhrsave` file path.
+pub fn slot_path(dir: &Path, slot: u8) -> Result<PathBuf, String> {
+    slot_path_typed(dir, slot).map_err(String::from)
 }
 
 fn sanitize_text(input: &str) -> String {
@@ -243,28 +262,31 @@ pub fn serialize_profile(profile: &GameSaveProfile) -> String {
     out
 }
 
-fn parse_finite_f32(raw: &str, field: &str) -> Result<f32, String> {
+fn parse_finite_f32(raw: &str, field: &str) -> Result<f32, SaveGameError> {
     let value: f32 = raw
         .trim()
         .parse()
-        .map_err(|_| format!("invalid float for '{field}': '{raw}'"))?;
+        .map_err(|_| SaveGameError::Validation(format!("invalid float for '{field}': '{raw}'")))?;
     if !value.is_finite() {
-        return Err(format!("non-finite float for '{field}': '{raw}'"));
+        return Err(SaveGameError::Validation(format!(
+            "non-finite float for '{field}': '{raw}'"
+        )));
     }
     Ok(value)
 }
 
-/// Strictly parses an `LHR_SAVE_V1` or `LHR_SAVE_V2` document into a [`GameSaveProfile`].
-pub fn parse_profile(raw: &str) -> Result<GameSaveProfile, String> {
+/// Typed variant of [`parse_profile`] strictly parsing an `LHR_SAVE_V1` or `LHR_SAVE_V2` document
+/// into a [`GameSaveProfile`].
+pub fn parse_profile_typed(raw: &str) -> Result<GameSaveProfile, SaveGameError> {
     let mut lines = raw.lines();
     let header = lines
         .next()
         .map(str::trim)
-        .ok_or_else(|| "empty save profile".to_string())?;
+        .ok_or_else(|| SaveGameError::Truncated("empty save profile".to_string()))?;
     if header != SAVE_HEADER_V1 && header != SAVE_HEADER_V2 {
-        return Err(format!(
+        return Err(SaveGameError::InvalidMagic(format!(
             "invalid save header '{header}': expected '{SAVE_HEADER_V1}' or '{SAVE_HEADER_V2}'"
-        ));
+        )));
     }
 
     let mut version: Option<u32> = None;
@@ -286,48 +308,55 @@ pub fn parse_profile(raw: &str) -> Result<GameSaveProfile, String> {
             continue;
         }
         let line_no = idx + 2;
-        let (key, value) = trimmed
-            .split_once('=')
-            .ok_or_else(|| format!("malformed line {line_no}: expected 'key=value'"))?;
+        let (key, value) = trimmed.split_once('=').ok_or_else(|| {
+            SaveGameError::Validation(format!("malformed line {line_no}: expected 'key=value'"))
+        })?;
         let key = key.trim();
         let value = value.trim();
 
         match key {
             "version" => {
-                let parsed: u32 = value
-                    .parse()
-                    .map_err(|_| format!("invalid version '{value}' on line {line_no}"))?;
+                let parsed: u32 = value.parse().map_err(|_| {
+                    SaveGameError::Validation(format!(
+                        "invalid version '{value}' on line {line_no}"
+                    ))
+                })?;
                 if parsed != SAVE_PROFILE_VERSION && parsed != SAVE_PROFILE_VERSION_V2 {
-                    return Err(format!(
+                    return Err(SaveGameError::UnsupportedVersion(format!(
                         "unsupported save version {parsed}: expected {SAVE_PROFILE_VERSION} or {SAVE_PROFILE_VERSION_V2}"
-                    ));
+                    )));
                 }
                 version = Some(parsed);
             }
             "slot" => {
-                let parsed: u8 = value
-                    .parse()
-                    .map_err(|_| format!("invalid slot '{value}' on line {line_no}"))?;
+                let parsed: u8 = value.parse().map_err(|_| {
+                    SaveGameError::Validation(format!("invalid slot '{value}' on line {line_no}"))
+                })?;
                 if !(MIN_SLOT..=MAX_SLOT).contains(&parsed) {
-                    return Err(format!(
-                        "invalid slot {parsed} on line {line_no}: expected {MIN_SLOT}..={MAX_SLOT}"
-                    ));
+                    return Err(SaveGameError::InvalidSlotNumber {
+                        slot: u32::from(parsed),
+                        detail: format!(
+                            "invalid slot {parsed} on line {line_no}: expected {MIN_SLOT}..={MAX_SLOT}"
+                        ),
+                    });
                 }
                 slot = Some(parsed);
             }
             "mission_name" => {
                 let sanitized = sanitize_text(value);
                 if sanitized.is_empty() {
-                    return Err(format!("mission_name must not be empty on line {line_no}"));
+                    return Err(SaveGameError::Validation(format!(
+                        "mission_name must not be empty on line {line_no}"
+                    )));
                 }
                 mission_name = Some(sanitized);
             }
             "player_pos" => {
                 let parts: Vec<&str> = value.split(',').collect();
                 if parts.len() != 3 {
-                    return Err(format!(
+                    return Err(SaveGameError::Validation(format!(
                         "invalid player_pos on line {line_no}: expected 3 comma-separated floats"
-                    ));
+                    )));
                 }
                 let x = parse_finite_f32(parts[0], "player_pos.x")?;
                 let y = parse_finite_f32(parts[1], "player_pos.y")?;
@@ -338,9 +367,11 @@ pub fn parse_profile(raw: &str) -> Result<GameSaveProfile, String> {
                 player_yaw = Some(parse_finite_f32(value, "player_yaw")?);
             }
             "player_health" => {
-                let parsed: i32 = value
-                    .parse()
-                    .map_err(|_| format!("invalid player_health '{value}' on line {line_no}"))?;
+                let parsed: i32 = value.parse().map_err(|_| {
+                    SaveGameError::Validation(format!(
+                        "invalid player_health '{value}' on line {line_no}"
+                    ))
+                })?;
                 player_health = Some(parsed.clamp(0, 100));
             }
             "car_health" => {
@@ -348,15 +379,19 @@ pub fn parse_profile(raw: &str) -> Result<GameSaveProfile, String> {
                 car_health = Some(parsed.clamp(0.0, 100.0));
             }
             "cash_usd" => {
-                let parsed: i32 = value
-                    .parse()
-                    .map_err(|_| format!("invalid cash_usd '{value}' on line {line_no}"))?;
+                let parsed: i32 = value.parse().map_err(|_| {
+                    SaveGameError::Validation(format!(
+                        "invalid cash_usd '{value}' on line {line_no}"
+                    ))
+                })?;
                 cash_usd = Some(parsed);
             }
             "fares_completed" => {
-                let parsed: u32 = value
-                    .parse()
-                    .map_err(|_| format!("invalid fares_completed '{value}' on line {line_no}"))?;
+                let parsed: u32 = value.parse().map_err(|_| {
+                    SaveGameError::Validation(format!(
+                        "invalid fares_completed '{value}' on line {line_no}"
+                    ))
+                })?;
                 fares_completed = Some(parsed);
             }
             "completed_missions" => {
@@ -382,50 +417,75 @@ pub fn parse_profile(raw: &str) -> Result<GameSaveProfile, String> {
                         .collect()
                 };
                 if list.len() > MAX_PROFILE_GARAGE_CARS {
-                    return Err(format!(
+                    return Err(SaveGameError::Validation(format!(
                         "garage_cars count {} exceeds {MAX_PROFILE_GARAGE_CARS} on line {line_no}",
                         list.len()
-                    ));
+                    )));
                 }
                 garage_cars = Some(list);
             }
             "unlocked_weapons_mask" => {
                 let parsed: u32 = value.parse().map_err(|_| {
-                    format!("invalid unlocked_weapons_mask '{value}' on line {line_no}")
+                    SaveGameError::Validation(format!(
+                        "invalid unlocked_weapons_mask '{value}' on line {line_no}"
+                    ))
                 })?;
                 unlocked_weapons_mask = Some(parsed);
             }
             other => {
-                return Err(format!("unknown key '{other}' on line {line_no}"));
+                return Err(SaveGameError::Validation(format!(
+                    "unknown key '{other}' on line {line_no}"
+                )));
             }
         }
     }
 
     Ok(GameSaveProfile {
-        version: version.ok_or_else(|| "missing required key 'version'".to_string())?,
-        slot: slot.ok_or_else(|| "missing required key 'slot'".to_string())?,
-        mission_name: mission_name
-            .ok_or_else(|| "missing required key 'mission_name'".to_string())?,
-        player_pos: player_pos.ok_or_else(|| "missing required key 'player_pos'".to_string())?,
-        player_yaw: player_yaw.ok_or_else(|| "missing required key 'player_yaw'".to_string())?,
-        player_health: player_health
-            .ok_or_else(|| "missing required key 'player_health'".to_string())?,
-        car_health: car_health.ok_or_else(|| "missing required key 'car_health'".to_string())?,
-        cash_usd: cash_usd.ok_or_else(|| "missing required key 'cash_usd'".to_string())?,
-        fares_completed: fares_completed
-            .ok_or_else(|| "missing required key 'fares_completed'".to_string())?,
+        version: version
+            .ok_or_else(|| SaveGameError::Validation("missing required key 'version'".into()))?,
+        slot: slot
+            .ok_or_else(|| SaveGameError::Validation("missing required key 'slot'".into()))?,
+        mission_name: mission_name.ok_or_else(|| {
+            SaveGameError::Validation("missing required key 'mission_name'".into())
+        })?,
+        player_pos: player_pos
+            .ok_or_else(|| SaveGameError::Validation("missing required key 'player_pos'".into()))?,
+        player_yaw: player_yaw
+            .ok_or_else(|| SaveGameError::Validation("missing required key 'player_yaw'".into()))?,
+        player_health: player_health.ok_or_else(|| {
+            SaveGameError::Validation("missing required key 'player_health'".into())
+        })?,
+        car_health: car_health
+            .ok_or_else(|| SaveGameError::Validation("missing required key 'car_health'".into()))?,
+        cash_usd: cash_usd
+            .ok_or_else(|| SaveGameError::Validation("missing required key 'cash_usd'".into()))?,
+        fares_completed: fares_completed.ok_or_else(|| {
+            SaveGameError::Validation("missing required key 'fares_completed'".into())
+        })?,
         completed_missions: completed_missions.unwrap_or_default(),
         garage_cars: garage_cars.unwrap_or_default(),
         unlocked_weapons_mask: unlocked_weapons_mask.unwrap_or(0),
     })
 }
 
-/// Atomically writes a profile to the specified slot (`1..=3`) inside `dir`.
-pub fn save_slot(dir: &Path, slot: u8, profile: &GameSaveProfile) -> Result<PathBuf, String> {
-    let target_path = slot_path(dir, slot)?;
+/// Strictly parses an `LHR_SAVE_V1` or `LHR_SAVE_V2` document into a [`GameSaveProfile`].
+pub fn parse_profile(raw: &str) -> Result<GameSaveProfile, String> {
+    parse_profile_typed(raw).map_err(String::from)
+}
+
+/// Typed variant of [`save_slot`] atomically writing a profile to the specified slot (`1..=3`)
+/// inside `dir`.
+pub fn save_slot_typed(
+    dir: &Path,
+    slot: u8,
+    profile: &GameSaveProfile,
+) -> Result<PathBuf, SaveGameError> {
+    let target_path = slot_path_typed(dir, slot)?;
     let sanitized_mission = sanitize_text(&profile.mission_name);
     if sanitized_mission.is_empty() {
-        return Err("cannot save profile with empty mission_name".to_string());
+        return Err(SaveGameError::Validation(
+            "cannot save profile with empty mission_name".to_string(),
+        ));
     }
 
     let mut normalized = profile.clone();
@@ -441,15 +501,15 @@ pub fn save_slot(dir: &Path, slot: u8, profile: &GameSaveProfile) -> Result<Path
     normalized.mission_name = sanitized_mission;
 
     let encoded = serialize_profile(&normalized);
-    fs::create_dir_all(dir)
-        .map_err(|err| format!("failed to create save directory '{}': {err}", dir.display()))?;
+    fs::create_dir_all(dir).map_err(|err| SaveGameError::Io {
+        context: format!("failed to create save directory '{}'", dir.display()),
+        detail: err.to_string(),
+    })?;
 
     let tmp_path = dir.join(format!("slot_{slot}.{}.tmp", std::process::id()));
-    fs::write(&tmp_path, encoded.as_bytes()).map_err(|err| {
-        format!(
-            "failed to write temporary save '{}': {err}",
-            tmp_path.display()
-        )
+    fs::write(&tmp_path, encoded.as_bytes()).map_err(|err| SaveGameError::Io {
+        context: format!("failed to write temporary save '{}'", tmp_path.display()),
+        detail: err.to_string(),
     })?;
 
     if let Err(rename_err) = fs::rename(&tmp_path, &target_path) {
@@ -457,31 +517,45 @@ pub fn save_slot(dir: &Path, slot: u8, profile: &GameSaveProfile) -> Result<Path
             let _ = fs::remove_file(&target_path);
             if let Err(retry_err) = fs::rename(&tmp_path, &target_path) {
                 let _ = fs::remove_file(&tmp_path);
-                return Err(format!(
-                    "failed to replace save '{}': {retry_err}",
-                    target_path.display()
-                ));
+                return Err(SaveGameError::Io {
+                    context: format!("failed to replace save '{}'", target_path.display()),
+                    detail: retry_err.to_string(),
+                });
             }
         } else {
             let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "failed to move save to '{}': {rename_err}",
-                target_path.display()
-            ));
+            return Err(SaveGameError::Io {
+                context: format!("failed to move save to '{}'", target_path.display()),
+                detail: rename_err.to_string(),
+            });
         }
     }
 
     Ok(target_path)
 }
 
+/// Atomically writes a profile to the specified slot (`1..=3`) inside `dir`.
+pub fn save_slot(dir: &Path, slot: u8, profile: &GameSaveProfile) -> Result<PathBuf, String> {
+    save_slot_typed(dir, slot, profile).map_err(String::from)
+}
+
+/// Typed variant of [`load_slot`] loading and parsing a save slot (`1..=3`), returning `Ok(None)`
+/// if absent.
+pub fn load_slot_typed(dir: &Path, slot: u8) -> Result<Option<GameSaveProfile>, SaveGameError> {
+    let path = slot_path_typed(dir, slot)?;
+    match fs::read_to_string(&path) {
+        Ok(raw) => parse_profile_typed(&raw).map(Some),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(SaveGameError::Io {
+            context: format!("failed to read save '{}'", path.display()),
+            detail: err.to_string(),
+        }),
+    }
+}
+
 /// Loads and parses a save slot (`1..=3`), returning `Ok(None)` if absent.
 pub fn load_slot(dir: &Path, slot: u8) -> Result<Option<GameSaveProfile>, String> {
-    let path = slot_path(dir, slot)?;
-    match fs::read_to_string(&path) {
-        Ok(raw) => parse_profile(&raw).map(Some),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(format!("failed to read save '{}': {err}", path.display())),
-    }
+    load_slot_typed(dir, slot).map_err(String::from)
 }
 
 /// Inspects slots `1..=3` in `dir`, returning any valid profile found for each slot.
@@ -573,6 +647,41 @@ pub fn list_profile_save_slots(root_dir: &Path, profile_idx: u32) -> Vec<SaveSlo
     slots
 }
 
+/// Typed variant of [`delete_profile_save_slot`] returning structured [`SaveGameError`]
+/// diagnostics.
+pub fn delete_profile_save_slot_typed(
+    root_dir: &Path,
+    profile_idx: u32,
+    slot_index: u32,
+) -> Result<bool, SaveGameError> {
+    let path = crate::binary_savegame::binary_slot_path_typed(root_dir, profile_idx, slot_index)?;
+    match fs::remove_file(&path) {
+        Ok(()) => {
+            let mirror = path.with_added_extension("lhrsave");
+            match fs::remove_file(&mirror) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(SaveGameError::Io {
+                        context: format!(
+                            "deleted save slot '{}' but failed to remove mirror '{}'",
+                            path.display(),
+                            mirror.display()
+                        ),
+                        detail: err.to_string(),
+                    });
+                }
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(SaveGameError::Io {
+            context: format!("failed to delete save slot '{}'", path.display()),
+            detail: err.to_string(),
+        }),
+    }
+}
+
 /// Deletes the encrypted binary save slot (`mafia{profile:03}.{slot:03}`) and any companion
 /// `.lhrsave` mirror. Returns `Ok(true)` if the slot existed and was deleted, `Ok(false)`
 /// if the slot was already absent, or `Err` on out-of-bounds indices or I/O failures.
@@ -581,29 +690,28 @@ pub fn delete_profile_save_slot(
     profile_idx: u32,
     slot_index: u32,
 ) -> Result<bool, String> {
-    let path = crate::binary_savegame::binary_slot_path(root_dir, profile_idx, slot_index)?;
-    match fs::remove_file(&path) {
-        Ok(()) => {
-            let mirror = path.with_added_extension("lhrsave");
-            match fs::remove_file(&mirror) {
-                Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    return Err(format!(
-                        "deleted save slot '{}' but failed to remove mirror '{}': {err}",
-                        path.display(),
-                        mirror.display()
-                    ));
-                }
-            }
-            Ok(true)
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(format!(
-            "failed to delete save slot '{}': {err}",
-            path.display()
-        )),
-    }
+    delete_profile_save_slot_typed(root_dir, profile_idx, slot_index).map_err(String::from)
+}
+
+/// Typed variant of [`save_binary_slot`] returning structured [`SaveGameError`] diagnostics.
+pub fn save_binary_slot_typed(
+    root_dir: &Path,
+    profile_idx: u32,
+    slot_index: u32,
+    snapshot: &crate::binary_savegame::BinarySaveSnapshot,
+) -> Result<PathBuf, SaveGameError> {
+    let existing_name =
+        crate::binary_savegame::profile::read_profile_head_typed(root_dir, profile_idx)?
+            .map(|head| head.name_str().to_string())
+            .filter(|name| !name.trim().is_empty());
+    let profile_name = existing_name.as_deref().unwrap_or("Tommy");
+    crate::binary_savegame::save_binary_slot_typed(
+        root_dir,
+        profile_idx,
+        profile_name,
+        slot_index,
+        snapshot,
+    )
 }
 
 /// Saves an encrypted binary snapshot to `mafia{profile_idx:03}.{slot_index:03}` under `root_dir`,
@@ -614,17 +722,16 @@ pub fn save_binary_slot(
     slot_index: u32,
     snapshot: &crate::binary_savegame::BinarySaveSnapshot,
 ) -> Result<PathBuf, String> {
-    let existing_name = crate::binary_savegame::profile::read_profile_head(root_dir, profile_idx)?
-        .map(|head| head.name_str().to_string())
-        .filter(|name| !name.trim().is_empty());
-    let profile_name = existing_name.as_deref().unwrap_or("Tommy");
-    crate::binary_savegame::save_binary_slot(
-        root_dir,
-        profile_idx,
-        profile_name,
-        slot_index,
-        snapshot,
-    )
+    save_binary_slot_typed(root_dir, profile_idx, slot_index, snapshot).map_err(String::from)
+}
+
+/// Typed variant of [`load_binary_slot`] returning structured [`SaveGameError`] diagnostics.
+pub fn load_binary_slot_typed(
+    root_dir: &Path,
+    profile_idx: u32,
+    slot_index: u32,
+) -> Result<crate::binary_savegame::BinarySaveSnapshot, SaveGameError> {
+    crate::binary_savegame::load_binary_slot_typed(root_dir, profile_idx, slot_index)
 }
 
 /// Loads and decrypts a binary snapshot from `mafia{profile_idx:03}.{slot_index:03}` under `root_dir`.
@@ -633,7 +740,7 @@ pub fn load_binary_slot(
     profile_idx: u32,
     slot_index: u32,
 ) -> Result<crate::binary_savegame::BinarySaveSnapshot, String> {
-    crate::binary_savegame::load_binary_slot(root_dir, profile_idx, slot_index)
+    load_binary_slot_typed(root_dir, profile_idx, slot_index).map_err(String::from)
 }
 
 #[cfg(test)]
@@ -1072,5 +1179,47 @@ completed_missions=
         let mut free = sample_profile(1);
         free.mission_name = "freeride".to_string();
         assert!(free.validate_gameplay_restore().is_ok());
+    }
+
+    #[test]
+    fn save_profile_typed_apis_report_exact_save_game_error_variants() {
+        let dir = Path::new("saves");
+
+        let slot_err = slot_path_typed(dir, 9).expect_err("out of bounds slot");
+        assert!(matches!(
+            slot_err,
+            SaveGameError::InvalidSlotNumber { slot: 9, .. }
+        ));
+        assert!(slot_err.to_string().contains("invalid save slot 9"));
+
+        let empty_err = parse_profile_typed("").expect_err("empty profile");
+        assert!(matches!(empty_err, SaveGameError::Truncated(_)));
+        assert!(empty_err.to_string().contains("empty save profile"));
+
+        let magic_err = parse_profile_typed("BAD_HDR\nversion=1").expect_err("bad header");
+        assert!(matches!(magic_err, SaveGameError::InvalidMagic(_)));
+        assert!(magic_err.to_string().contains("invalid save header"));
+
+        let ver_err =
+            parse_profile_typed("LHR_SAVE_V1\nversion=99\n").expect_err("unsupported version");
+        assert!(matches!(ver_err, SaveGameError::UnsupportedVersion(_)));
+        assert!(ver_err.to_string().contains("unsupported save version 99"));
+
+        let line_slot_err =
+            parse_profile_typed("LHR_SAVE_V1\nversion=1\nslot=9\n").expect_err("bad slot line");
+        assert!(matches!(
+            line_slot_err,
+            SaveGameError::InvalidSlotNumber { slot: 9, .. }
+        ));
+        assert!(line_slot_err.to_string().contains("invalid slot 9"));
+
+        let prof_err = delete_profile_save_slot_typed(dir, 999, 0).expect_err("bad profile");
+        assert!(matches!(
+            prof_err,
+            SaveGameError::InvalidProfileNumber {
+                profile_num: 999,
+                ..
+            }
+        ));
     }
 }

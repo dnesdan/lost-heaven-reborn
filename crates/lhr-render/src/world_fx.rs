@@ -1,7 +1,7 @@
 //! Dynamic world-space point/spot lights and Z-buffered 3D world FX quads.
 use super::*;
 
-pub const MAX_DYNAMIC_LIGHTS: usize = 8;
+pub const MAX_DYNAMIC_LIGHTS: usize = 64;
 pub const MAX_WORLD_FX_QUADS: usize = 65_536;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -95,18 +95,27 @@ pub(crate) struct GpuDynamicLight {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
-pub(crate) struct DynamicLightsUniform {
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub(crate) struct DynamicLightsStorage {
     pub count: [u32; 4],
     pub lights: [GpuDynamicLight; MAX_DYNAMIC_LIGHTS],
 }
 
-impl DynamicLightsUniform {
+const _: () = assert!(std::mem::size_of::<GpuDynamicLight>() == 64);
+const _: () = assert!(std::mem::size_of::<DynamicLightsStorage>() == 4112);
+
+impl Default for DynamicLightsStorage {
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+
+impl DynamicLightsStorage {
     pub(crate) fn from_slice(lights: &[DynamicLight]) -> Result<Self, String> {
         for light in lights {
             light.validate()?;
         }
-        let mut uniform = Self::default();
+        let mut storage = Self::default();
         let mut count = 0usize;
         for light in lights {
             if count >= MAX_DYNAMIC_LIGHTS {
@@ -125,7 +134,7 @@ impl DynamicLightsUniform {
             } else {
                 (light.spot_outer_cos, light.spot_inner_cos)
             };
-            uniform.lights[count] = GpuDynamicLight {
+            storage.lights[count] = GpuDynamicLight {
                 pos_radius: [
                     light.position[0],
                     light.position[1],
@@ -143,8 +152,8 @@ impl DynamicLightsUniform {
             };
             count += 1;
         }
-        uniform.count[0] = count as u32;
-        Ok(uniform)
+        storage.count[0] = count as u32;
+        Ok(storage)
     }
 }
 
@@ -196,9 +205,77 @@ impl WorldFxQuad {
     }
 }
 
+/// Textured & animated Z-buffered 3D world FX billboard/quad.
+#[derive(Clone)]
+pub struct TexturedWorldFxQuad {
+    /// Four world-space corners in renderer RH space, CCW quad order `[bl, br, tr, tl]`.
+    pub corners: [[f32; 3]; 4],
+    /// Per-corner texture coordinates `[bl, br, tr, tl]` (supports sprite-sheet sub-rects).
+    pub uv: [[f32; 2]; 4],
+    /// RGBA tint and opacity.
+    pub color: [f32; 4],
+    pub blend: WorldFxBlend,
+    pub texture: Arc<Texture>,
+}
+
+impl std::fmt::Debug for TexturedWorldFxQuad {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TexturedWorldFxQuad")
+            .field("corners", &self.corners)
+            .field("uv", &self.uv)
+            .field("color", &self.color)
+            .field("blend", &self.blend)
+            .field(
+                "texture",
+                &(
+                    self.texture.width,
+                    self.texture.height,
+                    Arc::as_ptr(&self.texture),
+                ),
+            )
+            .finish()
+    }
+}
+
+impl PartialEq for TexturedWorldFxQuad {
+    fn eq(&self, other: &Self) -> bool {
+        self.corners == other.corners
+            && self.uv == other.uv
+            && self.color == other.color
+            && self.blend == other.blend
+            && (Arc::ptr_eq(&self.texture, &other.texture)
+                || (self.texture.width == other.texture.width
+                    && self.texture.height == other.texture.height
+                    && self.texture.repeat == other.texture.repeat
+                    && self.texture.rgba == other.texture.rgba))
+    }
+}
+
+impl TexturedWorldFxQuad {
+    fn validate(&self) -> Result<(), String> {
+        if self.corners.iter().flatten().any(|v| !v.is_finite())
+            || self.uv.iter().flatten().any(|v| !v.is_finite())
+            || self.color.iter().any(|v| !v.is_finite())
+        {
+            return Err("Textured world FX quad contains nonfinite values".into());
+        }
+        if self.texture.width == 0
+            || self.texture.height == 0
+            || self.texture.width > 8192
+            || self.texture.height > 8192
+            || self.texture.rgba.len()
+                != self.texture.width as usize * self.texture.height as usize * 4
+        {
+            return Err("Textured world FX quad texture dimensions or data are invalid".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WorldFxBatch {
     pub quads: Vec<WorldFxQuad>,
+    pub textured_quads: Vec<TexturedWorldFxQuad>,
 }
 
 impl WorldFxBatch {
@@ -208,18 +285,80 @@ impl WorldFxBatch {
 
     pub fn clear(&mut self) {
         self.quads.clear();
+        self.textured_quads.clear();
     }
 
     pub fn is_empty(&self) -> bool {
-        self.quads.is_empty()
+        self.quads.is_empty() && self.textured_quads.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.quads.len()
+        self.quads.len() + self.textured_quads.len()
     }
 
     pub fn push(&mut self, quad: WorldFxQuad) {
         self.quads.push(quad);
+    }
+
+    pub fn push_textured(&mut self, quad: TexturedWorldFxQuad) {
+        self.textured_quads.push(quad);
+    }
+
+    /// Push a camera-aligned textured billboard quad centered at `center`,
+    /// supporting sprite-sheet sub-rectangles via `uv_min..uv_max`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_textured_billboard(
+        &mut self,
+        center: [f32; 3],
+        camera_right: [f32; 3],
+        camera_up: [f32; 3],
+        half_width: f32,
+        half_height: f32,
+        uv_min: [f32; 2],
+        uv_max: [f32; 2],
+        color: [f32; 4],
+        blend: WorldFxBlend,
+        texture: Arc<Texture>,
+    ) {
+        if !half_width.is_finite()
+            || !half_height.is_finite()
+            || half_width <= 0.0
+            || half_height <= 0.0
+            || center.iter().any(|v| !v.is_finite())
+            || camera_right.iter().any(|v| !v.is_finite())
+            || camera_up.iter().any(|v| !v.is_finite())
+            || uv_min.iter().any(|v| !v.is_finite())
+            || uv_max.iter().any(|v| !v.is_finite())
+            || color.iter().any(|v| !v.is_finite())
+        {
+            return;
+        }
+        let Some(right_dir) = Vec3::from_array(camera_right).try_normalize() else {
+            return;
+        };
+        let Some(up_dir) = Vec3::from_array(camera_up).try_normalize() else {
+            return;
+        };
+        let c = Vec3::from_array(center);
+        let r = right_dir * half_width;
+        let u = up_dir * half_height;
+        self.textured_quads.push(TexturedWorldFxQuad {
+            corners: [
+                (c - r - u).to_array(),
+                (c + r - u).to_array(),
+                (c + r + u).to_array(),
+                (c - r + u).to_array(),
+            ],
+            uv: [
+                [uv_min[0], uv_max[1]],
+                [uv_max[0], uv_max[1]],
+                [uv_max[0], uv_min[1]],
+                [uv_min[0], uv_min[1]],
+            ],
+            color,
+            blend,
+            texture,
+        });
     }
 
     /// Push a camera-aligned billboard quad centered at `center`.
@@ -374,11 +513,29 @@ pub(crate) struct WorldFxVertex {
     pub kind_phase: [f32; 2],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub(crate) struct TexturedWorldFxVertex {
+    pub position: [f32; 3],
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+    pub blend_flag: f32,
+}
+
+const _: () = assert!(std::mem::size_of::<TexturedWorldFxVertex>() == 40);
+
+struct TexturedWorldFxRun {
+    material: Arc<GpuMaterial>,
+    index_range: Range<u32>,
+}
+
 pub(crate) struct WorldFxGpu {
     ground_alpha_pipeline: wgpu::RenderPipeline,
     ground_additive_pipeline: wgpu::RenderPipeline,
     alpha_pipeline: wgpu::RenderPipeline,
     additive_pipeline: wgpu::RenderPipeline,
+    textured_alpha_pipeline: wgpu::RenderPipeline,
+    textured_additive_pipeline: wgpu::RenderPipeline,
     vertex_buffer: Option<wgpu::Buffer>,
     vertex_capacity: usize,
     index_buffer: Option<wgpu::Buffer>,
@@ -388,6 +545,13 @@ pub(crate) struct WorldFxGpu {
     alpha_indices: Range<u32>,
     ground_additive_indices: Range<u32>,
     additive_indices: Range<u32>,
+    textured_vertex_buffer: Option<wgpu::Buffer>,
+    textured_vertex_capacity: usize,
+    textured_index_buffer: Option<wgpu::Buffer>,
+    textured_index_capacity: usize,
+    textured_alpha_runs: Vec<TexturedWorldFxRun>,
+    textured_additive_runs: Vec<TexturedWorldFxRun>,
+    textured_sources: Vec<Arc<Texture>>,
 }
 
 const GROUND_OVERLAY_DEPTH_BIAS: wgpu::DepthBiasState = wgpu::DepthBiasState {
@@ -400,17 +564,18 @@ fn build_world_fx_pipelines(
     device: &wgpu::Device,
     shader: &wgpu::ShaderModule,
     camera_layout: &wgpu::BindGroupLayout,
+    texture_layout: &wgpu::BindGroupLayout,
     format: wgpu::TextureFormat,
     sample_count: u32,
-) -> (
-    wgpu::RenderPipeline,
-    wgpu::RenderPipeline,
-    wgpu::RenderPipeline,
-    wgpu::RenderPipeline,
-) {
+) -> [wgpu::RenderPipeline; 6] {
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("World FX pipeline layout"),
         bind_group_layouts: &[camera_layout],
+        push_constant_ranges: &[],
+    });
+    let textured_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("World FX textured pipeline layout"),
+        bind_group_layouts: &[camera_layout, texture_layout],
         push_constant_ranges: &[],
     });
     let make_pipeline = |label, blend, bias| {
@@ -462,6 +627,55 @@ fn build_world_fx_pipelines(
             cache: None,
         })
     };
+    let make_textured_pipeline = |label, blend| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&textured_layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vertex_world_fx_textured"),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<TexturedWorldFxVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x3,
+                        1 => Float32x2,
+                        2 => Float32x4,
+                        3 => Float32
+                    ],
+                }],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some("fragment_world_fx_textured"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: material::ORIGINAL_DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: Default::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: sample_count,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview: None,
+            cache: None,
+        })
+    };
     let additive_blend = wgpu::BlendState {
         color: wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::SrcAlpha,
@@ -474,7 +688,7 @@ fn build_world_fx_pipelines(
             operation: wgpu::BlendOperation::Add,
         },
     };
-    (
+    [
         make_pipeline(
             "World FX ground alpha pipeline",
             wgpu::BlendState::ALPHA_BLENDING,
@@ -495,7 +709,12 @@ fn build_world_fx_pipelines(
             additive_blend,
             wgpu::DepthBiasState::default(),
         ),
-    )
+        make_textured_pipeline(
+            "World FX textured alpha pipeline",
+            wgpu::BlendState::ALPHA_BLENDING,
+        ),
+        make_textured_pipeline("World FX textured additive pipeline", additive_blend),
+    ]
 }
 
 impl WorldFxGpu {
@@ -503,16 +722,26 @@ impl WorldFxGpu {
         device: &wgpu::Device,
         shader: &wgpu::ShaderModule,
         camera_layout: &wgpu::BindGroupLayout,
+        texture_layout: &wgpu::BindGroupLayout,
         format: wgpu::TextureFormat,
         sample_count: u32,
     ) -> Self {
-        let (ground_alpha_pipeline, ground_additive_pipeline, alpha_pipeline, additive_pipeline) =
-            build_world_fx_pipelines(device, shader, camera_layout, format, sample_count);
+        let [ground_alpha_pipeline, ground_additive_pipeline, alpha_pipeline, additive_pipeline, textured_alpha_pipeline, textured_additive_pipeline] =
+            build_world_fx_pipelines(
+                device,
+                shader,
+                camera_layout,
+                texture_layout,
+                format,
+                sample_count,
+            );
         Self {
             ground_alpha_pipeline,
             ground_additive_pipeline,
             alpha_pipeline,
             additive_pipeline,
+            textured_alpha_pipeline,
+            textured_additive_pipeline,
             vertex_buffer: None,
             vertex_capacity: 0,
             index_buffer: None,
@@ -522,6 +751,13 @@ impl WorldFxGpu {
             alpha_indices: 0..0,
             ground_additive_indices: 0..0,
             additive_indices: 0..0,
+            textured_vertex_buffer: None,
+            textured_vertex_capacity: 0,
+            textured_index_buffer: None,
+            textured_index_capacity: 0,
+            textured_alpha_runs: Vec::new(),
+            textured_additive_runs: Vec::new(),
+            textured_sources: Vec::new(),
         }
     }
 
@@ -530,15 +766,25 @@ impl WorldFxGpu {
         device: &wgpu::Device,
         shader: &wgpu::ShaderModule,
         camera_layout: &wgpu::BindGroupLayout,
+        texture_layout: &wgpu::BindGroupLayout,
         format: wgpu::TextureFormat,
         sample_count: u32,
     ) {
-        let (ground_alpha_pipeline, ground_additive_pipeline, alpha_pipeline, additive_pipeline) =
-            build_world_fx_pipelines(device, shader, camera_layout, format, sample_count);
+        let [ground_alpha_pipeline, ground_additive_pipeline, alpha_pipeline, additive_pipeline, textured_alpha_pipeline, textured_additive_pipeline] =
+            build_world_fx_pipelines(
+                device,
+                shader,
+                camera_layout,
+                texture_layout,
+                format,
+                sample_count,
+            );
         self.ground_alpha_pipeline = ground_alpha_pipeline;
         self.ground_additive_pipeline = ground_additive_pipeline;
         self.alpha_pipeline = alpha_pipeline;
         self.additive_pipeline = additive_pipeline;
+        self.textured_alpha_pipeline = textured_alpha_pipeline;
+        self.textured_additive_pipeline = textured_additive_pipeline;
     }
 
     pub(crate) fn clear(&mut self) {
@@ -547,6 +793,9 @@ impl WorldFxGpu {
         self.alpha_indices = 0..0;
         self.ground_additive_indices = 0..0;
         self.additive_indices = 0..0;
+        self.textured_alpha_runs.clear();
+        self.textured_additive_runs.clear();
+        self.textured_sources.clear();
     }
 
     pub(crate) fn upload(
@@ -554,28 +803,37 @@ impl WorldFxGpu {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         batch: &WorldFxBatch,
+        resolved_textures: &[Arc<GpuMaterial>],
     ) -> Result<(), String> {
         validate_world_fx_batch(batch)?;
-        let quad_count = batch.quads.len();
-        if quad_count == 0 {
+        if batch.is_empty() {
             self.clear();
             return Ok(());
         }
-        let total_vertices = quad_count
-            .checked_mul(4)
-            .ok_or_else(|| "World FX vertex count overflow".to_string())?;
-        let total_indices = quad_count
-            .checked_mul(6)
-            .ok_or_else(|| "World FX index count overflow".to_string())?;
-        u32::try_from(total_vertices).map_err(|_| "World FX vertex count exceeds u32")?;
-        u32::try_from(total_indices).map_err(|_| "World FX index count exceeds u32")?;
+        let quad_count = batch.quads.len();
+        if quad_count == 0 {
+            self.shadow_indices = 0..0;
+            self.ground_alpha_indices = 0..0;
+            self.alpha_indices = 0..0;
+            self.ground_additive_indices = 0..0;
+            self.additive_indices = 0..0;
+        } else {
+            let total_vertices = quad_count
+                .checked_mul(4)
+                .ok_or_else(|| "World FX vertex count overflow".to_string())?;
+            let total_indices = quad_count
+                .checked_mul(6)
+                .ok_or_else(|| "World FX index count overflow".to_string())?;
+            u32::try_from(total_vertices).map_err(|_| "World FX vertex count exceeds u32")?;
+            u32::try_from(total_indices).map_err(|_| "World FX index count exceeds u32")?;
 
-        let mut vertices = Vec::with_capacity(total_vertices);
-        let mut indices = Vec::with_capacity(total_indices);
-        const UVS: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+            let mut vertices = Vec::with_capacity(total_vertices);
+            let mut indices = Vec::with_capacity(total_indices);
+            const UVS: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
 
-        let emit =
-            |vertices: &mut Vec<WorldFxVertex>, indices: &mut Vec<u32>, quad: &WorldFxQuad| {
+            let emit = |vertices: &mut Vec<WorldFxVertex>,
+                        indices: &mut Vec<u32>,
+                        quad: &WorldFxQuad| {
                 let base = vertices.len() as u32;
                 let kind_phase = [quad.kind as u32 as f32, quad.phase];
                 for (position, uv) in quad.corners.into_iter().zip(UVS) {
@@ -589,87 +847,189 @@ impl WorldFxGpu {
                 indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
             };
 
-        let is_ground_overlay = |kind: WorldFxKind| {
-            matches!(
-                kind,
-                WorldFxKind::Shadow | WorldFxKind::Decal | WorldFxKind::HeadlightCone
-            )
-        };
+            let is_ground_overlay = |kind: WorldFxKind| {
+                matches!(
+                    kind,
+                    WorldFxKind::Shadow | WorldFxKind::Decal | WorldFxKind::HeadlightCone
+                )
+            };
 
-        // Draw order: Shadow -> Decal/GroundAlpha -> Alpha -> GroundAdditive(HeadlightCone) -> Additive(Lensflare/etc.).
-        for quad in batch.quads.iter().filter(|q| q.kind == WorldFxKind::Shadow) {
-            emit(&mut vertices, &mut indices, quad);
-        }
-        let shadow_end = indices.len() as u32;
-        for quad in batch.quads.iter().filter(|q| {
-            q.kind != WorldFxKind::Shadow
-                && is_ground_overlay(q.kind)
-                && q.blend == WorldFxBlend::Alpha
-        }) {
-            emit(&mut vertices, &mut indices, quad);
-        }
-        let ground_alpha_end = indices.len() as u32;
+            // Draw order: Shadow -> Decal/GroundAlpha -> Alpha -> GroundAdditive(HeadlightCone) -> Additive(Lensflare/etc.).
+            for quad in batch.quads.iter().filter(|q| q.kind == WorldFxKind::Shadow) {
+                emit(&mut vertices, &mut indices, quad);
+            }
+            let shadow_end = indices.len() as u32;
+            for quad in batch.quads.iter().filter(|q| {
+                q.kind != WorldFxKind::Shadow
+                    && is_ground_overlay(q.kind)
+                    && q.blend == WorldFxBlend::Alpha
+            }) {
+                emit(&mut vertices, &mut indices, quad);
+            }
+            let ground_alpha_end = indices.len() as u32;
 
-        for quad in batch
-            .quads
-            .iter()
-            .filter(|q| !is_ground_overlay(q.kind) && q.blend == WorldFxBlend::Alpha)
-        {
-            emit(&mut vertices, &mut indices, quad);
-        }
-        let alpha_end = indices.len() as u32;
+            for quad in batch
+                .quads
+                .iter()
+                .filter(|q| !is_ground_overlay(q.kind) && q.blend == WorldFxBlend::Alpha)
+            {
+                emit(&mut vertices, &mut indices, quad);
+            }
+            let alpha_end = indices.len() as u32;
 
-        for quad in batch.quads.iter().filter(|q| {
-            q.kind != WorldFxKind::Shadow
-                && is_ground_overlay(q.kind)
-                && q.blend == WorldFxBlend::Additive
-        }) {
-            emit(&mut vertices, &mut indices, quad);
-        }
-        let ground_additive_end = indices.len() as u32;
+            for quad in batch.quads.iter().filter(|q| {
+                q.kind != WorldFxKind::Shadow
+                    && is_ground_overlay(q.kind)
+                    && q.blend == WorldFxBlend::Additive
+            }) {
+                emit(&mut vertices, &mut indices, quad);
+            }
+            let ground_additive_end = indices.len() as u32;
 
-        for quad in batch
-            .quads
-            .iter()
-            .filter(|q| !is_ground_overlay(q.kind) && q.blend == WorldFxBlend::Additive)
-        {
-            emit(&mut vertices, &mut indices, quad);
-        }
-        let additive_end = indices.len() as u32;
+            for quad in batch
+                .quads
+                .iter()
+                .filter(|q| !is_ground_overlay(q.kind) && q.blend == WorldFxBlend::Additive)
+            {
+                emit(&mut vertices, &mut indices, quad);
+            }
+            let additive_end = indices.len() as u32;
 
-        if self.vertex_capacity < vertices.len() {
-            let capacity = vertices.len().next_power_of_two().max(64);
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("World FX vertices"),
-                size: (capacity * std::mem::size_of::<WorldFxVertex>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.vertex_buffer = Some(buffer);
-            self.vertex_capacity = capacity;
+            if self.vertex_capacity < vertices.len() {
+                let capacity = vertices.len().next_power_of_two().max(64);
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("World FX vertices"),
+                    size: (capacity * std::mem::size_of::<WorldFxVertex>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.vertex_buffer = Some(buffer);
+                self.vertex_capacity = capacity;
+            }
+            if self.index_capacity < indices.len() {
+                let capacity = indices.len().next_power_of_two().max(96);
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("World FX indices"),
+                    size: (capacity * std::mem::size_of::<u32>()) as u64,
+                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.index_buffer = Some(buffer);
+                self.index_capacity = capacity;
+            }
+            if let Some(vb) = &self.vertex_buffer {
+                queue.write_buffer(vb, 0, bytemuck::cast_slice(&vertices));
+            }
+            if let Some(ib) = &self.index_buffer {
+                queue.write_buffer(ib, 0, bytemuck::cast_slice(&indices));
+            }
+            self.shadow_indices = 0..shadow_end;
+            self.ground_alpha_indices = shadow_end..ground_alpha_end;
+            self.alpha_indices = ground_alpha_end..alpha_end;
+            self.ground_additive_indices = alpha_end..ground_additive_end;
+            self.additive_indices = ground_additive_end..additive_end;
         }
-        if self.index_capacity < indices.len() {
-            let capacity = indices.len().next_power_of_two().max(96);
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("World FX indices"),
-                size: (capacity * std::mem::size_of::<u32>()) as u64,
-                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.index_buffer = Some(buffer);
-            self.index_capacity = capacity;
+
+        // Upload textured world FX quads partitioned into Alpha and Additive coalesced runs.
+        self.textured_alpha_runs.clear();
+        self.textured_additive_runs.clear();
+        self.textured_sources.clear();
+        let tex_count = batch.textured_quads.len();
+        if tex_count > 0 {
+            let total_tv = tex_count
+                .checked_mul(4)
+                .ok_or_else(|| "Textured world FX vertex count overflow".to_string())?;
+            let total_ti = tex_count
+                .checked_mul(6)
+                .ok_or_else(|| "Textured world FX index count overflow".to_string())?;
+            u32::try_from(total_tv).map_err(|_| "Textured world FX vertex count exceeds u32")?;
+            u32::try_from(total_ti).map_err(|_| "Textured world FX index count exceeds u32")?;
+
+            let mut t_verts = Vec::with_capacity(total_tv);
+            let mut t_indices = Vec::with_capacity(total_ti);
+            let emit_textured = |t_verts: &mut Vec<TexturedWorldFxVertex>,
+                                 t_indices: &mut Vec<u32>,
+                                 runs: &mut Vec<TexturedWorldFxRun>,
+                                 quad: &TexturedWorldFxQuad,
+                                 mat: &Arc<GpuMaterial>,
+                                 blend_flag: f32| {
+                let base = t_verts.len() as u32;
+                let idx_start = t_indices.len() as u32;
+                for (position, uv) in quad.corners.into_iter().zip(quad.uv) {
+                    t_verts.push(TexturedWorldFxVertex {
+                        position,
+                        uv,
+                        color: quad.color,
+                        blend_flag,
+                    });
+                }
+                t_indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+                let idx_end = t_indices.len() as u32;
+                if let Some(last) = runs.last_mut().filter(|r| Arc::ptr_eq(&r.material, mat)) {
+                    last.index_range.end = idx_end;
+                } else {
+                    runs.push(TexturedWorldFxRun {
+                        material: Arc::clone(mat),
+                        index_range: idx_start..idx_end,
+                    });
+                }
+            };
+
+            for (quad, mat) in batch.textured_quads.iter().zip(resolved_textures.iter()) {
+                self.textured_sources.push(Arc::clone(&quad.texture));
+                if quad.blend == WorldFxBlend::Alpha {
+                    emit_textured(
+                        &mut t_verts,
+                        &mut t_indices,
+                        &mut self.textured_alpha_runs,
+                        quad,
+                        mat,
+                        0.0,
+                    );
+                }
+            }
+            for (quad, mat) in batch.textured_quads.iter().zip(resolved_textures.iter()) {
+                if quad.blend == WorldFxBlend::Additive {
+                    emit_textured(
+                        &mut t_verts,
+                        &mut t_indices,
+                        &mut self.textured_additive_runs,
+                        quad,
+                        mat,
+                        1.0,
+                    );
+                }
+            }
+
+            if self.textured_vertex_capacity < t_verts.len() {
+                let capacity = t_verts.len().next_power_of_two().max(64);
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("World FX textured vertices"),
+                    size: (capacity * std::mem::size_of::<TexturedWorldFxVertex>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.textured_vertex_buffer = Some(buffer);
+                self.textured_vertex_capacity = capacity;
+            }
+            if self.textured_index_capacity < t_indices.len() {
+                let capacity = t_indices.len().next_power_of_two().max(96);
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("World FX textured indices"),
+                    size: (capacity * std::mem::size_of::<u32>()) as u64,
+                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.textured_index_buffer = Some(buffer);
+                self.textured_index_capacity = capacity;
+            }
+            if let Some(vb) = &self.textured_vertex_buffer {
+                queue.write_buffer(vb, 0, bytemuck::cast_slice(&t_verts));
+            }
+            if let Some(ib) = &self.textured_index_buffer {
+                queue.write_buffer(ib, 0, bytemuck::cast_slice(&t_indices));
+            }
         }
-        if let Some(vb) = &self.vertex_buffer {
-            queue.write_buffer(vb, 0, bytemuck::cast_slice(&vertices));
-        }
-        if let Some(ib) = &self.index_buffer {
-            queue.write_buffer(ib, 0, bytemuck::cast_slice(&indices));
-        }
-        self.shadow_indices = 0..shadow_end;
-        self.ground_alpha_indices = shadow_end..ground_alpha_end;
-        self.alpha_indices = ground_alpha_end..alpha_end;
-        self.ground_additive_indices = alpha_end..ground_additive_end;
-        self.additive_indices = ground_additive_end..additive_end;
         Ok(())
     }
 
@@ -678,51 +1038,91 @@ impl WorldFxGpu {
         pass: &mut wgpu::RenderPass<'a>,
         camera_group: &'a wgpu::BindGroup,
     ) {
-        if self.shadow_indices.is_empty()
+        let has_procedural = !(self.shadow_indices.is_empty()
             && self.ground_alpha_indices.is_empty()
             && self.alpha_indices.is_empty()
             && self.ground_additive_indices.is_empty()
-            && self.additive_indices.is_empty()
-        {
+            && self.additive_indices.is_empty());
+        let has_textured =
+            !(self.textured_alpha_runs.is_empty() && self.textured_additive_runs.is_empty());
+        if !has_procedural && !has_textured {
             return;
         }
-        let (Some(vb), Some(ib)) = (&self.vertex_buffer, &self.index_buffer) else {
-            return;
-        };
         pass.set_bind_group(0, camera_group, &[]);
-        pass.set_vertex_buffer(0, vb.slice(..));
-        pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-        if !self.shadow_indices.is_empty() {
-            pass.set_pipeline(&self.ground_alpha_pipeline);
-            pass.draw_indexed(self.shadow_indices.clone(), 0, 0..1);
+        if has_procedural {
+            if let (Some(vb), Some(ib)) = (&self.vertex_buffer, &self.index_buffer) {
+                pass.set_vertex_buffer(0, vb.slice(..));
+                pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                if !self.shadow_indices.is_empty() {
+                    pass.set_pipeline(&self.ground_alpha_pipeline);
+                    pass.draw_indexed(self.shadow_indices.clone(), 0, 0..1);
+                }
+                if !self.ground_alpha_indices.is_empty() {
+                    pass.set_pipeline(&self.ground_alpha_pipeline);
+                    pass.draw_indexed(self.ground_alpha_indices.clone(), 0, 0..1);
+                }
+                if !self.alpha_indices.is_empty() {
+                    pass.set_pipeline(&self.alpha_pipeline);
+                    pass.draw_indexed(self.alpha_indices.clone(), 0, 0..1);
+                }
+            }
         }
-        if !self.ground_alpha_indices.is_empty() {
-            pass.set_pipeline(&self.ground_alpha_pipeline);
-            pass.draw_indexed(self.ground_alpha_indices.clone(), 0, 0..1);
+        if !self.textured_alpha_runs.is_empty() {
+            if let (Some(tvb), Some(tib)) =
+                (&self.textured_vertex_buffer, &self.textured_index_buffer)
+            {
+                pass.set_pipeline(&self.textured_alpha_pipeline);
+                pass.set_vertex_buffer(0, tvb.slice(..));
+                pass.set_index_buffer(tib.slice(..), wgpu::IndexFormat::Uint32);
+                for run in &self.textured_alpha_runs {
+                    pass.set_bind_group(1, &run.material.group, &[]);
+                    pass.draw_indexed(run.index_range.clone(), 0, 0..1);
+                }
+            }
         }
-        if !self.alpha_indices.is_empty() {
-            pass.set_pipeline(&self.alpha_pipeline);
-            pass.draw_indexed(self.alpha_indices.clone(), 0, 0..1);
+        if has_procedural {
+            if let (Some(vb), Some(ib)) = (&self.vertex_buffer, &self.index_buffer) {
+                if !self.ground_additive_indices.is_empty() || !self.additive_indices.is_empty() {
+                    pass.set_vertex_buffer(0, vb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    if !self.ground_additive_indices.is_empty() {
+                        pass.set_pipeline(&self.ground_additive_pipeline);
+                        pass.draw_indexed(self.ground_additive_indices.clone(), 0, 0..1);
+                    }
+                    if !self.additive_indices.is_empty() {
+                        pass.set_pipeline(&self.additive_pipeline);
+                        pass.draw_indexed(self.additive_indices.clone(), 0, 0..1);
+                    }
+                }
+            }
         }
-        if !self.ground_additive_indices.is_empty() {
-            pass.set_pipeline(&self.ground_additive_pipeline);
-            pass.draw_indexed(self.ground_additive_indices.clone(), 0, 0..1);
-        }
-        if !self.additive_indices.is_empty() {
-            pass.set_pipeline(&self.additive_pipeline);
-            pass.draw_indexed(self.additive_indices.clone(), 0, 0..1);
+        if !self.textured_additive_runs.is_empty() {
+            if let (Some(tvb), Some(tib)) =
+                (&self.textured_vertex_buffer, &self.textured_index_buffer)
+            {
+                pass.set_pipeline(&self.textured_additive_pipeline);
+                pass.set_vertex_buffer(0, tvb.slice(..));
+                pass.set_index_buffer(tib.slice(..), wgpu::IndexFormat::Uint32);
+                for run in &self.textured_additive_runs {
+                    pass.set_bind_group(1, &run.material.group, &[]);
+                    pass.draw_indexed(run.index_range.clone(), 0, 0..1);
+                }
+            }
         }
     }
 }
 
 fn validate_world_fx_batch(batch: &WorldFxBatch) -> Result<(), String> {
-    if batch.quads.len() > MAX_WORLD_FX_QUADS {
+    let total = batch.quads.len() + batch.textured_quads.len();
+    if total > MAX_WORLD_FX_QUADS {
         return Err(format!(
-            "World FX quad count {} exceeds maximum {MAX_WORLD_FX_QUADS}",
-            batch.quads.len()
+            "World FX quad count {total} exceeds maximum {MAX_WORLD_FX_QUADS}"
         ));
     }
     for quad in &batch.quads {
+        quad.validate()?;
+    }
+    for quad in &batch.textured_quads {
         quad.validate()?;
     }
     Ok(())
@@ -732,28 +1132,45 @@ impl Renderer {
     /// Update up to `MAX_DYNAMIC_LIGHTS` active world-space point/spot lights.
     /// Rejects nonfinite inputs without mutating current GPU light state.
     pub fn set_dynamic_lights(&mut self, lights: &[DynamicLight]) -> Result<(), String> {
-        let uniform = DynamicLightsUniform::from_slice(lights)?;
-        self.queue
-            .write_buffer(&self.dynamic_lights_buffer, 0, bytemuck::bytes_of(&uniform));
+        let storage = DynamicLightsStorage::from_slice(lights)?;
+        let active_bytes = 16 + storage.count[0] as usize * std::mem::size_of::<GpuDynamicLight>();
+        self.queue.write_buffer(
+            &self.dynamic_lights_buffer,
+            0,
+            &bytemuck::bytes_of(&storage)[..active_bytes],
+        );
         Ok(())
     }
 
     /// Clear all active dynamic lights so scene shading runs untouched.
     pub fn clear_dynamic_lights(&mut self) {
-        let uniform = DynamicLightsUniform::default();
-        self.queue
-            .write_buffer(&self.dynamic_lights_buffer, 0, bytemuck::bytes_of(&uniform));
+        let zero_header = [0u32; 4];
+        self.queue.write_buffer(
+            &self.dynamic_lights_buffer,
+            0,
+            bytemuck::bytes_of(&zero_header),
+        );
     }
 
-    /// Upload a batch of Z-buffered 3D world FX quads (billboards, beams, fire, smoke).
+    /// Upload a batch of Z-buffered 3D world FX quads (procedural and textured billboards, beams, fire, smoke).
     /// Rejects nonfinite inputs without mutating current GPU FX state.
     pub fn set_world_fx(&mut self, batch: &WorldFxBatch) -> Result<(), String> {
-        self.world_fx.upload(&self.device, &self.queue, batch)
+        validate_world_fx_batch(batch)?;
+        let resolved: Vec<Arc<GpuMaterial>> = batch
+            .textured_quads
+            .iter()
+            .map(|q| self.get_or_upload_resident_texture(&q.texture, false, false))
+            .collect();
+        self.world_fx
+            .upload(&self.device, &self.queue, batch, &resolved)
     }
 
     /// Clear all queued 3D world FX quads.
     pub fn clear_world_fx(&mut self) {
         self.world_fx.clear();
+        self.materials
+            .borrow_mut()
+            .retain(|_, cached| cached.source.strong_count() != 0);
     }
 }
 
@@ -762,9 +1179,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dynamic_light_constructors_sanitize_and_pack_uniform_layout() {
+    fn dynamic_light_constructors_sanitize_and_pack_storage_layout() {
+        assert_eq!(MAX_DYNAMIC_LIGHTS, 64);
         assert_eq!(std::mem::size_of::<GpuDynamicLight>(), 64);
-        assert_eq!(std::mem::size_of::<DynamicLightsUniform>(), 16 + 8 * 64);
+        assert_eq!(std::mem::size_of::<DynamicLightsStorage>(), 16 + 64 * 64);
 
         let point = DynamicLight::point([1.0, f32::NAN, -3.0], -5.0, [5.0, -1.0, 0.5], 12.0);
         assert_eq!(point.position, [1.0, 0.0, -3.0]);
@@ -789,11 +1207,11 @@ mod tests {
         // Nonfinite manual struct is rejected.
         let mut bad = DynamicLight::point([0.0; 3], 5.0, [1.0; 3], 1.0);
         bad.position[1] = f32::INFINITY;
-        assert!(DynamicLightsUniform::from_slice(&[bad]).is_err());
+        assert!(DynamicLightsStorage::from_slice(&[bad]).is_err());
 
-        // Disabled lights are skipped and more than MAX_DYNAMIC_LIGHTS truncate to 8.
+        // Disabled lights are skipped and more than MAX_DYNAMIC_LIGHTS truncate to 64.
         let mut list = vec![DynamicLight::default()];
-        for i in 0..12 {
+        for i in 0..72 {
             list.push(DynamicLight::point(
                 [i as f32, 0.0, 0.0],
                 4.0,
@@ -801,10 +1219,11 @@ mod tests {
                 1.0,
             ));
         }
-        let uniform = DynamicLightsUniform::from_slice(&list).unwrap();
-        assert_eq!(uniform.count[0], MAX_DYNAMIC_LIGHTS as u32);
-        assert_eq!(uniform.lights[0].pos_radius[0], 0.0);
-        assert_eq!(uniform.lights[7].pos_radius[0], 7.0);
+        let storage = DynamicLightsStorage::from_slice(&list).unwrap();
+        assert_eq!(storage.count[0], MAX_DYNAMIC_LIGHTS as u32);
+        assert_eq!(storage.lights[0].pos_radius[0], 0.0);
+        assert_eq!(storage.lights[20].pos_radius[0], 20.0);
+        assert_eq!(storage.lights[63].pos_radius[0], 63.0);
 
         // Extreme or inverted spot cosines are clamped cleanly to avoid shader UB.
         let extreme_spot = DynamicLight {
@@ -816,10 +1235,10 @@ mod tests {
             spot_outer_cos: 5.0,
             spot_inner_cos: -0.5,
         };
-        let uniform = DynamicLightsUniform::from_slice(&[extreme_spot]).unwrap();
-        assert_eq!(uniform.lights[0].dir_outer[3], 0.9999);
-        assert_eq!(uniform.lights[0].inner_pad[0], 1.0);
-        assert!(uniform.lights[0].inner_pad[0] > uniform.lights[0].dir_outer[3]);
+        let storage = DynamicLightsStorage::from_slice(&[extreme_spot]).unwrap();
+        assert_eq!(storage.lights[0].dir_outer[3], 0.9999);
+        assert_eq!(storage.lights[0].inner_pad[0], 1.0);
+        assert!(storage.lights[0].inner_pad[0] > storage.lights[0].dir_outer[3]);
     }
 
     #[test]
@@ -888,8 +1307,35 @@ mod tests {
 
         let oversized = WorldFxBatch {
             quads: vec![WorldFxQuad::default(); MAX_WORLD_FX_QUADS + 1],
+            ..Default::default()
         };
         assert!(validate_world_fx_batch(&oversized).is_err());
+
+        let tex = Arc::new(Texture {
+            width: 2,
+            height: 2,
+            rgba: vec![255; 16],
+            repeat: [false; 2],
+        });
+        batch.push_textured_billboard(
+            [1.0, 2.0, 3.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            0.5,
+            1.0,
+            [0.25, 0.0],
+            [0.75, 0.5],
+            [1.0, 0.8, 0.6, 0.9],
+            WorldFxBlend::Alpha,
+            Arc::clone(&tex),
+        );
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch.textured_quads.len(), 1);
+        assert_eq!(batch.textured_quads[0].uv[0], [0.25, 0.5]);
+        assert_eq!(batch.textured_quads[0].uv[2], [0.75, 0.0]);
+        assert!(validate_world_fx_batch(&batch).is_ok());
+        batch.clear();
+        assert!(batch.is_empty());
     }
 
     #[test]
@@ -1505,6 +1951,233 @@ mod gpu_tests {
                     "glass shard leaked outside sharp polygon ({format:?}, phase={phase})"
                 );
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan or Metal adapter; run with --ignored"]
+    fn dynamic_lights_storage_buffer_illuminates_high_indices_20_and_63() {
+        let scene = Scene {
+            meshes: vec![quad_at_z([20, 20, 20, 255], 4.0, -1.0)],
+        };
+        let cam = test_camera();
+        let frame = scene_frame(&cam, vec![0], vec![]);
+
+        for format in [
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        ] {
+            let mut renderer = make_renderer(&scene, format);
+            let baseline = renderer.readback_scene_frame(64, 64, &frame).unwrap();
+            let base_px = pixel_at(&baseline, 64, 32, 32);
+
+            // Populate 64 active lights where 0..64 are far out of range except index 20 (red) and index 63 (blue).
+            let mut lights =
+                vec![
+                    DynamicLight::point([500.0, 500.0, 500.0], 2.0, [1.0, 1.0, 1.0], 2.0);
+                    MAX_DYNAMIC_LIGHTS
+                ];
+            lights[20] = DynamicLight::point([0.0, 0.0, 0.5], 6.0, [1.0, 0.0, 0.0], 2.5);
+            renderer.set_dynamic_lights(&lights[..21]).unwrap();
+            let lit_20 = pixel_at(
+                &renderer.readback_scene_frame(64, 64, &frame).unwrap(),
+                64,
+                32,
+                32,
+            );
+            assert!(
+                lit_20[0] > base_px[0] + 60 && lit_20[2].abs_diff(base_px[2]) <= 3,
+                "light at index 20 did not illuminate quad ({format:?}): base={base_px:?}, lit={lit_20:?}"
+            );
+
+            // Now also enable index 63 (the final slot in the 64-light storage buffer) with bright blue light.
+            lights[63] = DynamicLight::point([0.0, 0.0, 0.5], 6.0, [0.0, 0.0, 1.0], 2.5);
+            renderer.set_dynamic_lights(&lights).unwrap();
+            let lit_20_and_63 = pixel_at(
+                &renderer.readback_scene_frame(64, 64, &frame).unwrap(),
+                64,
+                32,
+                32,
+            );
+            assert!(
+                lit_20_and_63[0] > base_px[0] + 60 && lit_20_and_63[2] > base_px[2] + 60,
+                "light at index 63 did not illuminate quad ({format:?}): base={base_px:?}, lit={lit_20_and_63:?}"
+            );
+
+            // Clearing via 16-byte header write restores exact baseline.
+            renderer.clear_dynamic_lights();
+            let cleared = renderer.readback_scene_frame(64, 64, &frame).unwrap();
+            assert_eq!(cleared, baseline);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan or Metal adapter; run with --ignored"]
+    fn textured_world_fx_alpha_and_additive_respect_depth_occlusion_and_fog_attenuation() {
+        let scene = Scene {
+            meshes: vec![quad_at_z([20, 40, 120, 255], 4.0, 0.0)],
+        };
+        let cam = test_camera();
+        let frame = scene_frame(&cam, vec![0], vec![]);
+
+        let green_tex = Arc::new(Texture {
+            width: 2,
+            height: 2,
+            rgba: [20u8, 220, 30, 255].repeat(4),
+            repeat: [false; 2],
+        });
+        let red_tex = Arc::new(Texture {
+            width: 2,
+            height: 2,
+            rgba: [240u8, 20, 10, 255].repeat(4),
+            repeat: [false; 2],
+        });
+
+        for format in [
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        ] {
+            let mut renderer = make_renderer(&scene, format);
+            let wall_only = renderer.readback_scene_frame(64, 64, &frame).unwrap();
+
+            // 1) Textured Alpha + Additive quads BEHIND the opaque wall (z = -1.5): completely occluded!
+            let mut behind = WorldFxBatch::new();
+            behind.push_textured_billboard(
+                [0.0, 0.0, -1.5],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                1.5,
+                1.5,
+                [0.0, 0.0],
+                [1.0, 1.0],
+                [1.0; 4],
+                WorldFxBlend::Alpha,
+                Arc::clone(&green_tex),
+            );
+            behind.push_textured_billboard(
+                [0.0, 0.0, -1.2],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                1.5,
+                1.5,
+                [0.0, 0.0],
+                [1.0, 1.0],
+                [1.0; 4],
+                WorldFxBlend::Additive,
+                Arc::clone(&red_tex),
+            );
+            renderer.set_world_fx(&behind).unwrap();
+            assert_eq!(
+                renderer.readback_scene_frame(64, 64, &frame).unwrap(),
+                wall_only,
+                "Textured world FX behind opaque wall must be occluded ({format:?})"
+            );
+
+            // 2) Textured Alpha quad IN FRONT of wall (z = +1.0, dist = 3.0 from eye at z = 4.0).
+            let mut alpha_front = WorldFxBatch::new();
+            alpha_front.push_textured_billboard(
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                1.5,
+                1.5,
+                [0.0, 0.0],
+                [1.0, 1.0],
+                [1.0; 4],
+                WorldFxBlend::Alpha,
+                Arc::clone(&green_tex),
+            );
+            renderer.set_world_fx(&alpha_front).unwrap();
+            let alpha_clear = pixel_at(
+                &renderer.readback_scene_frame(64, 64, &frame).unwrap(),
+                64,
+                32,
+                32,
+            );
+            assert!(
+                alpha_clear[1] > 200 && alpha_clear[0] < 35,
+                "Alpha textured FX in front should show green ({format:?}): {alpha_clear:?}"
+            );
+
+            // Enable full blue fog (fog_end = 2.0 < sprite dist = 3.0 -> fog_t = 1.0).
+            renderer
+                .set_lab_environment(
+                    LabEnvironment {
+                        enabled: true,
+                        fog_enabled: true,
+                        fog_start: 0.0,
+                        fog_end: 2.0,
+                        fog_color: [0.0, 0.2, 0.8],
+                        ..Default::default()
+                    },
+                    cam.eye.to_array(),
+                    0.0,
+                )
+                .unwrap();
+            let alpha_fogged = pixel_at(
+                &renderer.readback_scene_frame(64, 64, &frame).unwrap(),
+                64,
+                32,
+                32,
+            );
+            assert!(
+                alpha_fogged[2] > 180 && alpha_fogged[1] < 70,
+                "Alpha textured FX in full fog should blend to fog blue ({format:?}): {alpha_fogged:?}"
+            );
+
+            // 3) Textured Additive quad IN FRONT of wall:
+            //    Without fog -> adds bright red onto wall; WITH full fog (fog_t = 1.0) -> attenuated by (1 - fog_t) = 0!
+            let mut add_front = WorldFxBatch::new();
+            add_front.push_textured_billboard(
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                1.5,
+                1.5,
+                [0.0, 0.0],
+                [1.0, 1.0],
+                [1.0; 4],
+                WorldFxBlend::Additive,
+                Arc::clone(&red_tex),
+            );
+            renderer.set_world_fx(&add_front).unwrap();
+
+            // Measure fogged wall WITHOUT additive FX vs WITH additive FX: must be identical (0 additive glow in 100% fog)!
+            renderer.clear_world_fx();
+            let fogged_wall_only = pixel_at(
+                &renderer.readback_scene_frame(64, 64, &frame).unwrap(),
+                64,
+                32,
+                32,
+            );
+            renderer.set_world_fx(&add_front).unwrap();
+            let add_full_fog = pixel_at(
+                &renderer.readback_scene_frame(64, 64, &frame).unwrap(),
+                64,
+                32,
+                32,
+            );
+            assert!(
+                add_full_fog[0].abs_diff(fogged_wall_only[0]) <= 2
+                    && add_full_fog[1].abs_diff(fogged_wall_only[1]) <= 2
+                    && add_full_fog[2].abs_diff(fogged_wall_only[2]) <= 2,
+                "Additive textured FX must attenuate to zero at fog_t=1.0 ({format:?}): wall={fogged_wall_only:?}, fx={add_full_fog:?}"
+            );
+
+            // Disable fog: additive red textured sprite now glows brightly!
+            renderer
+                .set_lab_environment(LabEnvironment::default(), cam.eye.to_array(), 0.0)
+                .unwrap();
+            let add_no_fog = pixel_at(
+                &renderer.readback_scene_frame(64, 64, &frame).unwrap(),
+                64,
+                32,
+                32,
+            );
+            assert!(
+                add_no_fog[0] > 220,
+                "Additive textured FX without fog should brighten strongly ({format:?}): {add_no_fog:?}"
+            );
         }
     }
 }

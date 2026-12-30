@@ -4,8 +4,8 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    atomic_write_file, binary_profile_path, decode_gstream, encode_gstream, path_absent,
-    read_save_file,
+    atomic_write_file, binary_profile_path_typed, decode_gstream, encode_gstream, path_absent,
+    read_save_file, SaveGameError,
 };
 use crate::game_loadsave_lifecycle::FreerideProfile;
 use crate::load_save_ui::{
@@ -30,15 +30,15 @@ fn stored_name(name: &str) -> &str {
 }
 
 impl ProfileFile {
-    fn new(path: &Path, number: u32, name: &str) -> Result<Self, String> {
+    fn new(path: &Path, number: u32, name: &str) -> Result<Self, SaveGameError> {
         // Reusing a number after a lost .sav must not give a new profile
         // an orphaned slot, even if the player chooses the very same name.
         let slot = path.with_extension("000");
         if !path_absent(&slot)? || !path_absent(&slot.with_added_extension("lhrsave"))? {
-            return Err(format!(
+            return Err(SaveGameError::Validation(format!(
                 "save slot without its profile '{}'",
                 path.display()
-            ));
+            )));
         }
         let mut head = ProfileFileHead {
             magic: PROFILE_MAGIC,
@@ -55,16 +55,32 @@ impl ProfileFile {
         })
     }
 
-    fn read(path: &Path, number: u32) -> Result<Option<Self>, String> {
+    fn read(path: &Path, number: u32) -> Result<Option<Self>, SaveGameError> {
         let Some(bytes) = read_save_file(path)? else {
             return Ok(None);
         };
         let payload = decode_gstream(PROFILE_MAGIC, &bytes)
-            .map_err(|error| format!("invalid profile '{}': {error}", path.display()))?;
-        let head = ProfileFileHead::from_bytes(&payload)
-            .ok_or_else(|| format!("truncated profile header '{}'", path.display()))?;
-        if head.magic != PROFILE_MAGIC || head.version != PROFILE_VERSION || head.number != number {
-            return Err(format!("invalid profile header for '{}'", path.display()));
+            .map_err(|error| error.with_prefix(&format!("invalid profile '{}'", path.display())))?;
+        let head = ProfileFileHead::from_bytes(&payload).ok_or_else(|| {
+            SaveGameError::Truncated(format!("truncated profile header '{}'", path.display()))
+        })?;
+        if head.magic != PROFILE_MAGIC {
+            return Err(SaveGameError::InvalidMagic(format!(
+                "invalid profile header for '{}'",
+                path.display()
+            )));
+        }
+        if head.version != PROFILE_VERSION {
+            return Err(SaveGameError::UnsupportedVersion(format!(
+                "invalid profile header for '{}'",
+                path.display()
+            )));
+        }
+        if head.number != number {
+            return Err(SaveGameError::Validation(format!(
+                "invalid profile header for '{}'",
+                path.display()
+            )));
         }
         let mut header = [0; STREAM_HEAD_BYTES];
         header.copy_from_slice(&bytes[..STREAM_HEAD_BYTES]);
@@ -75,7 +91,7 @@ impl ProfileFile {
         }))
     }
 
-    fn write(mut self, path: &Path, unlocks: FreerideProfile) -> Result<(), String> {
+    fn write(mut self, path: &Path, unlocks: FreerideProfile) -> Result<(), SaveGameError> {
         self.head.freeride_enabled = unlocks.freeride_enabled;
         self.head.freeride_cars = unlocks.freeride_cars;
         self.head.race_cars = unlocks.race_cars;
@@ -96,8 +112,16 @@ impl ProfileFile {
     }
 }
 
+/// Typed variant of [`read_profile_head`] returning structured [`SaveGameError`] diagnostics.
+pub fn read_profile_head_typed(
+    dir: &Path,
+    number: u32,
+) -> Result<Option<ProfileFileHead>, SaveGameError> {
+    Ok(ProfileFile::read(&binary_profile_path_typed(dir, number)?, number)?.map(|file| file.head))
+}
+
 pub fn read_profile_head(dir: &Path, number: u32) -> Result<Option<ProfileFileHead>, String> {
-    Ok(ProfileFile::read(&binary_profile_path(dir, number)?, number)?.map(|file| file.head))
+    read_profile_head_typed(dir, number).map_err(String::from)
 }
 
 /// The menu's persisted choice can be stale. Compare it with the native
@@ -106,12 +130,14 @@ pub(super) fn selected_profile(
     dir: &Path,
     number: u32,
     name: &str,
-) -> Result<Option<ProfileFileHead>, String> {
+) -> Result<Option<ProfileFileHead>, SaveGameError> {
     let name = name.trim();
     if name.is_empty() || name.chars().any(char::is_control) {
-        return Err("invalid active profile name".into());
+        return Err(SaveGameError::Validation(
+            "invalid active profile name".into(),
+        ));
     }
-    let owner = read_profile_head(dir, number)?;
+    let owner = read_profile_head_typed(dir, number)?;
     if let Some(head) = &owner {
         let saved = head.name_str();
         let old_bytes = &name.as_bytes()[..name.len().min(PROFILE_NAME_LENGTH)];
@@ -120,22 +146,27 @@ pub(super) fn selected_profile(
             && !(head.name[..old_bytes.len()].eq_ignore_ascii_case(old_bytes)
                 && head.name[old_bytes.len()] == 0)
         {
-            return Err(format!(
+            return Err(SaveGameError::Validation(format!(
                 "active profile no longer matches mafia{number:03}.sav"
-            ));
+            )));
         }
     }
     Ok(owner)
 }
 
-/// Selecting a profile or writing a companion slot must leave an existing
-/// profile intact, including a user's pre-existing unlocked cars.
-pub fn ensure_profile(dir: &Path, number: u32, name: &str) -> Result<PathBuf, String> {
-    let path = binary_profile_path(dir, number)?;
+/// Typed variant of [`ensure_profile`] returning structured [`SaveGameError`] diagnostics.
+pub fn ensure_profile_typed(dir: &Path, number: u32, name: &str) -> Result<PathBuf, SaveGameError> {
+    let path = binary_profile_path_typed(dir, number)?;
     if ProfileFile::read(&path, number)?.is_none() {
         ProfileFile::new(&path, number, name)?.write(&path, FreerideProfile::NEW_PROFILE)?;
     }
     Ok(path)
+}
+
+/// Selecting a profile or writing a companion slot must leave an existing
+/// profile intact, including a user's pre-existing unlocked cars.
+pub fn ensure_profile(dir: &Path, number: u32, name: &str) -> Result<PathBuf, String> {
+    ensure_profile_typed(dir, number, name).map_err(String::from)
 }
 
 /// A session remembers which profile it started under. All in-game mutations
@@ -148,8 +179,9 @@ pub struct ProfileProgress {
 }
 
 impl ProfileProgress {
-    pub fn open(dir: &Path, number: u32, name: &str) -> Result<Self, String> {
-        let path = binary_profile_path(dir, number)?;
+    /// Typed variant of [`Self::open`] returning structured [`SaveGameError`] diagnostics.
+    pub fn open_typed(dir: &Path, number: u32, name: &str) -> Result<Self, SaveGameError> {
+        let path = binary_profile_path_typed(dir, number)?;
         let initial = ProfileFile::read(&path, number)?.map(|file| file.unlocks());
         Ok(Self {
             path,
@@ -159,13 +191,16 @@ impl ProfileProgress {
         })
     }
 
+    pub fn open(dir: &Path, number: u32, name: &str) -> Result<Self, String> {
+        Self::open_typed(dir, number, name).map_err(String::from)
+    }
+
     pub fn unlocks(&self) -> FreerideProfile {
         self.initial.unwrap_or(FreerideProfile::NEW_PROFILE)
     }
 
-    /// The caller samples the final profile after GarageGameDone, including
-    /// on a failed mission. Re-read unrelated settings before writing.
-    pub fn finish(self, final_unlocks: FreerideProfile) -> Result<(), String> {
+    /// Typed variant of [`Self::finish`] returning structured [`SaveGameError`] diagnostics.
+    pub fn finish_typed(self, final_unlocks: FreerideProfile) -> Result<(), SaveGameError> {
         if final_unlocks == self.unlocks() {
             return Ok(());
         }
@@ -176,12 +211,18 @@ impl ProfileProgress {
                 ProfileFile::new(&self.path, self.number, &self.name)?
             }
             _ => {
-                return Err(format!(
+                return Err(SaveGameError::Validation(format!(
                     "profile '{}' changed during gameplay",
                     self.path.display()
-                ))
+                )))
             }
         };
         file.write(&self.path, final_unlocks)
+    }
+
+    /// The caller samples the final profile after GarageGameDone, including
+    /// on a failed mission. Re-read unrelated settings before writing.
+    pub fn finish(self, final_unlocks: FreerideProfile) -> Result<(), String> {
+        self.finish_typed(final_unlocks).map_err(String::from)
     }
 }

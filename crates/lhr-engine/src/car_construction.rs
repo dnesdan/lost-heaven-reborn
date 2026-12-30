@@ -103,10 +103,10 @@ mod tests {
                 bytes: [0x7d; CAR_CONSTRUCTION_STACK_BYTES],
             },
             CarConstructionRegisters {
-                ebx: 0x1234,
-                ebp: 0x2345,
-                esi: 0x3456,
-                edi: 0x4567,
+                saved_base: 0x1234,
+                saved_frame: 0x2345,
+                saved_source: 0x3456,
+                saved_dest: 0x4567,
                 seh: 0x5678,
             },
             CarInitScratch {
@@ -114,10 +114,10 @@ mod tests {
                 bytes: [0xc3; CAR_INIT_STACK_BYTES],
             },
             CarInitRegisters {
-                ebx: 1,
-                ebp: 2,
-                esi: 3,
-                edi: 4,
+                saved_base: 1,
+                saved_frame: 2,
+                saved_source: 3,
+                saved_dest: 4,
             },
         )
         .unwrap()
@@ -265,10 +265,10 @@ mod tests {
             bytes: [0x6e; CAR_INIT_STACK_BYTES],
         };
         let registers = CarInitRegisters {
-            ebx: 0x11,
-            ebp: 0x22,
-            esi: 0x33,
-            edi: 0x44,
+            saved_base: 0x11,
+            saved_frame: 0x22,
+            saved_source: 0x33,
+            saved_dest: 0x44,
         };
         let car = state
             .into_car_with_init_frame(incoming.clone(), registers)
@@ -299,12 +299,12 @@ mod tests {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CarConstructionRegisters {
-    pub ebx: u32,
-    pub ebp: u32,
-    pub esi: u32,
-    pub edi: u32,
+    pub saved_base: u32,
+    pub saved_frame: u32,
+    pub saved_source: u32,
+    pub saved_dest: u32,
     pub seh: u32,
 }
 
@@ -674,9 +674,9 @@ impl CarConstructionState {
         self.stack_word(0x1c, u32::MAX);
         self.stack_word(0x18, 0x61db28);
         self.stack_word(0x14, self.registers.seh);
-        self.stack_word(8, self.registers.ebx);
-        self.stack_word(4, self.registers.esi);
-        self.stack_word(0, self.registers.edi);
+        self.stack_word(8, self.registers.saved_base);
+        self.stack_word(4, self.registers.saved_source);
+        self.stack_word(0, self.registers.saved_dest);
         self.stack_word(0x10, address);
         self.word(4, 0);
         self.byte(0xc, 1);

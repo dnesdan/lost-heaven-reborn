@@ -16,11 +16,12 @@
 //! its installation. The loaded table survives disposal (it is not a mission
 //! allocation); `Mission_Done` empties the mission's emitter lists and pools.
 //!
-//! Dynamic script particles use the shared table, live model cache and
-//! particle owners. Static effects.bin handles remain a separate boundary.
+//! Dynamic script particles and hydrated static `effects.bin` emitters share
+//! the loaded table, particle pools, and decoded GPU texture cache.
 #![forbid(unsafe_code)]
 
 mod particles;
+pub use particles::{ParticleSprite, TexturedParticleVisual};
 
 use crate::effects_table::{Effect, EffectsTable};
 use crate::frame_transform::FrameKey;
@@ -42,6 +43,31 @@ const CT_EFFECTS_BIN_EFFECT: u16 = 0x3e8;
 const PATH_BUFFER: usize = 128;
 /// `ReadString`'s `char buf[1000]`, read at most 999 bytes.
 const READ_STRING_LIMIT: usize = 999;
+
+/// Pending static emitter record collected during `LoadStaticParticles`,
+/// hydrated into live emitter slots via [`SessionEffects::hydrate_static_emitters_with_driver`].
+#[derive(Clone, Debug)]
+pub(super) struct StaticEmitterRequest {
+    pub(super) effect_id: i32,
+    pub(super) world_pos: [f32; 3],
+    pub(super) world_dir: [f32; 3],
+    pub(super) frame: Option<FrameKey>,
+}
+
+/// Mission-scoped interior-mutable cache of decoded GPU billboard textures for
+/// live `FrameKind::Emitor` frames, keyed by `(TextureKey.0, flags)`.
+#[derive(Default)]
+struct EmitorTextureCache(
+    std::cell::RefCell<std::collections::BTreeMap<(u64, u32), std::sync::Arc<lhr_render::Texture>>>,
+);
+
+impl std::fmt::Debug for EmitorTextureCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmitorTextureCache")
+            .field("len", &self.0.borrow().len())
+            .finish()
+    }
+}
 
 /// `C_effects::Load` (GAME 0x449380) over the installation: `Clear`, then
 /// `ROpen("tables\\effects.tbl")`; a missing table is the `ROpen`-failed
@@ -109,8 +135,10 @@ pub enum StaticParticlesOutcome {
 pub struct SessionEffects {
     state: EffectsState<Effect>,
     dynamic: particles::DynamicParticles,
+    static_emitter_requests: Vec<StaticEmitterRequest>,
     static_particles: Option<StaticParticlesOutcome>,
     table_load_error: Option<String>,
+    emitor_textures: EmitorTextureCache,
 }
 
 impl SessionEffects {
@@ -127,8 +155,10 @@ impl SessionEffects {
         Ok(Self {
             state: effects_create(backend)?,
             dynamic: particles::DynamicParticles::default(),
+            static_emitter_requests: Vec::new(),
             static_particles: None,
             table_load_error: None,
+            emitor_textures: EmitorTextureCache::default(),
         })
     }
 
@@ -139,6 +169,52 @@ impl SessionEffects {
 
     pub fn static_emitter_count(&self) -> usize {
         self.state.static_emitters.len()
+    }
+
+    /// Number of hydrated live static `effects.bin` emitter slots.
+    pub fn active_static_emitter_count(&self) -> usize {
+        self.dynamic.static_slot_count()
+    }
+
+    /// Number of `effects.bin` requests awaiting [`Self::hydrate_static_emitters_with_driver`].
+    pub fn pending_static_emitter_count(&self) -> usize {
+        self.static_emitter_requests.len()
+    }
+
+    /// Number of deduplicated static effect models currently cached.
+    pub fn cached_static_model_count(&self) -> usize {
+        self.dynamic.cached_static_model_count()
+    }
+
+    /// Number of deduplicated decoded GPU particle textures currently cached.
+    pub fn cached_texture_count(&self) -> usize {
+        self.dynamic.cached_texture_count()
+    }
+
+    /// Number of cached decoded `FrameKind::Emitor` billboard GPU textures.
+    pub fn cached_emitor_texture_count(&self) -> usize {
+        self.emitor_textures.0.borrow().len()
+    }
+
+    /// Look up or decode and cache a GPU billboard texture for a live
+    /// `FrameKind::Emitor` frame keyed by `(TextureKey.0, flags)`.
+    pub(crate) fn get_or_cache_emitor_texture<F>(
+        &self,
+        key: (u64, u32),
+        decode: F,
+    ) -> Option<std::sync::Arc<lhr_render::Texture>>
+    where
+        F: FnOnce() -> Option<std::sync::Arc<lhr_render::Texture>>,
+    {
+        if let Some(existing) = self.emitor_textures.0.borrow().get(&key) {
+            return Some(std::sync::Arc::clone(existing));
+        }
+        let decoded = decode()?;
+        self.emitor_textures
+            .0
+            .borrow_mut()
+            .insert(key, std::sync::Arc::clone(&decoded));
+        Some(decoded)
     }
 
     pub fn last_guid(&self) -> i32 {
@@ -154,14 +230,20 @@ impl SessionEffects {
         self.static_particles
     }
 
-    /// Mission-scoped emitter storage `Mission_Done` releases: emitters in
-    /// use, static emitters and every free pool entry. The loaded table is
-    /// process-lifetime natively and is not counted.
+    /// Mission-scoped emitter storage `Mission_Done` / `release_effects`
+    /// releases: emitters in use, static emitters, hydrated static slots,
+    /// pending static requests, free pool entries, and cached models/textures.
+    /// The loaded table is process-lifetime natively and is not counted.
     pub fn live_mission_entries(&self) -> usize {
         self.state.in_use.len()
             + self.state.static_emitters.len()
             + self.state.free_emitters.len()
             + self.dynamic.pooled_entries()
+            + self.dynamic.static_slot_count()
+            + self.static_emitter_requests.len()
+            + self.dynamic.cached_static_model_entries()
+            + self.dynamic.cached_texture_count()
+            + self.emitor_textures.0.borrow().len()
     }
 
     /// `C_effects::Mission_Start` (GAME 0x449180) over the installation.
@@ -187,11 +269,30 @@ impl SessionEffects {
     }
 
     /// `C_effects::Mission_Done` (GAME 0x4491d0): nothing without a started
-    /// mission; otherwise the emitter lists and pools are emptied.
+    /// mission; otherwise the emitter lists, static slots, pending requests,
+    /// pools, and cached models/textures are emptied.
     pub fn mission_done(&mut self) -> bool {
+        let requests = &mut self.static_emitter_requests;
+        let dynamic = &mut self.dynamic;
+        let emitor_textures = &self.emitor_textures;
         effects_mission_done_with(&mut self.state, || {
-            self.dynamic = particles::DynamicParticles::default();
+            requests.clear();
+            *dynamic = particles::DynamicParticles::default();
+            emitor_textures.0.borrow_mut().clear();
         })
+    }
+
+    /// Unconditionally releases all live emitters (both static and dynamic),
+    /// pending static hydration requests, pools, cached static models, and
+    /// cached GPU textures, while keeping the process-lifetime `effects.tbl`.
+    pub fn release_effects(&mut self) {
+        self.state.in_use.clear();
+        self.state.static_emitters.clear();
+        self.state.free_emitters.clear();
+        self.state.last_guid = -1;
+        self.static_emitter_requests.clear();
+        self.dynamic = particles::DynamicParticles::default();
+        self.emitor_textures.0.borrow_mut().clear();
     }
 
     /// `C_effects::LoadStaticParticles` (GAME 0x44ad30) over the mission's
@@ -307,15 +408,17 @@ impl SessionEffects {
     }
 
     /// Static emitter instantiation for `C_effects::CreateSParticle`
-    /// (GAME 0x44a3a0, mafia-re `C_effects.cpp:197-225`): an effect index
+    /// (GAME 0x44a3a0, mafia-re `C_effects.cpp:312-406`): an effect index
     /// outside the table (unsigned compare), an effect without parts, or an
     /// effect without a model name returns with nothing created; otherwise
-    /// records a session-owned static emitter handle released by `Mission_Done`.
+    /// records a session-owned static emitter handle and queues its matrix and
+    /// optional parent frame for [`Self::hydrate_static_emitters_with_driver`], released by
+    /// `Mission_Done`.
     fn create_s_particle(
         &mut self,
         effect: i32,
-        _matrix: Option<&[u8; 0x40]>,
-        _frame: Option<FrameKey>,
+        matrix: Option<&[u8; 0x40]>,
+        frame: Option<FrameKey>,
     ) -> Result<(), String> {
         let Some(table_effect) = self.state.effects.get(effect as u32 as usize) else {
             return Ok(());
@@ -325,8 +428,32 @@ impl SessionEffects {
         }
         let emitter_id = (self.state.static_emitters.len() as u32).saturating_add(1);
         self.state.static_emitters.push(emitter_id);
+        let (world_pos, world_dir) = matrix
+            .map(decode_static_matrix_pos_dir)
+            .unwrap_or(([0.0; 3], [0.0, 1.0, 0.0]));
+        self.static_emitter_requests.push(StaticEmitterRequest {
+            effect_id: effect,
+            world_pos,
+            world_dir,
+            frame,
+        });
         Ok(())
     }
+}
+
+/// Extract `m(3)` (`world_pos`) and `m(1)` (`world_dir`) from a row-major
+/// 4x4 `S_matrix` read from `effects.bin` (`C_effects.cpp:337`).
+fn decode_static_matrix_pos_dir(bytes: &[u8; 0x40]) -> ([f32; 3], [f32; 3]) {
+    let f = |index: usize| {
+        let start = index * 4;
+        f32::from_le_bytes([
+            bytes[start],
+            bytes[start + 1],
+            bytes[start + 2],
+            bytes[start + 3],
+        ])
+    };
+    ([f(12), f(13), f(14)], [f(4), f(5), f(6)])
 }
 
 /// `missions\<name>\effects.bin` from `act_mission->GetMissionName()`
@@ -616,9 +743,28 @@ mod tests {
             Ok(StaticParticlesOutcome::Read { effects: 1 })
         );
         assert_eq!(owner.static_emitter_count(), 1);
+        assert_eq!(owner.pending_static_emitter_count(), 1);
         assert!(owner.mission_done());
         assert_eq!(owner.static_emitter_count(), 0);
+        assert_eq!(owner.pending_static_emitter_count(), 0);
         assert_eq!(owner.live_mission_entries(), 0);
+    }
+
+    #[test]
+    fn release_effects_clears_pending_static_requests_even_before_mission_start() {
+        let mut owner = owner(vec![Effect::default(), modelled()]);
+        let file = chunk(CT_EFFECTS_BIN, &effect_chunk(1, None));
+        assert_eq!(
+            owner.load_static_particles(Some(&file), |_| unreachable!()),
+            Ok(StaticParticlesOutcome::Read { effects: 1 })
+        );
+        assert_eq!(owner.static_emitter_count(), 1);
+        assert_eq!(owner.pending_static_emitter_count(), 1);
+        owner.release_effects();
+        assert_eq!(owner.static_emitter_count(), 0);
+        assert_eq!(owner.pending_static_emitter_count(), 0);
+        assert_eq!(owner.live_mission_entries(), 0);
+        assert_eq!(owner.effects().len(), 2);
     }
 
     #[test]

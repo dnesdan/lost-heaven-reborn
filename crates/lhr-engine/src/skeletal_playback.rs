@@ -85,7 +85,7 @@ impl SkeletalPlaybackModel for SharedAnimationModel<'_> {
         self.update_animation_model()
     }
     fn playback_prepare_pose(&mut self) -> Result<(), ModelError> {
-        self.prepare_skin_pose()
+        self.prepare_skin_pose(true)
     }
 }
 

@@ -1,16 +1,20 @@
 # Progress
 
-## Current state (Milestones 36–62)
+## Current state (Milestones 36–69)
 
-The standalone Rust engine is playable today on Vulkan / Direct3D 12
-(`WGPU_BACKEND=dx12`) / Metal (defaults to Vulkan on Windows) across **all 79/79 retail
-PC Mafia scenes (100% of `a1.dta` + `a8.dta`) with `zero_leaks=true`** on
-teardown, with **all 20/20 story chapters (63/63 story scenes + 4 retail
-intermezzos)** graduated to native `scene2.bin` VM ownership. The repository
-maintains **100.0% non-STL/non-CRT source-ported parity with `mafia-re`
-(`2a0d9f5`)** across `Game.exe`, `LS3DF.dll`, `rw_data.dll`, and `Setup.exe`
-with **zero stubs**; source-ported parity is tracked independently from
-live-wired runtime coverage (detailed in [COVERAGE](../COVERAGE.md)).
+The standalone Rust engine (a 9-crate acyclic workspace enforcing
+`#![forbid(unsafe_code)]` on 7 crates including `lhr-engine`) is playable today
+on Vulkan / Direct3D 12 (`WGPU_BACKEND=dx12`) / Metal (defaults to Vulkan on
+Windows) across **all 79/79 retail PC Mafia scenes (100% of `a1.dta` +
+`a8.dta`) with `zero_leaks=true`** on teardown, with **all 65/65 catalogued
+scenes** (all 20/20 story chapters / 63 story scenes + retail 4-chapter
+intermezzo chain + graduated `TUTORIAL` & `EXTREME`) owned natively by
+`scene2.bin` VM programs and **70/70 retail `A1.dta` scenes** verified (`3,606`
+scripts, `95,612` instructions, 0 unsupported opcodes, `zero_leaks=true`). The
+repository maintains **100.0% non-STL/non-CRT source-ported parity with
+`mafia-re` (`2a0d9f5`)** across `Game.exe`, `LS3DF.dll`, `rw_data.dll`, and
+`Setup.exe` with **zero stubs**; source-ported parity is tracked independently
+from live-wired runtime coverage (detailed in [COVERAGE](../COVERAGE.md)).
 
 - **M36 (3D GPU World FX & Dynamic Lights):** Z-buffered 3D GPU World FX
   (`WorldFxBatch` / `scene.wgsl`: fireballs, flickering Molotov flames, smoke,
@@ -239,14 +243,70 @@ live-wired runtime coverage (detailed in [COVERAGE](../COVERAGE.md)).
   parser fuzz suites (`crates/lhr-assets/tests/parser_fuzz.rs`,
   `crates/lhr-engine/tests/parser_fuzz_and_perf.rs`), 120-tick headless
   benchmark, and golden-pixel HUD regression test.
+- **M63 (`2a520ff` — 100% Retail VM Opcodes, 27/27 Actor Classes & 70-Scene
+  `A1.dta` Verification):** completed **100% retail `MISE01`–`MISE20` VM
+  opcodes (`328/328` + `199 CAR_SETPROJECTOR`)**, all **27/27
+  `C_mission::CreateActor` classes** (adding the final 10 derived classes), the
+  retail 4-chapter intermezzo chain, and `TUTORIAL` & `EXTREME` graduation
+  (`65/65` catalogued scenes), verified across **70/70 retail `A1.dta` scenes**
+  (`3,606` scripts, `95,612` instructions, 0 unsupported opcodes,
+  `zero_leaks=true`) in `crates/lhr-engine/tests/retail_all_chapters_m63.rs`.
+- **M64 (`68d182f` — Structural Refactoring & Build Velocity):** split 7
+  god-files and god-functions, extracted 65k+ inline test LOC into dedicated
+  test modules, unified host runners, replaced manual PNG encoding with the
+  `png` crate, eliminated 319 production `.unwrap()` calls, and enabled
+  incremental dev builds (`debug = 0`, `incremental = true`).
+- **M65 (`4fef14f` — 9-Crate Acyclic Workspace & `#![forbid(unsafe_code)]`):**
+  split the monolithic `lhr-engine` crate into 9 acyclic crates
+  (`lhr-assets`, `lhr-math-native`, `lhr-decomp-parity`, `lhr-script-vm`,
+  `lhr-render`, `lhr-ls3df`, `lhr-ui-hud`, `lhr-engine`, and `lhr-app`
+  providing binary `lhr-engine`), enforced `#![forbid(unsafe_code)]` crate-wide
+  on 7 crates (isolating 100% of `unsafe`/`asm!` to `lhr-math-native` and
+  `crates/lhr-app/src/host_local_time.rs`), and updated `docs/rewrite-overlay.json`.
+- **M66 (GPU Architecture 3.0):** `MAX_DYNAMIC_LIGHTS = 64` storage-buffer
+  dynamic lighting; static GPU mesh residency pool (`ResidentSceneSnapshot` /
+  `SceneGpuSync` with 300-frame eviction hysteresis + VB/IB revision tracking);
+  GPU skeletal skinning (`SkinWeightVertex` + `GpuBoneMatrixPair` + skinned
+  shadow passes `vs_shadow_skinned`/`vs_shadow_cutout_skinned`); and batched
+  GPU 2D HUD (`HudSpriteBatch` with circular radar clip & retail bitmap font
+  atlas via `GpuHudAtlasCache`).
+- **M67 (Visual 3.0):** up to 8 real 3D world-space projectors
+  (`SceneProjector`, `maps/9projector.bmp` headlight beams, brake/reverse
+  projections, native `FrameKind::Projector`); arbitrary-plane Householder
+  planar reflections (vertical wall mirrors such as `autosalon/zrcadlo.4ds` +
+  horizontal water); real 4DS `env_texture` (`maps/env2.bmp`, exact LS3DF
+  `ENVMODE_*`/`ENVBLEND_*`); static `effects.bin` textured animated particles &
+  `FrameKind::Emitor` billboards (`ParticleTextureCache`); per-sector
+  `FogMode::{Linear, Exp, Exp2}` + `VISF_NO_FOG`; and 2-stage cracked glass
+  (`maps/2ft19r.bmp` + `2ft19r+.bmp`, incl. tram `RWINDOW_CRACKED`).
+- **M68 (Native Simulation 2.0):** typed `vehicle_layout` views
+  (`VehicleView`/`VehicleMut`/`WheelRecordRef`/`WheelRecordMut`, eliminating
+  117 x86 register tokens); live `C_Vehicle` 4-wheel raycast suspension +
+  native drivetrain/clutch/gearbox/Ackermann steering + pre-Lock crash vertex
+  deformation (`session_vehicle_native_sim.rs`); and native `WebPath` +
+  `clusters.seg` (`AiSegCorner`) tactical AI director (`session_game_tick/native_ai.rs`:
+  `AiSensors`, cover crouch/peek, `beware_cross_fire` evasion, and strict VM
+  `script_job` guard).
+- **M69 (Native `.mnu` GPU UI, 19-Action Rebind, Pure-Rust AVI/WAV Media &
+  Typed Errors):** native `.mnu`-anchored GPU UI widgets (`RetailMenuCatalog` +
+  `*b"pupu"` retail file-order separator fix across all 95 retail `.mnu`
+  files); 19-row Czech Options & 21-row Controls with interactive keyboard &
+  mouse rebinding across 19 `BindableAction`s (incl. WASD, Fire/Aim, and mouse
+  buttons) with context-aware conflict swap (`rebind_with_swap_all`); pure-Rust
+  uncompressed RIFF/AVI (`BI_RGB` + `01wb` PCM audio) & pure-Rust PCM WAV
+  streaming via `VideoDecoderBackend` (`ffmpeg` optional only for compressed
+  `.bik`/`.avi`); structured typed error enums (`SaveGameError`, `CarSimError`,
+  `ActorInitError`, `MissionSessionError`, `VideoDecodeError`); and native
+  Linux Wayland + X11 windowing via `winit` (`wayland`, `wayland-dlopen`,
+  `wayland-csd-adwaita`).
 
 **Remaining long-term native parity work** (detailed in [GOALS](GOALS.md) and
-[COVERAGE](../COVERAGE.md)): end-to-end installed-data playthrough verification
-across Chapters 4–5, 7, and 9–19, retiring remaining host gameplay helpers
-toward full native actor `GameInit`/tick parity, multi-light/cascaded D3D8
-shadow parity, binary cross-compatibility with arbitrary retail `Game.exe`
+[COVERAGE](../COVERAGE.md)): end-to-end installed-data interactive playthrough
+verification across Chapters 4–5, 7, and 9–19, retiring remaining host gameplay
+helpers toward full native actor `GameInit`/tick parity, multi-light/cascaded
+D3D8 shadow parity, binary cross-compatibility with arbitrary retail `Game.exe`
 mid-mission VM/script save snapshots, and macOS/Linux interactive audio and
-input verification.
+input verification (including native Wayland runtime checks).
 
 The live function rewrite dashboard is generated into [README.md](../README.md)
 by `scripts/rewrite_progress.py`. Full commit history lives in `git log`; the

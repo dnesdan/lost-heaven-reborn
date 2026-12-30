@@ -1357,6 +1357,8 @@ fn gpu_hud_overlay_and_visual_environment_survive_scene_growth_shrink_and_resize
         &ExtractedSceneAtmosphere {
             fog_light: Some(ExtractedFogLight {
                 light_type: 5,
+                fog_mode: lhr_render::FogMode::Linear,
+                density: 0.0,
                 color: [0.333, 0.376, 0.400],
                 near_frac: 0.30,
                 far_frac: 1.00,
@@ -1731,8 +1733,14 @@ fn cutscene_letterbox_telemetry_and_saved_profile_restore_work_as_expected() {
 
 #[test]
 fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
-    let mut open = false;
-    let mut selected = 3usize;
+    use lhr_engine::game_options::{
+        OPTIONS_MENU_EXTENDED_ITEM_COUNT, OPTIONS_ROW_BACK, OPTIONS_ROW_CONTROLS_SUBMENU,
+    };
+
+    let mut state = shared_bridge::OptionsModalState {
+        selected_index: 3,
+        ..shared_bridge::OptionsModalState::default()
+    };
     let mut options = GameOptions::default();
     let mut input = InteractiveInputTracker::default();
 
@@ -1743,8 +1751,7 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
     // Repeat and synthetic KeyO presses do not open the menu.
     assert_eq!(
         handle_options_menu_key(
-            &mut open,
-            &mut selected,
+            &mut state,
             &mut options,
             &mut input,
             KeyCode::KeyO,
@@ -1756,8 +1763,7 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
     );
     assert_eq!(
         handle_options_menu_key(
-            &mut open,
-            &mut selected,
+            &mut state,
             &mut options,
             &mut input,
             KeyCode::KeyO,
@@ -1767,13 +1773,12 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
         ),
         OptionsMenuKeyResult::default()
     );
-    assert!(!open);
+    assert!(!state.open);
 
     // Pressing KeyO opens the options submenu at index 0 and clears movement input.
     assert_eq!(
         handle_options_menu_key(
-            &mut open,
-            &mut selected,
+            &mut state,
             &mut options,
             &mut input,
             KeyCode::KeyO,
@@ -1786,16 +1791,15 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
             changed_or_closed: false,
         }
     );
-    assert!(open);
-    assert_eq!(selected, 0);
+    assert!(state.open);
+    assert_eq!(state.selected_index, 0);
     assert_eq!(input.take_tick_input().forward, 0.0);
 
     // ArrowRight increments music_volume (row 0); ArrowLeft decrements it back.
     let initial_music = options.music_volume;
     assert_eq!(
         handle_options_menu_key(
-            &mut open,
-            &mut selected,
+            &mut state,
             &mut options,
             &mut input,
             KeyCode::ArrowRight,
@@ -1811,8 +1815,7 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
     assert!(options.music_volume > initial_music);
     assert_eq!(
         handle_options_menu_key(
-            &mut open,
-            &mut selected,
+            &mut state,
             &mut options,
             &mut input,
             KeyCode::ArrowLeft,
@@ -1827,11 +1830,10 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
     );
     assert!((options.music_volume - initial_music).abs() < 1e-6);
 
-    // ArrowUp wraps 0 -> 17 ("Zpět"); ArrowDown wraps 17 -> 0 -> 1 -> 2 (speedometer_mph).
+    // ArrowUp wraps 0 -> 18 ("Zpět"); ArrowDown wraps 18 -> 0 -> 1 -> 2 (speedometer_mph).
     assert_eq!(
         handle_options_menu_key(
-            &mut open,
-            &mut selected,
+            &mut state,
             &mut options,
             &mut input,
             KeyCode::ArrowUp,
@@ -1844,11 +1846,10 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
             changed_or_closed: false,
         }
     );
-    assert_eq!(selected, 17);
+    assert_eq!(state.selected_index, OPTIONS_ROW_BACK);
     for expected in [0, 1, 2] {
         let res = handle_options_menu_key(
-            &mut open,
-            &mut selected,
+            &mut state,
             &mut options,
             &mut input,
             KeyCode::ArrowDown,
@@ -1857,15 +1858,14 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
             false,
         );
         assert!(res.consumed && !res.changed_or_closed);
-        assert_eq!(selected, expected);
+        assert_eq!(state.selected_index, expected);
     }
 
     // Enter on row 2 toggles speedometer_mph without closing the menu.
     assert!(!options.speedometer_mph);
     assert_eq!(
         handle_options_menu_key(
-            &mut open,
-            &mut selected,
+            &mut state,
             &mut options,
             &mut input,
             KeyCode::Enter,
@@ -1879,13 +1879,12 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
         }
     );
     assert!(options.speedometer_mph);
-    assert!(open);
+    assert!(state.open);
 
     // WASD navigation (KeyS/KeyW/KeyD/KeyA) works identically to Arrow keys.
     for expected in [3, 4, 5, 6, 7, 8, 9, 10, 11] {
         handle_options_menu_key(
-            &mut open,
-            &mut selected,
+            &mut state,
             &mut options,
             &mut input,
             KeyCode::KeyS,
@@ -1893,14 +1892,13 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
             false,
             false,
         );
-        assert_eq!(selected, expected);
+        assert_eq!(state.selected_index, expected);
     }
     // Row 11 = sun_shadows, row 12 = planar_reflections; toggle via KeyD / KeyA.
     let initial_shadows = options.sun_shadows;
     assert_eq!(
         handle_options_menu_key(
-            &mut open,
-            &mut selected,
+            &mut state,
             &mut options,
             &mut input,
             KeyCode::KeyD,
@@ -1915,8 +1913,7 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
     );
     assert_eq!(options.sun_shadows, !initial_shadows);
     handle_options_menu_key(
-        &mut open,
-        &mut selected,
+        &mut state,
         &mut options,
         &mut input,
         KeyCode::KeyS,
@@ -1924,11 +1921,10 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
         false,
         false,
     );
-    assert_eq!(selected, 12);
+    assert_eq!(state.selected_index, 12);
     let initial_reflections = options.planar_reflections;
     handle_options_menu_key(
-        &mut open,
-        &mut selected,
+        &mut state,
         &mut options,
         &mut input,
         KeyCode::KeyA,
@@ -1940,8 +1936,7 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
 
     // Advance through rows 13..=16 (display_mode, resolution_preset, vsync, key_bindings).
     handle_options_menu_key(
-        &mut open,
-        &mut selected,
+        &mut state,
         &mut options,
         &mut input,
         KeyCode::ArrowDown,
@@ -1949,11 +1944,10 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
         false,
         false,
     );
-    assert_eq!(selected, 13);
+    assert_eq!(state.selected_index, 13);
     let initial_display_mode = options.display_mode;
     handle_options_menu_key(
-        &mut open,
-        &mut selected,
+        &mut state,
         &mut options,
         &mut input,
         KeyCode::ArrowRight,
@@ -1964,8 +1958,7 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
     assert_ne!(options.display_mode, initial_display_mode);
 
     handle_options_menu_key(
-        &mut open,
-        &mut selected,
+        &mut state,
         &mut options,
         &mut input,
         KeyCode::ArrowDown,
@@ -1973,11 +1966,10 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
         false,
         false,
     );
-    assert_eq!(selected, 14);
+    assert_eq!(state.selected_index, 14);
     let initial_res = options.resolution_preset;
     handle_options_menu_key(
-        &mut open,
-        &mut selected,
+        &mut state,
         &mut options,
         &mut input,
         KeyCode::ArrowRight,
@@ -1988,8 +1980,7 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
     assert_ne!(options.resolution_preset, initial_res);
 
     handle_options_menu_key(
-        &mut open,
-        &mut selected,
+        &mut state,
         &mut options,
         &mut input,
         KeyCode::ArrowDown,
@@ -1997,11 +1988,10 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
         false,
         false,
     );
-    assert_eq!(selected, 15);
+    assert_eq!(state.selected_index, 15);
     let initial_vsync = options.vsync;
     handle_options_menu_key(
-        &mut open,
-        &mut selected,
+        &mut state,
         &mut options,
         &mut input,
         KeyCode::Enter,
@@ -2012,8 +2002,7 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
     assert_eq!(options.vsync, !initial_vsync);
 
     handle_options_menu_key(
-        &mut open,
-        &mut selected,
+        &mut state,
         &mut options,
         &mut input,
         KeyCode::ArrowDown,
@@ -2021,11 +2010,10 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
         false,
         false,
     );
-    assert_eq!(selected, 16);
+    assert_eq!(state.selected_index, 16);
     let initial_preset = options.key_bindings.preset_label();
     handle_options_menu_key(
-        &mut open,
-        &mut selected,
+        &mut state,
         &mut options,
         &mut input,
         KeyCode::ArrowRight,
@@ -2035,10 +2023,9 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
     );
     assert_ne!(options.key_bindings.preset_label(), initial_preset);
 
-    // Navigate to row 17 ("Zpět") and press Enter to close.
+    // Row 17 = "Nastavení kláves..."; Enter opens Controls sub-screen, Esc returns to root.
     handle_options_menu_key(
-        &mut open,
-        &mut selected,
+        &mut state,
         &mut options,
         &mut input,
         KeyCode::ArrowDown,
@@ -2046,11 +2033,42 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
         false,
         false,
     );
-    assert_eq!(selected, 17);
+    assert_eq!(state.selected_index, OPTIONS_ROW_CONTROLS_SUBMENU);
+    handle_options_menu_key(
+        &mut state,
+        &mut options,
+        &mut input,
+        KeyCode::Enter,
+        ElementState::Pressed,
+        false,
+        false,
+    );
+    assert!(state.open && state.controls_open);
+    handle_options_menu_key(
+        &mut state,
+        &mut options,
+        &mut input,
+        KeyCode::Escape,
+        ElementState::Pressed,
+        false,
+        false,
+    );
+    assert!(state.open && !state.controls_open);
+
+    // Navigate to row 18 ("Zpět") and press Enter to close.
+    handle_options_menu_key(
+        &mut state,
+        &mut options,
+        &mut input,
+        KeyCode::ArrowDown,
+        ElementState::Pressed,
+        false,
+        false,
+    );
+    assert_eq!(state.selected_index, OPTIONS_ROW_BACK);
     assert_eq!(
         handle_options_menu_key(
-            &mut open,
-            &mut selected,
+            &mut state,
             &mut options,
             &mut input,
             KeyCode::Enter,
@@ -2063,12 +2081,11 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
             changed_or_closed: true,
         }
     );
-    assert!(!open);
+    assert!(!state.open);
 
-    // Re-open with KeyO, verify KeyW wraps 0 -> 17, and close with Escape.
+    // Re-open with KeyO, verify KeyW wraps 0 -> 18, and close with Escape.
     handle_options_menu_key(
-        &mut open,
-        &mut selected,
+        &mut state,
         &mut options,
         &mut input,
         KeyCode::KeyO,
@@ -2076,10 +2093,9 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
         false,
         false,
     );
-    assert!(open);
+    assert!(state.open);
     handle_options_menu_key(
-        &mut open,
-        &mut selected,
+        &mut state,
         &mut options,
         &mut input,
         KeyCode::KeyW,
@@ -2087,11 +2103,10 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
         false,
         false,
     );
-    assert_eq!(selected, 17);
+    assert_eq!(state.selected_index, OPTIONS_ROW_BACK);
     assert_eq!(
         handle_options_menu_key(
-            &mut open,
-            &mut selected,
+            &mut state,
             &mut options,
             &mut input,
             KeyCode::Escape,
@@ -2104,12 +2119,11 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
             changed_or_closed: true,
         }
     );
-    assert!(!open);
+    assert!(!state.open);
 
-    // Re-open with KeyO and toggle closed with KeyO.
+    // Re-open with KeyO and toggle closed with KeyO on root screen.
     handle_options_menu_key(
-        &mut open,
-        &mut selected,
+        &mut state,
         &mut options,
         &mut input,
         KeyCode::KeyO,
@@ -2117,11 +2131,10 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
         false,
         false,
     );
-    assert!(open);
+    assert!(state.open);
     assert_eq!(
         handle_options_menu_key(
-            &mut open,
-            &mut selected,
+            &mut state,
             &mut options,
             &mut input,
             KeyCode::KeyO,
@@ -2134,20 +2147,207 @@ fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
             changed_or_closed: true,
         }
     );
-    assert!(!open);
+    assert!(!state.open);
 
-    // Verify overlay construction shape matches Czech Options specification.
-    let overlay = PauseMenuOverlay {
-        title: "NASTAVENÍ".into(),
-        items: options.menu_items(),
-        selected_index: selected,
-        footer_hint: "Šipky / WASD: Výběr / Změnit  |  Enter: Potvrdit  |  Esc: Zpět".into(),
-    };
+    // Verify 19-row extended overlay shape matches Czech Options specification.
+    let overlay = shared_bridge::build_options_menu_overlay(&options, &state);
     assert_eq!(overlay.title, "NASTAVENÍ");
-    assert_eq!(overlay.items.len(), options.menu_items().len());
-    assert_eq!(overlay.items.len(), 18);
+    assert_eq!(overlay.items.len(), OPTIONS_MENU_EXTENDED_ITEM_COUNT);
+    assert_eq!(overlay.items.len(), 19);
     assert_eq!(overlay.items[2], "Jednotky rychlosti: MPH");
-    assert_eq!(overlay.items[17], "Zpět");
+    assert_eq!(
+        overlay.items[OPTIONS_ROW_CONTROLS_SUBMENU],
+        "Nastavení kláves..."
+    );
+    assert_eq!(overlay.items[OPTIONS_ROW_BACK], "Zpět");
+}
+
+#[test]
+fn in_game_options_interactive_rebind_captures_key_o_mouse_conflicts_and_esc_cancel() {
+    use lhr_engine::game_options::OPTIONS_ROW_CONTROLS_SUBMENU;
+
+    let mut state = shared_bridge::OptionsModalState::default();
+    let mut options = GameOptions::default();
+    let mut input = InteractiveInputTracker::default();
+
+    // Open Options via KeyO, jump to row 17 ("Nastavení kláves..."), press Enter.
+    handle_options_menu_key(
+        &mut state,
+        &mut options,
+        &mut input,
+        KeyCode::KeyO,
+        ElementState::Pressed,
+        false,
+        false,
+    );
+    state.selected_index = OPTIONS_ROW_CONTROLS_SUBMENU;
+    handle_options_menu_key(
+        &mut state,
+        &mut options,
+        &mut input,
+        KeyCode::Enter,
+        ElementState::Pressed,
+        false,
+        false,
+    );
+    assert!(state.open && state.controls_open);
+
+    // Enter capture on MoveForward (row 0), press KeyO -> MUST bind KeyO instead of closing Options!
+    handle_options_menu_key(
+        &mut state,
+        &mut options,
+        &mut input,
+        KeyCode::Enter,
+        ElementState::Pressed,
+        false,
+        false,
+    );
+    assert!(state.is_capturing());
+    let key_o_bind = handle_options_menu_key(
+        &mut state,
+        &mut options,
+        &mut input,
+        KeyCode::KeyO,
+        ElementState::Pressed,
+        false,
+        false,
+    );
+    assert_eq!(
+        key_o_bind,
+        OptionsMenuKeyResult {
+            consumed: true,
+            changed_or_closed: true,
+        }
+    );
+    assert!(state.open && state.controls_open && !state.is_capturing());
+    assert_eq!(
+        options.key_bindings.key_for(BindableAction::MoveForward),
+        "KeyO"
+    );
+
+    // Rebind MoveForward to KeyQ -> saved cleanly.
+    handle_options_menu_key(
+        &mut state,
+        &mut options,
+        &mut input,
+        KeyCode::Enter,
+        ElementState::Pressed,
+        false,
+        false,
+    );
+    let key_q_bind = handle_options_menu_key(
+        &mut state,
+        &mut options,
+        &mut input,
+        KeyCode::KeyQ,
+        ElementState::Pressed,
+        false,
+        false,
+    );
+    assert!(key_q_bind.consumed && key_q_bind.changed_or_closed);
+    assert_eq!(
+        options.key_bindings.key_for(BindableAction::MoveForward),
+        "KeyQ"
+    );
+
+    // Rebind Reload to MouseMiddle via handle_options_modal_mouse -> saved cleanly.
+    state.controls_selected_index = BindableAction::ALL
+        .iter()
+        .position(|&a| a == BindableAction::Reload)
+        .expect("Reload index");
+    handle_options_menu_key(
+        &mut state,
+        &mut options,
+        &mut input,
+        KeyCode::Enter,
+        ElementState::Pressed,
+        false,
+        false,
+    );
+    assert_eq!(
+        shared_bridge::handle_options_modal_mouse(&mut state, &mut options, MouseButton::Middle,),
+        shared_bridge::OptionsMenuKeyOutcome::RefreshOverlay { save: true }
+    );
+    assert_eq!(
+        options.key_bindings.key_for(BindableAction::Reload),
+        "MouseMiddle"
+    );
+
+    // Press Esc during capture -> cancels WITHOUT closing Controls or Options.
+    handle_options_menu_key(
+        &mut state,
+        &mut options,
+        &mut input,
+        KeyCode::Enter,
+        ElementState::Pressed,
+        false,
+        false,
+    );
+    assert!(state.is_capturing());
+    handle_options_menu_key(
+        &mut state,
+        &mut options,
+        &mut input,
+        KeyCode::Escape,
+        ElementState::Pressed,
+        false,
+        false,
+    );
+    assert!(!state.is_capturing());
+    assert!(state.controls_open && state.open);
+
+    // Conflict dialog: bind MoveForward (currently KeyQ) to KeyA (MoveLeft) -> Ano swaps!
+    state.controls_selected_index = 0;
+    handle_options_menu_key(
+        &mut state,
+        &mut options,
+        &mut input,
+        KeyCode::Enter,
+        ElementState::Pressed,
+        false,
+        false,
+    );
+    handle_options_menu_key(
+        &mut state,
+        &mut options,
+        &mut input,
+        KeyCode::KeyA,
+        ElementState::Pressed,
+        false,
+        false,
+    );
+    assert!(state.pending_conflict.is_some());
+    // Pressing KeyO while conflict dialog is open must NOT close Options.
+    handle_options_menu_key(
+        &mut state,
+        &mut options,
+        &mut input,
+        KeyCode::KeyO,
+        ElementState::Pressed,
+        false,
+        false,
+    );
+    assert!(state.open && state.controls_open && state.pending_conflict.is_some());
+    // Confirm Ano (Enter) -> swaps KeyA <-> KeyQ!
+    let swap_res = handle_options_menu_key(
+        &mut state,
+        &mut options,
+        &mut input,
+        KeyCode::Enter,
+        ElementState::Pressed,
+        false,
+        false,
+    );
+    assert!(swap_res.consumed && swap_res.changed_or_closed);
+    assert!(state.pending_conflict.is_none());
+    assert_eq!(
+        options.key_bindings.key_for(BindableAction::MoveForward),
+        "KeyA"
+    );
+    assert_eq!(
+        options.key_bindings.key_for(BindableAction::MoveLeft),
+        "KeyQ"
+    );
 }
 
 #[test]
@@ -4119,4 +4319,446 @@ fn rebound_crouch_and_melee_block_do_not_double_trigger_and_left_handed_preset_u
     let lshift_tick = lh_tracker.take_tick_input_with_options(&left_handed_opts);
     assert!(lshift_tick.sprint_or_handbrake);
     assert!(!lshift_tick.handbrake);
+}
+
+#[test]
+fn scene_gpu_sync_resident_pool_hysteresis_evicts_past_300_frames_and_enforces_cap() {
+    let make_key = |id: u32| StaticMeshKey::Mirror {
+        frame_id: id,
+        texture_ptr: 0,
+    };
+
+    assert_eq!(RESIDENT_POOL_EVICT_AFTER_FRAMES, 300);
+    assert_eq!(RESIDENT_POOL_MAX_ENTRIES, 8192);
+
+    let mut sync = SceneGpuSync::default();
+    let key_a = make_key(1);
+    let key_b = make_key(2);
+    let key_c = make_key(3);
+    let key_unknown = make_key(999);
+
+    sync.insert_resident_entry_for_test(key_a, ResidentMeshId(1), 10);
+    sync.insert_resident_entry_for_test(key_b, ResidentMeshId(2), 11);
+    sync.insert_resident_entry_for_test(key_c, ResidentMeshId(3), 50);
+
+    assert!(sync.is_resident(key_a));
+    assert!(sync.is_resident(key_b));
+    assert!(sync.is_resident(key_c));
+    assert!(!sync.is_resident(key_unknown));
+
+    // At frame 310: key_a age == 300 (<= 300) must be retained along with key_b and key_c.
+    let evicted_at_310 = sync.evict_resident_entries_for_test(310);
+    assert!(evicted_at_310.is_empty());
+    assert_eq!(sync.resident_pool_len(), 3);
+    assert!(sync.is_resident(key_a));
+
+    // At frame 311: key_a age == 301 (> 300) is evicted; key_b (age 300) and key_c remain.
+    let evicted_at_311 = sync.evict_resident_entries_for_test(311);
+    assert_eq!(evicted_at_311, vec![ResidentMeshId(1)]);
+    assert_eq!(sync.resident_pool_len(), 2);
+    assert!(!sync.is_resident(key_a));
+    assert!(sync.is_resident(key_b));
+    assert!(sync.is_resident(key_c));
+
+    // Capacity cap (> 8192): evicts the oldest entries from prior frames down to 8192.
+    let mut capped = SceneGpuSync::default();
+    for i in 0..8195u32 {
+        let last_used = if i < 3 { 320 } else { 321 + u64::from(i % 4) };
+        capped.insert_resident_entry_for_test(make_key(10_000 + i), ResidentMeshId(i), last_used);
+    }
+    let cap_evicted = capped.evict_resident_entries_for_test(400);
+    assert_eq!(capped.resident_pool_len(), RESIDENT_POOL_MAX_ENTRIES);
+    assert_eq!(
+        cap_evicted,
+        vec![ResidentMeshId(0), ResidentMeshId(1), ResidentMeshId(2)]
+    );
+
+    // Entries touched on the current frame (`last_used_frame == frame_counter`) are
+    // never evicted mid-frame even if current-frame entries exceed `max_entries`.
+    let mut active_pool = std::collections::HashMap::new();
+    for i in 0..3u32 {
+        active_pool.insert(
+            make_key(50_000 + i),
+            ResidentPoolEntry {
+                id: ResidentMeshId(i),
+                last_used_frame: 50,
+                water_local_y: None,
+                dynamic_lighting_fp: None,
+                dynamic_vertex_fp: None,
+            },
+        );
+    }
+    let active_evicted = evict_stale_resident_entries(&mut active_pool, 50, 300, 2);
+    assert!(active_evicted.is_empty());
+    assert_eq!(active_pool.len(), 3);
+
+    // Dynamic vertex fingerprinting distinguishes position and UV mutations.
+    let base_verts = [
+        Vertex {
+            position: [0.0, 1.0, 2.0],
+            uv: [0.25, 0.75],
+        },
+        Vertex {
+            position: [1.0, 0.0, -1.0],
+            uv: [0.5, 0.5],
+        },
+    ];
+    let mut moved_verts = base_verts;
+    moved_verts[0].position[1] = 1.5;
+    let mut uv_verts = base_verts;
+    uv_verts[1].uv[0] = 0.75;
+    assert_eq!(
+        mesh_vertices_fingerprint(&base_verts),
+        mesh_vertices_fingerprint(&base_verts)
+    );
+    assert_ne!(
+        mesh_vertices_fingerprint(&base_verts),
+        mesh_vertices_fingerprint(&moved_verts)
+    );
+    assert_ne!(
+        mesh_vertices_fingerprint(&base_verts),
+        mesh_vertices_fingerprint(&uv_verts)
+    );
+}
+
+#[test]
+fn hud_uses_cpu_fallback_routes_live_driving_to_gpu_and_modals_to_cpu() {
+    // Live on-foot gameplay -> GPU HudSpriteBatch.
+    let on_foot = LiveHudTelemetry {
+        health: 100,
+        max_health: 100,
+        mission_label: "FREERIDE".into(),
+        ..LiveHudTelemetry::default()
+    };
+    assert!(!hud_uses_cpu_fallback(&on_foot, false));
+
+    // Live driving gameplay -> GPU HudSpriteBatch.
+    let driving = LiveHudTelemetry {
+        in_car: true,
+        speed_kmh: 72.5,
+        car_gear: 3,
+        car_rpm_norm: 0.65,
+        headlights_on: true,
+        mission_label: "MISE01".into(),
+        ..on_foot.clone()
+    };
+    assert!(!hud_uses_cpu_fallback(&driving, false));
+
+    // Live cutscene letterbox without modal -> GPU HudSpriteBatch.
+    let cutscene = LiveHudTelemetry {
+        cutscene_letterbox: true,
+        subtitle_text: Some("Lost Heaven, 1930.".into()),
+        ..LiveHudTelemetry::default()
+    };
+    assert!(!hud_uses_cpu_fallback(&cutscene, false));
+
+    // Live racing championship (modal closed) -> GPU HudSpriteBatch.
+    let live_championship = LiveHudTelemetry {
+        in_car: true,
+        championship_hud: Some(ChampionshipHudOverlay {
+            show_modal: false,
+            ..ChampionshipHudOverlay::default()
+        }),
+        ..driving.clone()
+    };
+    assert!(!hud_uses_cpu_fallback(&live_championship, false));
+
+    // Script menu open -> CPU fallback overlay.
+    assert!(hud_uses_cpu_fallback(&driving, true));
+
+    // Pause menu modal -> CPU fallback overlay.
+    let pause_modal = LiveHudTelemetry {
+        pause_menu: Some(PauseMenuOverlay::czech_default(0)),
+        ..driving.clone()
+    };
+    assert!(hud_uses_cpu_fallback(&pause_modal, false));
+
+    // Options menu modal -> CPU fallback overlay.
+    let options_modal = LiveHudTelemetry {
+        options_menu: Some(PauseMenuOverlay::czech_default(0)),
+        ..driving.clone()
+    };
+    assert!(hud_uses_cpu_fallback(&options_modal, false));
+
+    // Full city map -> CPU fallback overlay.
+    let map_modal = LiveHudTelemetry {
+        full_map_open: true,
+        ..driving.clone()
+    };
+    assert!(hud_uses_cpu_fallback(&map_modal, false));
+
+    // Carcyclopedia info plate -> CPU fallback overlay.
+    let carcyclopedia_modal = LiveHudTelemetry {
+        carcyclopedia: Some(CarcyclopediaHudCard {
+            car_name: "Bolt Ace".into(),
+            manufacturer_class: "Tudor".into(),
+            index_label: "1 / 51".into(),
+            color_count: 4,
+            description_lines: vec!["Klasický vůz.".into()],
+            auto_rotate: true,
+            footer_hint: CarcyclopediaHudCard::DEFAULT_FOOTER_HINT.into(),
+        }),
+        ..LiveHudTelemetry::default()
+    };
+    assert!(hud_uses_cpu_fallback(&carcyclopedia_modal, false));
+
+    // Credits screen -> CPU fallback overlay.
+    let credits_modal = LiveHudTelemetry {
+        credits_screen: Some(CreditsOverlay {
+            header: "TVŮRCI".into(),
+            lines: Vec::new(),
+            scroll_y: 0.0,
+            total_height: 100.0,
+            footer_hint: "ESC".into(),
+        }),
+        ..LiveHudTelemetry::default()
+    };
+    assert!(hud_uses_cpu_fallback(&credits_modal, false));
+
+    // Scene selector modal -> CPU fallback overlay.
+    let selector_modal = LiveHudTelemetry {
+        scene_selector: Some(SceneSelectorOverlay {
+            title: "MISE".into(),
+            items: vec!["mise01".into()],
+            selected_index: 0,
+            footer_hint: "ENTER".into(),
+        }),
+        ..LiveHudTelemetry::default()
+    };
+    assert!(hud_uses_cpu_fallback(&selector_modal, false));
+
+    // Championship standings/setup modal -> CPU fallback overlay.
+    let champ_modal = LiveHudTelemetry {
+        championship_hud: Some(ChampionshipHudOverlay {
+            show_modal: true,
+            ..ChampionshipHudOverlay::default()
+        }),
+        ..driving.clone()
+    };
+    assert!(hud_uses_cpu_fallback(&champ_modal, false));
+
+    // Sniper scope / GameOver / Busted / CampaignFailed -> CPU fallback overlay.
+    for state in [
+        LiveHudTelemetry {
+            sniper_scope_active: true,
+            ..on_foot.clone()
+        },
+        LiveHudTelemetry {
+            game_over: true,
+            ..on_foot.clone()
+        },
+        LiveHudTelemetry {
+            busted: true,
+            ..on_foot.clone()
+        },
+        LiveHudTelemetry {
+            campaign_failed: true,
+            ..on_foot
+        },
+    ] {
+        assert!(hud_uses_cpu_fallback(&state, false));
+    }
+}
+
+#[test]
+fn resident_o1_bounds_camera_helpers_match_interior_room_framing() {
+    let bounds = Some((
+        glam::Vec3::new(-6.0, 0.0, -5.0),
+        glam::Vec3::new(6.0, 4.0, 5.0),
+    ));
+    let inside = SceneCameraPose {
+        frame_name: "Camera".into(),
+        eye_pc: [1.0, 1.8, 0.5],
+        forward_pc: [0.0, 0.0, 1.0],
+        up_pc: [0.0, 1.0, 0.0],
+        vertical_fov_radians: 50.0_f32.to_radians(),
+        near: 0.1,
+        far: 500.0,
+    };
+    let outside = SceneCameraPose {
+        eye_pc: [50.0, 20.0, 50.0],
+        ..inside.clone()
+    };
+    assert!(pose_eye_is_near_bounds_gpu(&inside, bounds));
+    assert!(!pose_eye_is_near_bounds_gpu(&outside, bounds));
+
+    let fallback = compute_interior_room_camera_from_bounds(bounds)
+        .expect("O(1) bounds must produce an interior room camera");
+    assert!(pose_eye_is_near_bounds_gpu(&fallback, bounds));
+    assert!(compute_interior_room_camera_from_bounds(None).is_none());
+}
+
+#[test]
+fn interactive_input_tracker_dispatches_rebound_ijkl_movement_and_mouse_bindings() {
+    let mut options = GameOptions::default();
+    assert!(options
+        .key_bindings
+        .rebind_with_swap(BindableAction::MoveForward, "KeyI")
+        .is_ok());
+    assert!(options
+        .key_bindings
+        .rebind_with_swap(BindableAction::MoveBackward, "KeyK")
+        .is_ok());
+    assert!(options
+        .key_bindings
+        .rebind_with_swap(BindableAction::MoveLeft, "KeyJ")
+        .is_ok());
+    assert!(options
+        .key_bindings
+        .rebind_with_swap(BindableAction::MoveRight, "KeyL")
+        .is_ok());
+    assert!(options
+        .key_bindings
+        .rebind_with_swap(BindableAction::Reload, "MouseMiddle")
+        .is_ok());
+    assert!(options
+        .key_bindings
+        .rebind_with_swap(BindableAction::Fire, "KeyE")
+        .is_ok());
+    assert!(options
+        .key_bindings
+        .rebind_with_swap(BindableAction::Aim, "MouseBack")
+        .is_ok());
+
+    let mut tracker = InteractiveInputTracker::default();
+
+    // Old WASD keys must NOT produce movement when rebound to I/J/K/L.
+    for key in [KeyCode::KeyW, KeyCode::KeyA, KeyCode::KeyS, KeyCode::KeyD] {
+        let _ = tracker.on_key_with_bindings(
+            key,
+            ElementState::Pressed,
+            false,
+            false,
+            &options.key_bindings,
+        );
+    }
+    let old_wasd = tracker.take_tick_input_with_options(&options);
+    assert_eq!(old_wasd.forward, 0.0);
+    assert_eq!(old_wasd.backward, 0.0);
+    assert_eq!(old_wasd.left, 0.0);
+    assert_eq!(old_wasd.right, 0.0);
+    tracker.on_focus_lost();
+
+    // Rebound IJKL drives movement cleanly without triggering fixed KeyL headlights;
+    // Arrow keys remain available for keyboard camera orbit.
+    for key in [KeyCode::KeyI, KeyCode::KeyL, KeyCode::ArrowRight] {
+        let _ = tracker.on_key_with_bindings(
+            key,
+            ElementState::Pressed,
+            false,
+            false,
+            &options.key_bindings,
+        );
+    }
+    let ijkl_tick = tracker.take_tick_input_with_options(&options);
+    assert_eq!(ijkl_tick.forward, 1.0);
+    assert_eq!(ijkl_tick.backward, 0.0);
+    assert_eq!(ijkl_tick.left, 0.0);
+    assert_eq!(ijkl_tick.right, 1.0);
+    assert!(!ijkl_tick.toggle_headlights);
+    assert!(ijkl_tick.look_yaw_delta > 0.0);
+    tracker.on_focus_lost();
+
+    // KeyK + KeyJ drive backward + left cleanly.
+    for key in [KeyCode::KeyK, KeyCode::KeyJ] {
+        let _ = tracker.on_key_with_bindings(
+            key,
+            ElementState::Pressed,
+            false,
+            false,
+            &options.key_bindings,
+        );
+    }
+    let kj_tick = tracker.take_tick_input_with_options(&options);
+    assert_eq!(kj_tick.backward, 1.0);
+    assert_eq!(kj_tick.left, 1.0);
+    assert!(!kj_tick.siren_toggle_pressed);
+    tracker.on_focus_lost();
+
+    // MouseMiddle triggers Reload; KeyE triggers Fire; old MouseLeft does NOT fire.
+    tracker.on_mouse_button_with_bindings(
+        MouseButton::Left,
+        ElementState::Pressed,
+        &options.key_bindings,
+    );
+    let old_lmb = tracker.take_tick_input_with_options(&options);
+    assert!(!old_lmb.fire_weapon);
+    assert!(old_lmb.enter_exit_car_pressed);
+
+    tracker.on_mouse_button_with_bindings(
+        MouseButton::Middle,
+        ElementState::Pressed,
+        &options.key_bindings,
+    );
+    let _ = tracker.on_key_with_bindings(
+        KeyCode::KeyE,
+        ElementState::Pressed,
+        false,
+        false,
+        &options.key_bindings,
+    );
+    let custom_fire_reload = tracker.take_tick_input_with_options(&options);
+    assert!(custom_fire_reload.reload_weapon);
+    assert!(custom_fire_reload.fire_weapon);
+
+    // Rebound Aim on MouseBack controls melee_block_held and mouse-look (not old MouseRight).
+    tracker.on_mouse_button_with_bindings(
+        MouseButton::Right,
+        ElementState::Pressed,
+        &options.key_bindings,
+    );
+    tracker.on_raw_mouse_motion(15.0, 0.0, true);
+    let old_rmb = tracker.take_tick_input_with_options(&options);
+    assert!(!old_rmb.melee_block_held);
+    assert_eq!(old_rmb.look_yaw_delta, 0.0);
+
+    tracker.on_mouse_button_with_bindings(
+        MouseButton::Back,
+        ElementState::Pressed,
+        &options.key_bindings,
+    );
+    tracker.on_raw_mouse_motion(15.0, 0.0, true);
+    let rebound_aim = tracker.take_tick_input_with_options(&options);
+    assert!(rebound_aim.melee_block_held);
+    assert!(rebound_aim.look_yaw_delta > 0.0);
+
+    // Focus loss clears held mouse buttons and Aim state cleanly.
+    tracker.on_focus_lost();
+    let after_blur = tracker.take_tick_input_with_options(&options);
+    assert!(!after_blur.melee_block_held);
+    assert!(!tracker.right_mouse_held);
+}
+
+#[test]
+fn fmv_state_machine_logs_missing_ffmpeg_once_and_emits_czech_hud_toast() {
+    let mut sm: InWindowFmvStateMachine<()> = InWindowFmvStateMachine::new();
+    sm.enqueue("logo1", None);
+    sm.enqueue("logo3", None);
+    sm.enqueue("logo2", None);
+
+    assert!(!sm.logged_missing_ffmpeg_hint());
+    assert_eq!(sm.take_status_toast(), None);
+
+    let opened = sm.start_next_available(|entry| FmvOpenOutcome::MissingExternalTool {
+        hint: format!(
+            "optional external tool 'ffmpeg' not found while opening {}",
+            entry.name
+        ),
+    });
+    assert!(!opened);
+    assert!(!sm.is_active());
+    assert!(sm.logged_missing_ffmpeg_hint());
+    assert_eq!(
+        sm.take_status_toast().as_deref(),
+        Some(FMV_MISSING_FFMPEG_TOAST)
+    );
+    // Toast is consumed once and subsequent missing-ffmpeg opens do not re-emit or spam.
+    assert_eq!(sm.take_status_toast(), None);
+    sm.enqueue("konec", None);
+    assert!(
+        !sm.start_next_available(|_| FmvOpenOutcome::MissingExternalTool {
+            hint: "missing ffmpeg again".to_string(),
+        })
+    );
+    assert_eq!(sm.take_status_toast(), None);
 }

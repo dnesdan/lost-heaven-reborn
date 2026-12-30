@@ -51,6 +51,26 @@ impl MissionLoadSession {
         }
     }
 
+    /// Broadcast a non-silenced player firearm shot (`ARENA_SOUND_SHOT`) into
+    /// the native AI director's auditory sensor queue.
+    pub(super) fn record_player_firearm_shot_noise(&mut self, pos: [f32; 3]) {
+        let active_item_id = self.gameplay_tick.weapons.active_item_id();
+        let spec = crate::combat_gameplay::weapon_spec_for_item_id(active_item_id);
+        let is_non_silenced_firearm = matches!(
+            spec.kind,
+            crate::combat_gameplay::MafiaWeaponKind::Pistol
+                | crate::combat_gameplay::MafiaWeaponKind::Smg
+                | crate::combat_gameplay::MafiaWeaponKind::Shotgun
+                | crate::combat_gameplay::MafiaWeaponKind::Rifle
+        );
+        if is_non_silenced_firearm {
+            let now_ms = self.gameplay_tick.elapsed_ms as u32;
+            self.gameplay_tick
+                .native_ai
+                .record_player_gunshot(pos, now_ms);
+        }
+    }
+
     // These are host-only reactions shared by projectiles and vehicle
     // blasts. The live actor pass, including traffic, has already run.
     pub(super) fn apply_host_explosion_reactions(
@@ -58,6 +78,10 @@ impl MissionLoadSession {
         ev: crate::grenade_explosions::ExplosionEvent,
         player_pos: [f32; 3],
     ) -> bool {
+        let now_ms = self.gameplay_tick.elapsed_ms as u32;
+        self.gameplay_tick
+            .native_ai
+            .record_player_gunshot(ev.pos, now_ms);
         // Apply explosive blast damage to nearby armed police shooters.
         let police_hits: Vec<(u32, [f32; 3], i32)> = self
             .gameplay_tick

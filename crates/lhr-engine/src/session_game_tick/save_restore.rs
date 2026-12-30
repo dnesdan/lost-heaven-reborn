@@ -1788,6 +1788,7 @@ impl MissionLoadSession {
         self.gameplay_tick.grenade_explosions.clear();
         self.reset_lip_sync_state();
         self.gameplay_tick.hostile_ai.clear();
+        self.gameplay_tick.native_ai.reset_dynamic_state();
         self.gameplay_tick.combat_targets.clear();
         self.gameplay_tick.combat_target_y.clear();
         self.gameplay_tick.last_shot_hit_zone = None;

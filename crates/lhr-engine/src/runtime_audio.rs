@@ -101,7 +101,11 @@ impl PcmSource {
                 b"data" if payload.is_none() => payload = Some(data),
                 _ => {}
             }
-            offset = stop.checked_add(length & 1).ok_or_else(invalid)?;
+            offset = if stop == end {
+                end
+            } else {
+                stop.checked_add(length & 1).ok_or_else(invalid)?
+            };
         }
         if offset != end {
             return Err(invalid());
@@ -4045,7 +4049,11 @@ fn isound_scan_wav_fields(bytes: &[u8]) -> Option<(u16, u16, u32, u32, u16, u16,
         } else if &header[..4] == b"data" && data_len.is_none() {
             data_len = Some(length as u32);
         }
-        offset = stop.checked_add(length & 1)?;
+        offset = if stop == end {
+            end
+        } else {
+            stop.checked_add(length & 1)?
+        };
     }
     let (tag, channels, rate, avg, align, bits) = format?;
     Some((tag, channels, rate, avg, align, bits, data_len?))
@@ -4630,3 +4638,89 @@ pub fn ishow_is_stream_playing(state: &IshowStream) -> bool {
 #[cfg(test)]
 #[path = "runtime_audio_ishow_stream_contract_tests.rs"]
 mod ishow_stream_contract_tests;
+
+#[cfg(test)]
+mod wav_padding_tests {
+    use super::*;
+
+    fn build_8bit_mono_wav(
+        sample_rate: u32,
+        samples: &[u8],
+        include_trailing_pad_in_riff: bool,
+        leading_odd_junk: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(b"WAVE");
+        body.extend_from_slice(b"fmt ");
+        body.extend_from_slice(&16u32.to_le_bytes());
+        body.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        body.extend_from_slice(&1u16.to_le_bytes()); // mono
+        body.extend_from_slice(&sample_rate.to_le_bytes());
+        body.extend_from_slice(&sample_rate.to_le_bytes()); // byte_rate = sample_rate * 1
+        body.extend_from_slice(&1u16.to_le_bytes()); // block_align = 1
+        body.extend_from_slice(&8u16.to_le_bytes()); // bits_per_sample = 8
+
+        if let Some(junk) = leading_odd_junk {
+            body.extend_from_slice(b"JUNK");
+            body.extend_from_slice(&(junk.len() as u32).to_le_bytes());
+            body.extend_from_slice(junk);
+            if junk.len() & 1 == 1 {
+                body.push(0);
+            }
+        }
+
+        body.extend_from_slice(b"data");
+        body.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+        body.extend_from_slice(samples);
+        if include_trailing_pad_in_riff && samples.len() & 1 == 1 {
+            body.push(0);
+        }
+
+        let mut wav = Vec::with_capacity(8 + body.len());
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&body);
+        wav
+    }
+
+    #[test]
+    fn from_wav_accepts_odd_length_final_chunk_without_trailing_pad_byte() {
+        let raw_samples = [128_u8, 192, 64, 255, 0];
+
+        // 1. Odd-length final 8-bit mono WAV data chunk with riff_size excluding trailing pad byte.
+        let wav_no_pad = build_8bit_mono_wav(22_050, &raw_samples, false, None);
+        let source = PcmSource::from_wav("odd_no_pad.wav", &wav_no_pad)
+            .expect("odd-length final data chunk without pad byte must decode cleanly");
+        assert_eq!(source.channels, 1);
+        assert_eq!(source.sample_rate, 22_050);
+        assert_eq!(source.frames(), 5);
+        assert!((source.samples[0] - 0.0).abs() < 1e-6);
+        assert!((source.samples[1] - 0.5).abs() < 1e-6);
+        assert!((source.samples[2] - (-0.5)).abs() < 1e-6);
+        assert!((source.samples[3] - (127.0 / 128.0)).abs() < 1e-6);
+        assert!((source.samples[4] - (-1.0)).abs() < 1e-6);
+        assert_eq!(
+            isound_scan_wav_fields(&wav_no_pad),
+            Some((1, 1, 22_050, 22_050, 1, 8, 5))
+        );
+
+        // 2. Odd-length final data chunk WITH trailing pad byte included in riff_size still works.
+        let wav_with_pad = build_8bit_mono_wav(22_050, &raw_samples, true, None);
+        let padded = PcmSource::from_wav("odd_with_pad.wav", &wav_with_pad)
+            .expect("odd-length final data chunk with pad byte must decode cleanly");
+        assert_eq!(padded.samples, source.samples);
+
+        // 3. Odd-length non-final chunk (with required RIFF pad byte) + odd-length final data
+        //    chunk without trailing pad byte decodes cleanly.
+        let wav_with_junk = build_8bit_mono_wav(22_050, &raw_samples, false, Some(&[1, 2, 3]));
+        let with_junk = PcmSource::from_wav("odd_junk_and_data.wav", &wav_with_junk)
+            .expect("odd non-final chunk followed by unpadded odd final chunk must decode");
+        assert_eq!(with_junk.samples, source.samples);
+
+        // 4. Truncated data chunk (riff_size smaller than data payload) is still rejected.
+        let mut truncated = wav_no_pad.clone();
+        let bad_riff_size = (truncated.len() - 8 - 1) as u32;
+        truncated[4..8].copy_from_slice(&bad_riff_size.to_le_bytes());
+        assert!(PcmSource::from_wav("truncated.wav", &truncated).is_err());
+    }
+}

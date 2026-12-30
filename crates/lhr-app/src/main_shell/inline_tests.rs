@@ -1562,6 +1562,15 @@ mod menu_live_gameplay_state_machine_tests {
 
     #[test]
     fn options_menu_key_navigation_toggle_and_close() {
+        use lhr_engine::game_options::{
+            BindableAction, OPTIONS_MENU_EXTENDED_ITEM_COUNT, OPTIONS_ROW_BACK,
+            OPTIONS_ROW_CONTROLS_SUBMENU,
+        };
+        use live_gameplay_host::shared_bridge::{
+            handle_options_modal_mouse, OptionsModalState, CONTROLS_ROW_BACK,
+            CONTROLS_ROW_RESET_DEFAULTS,
+        };
+
         // Main Menu triggers for Nastavení (Options).
         for trigger in [
             MenuShellInput::ActivateAction(menu::Action::Options),
@@ -1575,133 +1584,192 @@ mod menu_live_gameplay_state_machine_tests {
             );
         }
 
-        let mut open = false;
-        let mut idx = 0usize;
+        let mut state = OptionsModalState::default();
         let mut options = lhr_engine::game_options::GameOptions::default();
 
         // Ignored while closed unless KeyO / Digit6.
         assert_eq!(
-            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::KeyA),
+            handle_options_menu_key(&mut state, &mut options, KeyCode::KeyA, false),
             OptionsMenuKeyOutcome::Ignored
         );
-        assert!(!open);
+        assert!(!state.open);
 
         assert_eq!(
-            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::KeyO),
+            handle_options_menu_key(&mut state, &mut options, KeyCode::KeyO, false),
             OptionsMenuKeyOutcome::RefreshOverlay { save: false }
         );
-        assert!(open);
-        assert_eq!(idx, 0);
+        assert!(state.open);
+        assert_eq!(state.selected_index, 0);
 
         // ArrowRight increments music_volume (0.75 -> 0.85), ArrowLeft decrements back.
         assert_eq!(
-            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::ArrowRight),
+            handle_options_menu_key(&mut state, &mut options, KeyCode::ArrowRight, false),
             OptionsMenuKeyOutcome::RefreshOverlay { save: true }
         );
         assert!((options.music_volume - 0.85).abs() < 1e-6);
         assert_eq!(
-            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::ArrowLeft),
+            handle_options_menu_key(&mut state, &mut options, KeyCode::ArrowLeft, false),
             OptionsMenuKeyOutcome::RefreshOverlay { save: true }
         );
         assert!((options.music_volume - 0.75).abs() < 1e-6);
 
         // ArrowDown twice selects row 2 (speedometer_mph), Enter toggles KM/H -> MPH without closing.
         assert_eq!(
-            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::ArrowDown),
+            handle_options_menu_key(&mut state, &mut options, KeyCode::ArrowDown, false),
             OptionsMenuKeyOutcome::RefreshOverlay { save: false }
         );
         assert_eq!(
-            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::ArrowDown),
+            handle_options_menu_key(&mut state, &mut options, KeyCode::ArrowDown, false),
             OptionsMenuKeyOutcome::RefreshOverlay { save: false }
         );
-        assert_eq!(idx, 2);
+        assert_eq!(state.selected_index, 2);
         assert_eq!(
-            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::Enter),
+            handle_options_menu_key(&mut state, &mut options, KeyCode::Enter, false),
             OptionsMenuKeyOutcome::RefreshOverlay { save: true }
         );
-        assert!(open);
+        assert!(state.open);
         assert!(options.speedometer_mph);
 
-        let overlay = build_options_menu_overlay(&options, idx);
+        let overlay = build_options_menu_overlay(&options, &state);
         assert_eq!(overlay.title, "NASTAVENÍ");
-        assert_eq!(overlay.items.len(), options.menu_items().len());
-        assert_eq!(overlay.items.len(), 18);
+        assert_eq!(overlay.items.len(), options.menu_items_extended().len());
+        assert_eq!(overlay.items.len(), OPTIONS_MENU_EXTENDED_ITEM_COUNT);
+        assert_eq!(overlay.items.len(), 19);
         assert_eq!(overlay.selected_index, 2);
         assert_eq!(overlay.items[2], "Jednotky rychlosti: MPH");
-        assert_eq!(overlay.items[17], "Zpět");
+        assert_eq!(
+            overlay.items[OPTIONS_ROW_CONTROLS_SUBMENU],
+            "Nastavení kláves..."
+        );
+        assert_eq!(overlay.items[OPTIONS_ROW_BACK], "Zpět");
 
         // Toggle row 11 (sun_shadows) and row 12 (planar_reflections) via KeyD / Enter.
-        idx = 11;
+        state.selected_index = 11;
         let shadows_before = options.sun_shadows;
         assert_eq!(
-            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::KeyD),
+            handle_options_menu_key(&mut state, &mut options, KeyCode::KeyD, false),
             OptionsMenuKeyOutcome::RefreshOverlay { save: true }
         );
         assert_eq!(options.sun_shadows, !shadows_before);
-        assert!(open);
-        idx = 12;
+        assert!(state.open);
+        state.selected_index = 12;
         let refl_before = options.planar_reflections;
         assert_eq!(
-            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::Enter),
+            handle_options_menu_key(&mut state, &mut options, KeyCode::Enter, false),
             OptionsMenuKeyOutcome::RefreshOverlay { save: true }
         );
         assert_eq!(options.planar_reflections, !refl_before);
-        assert!(open);
+        assert!(state.open);
 
         // Adjust rows 13..=16 (display_mode, resolution_preset, vsync, key_bindings).
-        idx = 13;
+        state.selected_index = 13;
         let mode_before = options.display_mode;
         assert_eq!(
-            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::ArrowRight),
+            handle_options_menu_key(&mut state, &mut options, KeyCode::ArrowRight, false),
             OptionsMenuKeyOutcome::RefreshOverlay { save: true }
         );
         assert_ne!(options.display_mode, mode_before);
-        idx = 14;
+        state.selected_index = 14;
         let res_before = options.resolution_preset;
         assert_eq!(
-            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::ArrowRight),
+            handle_options_menu_key(&mut state, &mut options, KeyCode::ArrowRight, false),
             OptionsMenuKeyOutcome::RefreshOverlay { save: true }
         );
         assert_ne!(options.resolution_preset, res_before);
-        idx = 15;
+        state.selected_index = 15;
         let vsync_before = options.vsync;
         assert_eq!(
-            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::Enter),
+            handle_options_menu_key(&mut state, &mut options, KeyCode::Enter, false),
             OptionsMenuKeyOutcome::RefreshOverlay { save: true }
         );
         assert_eq!(options.vsync, !vsync_before);
-        idx = 16;
+        state.selected_index = 16;
         let preset_before = options.key_bindings.preset_label();
         assert_eq!(
-            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::ArrowRight),
+            handle_options_menu_key(&mut state, &mut options, KeyCode::ArrowRight, false),
             OptionsMenuKeyOutcome::RefreshOverlay { save: true }
         );
         assert_ne!(options.key_bindings.preset_label(), preset_before);
 
-        // Wrap ArrowUp from 0 -> 17 ("Zpět"), then Enter closes modal.
-        idx = 0;
+        // Row 17 ("Nastavení kláves...") opens Controls sub-screen for interactive rebind.
+        state.selected_index = OPTIONS_ROW_CONTROLS_SUBMENU;
         assert_eq!(
-            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::ArrowUp),
+            handle_options_menu_key(&mut state, &mut options, KeyCode::Enter, false),
             OptionsMenuKeyOutcome::RefreshOverlay { save: false }
         );
-        assert_eq!(idx, 17);
+        assert!(state.controls_open && state.open);
+
+        // Enter on row 0 -> press KeyQ -> saved; then bind Reload -> MouseMiddle -> saved.
         assert_eq!(
-            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::Enter),
+            handle_options_menu_key(&mut state, &mut options, KeyCode::Enter, false),
+            OptionsMenuKeyOutcome::RefreshOverlay { save: false }
+        );
+        assert!(state.is_capturing());
+        // Pressing Digit6 / KeyO while capturing must NOT close Options.
+        assert_eq!(
+            handle_options_menu_key(&mut state, &mut options, KeyCode::KeyQ, false),
             OptionsMenuKeyOutcome::RefreshOverlay { save: true }
         );
-        assert!(!open);
+        assert_eq!(
+            options.key_bindings.key_for(BindableAction::MoveForward),
+            "KeyQ"
+        );
+
+        state.controls_selected_index = BindableAction::ALL
+            .iter()
+            .position(|&a| a == BindableAction::Reload)
+            .expect("Reload action index");
+        handle_options_menu_key(&mut state, &mut options, KeyCode::Enter, false);
+        assert_eq!(
+            handle_options_modal_mouse(&mut state, &mut options, MouseButton::Middle),
+            OptionsMenuKeyOutcome::RefreshOverlay { save: true }
+        );
+        assert_eq!(
+            options.key_bindings.key_for(BindableAction::Reload),
+            "MouseMiddle"
+        );
+
+        // Reset defaults row 19 -> restores WASD defaults, then Back row 20 returns to root.
+        state.controls_selected_index = CONTROLS_ROW_RESET_DEFAULTS;
+        assert_eq!(
+            handle_options_menu_key(&mut state, &mut options, KeyCode::Enter, false),
+            OptionsMenuKeyOutcome::RefreshOverlay { save: true }
+        );
+        assert_eq!(
+            options.key_bindings.key_for(BindableAction::MoveForward),
+            "KeyW"
+        );
+        state.controls_selected_index = CONTROLS_ROW_BACK;
+        assert_eq!(
+            handle_options_menu_key(&mut state, &mut options, KeyCode::Enter, false),
+            OptionsMenuKeyOutcome::RefreshOverlay { save: false }
+        );
+        assert!(!state.controls_open && state.open);
+
+        // Wrap ArrowUp from 0 -> 18 ("Zpět"), then Enter closes modal.
+        state.selected_index = 0;
+        assert_eq!(
+            handle_options_menu_key(&mut state, &mut options, KeyCode::ArrowUp, false),
+            OptionsMenuKeyOutcome::RefreshOverlay { save: false }
+        );
+        assert_eq!(state.selected_index, OPTIONS_ROW_BACK);
+        assert_eq!(
+            handle_options_menu_key(&mut state, &mut options, KeyCode::Enter, false),
+            OptionsMenuKeyOutcome::RefreshOverlay { save: true }
+        );
+        assert!(!state.open);
 
         // Reopen with Digit6 and close with Escape.
         assert_eq!(
-            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::Digit6),
+            handle_options_menu_key(&mut state, &mut options, KeyCode::Digit6, false),
             OptionsMenuKeyOutcome::RefreshOverlay { save: false }
         );
-        assert!(open);
+        assert!(state.open);
         assert_eq!(
-            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::Escape),
+            handle_options_menu_key(&mut state, &mut options, KeyCode::Escape, false),
             OptionsMenuKeyOutcome::RefreshOverlay { save: true }
         );
-        assert!(!open);
+        assert!(!state.open);
     }
 
     #[test]

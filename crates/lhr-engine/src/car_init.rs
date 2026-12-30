@@ -893,10 +893,10 @@ mod tests {
             bytes,
             scratch,
             CarInitRegisters {
-                ebx: 1,
-                ebp: 2,
-                esi: 3,
-                edi: 4,
+                saved_base: 1,
+                saved_frame: 2,
+                saved_source: 3,
+                saved_dest: 4,
             },
         )
         .unwrap();

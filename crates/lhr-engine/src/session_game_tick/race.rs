@@ -409,6 +409,7 @@ impl MissionLoadSession {
         self.gameplay_tick.camera_pitch = 0.0;
         self.gameplay_tick.campaign_chapter.active = false;
         self.gameplay_tick.hostile_ai.clear();
+        self.gameplay_tick.native_ai.reset_dynamic_state();
         let run = RaceRun::new(&course, &starts, field.player_slot, false);
         let rival_dynamics = vec![RaceRival::default(); field.opponents.len()];
         let mut grid = RaceGrid {

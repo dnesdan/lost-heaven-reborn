@@ -36,7 +36,7 @@ impl VehicleMeshHit {
 impl MissionLoadSession {
     /// Roadblocks and some traffic visuals have no C_car. A resolved actor
     /// must still own this incarnation of the model, including after a retry.
-    pub(super) fn hit_car_actor(
+    pub(crate) fn hit_car_actor(
         &self,
         frame: FrameKey,
     ) -> Result<Option<ActorReferenceId>, String> {
@@ -279,16 +279,64 @@ impl MissionLoadSession {
             .arena
             .world_matrix(root)
             .map_err(|e| format!("strike car transform: {e:?}"))?;
-        self.deform_car_body_meshes(
-            root,
-            world_point_to_matrix_local(&matrix, point),
-            world_dir_to_matrix_local(&matrix, direction),
-            point,
-            direction,
-            true,
-            (power / 10.0).clamp(0.0, 1.0),
-            None,
-        );
+        let intensity = (power / 10.0).clamp(0.0, 1.0);
+        let strike_seed = (self.gameplay_tick.tick_count as u32).wrapping_add(1);
+        let native_outcome = if let Some(loader) = self.loader.as_mut() {
+            if let Ok((car, services)) = loader.content.actors.world.car_and_services_mut(actor) {
+                crate::session_vehicle_native_sim::apply_native_vehicle_damage(
+                    car,
+                    services,
+                    &mut self.arena,
+                    Some(self.installation.as_ref()),
+                    &mut self.gameplay_tick.vehicle_deform_backup,
+                    point,
+                    direction,
+                    (0.55 + intensity * 0.45).clamp(0.55, 1.0),
+                    (power * 25.0).clamp(120.0, 2000.0),
+                    strike_seed,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(outcome) = native_outcome {
+            if outcome.vertices_modified {
+                let _ = self.arena.publish_runtime_buffers();
+                self.record_vehicle_dent(
+                    root,
+                    crate::binary_savegame::BinaryVehicleDent {
+                        local_point: world_point_to_matrix_local(&matrix, point),
+                        local_inward: world_dir_to_matrix_local(&matrix, direction),
+                        intensity,
+                        seed: strike_seed,
+                    },
+                );
+            }
+            if !outcome.glass_breaks.is_empty() {
+                let outward = sanitize_direction([-direction[0], 0.2, -direction[2]]);
+                self.shatter_car_windshield_or_nearest_glass(root, point, outward, false);
+            }
+            if !outcome.part_detaches.is_empty() {
+                self.detach_crash_parts(root, point, (power * 0.8).clamp(6.0, 14.0));
+            }
+            if outcome.engine_smoke_triggered {
+                self.gameplay_tick.engine_smoke_alpha =
+                    self.gameplay_tick.engine_smoke_alpha.max(0.55);
+            }
+        } else {
+            self.deform_car_body_meshes(
+                root,
+                world_point_to_matrix_local(&matrix, point),
+                world_dir_to_matrix_local(&matrix, direction),
+                point,
+                direction,
+                true,
+                intensity,
+                None,
+            );
+        }
         Ok(())
     }
 

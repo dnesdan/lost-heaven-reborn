@@ -40,16 +40,21 @@ pub use carcyclopedia_host::CarcyclopediaHostState;
 use carcyclopedia_host::CarcyclopediaKeyOutcome;
 pub(crate) use fmv_host::{
     advance_fmv_clock_ms, blit_video_frame_letterboxed_into, clear_fmv_canvas_opaque_black,
-    fmv_frame_interval, resolve_mission_fmv_video, FmvSkipInput, InWindowFmvPhase,
+    fmv_frame_interval, resolve_mission_fmv_video, FmvOpenOutcome, FmvSkipInput, InWindowFmvPhase,
     InWindowFmvPlayer, InWindowFmvStateMachine,
 };
 #[cfg(test)]
-use fmv_host::{fmv_video_candidates_for_mission, QueuedFmvEntry, MAX_FMV_STEP_DELTA_MS};
+use fmv_host::{
+    fmv_video_candidates_for_mission, QueuedFmvEntry, FMV_MISSING_FFMPEG_TOAST,
+    MAX_FMV_STEP_DELTA_MS,
+};
 use gpu_sync::SceneGpuSync;
 #[cfg(test)]
 use gpu_sync::{
-    hud_overlay_slot_action, mesh_lighting_fingerprint, mesh_normals_fingerprint,
-    mesh_replacement_ranges, HudOverlaySlotAction,
+    evict_stale_resident_entries, hud_overlay_slot_action, mesh_lighting_fingerprint,
+    mesh_normals_fingerprint, mesh_replacement_ranges, mesh_vertices_fingerprint,
+    HudOverlaySlotAction, ResidentPoolEntry, RESIDENT_POOL_EVICT_AFTER_FRAMES,
+    RESIDENT_POOL_MAX_ENTRIES,
 };
 use key_dispatch::{
     apply_renderer_graphics_options, resolve_planar_reflection_config, SaveSlotPickerMode,
@@ -80,6 +85,8 @@ use self::session_visual_environment::{
 use crate::loading_surface::LoadingSwapchain;
 use lhr_engine::binary_savegame::profile::ProfileProgress;
 #[cfg(test)]
+use lhr_engine::car_inspection::StaticMeshKey;
+#[cfg(test)]
 use lhr_engine::city_services::{SALIERI_GARAGE_ANCHOR, YELLOW_PETE_ANCHOR};
 #[cfg(test)]
 use lhr_engine::load_save_ui::{ProfileFileHead, PROFILE_MAGIC, PROFILE_VERSION};
@@ -87,7 +94,12 @@ use lhr_engine::save_profile::GameSaveProfile;
 #[cfg(test)]
 use lhr_engine::save_profile::SAVE_PROFILE_VERSION;
 #[cfg(test)]
-use lhr_engine::session_hud_overlay::{telemetry_from_session_with_text, CarcyclopediaHudCard};
+use lhr_engine::session_hud_overlay::LiveHudTelemetry;
+#[cfg(test)]
+use lhr_engine::session_hud_overlay::{
+    telemetry_from_session_with_text, CarcyclopediaHudCard, ChampionshipHudOverlay, CreditsOverlay,
+    SceneSelectorOverlay,
+};
 use lhr_engine::{
     cutscene_camera::CutsceneTimelineState,
     frame_transform::FrameKind,
@@ -102,6 +114,10 @@ use lhr_engine::{
     load_save_ui::{GStream, SaveGameFileHead, SaveGameInfo, SAVEGAME_MAGIC, SAVEGAME_VERSION},
     load_scene_callback::{LoadingScreenDevice, LoadingScreenFrame},
     mafia_hud_assets::MafiaHudAssets,
+    menu_gpu_widgets::{
+        build_carcyclopedia_gpu_batch, build_load_game_gpu_batch, build_pause_menu_gpu_batch,
+        MenuCarcyclopediaView, MenuLoadGameView, MenuPauseView, RetailMenuCatalog,
+    },
     mise01_mission::Mise01Phase,
     mission_load_session::{
         FreerideAttempt, FreeridePresentation, FreerideRequest, FreerideResult, FreerideRunError,
@@ -118,7 +134,8 @@ use lhr_engine::{
     scene_render::SceneSnapshotSequence,
     session_cutscene_host::CutsceneCameraPose as HostCutsceneCameraPose,
     session_hud_overlay::{
-        load_localized_text_db, HudTextLookup, LiveHudTelemetry, PauseMenuOverlay,
+        build_gpu_hud_sprite_batch, encode_rgba8_to_png_bytes, hud_uses_cpu_fallback,
+        load_localized_text_db, GpuHudAtlasCache, HudTextLookup, PauseMenuOverlay,
     },
     session_input::KeyboardMouseInput,
     session_vehicle_audio_bridge::{
@@ -127,9 +144,9 @@ use lhr_engine::{
     },
     session_world_fx,
 };
-use lhr_render::{Mesh, Renderer, Scene, ShadowMapConfig};
 #[cfg(test)]
-use lhr_render::{MeshLighting, RenderMaterial, Vertex};
+use lhr_render::{Mesh, MeshLighting, RenderMaterial, ResidentMeshId, Vertex};
+use lhr_render::{Renderer, Scene, ShadowMapConfig};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -407,6 +424,7 @@ fn extract_scene_camera_pose(session: &MissionLoadSession) -> Option<SceneCamera
     best.map(|(_, pose)| pose)
 }
 
+#[cfg(test)]
 fn accumulate_mesh_bounds(mesh: &Mesh, min: &mut glam::Vec3, max: &mut glam::Vec3) {
     for vertex in &mesh.vertices {
         let p = glam::Vec3::from_array(vertex.position);
@@ -417,6 +435,7 @@ fn accumulate_mesh_bounds(mesh: &Mesh, min: &mut glam::Vec3, max: &mut glam::Vec
     }
 }
 
+#[cfg(test)]
 fn static_mesh_bounds_gpu(
     meshes: &[Mesh],
     main_draws: &[usize],
@@ -443,12 +462,11 @@ fn static_mesh_bounds_gpu(
     }
 }
 
-fn pose_eye_is_near_room_bounds(
+fn pose_eye_is_near_bounds_gpu(
     pose: &SceneCameraPose,
-    meshes: &[Mesh],
-    main_draws: &[usize],
+    bounds: Option<(glam::Vec3, glam::Vec3)>,
 ) -> bool {
-    let Some((min_gpu, max_gpu)) = static_mesh_bounds_gpu(meshes, main_draws) else {
+    let Some((min_gpu, max_gpu)) = bounds else {
         return true;
     };
     let extent = (max_gpu - min_gpu).max(glam::Vec3::splat(2.0));
@@ -457,11 +475,19 @@ fn pose_eye_is_near_room_bounds(
     eye_gpu.cmpge(min_gpu - margin).all() && eye_gpu.cmple(max_gpu + margin).all()
 }
 
-/// Compute a clean interior camera pose strictly inside the room's static-mesh
-/// bounding box, looking toward the desk/room center (never floating outside at
-/// `[10.0, 5.0, 10.0]`).
-fn compute_interior_room_camera(meshes: &[Mesh], main_draws: &[usize]) -> Option<SceneCameraPose> {
-    let (min_gpu, max_gpu) = static_mesh_bounds_gpu(meshes, main_draws)?;
+#[cfg(test)]
+fn pose_eye_is_near_room_bounds(
+    pose: &SceneCameraPose,
+    meshes: &[Mesh],
+    main_draws: &[usize],
+) -> bool {
+    pose_eye_is_near_bounds_gpu(pose, static_mesh_bounds_gpu(meshes, main_draws))
+}
+
+fn compute_interior_room_camera_from_bounds(
+    bounds: Option<(glam::Vec3, glam::Vec3)>,
+) -> Option<SceneCameraPose> {
+    let (min_gpu, max_gpu) = bounds?;
     let extent = max_gpu - min_gpu;
     if extent.length_squared() < 1e-4 {
         return None;
@@ -487,10 +513,20 @@ fn compute_interior_room_camera(meshes: &[Mesh], main_draws: &[usize]) -> Option
     })
 }
 
-fn apply_scene_camera_to_frame(
+/// Compute a clean interior camera pose strictly inside the room's static-mesh
+/// bounding box, looking toward the desk/room center (never floating outside at
+/// `[10.0, 5.0, 10.0]`).
+#[cfg(test)]
+fn compute_interior_room_camera(meshes: &[Mesh], main_draws: &[usize]) -> Option<SceneCameraPose> {
+    compute_interior_room_camera_from_bounds(static_mesh_bounds_gpu(meshes, main_draws))
+}
+
+fn apply_scene_camera_to_passes(
     pose: &SceneCameraPose,
     viewport: [u32; 2],
-    frame: &mut lhr_render::SceneRenderFrame,
+    backdrop: &mut lhr_render::SceneRenderPass,
+    main: &mut lhr_render::SceneRenderPass,
+    near: &mut lhr_render::SceneRenderPass,
 ) {
     let aspect = (viewport[0].max(1) as f32) / (viewport[1].max(1) as f32);
     let eye_gpu = glam::Vec3::new(pose.eye_pc[0], pose.eye_pc[1], -pose.eye_pc[2]);
@@ -519,14 +555,28 @@ fn apply_scene_camera_to_frame(
     let view = glam::Mat4::look_at_rh(eye_gpu, target_gpu, up_gpu);
     let vp = proj * view;
     if vp.is_finite() {
-        frame.main.view_projection = vp;
-        frame.near.view_projection = vp;
+        main.view_projection = vp;
+        near.view_projection = vp;
     }
     let backdrop_view = glam::Mat4::look_at_rh(glam::Vec3::ZERO, fwd_gpu, up_gpu);
     let backdrop_vp = proj * backdrop_view;
     if backdrop_vp.is_finite() {
-        frame.backdrop.view_projection = backdrop_vp;
+        backdrop.view_projection = backdrop_vp;
     }
+}
+
+fn apply_scene_camera_to_resident_snapshot(
+    pose: &SceneCameraPose,
+    viewport: [u32; 2],
+    snapshot: &mut lhr_engine::car_inspection::ResidentSceneSnapshot,
+) {
+    apply_scene_camera_to_passes(
+        pose,
+        viewport,
+        &mut snapshot.backdrop,
+        &mut snapshot.main,
+        &mut snapshot.near,
+    );
 }
 
 fn scene_camera_from_cutscene_pose(
@@ -567,18 +617,16 @@ fn scene_camera_from_cutscene_pose(
     }
 }
 
-fn resolve_scene_camera_for_snapshot(
+fn resolve_scene_camera_for_resident_snapshot(
     boot_camera: Option<&SceneCameraPose>,
     session: &MissionLoadSession,
-    snapshot: &mut lhr_engine::scene_render::CanonicalSceneSnapshot,
+    snapshot: &mut lhr_engine::car_inspection::ResidentSceneSnapshot,
     viewport: [u32; 2],
     summary: &mut TickSummary,
 ) {
     let cutscene_host = &session.gameplay_tick_state().cutscene_host;
     if let Some(pose) = cutscene_host.active_camera_pose {
         let mut scene_pose = scene_camera_from_cutscene_pose("cutscene_rep_camera", pose);
-        // A timed global may have changed the active camera's range after
-        // this frame's spline sample. Read the actual selection at render.
         let arena = session.arena();
         if let Some([near, far]) = session
             .scene()
@@ -590,7 +638,7 @@ fn resolve_scene_camera_for_snapshot(
             scene_pose.near = near;
             scene_pose.far = far;
         }
-        apply_scene_camera_to_frame(&scene_pose, viewport, &mut snapshot.frame);
+        apply_scene_camera_to_resident_snapshot(&scene_pose, viewport, snapshot);
         summary.camera_pos = scene_pose.eye_pc;
         summary.camera_target = [
             scene_pose.eye_pc[0] + scene_pose.forward_pc[0] * 10.0,
@@ -601,7 +649,7 @@ fn resolve_scene_camera_for_snapshot(
     }
     if let Some(pose) = cutscene_host.dialog_camera_pose {
         let scene_pose = scene_camera_from_cutscene_pose("cutscene_dialog_camera", pose);
-        apply_scene_camera_to_frame(&scene_pose, viewport, &mut snapshot.frame);
+        apply_scene_camera_to_resident_snapshot(&scene_pose, viewport, snapshot);
         summary.camera_pos = scene_pose.eye_pc;
         summary.camera_target = [
             scene_pose.eye_pc[0] + scene_pose.forward_pc[0] * 10.0,
@@ -611,18 +659,19 @@ fn resolve_scene_camera_for_snapshot(
         return;
     }
 
+    let bounds = snapshot.world_bounds_gpu.and_then(|(min_arr, max_arr)| {
+        let min = glam::Vec3::from_array(min_arr);
+        let max = glam::Vec3::from_array(max_arr);
+        (min.is_finite() && max.is_finite() && min.cmple(max).all()).then_some((min, max))
+    });
     let chosen = boot_camera
-        .filter(|pose| {
-            pose_eye_is_near_room_bounds(pose, &snapshot.scene.meshes, &snapshot.frame.main.draws)
-        })
+        .filter(|pose| pose_eye_is_near_bounds_gpu(pose, bounds))
         .cloned()
-        .or_else(|| {
-            compute_interior_room_camera(&snapshot.scene.meshes, &snapshot.frame.main.draws)
-        })
+        .or_else(|| compute_interior_room_camera_from_bounds(bounds))
         .or_else(|| boot_camera.cloned());
 
     if let Some(pose) = chosen {
-        apply_scene_camera_to_frame(&pose, viewport, &mut snapshot.frame);
+        apply_scene_camera_to_resident_snapshot(&pose, viewport, snapshot);
         summary.camera_pos = pose.eye_pc;
         summary.camera_target = [
             pose.eye_pc[0] + pose.forward_pc[0] * 10.0,
@@ -630,6 +679,88 @@ fn resolve_scene_camera_for_snapshot(
             pose.eye_pc[2] + pose.forward_pc[2] * 10.0,
         ];
     }
+}
+
+fn capture_resident_scene_frame_with_overlay_png(
+    renderer: &Renderer,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+    frame: &lhr_render::ResidentSceneFrame,
+    design: [f32; 2],
+    path: &Path,
+) -> Result<(), String> {
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return Err("Capture size outside supported range".into());
+    }
+    let texture = renderer.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Resident overlay screenshot target"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let row = (width * 4 + 255) & !255;
+    let buffer = renderer.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Resident overlay screenshot readback"),
+        size: u64::from(row) * u64::from(height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let view = texture.create_view(&Default::default());
+    let mut encoder =
+        renderer.render_resident_scene_frame_with_overlay(&view, width, height, frame, design)?;
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: Some(height),
+            },
+        },
+        texture.size(),
+    );
+    renderer.queue.submit(Some(encoder.finish()));
+    let slice = buffer.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = tx.send(result);
+    });
+    renderer.device.poll(wgpu::Maintain::Wait);
+    rx.recv()
+        .map_err(|_| "Capture readback disconnected")?
+        .map_err(|_| "Capture readback failed")?;
+    let mapped = slice.get_mapped_range();
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    for bytes in mapped.chunks_exact(row as usize) {
+        rgba.extend_from_slice(&bytes[..width as usize * 4]);
+    }
+    drop(mapped);
+    buffer.unmap();
+    if matches!(
+        format,
+        wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Bgra8Unorm
+    ) {
+        for pixel in rgba.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+    }
+    let png_bytes = encode_rgba8_to_png_bytes(width, height, &rgba)?;
+    std::fs::write(path, png_bytes).map_err(|error| format!("Cannot write capture output: {error}"))
 }
 
 /// Value-only state passed between two mission sessions. A host chapter
@@ -771,6 +902,12 @@ pub(crate) fn key_code_to_token(code: KeyCode) -> Option<&'static str> {
         KeyCode::Numpad7 => Some("Numpad7"),
         KeyCode::Numpad8 => Some("Numpad8"),
         KeyCode::Numpad9 => Some("Numpad9"),
+        KeyCode::NumpadAdd => Some("NumpadAdd"),
+        KeyCode::NumpadSubtract => Some("NumpadSubtract"),
+        KeyCode::NumpadMultiply => Some("NumpadMultiply"),
+        KeyCode::NumpadDivide => Some("NumpadDivide"),
+        KeyCode::NumpadDecimal => Some("NumpadDecimal"),
+        KeyCode::CapsLock => Some("CapsLock"),
         KeyCode::Space => Some("Space"),
         KeyCode::ControlLeft => Some("ControlLeft"),
         KeyCode::ControlRight => Some("ControlRight"),
@@ -837,6 +974,7 @@ pub(crate) fn matches_key_binding(
 #[derive(Clone, Debug, Default)]
 pub struct InteractiveInputTracker {
     held: HashSet<KeyCode>,
+    held_mouse_buttons: HashSet<MouseButton>,
     pending_jump: bool,
     pending_enter_exit_car: bool,
     pending_camera_cycle: bool,
@@ -879,6 +1017,78 @@ impl InteractiveInputTracker {
         }
     }
 
+    fn trigger_edge_actions_for_token(&mut self, bindings: &KeyBindings, token: &str) -> bool {
+        let mut matched_bindable = false;
+        if bindings.matches_token(BindableAction::MoveForward, token)
+            || bindings.matches_token(BindableAction::MoveBackward, token)
+            || bindings.matches_token(BindableAction::MoveLeft, token)
+            || bindings.matches_token(BindableAction::MoveRight, token)
+            || bindings.matches_token(BindableAction::Aim, token)
+            || bindings.matches_token(BindableAction::Crouch, token)
+            || bindings.matches_token(BindableAction::MeleeBlock, token)
+            || bindings.matches_token(BindableAction::Garage, token)
+            || bindings.matches_token(BindableAction::Gunshop, token)
+        {
+            matched_bindable = true;
+        }
+        if bindings.matches_token(BindableAction::Fire, token) {
+            self.pending_fire_weapon = true;
+            matched_bindable = true;
+        }
+        if bindings.matches_token(BindableAction::HandbrakeJump, token) {
+            self.pending_jump = true;
+            matched_bindable = true;
+        }
+        if bindings.matches_token(BindableAction::Interact, token) {
+            self.pending_enter_exit_car = true;
+            matched_bindable = true;
+        }
+        if bindings.matches_token(BindableAction::Reload, token) {
+            self.pending_reload = true;
+            self.pending_retry = true;
+            matched_bindable = true;
+        }
+        if bindings.matches_token(BindableAction::SniperScope, token) {
+            self.pending_toggle_sniper_scope = true;
+            matched_bindable = true;
+        }
+        if bindings.matches_token(BindableAction::PoliceSiren, token) {
+            self.pending_siren_toggle = true;
+            matched_bindable = true;
+        }
+        if bindings.matches_token(BindableAction::RadioNext, token) {
+            self.pending_radio_delta = 1;
+            matched_bindable = true;
+        }
+        if bindings.matches_token(BindableAction::RadioPrev, token) {
+            self.pending_radio_delta = -1;
+            matched_bindable = true;
+        }
+        if bindings.matches_token(BindableAction::ShiftUp, token) {
+            self.pending_manual_shift_delta = self
+                .pending_manual_shift_delta
+                .saturating_add(1)
+                .clamp(-1, 1);
+            matched_bindable = true;
+        }
+        if bindings.matches_token(BindableAction::ShiftDown, token) {
+            self.pending_manual_shift_delta = self
+                .pending_manual_shift_delta
+                .saturating_sub(1)
+                .clamp(-1, 1);
+            matched_bindable = true;
+        }
+        matched_bindable
+    }
+
+    fn sync_aim_hold_state(&mut self, bindings: &KeyBindings) {
+        let aim_now = self.is_action_held(bindings, BindableAction::Aim);
+        if self.right_mouse_held && !aim_now {
+            self.last_cursor_pos = None;
+        }
+        self.right_mouse_held = aim_now;
+    }
+
     /// Process one keyboard event using classic default key bindings.
     /// Returns `true` when `Esc` is newly pressed to request a clean exit.
     pub fn on_key(
@@ -903,50 +1113,17 @@ impl InteractiveInputTracker {
     ) -> bool {
         if state == ElementState::Released {
             self.held.remove(&code);
+            self.sync_aim_hold_state(bindings);
             return false;
         }
         if is_synthetic {
             return false;
         }
         self.held.insert(code);
+        self.sync_aim_hold_state(bindings);
         if !repeat {
-            let mut matched_bindable = false;
-            if matches_key_binding(bindings, BindableAction::HandbrakeJump, code) {
-                self.pending_jump = true;
-                matched_bindable = true;
-            }
-            if matches_key_binding(bindings, BindableAction::Interact, code) {
-                self.pending_enter_exit_car = true;
-                matched_bindable = true;
-            }
-            if matches_key_binding(bindings, BindableAction::Reload, code) {
-                self.pending_reload = true;
-                self.pending_retry = true;
-                matched_bindable = true;
-            }
-            if matches_key_binding(bindings, BindableAction::SniperScope, code) {
-                self.pending_toggle_sniper_scope = true;
-                matched_bindable = true;
-            }
-            if matches_key_binding(bindings, BindableAction::PoliceSiren, code) {
-                self.pending_siren_toggle = true;
-                matched_bindable = true;
-            }
-            if matches_key_binding(bindings, BindableAction::RadioNext, code) {
-                self.pending_radio_delta = 1;
-                matched_bindable = true;
-            }
-            if matches_key_binding(bindings, BindableAction::RadioPrev, code) {
-                self.pending_radio_delta = -1;
-                matched_bindable = true;
-            }
-            if matches_key_binding(bindings, BindableAction::Crouch, code)
-                || matches_key_binding(bindings, BindableAction::MeleeBlock, code)
-                || matches_key_binding(bindings, BindableAction::Garage, code)
-                || matches_key_binding(bindings, BindableAction::Gunshop, code)
-            {
-                matched_bindable = true;
-            }
+            let mut matched_bindable = key_code_to_token(code)
+                .is_some_and(|token| self.trigger_edge_actions_for_token(bindings, token));
             let shift_up_is_default = bindings.matches_token(
                 BindableAction::ShiftUp,
                 BindableAction::ShiftUp.default_key(),
@@ -955,22 +1132,20 @@ impl InteractiveInputTracker {
                 BindableAction::ShiftDown,
                 BindableAction::ShiftDown.default_key(),
             );
-            let shift_up_hit = matches_key_binding(bindings, BindableAction::ShiftUp, code)
-                || (shift_up_is_default
-                    && code == KeyCode::PageUp
-                    && !matches_key_binding(bindings, BindableAction::ShiftDown, code));
-            let shift_down_hit = matches_key_binding(bindings, BindableAction::ShiftDown, code)
-                || (shift_down_is_default
-                    && code == KeyCode::PageDown
-                    && !matches_key_binding(bindings, BindableAction::ShiftUp, code));
-            if shift_up_hit {
+            if shift_up_is_default
+                && code == KeyCode::PageUp
+                && !matches_key_binding(bindings, BindableAction::ShiftDown, code)
+            {
                 self.pending_manual_shift_delta = self
                     .pending_manual_shift_delta
                     .saturating_add(1)
                     .clamp(-1, 1);
                 matched_bindable = true;
             }
-            if shift_down_hit {
+            if shift_down_is_default
+                && code == KeyCode::PageDown
+                && !matches_key_binding(bindings, BindableAction::ShiftUp, code)
+            {
                 self.pending_manual_shift_delta = self
                     .pending_manual_shift_delta
                     .saturating_sub(1)
@@ -985,6 +1160,8 @@ impl InteractiveInputTracker {
                 return false;
             }
             if !matched_bindable {
+                let fire_is_default = bindings
+                    .matches_token(BindableAction::Fire, BindableAction::Fire.default_key());
                 match code {
                     KeyCode::KeyC => self.pending_camera_cycle = true,
                     KeyCode::KeyL => self.pending_toggle_headlights = true,
@@ -1001,7 +1178,7 @@ impl InteractiveInputTracker {
                     KeyCode::KeyQ => self.pending_toggle_holster = true,
                     KeyCode::Comma => self.pending_turn_signal_delta = -1,
                     KeyCode::Period => self.pending_turn_signal_delta = 1,
-                    KeyCode::KeyF => self.pending_fire_weapon = true,
+                    KeyCode::KeyF if fire_is_default => self.pending_fire_weapon = true,
                     KeyCode::KeyG => self.pending_use_medkit = true,
                     _ => {}
                 }
@@ -1014,24 +1191,40 @@ impl InteractiveInputTracker {
         self.held
             .iter()
             .any(|&code| matches_key_binding(bindings, action, code))
+            || self.held_mouse_buttons.iter().any(|&button| {
+                shared_bridge::mouse_button_to_token(button)
+                    .is_some_and(|token| bindings.matches_token(action, token))
+            })
     }
 
-    /// Process a mouse button event. Left-click triggers weapon fire; holding
-    /// right-click enables smooth mouse-look camera control.
+    /// Process a mouse button event using classic default key bindings.
+    #[cfg(test)]
     pub fn on_mouse_button(&mut self, button: MouseButton, state: ElementState) {
-        match button {
-            MouseButton::Left if state == ElementState::Pressed => {
-                self.pending_fire_weapon = true;
-            }
-            MouseButton::Right => {
-                let pressed = state == ElementState::Pressed;
-                self.right_mouse_held = pressed;
-                if !pressed {
-                    self.last_cursor_pos = None;
-                }
-            }
-            _ => {}
+        self.on_mouse_button_with_bindings(button, state, &KeyBindings::default());
+    }
+
+    /// Process a mouse button event honoring remappable `bindings` across
+    /// `Fire`, `Aim`, and any other held or edge-triggered [`BindableAction`].
+    pub fn on_mouse_button_with_bindings(
+        &mut self,
+        button: MouseButton,
+        state: ElementState,
+        bindings: &KeyBindings,
+    ) {
+        let pressed = state == ElementState::Pressed;
+        if pressed {
+            self.held_mouse_buttons.insert(button);
+        } else {
+            self.held_mouse_buttons.remove(&button);
         }
+        self.sync_aim_hold_state(bindings);
+        if !pressed {
+            return;
+        }
+        let Some(token) = shared_bridge::mouse_button_to_token(button) else {
+            return;
+        };
+        let _ = self.trigger_edge_actions_for_token(bindings, token);
     }
 
     /// Process a mouse wheel vertical scroll delta (`> 0` cycles next weapon, `< 0` previous).
@@ -1052,7 +1245,7 @@ impl InteractiveInputTracker {
     }
 
     /// Process absolute cursor coordinates `(x, y)` from `WindowEvent::CursorMoved`.
-    /// When `enabled` and either RMB is held or `F4` mouse-look lock is active,
+    /// When `enabled` and either `Aim` is held or `F4` mouse-look lock is active,
     /// accumulates finite clamped yaw/pitch deltas from `last_cursor_pos`;
     /// always updates `last_cursor_pos` for finite coordinates.
     pub fn on_cursor_moved(&mut self, x: f64, y: f64, enabled: bool) {
@@ -1068,7 +1261,7 @@ impl InteractiveInputTracker {
     }
 
     /// Process relative raw mouse motion `(dx, dy)` from `DeviceEvent::MouseMotion`.
-    /// When `enabled` and either RMB is held or `F4` mouse-look lock is active,
+    /// When `enabled` and either `Aim` is held or `F4` mouse-look lock is active,
     /// accumulates finite clamped yaw/pitch deltas.
     pub fn on_raw_mouse_motion(&mut self, dx: f64, dy: f64, enabled: bool) {
         if enabled && (self.right_mouse_held || self.mouse_look_locked) {
@@ -1076,11 +1269,12 @@ impl InteractiveInputTracker {
         }
     }
 
-    /// Clear all held keys, unconsumed edge triggers, and mouse-look drag state
-    /// on focus loss so no movement, camera drag, or vehicle action stays
-    /// latched across window switches.
+    /// Clear all held keys, held mouse buttons, unconsumed edge triggers, and
+    /// mouse-look drag state on focus loss so no movement, camera drag, or
+    /// vehicle action stays latched across window switches.
     pub fn on_focus_lost(&mut self) {
         self.held.clear();
+        self.held_mouse_buttons.clear();
         self.pending_jump = false;
         self.pending_enter_exit_car = false;
         self.pending_camera_cycle = false;
@@ -1117,51 +1311,77 @@ impl InteractiveInputTracker {
 
     /// Consume input for one fixed 16 ms gameplay tick, applying persistent
     /// player control options (`mouse_sensitivity`, `invert_mouse_y`,
-    /// `manual_transmission`).
+    /// `manual_transmission`, and remappable `key_bindings`).
     pub fn take_tick_input_with_options(&mut self, options: &GameOptions) -> GameplayInputState {
-        let left_handed = options.key_bindings.is_left_handed_preset();
-        let (forward, backward, left, right, yaw_dir, pitch_dir) = if left_handed {
-            (
-                f32::from(u8::from(self.held.contains(&KeyCode::ArrowUp))),
-                f32::from(u8::from(self.held.contains(&KeyCode::ArrowDown))),
-                f32::from(u8::from(self.held.contains(&KeyCode::ArrowLeft))),
-                f32::from(u8::from(self.held.contains(&KeyCode::ArrowRight))),
-                f32::from(u8::from(self.held.contains(&KeyCode::KeyD)))
-                    - f32::from(u8::from(self.held.contains(&KeyCode::KeyA))),
-                f32::from(u8::from(self.held.contains(&KeyCode::KeyW)))
-                    - f32::from(u8::from(self.held.contains(&KeyCode::KeyS))),
-            )
+        let bindings = &options.key_bindings;
+        let forward = f32::from(u8::from(
+            self.is_action_held(bindings, BindableAction::MoveForward),
+        ));
+        let backward = f32::from(u8::from(
+            self.is_action_held(bindings, BindableAction::MoveBackward),
+        ));
+        let left = f32::from(u8::from(
+            self.is_action_held(bindings, BindableAction::MoveLeft),
+        ));
+        let right = f32::from(u8::from(
+            self.is_action_held(bindings, BindableAction::MoveRight),
+        ));
+        let arrows_bound_to_movement = [
+            KeyCode::ArrowUp,
+            KeyCode::ArrowDown,
+            KeyCode::ArrowLeft,
+            KeyCode::ArrowRight,
+        ]
+        .into_iter()
+        .any(|code| {
+            matches_key_binding(bindings, BindableAction::MoveForward, code)
+                || matches_key_binding(bindings, BindableAction::MoveBackward, code)
+                || matches_key_binding(bindings, BindableAction::MoveLeft, code)
+                || matches_key_binding(bindings, BindableAction::MoveRight, code)
+        });
+        let (yaw_dir, pitch_dir) = if arrows_bound_to_movement {
+            let wasd_bound_to_movement =
+                [KeyCode::KeyW, KeyCode::KeyS, KeyCode::KeyA, KeyCode::KeyD]
+                    .into_iter()
+                    .any(|code| {
+                        matches_key_binding(bindings, BindableAction::MoveForward, code)
+                            || matches_key_binding(bindings, BindableAction::MoveBackward, code)
+                            || matches_key_binding(bindings, BindableAction::MoveLeft, code)
+                            || matches_key_binding(bindings, BindableAction::MoveRight, code)
+                    });
+            if wasd_bound_to_movement {
+                (0.0, 0.0)
+            } else {
+                (
+                    f32::from(u8::from(self.held.contains(&KeyCode::KeyD)))
+                        - f32::from(u8::from(self.held.contains(&KeyCode::KeyA))),
+                    f32::from(u8::from(self.held.contains(&KeyCode::KeyW)))
+                        - f32::from(u8::from(self.held.contains(&KeyCode::KeyS))),
+                )
+            }
         } else {
             (
-                f32::from(u8::from(self.held.contains(&KeyCode::KeyW))),
-                f32::from(u8::from(self.held.contains(&KeyCode::KeyS))),
-                f32::from(u8::from(self.held.contains(&KeyCode::KeyA))),
-                f32::from(u8::from(self.held.contains(&KeyCode::KeyD))),
                 f32::from(u8::from(self.held.contains(&KeyCode::ArrowRight)))
                     - f32::from(u8::from(self.held.contains(&KeyCode::ArrowLeft))),
                 f32::from(u8::from(self.held.contains(&KeyCode::ArrowUp)))
                     - f32::from(u8::from(self.held.contains(&KeyCode::ArrowDown))),
             )
         };
-        let shift_left_is_handbrake = matches_key_binding(
-            &options.key_bindings,
-            BindableAction::HandbrakeJump,
-            KeyCode::ShiftLeft,
-        );
-        let shift_right_is_handbrake = matches_key_binding(
-            &options.key_bindings,
-            BindableAction::HandbrakeJump,
-            KeyCode::ShiftRight,
-        );
+        let is_code_bound = |code: KeyCode| {
+            BindableAction::ALL
+                .iter()
+                .any(|&action| matches_key_binding(bindings, action, code))
+        };
         let sprint_or_handbrake = (self.held.contains(&KeyCode::ShiftLeft)
-            && !shift_left_is_handbrake)
-            || (self.held.contains(&KeyCode::ShiftRight) && !shift_right_is_handbrake);
-        let handbrake = self.is_action_held(&options.key_bindings, BindableAction::HandbrakeJump);
-        let crouch_is_default = options
-            .key_bindings
-            .matches_token(BindableAction::Crouch, BindableAction::Crouch.default_key());
-        let crouch = self.is_action_held(&options.key_bindings, BindableAction::Crouch)
-            || (crouch_is_default && self.held.contains(&KeyCode::ControlRight));
+            && !is_code_bound(KeyCode::ShiftLeft))
+            || (self.held.contains(&KeyCode::ShiftRight) && !is_code_bound(KeyCode::ShiftRight));
+        let handbrake = self.is_action_held(bindings, BindableAction::HandbrakeJump);
+        let crouch_is_default =
+            bindings.matches_token(BindableAction::Crouch, BindableAction::Crouch.default_key());
+        let crouch = self.is_action_held(bindings, BindableAction::Crouch)
+            || (crouch_is_default
+                && self.held.contains(&KeyCode::ControlRight)
+                && !is_code_bound(KeyCode::ControlRight));
         let jump_pressed = std::mem::take(&mut self.pending_jump);
         let enter_exit_car_pressed = std::mem::take(&mut self.pending_enter_exit_car);
         let camera_cycle_pressed = std::mem::take(&mut self.pending_camera_cycle);
@@ -1178,9 +1398,8 @@ impl InteractiveInputTracker {
         let manual_shift_delta = std::mem::take(&mut self.pending_manual_shift_delta).clamp(-1, 1);
         let siren_toggle_pressed = std::mem::take(&mut self.pending_siren_toggle);
         let turn_signal_delta = std::mem::take(&mut self.pending_turn_signal_delta).clamp(-1, 1);
-        let melee_block_held = self
-            .is_action_held(&options.key_bindings, BindableAction::MeleeBlock)
-            || self.right_mouse_held;
+        let melee_block_held = self.is_action_held(bindings, BindableAction::MeleeBlock)
+            || self.is_action_held(bindings, BindableAction::Aim);
 
         let sensitivity =
             if options.mouse_sensitivity.is_finite() && options.mouse_sensitivity > 0.0 {
@@ -1217,7 +1436,7 @@ impl InteractiveInputTracker {
             handbrake,
             crouch,
             jump_pressed,
-            horn_pressed: self.horn_pressed(),
+            horn_pressed: self.horn_pressed() && !is_code_bound(KeyCode::KeyH),
             enter_exit_car_pressed,
             camera_cycle_pressed,
             toggle_headlights,
@@ -1318,6 +1537,8 @@ struct TickSummary {
     in_car: bool,
     car_speed_kmh: f32,
     car_gear: i32,
+    pub brake_input: f32,
+    pub handbrake: bool,
     camera_pos: [f32; 3],
     camera_target: [f32; 3],
     traffic_cars_active: usize,
@@ -1340,6 +1561,8 @@ impl TickSummary {
             in_car: report.in_car,
             car_speed_kmh: report.car_speed_kmh,
             car_gear: report.car_gear,
+            brake_input: report.audio_input.brake_input,
+            handbrake: report.audio_input.handbrake,
             camera_pos: report.camera_pos,
             camera_target: report.camera_target,
             traffic_cars_active: report.city_tick.traffic_cars_active,
@@ -1949,6 +2172,8 @@ struct LiveSessionBootBundle {
     sequence: SceneSnapshotSequence,
     text_db: Option<lhr_assets::TextDb>,
     hud_assets: Option<MafiaHudAssets>,
+    gpu_hud_atlas: GpuHudAtlasCache,
+    retail_menus: RetailMenuCatalog,
     audio: playback::Playback,
     attached_sounds: usize,
     carcyclopedia: Option<CarcyclopediaHostState>,
@@ -1970,6 +2195,8 @@ pub struct LiveGameplaySessionController {
     installation: Arc<lhr_assets::Installation>,
     text_db: Option<lhr_assets::TextDb>,
     hud_assets: Option<MafiaHudAssets>,
+    gpu_hud_atlas: GpuHudAtlasCache,
+    retail_menus: RetailMenuCatalog,
     audio: playback::Playback,
     audio_output: Option<DeviceAudioOutput>,
     sequence: SceneSnapshotSequence,
@@ -1994,8 +2221,7 @@ pub struct LiveGameplaySessionController {
     applied_display_mode: DisplayMode,
     applied_resolution_preset: ResolutionPreset,
     applied_vsync: bool,
-    options_menu_open: bool,
-    options_selected_index: usize,
+    options_state: shared_bridge::OptionsModalState,
     active_radio_track: Option<String>,
     full_map_open: bool,
     raw_mouse_motion_seen: bool,
@@ -2152,6 +2378,8 @@ impl LiveGameplaySessionController {
         let installation = session.installation_arc();
         let text_db = load_localized_text_db(&installation);
         let hud_assets = Some(MafiaHudAssets::load(&installation));
+        let gpu_hud_atlas = GpuHudAtlasCache::from_assets(hud_assets.as_ref());
+        let retail_menus = RetailMenuCatalog::load_with_assets(&installation, hud_assets.as_ref());
         let mut audio = playback::Playback::default();
         audio.enable_async_music();
         let carcyclopedia = is_carcyclopedia_mission(&config.mission).then(|| {
@@ -2186,6 +2414,8 @@ impl LiveGameplaySessionController {
             sequence,
             text_db,
             hud_assets,
+            gpu_hud_atlas,
+            retail_menus,
             audio,
             attached_sounds,
             carcyclopedia,
@@ -2302,11 +2532,17 @@ impl LiveGameplaySessionController {
             let format = surface_config.format;
             let linear = config.linear_filtering;
             if fmv.start_next_available(|entry| {
-                InWindowFmvPlayer::try_open(&config.root, entry, gpu.clone(), format, linear)
+                InWindowFmvPlayer::try_open_typed(&config.root, entry, gpu.clone(), format, linear)
             }) {
                 if let Some(output) = audio_output.as_mut() {
                     let _ = output.clear_queue();
                 }
+            } else if let Some(toast) = fmv.take_status_toast() {
+                bundle
+                    .session
+                    .gameplay_tick_state_mut()
+                    .combat
+                    .set_toast(toast, 3500);
             }
         }
         Self {
@@ -2320,6 +2556,8 @@ impl LiveGameplaySessionController {
             installation: bundle.installation,
             text_db: bundle.text_db,
             hud_assets: bundle.hud_assets,
+            gpu_hud_atlas: bundle.gpu_hud_atlas,
+            retail_menus: bundle.retail_menus,
             audio: bundle.audio,
             audio_output,
             sequence: bundle.sequence,
@@ -2343,8 +2581,7 @@ impl LiveGameplaySessionController {
             applied_resolution_preset: options.resolution_preset,
             applied_vsync: options.vsync,
             options,
-            options_menu_open: false,
-            options_selected_index: 0,
+            options_state: shared_bridge::OptionsModalState::default(),
             active_radio_track: None,
             full_map_open: false,
             raw_mouse_motion_seen: false,
@@ -2401,6 +2638,7 @@ impl LiveGameplaySessionController {
     #[allow(dead_code)]
     pub fn apply_saved_profile(&mut self, profile: &GameSaveProfile) -> Result<(), String> {
         apply_saved_profile_to_session(&mut self.session, profile)?;
+        self.gpu_sync.clear_resident_pool(&mut self.renderer);
         if profile.player_pos.iter().all(|v| v.is_finite()) {
             self.summary.player_pos = profile.player_pos;
         }
@@ -2495,6 +2733,18 @@ impl LiveGameplaySessionController {
     #[allow(dead_code)]
     pub fn is_paused(&self) -> bool {
         self.pause_menu_open
+    }
+
+    /// Whether the in-game Options/Controls modal is currently open.
+    #[allow(dead_code)]
+    pub fn options_menu_open(&self) -> bool {
+        self.options_state.open
+    }
+
+    /// Shared Options/Controls modal state for tests and diagnostics.
+    #[allow(dead_code)]
+    pub fn options_state(&self) -> &shared_bridge::OptionsModalState {
+        &self.options_state
     }
 
     /// Take the latest pending [`PauseMenuAction`] chosen from the in-game pause menu.
@@ -2727,6 +2977,7 @@ impl LiveGameplaySessionController {
             }
             Ok(None) => match self.session.apply_binary_save_snapshot(&snapshot) {
                 Ok(()) => {
+                    self.gpu_sync.clear_resident_pool(&mut self.renderer);
                     let tick_state = self.session.gameplay_tick_state();
                     self.summary.player_pos = if snapshot.player.in_car {
                         snapshot.car.map_or(snapshot.player.pos, |c| c.pos)
@@ -2835,7 +3086,60 @@ impl LiveGameplaySessionController {
     }
 
     fn build_options_menu_overlay(&self) -> PauseMenuOverlay {
-        shared_bridge::build_options_menu_overlay(&self.options, self.options_selected_index)
+        shared_bridge::build_options_menu_overlay(&self.options, &self.options_state)
+    }
+
+    fn build_active_gpu_modal_batch(
+        &self,
+        viewport: [u32; 2],
+    ) -> Option<lhr_render::HudSpriteBatch> {
+        if self.options_state.open {
+            return Some(shared_bridge::build_options_or_controls_gpu_batch(
+                &self.retail_menus,
+                &self.options,
+                &self.options_state,
+                viewport,
+            ));
+        }
+        if let Some(mode) = self.save_slot_picker {
+            let (title, footer_hint) = match mode {
+                SaveSlotPickerMode::Save => (
+                    "ULOŽIT HRU",
+                    "Šipky: Výběr  |  Enter: Uložit  |  Del: Smazat  |  Esc: Zpět",
+                ),
+                SaveSlotPickerMode::Load => (
+                    "NAČÍST HRU",
+                    "Šipky: Výběr  |  Enter: Načíst  |  Del: Smazat  |  Esc: Zpět",
+                ),
+            };
+            let view = MenuLoadGameView {
+                title: title.to_string(),
+                profile_name: self.config.active_profile_name.clone(),
+                slots: self
+                    .save_slot_entries
+                    .iter()
+                    .map(shared_bridge::save_slot_metadata_to_gpu_view)
+                    .collect(),
+                include_back_row: true,
+                selected_index: self.save_slot_picker_selected,
+                status_message: None,
+                footer_hint: footer_hint.to_string(),
+            };
+            return Some(build_load_game_gpu_batch(
+                &self.retail_menus,
+                &view,
+                viewport,
+            ));
+        }
+        if self.pause_menu_open {
+            let view = MenuPauseView::czech_default(self.pause_selected);
+            return Some(build_pause_menu_gpu_batch(
+                &self.retail_menus,
+                &view,
+                viewport,
+            ));
+        }
+        None
     }
 
     /// Alias for [`Self::handle_key`].
@@ -2854,7 +3158,7 @@ impl LiveGameplaySessionController {
         let tick = self.session.gameplay_tick_state();
         !self.fmv.is_active()
             && !self.pause_menu_open
-            && !self.options_menu_open
+            && !self.options_state.open
             && !self.full_map_open
             && !tick.salieri_garage.modal_open
             && !tick.yellow_pete_gunshop.modal_open
@@ -2874,8 +3178,8 @@ impl LiveGameplaySessionController {
         self.input.on_mouse_wheel(delta_y);
     }
 
-    /// Forward one mouse button event to the live gameplay input tracker when
-    /// neither the pause menu, options submenu, nor the full-screen city map is open.
+    /// Forward one mouse button event to the active FMV, Options rebind modal,
+    /// or live gameplay input tracker.
     pub fn handle_mouse_button(&mut self, button: MouseButton, state: ElementState) {
         if self.fmv.is_active() {
             if state == ElementState::Pressed {
@@ -2889,13 +3193,34 @@ impl LiveGameplaySessionController {
             }
             return;
         }
-        if !self.mouse_look_enabled() {
-            if button == MouseButton::Right && state == ElementState::Released {
-                self.input.on_mouse_button(button, state);
+        if self.options_state.open {
+            if state == ElementState::Pressed {
+                if let shared_bridge::OptionsMenuKeyOutcome::RefreshOverlay { save } =
+                    shared_bridge::handle_options_modal_mouse(
+                        &mut self.options_state,
+                        &mut self.options,
+                        button,
+                    )
+                {
+                    if save {
+                        self.apply_and_save_options();
+                    }
+                }
+            } else {
+                self.input
+                    .on_mouse_button_with_bindings(button, state, &self.options.key_bindings);
             }
             return;
         }
-        self.input.on_mouse_button(button, state);
+        if !self.mouse_look_enabled() {
+            if state == ElementState::Released {
+                self.input
+                    .on_mouse_button_with_bindings(button, state, &self.options.key_bindings);
+            }
+            return;
+        }
+        self.input
+            .on_mouse_button_with_bindings(button, state, &self.options.key_bindings);
     }
 
     /// Forward a window cursor-position update to the live mouse-look tracker.
@@ -2950,7 +3275,7 @@ impl LiveGameplaySessionController {
         let format = self.surface_config.format;
         let linear = self.config.linear_filtering;
         if self.fmv.start_next_available(|entry| {
-            InWindowFmvPlayer::try_open(root, entry, gpu.clone(), format, linear)
+            InWindowFmvPlayer::try_open_typed(root, entry, gpu.clone(), format, linear)
         }) {
             self.input.on_focus_lost();
             if let Some(output) = self.audio_output.as_mut() {
@@ -2958,6 +3283,11 @@ impl LiveGameplaySessionController {
             }
             self.last_redraw = None;
             self.accumulated_ms = 0;
+        } else if let Some(toast) = self.fmv.take_status_toast() {
+            self.session
+                .gameplay_tick_state_mut()
+                .combat
+                .set_toast(toast, 3500);
         }
     }
 
@@ -2977,8 +3307,14 @@ impl LiveGameplaySessionController {
             let linear = self.config.linear_filtering;
             self.fmv
                 .finish_current_and_advance(InWindowFmvPlayer::stop, |entry| {
-                    InWindowFmvPlayer::try_open(root, entry, gpu.clone(), format, linear)
+                    InWindowFmvPlayer::try_open_typed(root, entry, gpu.clone(), format, linear)
                 });
+            if let Some(toast) = self.fmv.take_status_toast() {
+                self.session
+                    .gameplay_tick_state_mut()
+                    .combat
+                    .set_toast(toast, 3500);
+            }
             if !self.fmv.is_active() {
                 self.last_redraw = Some(Instant::now());
                 self.accumulated_ms = 0;
@@ -3022,7 +3358,7 @@ impl LiveGameplaySessionController {
         };
         let now = Instant::now();
         if self.pause_menu_open
-            || self.options_menu_open
+            || self.options_state.open
             || city_service_modal_open
             || self.gameplay_stopped()
         {
@@ -3160,14 +3496,18 @@ impl LiveGameplaySessionController {
             return Ok(());
         }
 
+        let gpu_sync = &self.gpu_sync;
         let mut snapshot = self
             .session
-            .snapshot_loaded_scene_with_draw_distance(
+            .snapshot_loaded_resident_scene(
                 viewport,
                 &mut self.sequence,
                 self.options.draw_distance_multiplier,
+                &mut |key| gpu_sync.is_resident(key),
             )
-            .map_err(|error| format!("Scene snapshot failed: {error}"))?;
+            .map_err(|error| format!("Resident scene snapshot failed: {error}"))?;
+        // `snapshot_loaded_resident_scene` already applies
+        // `shade_resident_vehicle_wrecks` internally.
         if let Some(cc) = self.carcyclopedia.as_ref() {
             let (turntable_anchor_pc, showroom_camera_pc) =
                 self.session.carcyclopedia_showroom_anchors();
@@ -3176,7 +3516,7 @@ impl LiveGameplaySessionController {
                 showroom_camera_pc,
                 self.boot_scene_camera.as_ref(),
             );
-            apply_scene_camera_to_frame(&orbit_pose, viewport, &mut snapshot.frame);
+            apply_scene_camera_to_resident_snapshot(&orbit_pose, viewport, &mut snapshot);
             self.summary.camera_pos = orbit_pose.eye_pc;
             self.summary.camera_target = [
                 orbit_pose.eye_pc[0] + orbit_pose.forward_pc[0] * 10.0,
@@ -3184,7 +3524,7 @@ impl LiveGameplaySessionController {
                 orbit_pose.eye_pc[2] + orbit_pose.forward_pc[2] * 10.0,
             ];
         } else if self.use_scene_camera {
-            resolve_scene_camera_for_snapshot(
+            resolve_scene_camera_for_resident_snapshot(
                 self.boot_scene_camera.as_ref(),
                 &self.session,
                 &mut snapshot,
@@ -3204,7 +3544,7 @@ impl LiveGameplaySessionController {
                 .dialog_camera_pose
                 .is_some()
         {
-            resolve_scene_camera_for_snapshot(
+            resolve_scene_camera_for_resident_snapshot(
                 None,
                 &self.session,
                 &mut snapshot,
@@ -3238,22 +3578,45 @@ impl LiveGameplaySessionController {
             preview_seconds,
         )
         .map_err(|error| format!("World FX and dynamic lights update failed: {error}"))?;
+        self.gpu_sync
+            .load_default_headlight_projector_texture(&self.installation);
+        let (session_projectors, projector_textures) =
+            session_world_fx::build_session_projectors_for_summary(
+                &self.session,
+                &world_fx_summary,
+                self.summary.in_car,
+                self.summary.car_gear,
+                self.summary.brake_input,
+                self.summary.handbrake,
+                &snapshot.projectors,
+                self.gpu_sync.default_headlight_projector_texture(),
+            );
+        self.gpu_sync.sync_projectors(
+            &mut self.renderer,
+            &session_projectors,
+            &projector_textures,
+        )?;
+        let mesh_ids = self
+            .gpu_sync
+            .sync_resident(&mut self.renderer, &mut snapshot)?;
         self.session
             .gameplay_tick_state_mut()
             .set_detected_water_plane_y(snapshot.detected_water_plane_y);
-        self.renderer
-            .set_planar_reflection(resolve_planar_reflection_config(
+        let planar_cfg = if snapshot.detected_mirror_plane.is_some() {
+            gpu_sync::resolve_planar_reflection_from_mirror_or_water(
+                snapshot.detected_mirror_plane,
+                snapshot.detected_water_plane_y,
+                self.options.planar_reflections,
+            )
+        } else {
+            resolve_planar_reflection_config(
                 &self.options,
                 snapshot.detected_water_plane_y,
                 &self.config.mission,
-            ));
-        self.gpu_sync.sync(
-            &mut self.renderer,
-            snapshot.scene.meshes,
-            &snapshot.lighting,
-            &snapshot.draw_normals,
-            &snapshot.reflections,
-        )?;
+            )
+        };
+        self.renderer.set_planar_reflection(planar_cfg);
+        let resident_frame = snapshot.into_resident_scene_frame(&mesh_ids)?;
         let (cutscene_overlay_texture, cutscene_overlay_opaque) = {
             let ch = &self.session.gameplay_tick_state().cutscene_host;
             let name = ch.active_overlay_texture_name().map(str::to_string);
@@ -3267,55 +3630,83 @@ impl LiveGameplaySessionController {
             });
             (tex, opaque)
         };
-        if self.script_menu.is_open() {
+        let use_gpu_hud = if self.script_menu.is_open() {
             let menu = self
                 .script_menu
                 .overlay(&self.session, self.text_db.as_ref())?;
             let texture = menu.build_texture(viewport, self.hud_assets.as_ref());
+            self.gpu_sync.clear_gpu_hud(&mut self.renderer);
             self.gpu_sync
                 .sync_hud_overlay_texture(&mut self.renderer, viewport, texture)?;
+            false
         } else if let Some(cc) = self.carcyclopedia.as_ref() {
-            let mut telemetry = LiveHudTelemetry {
-                carcyclopedia: Some(cc.to_hud_card()),
-                ..LiveHudTelemetry::default()
+            let card = cc.to_hud_card();
+            let cc_view = MenuCarcyclopediaView {
+                car_name: card.car_name,
+                manufacturer_class: card.manufacturer_class,
+                index_label: card.index_label,
+                color_count: card.color_count,
+                description_lines: card.description_lines,
+                auto_rotate: card.auto_rotate,
+                footer_hint: card.footer_hint,
             };
-            if self.options_menu_open {
-                telemetry.options_menu = Some(self.build_options_menu_overlay());
+            let mut batch = build_carcyclopedia_gpu_batch(&self.retail_menus, &cc_view, viewport);
+            if let Some(modal_batch) = self.build_active_gpu_modal_batch(viewport) {
+                shared_bridge::append_hud_sprite_batch(&mut batch, modal_batch);
             }
-            self.gpu_sync.sync_hud_overlay(
-                &mut self.renderer,
-                viewport,
-                &telemetry,
-                self.hud_assets.as_ref(),
-            )?;
+            if !self.gpu_sync.is_gpu_hud_active() {
+                self.gpu_sync.sync_empty_gpu_hud(&mut self.renderer);
+            }
+            self.renderer.upload_hud_batch(&batch)?;
+            true
         } else if self.cutscene.active {
-            let pause_menu = self
-                .pause_menu_open
-                .then(|| self.build_pause_or_slot_picker_overlay());
             let mut telemetry = build_cutscene_hud_telemetry_with_host(
                 &self.session,
                 self.text_db.as_ref(),
                 &self.cutscene,
-                pause_menu,
+                None,
             );
             telemetry.cutscene_overlay_texture = cutscene_overlay_texture;
             telemetry.cutscene_overlay_opaque = cutscene_overlay_opaque;
-            if self.options_menu_open {
-                telemetry.options_menu = Some(self.build_options_menu_overlay());
+            if hud_uses_cpu_fallback(&telemetry, false) {
+                if self.pause_menu_open {
+                    telemetry.pause_menu = Some(self.build_pause_or_slot_picker_overlay());
+                }
+                if self.options_state.open {
+                    telemetry.options_menu = Some(self.build_options_menu_overlay());
+                }
+                self.gpu_sync.sync_gpu_hud_or_fallback(
+                    &mut self.renderer,
+                    viewport,
+                    &telemetry,
+                    false,
+                    self.hud_assets.as_ref(),
+                    &self.gpu_hud_atlas,
+                )?
+            } else {
+                let mut batch = build_gpu_hud_sprite_batch(
+                    &telemetry,
+                    viewport[0],
+                    viewport[1],
+                    self.hud_assets.as_ref(),
+                    &self.gpu_hud_atlas,
+                );
+                if let Some(modal_batch) = self.build_active_gpu_modal_batch(viewport) {
+                    shared_bridge::append_hud_sprite_batch(&mut batch, modal_batch);
+                }
+                if !self.gpu_sync.is_gpu_hud_active() {
+                    self.gpu_sync.sync_empty_gpu_hud(&mut self.renderer);
+                }
+                self.renderer.upload_hud_batch(&batch)?;
+                true
             }
-            self.gpu_sync.sync_hud_overlay(
-                &mut self.renderer,
-                viewport,
-                &telemetry,
-                self.hud_assets.as_ref(),
-            )?;
         } else if is_menu_or_cutscene_mission(&self.config.mission)
             && !self.pause_menu_open
-            && !self.options_menu_open
+            && !self.options_state.open
             && cutscene_overlay_texture.is_none()
         {
-            self.gpu_sync
-                .sync_empty_hud_overlay(&mut self.renderer, viewport)?;
+            self.gpu_sync.sync_empty_gpu_hud(&mut self.renderer);
+            true
         } else {
             let mut telemetry = build_live_hud_telemetry(
                 &self.session,
@@ -3330,11 +3721,9 @@ impl LiveGameplaySessionController {
             telemetry.speedometer_mph = self.options.speedometer_mph;
             telemetry.full_map_open = self.full_map_open
                 && !self.pause_menu_open
-                && !self.options_menu_open
+                && !self.options_state.open
                 && !city_service_modal_open;
-            if self.pause_menu_open {
-                telemetry.pause_menu = Some(self.build_pause_or_slot_picker_overlay());
-            } else {
+            if !self.pause_menu_open && !self.options_state.open {
                 let tick_state = self.session.gameplay_tick_state();
                 if tick_state.salieri_garage.modal_open {
                     let entries = tick_state
@@ -3358,23 +3747,47 @@ impl LiveGameplaySessionController {
                     });
                 }
             }
-            if self.options_menu_open {
-                telemetry.options_menu = Some(self.build_options_menu_overlay());
+            if hud_uses_cpu_fallback(&telemetry, false) {
+                if self.pause_menu_open {
+                    telemetry.pause_menu = Some(self.build_pause_or_slot_picker_overlay());
+                }
+                if self.options_state.open {
+                    telemetry.options_menu = Some(self.build_options_menu_overlay());
+                }
+                self.gpu_sync.sync_gpu_hud_or_fallback(
+                    &mut self.renderer,
+                    viewport,
+                    &telemetry,
+                    false,
+                    self.hud_assets.as_ref(),
+                    &self.gpu_hud_atlas,
+                )?
+            } else {
+                let mut batch = build_gpu_hud_sprite_batch(
+                    &telemetry,
+                    viewport[0],
+                    viewport[1],
+                    self.hud_assets.as_ref(),
+                    &self.gpu_hud_atlas,
+                );
+                if let Some(modal_batch) = self.build_active_gpu_modal_batch(viewport) {
+                    shared_bridge::append_hud_sprite_batch(&mut batch, modal_batch);
+                }
+                if !self.gpu_sync.is_gpu_hud_active() {
+                    self.gpu_sync.sync_empty_gpu_hud(&mut self.renderer);
+                }
+                self.renderer.upload_hud_batch(&batch)?;
+                true
             }
-            self.gpu_sync.sync_hud_overlay(
-                &mut self.renderer,
-                viewport,
-                &telemetry,
-                self.hud_assets.as_ref(),
-            )?;
-        }
+        };
         let hud_design = self.gpu_sync.hud_design(viewport);
+        let hud_canvas = [viewport[0] as f32, viewport[1] as f32];
 
         // One rendered frame, even when it needed several fixed updates.
         // Never hide a blocking menu, or consume mission frames while paused.
         if self.carcyclopedia.is_none()
             && !self.pause_menu_open
-            && !self.options_menu_open
+            && !self.options_state.open
             && !city_service_modal_open
             && !self.gameplay_stopped()
             && !self.session.present_mission_frame()?
@@ -3382,18 +3795,28 @@ impl LiveGameplaySessionController {
             self.next_frame_at = Instant::now() + Duration::from_millis(u64::from(FIXED_TICK_MS));
             return Ok(());
         }
-        let frame = &snapshot.frame;
+        let frame = &resident_frame;
         let renderer = &self.renderer;
         let surface_config = &self.surface_config;
         let presented = swapchain.present_redraw(window, renderer, surface_config, |texture| {
             let view = texture.create_view(&Default::default());
-            let encoder = renderer.render_scene_frame_with_overlay(
-                &view,
-                viewport[0],
-                viewport[1],
-                frame,
-                hud_design,
-            )?;
+            let encoder = if use_gpu_hud {
+                renderer.render_resident_scene_frame_with_hud_batch(
+                    &view,
+                    viewport[0],
+                    viewport[1],
+                    frame,
+                    hud_canvas,
+                )?
+            } else {
+                renderer.render_resident_scene_frame_with_overlay(
+                    &view,
+                    viewport[0],
+                    viewport[1],
+                    frame,
+                    hud_design,
+                )?
+            };
             Ok(vec![encoder.finish()])
         })?;
         // A timeout or surface reconfiguration did not display this frame.
@@ -3404,20 +3827,31 @@ impl LiveGameplaySessionController {
                 .screenshot_dir
                 .join(format!("screenshot_{}.png", self.summary.tick_count));
             ensure_parent_dir(&screenshot_path)?;
-            self.renderer
-                .capture_scene_frame_with_overlay(
+            let capture_result = if use_gpu_hud {
+                self.renderer.capture_resident_scene_frame_with_hud_batch(
                     viewport[0],
                     viewport[1],
-                    &snapshot.frame,
+                    &resident_frame,
+                    hud_canvas,
+                    &screenshot_path,
+                )
+            } else {
+                capture_resident_scene_frame_with_overlay_png(
+                    &self.renderer,
+                    self.surface_config.format,
+                    viewport[0],
+                    viewport[1],
+                    &resident_frame,
                     hud_design,
                     &screenshot_path,
                 )
-                .map_err(|error| {
-                    format!(
-                        "Live F12 screenshot capture to {} failed: {error}",
-                        screenshot_path.display()
-                    )
-                })?;
+            };
+            capture_result.map_err(|error| {
+                format!(
+                    "Live F12 screenshot capture to {} failed: {error}",
+                    screenshot_path.display()
+                )
+            })?;
             self.renderer.device.poll(wgpu::Maintain::Wait);
             println!(
                 "Saved live gameplay screenshot with HUD: {}",
@@ -3433,6 +3867,10 @@ impl LiveGameplaySessionController {
     pub fn shutdown(mut self) -> Result<LiveGameplayShutdownReport, String> {
         self.fmv.shutdown(InWindowFmvPlayer::stop);
         self.renderer.device.poll(wgpu::Maintain::Wait);
+        self.gpu_sync.clear_resident_pool(&mut self.renderer);
+        if self.gpu_sync.is_gpu_hud_active() {
+            self.gpu_sync.clear_gpu_hud(&mut self.renderer);
+        }
         let counts = teardown_live_resources(
             &mut self.session,
             &mut self.audio.bridge,
@@ -3810,5 +4248,32 @@ impl ApplicationHandler for InteractiveGameplayApp {
         } else {
             event_loop.set_control_flow(ControlFlow::WaitUntil(next_frame_at));
         }
+    }
+}
+
+#[cfg(test)]
+mod tick_summary_tests {
+    use super::*;
+
+    #[test]
+    fn tick_summary_propagates_brake_input_and_handbrake_from_report() {
+        let default_summary = TickSummary::default();
+        assert_eq!(default_summary.brake_input, 0.0);
+        assert!(!default_summary.handbrake);
+
+        let report = GameTickReport {
+            in_car: true,
+            car_gear: 2,
+            audio_input: lhr_engine::session_vehicle_audio_bridge::AudioCueInput {
+                brake_input: 0.85,
+                handbrake: true,
+                ..lhr_engine::session_vehicle_audio_bridge::AudioCueInput::default()
+            },
+            ..GameTickReport::default()
+        };
+
+        let summary = TickSummary::from_report(&report);
+        assert!((summary.brake_input - 0.85).abs() < 1e-6);
+        assert!(summary.handbrake);
     }
 }

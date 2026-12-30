@@ -3404,3 +3404,316 @@ fn permissive_original_data_propagates_to_arena_collision_and_loader_world() {
         .destroy_empty_scene_base(scene.root())
         .unwrap();
 }
+
+#[test]
+fn mission_session_error_variants_and_display_substring_parity() {
+    let foreign_ref = FrameReferenceId::from_existing(99);
+    let scene_err = MissionSceneSelectionError::ForeignReference(foreign_ref);
+    let invalid_scene_err = MissionSceneSelectionError::InvalidScene {
+        reference: foreign_ref,
+        error: crate::model_loading::ModelError::UnknownFrame(FrameKey(99)),
+    };
+    let cases = [
+        (
+            MissionSessionError::TerminalDisposed {
+                operation: "set_skip_frames_for_tick",
+            },
+            "terminal discard entered",
+        ),
+        (
+            MissionSessionError::InvalidMissionName {
+                name: String::new(),
+                reason: "mission name must be nonempty NUL-free input within 256 bytes",
+            },
+            "mission name must be nonempty NUL-free input within 256 bytes",
+        ),
+        (
+            MissionSessionError::SceneSelection(scene_err.clone()),
+            "scene: ForeignReference",
+        ),
+        (
+            MissionSessionError::SceneSelection(invalid_scene_err.clone()),
+            "scene: InvalidScene",
+        ),
+        (
+            MissionSessionError::AssetRead {
+                path: "missions/synthetic/scene.i3d".into(),
+                detail: "world input absent: missions/synthetic/scene.i3d".into(),
+            },
+            "world input absent: missions/synthetic/scene.i3d",
+        ),
+        (
+            MissionSessionError::LoadingProgress {
+                stage: "show_progress_for_init",
+                detail: "Init _show_progress_(0.0): Components: second loading mesh refused".into(),
+            },
+            "second loading mesh refused",
+        ),
+        (
+            MissionSessionError::GameInit {
+                stage: "render",
+                detail: "Init Scene::Render after sound mute unavailable".into(),
+            },
+            "Init Scene::Render",
+        ),
+        (
+            MissionSessionError::Collision {
+                detail: "collision intake requires a completed Open".into(),
+            },
+            "collision intake requires a completed Open",
+        ),
+        (
+            MissionSessionError::Audio {
+                detail: "Tick restore audio: master volume outside host mixer domain".into(),
+            },
+            "master volume outside host mixer domain",
+        ),
+        (
+            MissionSessionError::ProgramRuntime {
+                detail: "global programs require completed source prefix before terminal disposal"
+                    .into(),
+            },
+            "global programs require completed source prefix",
+        ),
+        (
+            MissionSessionError::Backend("mission tick requires completed Open".into()),
+            "mission tick requires completed Open",
+        ),
+    ];
+    for (err, expected_substring) in cases {
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains(expected_substring),
+            "expected {rendered:?} to contain {expected_substring:?}"
+        );
+        assert_eq!(String::from(err.clone()), rendered);
+        let as_std: &dyn std::error::Error = &err;
+        assert_eq!(as_std.to_string(), rendered);
+    }
+    assert_eq!(
+        MissionSessionError::from(scene_err.clone()),
+        MissionSessionError::SceneSelection(scene_err)
+    );
+    assert_eq!(
+        MissionSessionError::from(invalid_scene_err.clone()),
+        MissionSessionError::SceneSelection(invalid_scene_err)
+    );
+}
+
+#[test]
+fn mission_session_typed_helpers_return_structured_errors_and_preserve_string_parity() {
+    let empty_fixture = Fixture::new(None, None, None);
+    let mut fresh = empty_fixture.session();
+
+    let empty_name_err = fresh.set_open_mission_name_typed("").unwrap_err();
+    assert_eq!(
+        empty_name_err,
+        MissionSessionError::InvalidMissionName {
+            name: String::new(),
+            reason: "mission name must be nonempty NUL-free input within 256 bytes",
+        }
+    );
+    assert_eq!(
+        fresh.set_open_mission_name(""),
+        Err(empty_name_err.to_string())
+    );
+
+    let nul_name_err = fresh.set_open_mission_name_typed("bad\0name").unwrap_err();
+    assert!(matches!(
+        nul_name_err,
+        MissionSessionError::InvalidMissionName { ref name, .. } if name == "bad\0name"
+    ));
+
+    let vol_err = fresh
+        .set_open_configured_volume_typed(f32::NAN)
+        .unwrap_err();
+    assert_eq!(
+        vol_err,
+        MissionSessionError::Audio {
+            detail: "configured volume must be finite".into(),
+        }
+    );
+
+    let mute_err = fresh.mute_audio_and_render_for_open_typed().unwrap_err();
+    assert_eq!(
+        mute_err,
+        MissionSessionError::Audio {
+            detail: "audio owner absent".into(),
+        }
+    );
+
+    let world_err = fresh
+        .open_world_present_for_open_typed("synthetic")
+        .unwrap_err();
+    assert!(matches!(
+        world_err,
+        MissionSessionError::AssetRead { ref path, ref detail }
+            if path == "missions/synthetic/scene.i3d"
+                && detail.contains("world input absent")
+    ));
+
+    let coll_err = fresh
+        .load_collision_for_new_mission_typed("synthetic")
+        .unwrap_err();
+    assert_eq!(
+        coll_err,
+        MissionSessionError::Collision {
+            detail: "collision intake requires a completed Open".into(),
+        }
+    );
+
+    let prog_err = fresh
+        .discard_actor_program_runtimes_host_typed()
+        .unwrap_err();
+    assert!(matches!(
+        prog_err,
+        MissionSessionError::ProgramRuntime { .. }
+    ));
+
+    let tick_err = fresh.tick_restore_volume_head_typed().unwrap_err();
+    assert_eq!(
+        tick_err,
+        MissionSessionError::Backend("mission tick requires completed Open".into())
+    );
+
+    let init_guard_err = fresh.guard_game_init_for_init_typed().unwrap_err();
+    assert_eq!(
+        init_guard_err,
+        MissionSessionError::GameInit {
+            stage: "admission",
+            detail: "game init requires completed open prefix".into(),
+        }
+    );
+
+    fresh.discard_terminal().unwrap();
+    assert_eq!(
+        fresh.set_skip_frames_for_tick_typed(1),
+        Err(MissionSessionError::TerminalDisposed {
+            operation: "set_skip_frames_for_tick",
+        })
+    );
+    assert_eq!(
+        fresh.set_skip_frames_for_tick(1),
+        Err("terminal discard entered".into())
+    );
+    assert_eq!(
+        fresh.present_mission_frame_typed(),
+        Err(MissionSessionError::TerminalDisposed {
+            operation: "present_mission_frame",
+        })
+    );
+    assert_eq!(
+        fresh.tick_restore_volume_head_typed(),
+        Err(MissionSessionError::TerminalDisposed {
+            operation: "tick_restore_volume_head",
+        })
+    );
+    assert_eq!(
+        fresh.prepare_progress_for_open_typed(),
+        Err(MissionSessionError::TerminalDisposed {
+            operation: "prepare_progress_for_open",
+        })
+    );
+    assert_eq!(
+        fresh.finish_progress_for_open_typed(),
+        Err(MissionSessionError::TerminalDisposed {
+            operation: "finish_progress_for_open",
+        })
+    );
+    assert_eq!(
+        fresh.set_open_mission_name_typed("synthetic"),
+        Err(MissionSessionError::TerminalDisposed {
+            operation: "set_open_mission_name",
+        })
+    );
+    assert_eq!(
+        fresh.guard_game_init_for_init_typed(),
+        Err(MissionSessionError::TerminalDisposed {
+            operation: "game_init_admission",
+        })
+    );
+
+    // Loaded session checks: Init Scene::Render, LoadingProgress substrings, SceneSelection,
+    // GameInit guard, and ActorInitError::SessionGuard.
+    let loaded_fixture = Fixture::new(Some(&world(&[dummy(0, b"part")])), Some(&scene2(&[])), None);
+    let mut session = loaded_fixture.session();
+    load_with_progress(&mut session, &[], &mut Screen::default(), true).unwrap();
+
+    let render_err = session
+        .reset_game_mission_state_for_init_typed()
+        .unwrap_err();
+    assert_eq!(
+        render_err,
+        MissionSessionError::GameInit {
+            stage: "render",
+            detail: "Init Scene::Render after sound mute unavailable".into(),
+        }
+    );
+    assert!(render_err.to_string().contains("Init Scene::Render"));
+
+    let replay_err = session
+        .reset_game_mission_state_for_init_typed()
+        .unwrap_err();
+    assert_eq!(
+        replay_err,
+        MissionSessionError::GameInit {
+            stage: "reset_mission_state",
+            detail: "mission state reset already entered".into(),
+        }
+    );
+
+    let progress_err = session
+        .player_navi_for_init_presented_typed(&mut |_| {
+            Err("Components: second loading mesh refused".into())
+        })
+        .unwrap_err();
+    assert!(matches!(
+        progress_err,
+        MissionSessionError::LoadingProgress {
+            stage: "show_progress_for_init",
+            ..
+        }
+    ));
+    let progress_text = progress_err.to_string();
+    assert!(progress_text.contains("Components"), "{progress_text}");
+    assert!(
+        progress_text.contains("second loading mesh refused"),
+        "{progress_text}"
+    );
+
+    let actor_init_err = session.actors_game_init_for_init_typed().unwrap_err();
+    assert!(matches!(
+        actor_init_err,
+        ActorInitError::SessionGuard { ref detail } if detail.contains("PlayerSelect")
+    ));
+
+    let original_scene = session.scene;
+    let foreign = FrameReferenceId::from_existing(0xdead_u32);
+    session.scene = Some(foreign);
+    let mut seq = crate::scene_render::SceneSnapshotSequence::default();
+    let scene_err = session
+        .snapshot_loaded_scene_typed([64, 64], &mut seq)
+        .err()
+        .expect("expected foreign scene reference error");
+    assert_eq!(
+        scene_err,
+        MissionSessionError::SceneSelection(MissionSceneSelectionError::ForeignReference(foreign))
+    );
+    assert!(scene_err.to_string().contains("scene: ForeignReference"));
+    session.scene = original_scene;
+
+    session.mark_game_initialized_for_init_typed().unwrap();
+    let initialized_err = session.guard_game_init_for_init_typed().unwrap_err();
+    assert_eq!(
+        initialized_err,
+        MissionSessionError::GameInit {
+            stage: "guard",
+            detail: "game already initialized".into(),
+        }
+    );
+    assert_eq!(
+        session.guard_game_init_for_init(),
+        Err("game already initialized".into())
+    );
+    discard(&mut session);
+}

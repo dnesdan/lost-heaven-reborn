@@ -434,6 +434,24 @@ impl MissionLoadSession {
                 }
             }
             self.gameplay_tick.shattered_glass_frames = kept_glass;
+
+            let cracked = std::mem::take(&mut self.gameplay_tick.cracked_glass_frames);
+            let mut kept_cracked = Vec::with_capacity(cracked.len());
+            for rec in cracked {
+                if glass_frames.contains(&rec.frame.0) {
+                    self.restore_cracked_glass_record(rec);
+                } else {
+                    kept_cracked.push(rec);
+                }
+            }
+            self.gameplay_tick.cracked_glass_frames = kept_cracked;
+            if self.gameplay_tick.cracked_glass_frames.is_empty() {
+                if let Some(tex) = self.gameplay_tick.cracked_glass_texture.take() {
+                    if let Some(res) = self.arena.loaded_visual_resources_mut() {
+                        let _ = res.release_cpu_texture(tex);
+                    }
+                }
+            }
         }
         if is_player_car {
             self.gameplay_tick.punctured_wheel_spark_positions.clear();
@@ -1987,6 +2005,104 @@ impl MissionLoadSession {
             snapshot.lighting[i] = None;
             snapshot.reflections[i].0 = 0.0;
         }
+    }
+
+    /// Resident-mesh counterpart of [`Self::shade_vehicle_wrecks`].
+    pub fn shade_resident_vehicle_wrecks(
+        &self,
+        draws: &mut [crate::car_inspection::ResidentDrawItem],
+    ) {
+        shade_resident_vehicle_wrecks(self, draws);
+    }
+
+    /// Snapshot the loaded mission Scene into GPU-resident draw items with a
+    /// user-configured draw-distance multiplier (`0.75`, `1.0`, or `1.5`),
+    /// reusing the exact same camera, visibility, pass selection, and wreck
+    /// soot shading as [`Self::snapshot_loaded_scene_with_draw_distance`].
+    pub fn snapshot_loaded_resident_scene(
+        &mut self,
+        target: [u32; 2],
+        sequence: &mut crate::scene_render::SceneSnapshotSequence,
+        draw_distance_multiplier: f32,
+        is_resident: &mut impl FnMut(crate::car_inspection::StaticMeshKey) -> bool,
+    ) -> Result<crate::car_inspection::ResidentSceneSnapshot, String> {
+        self.global_program_source_admission()?;
+        if target.contains(&0) || target.iter().any(|&v| v > 8192) {
+            return Err("mission snapshot viewport outside supported range".into());
+        }
+        let number = sequence.next_number()?;
+        Pc24PrecisionState::run_owner(
+            self,
+            |session| &mut session.precision,
+            |session| {
+                let scene = session
+                    .scene()
+                    .map_err(|error| format!("mission snapshot scene: {error:?}"))?
+                    .ok_or("mission snapshot Scene unavailable")?;
+                session
+                    .resources
+                    .set_viewport(
+                        &session.arena,
+                        scene,
+                        [0, 0, target[0] as i32, target[1] as i32],
+                    )
+                    .map_err(|error| format!("mission snapshot viewport: {error:?}"))?;
+                let camera = session
+                    .arena
+                    .scene_active_camera(scene)
+                    .map_err(|error| format!("mission snapshot camera: {error:?}"))?
+                    .ok_or("mission snapshot active camera unavailable")?;
+                session
+                    .arena
+                    .camera_set_aspect_ratio(camera, target[0] as f32 / target[1] as f32)
+                    .map_err(|error| format!("mission snapshot aspect: {error:?}"))?;
+                let viewport = session
+                    .resources
+                    .construction(scene)
+                    .and_then(|construction| construction.viewport_projection)
+                    .ok_or("mission snapshot canonical viewport unavailable")?;
+                let mut snapshot =
+                    crate::car_inspection::ResidentSceneSnapshot::capture_scene_with_draw_distance(
+                        &mut session.arena,
+                        scene,
+                        viewport,
+                        target,
+                        number,
+                        draw_distance_multiplier,
+                        is_resident,
+                    )?;
+                shade_resident_vehicle_wrecks(session, &mut snapshot.draws);
+                Ok(snapshot)
+            },
+        )
+    }
+}
+
+/// Soot override for GPU-resident draws. Darkens the per-instance material
+/// tint, clears environment reflections, and sets `suppress_baked_lighting`
+/// without re-uploading any vertex or lighting buffers.
+pub fn shade_resident_vehicle_wrecks(
+    session: &MissionLoadSession,
+    draws: &mut [crate::car_inspection::ResidentDrawItem],
+) {
+    let wrecks = &session.gameplay_tick.vehicle_damage.wreck_meshes;
+    if wrecks.is_empty() {
+        return;
+    }
+    for draw in draws.iter_mut() {
+        if !wrecks.contains(&session.arena.lookup_reference(draw.frame)) {
+            continue;
+        }
+        let color = match &mut draw.material {
+            lhr_render::RenderMaterial::Original(m) => &mut m.color,
+            lhr_render::RenderMaterial::OriginalNull { color, .. } => color,
+            lhr_render::RenderMaterial::Legacy => continue,
+        };
+        color[0] *= 0.17;
+        color[1] *= 0.15;
+        color[2] *= 0.14;
+        draw.reflection.0 = 0.0;
+        draw.suppress_baked_lighting = true;
     }
 }
 

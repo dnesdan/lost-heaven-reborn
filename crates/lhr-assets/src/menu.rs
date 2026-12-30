@@ -310,17 +310,26 @@ impl MenuDefinition {
 /// Original `upup` separator tag (Game.exe tables/menu/*.mnu; mafia-re
 /// game/ui/g_menu.cpp:665-676, `GM_Menu::CreateCompsByDef` RVA 0x1ea370):
 /// items with this tag never become components; the components after one are
-/// the root's children. Byte order matches the file: four ASCII bytes in order.
+/// the root's children. Byte order matches the canonical fourcc spelling.
 pub const UPUP_TAG: [u8; 4] = *b"upup";
+
+/// Retail file-order `upup` separator tag (`*b"pupu"`).
+///
+/// MSVC multi-character literal `'upup'` is stored little-endian in retail
+/// `a8.dta` `tables/menu/*.mnu` files (such as `loadgame.mnu`,
+/// `carcyclopedia.mnu`, and `championshiprace.mnu`), matching how `'wind'` is
+/// stored as `*b"dniw"` and `'butt'` as `*b"ttub"`.
+pub const UPUP_FILE_TAG: [u8; 4] = *b"pupu";
 
 /// Maximum evidenced menu file stem length. A bounded host admission, not an
 /// original limit claim.
 pub const MAX_MENU_NAME_LEN: usize = 64;
 
 impl MenuItem {
-    /// True for the `upup` separator (mafia-re game/ui/g_menu.cpp:670).
+    /// True for the `upup` separator in either retail file order (`*b"pupu"`)
+    /// or canonical order (`*b"upup"`) (mafia-re game/ui/g_menu.cpp:670).
     pub fn is_upup(&self) -> bool {
-        self.kind == UPUP_TAG
+        self.kind == UPUP_FILE_TAG || self.kind == UPUP_TAG
     }
 }
 
@@ -565,10 +574,37 @@ mod tests {
             style: 0,
         };
         assert!(item.is_upup());
+        let retail_pupu = MenuItem {
+            kind: *b"pupu",
+            ..item.clone()
+        };
+        assert_eq!(retail_pupu.kind, UPUP_FILE_TAG);
+        assert!(retail_pupu.is_upup());
         let button = MenuItem {
             kind: *b"ttub",
             ..item.clone()
         };
         assert!(!button.is_upup());
+    }
+
+    #[test]
+    fn parses_retail_pupu_separator_records() {
+        let mut b = b"Menu".to_vec();
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&2u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        for (id, tag) in [(5u32, *b"pupu"), (6u32, *b"upup")] {
+            b.extend_from_slice(&id.to_le_bytes());
+            b.extend_from_slice(&tag);
+            for f in [0.0f32, 0.0, 800.0, 600.0] {
+                b.extend_from_slice(&f.to_le_bytes());
+            }
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&0x0f00_0030u32.to_le_bytes());
+        }
+        let parsed = parse_menu_definition(&b).unwrap();
+        assert_eq!(parsed.items.len(), 2);
+        assert!(parsed.item(5).unwrap().is_upup());
+        assert!(parsed.item(6).unwrap().is_upup());
     }
 }

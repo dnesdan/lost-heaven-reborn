@@ -748,21 +748,44 @@ impl CarActorState {
             f32::from_le_bytes(bytes[8..12].try_into().unwrap()),
         ])
     }
-    fn write_vehicle_word(&mut self, vehicle_offset: u32, value: u32) -> Result<(), String> {
+    pub(crate) fn write_vehicle_word(
+        &mut self,
+        vehicle_offset: u32,
+        value: u32,
+    ) -> Result<(), String> {
+        self.write_vehicle_words(vehicle_offset, &[value])
+    }
+    pub(crate) fn write_vehicle_words(
+        &mut self,
+        vehicle_offset: u32,
+        words: &[u32],
+    ) -> Result<(), String> {
         let mut scratch = self.storage().scratch;
         let vehicle = self.vehicle.as_mut().ok_or("car constructor incomplete")?;
         let mut memory = vehicle
             .car_live_memory(&mut scratch)
             .ok_or("car storage unavailable")?;
-        let address = self
+        let base = self
             .identity
             .wrapping_add(0x70)
             .wrapping_add(vehicle_offset);
-        memory.write_word(address, value).ok_or_else(|| {
-            format!("car vehicle word {vehicle_offset:#x} outside projected storage")
-        })
+        for (index, &word) in words.iter().enumerate() {
+            let delta = (index as u32).wrapping_mul(4);
+            let address = base.wrapping_add(delta);
+            memory.write_word(address, word).ok_or_else(|| {
+                format!(
+                    "car vehicle word {:#x} outside projected storage",
+                    vehicle_offset.wrapping_add(delta)
+                )
+            })?;
+        }
+        Ok(())
     }
-    fn write_vehicle_byte(&mut self, vehicle_offset: u32, value: u8) -> Result<(), String> {
+    pub(crate) fn write_vehicle_byte(
+        &mut self,
+        vehicle_offset: u32,
+        value: u8,
+    ) -> Result<(), String> {
         let mut scratch = self.storage().scratch;
         let vehicle = self.vehicle.as_mut().ok_or("car constructor incomplete")?;
         let mut memory = vehicle
@@ -775,6 +798,14 @@ impl CarActorState {
         memory.write_byte(address, value).ok_or_else(|| {
             format!("car vehicle byte {vehicle_offset:#x} outside projected storage")
         })
+    }
+    /// Zero-cost typed read-only view over this car's embedded `C_Vehicle` storage.
+    pub fn vehicle_view(&self) -> crate::vehicle_layout::VehicleView<'_> {
+        crate::vehicle_layout::VehicleView::from_car(self)
+    }
+    /// Zero-cost typed mutable view over this car's embedded `C_Vehicle` storage.
+    pub fn vehicle_mut(&mut self) -> crate::vehicle_layout::VehicleMut<'_> {
+        crate::vehicle_layout::VehicleMut::from_car(self)
     }
     /// Live `VehicleInitState` backing this car actor, if initialized.
     pub fn vehicle_state(&self) -> Option<&VehicleInitState> {
@@ -956,10 +987,10 @@ impl CarActorState {
             vec![seed.allocator_fill; 0x221c - 0x70],
             scratch,
             CarConstructionRegisters {
-                ebx: 0,
-                ebp: 0,
-                esi: 0,
-                edi: 0,
+                saved_base: 0,
+                saved_frame: 0,
+                saved_source: 0,
+                saved_dest: 0,
                 seh: 0,
             },
             CarInitScratch {
@@ -967,10 +998,10 @@ impl CarActorState {
                 bytes: [seed.allocator_fill; CAR_INIT_STACK_BYTES],
             },
             CarInitRegisters {
-                ebx: 0,
-                ebp: 0,
-                esi: 0,
-                edi: 0,
+                saved_base: 0,
+                saved_frame: 0,
+                saved_source: 0,
+                saved_dest: 0,
             },
         )
         .map_err(|e| format!("car allocation: {e:?}"))?;

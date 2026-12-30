@@ -17,6 +17,36 @@ const VOLUME_STEP: f32 = 0.1;
 const ANISOTROPY_STEPS: [u16; 3] = [1, 4, 16];
 const DRAW_DISTANCE_STEPS: [f32; 3] = [0.75, 1.0, 1.5];
 const MOUSE_SENSITIVITY_STEPS: [f32; 5] = [0.5, 0.75, 1.0, 1.5, 2.0];
+const FALLBACK_SWAP_TOKENS: [&str; 19] = [
+    "KeyJ",
+    "KeyU",
+    "KeyY",
+    "KeyI",
+    "BracketLeft",
+    "BracketRight",
+    "Semicolon",
+    "Quote",
+    "Slash",
+    "Backslash",
+    "Minus",
+    "Equal",
+    "F8",
+    "F9",
+    "F10",
+    "Numpad0",
+    "Numpad1",
+    "Numpad2",
+    "Numpad3",
+];
+
+/// Row count returned by [`GameOptions::menu_items`] (legacy 18-row layout).
+pub const OPTIONS_MENU_ITEM_COUNT: usize = 18;
+/// Row index for `"Nastavení kláves..."` in [`GameOptions::menu_items_extended`].
+pub const OPTIONS_ROW_CONTROLS_SUBMENU: usize = 17;
+/// Row index for `"Zpět"` in [`GameOptions::menu_items_extended`].
+pub const OPTIONS_ROW_BACK: usize = 18;
+/// Row count returned by [`GameOptions::menu_items_extended`] (19-row layout).
+pub const OPTIONS_MENU_EXTENDED_ITEM_COUNT: usize = 19;
 
 /// Window / display presentation mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -188,9 +218,54 @@ impl ResolutionPreset {
     }
 }
 
-/// Gameplay actions that support keyboard remapping in [`KeyBindings`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Context domain used to determine whether two [`BindableAction`]s sharing a
+/// key/mouse token actually conflict in live gameplay.
+///
+/// Cross-context intentional defaults (such as `MeleeBlock = KeyB` on foot vs.
+/// `RadioPrev = KeyB` inside a vehicle) do not conflict because `OnFoot` and
+/// `Vehicle` contexts are mutually exclusive, whereas `Shared` conflicts with
+/// every context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BindingContext {
+    OnFoot,
+    Vehicle,
+    Shared,
+}
+
+impl BindingContext {
+    /// Returns `true` when bindings in `self` and `other` can be active at the
+    /// same time and therefore conflict if bound to the same input token.
+    #[must_use]
+    pub const fn conflicts_with(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Shared, _)
+                | (_, Self::Shared)
+                | (Self::OnFoot, Self::OnFoot)
+                | (Self::Vehicle, Self::Vehicle)
+        )
+    }
+
+    /// Localized Czech category label for the controls submenu.
+    #[must_use]
+    pub const fn czech_label(self) -> &'static str {
+        match self {
+            Self::OnFoot => "Pěšky",
+            Self::Vehicle => "Vozidlo",
+            Self::Shared => "Společné",
+        }
+    }
+}
+
+/// Gameplay actions that support keyboard and mouse remapping in [`KeyBindings`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BindableAction {
+    MoveForward,
+    MoveBackward,
+    MoveLeft,
+    MoveRight,
+    Fire,
+    Aim,
     Interact,
     Reload,
     SniperScope,
@@ -207,8 +282,14 @@ pub enum BindableAction {
 }
 
 impl BindableAction {
-    /// All remappable gameplay actions in deterministic serialization order.
-    pub const ALL: [Self; 13] = [
+    /// All 19 remappable gameplay actions in deterministic serialization and UI order.
+    pub const ALL: [Self; 19] = [
+        Self::MoveForward,
+        Self::MoveBackward,
+        Self::MoveLeft,
+        Self::MoveRight,
+        Self::Fire,
+        Self::Aim,
         Self::Interact,
         Self::Reload,
         Self::SniperScope,
@@ -224,10 +305,16 @@ impl BindableAction {
         Self::Gunshop,
     ];
 
-    /// Authentic PC Mafia 1 default keycode token for this action.
+    /// Authentic PC Mafia 1 default keycode/mouse token for this action.
     #[must_use]
     pub const fn default_key(self) -> &'static str {
         match self {
+            Self::MoveForward => "KeyW",
+            Self::MoveBackward => "KeyS",
+            Self::MoveLeft => "KeyA",
+            Self::MoveRight => "KeyD",
+            Self::Fire => "MouseLeft",
+            Self::Aim => "MouseRight",
             Self::Interact => "KeyE",
             Self::Reload => "KeyR",
             Self::SniperScope => "KeyZ",
@@ -248,6 +335,12 @@ impl BindableAction {
     #[must_use]
     pub const fn config_key(self) -> &'static str {
         match self {
+            Self::MoveForward => "key_move_forward",
+            Self::MoveBackward => "key_move_backward",
+            Self::MoveLeft => "key_move_left",
+            Self::MoveRight => "key_move_right",
+            Self::Fire => "key_fire",
+            Self::Aim => "key_aim",
             Self::Interact => "key_interact",
             Self::Reload => "key_reload",
             Self::SniperScope => "key_sniper_scope",
@@ -268,6 +361,12 @@ impl BindableAction {
     #[must_use]
     pub fn from_config_key(key: &str) -> Option<Self> {
         match key {
+            "key_move_forward" => Some(Self::MoveForward),
+            "key_move_backward" => Some(Self::MoveBackward),
+            "key_move_left" => Some(Self::MoveLeft),
+            "key_move_right" => Some(Self::MoveRight),
+            "key_fire" => Some(Self::Fire),
+            "key_aim" => Some(Self::Aim),
             "key_interact" => Some(Self::Interact),
             "key_reload" => Some(Self::Reload),
             "key_sniper_scope" => Some(Self::SniperScope),
@@ -289,6 +388,12 @@ impl BindableAction {
     #[must_use]
     pub const fn czech_label(self) -> &'static str {
         match self {
+            Self::MoveForward => "Pohyb dopředu / Plyn",
+            Self::MoveBackward => "Pohyb dozadu / Brzda",
+            Self::MoveLeft => "Vlevo / Zatáčet vlevo",
+            Self::MoveRight => "Vpravo / Zatáčet vpravo",
+            Self::Fire => "Střelba / Útok",
+            Self::Aim => "Míření / Rozhlížení",
             Self::Interact => "Akce / Nasednout",
             Self::Reload => "Přebít zbraň",
             Self::SniperScope => "Puškohled",
@@ -304,6 +409,115 @@ impl BindableAction {
             Self::Gunshop => "Zbrojnice",
         }
     }
+
+    /// Gameplay context group used for conflict detection during rebinding.
+    #[must_use]
+    pub const fn context_group(self) -> BindingContext {
+        match self {
+            Self::MoveForward
+            | Self::MoveBackward
+            | Self::MoveLeft
+            | Self::MoveRight
+            | Self::Interact
+            | Self::HandbrakeJump
+            | Self::Garage
+            | Self::Gunshop => BindingContext::Shared,
+            Self::Fire
+            | Self::Aim
+            | Self::Reload
+            | Self::SniperScope
+            | Self::Crouch
+            | Self::MeleeBlock => BindingContext::OnFoot,
+            Self::PoliceSiren
+            | Self::ShiftUp
+            | Self::ShiftDown
+            | Self::RadioNext
+            | Self::RadioPrev => BindingContext::Vehicle,
+        }
+    }
+}
+
+/// Converts a serialized key/mouse binding token (e.g. `"MouseLeft"`,
+/// `"Space"`, `"ControlLeft"`, `"ArrowUp"`, `"KeyW"`, `"Digit5"`) into a
+/// human-readable localized Czech label for display in the Controls menu.
+#[must_use]
+pub fn display_key_token(token: &str) -> String {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return "Nepřiřazeno".to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "mouseleft" => return "Levé tl. myši".to_string(),
+        "mouseright" => return "Pravé tl. myši".to_string(),
+        "mousemiddle" => return "Prostřední tl. myši".to_string(),
+        "mouseback" => return "Zpět (myš)".to_string(),
+        "mouseforward" => return "Vpřed (myš)".to_string(),
+        "space" => return "Mezerník".to_string(),
+        "controlleft" => return "Levý Ctrl".to_string(),
+        "controlright" => return "Pravý Ctrl".to_string(),
+        "shiftleft" => return "Levý Shift".to_string(),
+        "shiftright" => return "Pravý Shift".to_string(),
+        "altleft" => return "Levý Alt".to_string(),
+        "altright" => return "Pravý Alt".to_string(),
+        "arrowup" => return "Šipka nahoru".to_string(),
+        "arrowdown" => return "Šipka dolů".to_string(),
+        "arrowleft" => return "Šipka vlevo".to_string(),
+        "arrowright" => return "Šipka vpravo".to_string(),
+        "enter" => return "Enter".to_string(),
+        "numpadenter" => return "Num Enter".to_string(),
+        "backspace" => return "Backspace".to_string(),
+        "tab" => return "Tab".to_string(),
+        "escape" => return "Esc".to_string(),
+        "insert" => return "Insert".to_string(),
+        "delete" => return "Delete".to_string(),
+        "home" => return "Home".to_string(),
+        "end" => return "End".to_string(),
+        "pageup" => return "Page Up".to_string(),
+        "pagedown" => return "Page Down".to_string(),
+        "capslock" => return "Caps Lock".to_string(),
+        "slash" => return "/".to_string(),
+        "backslash" => return "\\".to_string(),
+        "semicolon" => return ";".to_string(),
+        "quote" => return "'".to_string(),
+        "comma" => return ",".to_string(),
+        "period" => return ".".to_string(),
+        "minus" => return "-".to_string(),
+        "equal" => return "=".to_string(),
+        "bracketleft" => return "[".to_string(),
+        "bracketright" => return "]".to_string(),
+        "backquote" => return "`".to_string(),
+        "numpadadd" => return "Num +".to_string(),
+        "numpadsubtract" => return "Num -".to_string(),
+        "numpadmultiply" => return "Num *".to_string(),
+        "numpaddivide" => return "Num /".to_string(),
+        "numpaddecimal" => return "Num .".to_string(),
+        _ => {}
+    }
+    if let Some(rest) = lower
+        .strip_prefix("key")
+        .filter(|rest| rest.len() == 1 && rest.as_bytes()[0].is_ascii_alphabetic())
+    {
+        return rest.to_ascii_uppercase();
+    }
+    if let Some(rest) = lower
+        .strip_prefix("digit")
+        .filter(|rest| rest.len() == 1 && rest.as_bytes()[0].is_ascii_digit())
+    {
+        return rest.to_string();
+    }
+    if let Some(rest) = lower
+        .strip_prefix("numpad")
+        .filter(|rest| rest.len() == 1 && rest.as_bytes()[0].is_ascii_digit())
+    {
+        return format!("Num {rest}");
+    }
+    if let Some(rest) = lower.strip_prefix('f').filter(|rest| {
+        !rest.is_empty() && rest.len() <= 2 && rest.bytes().all(|b| b.is_ascii_digit())
+    }) {
+        return format!("F{rest}");
+    }
+    trimmed.to_string()
 }
 
 fn is_valid_key_token(token: &str) -> bool {
@@ -314,10 +528,17 @@ fn is_valid_key_token(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// Remappable keyboard bindings stored as `winit::keyboard::KeyCode`-style tokens
-/// (e.g. `"KeyE"`, `"KeyR"`, `"Space"`, `"ControlLeft"`, `"F6"`).
+/// Remappable keyboard and mouse bindings stored as `winit::keyboard::KeyCode`-style
+/// or mouse-button tokens (e.g. `"KeyW"`, `"MouseLeft"`, `"MouseRight"`, `"Space"`,
+/// `"ControlLeft"`, `"F6"`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyBindings {
+    pub move_forward: String,
+    pub move_backward: String,
+    pub move_left: String,
+    pub move_right: String,
+    pub fire: String,
+    pub aim: String,
     pub interact: String,
     pub reload: String,
     pub sniper_scope: String,
@@ -340,10 +561,16 @@ impl Default for KeyBindings {
 }
 
 impl KeyBindings {
-    /// Standard authentic PC Mafia 1 (`"Klasické (WASD)"`) key bindings.
+    /// Standard authentic PC Mafia 1 (`"Klasické (WASD)"`) key and mouse bindings.
     #[must_use]
     pub fn classic_wasd() -> Self {
         Self {
+            move_forward: BindableAction::MoveForward.default_key().to_string(),
+            move_backward: BindableAction::MoveBackward.default_key().to_string(),
+            move_left: BindableAction::MoveLeft.default_key().to_string(),
+            move_right: BindableAction::MoveRight.default_key().to_string(),
+            fire: BindableAction::Fire.default_key().to_string(),
+            aim: BindableAction::Aim.default_key().to_string(),
             interact: BindableAction::Interact.default_key().to_string(),
             reload: BindableAction::Reload.default_key().to_string(),
             sniper_scope: BindableAction::SniperScope.default_key().to_string(),
@@ -364,6 +591,12 @@ impl KeyBindings {
     #[must_use]
     pub fn arrows_left_handed() -> Self {
         Self {
+            move_forward: "ArrowUp".to_string(),
+            move_backward: "ArrowDown".to_string(),
+            move_left: "ArrowLeft".to_string(),
+            move_right: "ArrowRight".to_string(),
+            fire: "MouseLeft".to_string(),
+            aim: "MouseRight".to_string(),
             interact: "Numpad0".to_string(),
             reload: "Backspace".to_string(),
             sniper_scope: "Slash".to_string(),
@@ -380,10 +613,22 @@ impl KeyBindings {
         }
     }
 
-    /// Returns the currently bound keycode token for `action`.
+    /// Convenience alias for [`Self::arrows_left_handed`].
+    #[must_use]
+    pub fn left_handed() -> Self {
+        Self::arrows_left_handed()
+    }
+
+    /// Returns the currently bound keycode/mouse token for `action`.
     #[must_use]
     pub fn key_for(&self, action: BindableAction) -> &str {
         match action {
+            BindableAction::MoveForward => &self.move_forward,
+            BindableAction::MoveBackward => &self.move_backward,
+            BindableAction::MoveLeft => &self.move_left,
+            BindableAction::MoveRight => &self.move_right,
+            BindableAction::Fire => &self.fire,
+            BindableAction::Aim => &self.aim,
             BindableAction::Interact => &self.interact,
             BindableAction::Reload => &self.reload,
             BindableAction::SniperScope => &self.sniper_scope,
@@ -400,7 +645,7 @@ impl KeyBindings {
         }
     }
 
-    /// Rebinds `action` to `token` if `token` is a valid ASCII keycode token.
+    /// Rebinds `action` to `token` if `token` is a valid ASCII key/mouse token.
     ///
     /// Returns `true` when accepted, or `false` without mutating on empty or
     /// malformed tokens.
@@ -410,6 +655,12 @@ impl KeyBindings {
             return false;
         }
         let slot = match action {
+            BindableAction::MoveForward => &mut self.move_forward,
+            BindableAction::MoveBackward => &mut self.move_backward,
+            BindableAction::MoveLeft => &mut self.move_left,
+            BindableAction::MoveRight => &mut self.move_right,
+            BindableAction::Fire => &mut self.fire,
+            BindableAction::Aim => &mut self.aim,
             BindableAction::Interact => &mut self.interact,
             BindableAction::Reload => &mut self.reload,
             BindableAction::SniperScope => &mut self.sniper_scope,
@@ -427,6 +678,103 @@ impl KeyBindings {
         slot.clear();
         slot.push_str(trimmed);
         true
+    }
+
+    /// Finds every other [`BindableAction`] in a conflicting [`BindingContext`]
+    /// currently bound to `token` (case-insensitive), in [`BindableAction::ALL`]
+    /// order.
+    #[must_use]
+    pub fn find_all_conflicts(&self, action: BindableAction, token: &str) -> Vec<BindableAction> {
+        let trimmed = token.trim();
+        if !is_valid_key_token(trimmed) {
+            return Vec::new();
+        }
+        let ctx = action.context_group();
+        BindableAction::ALL
+            .into_iter()
+            .filter(|&other| {
+                other != action
+                    && ctx.conflicts_with(other.context_group())
+                    && self.matches_token(other, trimmed)
+            })
+            .collect()
+    }
+
+    /// Finds another [`BindableAction`] in a conflicting [`BindingContext`]
+    /// currently bound to `token` (case-insensitive).
+    #[must_use]
+    pub fn find_conflict(&self, action: BindableAction, token: &str) -> Option<BindableAction> {
+        self.find_all_conflicts(action, token).into_iter().next()
+    }
+
+    /// Rebinds `action` to `new_token`, resolving every conflicting action in
+    /// the same or shared [`BindingContext`] so zero live conflicts remain.
+    ///
+    /// - If `new_token` is empty or malformed, leaves bindings unchanged and
+    ///   returns an empty vector.
+    /// - When `action` is [`BindingContext::Shared`] and `new_token` is shared
+    ///   by cross-context `OnFoot` + `Vehicle` actions (such as default
+    ///   `MeleeBlock` + `RadioPrev` on `"KeyB"` or `"Semicolon"`), `action`
+    ///   receives `new_token` and **all** conflicting actions receive
+    ///   `action`'s previous token.
+    /// - When giving `action`'s previous token to a displaced action `other`
+    ///   would conflict with a third action (for example rebinding `OnFoot`
+    ///   `MeleeBlock` from `"KeyB"` — shared with `Vehicle` `RadioPrev` — onto
+    ///   `Shared` `Interact`'s `"KeyE"`), `other` receives the first
+    ///   deterministic conflict-free fallback token instead, keeping the third
+    ///   action untouched.
+    ///
+    /// Returns every displaced action that was reassigned, in
+    /// [`BindableAction::ALL`] order.
+    pub fn rebind_with_swap_all(
+        &mut self,
+        action: BindableAction,
+        new_token: &str,
+    ) -> Vec<BindableAction> {
+        let trimmed = new_token.trim();
+        if !is_valid_key_token(trimmed) {
+            return Vec::new();
+        }
+        let conflicts = self.find_all_conflicts(action, trimmed);
+        let previous = self.key_for(action).to_string();
+        let _ = self.rebind(action, trimmed);
+
+        for &other in &conflicts {
+            let can_use_previous = is_valid_key_token(&previous)
+                && !previous.eq_ignore_ascii_case(trimmed)
+                && self.find_all_conflicts(other, &previous).is_empty();
+            if can_use_previous {
+                let _ = self.rebind(other, &previous);
+            } else if let Some(fallback) = FALLBACK_SWAP_TOKENS
+                .into_iter()
+                .find(|&candidate| self.find_all_conflicts(other, candidate).is_empty())
+            {
+                let _ = self.rebind(other, fallback);
+            }
+        }
+
+        conflicts
+    }
+
+    /// Rebinds `action` to `token`, resolving every conflicting action via
+    /// [`Self::rebind_with_swap_all`] so zero live conflicts remain.
+    ///
+    /// Returns `Ok(Some(first_swapped_action))` when one or more conflicts were
+    /// resolved, `Ok(None)` when rebound cleanly without conflict, or `Err(...)`
+    /// without mutating state if `token` is empty or malformed.
+    pub fn rebind_with_swap(
+        &mut self,
+        action: BindableAction,
+        token: &str,
+    ) -> Result<Option<BindableAction>, &'static str> {
+        let trimmed = token.trim();
+        if !is_valid_key_token(trimmed) {
+            return Err("Neplatný token klávesy nebo tlačítka myši");
+        }
+        Ok(self
+            .rebind_with_swap_all(action, trimmed)
+            .into_iter()
+            .next())
     }
 
     /// Restores all bindings to [`Self::classic_wasd`].
@@ -470,6 +818,21 @@ impl KeyBindings {
             *self = Self::classic_wasd();
         }
     }
+}
+
+/// Outcome returned by [`GameOptions::adjust_item_extended`] for the extended
+/// 19-row [`GameOptions::menu_items_extended`] layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtendedOptionsAction {
+    /// A setting row (`0..17`) was adjusted, or a non-confirm / out-of-range
+    /// input required no screen transition.
+    Stay,
+    /// Row [`OPTIONS_ROW_CONTROLS_SUBMENU`] (`17`, `"Nastavení kláves..."`)
+    /// was confirmed with `delta == 0`.
+    OpenControlsSubmenu,
+    /// Row [`OPTIONS_ROW_BACK`] (`18`, `"Zpět"`) was confirmed with
+    /// `delta == 0`.
+    Back,
 }
 
 /// Persistent player preferences for audio, HUD units, driving assists, effects, graphics, display, and controls.
@@ -673,9 +1036,35 @@ impl GameOptions {
         ]
     }
 
-    /// Adjusts the selected options row.
+    /// Returns the extended 19-row Czech options menu inserting
+    /// `"Nastavení kláves..."` at [`OPTIONS_ROW_CONTROLS_SUBMENU`] (17) and
+    /// `"Zpět"` at [`OPTIONS_ROW_BACK`] (18).
+    pub fn menu_items_extended(&self) -> Vec<String> {
+        let mut items = self.menu_items();
+        if let Some(back) = items.pop() {
+            items.push("Nastavení kláves...".to_string());
+            items.push(back);
+        }
+        items
+    }
+
+    /// Adjusts the selected options row for the **legacy 18-row**
+    /// [`Self::menu_items`] layout ([`OPTIONS_MENU_ITEM_COUNT`] = `18`).
     ///
-    /// Returns `true` only when row `17` (`"Zpět"`) is confirmed with `delta == 0`.
+    /// - Rows `0..=16`: adjust the corresponding option in place and return
+    ///   `false`.
+    /// - Row `17`: legacy `"Zpět"` row — returns `true` when confirmed with
+    ///   `delta == 0`.
+    ///
+    /// # Row-17 split with [`Self::menu_items_extended`]
+    ///
+    /// [`Self::menu_items_extended`] ([`OPTIONS_MENU_EXTENDED_ITEM_COUNT`] =
+    /// `19`) inserts `"Nastavení kláves..."` at [`OPTIONS_ROW_CONTROLS_SUBMENU`]
+    /// (`17`) and shifts `"Zpět"` to [`OPTIONS_ROW_BACK`] (`18`). Callers
+    /// rendering the 19-row layout must use [`Self::adjust_item_extended`] (or
+    /// intercept rows `17` and `18` before delegating rows `0..17`), because
+    /// `adjust_item(17, 0)` treats row `17` as the legacy `"Zpět"` row rather
+    /// than `"Nastavení kláves..."`.
     pub fn adjust_item(&mut self, index: usize, delta: i32) -> bool {
         match index {
             0 => {
@@ -769,6 +1158,43 @@ impl GameOptions {
             }
             17 => delta == 0,
             _ => false,
+        }
+    }
+
+    /// Adjusts the selected options row for the **extended 19-row**
+    /// [`Self::menu_items_extended`] layout ([`OPTIONS_MENU_EXTENDED_ITEM_COUNT`]
+    /// = `19`).
+    ///
+    /// - Rows `0..17`: delegates to [`Self::adjust_item`] and returns
+    ///   [`ExtendedOptionsAction::Stay`].
+    /// - Row [`OPTIONS_ROW_CONTROLS_SUBMENU`] (`17`, `"Nastavení kláves..."`):
+    ///   returns [`ExtendedOptionsAction::OpenControlsSubmenu`] when
+    ///   `delta == 0`, otherwise [`ExtendedOptionsAction::Stay`].
+    /// - Row [`OPTIONS_ROW_BACK`] (`18`, `"Zpět"`): returns
+    ///   [`ExtendedOptionsAction::Back`] when `delta == 0`, otherwise
+    ///   [`ExtendedOptionsAction::Stay`].
+    #[must_use]
+    pub fn adjust_item_extended(&mut self, index: usize, delta: i32) -> ExtendedOptionsAction {
+        match index {
+            OPTIONS_ROW_CONTROLS_SUBMENU => {
+                if delta == 0 {
+                    ExtendedOptionsAction::OpenControlsSubmenu
+                } else {
+                    ExtendedOptionsAction::Stay
+                }
+            }
+            OPTIONS_ROW_BACK => {
+                if delta == 0 {
+                    ExtendedOptionsAction::Back
+                } else {
+                    ExtendedOptionsAction::Stay
+                }
+            }
+            idx if idx < OPTIONS_ROW_CONTROLS_SUBMENU => {
+                let _ = self.adjust_item(idx, delta);
+                ExtendedOptionsAction::Stay
+            }
+            _ => ExtendedOptionsAction::Stay,
         }
     }
 
@@ -1430,5 +1856,389 @@ mod tests {
         assert_eq!(GameOptions::load_from_dir(&dir), expected);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_19_bindable_actions_metadata_presets_and_mouse_tokens() {
+        assert_eq!(BindableAction::ALL.len(), 19);
+
+        let mut seen_keys = std::collections::HashSet::new();
+        for action in BindableAction::ALL {
+            assert!(
+                seen_keys.insert(action.config_key()),
+                "duplicate config key {}",
+                action.config_key()
+            );
+            assert_eq!(
+                BindableAction::from_config_key(action.config_key()),
+                Some(action)
+            );
+            assert!(!action.czech_label().is_empty());
+            assert!(is_valid_key_token(action.default_key()));
+        }
+
+        // Verify the 6 newly added movement + combat actions in both presets.
+        let classic = KeyBindings::classic_wasd();
+        assert_eq!(classic.key_for(BindableAction::MoveForward), "KeyW");
+        assert_eq!(classic.key_for(BindableAction::MoveBackward), "KeyS");
+        assert_eq!(classic.key_for(BindableAction::MoveLeft), "KeyA");
+        assert_eq!(classic.key_for(BindableAction::MoveRight), "KeyD");
+        assert_eq!(classic.key_for(BindableAction::Fire), "MouseLeft");
+        assert_eq!(classic.key_for(BindableAction::Aim), "MouseRight");
+        assert_eq!(
+            BindableAction::MoveForward.czech_label(),
+            "Pohyb dopředu / Plyn"
+        );
+        assert_eq!(
+            BindableAction::MoveBackward.czech_label(),
+            "Pohyb dozadu / Brzda"
+        );
+        assert_eq!(
+            BindableAction::MoveLeft.czech_label(),
+            "Vlevo / Zatáčet vlevo"
+        );
+        assert_eq!(
+            BindableAction::MoveRight.czech_label(),
+            "Vpravo / Zatáčet vpravo"
+        );
+        assert_eq!(BindableAction::Fire.czech_label(), "Střelba / Útok");
+        assert_eq!(BindableAction::Aim.czech_label(), "Míření / Rozhlížení");
+
+        let left = KeyBindings::left_handed();
+        assert_eq!(left, KeyBindings::arrows_left_handed());
+        assert_eq!(left.key_for(BindableAction::MoveForward), "ArrowUp");
+        assert_eq!(left.key_for(BindableAction::MoveBackward), "ArrowDown");
+        assert_eq!(left.key_for(BindableAction::MoveLeft), "ArrowLeft");
+        assert_eq!(left.key_for(BindableAction::MoveRight), "ArrowRight");
+        assert_eq!(left.key_for(BindableAction::Fire), "MouseLeft");
+        assert_eq!(left.key_for(BindableAction::Aim), "MouseRight");
+
+        // Neither default preset should contain any intra-context conflicts.
+        for preset in [&classic, &left] {
+            for action in BindableAction::ALL {
+                assert_eq!(
+                    preset.find_conflict(action, preset.key_for(action)),
+                    None,
+                    "unexpected conflict for {action:?} in preset {}",
+                    preset.preset_label()
+                );
+            }
+        }
+
+        // Mouse button tokens serialize & parse cleanly.
+        let mut opts = GameOptions::default();
+        assert!(opts
+            .key_bindings
+            .rebind(BindableAction::Fire, "MouseMiddle"));
+        assert!(opts.key_bindings.rebind(BindableAction::Aim, "MouseBack"));
+        assert!(opts
+            .key_bindings
+            .rebind(BindableAction::Reload, "MouseForward"));
+        let raw = opts.serialize();
+        assert!(raw.contains("key_move_forward=KeyW\n"));
+        assert!(raw.contains("key_fire=MouseMiddle\n"));
+        assert!(raw.contains("key_aim=MouseBack\n"));
+        assert!(raw.contains("key_reload=MouseForward\n"));
+        let parsed = GameOptions::parse(&raw).expect("mouse tokens must round-trip");
+        assert_eq!(parsed.key_bindings, opts.key_bindings);
+    }
+
+    #[test]
+    fn display_key_token_formats_czech_mouse_and_keyboard_labels() {
+        assert_eq!(display_key_token("MouseLeft"), "Levé tl. myši");
+        assert_eq!(display_key_token("MouseRight"), "Pravé tl. myši");
+        assert_eq!(display_key_token("MouseMiddle"), "Prostřední tl. myši");
+        assert_eq!(display_key_token("MouseBack"), "Zpět (myš)");
+        assert_eq!(display_key_token("MouseForward"), "Vpřed (myš)");
+        assert_eq!(display_key_token("mouseleft"), "Levé tl. myši");
+        assert_eq!(display_key_token("Space"), "Mezerník");
+        assert_eq!(display_key_token("ControlLeft"), "Levý Ctrl");
+        assert_eq!(display_key_token("ControlRight"), "Pravý Ctrl");
+        assert_eq!(display_key_token("ShiftLeft"), "Levý Shift");
+        assert_eq!(display_key_token("ShiftRight"), "Pravý Shift");
+        assert_eq!(display_key_token("ArrowUp"), "Šipka nahoru");
+        assert_eq!(display_key_token("ArrowDown"), "Šipka dolů");
+        assert_eq!(display_key_token("ArrowLeft"), "Šipka vlevo");
+        assert_eq!(display_key_token("ArrowRight"), "Šipka vpravo");
+        assert_eq!(display_key_token("KeyW"), "W");
+        assert_eq!(display_key_token("keyz"), "Z");
+        assert_eq!(display_key_token("Digit5"), "5");
+        assert_eq!(display_key_token("Numpad0"), "Num 0");
+        assert_eq!(display_key_token("F6"), "F6");
+        assert_eq!(display_key_token(""), "Nepřiřazeno");
+    }
+
+    #[test]
+    fn conflict_detection_and_rebind_with_swap_respect_binding_contexts() {
+        assert_eq!(
+            BindableAction::MeleeBlock.context_group(),
+            BindingContext::OnFoot
+        );
+        assert_eq!(
+            BindableAction::RadioPrev.context_group(),
+            BindingContext::Vehicle
+        );
+        assert_eq!(
+            BindableAction::Interact.context_group(),
+            BindingContext::Shared
+        );
+        assert!(!BindingContext::OnFoot.conflicts_with(BindingContext::Vehicle));
+        assert!(BindingContext::Shared.conflicts_with(BindingContext::OnFoot));
+        assert!(BindingContext::Shared.conflicts_with(BindingContext::Vehicle));
+        assert!(BindingContext::OnFoot.conflicts_with(BindingContext::OnFoot));
+        assert!(BindingContext::Vehicle.conflicts_with(BindingContext::Vehicle));
+
+        let mut kb = KeyBindings::classic_wasd();
+
+        // Cross-context reuse (OnFoot MeleeBlock -> Vehicle PoliceSiren's KeyK) is allowed.
+        assert_eq!(kb.find_conflict(BindableAction::MeleeBlock, "KeyK"), None);
+        assert_eq!(
+            kb.rebind_with_swap(BindableAction::MeleeBlock, "KeyK"),
+            Ok(None)
+        );
+        assert_eq!(kb.key_for(BindableAction::MeleeBlock), "KeyK");
+        assert_eq!(kb.key_for(BindableAction::PoliceSiren), "KeyK");
+
+        // Same-context conflict (OnFoot Reload -> OnFoot Aim's MouseRight) swaps both.
+        assert_eq!(
+            kb.find_conflict(BindableAction::Reload, "MouseRight"),
+            Some(BindableAction::Aim)
+        );
+        assert_eq!(
+            kb.rebind_with_swap(BindableAction::Reload, "MouseRight"),
+            Ok(Some(BindableAction::Aim))
+        );
+        assert_eq!(kb.key_for(BindableAction::Reload), "MouseRight");
+        assert_eq!(kb.key_for(BindableAction::Aim), "KeyR");
+
+        // Shared vs OnFoot conflict (Shared Interact -> OnFoot Fire's MouseLeft) swaps both.
+        assert_eq!(
+            kb.find_conflict(BindableAction::Interact, "mouseleft"),
+            Some(BindableAction::Fire)
+        );
+        assert_eq!(
+            kb.rebind_with_swap(BindableAction::Interact, "MouseLeft"),
+            Ok(Some(BindableAction::Fire))
+        );
+        assert_eq!(kb.key_for(BindableAction::Interact), "MouseLeft");
+        assert_eq!(kb.key_for(BindableAction::Fire), "KeyE");
+
+        // Invalid token returns Err without mutating bindings.
+        let snapshot = kb.clone();
+        assert!(kb
+            .rebind_with_swap(BindableAction::MoveForward, "bad key")
+            .is_err());
+        assert!(kb
+            .rebind_with_swap(BindableAction::MoveForward, "")
+            .is_err());
+        assert_eq!(kb, snapshot);
+    }
+
+    #[test]
+    fn old_13_action_v2_options_parse_defaults_new_movement_and_mouse_bindings() {
+        let legacy_13_v2 = "\
+LHR_OPTIONS_V2
+music_volume=0.6000
+key_interact=KeyF
+key_reload=KeyT
+key_sniper_scope=KeyY
+key_handbrake_jump=Space
+key_crouch=KeyC
+key_police_siren=KeyP
+key_melee_block=KeyM
+key_shift_up=KeyU
+key_shift_down=KeyI
+key_radio_next=Digit8
+key_radio_prev=Digit7
+key_garage=F9
+key_gunshop=F10
+";
+        let parsed = GameOptions::parse(legacy_13_v2).expect("legacy 13-key V2 should parse");
+        // Preserved legacy bindings:
+        assert_eq!(
+            parsed.key_bindings.key_for(BindableAction::Interact),
+            "KeyF"
+        );
+        assert_eq!(parsed.key_bindings.key_for(BindableAction::Reload), "KeyT");
+        assert_eq!(parsed.key_bindings.key_for(BindableAction::Gunshop), "F10");
+        // Clean defaults for the 6 new bindings:
+        assert_eq!(
+            parsed.key_bindings.key_for(BindableAction::MoveForward),
+            "KeyW"
+        );
+        assert_eq!(
+            parsed.key_bindings.key_for(BindableAction::MoveBackward),
+            "KeyS"
+        );
+        assert_eq!(
+            parsed.key_bindings.key_for(BindableAction::MoveLeft),
+            "KeyA"
+        );
+        assert_eq!(
+            parsed.key_bindings.key_for(BindableAction::MoveRight),
+            "KeyD"
+        );
+        assert_eq!(
+            parsed.key_bindings.key_for(BindableAction::Fire),
+            "MouseLeft"
+        );
+        assert_eq!(
+            parsed.key_bindings.key_for(BindableAction::Aim),
+            "MouseRight"
+        );
+
+        // Legacy 18-row menu_items() stays intact alongside 19-row menu_items_extended().
+        assert_eq!(parsed.menu_items().len(), OPTIONS_MENU_ITEM_COUNT);
+        let extended = parsed.menu_items_extended();
+        assert_eq!(extended.len(), OPTIONS_MENU_EXTENDED_ITEM_COUNT);
+        assert_eq!(
+            extended[OPTIONS_ROW_CONTROLS_SUBMENU],
+            "Nastavení kláves..."
+        );
+        assert_eq!(extended[OPTIONS_ROW_BACK], "Zpět");
+    }
+
+    fn assert_zero_key_conflicts(kb: &KeyBindings) {
+        for action in BindableAction::ALL {
+            let token = kb.key_for(action);
+            let conflicts = kb.find_all_conflicts(action, token);
+            assert!(
+                conflicts.is_empty(),
+                "live conflict for {action:?} ({token}): {conflicts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rebind_with_swap_all_case_a_shared_onto_cross_context_pair_leaves_zero_conflicts() {
+        // Classic WASD: MeleeBlock (OnFoot) + RadioPrev (Vehicle) both default to KeyB.
+        let mut kb = KeyBindings::classic_wasd();
+        assert_eq!(
+            kb.find_all_conflicts(BindableAction::Interact, "KeyB"),
+            vec![BindableAction::MeleeBlock, BindableAction::RadioPrev]
+        );
+        let swapped = kb.rebind_with_swap_all(BindableAction::Interact, "KeyB");
+        assert_eq!(
+            swapped,
+            vec![BindableAction::MeleeBlock, BindableAction::RadioPrev]
+        );
+        assert_eq!(kb.key_for(BindableAction::Interact), "KeyB");
+        assert_eq!(kb.key_for(BindableAction::MeleeBlock), "KeyE");
+        assert_eq!(kb.key_for(BindableAction::RadioPrev), "KeyE");
+        assert_zero_key_conflicts(&kb);
+
+        // Left-handed preset: MeleeBlock + RadioPrev both default to Semicolon.
+        let mut left = KeyBindings::arrows_left_handed();
+        let left_swapped = left.rebind_with_swap_all(BindableAction::Interact, "Semicolon");
+        assert_eq!(
+            left_swapped,
+            vec![BindableAction::MeleeBlock, BindableAction::RadioPrev]
+        );
+        assert_eq!(left.key_for(BindableAction::Interact), "Semicolon");
+        assert_eq!(left.key_for(BindableAction::MeleeBlock), "Numpad0");
+        assert_eq!(left.key_for(BindableAction::RadioPrev), "Numpad0");
+        assert_zero_key_conflicts(&left);
+
+        // Legacy single-action wrapper also resolves both cross-context conflicts.
+        let mut compat = KeyBindings::classic_wasd();
+        assert_eq!(
+            compat.rebind_with_swap(BindableAction::Interact, "KeyB"),
+            Ok(Some(BindableAction::MeleeBlock))
+        );
+        assert_eq!(compat.key_for(BindableAction::Interact), "KeyB");
+        assert_eq!(compat.key_for(BindableAction::MeleeBlock), "KeyE");
+        assert_eq!(compat.key_for(BindableAction::RadioPrev), "KeyE");
+        assert_zero_key_conflicts(&compat);
+    }
+
+    #[test]
+    fn rebind_with_swap_all_case_b_onfoot_pair_onto_shared_uses_fallback_and_leaves_zero_conflicts()
+    {
+        // Classic WASD: MeleeBlock (OnFoot, KeyB shared with Vehicle RadioPrev) -> KeyE (Shared Interact).
+        let mut kb = KeyBindings::classic_wasd();
+        assert_eq!(
+            kb.find_all_conflicts(BindableAction::MeleeBlock, "KeyE"),
+            vec![BindableAction::Interact]
+        );
+        let swapped = kb.rebind_with_swap_all(BindableAction::MeleeBlock, "KeyE");
+        assert_eq!(swapped, vec![BindableAction::Interact]);
+        assert_eq!(kb.key_for(BindableAction::MeleeBlock), "KeyE");
+        assert_eq!(kb.key_for(BindableAction::RadioPrev), "KeyB");
+        assert_ne!(kb.key_for(BindableAction::Interact), "KeyB");
+        assert_eq!(kb.key_for(BindableAction::Interact), "KeyJ");
+        assert_zero_key_conflicts(&kb);
+
+        // Symmetric Vehicle half: RadioPrev (Vehicle, KeyB shared with MeleeBlock) -> KeyE (Shared Interact).
+        let mut veh = KeyBindings::classic_wasd();
+        let veh_swapped = veh.rebind_with_swap_all(BindableAction::RadioPrev, "KeyE");
+        assert_eq!(veh_swapped, vec![BindableAction::Interact]);
+        assert_eq!(veh.key_for(BindableAction::RadioPrev), "KeyE");
+        assert_eq!(veh.key_for(BindableAction::MeleeBlock), "KeyB");
+        assert_eq!(veh.key_for(BindableAction::Interact), "KeyJ");
+        assert_zero_key_conflicts(&veh);
+
+        // Left-handed preset: MeleeBlock (Semicolon shared with RadioPrev) -> Numpad0 (Shared Interact).
+        let mut left = KeyBindings::arrows_left_handed();
+        let left_swapped = left.rebind_with_swap_all(BindableAction::MeleeBlock, "Numpad0");
+        assert_eq!(left_swapped, vec![BindableAction::Interact]);
+        assert_eq!(left.key_for(BindableAction::MeleeBlock), "Numpad0");
+        assert_eq!(left.key_for(BindableAction::RadioPrev), "Semicolon");
+        assert_eq!(left.key_for(BindableAction::Interact), "KeyJ");
+        assert_zero_key_conflicts(&left);
+
+        // Invalid tokens are ignored without mutating bindings.
+        let snapshot = kb.clone();
+        assert!(kb
+            .rebind_with_swap_all(BindableAction::Interact, "bad key")
+            .is_empty());
+        assert!(kb
+            .rebind_with_swap_all(BindableAction::Interact, "")
+            .is_empty());
+        assert_eq!(kb, snapshot);
+    }
+
+    #[test]
+    fn adjust_item_extended_handles_row_17_controls_and_row_18_back() {
+        let mut opts = GameOptions::default();
+
+        assert_eq!(opts.adjust_item_extended(0, 1), ExtendedOptionsAction::Stay);
+        assert!((opts.music_volume - 0.85).abs() < 1e-6);
+
+        assert_eq!(
+            opts.adjust_item_extended(16, 1),
+            ExtendedOptionsAction::Stay
+        );
+        assert_eq!(opts.key_bindings, KeyBindings::arrows_left_handed());
+
+        assert_eq!(
+            opts.adjust_item_extended(OPTIONS_ROW_CONTROLS_SUBMENU, -1),
+            ExtendedOptionsAction::Stay
+        );
+        assert_eq!(
+            opts.adjust_item_extended(OPTIONS_ROW_CONTROLS_SUBMENU, 1),
+            ExtendedOptionsAction::Stay
+        );
+        assert_eq!(
+            opts.adjust_item_extended(OPTIONS_ROW_CONTROLS_SUBMENU, 0),
+            ExtendedOptionsAction::OpenControlsSubmenu
+        );
+
+        assert_eq!(
+            opts.adjust_item_extended(OPTIONS_ROW_BACK, -1),
+            ExtendedOptionsAction::Stay
+        );
+        assert_eq!(
+            opts.adjust_item_extended(OPTIONS_ROW_BACK, 1),
+            ExtendedOptionsAction::Stay
+        );
+        assert_eq!(
+            opts.adjust_item_extended(OPTIONS_ROW_BACK, 0),
+            ExtendedOptionsAction::Back
+        );
+
+        assert_eq!(
+            opts.adjust_item_extended(OPTIONS_MENU_EXTENDED_ITEM_COUNT, 0),
+            ExtendedOptionsAction::Stay
+        );
     }
 }

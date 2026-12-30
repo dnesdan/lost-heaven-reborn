@@ -34,9 +34,11 @@ use crate::model_loading::{ModelArena, ModelKey};
 use crate::native_transform::{vector_length, SMatrix, SQuat};
 use crate::railway_actor::game_init::{
     should_skip_passenger_model_property, RailAnimDef, RailGlassBackend, RailHuman,
-    RailHumanAnimBackend, RailLight, RailMaterialId, RailMeshId, RailSemaphore,
-    RailwayRuntimeState, SeatOccupant, RAILSND_ENGINE, RAILVIS_SHOWN, RANIM_SALINDRIVER, RANIM_SED,
-    RANIM_ZEN_SALSEZ, RH_DRIVER, RH_SITTING, RLW_DRIVE, RSEAT_NONE,
+    RailHumanAnimBackend, RailLight, RailMaterialId, RailMeshId, RailSemaphore, RailWindow,
+    RailwayRuntimeState, SeatOccupant, RAILSND_ENGINE, RAILVIS_SHOWN, RAIL_GLASS_CRACKED_ALPHA,
+    RAIL_GLASS_CRACKED_DIFFUSE, RAIL_GLASS_TEXTURE_FLAGS, RANIM_SALINDRIVER, RANIM_SED,
+    RANIM_ZEN_SALSEZ, RH_DRIVER, RH_SITTING, RLW_DRIVE, RSEAT_NONE, RWINDOW_BROKEN,
+    RWINDOW_CRACKED, RWINDOW_WHOLE,
 };
 use crate::road_network::{ROAD_INVALID_NODE, ROAD_LANES, ROAD_ZONE_BIT};
 use crate::scene_ownership::SceneKey;
@@ -154,40 +156,321 @@ fn extract_traffic_generator_model_name(slot: &TrafficRecordSlot) -> Option<Vec<
     }
 }
 
-/// CPU-session `RailGlassBackend`: toggles window frames on/off directly in
-/// `ModelArena` without inventing a separate D3D material duplicate.
+/// CPU-session `RailGlassBackend`: wires tram window cracked-glass material
+/// creation (`2ft19r.bmp` / `2ft19r+.bmp`, flags `4`), isolated `RWINDOW_CRACKED`
+/// mesh cloning, and leak-free restoration onto `LoadedVisualResources`.
 struct SessionRailGlassBackend<'a> {
     arena: &'a mut ModelArena,
+    installation: &'a lhr_assets::Installation,
+}
+
+impl SessionRailGlassBackend<'_> {
+    /// Transitions one tram window through `RWINDOW_WHOLE -> RWINDOW_CRACKED -> RWINDOW_BROKEN`
+    /// with isolated mesh cloning so sibling windows sharing the original model mesh stay intact.
+    fn hit_window(
+        &mut self,
+        window: &mut RailWindow,
+        glass_material: Option<RailMaterialId>,
+    ) -> Result<i32, String> {
+        let Some(frame) = window.frame else {
+            return Ok(window.state);
+        };
+        match window.state {
+            RWINDOW_CRACKED => {
+                window.state = RWINDOW_BROKEN;
+                self.set_frame_on(frame, false)?;
+                Ok(RWINDOW_BROKEN)
+            }
+            RWINDOW_WHOLE => {
+                if let Some(glass_mat_id) = glass_material {
+                    if let Some((own_mesh, cracked_mesh)) =
+                        self.try_isolate_cracked_window_mesh(frame, glass_mat_id)?
+                    {
+                        window.own_mesh = Some(RailMeshId(own_mesh.slot()));
+                        window.cracked_mesh = Some(RailMeshId(cracked_mesh.slot()));
+                        window.state = RWINDOW_CRACKED;
+                        self.set_frame_on(frame, true)?;
+                        return Ok(RWINDOW_CRACKED);
+                    }
+                }
+                window.state = RWINDOW_BROKEN;
+                self.set_frame_on(frame, false)?;
+                Ok(RWINDOW_BROKEN)
+            }
+            _ => Ok(window.state),
+        }
+    }
+
+    fn try_isolate_cracked_window_mesh(
+        &mut self,
+        frame: FrameKey,
+        glass_mat_id: RailMaterialId,
+    ) -> Result<
+        Option<(
+            crate::visual_resources::MeshObjectKey,
+            crate::visual_resources::MeshObjectKey,
+        )>,
+        String,
+    > {
+        let Some(object) = self.arena.frame_object_resources(frame).ok().flatten() else {
+            return Ok(None);
+        };
+        let preflight = {
+            let Some(res) = self.arena.loaded_visual_resources() else {
+                return Ok(None);
+            };
+            if res.has_incomplete_admission() {
+                return Ok(None);
+            }
+            let Ok(obj) = res.objects().object(object) else {
+                return Ok(None);
+            };
+            if !matches!(
+                obj.visual_type(),
+                crate::i3d_object::ObjectVisualType::Plain
+                    | crate::i3d_object::ObjectVisualType::Billboard
+            ) {
+                return Ok(None);
+            }
+            let Some(own_mesh) = obj.mesh else {
+                return Ok(None);
+            };
+            let Ok(glass_mat) = res.lookup_material(glass_mat_id.0) else {
+                return Ok(None);
+            };
+            if res.mesh_bounds(own_mesh).is_err() {
+                return Ok(None);
+            }
+            let Ok(mesh_obj) = res.objects().managed().resources().mesh_object(own_mesh) else {
+                return Ok(None);
+            };
+            let Some(level0_key) = mesh_obj.levels[0] else {
+                return Ok(None);
+            };
+            if res
+                .deform_lod_face_group(level0_key, 0)
+                .ok()
+                .flatten()
+                .is_none()
+            {
+                return Ok(None);
+            }
+            for lod_key in mesh_obj.levels.iter().flatten().copied() {
+                let Ok(lod) = res.objects().managed().resources().mesh_level(lod_key) else {
+                    return Ok(None);
+                };
+                if lod.num_vertices != 0 && res.game_level_vertex_window(lod_key).is_err() {
+                    return Ok(None);
+                }
+                let mut next_fg = lod.fgroups;
+                while let Some(fg_key) = next_fg {
+                    let Ok(fg) = res.objects().managed().resources().face_group(fg_key) else {
+                        return Ok(None);
+                    };
+                    if fg.num_faces != 0 && fg.index_buffer.graphics.is_none() {
+                        return Ok(None);
+                    }
+                    next_fg = fg.next;
+                }
+            }
+            Some((own_mesh, glass_mat))
+        };
+        let Some((own_mesh, glass_mat)) = preflight else {
+            return Ok(None);
+        };
+
+        let cracked_mesh = {
+            let Some(res) = self.arena.loaded_visual_resources_mut() else {
+                return Ok(None);
+            };
+            let cracked = res
+                .deform_create_empty_mesh()
+                .map_err(|error| format!("rail_window::Hit CreateMesh: {error:?}"))?;
+            if let Err(error) = res.deform_duplicate_mesh(cracked, Some(own_mesh)) {
+                let _ = res.deform_release_mesh(cracked);
+                return Err(format!("rail_window::Hit DuplicateMesh: {error:?}"));
+            }
+            let cracked_fg = res
+                .deform_mesh_lod(cracked, 0, 0)
+                .ok()
+                .flatten()
+                .and_then(|lvl| res.deform_lod_face_group(lvl, 0).ok().flatten());
+            let Some(cracked_fg) = cracked_fg else {
+                let _ = res.deform_release_mesh(cracked);
+                return Ok(None);
+            };
+            if let Err(error) = res.game_set_group_material(cracked_fg, Some(glass_mat)) {
+                let _ = res.deform_release_mesh(cracked);
+                return Err(format!("rail_window::Hit SetMaterial: {error:?}"));
+            }
+            if let Err(error) = res.retain_mesh_object(own_mesh) {
+                let _ = res.deform_release_mesh(cracked);
+                return Err(format!("rail_window::Hit Retain(own_mesh): {error:?}"));
+            }
+            cracked
+        };
+
+        if let Err(error) = self.arena.set_frame_mesh(frame, Some(cracked_mesh), false) {
+            if let Some(res) = self.arena.loaded_visual_resources_mut() {
+                let _ = res.release_mesh_object(own_mesh);
+                let _ = res.deform_release_mesh(cracked_mesh);
+            }
+            return Err(format!("rail_window::Hit SetMesh(cracked): {error:?}"));
+        }
+
+        Ok(Some((own_mesh, cracked_mesh)))
+    }
 }
 
 impl RailGlassBackend for SessionRailGlassBackend<'_> {
     type Error = String;
 
-    fn first_window_material(
-        &mut self,
-        _frame: FrameKey,
-    ) -> Result<Option<RailMaterialId>, String> {
-        Ok(None)
+    fn first_window_material(&mut self, frame: FrameKey) -> Result<Option<RailMaterialId>, String> {
+        let Some(object) = self.arena.frame_object_resources(frame).ok().flatten() else {
+            return Ok(None);
+        };
+        let Some(res) = self.arena.loaded_visual_resources() else {
+            return Ok(None);
+        };
+        if res.has_incomplete_admission() {
+            return Ok(None);
+        }
+        let Ok(Some(mesh)) = res.object_mesh(object) else {
+            return Ok(None);
+        };
+        let Ok(Some(level0)) = res.deform_mesh_lod(mesh, 0, 0) else {
+            return Ok(None);
+        };
+        let Ok(Some(fg0)) = res.deform_lod_face_group(level0, 0) else {
+            return Ok(None);
+        };
+        let Ok(Some(mat)) = res.deform_face_group_material(fg0) else {
+            return Ok(None);
+        };
+        Ok(Some(RailMaterialId(mat.slot())))
     }
 
     fn create_cracked_glass_material(
         &mut self,
-        _orig: RailMaterialId,
+        orig: RailMaterialId,
     ) -> Result<Option<RailMaterialId>, String> {
-        Ok(None)
+        let Some(res) = self.arena.loaded_visual_resources_mut() else {
+            return Ok(None);
+        };
+        if res.has_incomplete_admission() {
+            return Ok(None);
+        }
+        let Ok(orig_mat) = res.lookup_material(orig.0) else {
+            return Ok(None);
+        };
+        if res
+            .objects()
+            .managed()
+            .resources()
+            .material(orig_mat)
+            .ok()
+            .is_none_or(|m| m.animation.is_some())
+        {
+            return Ok(None);
+        }
+        let Ok(tex) = res.game_load_glass_texture(
+            self.installation,
+            RAIL_GLASS_CRACKED_DIFFUSE,
+            RAIL_GLASS_CRACKED_ALPHA,
+            RAIL_GLASS_TEXTURE_FLAGS,
+        ) else {
+            return Ok(None);
+        };
+        let cracked_mat = match res.deform_create_material() {
+            Ok(mat) => mat,
+            Err(error) => {
+                let _ = res.release_cpu_texture(tex);
+                return Err(format!("rail_glass CreateMaterial: {error:?}"));
+            }
+        };
+        if let Err(error) = res.deform_set_material_copy(cracked_mat, Some(orig_mat)) {
+            let _ = res.release_cpu_texture(tex);
+            let _ = res.deform_release_material(cracked_mat);
+            return Err(format!("rail_glass CopyMaterial: {error:?}"));
+        }
+        if let Err(error) = res.game_set_material_texture(cracked_mat, Some(tex)) {
+            let _ = res.release_cpu_texture(tex);
+            let _ = res.deform_release_material(cracked_mat);
+            return Err(format!("rail_glass SetTexture: {error:?}"));
+        }
+        // Transfer sole texture ownership to `cracked_mat` so `release_material`
+        // drops `live_textures()` cleanly to 0 on teardown.
+        res.release_cpu_texture(tex)
+            .map_err(|error| format!("rail_glass release temp texture ref: {error:?}"))?;
+        Ok(Some(RailMaterialId(cracked_mat.slot())))
     }
 
-    fn release_material(&mut self, _mat: RailMaterialId) -> Result<(), String> {
-        Ok(())
+    fn release_material(&mut self, mat: RailMaterialId) -> Result<(), String> {
+        let Some(res) = self.arena.loaded_visual_resources_mut() else {
+            return Ok(());
+        };
+        let Ok(key) = res.lookup_material(mat.0) else {
+            return Ok(());
+        };
+        res.deform_release_material(key)
+            .map(|_| ())
+            .map_err(|error| format!("rail_glass ReleaseMaterial({}): {error:?}", mat.0))
     }
 
     fn restore_window_mesh(
         &mut self,
-        _frame: FrameKey,
-        _own_mesh: Option<RailMeshId>,
-        _cracked_mesh: RailMeshId,
-        _orig_material: Option<RailMaterialId>,
+        frame: FrameKey,
+        own_mesh: Option<RailMeshId>,
+        cracked_mesh: RailMeshId,
+        orig_material: Option<RailMaterialId>,
     ) -> Result<(), String> {
+        let frame_alive = self.arena.frame(frame).is_ok()
+            && self
+                .arena
+                .frame_object_resources(frame)
+                .ok()
+                .flatten()
+                .is_some();
+
+        let (own_key, cracked_key, orig_mat_key) = {
+            let Some(res) = self.arena.loaded_visual_resources() else {
+                return Ok(());
+            };
+            (
+                own_mesh.and_then(|id| res.lookup_mesh(id.0).ok()),
+                res.lookup_mesh(cracked_mesh.0).ok(),
+                orig_material.and_then(|id| res.lookup_material(id.0).ok()),
+            )
+        };
+
+        if let Some(own) = own_key.filter(|_| frame_alive) {
+            self.arena
+                .set_frame_mesh(frame, Some(own), false)
+                .map_err(|error| format!("rail_window::Restore SetMesh(own): {error:?}"))?;
+        }
+
+        if let Some(res) = self.arena.loaded_visual_resources_mut() {
+            if let Some(own) = own_key {
+                res.release_mesh_object(own).map_err(|error| {
+                    format!("rail_window::Restore Release(own_mesh): {error:?}")
+                })?;
+            }
+            if let Some(cracked) = cracked_key {
+                if let Some(orig_mat) = orig_mat_key {
+                    if let Some(fg0) = res
+                        .deform_mesh_lod(cracked, 0, 0)
+                        .ok()
+                        .flatten()
+                        .and_then(|level0| res.deform_lod_face_group(level0, 0).ok().flatten())
+                    {
+                        let _ = res.game_set_group_material(fg0, Some(orig_mat));
+                    }
+                }
+                res.deform_release_mesh(cracked).map_err(|error| {
+                    format!("rail_window::Restore Release(cracked_mesh): {error:?}")
+                })?;
+            }
+        }
         Ok(())
     }
 
@@ -1180,6 +1463,7 @@ impl MissionLoadSession {
             rt.gen_entries(actor, actor_frame_ref, &wagon_frame_refs);
             let mut glass_backend = SessionRailGlassBackend {
                 arena: &mut self.arena,
+                installation: &self.installation,
             };
             rt.glass.game_init(&mut glass_backend)?;
             rt.lock_count = 0;
@@ -1734,6 +2018,7 @@ impl MissionLoadSession {
             {
                 let mut glass_backend = SessionRailGlassBackend {
                     arena: &mut self.arena,
+                    installation: &self.installation,
                 };
                 rt.glass.game_done(&mut glass_backend)?;
             }
@@ -2188,6 +2473,37 @@ impl MissionLoadSession {
         Ok(())
     }
 
+    /// Apply a damage hit to one enumerated `C_railway` window, transitioning
+    /// `RWINDOW_WHOLE -> RWINDOW_CRACKED -> RWINDOW_BROKEN` through
+    /// `SessionRailGlassBackend`.
+    pub fn hit_railway_window_in_session(
+        &mut self,
+        actor: ActorReferenceId,
+        window_index: usize,
+    ) -> Result<i32, String> {
+        let rt = self
+            .loader
+            .as_mut()
+            .ok_or("C_railway::HitWindow: no loaded mission actors")?
+            .content
+            .actors
+            .world
+            .railway_mut(actor)
+            .map_err(|error| format!("C_railway::HitWindow: {error:?}"))?
+            .runtime_mut()
+            .ok_or("C_railway::HitWindow: railway not initialized")?;
+        let glass_mat = rt.glass.glass_material;
+        let window =
+            rt.glass.windows.get_mut(window_index).ok_or_else(|| {
+                format!("C_railway::HitWindow: window {window_index} out of range")
+            })?;
+        let mut glass_backend = SessionRailGlassBackend {
+            arena: &mut self.arena,
+            installation: &self.installation,
+        };
+        glass_backend.hit_window(window, glass_mat)
+    }
+
     fn railway_update_sound(&mut self, sound: SoundKey) -> Result<(), String> {
         self.arena
             .update_frame(sound.frame())
@@ -2205,5 +2521,374 @@ impl MissionLoadSession {
                 .map_err(|error| format!("C_railway I3D_sound::Update(audio): {error}"))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::game_tick::tests::four_ds_with_material;
+    use super::super::MissionOwnedCounts;
+    use super::*;
+    use crate::game_camera_projection::GameCameraProjection;
+    use crate::host_scene_adapters::InspectionScreen;
+    use crate::indicators::{IndicatorsState, TimerClock};
+    use crate::load_scene_callback::{LoadingScreenDevice, LoadingScreenFrame};
+    use crate::mission_open_order::{OpenAttempt, OpenResult};
+    use crate::model_loading::ModelError;
+    use crate::native_precision::Pc24PrecisionState;
+    use crate::scene_projection::SceneRenderBackend;
+
+    struct RailTestFixture(std::path::PathBuf);
+
+    impl RailTestFixture {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "lhr-rail-glass-{tag}-{}-{}",
+                std::process::id(),
+                crate::frame_lookup::incarnation()
+            ));
+            std::fs::create_dir_all(path.join("missions/mise01")).unwrap();
+            std::fs::create_dir_all(path.join("Models")).unwrap();
+            Self(path)
+        }
+
+        fn write(&self, rel: &str, bytes: &[u8]) {
+            let full = self.0.join(rel);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(full, bytes).unwrap();
+        }
+    }
+
+    impl Drop for RailTestFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct RailDummyDevice;
+
+    impl SceneRenderBackend for RailDummyDevice {
+        fn render_scene(
+            &mut self,
+            _arena: &ModelArena,
+            _scene: SceneKey,
+        ) -> Result<u32, ModelError> {
+            Ok(0)
+        }
+    }
+
+    impl LoadingScreenDevice for RailDummyDevice {
+        fn set_alpha_blend_state(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn present_loading_screen(&mut self, _frame: LoadingScreenFrame<'_>) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn make_test_bmp(value: u8) -> Vec<u8> {
+        let mut bytes = vec![0u8; 58];
+        bytes[..2].copy_from_slice(b"BM");
+        bytes[2..6].copy_from_slice(&58u32.to_le_bytes());
+        bytes[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bytes[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bytes[18..22].copy_from_slice(&1u32.to_le_bytes());
+        bytes[22..26].copy_from_slice(&1u32.to_le_bytes());
+        bytes[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bytes[28..30].copy_from_slice(&24u16.to_le_bytes());
+        bytes[54..57].fill(value);
+        bytes
+    }
+
+    fn minimal_scene2() -> Vec<u8> {
+        fn chunk(kind: u16, payload: &[u8]) -> Vec<u8> {
+            [
+                kind.to_le_bytes().as_slice(),
+                &u32::try_from(payload.len() + 6).unwrap().to_le_bytes(),
+                payload,
+            ]
+            .concat()
+        }
+        chunk(0x4c53, &chunk(1, &[5, 0, 1, 0]))
+    }
+
+    fn empty_four_ds() -> Vec<u8> {
+        let mut bytes = b"4DS\0".to_vec();
+        bytes.extend(29u16.to_le_bytes());
+        bytes.extend([0u8; 8]);
+        bytes.extend(0u16.to_le_bytes());
+        bytes.extend(0u16.to_le_bytes());
+        bytes.push(0);
+        bytes
+    }
+
+    fn rail_glass_frame_bytes(
+        pos: [f32; 3],
+        name: &[u8],
+        prop: &[u8],
+        instance_id: u16,
+    ) -> Vec<u8> {
+        let mut b = vec![1u8, 0u8, 0u8, 0u8]; // kind=1 (Mesh), visual=0 (Plain)
+        b.extend(0u16.to_le_bytes()); // parent = root
+        for v in [pos[0], pos[1], pos[2], 1.0f32, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0] {
+            b.extend(v.to_le_bytes());
+        }
+        b.push(0x11); // visible/on
+        b.push(u8::try_from(name.len()).unwrap());
+        b.extend(name);
+        b.push(u8::try_from(prop.len()).unwrap());
+        b.extend(prop);
+        b.extend(instance_id.to_le_bytes());
+        if instance_id == 0 {
+            b.push(1); // 1 LOD
+            b.extend(0.0f32.to_le_bytes());
+            let verts = [[-0.4f32, 0.0, 0.0], [0.4, 0.0, 0.0], [0.0, 0.5, 0.0]];
+            b.extend(3u16.to_le_bytes());
+            for v in verts {
+                for c in [v[0], v[1], v[2], 0.0, 0.0, 1.0, 0.0, 0.0] {
+                    b.extend(c.to_le_bytes());
+                }
+            }
+            b.push(1); // 1 face group
+            b.extend(1u16.to_le_bytes()); // 1 triangle
+            for idx in [0u16, 1, 2] {
+                b.extend(idx.to_le_bytes());
+            }
+            b.extend(1u16.to_le_bytes()); // 1-based material index 1
+        }
+        b
+    }
+
+    fn open_rail_test_session(fixture: &RailTestFixture) -> (MissionLoadSession, SceneKey) {
+        fixture.write("tables/version.txt", b"en");
+        let mut language = vec![0; 56 + 256 * 2];
+        language[..4].copy_from_slice(b"Lang");
+        language[4..6].copy_from_slice(b"en");
+        fixture.write("tables/lang_en.def", &language);
+        fixture.write("missions/mise01/scene.4ds", &empty_four_ds());
+        fixture.write("missions/mise01/scene2.bin", &minimal_scene2());
+        let installation = lhr_assets::Installation::open(&fixture.0).unwrap();
+        let mut session =
+            MissionLoadSession::new(installation, Pc24PrecisionState::new(false)).unwrap();
+        session
+            .install_indicators(IndicatorsState::constructed(TimerClock {
+                hour: 9,
+                minute: 0,
+                second: 0,
+            }))
+            .unwrap();
+        session.select_loading_menu_startup_language().unwrap();
+        session.create_loading_indicator_assets().unwrap();
+        let mut screen = InspectionScreen {
+            size: [800, 600],
+            viewport: [0, 0, 800, 600],
+        };
+        assert_eq!(
+            session.open_source_in_order(
+                &mut OpenAttempt::default(),
+                "mise01",
+                false,
+                &[b"Models"],
+                GameCameraProjection {
+                    global_mode: 0,
+                    screen_flag_46f4: false,
+                },
+                &mut screen,
+                &mut RailDummyDevice,
+            ),
+            Ok(OpenResult::Opened)
+        );
+        let scene = session.scene().unwrap().unwrap();
+        (session, scene)
+    }
+
+    fn window_lod0_mesh_and_mat(
+        session: &MissionLoadSession,
+        frame: FrameKey,
+    ) -> (
+        crate::visual_resources::MeshObjectKey,
+        crate::visual_resources::MaterialKey,
+    ) {
+        let object = session
+            .arena
+            .frame_object_resources(frame)
+            .unwrap()
+            .unwrap();
+        let res = session.arena.loaded_visual_resources().unwrap();
+        let mesh = res.object_mesh(object).unwrap().unwrap();
+        let level = res.deform_mesh_lod(mesh, 0, 0).unwrap().unwrap();
+        let group = res.deform_lod_face_group(level, 0).unwrap().unwrap();
+        let mat = res.deform_face_group_material(group).unwrap().unwrap();
+        (mesh, mat)
+    }
+
+    #[test]
+    fn m67_rail_glass_backend_transitions_whole_cracked_broken_and_restores_zero_leaks() {
+        let fixture = RailTestFixture::new("m67-rwindow-cracked");
+        let tram_4ds = four_ds_with_material(&[
+            rail_glass_frame_bytes([-1.0, 1.5, 0.0], b"TRAM_WIN0", b"[DEFORM GLASS]", 0),
+            // Frame 2 instances Frame 1 (1-based index 1) to exercise shared-mesh isolation.
+            rail_glass_frame_bytes([1.0, 1.5, 0.0], b"TRAM_WIN1", b"[DEFORM GLASS]", 1),
+        ]);
+        fixture.write("Models/TestTramGlass.4ds", &tram_4ds);
+        fixture.write("maps/2ft19r.bmp", &make_test_bmp(220));
+        fixture.write("maps/2ft19r+.bmp", &make_test_bmp(140));
+
+        let (mut session, scene) = open_rail_test_session(&fixture);
+        let sector = session.arena.scene_primary_sector(scene).unwrap().frame();
+        let model = session.arena.create_model().unwrap();
+        let _ = session
+            .arena
+            .open_original_static_model(model, &session.installation, "Models/TestTramGlass.i3d")
+            .unwrap();
+        session
+            .arena
+            .load_plain_visual_resources(model, &session.installation)
+            .unwrap();
+        let tram_frame = model.root();
+        session
+            .arena
+            .link_frame(tram_frame, Some(sector), 0)
+            .unwrap();
+        session
+            .arena
+            .set_frame_position(tram_frame, [0.0, 0.0, 10.0])
+            .unwrap();
+        session
+            .arena
+            .set_frame_direction(tram_frame, [0.0, 0.0, 1.0], 0.0)
+            .unwrap();
+        session.arena.set_frame_on(tram_frame, 1).unwrap();
+        session.arena.update_frame(tram_frame).unwrap();
+        session.arena.scene_add_frame(scene, tram_frame).unwrap();
+        session.arena.release(tram_frame).unwrap();
+
+        let tram_actor = session
+            .loader
+            .as_mut()
+            .unwrap()
+            .content
+            .create_mission_actor_for_test(8);
+        {
+            let world = &mut session.loader.as_mut().unwrap().content.actors.world;
+            // Set num_wagons = 0 so this test checks the exact two enumerated tram windows.
+            world
+                .load_railway_data(tram_actor, &[0u8, 0, 0, 0, 0])
+                .unwrap();
+            let base = world.base_state_mut_for_test(tram_actor);
+            base.frame = Some(session.arena.lookup_reference(tram_frame));
+            base.set_pos([0.0, 0.0, 10.0]);
+            base.set_dir([0.0, 0.0, 1.0]);
+        }
+
+        let report = session
+            .railway_game_init_in_session(scene, tram_actor)
+            .unwrap();
+        assert_eq!(report.window_frames, 2);
+
+        let (win0, win1, orig_mat_id, glass_mat_id) = {
+            let rt = session
+                .loader
+                .as_ref()
+                .unwrap()
+                .content
+                .actors
+                .world
+                .railway(tram_actor)
+                .unwrap()
+                .runtime()
+                .unwrap();
+            assert_eq!(rt.glass.windows.len(), 2);
+            assert_eq!(rt.glass.windows[0].state, RWINDOW_WHOLE);
+            assert_eq!(rt.glass.windows[1].state, RWINDOW_WHOLE);
+            (
+                rt.glass.windows[0].frame.unwrap(),
+                rt.glass.windows[1].frame.unwrap(),
+                rt.glass
+                    .orig_material
+                    .expect("first_window_material must resolve orig_material"),
+                rt.glass
+                    .glass_material
+                    .expect("create_cracked_glass_material must allocate cracked glass material"),
+            )
+        };
+        assert_ne!(orig_mat_id, glass_mat_id);
+
+        let (orig_mesh0, orig_mat0) = window_lod0_mesh_and_mat(&session, win0);
+        let (orig_mesh1, orig_mat1) = window_lod0_mesh_and_mat(&session, win1);
+        assert_eq!(orig_mesh0, orig_mesh1);
+        assert_eq!(orig_mat0.slot(), orig_mat_id.0);
+        assert_eq!(orig_mat1, orig_mat0);
+        {
+            let res = session.arena.loaded_visual_resources().unwrap();
+            let gm_key = res.lookup_material(glass_mat_id.0).unwrap();
+            let gm = res
+                .objects()
+                .managed()
+                .resources()
+                .material(gm_key)
+                .unwrap();
+            assert!(gm.texture.is_some());
+            assert_ne!(gm.flags & 0x4000_0000, 0);
+        }
+
+        // 1st hit: RWINDOW_WHOLE -> RWINDOW_CRACKED (frame ON, isolated cracked mesh, sibling intact).
+        assert_eq!(
+            session
+                .hit_railway_window_in_session(tram_actor, 0)
+                .unwrap(),
+            RWINDOW_CRACKED
+        );
+        assert!(session.arena.graph.frame_is_on(win0).unwrap());
+        let (cracked_mesh0, cracked_mat0) = window_lod0_mesh_and_mat(&session, win0);
+        assert_ne!(cracked_mesh0, orig_mesh0);
+        assert_eq!(cracked_mat0.slot(), glass_mat_id.0);
+        assert_eq!(
+            window_lod0_mesh_and_mat(&session, win1),
+            (orig_mesh1, orig_mat1),
+            "sibling tram window sharing original mesh must remain intact"
+        );
+
+        // 2nd hit: RWINDOW_CRACKED -> RWINDOW_BROKEN (frame hidden).
+        assert_eq!(
+            session
+                .hit_railway_window_in_session(tram_actor, 0)
+                .unwrap(),
+            RWINDOW_BROKEN
+        );
+        assert!(!session.arena.graph.frame_is_on(win0).unwrap());
+        assert_eq!(
+            session
+                .hit_railway_window_in_session(tram_actor, 0)
+                .unwrap(),
+            RWINDOW_BROKEN
+        );
+
+        // GameDone restores original mesh/material, re-enables window, and frees cracked texture.
+        session.railway_game_done_in_session(tram_actor).unwrap();
+        assert!(session.arena.graph.frame_is_on(win0).unwrap());
+        assert_eq!(
+            window_lod0_mesh_and_mat(&session, win0),
+            (orig_mesh0, orig_mat0)
+        );
+        assert_eq!(
+            session
+                .arena
+                .loaded_visual_resources()
+                .unwrap()
+                .backend()
+                .live_textures(),
+            0,
+            "railway_game_done_in_session must release cracked glass texture with zero leaks"
+        );
+
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
     }
 }

@@ -376,13 +376,107 @@ pub enum MissionOwnerDiagnosticsError {
 }
 
 /// An absent Scene is `Ok(None)`; a selected invalid owner is never absence.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MissionSceneSelectionError {
     ForeignReference(FrameReferenceId),
     InvalidScene {
         reference: FrameReferenceId,
         error: ModelError,
     },
+}
+
+impl std::fmt::Display for MissionSceneSelectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for MissionSceneSelectionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidScene { error, .. } => Some(error),
+            Self::ForeignReference(_) => None,
+        }
+    }
+}
+
+/// Structured error type for `MissionLoadSession` open, progress, tick, and `GameInit` operations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MissionSessionError {
+    TerminalDisposed { operation: &'static str },
+    InvalidMissionName { name: String, reason: &'static str },
+    SceneSelection(MissionSceneSelectionError),
+    AssetRead { path: String, detail: String },
+    LoadingProgress { stage: &'static str, detail: String },
+    GameInit { stage: &'static str, detail: String },
+    Collision { detail: String },
+    Audio { detail: String },
+    ProgramRuntime { detail: String },
+    Backend(String),
+}
+
+impl std::fmt::Display for MissionSessionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TerminalDisposed { .. } => f.write_str("terminal discard entered"),
+            Self::InvalidMissionName { reason, .. } => f.write_str(reason),
+            Self::SceneSelection(error) => write!(f, "mission scene: {error:?}"),
+            Self::AssetRead { path, detail } => {
+                if detail.is_empty() {
+                    write!(f, "asset read failed: {path}")
+                } else {
+                    f.write_str(detail)
+                }
+            }
+            Self::LoadingProgress { stage, detail } => {
+                if detail.is_empty() {
+                    write!(f, "loading progress failed at {stage}")
+                } else {
+                    f.write_str(detail)
+                }
+            }
+            Self::GameInit { stage, detail } => {
+                if detail.is_empty() {
+                    write!(f, "game init failed at {stage}")
+                } else {
+                    f.write_str(detail)
+                }
+            }
+            Self::Collision { detail }
+            | Self::Audio { detail }
+            | Self::ProgramRuntime { detail }
+            | Self::Backend(detail) => f.write_str(detail),
+        }
+    }
+}
+
+impl std::error::Error for MissionSessionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::SceneSelection(err) => Some(err),
+            Self::TerminalDisposed { .. }
+            | Self::InvalidMissionName { .. }
+            | Self::AssetRead { .. }
+            | Self::LoadingProgress { .. }
+            | Self::GameInit { .. }
+            | Self::Collision { .. }
+            | Self::Audio { .. }
+            | Self::ProgramRuntime { .. }
+            | Self::Backend(_) => None,
+        }
+    }
+}
+
+impl From<MissionSessionError> for String {
+    fn from(error: MissionSessionError) -> Self {
+        error.to_string()
+    }
+}
+
+impl From<MissionSceneSelectionError> for MissionSessionError {
+    fn from(error: MissionSceneSelectionError) -> Self {
+        Self::SceneSelection(error)
+    }
 }
 
 impl MissionOwnedCounts {
@@ -978,16 +1072,25 @@ impl crate::game_housekeeping::ShadowModelOwners for SessionShadowModelOwners<'_
 struct UnownedHydrantEffects;
 
 impl crate::game_housekeeping::HydrantBackend for UnownedHydrantEffects {
-    type Error = String;
-    fn destroy_particle(&mut self, particle: i32) -> Result<(), String> {
-        Err(format!(
-            "C_game::DelAllHydrants (GAME 0x5b9ef0): C_effects::DestroyParticle({particle}) has no session owner"
-        ))
+    type Error = MissionSessionError;
+    fn destroy_particle(&mut self, particle: i32) -> Result<(), MissionSessionError> {
+        Err(MissionSessionError::GameInit {
+            stage: "del_all_hydrants",
+            detail: format!(
+                "C_game::DelAllHydrants (GAME 0x5b9ef0): C_effects::DestroyParticle({particle}) has no session owner"
+            ),
+        })
     }
-    fn release_frame(&mut self, frame: crate::game_housekeeping::FrameId) -> Result<(), String> {
-        Err(format!(
-            "C_game::DelAllHydrants (GAME 0x5b9ef0): hydrant frame {frame} SetOn/Release has no session owner"
-        ))
+    fn release_frame(
+        &mut self,
+        frame: crate::game_housekeeping::FrameId,
+    ) -> Result<(), MissionSessionError> {
+        Err(MissionSessionError::GameInit {
+            stage: "del_all_hydrants",
+            detail: format!(
+                "C_game::DelAllHydrants (GAME 0x5b9ef0): hydrant frame {frame} SetOn/Release has no session owner"
+            ),
+        })
     }
 }
 
@@ -1155,7 +1258,7 @@ mod script_timer;
 #[path = "session_traffic_car_game_init.rs"]
 mod traffic_car_game_init;
 pub use actors_game_init::{
-    ActorClassCensus, ActorsGameInitReport, MissionKeptActiveActors, PumperCensus,
+    ActorClassCensus, ActorInitError, ActorsGameInitReport, MissionKeptActiveActors, PumperCensus,
     SessionActorSoundEntry, TrafficModelCensusEntry, TrafficModelOpen,
 };
 pub use base_blocks_stream::BaseBlocksStreamReport;
@@ -1364,27 +1467,42 @@ impl MissionLoadSession {
         self.permissive_original_data
     }
 
+    /// Typed variant of [`Self::enable_scene_color_key_cutout`].
+    pub fn enable_scene_color_key_cutout_typed(&mut self) -> Result<(), MissionSessionError> {
+        self.arena
+            .visual_resource_owner_mut()
+            .map_err(|error| {
+                MissionSessionError::Backend(format!("color-key visual owner: {error:?}"))
+            })?
+            .enable_inspection_rgba8_color_key()
+            .map_err(|error| {
+                MissionSessionError::Backend(format!("color-key cutout enable: {error:?}"))
+            })
+    }
+
     /// Opt-in RGBA8 color-key cutout texture upload (`MTLF_COLORKEY` alpha
     /// transparency for foliage/trees/fences). Must be called before mission
     /// textures are admitted into `ModelArena`.
     pub fn enable_scene_color_key_cutout(&mut self) -> Result<(), String> {
-        self.arena
-            .visual_resource_owner_mut()
-            .map_err(|error| format!("color-key visual owner: {error:?}"))?
-            .enable_inspection_rgba8_color_key()
-            .map_err(|error| format!("color-key cutout enable: {error:?}"))
+        self.enable_scene_color_key_cutout_typed()
+            .map_err(String::from)
     }
 
-    fn global_program_source_admission(&self) -> Result<(), String> {
+    fn global_program_source_admission_typed(&self) -> Result<(), MissionSessionError> {
         if self.phase != MissionLoadPhase::PrefixComplete
             || self.discard.phase != MissionDiscardPhase::NotStarted
             || self.loader.is_none()
         {
-            return Err(
-                "global programs require completed source prefix before terminal disposal".into(),
-            );
+            return Err(MissionSessionError::ProgramRuntime {
+                detail: "global programs require completed source prefix before terminal disposal"
+                    .into(),
+            });
         }
         Ok(())
+    }
+    fn global_program_source_admission(&self) -> Result<(), String> {
+        self.global_program_source_admission_typed()
+            .map_err(String::from)
     }
     fn global_program_admission(&self) -> Result<(), MissionGlobalProgramError> {
         self.global_program_source_admission()
@@ -1559,19 +1677,31 @@ impl MissionLoadSession {
             .discard_global_program_runtimes_host()
     }
 
+    /// Typed variant of [`Self::discard_actor_program_runtimes_host`].
+    pub fn discard_actor_program_runtimes_host_typed(
+        &mut self,
+    ) -> Result<Vec<crate::actor_world::ActorProgramDiscard>, MissionSessionError> {
+        self.global_program_source_admission_typed()?;
+        let world = &mut self.loader.as_mut().unwrap().content.actors.world;
+        let retired = world
+            .discard_embedded_program_runtimes_host()
+            .map_err(|error| MissionSessionError::ProgramRuntime {
+                detail: format!("actor program host discard: {error:?}"),
+            })?;
+        world
+            .release_detector_collisions(&mut self.collision)
+            .map_err(|detail| MissionSessionError::Collision { detail })?;
+        Ok(retired)
+    }
+
     /// Explicit host VM retirement for the retained actors before terminal
     /// source disposal. Global programs have their separate existing method;
     /// neither call claims original GameDone or a completed mission restart.
     pub fn discard_actor_program_runtimes_host(
         &mut self,
     ) -> Result<Vec<crate::actor_world::ActorProgramDiscard>, String> {
-        self.global_program_source_admission()?;
-        let world = &mut self.loader.as_mut().unwrap().content.actors.world;
-        let retired = world
-            .discard_embedded_program_runtimes_host()
-            .map_err(|error| format!("actor program host discard: {error:?}"))?;
-        world.release_detector_collisions(&mut self.collision)?;
-        Ok(retired)
+        self.discard_actor_program_runtimes_host_typed()
+            .map_err(String::from)
     }
 
     /// Terminal disposal of a session whose `Init` stopped with program
@@ -1644,6 +1774,80 @@ impl MissionLoadSession {
         self.scene
     }
 
+    /// Typed variant of [`Self::snapshot_loaded_scene`].
+    pub fn snapshot_loaded_scene_typed(
+        &mut self,
+        target: [u32; 2],
+        sequence: &mut crate::scene_render::SceneSnapshotSequence,
+    ) -> Result<crate::scene_render::CanonicalSceneSnapshot, MissionSessionError> {
+        self.global_program_source_admission_typed()?;
+        if target.contains(&0) || target.iter().any(|&v| v > 8192) {
+            return Err(MissionSessionError::Backend(
+                "mission snapshot viewport outside supported range".into(),
+            ));
+        }
+        let number = sequence
+            .next_number()
+            .map_err(MissionSessionError::Backend)?;
+        Pc24PrecisionState::run_owner(
+            self,
+            |session| &mut session.precision,
+            |session| {
+                let scene = session.scene()?.ok_or_else(|| {
+                    MissionSessionError::Backend("mission snapshot Scene unavailable".into())
+                })?;
+                session
+                    .resources
+                    .set_viewport(
+                        &session.arena,
+                        scene,
+                        [0, 0, target[0] as i32, target[1] as i32],
+                    )
+                    .map_err(|error| {
+                        MissionSessionError::Backend(format!(
+                            "mission snapshot viewport: {error:?}"
+                        ))
+                    })?;
+                let camera = session
+                    .arena
+                    .scene_active_camera(scene)
+                    .map_err(|error| {
+                        MissionSessionError::Backend(format!("mission snapshot camera: {error:?}"))
+                    })?
+                    .ok_or_else(|| {
+                        MissionSessionError::Backend(
+                            "mission snapshot active camera unavailable".into(),
+                        )
+                    })?;
+                session
+                    .arena
+                    .camera_set_aspect_ratio(camera, target[0] as f32 / target[1] as f32)
+                    .map_err(|error| {
+                        MissionSessionError::Backend(format!("mission snapshot aspect: {error:?}"))
+                    })?;
+                let viewport = session
+                    .resources
+                    .construction(scene)
+                    .and_then(|construction| construction.viewport_projection)
+                    .ok_or_else(|| {
+                        MissionSessionError::Backend(
+                            "mission snapshot canonical viewport unavailable".into(),
+                        )
+                    })?;
+                let mut snapshot = crate::scene_render::snapshot_scene(
+                    &mut session.arena,
+                    scene,
+                    viewport,
+                    target,
+                    number,
+                )
+                .map_err(MissionSessionError::Backend)?;
+                session.shade_vehicle_wrecks(&mut snapshot);
+                Ok(snapshot)
+            },
+        )
+    }
+
     /// Prepare a renderable frame from the SAME retained mission Scene used
     /// by gameplay and script callbacks. The caller owns presentation/GPU
     /// resources and the monotonically increasing visibility frame sequence;
@@ -1655,52 +1859,8 @@ impl MissionLoadSession {
         target: [u32; 2],
         sequence: &mut crate::scene_render::SceneSnapshotSequence,
     ) -> Result<crate::scene_render::CanonicalSceneSnapshot, String> {
-        self.global_program_source_admission()?;
-        if target.contains(&0) || target.iter().any(|&v| v > 8192) {
-            return Err("mission snapshot viewport outside supported range".into());
-        }
-        let number = sequence.next_number()?;
-        Pc24PrecisionState::run_owner(
-            self,
-            |session| &mut session.precision,
-            |session| {
-                let scene = session
-                    .scene()
-                    .map_err(|error| format!("mission snapshot scene: {error:?}"))?
-                    .ok_or("mission snapshot Scene unavailable")?;
-                session
-                    .resources
-                    .set_viewport(
-                        &session.arena,
-                        scene,
-                        [0, 0, target[0] as i32, target[1] as i32],
-                    )
-                    .map_err(|error| format!("mission snapshot viewport: {error:?}"))?;
-                let camera = session
-                    .arena
-                    .scene_active_camera(scene)
-                    .map_err(|error| format!("mission snapshot camera: {error:?}"))?
-                    .ok_or("mission snapshot active camera unavailable")?;
-                session
-                    .arena
-                    .camera_set_aspect_ratio(camera, target[0] as f32 / target[1] as f32)
-                    .map_err(|error| format!("mission snapshot aspect: {error:?}"))?;
-                let viewport = session
-                    .resources
-                    .construction(scene)
-                    .and_then(|construction| construction.viewport_projection)
-                    .ok_or("mission snapshot canonical viewport unavailable")?;
-                let mut snapshot = crate::scene_render::snapshot_scene(
-                    &mut session.arena,
-                    scene,
-                    viewport,
-                    target,
-                    number,
-                )?;
-                session.shade_vehicle_wrecks(&mut snapshot);
-                Ok(snapshot)
-            },
-        )
+        self.snapshot_loaded_scene_typed(target, sequence)
+            .map_err(String::from)
     }
     /// Retained CPU Close evidence can outlive its Scene. Namespace validation
     /// still precedes this historical report lookup; no live owner is resolved.
@@ -1771,47 +1931,57 @@ impl MissionLoadSession {
         self.open_restore_volume
     }
 
-    /// Native `C_mission::SetSkipFrames` counter, read live by the Tick head.
-    pub fn set_skip_frames_for_tick(&mut self, frames: i32) -> Result<(), String> {
-        self.open_terminal_guard()?;
+    /// Typed variant of [`Self::set_skip_frames_for_tick`].
+    pub fn set_skip_frames_for_tick_typed(
+        &mut self,
+        frames: i32,
+    ) -> Result<(), MissionSessionError> {
+        self.open_terminal_guard_typed("set_skip_frames_for_tick")?;
         self.mission_counters.set_skip_frames(frames);
         Ok(())
+    }
+
+    /// Native `C_mission::SetSkipFrames` counter, read live by the Tick head.
+    pub fn set_skip_frames_for_tick(&mut self, frames: i32) -> Result<(), String> {
+        self.set_skip_frames_for_tick_typed(frames)
+            .map_err(String::from)
     }
 
     pub fn skip_frames_for_tick(&self) -> i32 {
         self.mission_counters.get_skip_frames()
     }
 
+    /// Typed variant of [`Self::present_mission_frame`].
+    pub fn present_mission_frame_typed(&mut self) -> Result<bool, MissionSessionError> {
+        self.open_terminal_guard_typed("present_mission_frame")?;
+        Ok(self.mission_counters.present_frame())
+    }
+
     /// Consume the presentation decision once per game frame. Menu redraws
     /// and one-off screen captures have no independent simulation step.
     pub fn present_mission_frame(&mut self) -> Result<bool, String> {
-        self.open_terminal_guard()?;
-        Ok(self.mission_counters.present_frame())
+        self.present_mission_frame_typed().map_err(String::from)
     }
 
     /// The standalone actor and renderer probes can run before a full Open.
     /// Only an opened mission has a pending audio restore to dispatch.
-    fn begin_mission_tick(&mut self) -> Result<(), String> {
-        self.open_terminal_guard()?;
+    fn begin_mission_tick(&mut self) -> Result<(), MissionSessionError> {
+        self.open_terminal_guard_typed("begin_mission_tick")?;
         if self.open_mission_opened && self.open_restore_volume {
-            self.tick_restore_volume_head()?;
+            self.tick_restore_volume_head_typed()?;
         }
         Ok(())
     }
 
-    /// The first C_mission::Tick effect (GAME RVA 0x1407e0, VA 0x5407e0):
-    /// when skip_frames < 1, clear restore_volume BEFORE calling the audio
-    /// owner. If the gain cannot be applied, this flag stays consumed, exactly
-    /// preserving the reached original state; a retry must never replay it.
-    /// Further Tick calls (tshift, Scene, driver, Game and fading objects)
-    /// have distinct owners and remain outside this bounded head operation.
-    /// This is host PCM behavior, not original DirectSound numeric parity.
-    pub fn tick_restore_volume_head(&mut self) -> Result<bool, String> {
-        self.open_terminal_guard()?;
+    /// Typed variant of [`Self::tick_restore_volume_head`].
+    pub fn tick_restore_volume_head_typed(&mut self) -> Result<bool, MissionSessionError> {
+        self.open_terminal_guard_typed("tick_restore_volume_head")?;
         if !self.open_mission_opened
             || (self.entered && self.phase != MissionLoadPhase::PrefixComplete)
         {
-            return Err("mission tick requires completed Open".into());
+            return Err(MissionSessionError::Backend(
+                "mission tick requires completed Open".into(),
+            ));
         }
         if !crate::mission_actor_lists::tick_consume_restore_volume(
             &mut self.open_restore_volume,
@@ -1822,10 +1992,23 @@ impl MissionLoadSession {
         if self.audio_present_for_open() {
             self.audio
                 .set_master_gain(self.open_configured_volume)
-                .map_err(|error| format!("Tick restore audio: {error}"))?;
+                .map_err(|error| MissionSessionError::Audio {
+                    detail: format!("Tick restore audio: {error}"),
+                })?;
             self.open_restored = Some(self.open_configured_volume);
         }
         Ok(true)
+    }
+
+    /// The first C_mission::Tick effect (GAME RVA 0x1407e0, VA 0x5407e0):
+    /// when skip_frames < 1, clear restore_volume BEFORE calling the audio
+    /// owner. If the gain cannot be applied, this flag stays consumed, exactly
+    /// preserving the reached original state; a retry must never replay it.
+    /// Further Tick calls (tshift, Scene, driver, Game and fading objects)
+    /// have distinct owners and remain outside this bounded head operation.
+    /// This is host PCM behavior, not original DirectSound numeric parity.
+    pub fn tick_restore_volume_head(&mut self) -> Result<bool, String> {
+        self.tick_restore_volume_head_typed().map_err(String::from)
     }
 
     /// Native `opened` flag (mission +0xc).
@@ -1861,21 +2044,36 @@ impl MissionLoadSession {
         self.open_restored
     }
 
-    fn open_terminal_guard(&self) -> Result<(), String> {
+    fn open_terminal_guard_typed(
+        &self,
+        operation: &'static str,
+    ) -> Result<(), MissionSessionError> {
         if self.discard.phase != MissionDiscardPhase::NotStarted {
-            return Err("terminal discard entered".into());
+            return Err(MissionSessionError::TerminalDisposed { operation });
         }
         Ok(())
+    }
+
+    fn open_terminal_guard(&self) -> Result<(), String> {
+        self.open_terminal_guard_typed("mission_session")
+            .map_err(String::from)
     }
 
     /// Native `strcpy` takes any name; the host requires nonempty, NUL-free
     /// input within a 256-byte quota (path traversal stays the backend's
     /// sandbox domain, disclosed).
-    fn validate_open_mission_name(mission: &str) -> Result<(), String> {
+    fn validate_open_mission_name_typed(mission: &str) -> Result<(), MissionSessionError> {
         if mission.is_empty() || mission.len() > 256 || mission.bytes().any(|byte| byte == 0) {
-            return Err("mission name must be nonempty NUL-free input within 256 bytes".into());
+            return Err(MissionSessionError::InvalidMissionName {
+                name: mission.to_owned(),
+                reason: "mission name must be nonempty NUL-free input within 256 bytes",
+            });
         }
         Ok(())
+    }
+
+    fn validate_open_mission_name(mission: &str) -> Result<(), String> {
+        Self::validate_open_mission_name_typed(mission).map_err(String::from)
     }
 
     fn open_cache_path(mission: &str) -> String {
@@ -1898,11 +2096,13 @@ impl MissionLoadSession {
         format!("missions/{mission}/scene.i3d")
     }
 
-    /// Store the `CopyMissionName` copy over the live progress owner. The
-    /// parent folder name is copied, not the `scene2.bin` filename.
-    pub fn set_open_mission_name(&mut self, mission: &str) -> Result<(), String> {
-        self.open_terminal_guard()?;
-        Self::validate_open_mission_name(mission)?;
+    /// Typed variant of [`Self::set_open_mission_name`].
+    pub fn set_open_mission_name_typed(
+        &mut self,
+        mission: &str,
+    ) -> Result<(), MissionSessionError> {
+        self.open_terminal_guard_typed("set_open_mission_name")?;
+        Self::validate_open_mission_name_typed(mission)?;
         if self.open_mission_name.as_deref() != Some(mission.as_bytes()) {
             self.base_block_descriptors = None;
         }
@@ -1910,14 +2110,43 @@ impl MissionLoadSession {
         Ok(())
     }
 
+    /// Store the `CopyMissionName` copy over the live progress owner. The
+    /// parent folder name is copied, not the `scene2.bin` filename.
+    pub fn set_open_mission_name(&mut self, mission: &str) -> Result<(), String> {
+        self.set_open_mission_name_typed(mission)
+            .map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::set_open_configured_volume`].
+    pub fn set_open_configured_volume_typed(
+        &mut self,
+        volume: f32,
+    ) -> Result<(), MissionSessionError> {
+        self.open_terminal_guard_typed("set_open_configured_volume")?;
+        if !volume.is_finite() {
+            return Err(MissionSessionError::Audio {
+                detail: "configured volume must be finite".into(),
+            });
+        }
+        self.open_configured_volume = volume;
+        Ok(())
+    }
+
     /// Store the configured volume read live by `RestoreAudio`. It must be
     /// finite; the original settings owner stays outside this session.
     pub fn set_open_configured_volume(&mut self, volume: f32) -> Result<(), String> {
-        self.open_terminal_guard()?;
-        if !volume.is_finite() {
-            return Err("configured volume must be finite".into());
+        self.set_open_configured_volume_typed(volume)
+            .map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::close_before_new_mission`].
+    pub fn close_before_new_mission_typed(&mut self) -> Result<(), MissionSessionError> {
+        self.open_terminal_guard_typed("close_before_new_mission")?;
+        if self.open_mission_opened {
+            return Err(MissionSessionError::Backend(
+                "full C_mission::Close of an opened mission has no live owner".into(),
+            ));
         }
-        self.open_configured_volume = volume;
         Ok(())
     }
 
@@ -1929,11 +2158,19 @@ impl MissionLoadSession {
     /// mission's full Close (game Done, DelActors, programs, scene Close) has
     /// no owner in this session and stops instead.
     pub fn close_before_new_mission(&mut self) -> Result<(), String> {
-        self.open_terminal_guard()?;
-        if self.open_mission_opened {
-            return Err("full C_mission::Close of an opened mission has no live owner".into());
-        }
-        Ok(())
+        self.close_before_new_mission_typed().map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::load_collision_for_new_mission`].
+    pub fn load_collision_for_new_mission_typed(
+        &mut self,
+        mission: &str,
+    ) -> Result<(), MissionSessionError> {
+        Pc24PrecisionState::run_owner(
+            self,
+            |session| &mut session.precision,
+            |session| session.load_collision_for_new_mission_inner(mission),
+        )
     }
 
     /// `gifCollision.LoadCollision("missions\<name>\tree.klz", true)`
@@ -1950,23 +2187,23 @@ impl MissionLoadSession {
     /// precision state its arithmetic raises (the `SetSpace` bake, the dyn
     /// grid) persists for later steps, as the one x87 status word does.
     pub fn load_collision_for_new_mission(&mut self, mission: &str) -> Result<(), String> {
-        Pc24PrecisionState::run_owner(
-            self,
-            |session| &mut session.precision,
-            |session| session.load_collision_for_new_mission_inner(mission),
-        )
+        self.load_collision_for_new_mission_typed(mission)
+            .map_err(String::from)
     }
 
-    fn load_collision_for_new_mission_inner(&mut self, mission: &str) -> Result<(), String> {
-        self.open_terminal_guard()?;
-        Self::validate_open_mission_name(mission)?;
+    fn load_collision_for_new_mission_inner(
+        &mut self,
+        mission: &str,
+    ) -> Result<(), MissionSessionError> {
+        self.open_terminal_guard_typed("load_collision_for_new_mission")?;
+        Self::validate_open_mission_name_typed(mission)?;
         if !self.open_mission_opened {
-            return Err("collision intake requires a completed Open".into());
+            return Err(MissionSessionError::Collision {
+                detail: "collision intake requires a completed Open".into(),
+            });
         }
         let path = format!("missions/{mission}/tree.klz");
-        let scene = self
-            .scene()
-            .map_err(|error| format!("mission Scene owner: {error:?}"))?;
+        let scene = self.scene()?;
         let mut live = SessionCollisionScene {
             installation: &self.installation,
             arena: &mut self.arena,
@@ -1976,15 +2213,28 @@ impl MissionLoadSession {
         let progress = self.collision.load_progress();
         // A native early return (absent file, foreign magic) leaves no level
         // and Main continues; only a host stop is an error.
-        result.map(|_| ()).map_err(|error| {
-            format!(
-                "{path}: {error:?}; links visited {}/{} resolved={} SetSpace calls={}",
-                progress.links_visited,
-                progress.links,
-                progress.links_resolved,
-                progress.set_space_calls
-            )
-        })
+        result
+            .map(|_| ())
+            .map_err(|error| MissionSessionError::Collision {
+                detail: format!(
+                    "{path}: {error:?}; links visited {}/{} resolved={} SetSpace calls={}",
+                    progress.links_visited,
+                    progress.links,
+                    progress.links_resolved,
+                    progress.set_space_calls
+                ),
+            })
+    }
+
+    /// Typed variant of [`Self::save_game_new_game_for_new_mission`].
+    pub fn save_game_new_game_for_new_mission_typed(&mut self) -> Result<(), MissionSessionError> {
+        self.open_terminal_guard_typed("save_game_new_game_for_new_mission")?;
+        crate::game_loadsave_lifecycle::save_game_new_game(
+            &mut self.load_save_progress,
+            &mut self.freeride,
+        );
+        self.apply_staged_garage_roster()
+            .map_err(MissionSessionError::Backend)
     }
 
     /// `mafiaLoadSave.SaveGameNewGame()` (GAME 0x605ff0) at Main.cpp:395,
@@ -1992,12 +2242,8 @@ impl MissionLoadSession {
     /// session's `G_LoadSaveClass` progress and `freeride` owners. The
     /// native body has no failure path; only a terminal session stops it.
     pub fn save_game_new_game_for_new_mission(&mut self) -> Result<(), String> {
-        self.open_terminal_guard()?;
-        crate::game_loadsave_lifecycle::save_game_new_game(
-            &mut self.load_save_progress,
-            &mut self.freeride,
-        );
-        self.apply_staged_garage_roster()
+        self.save_game_new_game_for_new_mission_typed()
+            .map_err(String::from)
     }
 
     /// The session's `G_LoadSaveClass` new-game progress owner.
@@ -2015,12 +2261,21 @@ impl MissionLoadSession {
         &self.collision
     }
 
+    /// Typed variant of [`Self::reset_mission_numbers_for_new_mission`].
+    pub fn reset_mission_numbers_for_new_mission_typed(
+        &mut self,
+    ) -> Result<(), MissionSessionError> {
+        self.open_terminal_guard_typed("reset_mission_numbers_for_new_mission")?;
+        self.mission_counters.reset_mission_numbers();
+        self.attach_incoming_actors()
+            .map_err(MissionSessionError::Backend)
+    }
+
     /// Inline `C_mission::ResetMissionNumbers` (Mission.h:290-294) over the
     /// live counter owner, as main runs it after LoadCollision.
     pub fn reset_mission_numbers_for_new_mission(&mut self) -> Result<(), String> {
-        self.open_terminal_guard()?;
-        self.mission_counters.reset_mission_numbers();
-        self.attach_incoming_actors()
+        self.reset_mission_numbers_for_new_mission_typed()
+            .map_err(String::from)
     }
 
     /// Live pending and current mission numbers (`next_mission_number`,
@@ -2032,13 +2287,9 @@ impl MissionLoadSession {
         )
     }
 
-    /// `ResetGame` prefix over the live open state: the inline
-    /// `game->ResetIntern()` (game.h:1014-1018; GAME 0x5409f2 `mov byte
-    /// [eax+0x363c], 1` then 0x5409f9 `mov [eax+0x363d], bl` with ebx 0)
-    /// over the session's `C_game` scalars, then the host opened/restore/
-    /// mute markers.
-    pub fn reset_open_game(&mut self) -> Result<(), String> {
-        self.open_terminal_guard()?;
+    /// Typed variant of [`Self::reset_open_game`].
+    pub fn reset_open_game_typed(&mut self) -> Result<(), MissionSessionError> {
+        self.open_terminal_guard_typed("reset_open_game")?;
         self.game_inline.reset_intern();
         self.open_mission_opened = false;
         self.open_restore_volume = false;
@@ -2047,9 +2298,31 @@ impl MissionLoadSession {
         Ok(())
     }
 
+    /// `ResetGame` prefix over the live open state: the inline
+    /// `game->ResetIntern()` (game.h:1014-1018; GAME 0x5409f2 `mov byte
+    /// [eax+0x363c], 1` then 0x5409f9 `mov [eax+0x363d], bl` with ebx 0)
+    /// over the session's `C_game` scalars, then the host opened/restore/
+    /// mute markers.
+    pub fn reset_open_game(&mut self) -> Result<(), String> {
+        self.reset_open_game_typed().map_err(String::from)
+    }
+
     fn close_base_cache(&mut self) {
         self.base_cache.close();
         self.base_block_descriptors = None;
+    }
+
+    /// Typed variant of [`Self::close_previous_for_open`].
+    pub fn close_previous_for_open_typed(&mut self) -> Result<(), MissionSessionError> {
+        self.open_terminal_guard_typed("close_previous_for_open")?;
+        self.navigation.destroy().map_err(|cause| {
+            MissionSessionError::Backend(format!("navigation teardown: {cause:?}"))
+        })?;
+        self.roads
+            .destroy()
+            .map_err(|cause| MissionSessionError::Backend(format!("roads teardown: {cause:?}")))?;
+        self.close_base_cache();
+        Ok(())
     }
 
     /// `ClosePrevious` over the live owners: explicit teardown of the
@@ -2062,14 +2335,30 @@ impl MissionLoadSession {
     /// stops with its first error and preserves the reached prefix; it is
     /// never retried implicitly.
     pub fn close_previous_for_open(&mut self) -> Result<(), String> {
-        self.open_terminal_guard()?;
-        self.navigation
-            .destroy()
-            .map_err(|cause| format!("navigation teardown: {cause:?}"))?;
-        self.roads
-            .destroy()
-            .map_err(|cause| format!("roads teardown: {cause:?}"))?;
-        self.close_base_cache();
+        self.close_previous_for_open_typed().map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::reset_post_close_for_open`].
+    pub fn reset_post_close_for_open_typed(&self) -> Result<(), MissionSessionError> {
+        self.open_terminal_guard_typed("reset_post_close_for_open")?;
+        if self.navigation.live_allocations() != 0 || self.navigation.live_bytes() != 0 {
+            return Err(MissionSessionError::Backend(
+                "navigation retains live allocations after close".into(),
+            ));
+        }
+        if self.roads.node_count() != 0 || self.roads.link_count() != 0 {
+            return Err(MissionSessionError::Backend(
+                "roads retain a live network after close".into(),
+            ));
+        }
+        if self.base_cache.is_open()
+            || !self.base_cache.blocks().is_empty()
+            || !self.base_cache.model_sets().is_empty()
+        {
+            return Err(MissionSessionError::Backend(
+                "base cache retains live blocks after close".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -2079,19 +2368,13 @@ impl MissionLoadSession {
     /// which have no live owners in this unit); anything else is an
     /// unavailable-dependency error, not a silent skip.
     pub fn reset_post_close_for_open(&self) -> Result<(), String> {
-        self.open_terminal_guard()?;
-        if self.navigation.live_allocations() != 0 || self.navigation.live_bytes() != 0 {
-            return Err("navigation retains live allocations after close".into());
-        }
-        if self.roads.node_count() != 0 || self.roads.link_count() != 0 {
-            return Err("roads retain a live network after close".into());
-        }
-        if self.base_cache.is_open()
-            || !self.base_cache.blocks().is_empty()
-            || !self.base_cache.model_sets().is_empty()
-        {
-            return Err("base cache retains live blocks after close".into());
-        }
+        self.reset_post_close_for_open_typed().map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::bind_vehicle_scene_for_open`].
+    pub fn bind_vehicle_scene_for_open_typed(&self) -> Result<(), MissionSessionError> {
+        self.open_terminal_guard_typed("bind_vehicle_scene_for_open")?;
+        let _ = self.driver.capacity();
         Ok(())
     }
 
@@ -2100,19 +2383,13 @@ impl MissionLoadSession {
     /// owner is reachable and preserves its order without inventing vehicle
     /// state.
     pub fn bind_vehicle_scene_for_open(&self) -> Result<(), String> {
-        self.open_terminal_guard()?;
-        let _ = self.driver.capacity();
-        Ok(())
+        self.bind_vehicle_scene_for_open_typed()
+            .map_err(String::from)
     }
 
-    /// `PrepareProgress` (GAME 0x540a79-0x540ab7, Mission.cpp:640-641):
-    /// with the `progress` argument set and no live `mafiaLoadSave.progress`
-    /// screen, create the mission-open screen (`operator new(0x40)`, then
-    /// `GM_LoadProgress(0, 0.7f, NULL)` at 0x540aa6, stored at 0x540ab7).
-    /// An existing screen is kept, as natively. The `progress` cache mode
-    /// itself is owned by `ProbeCache`/`AdvanceCacheProgress`.
-    pub fn prepare_progress_for_open(&mut self) -> Result<(), String> {
-        self.open_terminal_guard()?;
+    /// Typed variant of [`Self::prepare_progress_for_open`].
+    pub fn prepare_progress_for_open_typed(&mut self) -> Result<(), MissionSessionError> {
+        self.open_terminal_guard_typed("prepare_progress_for_open")?;
         if self.open_progress_argument && self.load_save_progress.progress.is_none() {
             use crate::game_loadsave_lifecycle::{LoadProgressScreen, MISSION_OPEN_PROGRESS_PART};
             let mut inputs = SessionLoadProgressInputs {
@@ -2126,9 +2403,55 @@ impl MissionLoadSession {
                 audio: &self.audio,
             };
             let screen =
-                LoadProgressScreen::construct_for_load(MISSION_OPEN_PROGRESS_PART, &mut inputs)?;
+                LoadProgressScreen::construct_for_load(MISSION_OPEN_PROGRESS_PART, &mut inputs)
+                    .map_err(|detail| MissionSessionError::LoadingProgress {
+                        stage: "prepare_progress",
+                        detail,
+                    })?;
             self.load_save_progress.progress = Some(screen);
         }
+        Ok(())
+    }
+
+    /// `PrepareProgress` (GAME 0x540a79-0x540ab7, Mission.cpp:640-641):
+    /// with the `progress` argument set and no live `mafiaLoadSave.progress`
+    /// screen, create the mission-open screen (`operator new(0x40)`, then
+    /// `GM_LoadProgress(0, 0.7f, NULL)` at 0x540aa6, stored at 0x540ab7).
+    /// An existing screen is kept, as natively. The `progress` cache mode
+    /// itself is owned by `ProbeCache`/`AdvanceCacheProgress`.
+    pub fn prepare_progress_for_open(&mut self) -> Result<(), String> {
+        self.prepare_progress_for_open_typed().map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::configure_loading_menu_layout`].
+    pub fn configure_loading_menu_layout_typed(
+        &mut self,
+        layout: crate::menu::MenuComponentCreateContext,
+    ) -> Result<(), MissionSessionError> {
+        self.open_terminal_guard_typed("configure_loading_menu_layout")?;
+        if self.phase != MissionLoadPhase::NotStarted
+            || self.load_save_progress.progress.is_some()
+            || self.load_scene_callback.menu_progress().is_some()
+            || self.menu_layout.is_some()
+        {
+            return Err(MissionSessionError::LoadingProgress {
+                stage: "configure_loading_menu_layout",
+                detail: "loading-menu layout requires a fresh session".into(),
+            });
+        }
+        if layout.precision == crate::menu::MenuComponentPrecision::Unestablished
+            || !layout
+                .screen_scale
+                .into_iter()
+                .all(|scale| scale.is_finite() && scale > 0.0)
+            || !layout.left_margin_x.is_finite()
+        {
+            return Err(MissionSessionError::LoadingProgress {
+                stage: "configure_loading_menu_layout",
+                detail: "loading-menu layout requires admitted scaling and precision".into(),
+            });
+        }
+        self.menu_layout = Some(layout);
         Ok(())
     }
 
@@ -2138,41 +2461,35 @@ impl MissionLoadSession {
         &mut self,
         layout: crate::menu::MenuComponentCreateContext,
     ) -> Result<(), String> {
-        self.open_terminal_guard()?;
-        if self.phase != MissionLoadPhase::NotStarted
-            || self.load_save_progress.progress.is_some()
-            || self.load_scene_callback.menu_progress().is_some()
-            || self.menu_layout.is_some()
-        {
-            return Err("loading-menu layout requires a fresh session".into());
-        }
-        if layout.precision == crate::menu::MenuComponentPrecision::Unestablished
-            || !layout
-                .screen_scale
-                .into_iter()
-                .all(|scale| scale.is_finite() && scale > 0.0)
-            || !layout.left_margin_x.is_finite()
-        {
-            return Err("loading-menu layout requires admitted scaling and precision".into());
-        }
-        self.menu_layout = Some(layout);
-        Ok(())
+        self.configure_loading_menu_layout_typed(layout)
+            .map_err(String::from)
     }
 
-    /// Select startup language assets from complete images before source Open.
-    pub fn select_loading_menu_startup_language(&mut self) -> Result<(), String> {
-        self.open_terminal_guard()?;
+    /// Typed variant of [`Self::select_loading_menu_startup_language`].
+    pub fn select_loading_menu_startup_language_typed(
+        &mut self,
+    ) -> Result<(), MissionSessionError> {
+        self.open_terminal_guard_typed("select_loading_menu_startup_language")?;
         if self.phase != MissionLoadPhase::NotStarted {
-            return Err("startup menu language requires a fresh session".into());
+            return Err(MissionSessionError::LoadingProgress {
+                stage: "startup_language",
+                detail: "startup menu language requires a fresh session".into(),
+            });
         }
-        let indicators = self
-            .indicators
-            .as_mut()
-            .ok_or("indicators owner unavailable")?;
+        let indicators =
+            self.indicators
+                .as_mut()
+                .ok_or_else(|| MissionSessionError::LoadingProgress {
+                    stage: "startup_language",
+                    detail: "indicators owner unavailable".into(),
+                })?;
         let version = self
             .installation
             .read_optional("tables/version.txt")
-            .map_err(|error| format!("startup language version: {error}"))?;
+            .map_err(|error| MissionSessionError::AssetRead {
+                path: "tables/version.txt".into(),
+                detail: format!("startup language version: {error}"),
+            })?;
         crate::menu_startup_language::select_startup_menu_language(
             &self.installation,
             crate::original_language::language_code_from_version(
@@ -2181,30 +2498,77 @@ impl MissionLoadSession {
             &mut self.menu_draw_resources,
             indicators,
         )
+        .map_err(|detail| MissionSessionError::LoadingProgress {
+            stage: "startup_language",
+            detail,
+        })
+    }
+
+    /// Select startup language assets from complete images before source Open.
+    pub fn select_loading_menu_startup_language(&mut self) -> Result<(), String> {
+        self.select_loading_menu_startup_language_typed()
+            .map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::create_loading_indicator_assets`].
+    pub fn create_loading_indicator_assets_typed(&mut self) -> Result<(), MissionSessionError> {
+        if self.discard.phase != MissionDiscardPhase::NotStarted {
+            return Err(MissionSessionError::LoadingProgress {
+                stage: "create_loading_indicator_assets",
+                detail: "indicator startup assets unavailable after terminal disposal entry".into(),
+            });
+        }
+        if self.phase != MissionLoadPhase::NotStarted {
+            return Err(MissionSessionError::LoadingProgress {
+                stage: "create_loading_indicator_assets",
+                detail: "indicator startup assets require a fresh mission load session".into(),
+            });
+        }
+        if self.indicators.is_none() {
+            return Err(MissionSessionError::LoadingProgress {
+                stage: "create_loading_indicator_assets",
+                detail: "mafiaIndicators owner is unavailable".into(),
+            });
+        }
+        self.menu_draw_resources
+            .create_indicator_assets(&mut crate::menu_draw_resources::InstallationFontMetrics(
+                &self.installation,
+            ))
+            .map_err(|detail| MissionSessionError::LoadingProgress {
+                stage: "create_loading_indicator_assets",
+                detail,
+            })
     }
 
     /// Diagnostic texture/font prefix only, after startup language selection.
     /// Does not complete Indicators::Create, LoadSave::Init or numeric admission.
     pub fn create_loading_indicator_assets(&mut self) -> Result<(), String> {
-        if self.discard.phase != MissionDiscardPhase::NotStarted {
-            return Err(
-                "indicator startup assets unavailable after terminal disposal entry".into(),
-            );
-        }
-        if self.phase != MissionLoadPhase::NotStarted {
-            return Err("indicator startup assets require a fresh mission load session".into());
-        }
-        if self.indicators.is_none() {
-            return Err("mafiaIndicators owner is unavailable".into());
-        }
-        self.menu_draw_resources.create_indicator_assets(
-            &mut crate::menu_draw_resources::InstallationFontMetrics(&self.installation),
-        )
+        self.create_loading_indicator_assets_typed()
+            .map_err(String::from)
     }
 
     pub fn startup_definition_count(&self, kind: DefinitionKind) -> Option<usize> {
         matches!(self.definition_intake, StartupDefinitionIntake::Returned)
             .then(|| self.definition_tables.count(kind))
+    }
+
+    /// Typed variant of [`Self::run_startup_prefix`].
+    pub fn run_startup_prefix_typed(&mut self) -> Result<bool, MissionSessionError> {
+        self.select_loading_menu_startup_language_typed()
+            .map_err(|error| MissionSessionError::LoadingProgress {
+                stage: "menu_language",
+                detail: format!("menu language: {error}"),
+            })?;
+        self.create_loading_indicator_assets_typed()
+            .map_err(|error| MissionSessionError::LoadingProgress {
+                stage: "indicator_assets",
+                detail: format!("indicator asset prefix: {error}"),
+            })?;
+        self.read_definition_tables_for_startup_typed()
+            .map_err(|error| MissionSessionError::GameInit {
+                stage: "startup_definitions",
+                detail: format!("startup definition intake: {error}"),
+            })
     }
 
     /// The startup prefix before the first mission Open, in the order the
@@ -2213,33 +2577,87 @@ impl MissionLoadSession {
     /// whether the tables loaded. A failure names its stage; the caller owns
     /// terminal disposal.
     pub fn run_startup_prefix(&mut self) -> Result<bool, String> {
-        self.select_loading_menu_startup_language()
-            .map_err(|error| format!("menu language: {error}"))?;
-        self.create_loading_indicator_assets()
-            .map_err(|error| format!("indicator asset prefix: {error}"))?;
-        self.read_definition_tables_for_startup()
-            .map_err(|error| format!("startup definition intake: {error}"))
+        self.run_startup_prefix_typed().map_err(String::from)
     }
 
-    pub fn read_definition_tables_for_startup(&mut self) -> Result<bool, String> {
-        self.ensure_fresh_for_source_open(None).map_err(|error| {
-            format!("startup definition intake requires a fresh mission session: {error:?}")
-        })?;
+    /// Typed variant of [`Self::read_definition_tables_for_startup`].
+    pub fn read_definition_tables_for_startup_typed(
+        &mut self,
+    ) -> Result<bool, MissionSessionError> {
+        self.ensure_fresh_for_source_open(None)
+            .map_err(|error| MissionSessionError::GameInit {
+                stage: "startup_definitions",
+                detail: format!(
+                    "startup definition intake requires a fresh mission session: {error:?}"
+                ),
+            })?;
         if self.freeride_setup.entered() {
-            return Err("startup definition intake unavailable after Freeride setup entry".into());
+            return Err(MissionSessionError::GameInit {
+                stage: "startup_definitions",
+                detail: "startup definition intake unavailable after Freeride setup entry".into(),
+            });
         }
         if !self.menu_draw_resources.indicator_assets_created() {
-            return Err("startup definition intake requires the indicator asset prefix".into());
+            return Err(MissionSessionError::GameInit {
+                stage: "startup_definitions",
+                detail: "startup definition intake requires the indicator asset prefix".into(),
+            });
         }
         if !matches!(self.definition_intake, StartupDefinitionIntake::NotEntered) {
-            return Err("startup definition intake already entered; no replay".into());
+            return Err(MissionSessionError::GameInit {
+                stage: "startup_definitions",
+                detail: "startup definition intake already entered; no replay".into(),
+            });
         }
         self.definition_intake = StartupDefinitionIntake::Entered;
         let loaded = self
             .definition_source
-            .load(&self.installation, &mut self.definition_tables)?;
+            .load(&self.installation, &mut self.definition_tables)
+            .map_err(|detail| MissionSessionError::AssetRead {
+                path: "tables".into(),
+                detail,
+            })?;
         self.definition_intake = StartupDefinitionIntake::Returned;
         Ok(loaded)
+    }
+
+    pub fn read_definition_tables_for_startup(&mut self) -> Result<bool, String> {
+        self.read_definition_tables_for_startup_typed()
+            .map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::open_world_present_for_open`].
+    pub fn open_world_present_for_open_typed(
+        &self,
+        mission: &str,
+    ) -> Result<(), MissionSessionError> {
+        self.open_terminal_guard_typed("open_world_present_for_open")?;
+        Self::validate_open_mission_name_typed(mission)?;
+        let primary = Self::open_world_path(mission);
+        let rewritten = format!("missions/{mission}/scene.4ds");
+        let present = self.installation.read_optional(&primary).map_err(|error| {
+            MissionSessionError::AssetRead {
+                path: primary.clone(),
+                detail: format!("world source: {error}"),
+            }
+        })?;
+        if present.is_some() {
+            return Ok(());
+        }
+        let fallback = self
+            .installation
+            .read_optional(&rewritten)
+            .map_err(|error| MissionSessionError::AssetRead {
+                path: rewritten.clone(),
+                detail: format!("world source: {error}"),
+            })?;
+        if fallback.is_none() {
+            return Err(MissionSessionError::AssetRead {
+                path: primary.clone(),
+                detail: format!("world input absent: {primary}"),
+            });
+        }
+        Ok(())
     }
 
     /// `OpenWorld` presence over the live installation owner. Full
@@ -2248,38 +2666,48 @@ impl MissionLoadSession {
     /// The original `scene.i3d` name rewrites to `scene.4ds`; either spelling
     /// satisfies presence here.
     pub fn open_world_present_for_open(&self, mission: &str) -> Result<(), String> {
-        self.open_terminal_guard()?;
-        Self::validate_open_mission_name(mission)?;
-        let primary = Self::open_world_path(mission);
-        let rewritten = format!("missions/{mission}/scene.4ds");
-        let present = self
-            .installation
-            .read_optional(&primary)
-            .map_err(|error| format!("world source: {error}"))?;
-        if present.is_some() {
-            return Ok(());
-        }
-        let fallback = self
-            .installation
-            .read_optional(&rewritten)
-            .map_err(|error| format!("world source: {error}"))?;
-        if fallback.is_none() {
-            return Err(format!("world input absent: {primary}"));
-        }
+        self.open_world_present_for_open_typed(mission)
+            .map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::reset_weather_for_open`].
+    pub fn reset_weather_for_open_typed(&self) -> Result<(), MissionSessionError> {
+        self.open_terminal_guard_typed("reset_weather_for_open")?;
         Ok(())
     }
 
     /// `ResetWeather` marker of the standalone presence Open. The real reset
     /// runs in `open_source_in_order` over the live scene owner.
     pub fn reset_weather_for_open(&self) -> Result<(), String> {
-        self.open_terminal_guard()?;
+        self.reset_weather_for_open_typed().map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::fill_sector_bits_for_open`].
+    pub fn fill_sector_bits_for_open_typed(&self) -> Result<(), MissionSessionError> {
+        self.open_terminal_guard_typed("fill_sector_bits_for_open")?;
         Ok(())
     }
 
     /// `FillSectorBits` marker of the standalone presence Open. The real
     /// fill runs in `open_source_in_order` over the live arena owner.
     pub fn fill_sector_bits_for_open(&self) -> Result<(), String> {
-        self.open_terminal_guard()?;
+        self.fill_sector_bits_for_open_typed().map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::load_navigation_for_open`].
+    pub fn load_navigation_for_open_typed(
+        &mut self,
+        mission: &str,
+    ) -> Result<(), MissionSessionError> {
+        self.open_terminal_guard_typed("load_navigation_for_open")?;
+        Self::validate_open_mission_name_typed(mission)?;
+        let path = Self::open_check_path(mission);
+        self.navigation
+            .load(&self.installation, &path)
+            .map_err(|cause| MissionSessionError::AssetRead {
+                path,
+                detail: format!("navigation load: {cause:?}"),
+            })?;
         Ok(())
     }
 
@@ -2288,25 +2716,52 @@ impl MissionLoadSession {
     /// succeeds with nothing retained; any other failure stops with its
     /// first error.
     pub fn load_navigation_for_open(&mut self, mission: &str) -> Result<(), String> {
-        self.open_terminal_guard()?;
-        Self::validate_open_mission_name(mission)?;
-        let path = Self::open_check_path(mission);
-        self.navigation
+        self.load_navigation_for_open_typed(mission)
+            .map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::load_roads_for_open`].
+    pub fn load_roads_for_open_typed(&mut self, mission: &str) -> Result<(), MissionSessionError> {
+        self.open_terminal_guard_typed("load_roads_for_open")?;
+        Self::validate_open_mission_name_typed(mission)?;
+        let path = Self::open_road_path(mission);
+        self.roads
             .load(&self.installation, &path)
-            .map_err(|cause| format!("navigation load: {cause:?}"))?;
+            .map_err(|cause| MissionSessionError::AssetRead {
+                path,
+                detail: format!("roads load: {cause:?}"),
+            })?;
         Ok(())
     }
 
     /// `LoadRoads` (`road.bin`) over the live roads owner in `Open` order.
     /// Same absence rule as navigation.
     pub fn load_roads_for_open(&mut self, mission: &str) -> Result<(), String> {
-        self.open_terminal_guard()?;
-        Self::validate_open_mission_name(mission)?;
-        let path = Self::open_road_path(mission);
-        self.roads
-            .load(&self.installation, &path)
-            .map_err(|cause| format!("roads load: {cause:?}"))?;
-        Ok(())
+        self.load_roads_for_open_typed(mission)
+            .map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::probe_cache_bin_for_open`].
+    pub fn probe_cache_bin_for_open_typed(
+        &mut self,
+        mission: &str,
+    ) -> Result<bool, MissionSessionError> {
+        self.open_terminal_guard_typed("probe_cache_bin_for_open")?;
+        Self::validate_open_mission_name_typed(mission)?;
+        self.open_cache_progress = 0;
+        let path = Self::open_cache_path(mission);
+        let present = self.installation.read_optional(&path).map_err(|error| {
+            MissionSessionError::AssetRead {
+                path,
+                detail: format!("cache probe source: {error}"),
+            }
+        })?;
+        if present.is_some() {
+            self.open_cache_progress = 1;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     /// `ProbeCache`: set progress mode to zero, try `cache.bin`, close it
@@ -2314,20 +2769,8 @@ impl MissionLoadSession {
     /// the later open is tried. Returns presence. Source errors are host
     /// interruptions with the zeroed progress preserved.
     pub fn probe_cache_bin_for_open(&mut self, mission: &str) -> Result<bool, String> {
-        self.open_terminal_guard()?;
-        Self::validate_open_mission_name(mission)?;
-        self.open_cache_progress = 0;
-        let path = Self::open_cache_path(mission);
-        let present = self
-            .installation
-            .read_optional(&path)
-            .map_err(|error| format!("cache probe source: {error}"))?;
-        if present.is_some() {
-            self.open_cache_progress = 1;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        self.probe_cache_bin_for_open_typed(mission)
+            .map_err(String::from)
     }
 
     /// Reread live audio-owner presence. The driver sound backend is the
@@ -2337,45 +2780,61 @@ impl MissionLoadSession {
         self.driver.host_sound_backend().is_some()
     }
 
-    /// `MuteAudioAndRender` over the live audio owner. Muting records its
-    /// host marker; exact DirectSound curves stay outside this owner. Scene
-    /// rendering stays with the scene owner and is verified only as
-    /// reachable here, not executed as a gameplay frame.
-    pub fn mute_audio_and_render_for_open(&mut self) -> Result<(), String> {
-        self.open_terminal_guard()?;
+    /// Typed variant of [`Self::mute_audio_and_render_for_open`].
+    pub fn mute_audio_and_render_for_open_typed(&mut self) -> Result<(), MissionSessionError> {
+        self.open_terminal_guard_typed("mute_audio_and_render_for_open")?;
         if !self.audio_present_for_open() {
-            return Err("audio owner absent".into());
+            return Err(MissionSessionError::Audio {
+                detail: "audio owner absent".into(),
+            });
         }
         // Original mute precedes Render and the restore flag store. The host
         // mixer owns the audible effect, while scene Render is still pending.
         self.audio
             .set_master_gain(0.0)
-            .map_err(|error| format!("Open mute audio: {error}"))?;
+            .map_err(|error| MissionSessionError::Audio {
+                detail: format!("Open mute audio: {error}"),
+            })?;
         self.open_muted = true;
+        Ok(())
+    }
+
+    /// `MuteAudioAndRender` over the live audio owner. Muting records its
+    /// host marker; exact DirectSound curves stay outside this owner. Scene
+    /// rendering stays with the scene owner and is verified only as
+    /// reachable here, not executed as a gameplay frame.
+    pub fn mute_audio_and_render_for_open(&mut self) -> Result<(), String> {
+        self.mute_audio_and_render_for_open_typed()
+            .map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::mark_open_restore_volume`].
+    pub fn mark_open_restore_volume_typed(&mut self) -> Result<(), MissionSessionError> {
+        self.open_terminal_guard_typed("mark_open_restore_volume")?;
+        self.open_restore_volume = true;
         Ok(())
     }
 
     /// Set the original `restore_volume` flag even when audio is absent.
     /// Terminal-guarded like the other mutators: after discard no mutation.
     pub fn mark_open_restore_volume(&mut self) -> Result<(), String> {
-        self.open_terminal_guard()?;
-        self.open_restore_volume = true;
-        Ok(())
+        self.mark_open_restore_volume_typed().map_err(String::from)
     }
 
-    /// `OpenBin` (`scene2.bin`) presence and root-validity probe over the
-    /// live installation owner. `Ok(false)` is the native nonzero result
-    /// (`NOFILE`/`CORRUPTED`) and becomes `OpenBinFailed` with completed
-    /// effects preserved; `Err` is a distinct host interruption. Full actor
-    /// and program intake is the `OpenBin` step of `open_source_in_order`.
-    pub fn open_bin_probe_for_open(&self, mission: &str) -> Result<bool, String> {
-        self.open_terminal_guard()?;
-        Self::validate_open_mission_name(mission)?;
+    /// Typed variant of [`Self::open_bin_probe_for_open`].
+    pub fn open_bin_probe_for_open_typed(
+        &self,
+        mission: &str,
+    ) -> Result<bool, MissionSessionError> {
+        self.open_terminal_guard_typed("open_bin_probe_for_open")?;
+        Self::validate_open_mission_name_typed(mission)?;
         let path = Self::open_scene2_path(mission);
-        let bytes = self
-            .installation
-            .read_optional(&path)
-            .map_err(|error| format!("scene2 source: {error}"))?;
+        let bytes = self.installation.read_optional(&path).map_err(|error| {
+            MissionSessionError::AssetRead {
+                path,
+                detail: format!("scene2 source: {error}"),
+            }
+        })?;
         let Some(bytes) = bytes else {
             return Ok(false);
         };
@@ -2385,21 +2844,51 @@ impl MissionLoadSession {
         Ok(true)
     }
 
+    /// `OpenBin` (`scene2.bin`) presence and root-validity probe over the
+    /// live installation owner. `Ok(false)` is the native nonzero result
+    /// (`NOFILE`/`CORRUPTED`) and becomes `OpenBinFailed` with completed
+    /// effects preserved; `Err` is a distinct host interruption. Full actor
+    /// and program intake is the `OpenBin` step of `open_source_in_order`.
+    pub fn open_bin_probe_for_open(&self, mission: &str) -> Result<bool, String> {
+        self.open_bin_probe_for_open_typed(mission)
+            .map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::restore_audio_for_open`].
+    pub fn restore_audio_for_open_typed(&mut self) -> Result<(), MissionSessionError> {
+        self.open_terminal_guard_typed("restore_audio_for_open")?;
+        if !self.audio_present_for_open() {
+            return Err(MissionSessionError::Audio {
+                detail: "audio owner absent".into(),
+            });
+        }
+        if !self.open_configured_volume.is_finite() {
+            return Err(MissionSessionError::Audio {
+                detail: "configured volume unavailable".into(),
+            });
+        }
+        self.audio
+            .set_master_gain(self.open_configured_volume)
+            .map_err(|error| MissionSessionError::Audio {
+                detail: format!("Open restore audio: {error}"),
+            })?;
+        self.open_restored = Some(self.open_configured_volume);
+        Ok(())
+    }
+
     /// `RestoreAudio` over the live audio owner and the configured volume
     /// that exists after `OpenBin`. Reads both live; never uses a cached
     /// pre-`OpenBin` flag or volume.
     pub fn restore_audio_for_open(&mut self) -> Result<(), String> {
-        self.open_terminal_guard()?;
-        if !self.audio_present_for_open() {
-            return Err("audio owner absent".into());
+        self.restore_audio_for_open_typed().map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::advance_open_cache_progress`].
+    pub fn advance_open_cache_progress_typed(&mut self) -> Result<(), MissionSessionError> {
+        self.open_terminal_guard_typed("advance_open_cache_progress")?;
+        if self.open_cache_progress == 1 {
+            self.open_cache_progress = 2;
         }
-        if !self.open_configured_volume.is_finite() {
-            return Err("configured volume unavailable".into());
-        }
-        self.audio
-            .set_master_gain(self.open_configured_volume)
-            .map_err(|error| format!("Open restore audio: {error}"))?;
-        self.open_restored = Some(self.open_configured_volume);
         Ok(())
     }
 
@@ -2407,11 +2896,8 @@ impl MissionLoadSession {
     /// value. This occurs after audio restoration, including native
     /// `OpenBin` failure.
     pub fn advance_open_cache_progress(&mut self) -> Result<(), String> {
-        self.open_terminal_guard()?;
-        if self.open_cache_progress == 1 {
-            self.open_cache_progress = 2;
-        }
-        Ok(())
+        self.advance_open_cache_progress_typed()
+            .map_err(String::from)
     }
 
     /// `ShowProgress` over the live progress mode (GAME 0x540950, mafia-re
@@ -2428,31 +2914,36 @@ impl MissionLoadSession {
         forward_mission_progress(sink, chunk_pos, chunk_file_size, self.open_cache_progress);
     }
 
-    /// Mark the mission opened. Only reached after a successful `OpenBin`.
-    /// Terminal-guarded: after discard the mark stays rejected.
-    pub fn mark_open_mission_opened(&mut self) -> Result<(), String> {
-        self.open_terminal_guard()?;
+    /// Typed variant of [`Self::mark_open_mission_opened`].
+    pub fn mark_open_mission_opened_typed(&mut self) -> Result<(), MissionSessionError> {
+        self.open_terminal_guard_typed("mark_open_mission_opened")?;
         self.open_mission_opened = true;
         Ok(())
     }
 
-    /// `OpenCache`: try a fresh optional `cache.bin` open regardless of the
-    /// probe result. On success consume the retained stream through the
-    /// staged `base_cache` intake and close it; genuine absence is the
-    /// original empty branch. A staged intake failure closes to zero and
-    /// continues as the empty branch (native `base_cache.Open` is void and
-    /// `Open` continues); only host interruptions stop with `Err`.
-    pub fn open_cache_bin_for_open(&mut self, mission: &str) -> Result<bool, String> {
-        self.open_terminal_guard()?;
-        Self::validate_open_mission_name(mission)?;
+    /// Mark the mission opened. Only reached after a successful `OpenBin`.
+    /// Terminal-guarded: after discard the mark stays rejected.
+    pub fn mark_open_mission_opened(&mut self) -> Result<(), String> {
+        self.mark_open_mission_opened_typed().map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::open_cache_bin_for_open`].
+    pub fn open_cache_bin_for_open_typed(
+        &mut self,
+        mission: &str,
+    ) -> Result<bool, MissionSessionError> {
+        self.open_terminal_guard_typed("open_cache_bin_for_open")?;
+        Self::validate_open_mission_name_typed(mission)?;
         // A fresh OpenCache must never reuse the previous source, even if the
         // mission name and block count are unchanged or the read now fails.
         self.base_block_descriptors = None;
         let path = Self::open_cache_path(mission);
-        let bytes = self
-            .installation
-            .read_optional(&path)
-            .map_err(|error| format!("cache source: {error}"))?;
+        let bytes = self.installation.read_optional(&path).map_err(|error| {
+            MissionSessionError::AssetRead {
+                path,
+                detail: format!("cache source: {error}"),
+            }
+        })?;
         let Some(bytes) = bytes else {
             return Ok(false);
         };
@@ -2467,18 +2958,68 @@ impl MissionLoadSession {
         }
     }
 
-    /// `FinishProgress`: `cbLoadScene(CBM_MISSION_PROGRESS, 1.0f,
-    /// LOAD_PROGRESS_END, NULL)` (Mission.cpp:690), whose END branch
-    /// destroys the callback's own screen and touches no device; a
-    /// `mafiaLoadSave.progress` screen stays for `C_game::Init`.
-    pub fn finish_progress_for_open(&mut self) -> Result<(), String> {
-        self.open_terminal_guard()?;
-        self.report_load_scene(
+    /// `OpenCache`: try a fresh optional `cache.bin` open regardless of the
+    /// probe result. On success consume the retained stream through the
+    /// staged `base_cache` intake and close it; genuine absence is the
+    /// original empty branch. A staged intake failure closes to zero and
+    /// continues as the empty branch (native `base_cache.Open` is void and
+    /// `Open` continues); only host interruptions stop with `Err`.
+    pub fn open_cache_bin_for_open(&mut self, mission: &str) -> Result<bool, String> {
+        self.open_cache_bin_for_open_typed(mission)
+            .map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::finish_progress_for_open`].
+    pub fn finish_progress_for_open_typed(&mut self) -> Result<(), MissionSessionError> {
+        self.open_terminal_guard_typed("finish_progress_for_open")?;
+        self.report_load_scene_typed(
             crate::load_scene_callback::CBM_MISSION_PROGRESS,
             1.0f32.to_bits(),
             crate::load_scene_callback::LOAD_PROGRESS_END,
             &mut NoLoadingScreenDevice,
         )
+    }
+
+    /// `FinishProgress`: `cbLoadScene(CBM_MISSION_PROGRESS, 1.0f,
+    /// LOAD_PROGRESS_END, NULL)` (Mission.cpp:690), whose END branch
+    /// destroys the callback's own screen and touches no device; a
+    /// `mafiaLoadSave.progress` screen stays for `C_game::Init`.
+    pub fn finish_progress_for_open(&mut self) -> Result<(), String> {
+        self.finish_progress_for_open_typed().map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::report_load_scene`].
+    pub fn report_load_scene_typed(
+        &mut self,
+        msg: u32,
+        prm1: u32,
+        prm2: u32,
+        device: &mut dyn crate::load_scene_callback::LoadingScreenDevice,
+    ) -> Result<(), MissionSessionError> {
+        self.open_terminal_guard_typed("report_load_scene")?;
+        let mut inputs = SessionLoadProgressInputs {
+            installation: &self.installation,
+            indicators: self.indicators.as_ref(),
+            mission_name: self.open_mission_name.as_deref(),
+            menu_layout: self.menu_layout,
+            resources: &mut self.menu_draw_resources,
+            shared: &mut self.menu_shared_resources,
+            arena: &mut self.arena,
+            audio: &self.audio,
+        };
+        self.load_scene_callback
+            .cb_load_scene(
+                &mut self.load_save_progress.progress,
+                msg,
+                prm1,
+                prm2,
+                &mut inputs,
+                device,
+            )
+            .map_err(|detail| MissionSessionError::LoadingProgress {
+                stage: "report_load_scene",
+                detail,
+            })
     }
 
     /// One `cbLoadScene` report over the session's owners: the callback's
@@ -2492,25 +3033,8 @@ impl MissionLoadSession {
         prm2: u32,
         device: &mut dyn crate::load_scene_callback::LoadingScreenDevice,
     ) -> Result<(), String> {
-        self.open_terminal_guard()?;
-        let mut inputs = SessionLoadProgressInputs {
-            installation: &self.installation,
-            indicators: self.indicators.as_ref(),
-            mission_name: self.open_mission_name.as_deref(),
-            menu_layout: self.menu_layout,
-            resources: &mut self.menu_draw_resources,
-            shared: &mut self.menu_shared_resources,
-            arena: &mut self.arena,
-            audio: &self.audio,
-        };
-        self.load_scene_callback.cb_load_scene(
-            &mut self.load_save_progress.progress,
-            msg,
-            prm1,
-            prm2,
-            &mut inputs,
-            device,
-        )
+        self.report_load_scene_typed(msg, prm1, prm2, device)
+            .map_err(String::from)
     }
 
     /// The parsed world file's (material, frame) entry counts, once the
@@ -2535,27 +3059,51 @@ impl MissionLoadSession {
         Ok(())
     }
 
-    fn game_init_admission(&self) -> Result<(), String> {
-        self.open_terminal_guard()?;
+    fn game_init_admission(&self) -> Result<(), MissionSessionError> {
+        self.open_terminal_guard_typed("game_init_admission")?;
         if self.freeride_setup.entered() && !self.freeride_setup.completed() {
-            return Err("game init cannot follow interrupted FreerideSetup".into());
+            return Err(MissionSessionError::GameInit {
+                stage: "admission",
+                detail: "game init cannot follow interrupted FreerideSetup".into(),
+            });
         }
         if self.phase != MissionLoadPhase::PrefixComplete
             && (self.entered || !self.open_mission_opened)
         {
-            return Err("game init requires completed open prefix".into());
+            return Err(MissionSessionError::GameInit {
+                stage: "admission",
+                detail: "game init requires completed open prefix".into(),
+            });
         }
         Ok(())
+    }
+
+    /// Typed variant of [`Self::guard_game_init_for_init`].
+    pub fn guard_game_init_for_init_typed(&self) -> Result<(), MissionSessionError> {
+        if self.game_initialized {
+            return Err(MissionSessionError::GameInit {
+                stage: "guard",
+                detail: "game already initialized".into(),
+            });
+        }
+        self.game_init_admission()
     }
 
     /// `Init` guard over the live initialized flag. An already-initialized
     /// game reports the native `return false` boundary; otherwise the open
     /// prefix must be complete (loaded prefix or ordered `Open`).
     pub fn guard_game_init_for_init(&self) -> Result<(), String> {
-        if self.game_initialized {
-            return Err("game already initialized".into());
-        }
-        self.game_init_admission()
+        self.guard_game_init_for_init_typed().map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::reset_game_mission_state_for_init`].
+    pub fn reset_game_mission_state_for_init_typed(&mut self) -> Result<(), MissionSessionError> {
+        self.reset_game_mission_state_inner(|_, _| {
+            Err(MissionSessionError::GameInit {
+                stage: "render",
+                detail: "Init Scene::Render after sound mute unavailable".into(),
+            })
+        })
     }
 
     /// Reached C_game::Init stores in native order (GAME RVA 0x1a0810):
@@ -2567,8 +3115,27 @@ impl MissionLoadSession {
     /// the span continues as in the rendered path. Re-entry is forbidden by
     /// the one-shot Init guard.
     pub fn reset_game_mission_state_for_init(&mut self) -> Result<(), String> {
-        self.reset_game_mission_state_inner(|_, _| {
-            Err("Init Scene::Render after sound mute unavailable".into())
+        self.reset_game_mission_state_for_init_typed()
+            .map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::reset_game_mission_state_with_render`].
+    pub fn reset_game_mission_state_with_render_typed<
+        B: crate::scene_projection::SceneRenderBackend,
+    >(
+        &mut self,
+        renderer: &mut B,
+    ) -> Result<(), MissionSessionError> {
+        self.reset_game_mission_state_inner(|session, scene| {
+            let _status = session
+                .arena
+                .scene_render_with_backend(scene, renderer)
+                .map_err(|error| MissionSessionError::GameInit {
+                    stage: "render",
+                    detail: format!("Init Scene::Render: {error:?}"),
+                })?;
+            // Source C_game::Init ignores the I3D_scene::Render return value.
+            Ok(())
         })
     }
 
@@ -2584,13 +3151,34 @@ impl MissionLoadSession {
         &mut self,
         renderer: &mut B,
     ) -> Result<(), String> {
-        self.reset_game_mission_state_inner(|session, scene| {
-            let _status = session
-                .arena
-                .scene_render_with_backend(scene, renderer)
-                .map_err(|error| format!("Init Scene::Render: {error:?}"))?;
-            // Source C_game::Init ignores the I3D_scene::Render return value.
-            Ok(())
+        self.reset_game_mission_state_with_render_typed(renderer)
+            .map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::reset_game_mission_state_with_presentation`].
+    pub(crate) fn reset_game_mission_state_with_presentation_typed(
+        &mut self,
+        target: [u32; 2],
+        sequence: &mut crate::scene_render::SceneSnapshotSequence,
+        present: &mut impl FnMut(&crate::scene_render::CanonicalSceneSnapshot) -> Result<(), String>,
+    ) -> Result<(), MissionSessionError> {
+        self.reset_game_mission_state_inner(|session, _scene| {
+            let snapshot = session
+                .snapshot_loaded_scene_typed(target, sequence)
+                .map_err(|error| MissionSessionError::GameInit {
+                    stage: "presentation_snapshot",
+                    detail: format!("Init presentation snapshot: {error}"),
+                })?;
+            session.arena.publish_runtime_buffers().map_err(|error| {
+                MissionSessionError::GameInit {
+                    stage: "render_unlock_all",
+                    detail: format!("Init render unlock-all: {error:?}"),
+                }
+            })?;
+            present(&snapshot).map_err(|error| MissionSessionError::GameInit {
+                stage: "presentation",
+                detail: format!("Init presentation: {error}"),
+            })
         })
     }
 
@@ -2614,43 +3202,43 @@ impl MissionLoadSession {
         sequence: &mut crate::scene_render::SceneSnapshotSequence,
         present: &mut impl FnMut(&crate::scene_render::CanonicalSceneSnapshot) -> Result<(), String>,
     ) -> Result<(), String> {
-        self.reset_game_mission_state_inner(|session, _scene| {
-            let snapshot = session
-                .snapshot_loaded_scene(target, sequence)
-                .map_err(|error| format!("Init presentation snapshot: {error}"))?;
-            session
-                .arena
-                .publish_runtime_buffers()
-                .map_err(|error| format!("Init render unlock-all: {error:?}"))?;
-            present(&snapshot).map_err(|error| format!("Init presentation: {error}"))
-        })
+        self.reset_game_mission_state_with_presentation_typed(target, sequence, present)
+            .map_err(String::from)
     }
 
     fn reset_game_mission_state_inner(
         &mut self,
-        render: impl FnOnce(&mut Self, SceneKey) -> Result<(), String>,
-    ) -> Result<(), String> {
-        self.guard_game_init_for_init()?;
+        render: impl FnOnce(&mut Self, SceneKey) -> Result<(), MissionSessionError>,
+    ) -> Result<(), MissionSessionError> {
+        self.guard_game_init_for_init_typed()?;
         if self.game_init_reset_entered {
-            return Err("mission state reset already entered".into());
+            return Err(MissionSessionError::GameInit {
+                stage: "reset_mission_state",
+                detail: "mission state reset already entered".into(),
+            });
         }
         self.game_init_reset_entered = true;
         self.game_inline.set_mission_passed(false);
         self.game_init_car_sounds = 0;
-        let scene = self
-            .scene()
-            .map_err(|error| format!("live scene: {error:?}"))?
-            .ok_or("scene unavailable")?;
+        let scene = self.scene()?.ok_or_else(|| MissionSessionError::GameInit {
+            stage: "reset_mission_state",
+            detail: "scene unavailable".into(),
+        })?;
         let weather = self
             .resources
             .game_init_weather_switches(&self.arena, scene)
-            .map_err(|error| format!("weather read: {error:?}"))?;
+            .map_err(|error| MissionSessionError::GameInit {
+                stage: "weather_read",
+                detail: format!("weather read: {error:?}"),
+            })?;
         self.game_init_weather = Some(weather);
         crate::game_housekeeping::game_init_weather_buffer_reset(&mut self.game_inline);
         if self.audio_present_for_open() {
             self.audio
                 .set_master_gain(0.0)
-                .map_err(|error| format!("Init sound volume: {error}"))?;
+                .map_err(|error| MissionSessionError::Audio {
+                    detail: format!("Init sound volume: {error}"),
+                })?;
             render(self, scene)?;
             self.open_restore_volume = true;
         }
@@ -2668,7 +3256,7 @@ impl MissionLoadSession {
     /// with every earlier clear kept. The clears drop entries only: the
     /// shadow-name buffers stay in their own owner, as native `clear()` drops
     /// the `char*` values without deleting them.
-    fn reset_game_lists_and_flags_for_init(&mut self) -> Result<(), String> {
+    fn reset_game_lists_and_flags_for_init(&mut self) -> Result<(), MissionSessionError> {
         self.game_lists.stop_sounds.clear();
         self.game_lists.paused_i_shows.clear();
         self.game_lists.free_shadow_names.clear();
@@ -2676,10 +3264,27 @@ impl MissionLoadSession {
         let hud = self
             .indicators
             .as_mut()
-            .ok_or("Init ScoreSetOn mafiaIndicators owner unavailable")?;
+            .ok_or_else(|| MissionSessionError::GameInit {
+                stage: "score_set_on",
+                detail: "Init ScoreSetOn mafiaIndicators owner unavailable".into(),
+            })?;
         crate::game_housekeeping::game_init_score_reset(self.game_inline.score_mut(), hud);
         self.game_inline.game_init_flag_resets();
         self.game_lists.unknown_140.clear();
+        Ok(())
+    }
+
+    /// Typed variant of [`Self::install_indicators`].
+    pub fn install_indicators_typed(
+        &mut self,
+        indicators: crate::indicators::IndicatorsState,
+    ) -> Result<(), MissionSessionError> {
+        if self.indicators.is_some() {
+            return Err(MissionSessionError::Backend(
+                "mafiaIndicators already installed".into(),
+            ));
+        }
+        self.indicators = Some(indicators);
         Ok(())
     }
 
@@ -2690,16 +3295,20 @@ impl MissionLoadSession {
         &mut self,
         indicators: crate::indicators::IndicatorsState,
     ) -> Result<(), String> {
-        if self.indicators.is_some() {
-            return Err("mafiaIndicators already installed".into());
-        }
-        self.indicators = Some(indicators);
-        Ok(())
+        self.install_indicators_typed(indicators)
+            .map_err(String::from)
     }
 
     /// The live `mafiaIndicators` owner, when installed.
     pub fn indicators(&self) -> Option<&crate::indicators::IndicatorsState> {
         self.indicators.as_ref()
+    }
+
+    /// Typed variant of [`Self::police_begin_shift_for_init`].
+    pub fn police_begin_shift_for_init_typed(&mut self) -> Result<(), MissionSessionError> {
+        self.game_init_admission()?;
+        self.ai_manager.game_init_police_begin_shift();
+        Ok(())
     }
 
     /// `PoliceBeginShift` over the live `AIManager` owner in `Init` order:
@@ -2708,9 +3317,15 @@ impl MissionLoadSession {
     /// (0x532da0), `ai_fight_manager::Init` (0x534ec0), from the call sites
     /// 0x5a0996-0x5a09b4. None of them can fail natively.
     pub fn police_begin_shift_for_init(&mut self) -> Result<(), String> {
-        self.game_init_admission()?;
-        self.ai_manager.game_init_police_begin_shift();
-        Ok(())
+        self.police_begin_shift_for_init_typed()
+            .map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::player_navi_for_init`].
+    pub fn player_navi_for_init_typed(&mut self) -> Result<(), MissionSessionError> {
+        self.player_navi_for_init_presented_typed(&mut |_| {
+            Err("GM_LoadProgress::Present (GAME 0x5e3d40) needs host presentation, which the unpresented Init has not".into())
+        })
     }
 
     /// `PlayerNavi` over the live owners in `Init` order (GAME
@@ -2721,9 +3336,21 @@ impl MissionLoadSession {
     /// loading screen stops at its `Present` (GAME 0x5e3d40), after the bar
     /// write, leaving the navigation point and latch unwritten.
     pub fn player_navi_for_init(&mut self) -> Result<(), String> {
-        self.player_navi_for_init_presented(&mut |_| {
-            Err("GM_LoadProgress::Present (GAME 0x5e3d40) needs host presentation, which the unpresented Init has not".into())
-        })
+        self.player_navi_for_init_typed().map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::player_navi_for_init_presented`].
+    pub fn player_navi_for_init_presented_typed(
+        &mut self,
+        present: &mut dyn FnMut(
+            crate::load_scene_callback::LoadingScreenFrame<'_>,
+        ) -> Result<(), String>,
+    ) -> Result<(), MissionSessionError> {
+        self.game_init_admission()?;
+        self.show_progress_for_init_typed(0.0, present)?;
+        self.player_statics.set_player_navi_point(None);
+        self.player_statics.set_can_car_damage(false);
+        Ok(())
     }
 
     /// [`MissionLoadSession::player_navi_for_init`] with the host
@@ -2734,17 +3361,48 @@ impl MissionLoadSession {
             crate::load_scene_callback::LoadingScreenFrame<'_>,
         ) -> Result<(), String>,
     ) -> Result<(), String> {
-        self.game_init_admission()?;
-        self.show_progress_for_init(0.0, present)?;
-        self.player_statics.set_player_navi_point(None);
-        self.player_statics.set_can_car_damage(false);
-        Ok(())
+        self.player_navi_for_init_presented_typed(present)
+            .map_err(String::from)
     }
 
     /// `_show_progress_` (GAME 0x5a3960, game.cpp:1033-1040) over the live
     /// `mafiaLoadSave.progress` owner: the credited gate, then
     /// `SetProgressGameInit` (0x5e3cf0) and `Present` (0x5e3d40) through
     /// the host presentation.
+    fn show_progress_for_init_typed(
+        &mut self,
+        fraction: f32,
+        present: &mut dyn FnMut(
+            crate::load_scene_callback::LoadingScreenFrame<'_>,
+        ) -> Result<(), String>,
+    ) -> Result<(), MissionSessionError> {
+        let live = self.load_save_progress.progress.is_some();
+        if !crate::mission_actor_lists::show_progress_gate(live) {
+            return Ok(());
+        }
+        let screen = self.load_save_progress.progress.as_mut().ok_or_else(|| {
+            MissionSessionError::LoadingProgress {
+                stage: "show_progress_for_init",
+                detail: "Init _show_progress_ screen vanished after its gate".into(),
+            }
+        })?;
+        screen.set_progress_game_init(fraction).map_err(|error| {
+            MissionSessionError::LoadingProgress {
+                stage: "show_progress_for_init",
+                detail: format!("Init _show_progress_({fraction:?}): {error}"),
+            }
+        })?;
+        present(crate::load_scene_callback::LoadingScreenFrame::for_init(
+            screen,
+            &self.menu_draw_resources,
+            &self.menu_shared_resources,
+        ))
+        .map_err(|error| MissionSessionError::LoadingProgress {
+            stage: "show_progress_for_init",
+            detail: format!("Init _show_progress_({fraction:?}): {error}"),
+        })
+    }
+
     fn show_progress_for_init(
         &mut self,
         fraction: f32,
@@ -2752,24 +3410,44 @@ impl MissionLoadSession {
             crate::load_scene_callback::LoadingScreenFrame<'_>,
         ) -> Result<(), String>,
     ) -> Result<(), String> {
-        let live = self.load_save_progress.progress.is_some();
-        if !crate::mission_actor_lists::show_progress_gate(live) {
+        self.show_progress_for_init_typed(fraction, present)
+            .map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::vehicle_sectors_for_init`].
+    pub fn vehicle_sectors_for_init_typed(&mut self) -> Result<(), MissionSessionError> {
+        self.game_init_admission()?;
+        if !self.game_inline.intern_load() {
             return Ok(());
         }
-        let screen = self
-            .load_save_progress
-            .progress
-            .as_mut()
-            .ok_or("Init _show_progress_ screen vanished after its gate")?;
-        screen
-            .set_progress_game_init(fraction)
-            .map_err(|error| format!("Init _show_progress_({fraction:?}): {error}"))?;
-        present(crate::load_scene_callback::LoadingScreenFrame::for_init(
-            screen,
-            &self.menu_draw_resources,
-            &self.menu_shared_resources,
-        ))
-        .map_err(|error| format!("Init _show_progress_({fraction:?}): {error}"))
+        // GAME 0x5a09d6-0x5a0a12: both erases, then the primary sector of
+        // `act_mission->scene` (`[[0x63788c]+0x10]+0x210`) is read and
+        // walked; only the walk can stop, after both clears.
+        self.vehicle_sectors.clear_light_sectors();
+        self.vehicle_sectors.clear_sound_sectors();
+        let scene = self.scene()?.ok_or_else(|| MissionSessionError::GameInit {
+            stage: "vehicle_sectors",
+            detail: "Init cbEnumSectors: no mission Scene for the primary sector".into(),
+        })?;
+        // `I3D_scene::primary_sector` (+0x210), the constructor's first
+        // retained sector, not the sector ring head.
+        let root = self
+            .arena
+            .scene_primary_sector(scene)
+            .map_err(|error| MissionSessionError::GameInit {
+                stage: "vehicle_sectors",
+                detail: format!("Init cbEnumSectors primary sector: {error:?}"),
+            })?
+            .frame();
+        crate::game_housekeeping::cb_enum_sectors(
+            &SessionSectorFrames { arena: &self.arena },
+            root,
+            &mut self.vehicle_sectors,
+        )
+        .map_err(|error| MissionSessionError::GameInit {
+            stage: "vehicle_sectors",
+            detail: format!("Init cbEnumSectors stopped: {error:?}"),
+        })
     }
 
     /// `VehicleSectors` gate in `Init` order (GAME 0x5a09cc `mov al,
@@ -2780,32 +3458,16 @@ impl MissionLoadSession {
     /// and `S_hlp::cbEnumSectors` over the primary sector, whose owners are
     /// not ported, so the step stops there with nothing written.
     pub fn vehicle_sectors_for_init(&mut self) -> Result<(), String> {
+        self.vehicle_sectors_for_init_typed().map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::physics_clear_for_init`].
+    pub fn physics_clear_for_init_typed(&mut self) -> Result<(), MissionSessionError> {
         self.game_init_admission()?;
-        if !self.game_inline.intern_load() {
-            return Ok(());
-        }
-        // GAME 0x5a09d6-0x5a0a12: both erases, then the primary sector of
-        // `act_mission->scene` (`[[0x63788c]+0x10]+0x210`) is read and
-        // walked; only the walk can stop, after both clears.
-        self.vehicle_sectors.clear_light_sectors();
-        self.vehicle_sectors.clear_sound_sectors();
-        let scene = self
-            .scene()
-            .map_err(|error| format!("Init cbEnumSectors scene owner: {error:?}"))?
-            .ok_or("Init cbEnumSectors: no mission Scene for the primary sector")?;
-        // `I3D_scene::primary_sector` (+0x210), the constructor's first
-        // retained sector, not the sector ring head.
-        let root = self
-            .arena
-            .scene_primary_sector(scene)
-            .map_err(|error| format!("Init cbEnumSectors primary sector: {error:?}"))?
-            .frame();
-        crate::game_housekeeping::cb_enum_sectors(
-            &SessionSectorFrames { arena: &self.arena },
-            root,
-            &mut self.vehicle_sectors,
-        )
-        .map_err(|error| format!("Init cbEnumSectors stopped: {error:?}"))
+        self.script_physics.spawned.clear();
+        self.game_inline.init_physics_clear(&mut self.game_lists);
+        self.posscoll_frames.clear();
+        Ok(())
     }
 
     /// `PhysicsClear` in `Init` order, GAME 0x5a0a17-0x5a0c2c
@@ -2815,10 +3477,21 @@ impl MissionLoadSession {
     /// erase (0x4bc2c0 on 0x63d2a4). Pure stores and POD erases: nothing
     /// here can stop once admitted, and nothing an entry names is released.
     pub fn physics_clear_for_init(&mut self) -> Result<(), String> {
+        self.physics_clear_for_init_typed().map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::sound_and_lightness_for_init`].
+    pub fn sound_and_lightness_for_init_typed(&mut self) -> Result<(), MissionSessionError> {
         self.game_init_admission()?;
-        self.script_physics.spawned.clear();
-        self.game_inline.init_physics_clear(&mut self.game_lists);
-        self.posscoll_frames.clear();
+        self.sound_arena.init();
+        self.game_inline.init_lightness_clear(&mut self.game_lists);
+        self.indicators
+            .as_mut()
+            .ok_or_else(|| MissionSessionError::GameInit {
+                stage: "sound_and_lightness",
+                detail: "Init RadarClear (GAME 0x5fa4a0) mafiaIndicators owner unavailable".into(),
+            })?
+            .radar_clear();
         Ok(())
     }
 
@@ -2829,14 +3502,27 @@ impl MissionLoadSession {
     /// (0x5fa4a0 with `ecx = 0x6bf980`). Without the HUD owner the step
     /// stops at `RadarClear` with the earlier stores kept.
     pub fn sound_and_lightness_for_init(&mut self) -> Result<(), String> {
+        self.sound_and_lightness_for_init_typed()
+            .map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::indicators_game_init_for_init`].
+    pub fn indicators_game_init_for_init_typed(&mut self) -> Result<(), MissionSessionError> {
         self.game_init_admission()?;
-        self.sound_arena.init();
-        self.game_inline.init_lightness_clear(&mut self.game_lists);
-        self.indicators
+        let hud = self
+            .indicators
             .as_mut()
-            .ok_or("Init RadarClear (GAME 0x5fa4a0) mafiaIndicators owner unavailable")?
-            .radar_clear();
-        Ok(())
+            .ok_or_else(|| MissionSessionError::GameInit {
+                stage: "indicators_game_init",
+                detail:
+                    "mafiaIndicators.GameInit (GAME 0x5f73c0) mafiaIndicators owner unavailable"
+                        .into(),
+            })?;
+        hud.game_init(&self.game_inline, &self.load_save_progress)
+            .map_err(|detail| MissionSessionError::GameInit {
+                stage: "indicators_game_init",
+                detail: format!("mafiaIndicators.GameInit (GAME 0x5f73c0): {detail}"),
+            })
     }
 
     /// `IndicatorsGameInit` in `Init` order: `mov ecx, 0x6bf980; call
@@ -2846,13 +3532,53 @@ impl MissionLoadSession {
     /// Without the HUD owner or the profile intake's settings the step stops
     /// before any store.
     pub fn indicators_game_init_for_init(&mut self) -> Result<(), String> {
+        self.indicators_game_init_for_init_typed()
+            .map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::effects_start_for_init`].
+    pub fn effects_start_for_init_typed(&mut self) -> Result<(), MissionSessionError> {
         self.game_init_admission()?;
-        let hud = self
-            .indicators
+        self.game_lists.init_box_placement_clear();
+        self.load_static_particles_for_init()?;
+        self.effects
+            .mission_start(&self.installation)
+            .map_err(|detail| MissionSessionError::GameInit {
+                stage: "effects_start",
+                detail: format!("C_effects::Mission_Start (GAME 0x449180): {detail}"),
+            })?;
+        self.navigation
+            .de_rici_conns()
+            .map_err(|detail| MissionSessionError::GameInit {
+                stage: "effects_start",
+                detail: format!("C_web_path::DeRiciConns (GAME 0x54cd20): {detail}"),
+            })?;
+        let input = self
+            .input
             .as_mut()
-            .ok_or("mafiaIndicators.GameInit (GAME 0x5f73c0) mafiaIndicators owner unavailable")?;
-        hud.game_init(&self.game_inline, &self.load_save_progress)
-            .map_err(|detail| format!("mafiaIndicators.GameInit (GAME 0x5f73c0): {detail}"))
+            .ok_or_else(|| MissionSessionError::GameInit {
+                stage: "effects_start",
+                detail: EFFECTS_START_STOP.into(),
+            })?;
+        input
+            .initialize_force_feedback(&mut self.force_feedback)
+            .map_err(|detail| MissionSessionError::GameInit {
+                stage: "effects_start",
+                detail,
+            })?;
+        if self.force_feedback.human_effects() {
+            return Err(MissionSessionError::GameInit {
+                stage: "effects_start",
+                detail: "C_human::InitFFEffects: effect creation is unported".into(),
+            });
+        }
+        if self.force_feedback.car_effects() {
+            return Err(MissionSessionError::GameInit {
+                stage: "effects_start",
+                detail: "C_car::InitFFEffects: effect creation is unported".into(),
+            });
+        }
+        Ok(())
     }
 
     /// `EffectsStart` in `Init` order (`game.cpp:342-350` at pin fe7e746):
@@ -2868,49 +3594,44 @@ impl MissionLoadSession {
     /// required; every earlier effect is kept on any stop. With explicit
     /// keyboard/mouse input it completes without creating joystick effects.
     pub fn effects_start_for_init(&mut self) -> Result<(), String> {
-        self.game_init_admission()?;
-        self.game_lists.init_box_placement_clear();
-        self.load_static_particles_for_init()?;
-        self.effects
-            .mission_start(&self.installation)
-            .map_err(|detail| format!("C_effects::Mission_Start (GAME 0x449180): {detail}"))?;
-        self.navigation
-            .de_rici_conns()
-            .map_err(|detail| format!("C_web_path::DeRiciConns (GAME 0x54cd20): {detail}"))?;
-        let input = self.input.as_mut().ok_or(EFFECTS_START_STOP)?;
-        input.initialize_force_feedback(&mut self.force_feedback)?;
-        if self.force_feedback.human_effects() {
-            return Err("C_human::InitFFEffects: effect creation is unported".into());
-        }
-        if self.force_feedback.car_effects() {
-            return Err("C_car::InitFFEffects: effect creation is unported".into());
-        }
-        Ok(())
+        self.effects_start_for_init_typed().map_err(String::from)
     }
 
-    /// Reached `DiffClear` fragment of `C_game::Init`, after force-feedback
-    /// and before `blood_manager.GameInit`. No actor/frame destruction runs.
-    pub fn diff_clear_for_init(&mut self) -> Result<(), String> {
+    /// Typed variant of [`Self::diff_clear_for_init`].
+    pub fn diff_clear_for_init_typed(&mut self) -> Result<(), MissionSessionError> {
         self.game_init_admission()?;
         self.game_inline
             .init_diff_clear(&mut self.game_lists, &mut self.crash_object_count);
         Ok(())
     }
 
+    /// Reached `DiffClear` fragment of `C_game::Init`, after force-feedback
+    /// and before `blood_manager.GameInit`. No actor/frame destruction runs.
+    pub fn diff_clear_for_init(&mut self) -> Result<(), String> {
+        self.diff_clear_for_init_typed().map_err(String::from)
+    }
+
     pub fn crash_object_count(&self) -> u32 {
         self.crash_object_count
     }
 
-    /// GAME Init span 0x5a0dea-0x5a0e4f: blood-manager and borrowed frame
-    /// pools, after DiffClear and before saving the driver fast-find state.
-    pub fn blood_and_frame_pools_for_init(&mut self) -> Result<(), String> {
+    /// Typed variant of [`Self::blood_and_frame_pools_for_init`].
+    pub fn blood_and_frame_pools_for_init_typed(&mut self) -> Result<(), MissionSessionError> {
         self.game_init_admission()?;
         self.game_lists.init_blood_and_frame_pools();
         Ok(())
     }
 
-    pub fn driver_and_consoles_for_init(&mut self) -> Result<(), String> {
-        self.driver_and_consoles_with_time_for_init(&mut || {
+    /// GAME Init span 0x5a0dea-0x5a0e4f: blood-manager and borrowed frame
+    /// pools, after DiffClear and before saving the driver fast-find state.
+    pub fn blood_and_frame_pools_for_init(&mut self) -> Result<(), String> {
+        self.blood_and_frame_pools_for_init_typed()
+            .map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::driver_and_consoles_for_init`].
+    pub fn driver_and_consoles_for_init_typed(&mut self) -> Result<(), MissionSessionError> {
+        self.driver_and_consoles_with_time_for_init_typed(&mut || {
             Ok(std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .ok()
@@ -2919,13 +3640,21 @@ impl MissionLoadSession {
         })
     }
 
-    pub(crate) fn driver_and_consoles_with_time_for_init(
+    pub fn driver_and_consoles_for_init(&mut self) -> Result<(), String> {
+        self.driver_and_consoles_for_init_typed()
+            .map_err(String::from)
+    }
+
+    pub(crate) fn driver_and_consoles_with_time_for_init_typed(
         &mut self,
         time: &mut dyn FnMut() -> Result<u32, String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), MissionSessionError> {
         self.game_init_admission()?;
         if self.driver_and_consoles_entered {
-            return Err("driver/consoles Init already entered; no replay".into());
+            return Err(MissionSessionError::GameInit {
+                stage: "driver_and_consoles",
+                detail: "driver/consoles Init already entered; no replay".into(),
+            });
         }
         self.driver_and_consoles_entered = true;
         let mut host = SessionConsoleHost {
@@ -2941,7 +3670,10 @@ impl MissionLoadSession {
             }
             Err(error) => {
                 self.saved_init_fast_find = Some(error.saved_fast_find);
-                Err(error.to_string())
+                Err(MissionSessionError::GameInit {
+                    stage: "driver_and_consoles",
+                    detail: error.to_string(),
+                })
             }
         }
     }
@@ -2954,34 +3686,52 @@ impl MissionLoadSession {
         self.saved_init_fast_find
     }
 
-    pub fn segments_load_for_init(&mut self) -> Result<bool, String> {
+    /// Typed variant of [`Self::segments_load_for_init`].
+    pub fn segments_load_for_init_typed(&mut self) -> Result<bool, MissionSessionError> {
         self.game_init_admission()?;
         if self.segments_load_call != SegmentsLoadCall::NotEntered {
-            return Err("AIManager.segments.Load already entered; no replay".into());
+            return Err(MissionSessionError::GameInit {
+                stage: "segments_load",
+                detail: "AIManager.segments.Load already entered; no replay".into(),
+            });
         }
         self.segments_load_call = SegmentsLoadCall::Entered;
-        let name = self
-            .open_mission_name
-            .as_deref()
-            .ok_or("AIManager.segments.Load: act_mission mission_name unset")?;
+        let name =
+            self.open_mission_name
+                .as_deref()
+                .ok_or_else(|| MissionSessionError::GameInit {
+                    stage: "segments_load",
+                    detail: "AIManager.segments.Load: act_mission mission_name unset".into(),
+                })?;
         let mut io = crate::game_ai_segments_io::InstallationSegmentsIo::new(&self.installation);
         let loaded = self
             .ai_manager
             .segments
             .load(name, &mut io)
-            .map_err(|error| format!("AIManager.segments.Load: {error:?}"))?;
+            .map_err(|error| MissionSessionError::GameInit {
+                stage: "segments_load",
+                detail: format!("AIManager.segments.Load: {error:?}"),
+            })?;
         self.segments_load_call = SegmentsLoadCall::Returned;
         Ok(loaded)
+    }
+
+    pub fn segments_load_for_init(&mut self) -> Result<bool, String> {
+        self.segments_load_for_init_typed().map_err(String::from)
     }
 
     pub fn init_car_tables(&self) -> &GameInitCarTables {
         &self.init_car_tables
     }
 
-    pub fn car_tables_for_init(&mut self) -> Result<CarTablesOutcome, String> {
+    /// Typed variant of [`Self::car_tables_for_init`].
+    pub fn car_tables_for_init_typed(&mut self) -> Result<CarTablesOutcome, MissionSessionError> {
         self.game_init_admission()?;
         if self.segments_load_call != SegmentsLoadCall::Returned {
-            return Err("SegmentsLoad must return before car tables".into());
+            return Err(MissionSessionError::GameInit {
+                stage: "car_tables",
+                detail: "SegmentsLoad must return before car tables".into(),
+            });
         }
         Pc24PrecisionState::run_owner(
             self,
@@ -2990,9 +3740,12 @@ impl MissionLoadSession {
                 // `C_Vehicle::scene`, installed by `C_mission::Open`'s
                 // SetScene, resolved in this session's actual arena.
                 let scene = Self::resolve_scene_reference(&session.arena, &session.scene)
-                    .map_err(|error| format!("C_Vehicle::scene owner: {error:?}"))
+                    .map_err(MissionSessionError::SceneSelection)
                     .and_then(|scene| {
-                        scene.ok_or_else(|| "no mission Scene (C_Vehicle::scene)".into())
+                        scene.ok_or_else(|| MissionSessionError::GameInit {
+                            stage: "car_tables",
+                            detail: "no mission Scene (C_Vehicle::scene)".into(),
+                        })
                     });
                 session.init_car_tables.run(&mut SessionCarTablesHost {
                     active_new_mission: &mut session.active_new_mission,
@@ -3019,11 +3772,58 @@ impl MissionLoadSession {
             },
         )
         .map_err(|error| match error {
-            GameInitCarTablesError::Owner { operation, error } => format!("{operation:?}: {error}"),
-            GameInitCarTablesError::AlreadyStarted => {
-                "car tables already entered; no replay".into()
-            }
+            GameInitCarTablesError::Owner { operation, error } => MissionSessionError::GameInit {
+                stage: "car_tables",
+                detail: format!("{operation:?}: {error}"),
+            },
+            GameInitCarTablesError::AlreadyStarted => MissionSessionError::GameInit {
+                stage: "car_tables",
+                detail: "car tables already entered; no replay".into(),
+            },
         })
+    }
+
+    pub fn car_tables_for_init(&mut self) -> Result<CarTablesOutcome, String> {
+        self.car_tables_for_init_typed().map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::hydrants_and_wheels_for_init`].
+    pub fn hydrants_and_wheels_for_init_typed(&mut self) -> Result<(), MissionSessionError> {
+        self.game_init_admission()?;
+        if self.host_message_pump.mode().is_none() {
+            return Err(MissionSessionError::GameInit {
+                stage: "hydrants_and_wheels",
+                detail: "IGraph::ProcessWinMessages (LS3DF 0x1006ca40): no host message pump mode selected"
+                    .into(),
+            });
+        }
+        if self.hydrants_and_wheels_entered {
+            return Err(MissionSessionError::GameInit {
+                stage: "hydrants_and_wheels",
+                detail: "HydrantsAndWheels already entered; no replay".into(),
+            });
+        }
+        self.hydrants_and_wheels_entered = true;
+        crate::game_housekeeping::del_all_hydrants(
+            &mut self.game_lists.hydrants,
+            &mut UnownedHydrantEffects,
+        )?;
+        self.dabing.dabing_init();
+        self.clear_using_objects_for_init()
+            .map_err(|detail| MissionSessionError::GameInit {
+                stage: "hydrants_and_wheels",
+                detail,
+            })?;
+        self.using_object.clear_invalid_items();
+        self.game_lists.driver_men.clear();
+        self.game_inline.reset_wheel_anim_times();
+        if let Some(ms) = self.wheel_anim_end_time_for_init(b"AutoRidicVolant.I3D")? {
+            self.game_inline.set_wheel_anim_time(ms);
+        }
+        if let Some(ms) = self.wheel_anim_end_time_for_init(b"FormuleVolant.I3D")? {
+            self.game_inline.set_wheel_anim_time_formula(ms);
+        }
+        Ok(())
     }
 
     /// `HydrantsAndWheels` in `Init` order (GAME 0x5a0f97-0x5a12cd, mafia-re
@@ -3042,38 +3842,16 @@ impl MissionLoadSession {
     /// selected no message-pump mode is refused first, before any effect
     /// and without consuming the step.
     pub fn hydrants_and_wheels_for_init(&mut self) -> Result<(), String> {
-        self.game_init_admission()?;
-        if self.host_message_pump.mode().is_none() {
-            return Err(
-                "IGraph::ProcessWinMessages (LS3DF 0x1006ca40): no host message pump mode selected"
-                    .into(),
-            );
-        }
-        if self.hydrants_and_wheels_entered {
-            return Err("HydrantsAndWheels already entered; no replay".into());
-        }
-        self.hydrants_and_wheels_entered = true;
-        crate::game_housekeeping::del_all_hydrants(
-            &mut self.game_lists.hydrants,
-            &mut UnownedHydrantEffects,
-        )?;
-        self.dabing.dabing_init();
-        self.clear_using_objects_for_init()?;
-        self.using_object.clear_invalid_items();
-        self.game_lists.driver_men.clear();
-        self.game_inline.reset_wheel_anim_times();
-        if let Some(ms) = self.wheel_anim_end_time_for_init(b"AutoRidicVolant.I3D")? {
-            self.game_inline.set_wheel_anim_time(ms);
-        }
-        if let Some(ms) = self.wheel_anim_end_time_for_init(b"FormuleVolant.I3D")? {
-            self.game_inline.set_wheel_anim_time_formula(ms);
-        }
-        Ok(())
+        self.hydrants_and_wheels_for_init_typed()
+            .map_err(String::from)
     }
 
     /// One inlined `anim_cache.Create(name, &set, NULL, NULL)`, then, for a
     /// set, `GetEndTime` (vtable +8) and `Release` (vtable +0).
-    fn wheel_anim_end_time_for_init(&mut self, name: &[u8]) -> Result<Option<i32>, String> {
+    fn wheel_anim_end_time_for_init(
+        &mut self,
+        name: &[u8],
+    ) -> Result<Option<i32>, MissionSessionError> {
         let installation = &self.installation;
         let loading_anim = &mut self.ls3df_loading_anim;
         let pump = &mut self.host_message_pump;
@@ -3096,11 +3874,12 @@ impl MissionLoadSession {
                     )
                 },
             )
-            .map_err(|error| {
-                format!(
+            .map_err(|error| MissionSessionError::GameInit {
+                stage: "wheel_anim",
+                detail: format!(
                     "anim_cache.Create({}) (GAME 0x4104f0 inline): {error:?}",
                     String::from_utf8_lossy(name)
-                )
+                ),
             })?;
         let Some(set) = created.set else {
             return Ok(None);
@@ -3108,11 +3887,24 @@ impl MissionLoadSession {
         let sets = self.arena.animation_sets_mut();
         let end_time = sets
             .get(set)
-            .map_err(|error| format!("I3D_animation_set::GetEndTime: {error:?}"))?
+            .map_err(|error| MissionSessionError::GameInit {
+                stage: "wheel_anim",
+                detail: format!("I3D_animation_set::GetEndTime: {error:?}"),
+            })?
             .end_time_ms();
         sets.release(set)
-            .map_err(|error| format!("I3D_animation_set::Release: {error:?}"))?;
+            .map_err(|error| MissionSessionError::GameInit {
+                stage: "wheel_anim",
+                detail: format!("I3D_animation_set::Release: {error:?}"),
+            })?;
         Ok(Some(end_time))
+    }
+
+    /// Typed variant of [`Self::shadow_models_for_init`].
+    pub fn shadow_models_for_init_typed(&mut self) -> Result<(), MissionSessionError> {
+        self.shadow_models_for_init_presented_typed(&mut |_| {
+            Err("GM_LoadProgress::Present (GAME 0x5e3d40) needs host presentation, which the unpresented Init has not".into())
+        })
     }
 
     /// `ShadowModels` in `Init` order (GAME 0x5a12cd-0x5a1544, mafia-re
@@ -3126,9 +3918,36 @@ impl MissionLoadSession {
     /// `PlayerNavi`, without host presentation a live loading screen stops
     /// at its `Present`, here after the clears. The step runs once.
     pub fn shadow_models_for_init(&mut self) -> Result<(), String> {
-        self.shadow_models_for_init_presented(&mut |_| {
-            Err("GM_LoadProgress::Present (GAME 0x5e3d40) needs host presentation, which the unpresented Init has not".into())
-        })
+        self.shadow_models_for_init_typed().map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::shadow_models_for_init_presented`].
+    pub(crate) fn shadow_models_for_init_presented_typed(
+        &mut self,
+        present: &mut dyn FnMut(
+            crate::load_scene_callback::LoadingScreenFrame<'_>,
+        ) -> Result<(), String>,
+    ) -> Result<(), MissionSessionError> {
+        self.game_init_admission()?;
+        if self.shadow_models_gate.is_some() {
+            return Err(MissionSessionError::GameInit {
+                stage: "shadow_models",
+                detail: "ShadowModels already entered; no replay".into(),
+            });
+        }
+        let gate = self.game_inline.intern_load() && self.game_inline.anim_preload();
+        self.shadow_models_gate = Some(gate);
+        if gate {
+            for (_, name) in crate::game_housekeeping::INIT_SHADOW_MODELS {
+                self.add_shadow_model_for_init(name.as_bytes())
+                    .map_err(|error| MissionSessionError::GameInit {
+                        stage: "shadow_models",
+                        detail: format!("C_game::AddShadowModel({name}): {error}"),
+                    })?;
+            }
+        }
+        self.game_lists.init_shadow_items_clear();
+        self.show_progress_for_init_typed(0.1, present)
     }
 
     /// [`MissionLoadSession::shadow_models_for_init`] with the host
@@ -3139,28 +3958,16 @@ impl MissionLoadSession {
             crate::load_scene_callback::LoadingScreenFrame<'_>,
         ) -> Result<(), String>,
     ) -> Result<(), String> {
-        self.game_init_admission()?;
-        if self.shadow_models_gate.is_some() {
-            return Err("ShadowModels already entered; no replay".into());
-        }
-        let gate = self.game_inline.intern_load() && self.game_inline.anim_preload();
-        self.shadow_models_gate = Some(gate);
-        if gate {
-            for (_, name) in crate::game_housekeeping::INIT_SHADOW_MODELS {
-                self.add_shadow_model_for_init(name.as_bytes())
-                    .map_err(|error| format!("C_game::AddShadowModel({name}): {error}"))?;
-            }
-        }
-        self.game_lists.init_shadow_items_clear();
-        self.show_progress_for_init(0.1, present)
+        self.shadow_models_for_init_presented_typed(present)
+            .map_err(String::from)
     }
 
     /// One `AddShadowModel(name)` over the session's owners.
-    fn add_shadow_model_for_init(&mut self, name: &[u8]) -> Result<(), String> {
-        let scene = self
-            .scene()
-            .map_err(|error| format!("mission Scene owner: {error:?}"))?
-            .ok_or("no mission Scene for the driver's CreateFrame")?;
+    fn add_shadow_model_for_init(&mut self, name: &[u8]) -> Result<(), MissionSessionError> {
+        let scene = self.scene()?.ok_or_else(|| MissionSessionError::GameInit {
+            stage: "add_shadow_model",
+            detail: "no mission Scene for the driver's CreateFrame".into(),
+        })?;
         let mut owners = SessionShadowModelOwners {
             arena: &mut self.arena,
             driver: &mut self.driver,
@@ -3181,7 +3988,10 @@ impl MissionLoadSession {
             }
             Err(failure) => {
                 self.shadow_models_in_flight.extend(failure.in_flight);
-                Err(failure.detail)
+                Err(MissionSessionError::GameInit {
+                    stage: "add_shadow_model",
+                    detail: failure.detail,
+                })
             }
         }
     }
@@ -3195,13 +4005,24 @@ impl MissionLoadSession {
         )
     }
 
+    /// Typed variant of [`Self::select_host_message_pump`].
+    pub fn select_host_message_pump_typed(
+        &mut self,
+        mode: crate::host_message_pump::HostMessagePumpMode,
+    ) -> Result<(), MissionSessionError> {
+        self.host_message_pump
+            .select(mode)
+            .map_err(MissionSessionError::Backend)
+    }
+
     /// Selects what `IGraph::ProcessWinMessages` means for the presentation
     /// hosting this session (no window, or the one-shot window run).
     pub fn select_host_message_pump(
         &mut self,
         mode: crate::host_message_pump::HostMessagePumpMode,
     ) -> Result<(), String> {
-        self.host_message_pump.select(mode)
+        self.select_host_message_pump_typed(mode)
+            .map_err(String::from)
     }
 
     pub fn host_message_pump(&self) -> &crate::host_message_pump::HostMessagePump {
@@ -3234,13 +4055,28 @@ impl MissionLoadSession {
     /// file through the installation (absence is `ROpen` failing) and
     /// `FindFrame(name, ENUMF_ALL)` over the live scene
     /// ([`crate::model_loading::ModelArena::scene_find_frame`]).
-    fn load_static_particles_for_init(&mut self) -> Result<(), String> {
-        let name = self.open_mission_name.as_deref().ok_or(
-            "C_effects::LoadStaticParticles (GAME 0x44ad30): act_mission mission_name unset",
-        )?;
-        let path = crate::session_effects::static_particles_path(name)?;
+    fn load_static_particles_for_init(&mut self) -> Result<(), MissionSessionError> {
+        let Some(name) = self.open_mission_name.as_deref() else {
+            return Err(MissionSessionError::GameInit {
+                stage: "load_static_particles",
+                detail:
+                    "C_effects::LoadStaticParticles (GAME 0x44ad30): act_mission mission_name unset"
+                        .into(),
+            });
+        };
+        let path = crate::session_effects::static_particles_path(name).map_err(|detail| {
+            MissionSessionError::GameInit {
+                stage: "load_static_particles",
+                detail,
+            }
+        })?;
         let file = self.installation.read_optional(&path).map_err(|error| {
-            format!("C_effects::LoadStaticParticles (GAME 0x44ad30) source {path}: {error}")
+            MissionSessionError::AssetRead {
+                path: path.clone(),
+                detail: format!(
+                    "C_effects::LoadStaticParticles (GAME 0x44ad30) source {path}: {error}"
+                ),
+            }
         })?;
         let scene_reference = &self.scene;
         let arena = &self.arena;
@@ -3268,11 +4104,37 @@ impl MissionLoadSession {
                 permissive,
             )
             .map(|_| ())
+            .map_err(|detail| MissionSessionError::GameInit {
+                stage: "load_static_particles",
+                detail,
+            })?;
+        if self.effects.pending_static_emitter_count() > 0 {
+            let _ = self.effects.hydrate_static_emitters_with_driver(
+                &mut self.arena,
+                &mut self.driver,
+                &self.installation,
+            );
+        }
+        Ok(())
     }
 
     /// The live `C_effects` owner.
     pub fn effects(&self) -> &crate::session_effects::SessionEffects {
         &self.effects
+    }
+
+    /// Typed variant of [`Self::adopt_keyboard_mouse_input`].
+    pub fn adopt_keyboard_mouse_input_typed(
+        &mut self,
+        input: crate::session_input::KeyboardMouseInput,
+    ) -> Result<(), MissionSessionError> {
+        if self.input.is_some() {
+            return Err(MissionSessionError::Backend(
+                "process input already adopted from profile startup".into(),
+            ));
+        }
+        self.input = Some(input);
+        Ok(())
     }
 
     /// Process-start input ownership, retained across mission disposal like
@@ -3281,11 +4143,8 @@ impl MissionLoadSession {
         &mut self,
         input: crate::session_input::KeyboardMouseInput,
     ) -> Result<(), String> {
-        if self.input.is_some() {
-            return Err("process input already adopted from profile startup".into());
-        }
-        self.input = Some(input);
-        Ok(())
+        self.adopt_keyboard_mouse_input_typed(input)
+            .map_err(String::from)
     }
 
     pub fn input(&self) -> Option<&crate::session_input::KeyboardMouseInput> {
@@ -3293,6 +4152,20 @@ impl MissionLoadSession {
     }
     pub fn force_feedback(&self) -> &crate::force_feedback::ForceFeedbackState {
         &self.force_feedback
+    }
+
+    /// Typed variant of [`Self::adopt_profile_settings`].
+    pub fn adopt_profile_settings_typed(
+        &mut self,
+        settings: crate::game_loadsave_lifecycle::ProfileSettings,
+    ) -> Result<(), MissionSessionError> {
+        if self.load_save_progress.settings.is_some() {
+            return Err(MissionSessionError::Backend(
+                "mafiaLoadSave.settings already set by the profile intake".into(),
+            ));
+        }
+        self.load_save_progress.settings = Some(settings);
+        Ok(())
     }
 
     /// Adopt the `mafiaLoadSave.settings` that `G_LoadSaveClass::Init`'s
@@ -3311,31 +4184,41 @@ impl MissionLoadSession {
         &mut self,
         settings: crate::game_loadsave_lifecycle::ProfileSettings,
     ) -> Result<(), String> {
-        if self.load_save_progress.settings.is_some() {
-            return Err("mafiaLoadSave.settings already set by the profile intake".into());
+        self.adopt_profile_settings_typed(settings)
+            .map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::adopt_load_save_profile`].
+    pub fn adopt_load_save_profile_typed(
+        &mut self,
+        intake: crate::game_loadsave_lifecycle::ProfileFileIntake,
+    ) -> Result<crate::game_loadsave_lifecycle::ProfileSettings, MissionSessionError> {
+        use crate::game_loadsave_lifecycle::{
+            profile_settings_after_load_save_init, FreerideProfile,
+        };
+        if self.freeride_profile.is_some() {
+            return Err(MissionSessionError::Backend(
+                "Freeride profile already set by the profile intake".into(),
+            ));
         }
-        self.load_save_progress.settings = Some(settings);
-        Ok(())
+        let settings = profile_settings_after_load_save_init(intake)
+            .map_err(|msg| MissionSessionError::Backend(msg.to_owned()))?;
+        let mut profile = FreerideProfile::after_load_save_init(intake)
+            .map_err(|msg| MissionSessionError::Backend(msg.to_owned()))?;
+        self.adopt_profile_settings_typed(settings)?;
+        if let Some(incoming) = self.garage_session.incoming_profile.take() {
+            profile = incoming;
+        }
+        self.freeride_profile = Some(profile);
+        Ok(settings)
     }
 
     pub fn adopt_load_save_profile(
         &mut self,
         intake: crate::game_loadsave_lifecycle::ProfileFileIntake,
     ) -> Result<crate::game_loadsave_lifecycle::ProfileSettings, String> {
-        use crate::game_loadsave_lifecycle::{
-            profile_settings_after_load_save_init, FreerideProfile,
-        };
-        if self.freeride_profile.is_some() {
-            return Err("Freeride profile already set by the profile intake".into());
-        }
-        let settings = profile_settings_after_load_save_init(intake)?;
-        let mut profile = FreerideProfile::after_load_save_init(intake)?;
-        self.adopt_profile_settings(settings)?;
-        if let Some(incoming) = self.garage_session.incoming_profile.take() {
-            profile = incoming;
-        }
-        self.freeride_profile = Some(profile);
-        Ok(settings)
+        self.adopt_load_save_profile_typed(intake)
+            .map_err(String::from)
     }
 
     /// The live `C_game::sound_arena` owner.
@@ -3478,27 +4361,52 @@ impl MissionLoadSession {
             self.game_inline.weather_buffer(),
         )
     }
+    /// Typed variant of [`Self::mark_game_initialized_for_init`].
+    pub fn mark_game_initialized_for_init_typed(&mut self) -> Result<(), MissionSessionError> {
+        self.game_init_admission()?;
+        if self.scene()?.is_some() {
+            self.apply_weather_on_init_in_session().map_err(|detail| {
+                MissionSessionError::GameInit {
+                    stage: "mark_initialized",
+                    detail,
+                }
+            })?;
+        }
+        self.game_initialized = true;
+        Ok(())
+    }
+
     /// `MarkInitialized` owner: applies final scene weather state and records
     /// the initialized flag the guard consults. Called by the `Init` driver at
     /// its step, never implicitly.
     pub fn mark_game_initialized_for_init(&mut self) -> Result<(), String> {
+        self.mark_game_initialized_for_init_typed()
+            .map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::apply_police_game_init_for_init`].
+    pub fn apply_police_game_init_for_init_typed(&mut self) -> Result<(), MissionSessionError> {
         self.game_init_admission()?;
-        if self
-            .scene()
-            .map_err(|error| format!("MarkInitialized scene owner: {error:?}"))?
-            .is_some()
-        {
-            self.apply_weather_on_init_in_session()?;
-        }
-        self.game_initialized = true;
+        self.police_init.apply_game_init();
         Ok(())
     }
 
     /// `PoliceGameInit` (`C_shvestky::GameInit` 0x499cd0) over the live
     /// police owner in `Init` order. Infallible by construction.
     pub fn apply_police_game_init_for_init(&mut self) -> Result<(), String> {
+        self.apply_police_game_init_for_init_typed()
+            .map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::apply_traffic_flags_for_init`].
+    pub fn apply_traffic_flags_for_init_typed(&mut self) -> Result<(), MissionSessionError> {
         self.game_init_admission()?;
-        self.police_init.apply_game_init();
+        self.traffic_flags
+            .apply_game_init()
+            .map_err(|error| MissionSessionError::GameInit {
+                stage: "traffic_flags",
+                detail: format!("{error:?}"),
+            })?;
         Ok(())
     }
 
@@ -3506,19 +4414,21 @@ impl MissionLoadSession {
     /// an enabled taxi driver reports its waver-clear boundary instead of
     /// silently dropping it.
     pub fn apply_traffic_flags_for_init(&mut self) -> Result<(), String> {
+        self.apply_traffic_flags_for_init_typed()
+            .map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::read_base_blocks_for_init`].
+    pub fn read_base_blocks_for_init_typed(&self) -> Result<bool, MissionSessionError> {
         self.game_init_admission()?;
-        self.traffic_flags
-            .apply_game_init()
-            .map_err(|error| format!("{error:?}"))?;
-        Ok(())
+        Ok(self.base_cache.is_open())
     }
 
     /// `BaseBlocks` over the live base-cache owner (`IsOpen` only;
     /// `PrepareBaseBlocks` 0x5a3990 is itself a stub upstream). Always
     /// succeeds; it only reads the live open flag.
     pub fn read_base_blocks_for_init(&self) -> Result<bool, String> {
-        self.game_init_admission()?;
-        Ok(self.base_cache.is_open())
+        self.read_base_blocks_for_init_typed().map_err(String::from)
     }
 
     /// Helper to stream up to `max_blocks` nearest city `cache.bin` blocks
@@ -3886,7 +4796,7 @@ impl MissionLoadSession {
     fn discard_inner(&mut self) -> Result<(), MissionDiscardCause> {
         self.discard.phase = MissionDiscardPhase::LoadingMenus;
         self.discard_loading_menus()
-            .map_err(MissionDiscardCause::LoadingMenus)?;
+            .map_err(|error| MissionDiscardCause::LoadingMenus(error.to_string()))?;
         // Host release, not native: what `C_PhThing::GameInit` made (the
         // sound frame, the grid cell) and what `C_door::GameInit` made (the
         // using object, the grid cell) goes before the actors are deleted.
@@ -3895,17 +4805,17 @@ impl MissionLoadSession {
         // `Init`.
         self.discard.phase = MissionDiscardPhase::PhThingRelease;
         self.release_ph_things_for_disposal()
-            .map_err(MissionDiscardCause::PhThingRelease)?;
+            .map_err(|error| MissionDiscardCause::PhThingRelease(error.to_string()))?;
         self.discard.phase = MissionDiscardPhase::DoorRelease;
         self.release_doors_for_disposal()
-            .map_err(MissionDiscardCause::DoorRelease)?;
+            .map_err(|error| MissionDiscardCause::DoorRelease(error.to_string()))?;
         // Host release, not native: the pedestrians `C_traffic_generator::
         // GameInit` made. Natively its `GameDone` (GAME 0x44e7f0) keeps
         // each model in the frame-actor buffer for the next mission, from
         // `C_game::Done`, which returns at once after an interrupted `Init`.
         self.discard.phase = MissionDiscardPhase::TrafficGeneratorRelease;
         self.release_traffic_generators_for_disposal()
-            .map_err(MissionDiscardCause::TrafficGeneratorRelease)?;
+            .map_err(|error| MissionDiscardCause::TrafficGeneratorRelease(error.to_string()))?;
         // Host release, not native: all `C_pumper::GameInit` state (sound
         // frames, dynamic collisions, cigarette models, hose/idle animations,
         // notify callback) plus any sounds buffered in
@@ -3917,10 +4827,10 @@ impl MissionLoadSession {
         // Init or direct host call.
         self.discard.phase = MissionDiscardPhase::PumperRelease;
         self.release_pumpers_and_actor_sounds_for_disposal()
-            .map_err(MissionDiscardCause::PumperRelease)?;
+            .map_err(|error| MissionDiscardCause::PumperRelease(error.to_string()))?;
         self.discard.phase = MissionDiscardPhase::BridgeRelease;
         self.release_bridges_for_disposal()
-            .map_err(MissionDiscardCause::BridgeRelease)?;
+            .map_err(|error| MissionDiscardCause::BridgeRelease(error.to_string()))?;
         self.discard.phase = MissionDiscardPhase::GameplayTickRelease;
         self.clear_script_differences()
             .map_err(MissionDiscardCause::GameplayTickRelease)?;
@@ -3949,7 +4859,7 @@ impl MissionLoadSession {
             .map_err(MissionDiscardCause::RailwayRelease)?;
         self.discard.phase = MissionDiscardPhase::DerivedSceneActorsRelease;
         self.release_derived_scene_actors_host()
-            .map_err(MissionDiscardCause::DerivedSceneActorsRelease)?;
+            .map_err(|error| MissionDiscardCause::DerivedSceneActorsRelease(error.to_string()))?;
         self.discard.phase = MissionDiscardPhase::PendingVisual;
         if let Some(loader) = self.loader.as_mut() {
             loader
@@ -3977,7 +4887,9 @@ impl MissionLoadSession {
         self.discard.phase = MissionDiscardPhase::GameDoneLists;
         crate::game_housekeeping::lightness_clear(&mut self.game_lists.lightness);
         crate::game_housekeeping::lightness_clear_live(&mut self.game_lists);
-        self.effects.mission_done();
+        if !self.effects.mission_done() {
+            self.effects.release_effects();
+        }
         if !self.game_lists.diff_frames.is_empty() || !self.game_lists.diff_actors.is_empty() {
             return Err(MissionDiscardCause::ClearDiffData {
                 frames: self.game_lists.diff_frames.len(),
@@ -4011,7 +4923,7 @@ impl MissionLoadSession {
         // natively stay until process exit.
         self.discard.phase = MissionDiscardPhase::DoneInternShadows;
         self.release_shadow_models_for_disposal()
-            .map_err(MissionDiscardCause::ShadowModels)?;
+            .map_err(|error| MissionDiscardCause::ShadowModels(error.to_string()))?;
         self.discard.phase = MissionDiscardPhase::Navigation;
         self.navigation
             .destroy()
@@ -4140,16 +5052,21 @@ impl MissionLoadSession {
     /// Each box holding `GameInit` state, in actor storage order: its sound
     /// frame released, then its collision object erased from the grid (see
     /// [`crate::actor_world::ActorWorld::release_ph_thing_game_init`]).
-    fn release_ph_things_for_disposal(&mut self) -> Result<(), String> {
-        self.retire_box_actors()?;
-        self.release_world_items()?;
-        self.release_script_physics()?;
+    fn release_ph_things_for_disposal(&mut self) -> Result<(), MissionSessionError> {
+        self.retire_box_actors()
+            .map_err(MissionSessionError::Backend)?;
+        self.release_world_items()
+            .map_err(MissionSessionError::Backend)?;
+        self.release_script_physics()
+            .map_err(MissionSessionError::Backend)?;
         let Some(loader) = self.loader.as_mut() else {
             return Ok(());
         };
         let world = &mut loader.content.actors.world;
         for actor in world.ph_things_holding_game_init_state() {
-            world.release_ph_thing_game_init(&mut self.arena, &mut self.collision, actor)?;
+            world
+                .release_ph_thing_game_init(&mut self.arena, &mut self.collision, actor)
+                .map_err(MissionSessionError::Backend)?;
         }
         Ok(())
     }
@@ -4158,13 +5075,15 @@ impl MissionLoadSession {
     /// object taken out of the game's list, then its collision object
     /// erased from the grid (see
     /// [`crate::actor_world::ActorWorld::release_door_game_init`]).
-    fn release_doors_for_disposal(&mut self) -> Result<(), String> {
+    fn release_doors_for_disposal(&mut self) -> Result<(), MissionSessionError> {
         let Some(loader) = self.loader.as_mut() else {
             return Ok(());
         };
         let world = &mut loader.content.actors.world;
         for actor in world.doors_holding_game_init_state() {
-            world.release_door_game_init(&mut self.collision, &mut self.using_object, actor)?;
+            world
+                .release_door_game_init(&mut self.collision, &mut self.using_object, actor)
+                .map_err(MissionSessionError::Backend)?;
         }
         Ok(())
     }
@@ -4172,13 +5091,15 @@ impl MissionLoadSession {
     /// Each generator holding a `GameInit` element array, in actor storage
     /// order (see
     /// [`crate::actor_world::ActorWorld::release_traffic_generator_game_init`]).
-    fn release_traffic_generators_for_disposal(&mut self) -> Result<(), String> {
+    fn release_traffic_generators_for_disposal(&mut self) -> Result<(), MissionSessionError> {
         let Some(loader) = self.loader.as_mut() else {
             return Ok(());
         };
         let world = &mut loader.content.actors.world;
         for actor in world.traffic_generators_holding_game_init_state() {
-            world.release_traffic_generator_game_init(&mut self.arena, actor)?;
+            world
+                .release_traffic_generator_game_init(&mut self.arena, actor)
+                .map_err(MissionSessionError::Backend)?;
         }
         Ok(())
     }
@@ -4187,17 +5108,21 @@ impl MissionLoadSession {
     /// collisions, cigarette models, hose/idle animations, notify callback)
     /// and entries in `C_mission::actor_sounds` (`FrmActBuff_ClearAll`, GAME
     /// `0x546b70`, released from the back).
-    fn release_pumpers_and_actor_sounds_for_disposal(&mut self) -> Result<(), String> {
+    fn release_pumpers_and_actor_sounds_for_disposal(&mut self) -> Result<(), MissionSessionError> {
         if let Some(loader) = self.loader.as_mut() {
             let world = &mut loader.content.actors.world;
             for actor in world.pumpers_holding_game_init_state() {
-                world.release_pumper_game_init(&mut self.arena, &mut self.collision, actor)?;
+                world
+                    .release_pumper_game_init(&mut self.arena, &mut self.collision, actor)
+                    .map_err(MissionSessionError::Backend)?;
             }
         }
         while let Some(entry) = self.actor_sound_buffer.last().copied() {
-            self.arena
-                .release(entry.sound.frame())
-                .map_err(|error| format!("actor_sound_buffer Release: {error:?}"))?;
+            self.arena.release(entry.sound.frame()).map_err(|error| {
+                MissionSessionError::Audio {
+                    detail: format!("actor_sound_buffer Release: {error:?}"),
+                }
+            })?;
             self.actor_sound_buffer.pop();
         }
         Ok(())
@@ -4207,22 +5132,26 @@ impl MissionLoadSession {
     /// (`nadparnik_coll`, `sound`, `signal_sound`, and second-bridge steamship
     /// models and sounds). Explicitly host terminal cleanup (native
     /// `C_bridge::GameDone` omits `parnik[i].sound->Release()`).
-    fn release_bridges_for_disposal(&mut self) -> Result<(), String> {
+    fn release_bridges_for_disposal(&mut self) -> Result<(), MissionSessionError> {
         if let Some(loader) = self.loader.as_mut() {
             let world = &mut loader.content.actors.world;
             for actor in world.bridges_holding_game_init_state() {
-                world.release_bridge_game_init_for_disposal(
-                    &mut self.arena,
-                    &mut self.collision,
-                    actor,
-                )?;
+                world
+                    .release_bridge_game_init_for_disposal(
+                        &mut self.arena,
+                        &mut self.collision,
+                        actor,
+                    )
+                    .map_err(MissionSessionError::Backend)?;
             }
-            world.release_bridge_steamships_for_disposal(&mut self.arena)?;
+            world
+                .release_bridge_steamships_for_disposal(&mut self.arena)
+                .map_err(MissionSessionError::Backend)?;
         }
         Ok(())
     }
 
-    fn release_derived_scene_actors_host(&mut self) -> Result<(), String> {
+    fn release_derived_scene_actors_host(&mut self) -> Result<(), MissionSessionError> {
         if let Some(loader) = self.loader.as_mut() {
             let world = &mut loader.content.actors.world;
             let actors: Vec<_> = world.owned_actor_references().collect();
@@ -4230,13 +5159,15 @@ impl MissionLoadSession {
                 if world.phase(actor) != Ok(crate::actor_world::ActorPhase::Ready) {
                     continue;
                 }
-                let _ = world.derived_scene_actor_game_done(&mut self.arena, actor)?;
+                let _ = world
+                    .derived_scene_actor_game_done(&mut self.arena, actor)
+                    .map_err(MissionSessionError::Backend)?;
             }
         }
         Ok(())
     }
 
-    fn release_shadow_models_for_disposal(&mut self) -> Result<(), String> {
+    fn release_shadow_models_for_disposal(&mut self) -> Result<(), MissionSessionError> {
         let scene = self.scene().ok().flatten();
         let mut owners = SessionShadowModelOwners {
             arena: &mut self.arena,
@@ -4252,7 +5183,8 @@ impl MissionLoadSession {
         crate::game_housekeeping::drain_shadow_items_for_disposal(
             &mut self.game_lists,
             &mut owners,
-        )?;
+        )
+        .map_err(MissionSessionError::Backend)?;
         let released = crate::game_housekeeping::done_intern_release_shadow_models(
             &mut self.game_lists.shadow_temp,
             &mut owners,
@@ -4261,16 +5193,18 @@ impl MissionLoadSession {
         // (entries leave from the back).
         self.shadow_model_open_results
             .truncate(self.game_lists.shadow_temp.len());
-        released?;
+        released.map_err(MissionSessionError::Backend)?;
         while let Some(&frame) = self.shadow_models_in_flight.last() {
             crate::game_housekeeping::ShadowModelOwners::release_shadow(&mut owners, frame)
-                .map_err(|error| format!("in-flight shadow Release: {error}"))?;
+                .map_err(|error| {
+                    MissionSessionError::Backend(format!("in-flight shadow Release: {error}"))
+                })?;
             self.shadow_models_in_flight.pop();
         }
         Ok(())
     }
 
-    fn discard_loading_menus(&mut self) -> Result<(), String> {
+    fn discard_loading_menus(&mut self) -> Result<(), MissionSessionError> {
         let mut inputs = SessionLoadProgressInputs {
             installation: &self.installation,
             indicators: self.indicators.as_ref(),
@@ -4287,24 +5221,42 @@ impl MissionLoadSession {
             .is_some_and(crate::game_loadsave_lifecycle::LoadProgressScreen::has_shared_instance)
         {
             self.load_scene_callback
-                .destroy_menu_progress(&mut inputs)?;
+                .destroy_menu_progress(&mut inputs)
+                .map_err(|detail| MissionSessionError::LoadingProgress {
+                    stage: "discard_loading_menus",
+                    detail,
+                })?;
         }
         if let Some(screen) = &mut self.load_save_progress.progress {
             if screen.has_shared_instance() {
-                screen.destroy(&mut inputs)?;
+                screen.destroy(&mut inputs).map_err(|detail| {
+                    MissionSessionError::LoadingProgress {
+                        stage: "discard_loading_menus",
+                        detail,
+                    }
+                })?;
                 self.load_save_progress.progress = None;
             }
         }
         if let Some(step) = self.menu_shared_resources.interrupted_step() {
-            return Err(
-                crate::menu_shared_resources::MenuSharedResourcesError::Interrupted(step)
+            return Err(MissionSessionError::LoadingProgress {
+                stage: "discard_loading_menus",
+                detail: crate::menu_shared_resources::MenuSharedResourcesError::Interrupted(step)
                     .to_string(),
-            );
+            });
         }
         if self.menu_shared_resources.instance_count() != 0 {
-            return Err("loading-menu shared instances remain after screen disposal".into());
+            return Err(MissionSessionError::LoadingProgress {
+                stage: "discard_loading_menus",
+                detail: "loading-menu shared instances remain after screen disposal".into(),
+            });
         }
-        self.menu_draw_resources.destroy_indicator_assets()
+        self.menu_draw_resources
+            .destroy_indicator_assets()
+            .map_err(|detail| MissionSessionError::LoadingProgress {
+                stage: "discard_loading_menus",
+                detail,
+            })
     }
 }
 
@@ -4384,49 +5336,72 @@ struct SessionParticleFrameOwners<'a> {
     arena: &'a mut ModelArena,
     driver: &'a mut DriverSceneOwner,
     resources: &'a SceneResources,
-    scene: Result<SceneKey, String>,
+    scene: Result<SceneKey, MissionSessionError>,
     caches: &'a mut MissionCaches,
     cache_memory: &'a mut CpuMissionCacheMemory,
 }
 
 impl GameInitCarTablesHost for SessionCarTablesHost<'_> {
-    type Error = String;
+    type Error = MissionSessionError;
 
-    fn clear_active_new_mission(&mut self) -> Result<(), String> {
+    fn clear_active_new_mission(&mut self) -> Result<(), MissionSessionError> {
         *self.active_new_mission = false;
         Ok(())
     }
 
-    fn intern_load(&mut self) -> Result<bool, String> {
+    fn intern_load(&mut self) -> Result<bool, MissionSessionError> {
         Ok(self.game.intern_load())
     }
 
-    fn load_tyres(&mut self) -> Result<bool, String> {
+    fn load_tyres(&mut self) -> Result<bool, MissionSessionError> {
         self.car_world
             .as_deref_mut()
-            .ok_or("mission actor world unavailable")?
+            .ok_or_else(|| MissionSessionError::GameInit {
+                stage: "load_tyres",
+                detail: "mission actor world unavailable".into(),
+            })?
             .load_car_tyres_for_init(self.installation)
+            .map_err(|detail| MissionSessionError::GameInit {
+                stage: "load_tyres",
+                detail,
+            })
     }
 
-    fn load_materials(&mut self) -> Result<bool, String> {
+    fn load_materials(&mut self) -> Result<bool, MissionSessionError> {
         let definitions = self
             .definitions
-            .ok_or("startup material definitions unavailable")?;
+            .ok_or_else(|| MissionSessionError::GameInit {
+                stage: "load_materials",
+                detail: "startup material definitions unavailable".into(),
+            })?;
         self.car_world
             .as_deref_mut()
-            .ok_or("mission actor world unavailable")?
-            .load_car_materials_for_init(definitions)?;
+            .ok_or_else(|| MissionSessionError::GameInit {
+                stage: "load_materials",
+                detail: "mission actor world unavailable".into(),
+            })?
+            .load_car_materials_for_init(definitions)
+            .map_err(|detail| MissionSessionError::GameInit {
+                stage: "load_materials",
+                detail,
+            })?;
         Ok(true)
     }
 
-    fn load_particles(&mut self) -> Result<bool, String> {
+    fn load_particles(&mut self) -> Result<bool, MissionSessionError> {
         let definitions = self
             .definitions
-            .ok_or("startup particle definitions unavailable")?;
+            .ok_or_else(|| MissionSessionError::GameInit {
+                stage: "load_particles",
+                detail: "startup particle definitions unavailable".into(),
+            })?;
         let world = self
             .car_world
             .as_deref_mut()
-            .ok_or("mission actor world unavailable")?;
+            .ok_or_else(|| MissionSessionError::GameInit {
+                stage: "load_particles",
+                detail: "mission actor world unavailable".into(),
+            })?;
         let frames = &mut self.particle_frames;
         let scene = frames.scene.clone()?;
         let installation = self.installation;
@@ -4437,16 +5412,21 @@ impl GameInitCarTablesHost for SessionCarTablesHost<'_> {
                 .open_static_model(arena, installation, target, name, cache_memory)
                 .map_err(|error| format!("{error:?}"))
         };
-        world.load_car_particles_for_init(
-            definitions,
-            &mut crate::car_particles::CarParticleOwners {
-                arena: frames.arena,
-                driver: frames.driver,
-                resources: frames.resources,
-                scene,
-                open_model: &mut open_model,
-            },
-        )
+        world
+            .load_car_particles_for_init(
+                definitions,
+                &mut crate::car_particles::CarParticleOwners {
+                    arena: frames.arena,
+                    driver: frames.driver,
+                    resources: frames.resources,
+                    scene,
+                    open_model: &mut open_model,
+                },
+            )
+            .map_err(|detail| MissionSessionError::GameInit {
+                stage: "load_particles",
+                detail,
+            })
     }
 }
 

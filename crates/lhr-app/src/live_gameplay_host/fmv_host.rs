@@ -16,6 +16,10 @@ use winit::{keyboard::KeyCode, window::Window};
 /// Canonical 16:9 letterboxed presentation canvas for in-window FMV playback.
 pub(crate) const FMV_CANVAS_SIZE: [u32; 2] = [1280, 720];
 
+/// Short Czech HUD status toast shown once when a retail `.bik`/`.avi` FMV is
+/// skipped because optional `ffmpeg`/`ffprobe` is not installed on `PATH`.
+pub(crate) const FMV_MISSING_FFMPEG_TOAST: &str = "FMV přeskočeno — chybí volitelný ffmpeg";
+
 /// Returns candidate video stems (resolved via `.avi -> .bik -> .mp4`) for FMV
 /// mission scenes such as `"fmv konec"` and `"fmv intermezzo05"`.
 pub(crate) fn fmv_video_candidates_for_mission(mission: &str) -> Vec<String> {
@@ -248,11 +252,33 @@ pub(crate) struct QueuedFmvEntry {
     pub(crate) aspect_hint: Option<(f32, f32)>,
 }
 
+/// Typed outcome of attempting to open one queued FMV entry.
+#[derive(Debug)]
+pub(crate) enum FmvOpenOutcome<P> {
+    /// Video opened and is ready for frame-timed playback.
+    Opened(P),
+    /// Video uses a codec requiring optional `ffmpeg`/`ffprobe` on `PATH`.
+    MissingExternalTool { hint: String },
+    /// Video file was absent or skipped due to a non-fatal error.
+    Skipped,
+}
+
+impl<P> From<Option<P>> for FmvOpenOutcome<P> {
+    fn from(value: Option<P>) -> Self {
+        match value {
+            Some(player) => Self::Opened(player),
+            None => Self::Skipped,
+        }
+    }
+}
+
 /// Skippable in-window FMV queue and lifecycle state machine shared by
 /// [`LiveGameplaySessionController`] and `MainShellApp`.
 pub(crate) struct InWindowFmvStateMachine<P> {
     active: Option<(String, P)>,
     queue: std::collections::VecDeque<QueuedFmvEntry>,
+    logged_missing_ffmpeg_hint: bool,
+    pending_status_toast: Option<String>,
 }
 
 impl<P> Default for InWindowFmvStateMachine<P> {
@@ -266,6 +292,8 @@ impl<P> InWindowFmvStateMachine<P> {
         Self {
             active: None,
             queue: std::collections::VecDeque::new(),
+            logged_missing_ffmpeg_hint: false,
+            pending_status_toast: None,
         }
     }
 
@@ -288,6 +316,29 @@ impl<P> InWindowFmvStateMachine<P> {
         self.active.as_mut().map(|(_, player)| player)
     }
 
+    /// Logs the actionable missing-`ffmpeg` diagnostic at most once per session
+    /// and stages a short Czech HUD status toast without spamming stderr.
+    pub(crate) fn record_missing_ffmpeg_hint(&mut self, video_name: &str, hint: &str) -> bool {
+        if self.logged_missing_ffmpeg_hint {
+            return false;
+        }
+        self.logged_missing_ffmpeg_hint = true;
+        eprintln!("FMV '{video_name}' přeskočeno: {hint}");
+        self.pending_status_toast = Some(FMV_MISSING_FFMPEG_TOAST.to_string());
+        true
+    }
+
+    /// Consumes any staged short Czech HUD status toast emitted when an FMV was
+    /// skipped due to missing optional `ffmpeg`.
+    pub(crate) fn take_status_toast(&mut self) -> Option<String> {
+        self.pending_status_toast.take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn logged_missing_ffmpeg_hint(&self) -> bool {
+        self.logged_missing_ffmpeg_hint
+    }
+
     pub(crate) fn enqueue(&mut self, name: impl Into<String>, aspect_hint: Option<(f32, f32)>) {
         let name = name.into();
         if !name.trim().is_empty() {
@@ -296,18 +347,25 @@ impl<P> InWindowFmvStateMachine<P> {
     }
 
     /// Pops entries from the queue until one opens cleanly, gracefully skipping
-    /// any missing video files or unavailable decoders.
-    pub(crate) fn start_next_available(
+    /// any missing video files or unavailable decoders and logging missing
+    /// optional `ffmpeg` diagnostics at most once per session.
+    pub(crate) fn start_next_available<R: Into<FmvOpenOutcome<P>>>(
         &mut self,
-        mut open: impl FnMut(&QueuedFmvEntry) -> Option<P>,
+        mut open: impl FnMut(&QueuedFmvEntry) -> R,
     ) -> bool {
         if self.active.is_some() {
             return true;
         }
         while let Some(entry) = self.queue.pop_front() {
-            if let Some(player) = open(&entry) {
-                self.active = Some((entry.name, player));
-                return true;
+            match open(&entry).into() {
+                FmvOpenOutcome::Opened(player) => {
+                    self.active = Some((entry.name, player));
+                    return true;
+                }
+                FmvOpenOutcome::MissingExternalTool { hint } => {
+                    let _ = self.record_missing_ffmpeg_hint(&entry.name, &hint);
+                }
+                FmvOpenOutcome::Skipped => {}
             }
         }
         false
@@ -334,10 +392,10 @@ impl<P> InWindowFmvStateMachine<P> {
 
     /// Finishes the current video cleanly at natural end-of-stream and starts
     /// the next queued video if any exists.
-    pub(crate) fn finish_current_and_advance(
+    pub(crate) fn finish_current_and_advance<R: Into<FmvOpenOutcome<P>>>(
         &mut self,
         on_finish: impl FnOnce(&mut P),
-        open: impl FnMut(&QueuedFmvEntry) -> Option<P>,
+        open: impl FnMut(&QueuedFmvEntry) -> R,
     ) -> bool {
         if let Some((_, mut player)) = self.active.take() {
             on_finish(&mut player);
@@ -407,28 +465,35 @@ pub(crate) struct InWindowFmvPlayer {
 
 impl InWindowFmvPlayer {
     /// Resolves `entry.name` under `root` and opens a streaming/buffered
-    /// [`lhr_engine::video_player::InteractiveVideoPlayback`]. Returns `None`
-    /// gracefully if the video file is absent or cannot be decoded (e.g. when
-    /// `ffmpeg` is not installed).
-    pub(crate) fn try_open(
+    /// [`lhr_engine::video_player::InteractiveVideoPlayback`]. Reports missing
+    /// optional `ffmpeg`/`ffprobe` via [`FmvOpenOutcome::MissingExternalTool`]
+    /// so the state machine logs the actionable diagnostic at most once per
+    /// session instead of spamming stderr.
+    pub(crate) fn try_open_typed(
         root: &Path,
         entry: &QueuedFmvEntry,
         gpu: lhr_render::RenderDevice,
         format: wgpu::TextureFormat,
         linear: bool,
-    ) -> Option<Self> {
-        let resolved = lhr_engine::video_player::resolve_video_path(root, &entry.name)?;
-        let mut playback = match lhr_engine::video_player::InteractiveVideoPlayback::open(&resolved)
-        {
-            Ok(playback) => playback,
-            Err(error) => {
-                eprintln!(
-                    "In-window FMV '{}' skipped ({error}); resuming scene",
-                    entry.name
-                );
-                return None;
-            }
+    ) -> FmvOpenOutcome<Self> {
+        let Some(resolved) = lhr_engine::video_player::resolve_video_path(root, &entry.name) else {
+            return FmvOpenOutcome::Skipped;
         };
+        let mut playback =
+            match lhr_engine::video_player::InteractiveVideoPlayback::open_typed(&resolved) {
+                Ok(playback) => playback,
+                Err(error) => {
+                    let tls_hint = lhr_engine::video_player::take_last_missing_external_tool_hint();
+                    if let Some(hint) = error.missing_external_tool_hint().or(tls_hint) {
+                        return FmvOpenOutcome::MissingExternalTool { hint };
+                    }
+                    eprintln!(
+                        "In-window FMV '{}' skipped ({error}); resuming scene",
+                        entry.name
+                    );
+                    return FmvOpenOutcome::Skipped;
+                }
+            };
         let src_w = playback.width();
         let src_h = playback.height();
         let (sx, sy) = entry.aspect_hint.unwrap_or((src_w as f32, src_h as f32));
@@ -436,7 +501,7 @@ impl InWindowFmvPlayer {
         let rect = lhr_engine::video_player::compute_play_logo_rect(dst_w, dst_h, sx, sy);
         let Some(first_frame) = playback.current_frame() else {
             playback.skip();
-            return None;
+            return FmvOpenOutcome::Skipped;
         };
         let mut canvas_rgba = Vec::new();
         clear_fmv_canvas_opaque_black(&mut canvas_rgba, dst_w, dst_h);
@@ -465,7 +530,7 @@ impl InWindowFmvPlayer {
                     entry.name
                 );
                 playback.skip();
-                return None;
+                return FmvOpenOutcome::Skipped;
             }
         };
         println!(
@@ -476,7 +541,7 @@ impl InWindowFmvPlayer {
             playback.fps(),
             playback.is_streaming()
         );
-        Some(Self {
+        FmvOpenOutcome::Opened(Self {
             playback,
             rect,
             renderer,

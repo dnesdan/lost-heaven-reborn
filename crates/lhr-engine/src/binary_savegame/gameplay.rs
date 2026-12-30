@@ -3,9 +3,12 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    atomic_write_file, binary_slot_path, decode_binary_savegame_bytes, path_absent,
-    profile::selected_profile, read_save_file, save_binary_slot, BinarySaveSnapshot,
+    atomic_write_file, binary_slot_path_typed, decode_binary_savegame_bytes_typed, path_absent,
+    profile::selected_profile, read_save_file, save_binary_slot_typed, BinarySaveSnapshot,
+    SaveGameError,
 };
+#[cfg(test)]
+use super::{binary_slot_path, save_binary_slot};
 use crate::campaign_missions::{script_owns_chapter, AutodromRaceState};
 use crate::load_save_ui::ProfileFileHead;
 pub use crate::save_profile::is_non_playable_scene;
@@ -38,16 +41,20 @@ impl BinarySaveSnapshot {
             || self.extensions.world_state.is_some()
     }
 
-    pub fn validate_gameplay_restore(&self) -> Result<(), String> {
+    /// Typed variant of [`Self::validate_gameplay_restore`] returning structured [`SaveGameError`]
+    /// diagnostics.
+    pub fn validate_gameplay_restore_typed(&self) -> Result<(), SaveGameError> {
         let name = self.mission_name.trim();
         if is_non_playable_scene(name) {
-            return Err(format!("cannot restore non-playable scene '{name}'"));
+            return Err(SaveGameError::Validation(format!(
+                "cannot restore non-playable scene '{name}'"
+            )));
         }
         let circuit = AutodromRaceState::is_circuit_mission(name);
         if script_owns_chapter(name) && !circuit && !self.has_vm_or_world_state() {
-            return Err(format!(
+            return Err(SaveGameError::Validation(format!(
                 "cannot restore '{name}' without its mission scripts or VM/world save state"
-            ));
+            )));
         }
         // A direct circuit (including pre-RAC1 saves) has no waiting script.
         // RAC2 can reconstruct START only while the driver is still racing.
@@ -58,7 +65,9 @@ impl BinarySaveSnapshot {
                     || self.player.health <= 0
                     || race.run.laps_done >= settings.laps
                 {
-                    return Err("cannot resume a suspended mission race from this save".into());
+                    return Err(SaveGameError::Validation(
+                        "cannot resume a suspended mission race from this save".into(),
+                    ));
                 }
                 race.validate_round(false, self.championship_round)?;
             }
@@ -66,14 +75,17 @@ impl BinarySaveSnapshot {
         Ok(())
     }
 
-    /// Validate that this snapshot is restorable and determine whether it can
-    /// be restored in-place onto `active_mission` or requires reloading into
-    /// `target_mission`.
-    pub fn check_restore_mission(
+    pub fn validate_gameplay_restore(&self) -> Result<(), String> {
+        self.validate_gameplay_restore_typed().map_err(String::from)
+    }
+
+    /// Typed variant of [`Self::check_restore_mission`] returning structured [`SaveGameError`]
+    /// diagnostics.
+    pub fn check_restore_mission_typed(
         &self,
         active_mission: &str,
-    ) -> Result<RestoreMissionCheck, String> {
-        self.validate_gameplay_restore()?;
+    ) -> Result<RestoreMissionCheck, SaveGameError> {
+        self.validate_gameplay_restore_typed()?;
         let saved = self.mission_name.trim();
         let active = active_mission.trim();
         if !active.is_empty() && active.eq_ignore_ascii_case(saved) {
@@ -83,6 +95,17 @@ impl BinarySaveSnapshot {
                 target_mission: saved.to_string(),
             })
         }
+    }
+
+    /// Validate that this snapshot is restorable and determine whether it can
+    /// be restored in-place onto `active_mission` or requires reloading into
+    /// `target_mission`.
+    pub fn check_restore_mission(
+        &self,
+        active_mission: &str,
+    ) -> Result<RestoreMissionCheck, String> {
+        self.check_restore_mission_typed(active_mission)
+            .map_err(String::from)
     }
 }
 
@@ -106,26 +129,32 @@ fn mirror_header(owner: &ProfileFileHead) -> String {
     header
 }
 
-/// Slot 1 in the menu corresponds to native slot 000. Only a missing
-/// primary permits a mirror. A broken or inaccessible save stays an error.
-pub fn load_slot_one(dir: &Path, number: u32, name: &str) -> Result<Option<GameplaySave>, String> {
+/// Typed variant of [`load_slot_one`] returning structured [`SaveGameError`] diagnostics.
+pub fn load_slot_one_typed(
+    dir: &Path,
+    number: u32,
+    name: &str,
+) -> Result<Option<GameplaySave>, SaveGameError> {
     let owner = selected_profile(dir, number, name)?;
-    let slot = binary_slot_path(dir, number, 0)?;
+    let slot = binary_slot_path_typed(dir, number, 0)?;
     if let Some(bytes) = read_save_file(&slot)? {
-        owner.ok_or_else(|| format!("missing profile for '{}'", slot.display()))?;
-        let snapshot = decode_binary_savegame_bytes(&bytes)?;
-        snapshot.validate_gameplay_restore()?;
+        owner.ok_or_else(|| {
+            SaveGameError::Validation(format!("missing profile for '{}'", slot.display()))
+        })?;
+        let snapshot = decode_binary_savegame_bytes_typed(&bytes)?;
+        snapshot.validate_gameplay_restore_typed()?;
         return Ok(Some(GameplaySave::Binary(Box::new(snapshot))));
     }
     let profile = if let Some(owner) = owner {
         let Some(bytes) = read_save_file(&slot.with_added_extension("lhrsave"))? else {
             return Ok(None);
         };
-        let text = std::str::from_utf8(&bytes).map_err(|_| "invalid text save encoding")?;
-        let body = text
-            .strip_prefix(&mirror_header(&owner))
-            .ok_or("text save does not belong to the selected profile")?;
-        save_profile::parse_profile(body)?
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| SaveGameError::InvalidUtf8("invalid text save encoding".into()))?;
+        let body = text.strip_prefix(&mirror_header(&owner)).ok_or_else(|| {
+            SaveGameError::Validation("text save does not belong to the selected profile".into())
+        })?;
+        save_profile::parse_profile_typed(body)?
     } else {
         // Pre-profile installations had only a single anonymous slot. Once
         // any native profile or explicit selection exists, even a fresh
@@ -137,37 +166,48 @@ pub fn load_slot_one(dir: &Path, number: u32, name: &str) -> Result<Option<Gamep
         {
             return Ok(None);
         }
-        let Some(profile) = save_profile::load_slot(dir, 1)? else {
+        let Some(profile) = save_profile::load_slot_typed(dir, 1)? else {
             return Ok(None);
         };
         profile
     };
     if profile.slot != 1 {
-        return Err("text save has the wrong slot number".into());
+        return Err(SaveGameError::InvalidSlotNumber {
+            slot: u32::from(profile.slot),
+            detail: "text save has the wrong slot number".into(),
+        });
     }
-    profile.validate_gameplay_restore()?;
+    profile.validate_gameplay_restore_typed()?;
     Ok(Some(GameplaySave::Text(profile)))
 }
 
-/// A failed primary must leave the previous mirror alone. A failed mirror
-/// does not invalidate a successfully committed binary save.
-pub fn save_slot_one(
+/// Slot 1 in the menu corresponds to native slot 000. Only a missing
+/// primary permits a mirror. A broken or inaccessible save stays an error.
+pub fn load_slot_one(dir: &Path, number: u32, name: &str) -> Result<Option<GameplaySave>, String> {
+    load_slot_one_typed(dir, number, name).map_err(String::from)
+}
+
+/// Typed variant of [`save_slot_one`] returning structured [`SaveGameError`] diagnostics.
+pub fn save_slot_one_typed(
     dir: &Path,
     number: u32,
     name: &str,
     snapshot: &BinarySaveSnapshot,
     profile: &GameSaveProfile,
-) -> Result<(), String> {
-    snapshot.validate_gameplay_restore()?;
+) -> Result<(), SaveGameError> {
+    snapshot.validate_gameplay_restore_typed()?;
     if profile.slot != 1 || profile.mission_name != snapshot.mission_name {
-        return Err("text save does not match the binary slot".into());
+        return Err(SaveGameError::Validation(
+            "text save does not match the binary slot".into(),
+        ));
     }
     let owner = selected_profile(dir, number, name)?;
-    let slot = save_binary_slot(dir, number, name, 0, snapshot)?;
-    let update_mirror = || -> Result<(), String> {
+    let slot = save_binary_slot_typed(dir, number, name, 0, snapshot)?;
+    let update_mirror = || -> Result<(), SaveGameError> {
         let owner = match owner {
             Some(owner) => owner,
-            None => selected_profile(dir, number, name)?.ok_or("missing saved profile")?,
+            None => selected_profile(dir, number, name)?
+                .ok_or_else(|| SaveGameError::Validation("missing saved profile".into()))?,
         };
         let mut text = mirror_header(&owner);
         text.push_str(&save_profile::serialize_profile(profile));
@@ -180,4 +220,16 @@ pub fn save_slot_one(
         );
     }
     Ok(())
+}
+
+/// A failed primary must leave the previous mirror alone. A failed mirror
+/// does not invalidate a successfully committed binary save.
+pub fn save_slot_one(
+    dir: &Path,
+    number: u32,
+    name: &str,
+    snapshot: &BinarySaveSnapshot,
+    profile: &GameSaveProfile,
+) -> Result<(), String> {
+    save_slot_one_typed(dir, number, name, snapshot, profile).map_err(String::from)
 }

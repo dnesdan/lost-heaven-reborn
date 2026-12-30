@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 mod bitmap_font;
+pub mod gpu_hud_atlas;
 mod gpu_overlay;
 mod objectives;
 mod race;
@@ -30,10 +31,12 @@ mod widgets_world_fx;
 mod tests;
 
 pub use bitmap_font::fold_hud_char;
+pub use gpu_hud_atlas::GpuHudAtlasCache;
 pub use gpu_overlay::{
-    build_hud_overlay_mesh, build_hud_overlay_texture, build_hud_overlay_texture_with_assets,
-    build_hud_overlay_texture_with_assets_into, build_hud_overlay_vertices,
-    hud_quad_to_render_mesh, push_hud_overlay_to_batch, HudQuad,
+    build_gpu_hud_sprite_batch, build_hud_overlay_mesh, build_hud_overlay_texture,
+    build_hud_overlay_texture_with_assets, build_hud_overlay_texture_with_assets_into,
+    build_hud_overlay_vertices, hud_quad_to_render_mesh, hud_uses_cpu_fallback,
+    push_hud_overlay_to_batch, HudQuad,
 };
 pub use software_widgets::{
     composite_hud_on_png, composite_hud_on_png_with_assets, composite_hud_rgba8,

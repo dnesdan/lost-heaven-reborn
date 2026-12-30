@@ -22,11 +22,92 @@ pub use crate::save_profile::{
 pub use gameplay::RestoreMissionCheck;
 pub(crate) use race::SavedRace;
 
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Structured error type for binary and text Mafia savegame codecs, validation, and slot I/O.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveGameError {
+    /// Profile index outside `0..MAX_PROFILES`.
+    InvalidProfileNumber {
+        profile_num: u32,
+        max_profiles: usize,
+    },
+    /// Save slot index outside the permitted slot range.
+    InvalidSlotNumber { slot: u32, detail: String },
+    /// Semantic or schema validation failure (bounds, non-finite floats, duplicate entries, etc.).
+    Validation(String),
+    /// GStream stream-cipher framing, payload size limit, or 4-byte alignment failure.
+    StreamCipher(String),
+    /// Unexpected end of buffer or truncated header/record.
+    Truncated(String),
+    /// Mismatched binary magic bytes or unrecognized text save header.
+    InvalidMagic(String),
+    /// Unsupported binary savegame, profile, LHRG, actor blob, or text save format version.
+    UnsupportedVersion(String),
+    /// Invalid UTF-8 bytes in a UTF-8 string field or text mirror.
+    InvalidUtf8(String),
+    /// Unexpected extra trailing bytes after the end of a parsed payload or extension section.
+    TrailingData(String),
+    /// Filesystem I/O failure while reading, writing, inspecting, or deleting save files.
+    Io { context: String, detail: String },
+}
+
+impl SaveGameError {
+    pub(crate) fn with_prefix(self, prefix: &str) -> Self {
+        match self {
+            Self::Validation(msg) => Self::Validation(format!("{prefix}: {msg}")),
+            Self::StreamCipher(msg) => Self::StreamCipher(format!("{prefix}: {msg}")),
+            Self::Truncated(msg) => Self::Truncated(format!("{prefix}: {msg}")),
+            Self::InvalidMagic(msg) => Self::InvalidMagic(format!("{prefix}: {msg}")),
+            Self::UnsupportedVersion(msg) => Self::UnsupportedVersion(format!("{prefix}: {msg}")),
+            Self::InvalidUtf8(msg) => Self::InvalidUtf8(format!("{prefix}: {msg}")),
+            Self::TrailingData(msg) => Self::TrailingData(format!("{prefix}: {msg}")),
+            other => other,
+        }
+    }
+}
+
+impl fmt::Display for SaveGameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidProfileNumber {
+                profile_num,
+                max_profiles,
+            } => write!(
+                f,
+                "profile number {profile_num} out of bounds (expected 0..{max_profiles})"
+            ),
+            Self::InvalidSlotNumber { detail, .. } => f.write_str(detail),
+            Self::Validation(msg)
+            | Self::StreamCipher(msg)
+            | Self::Truncated(msg)
+            | Self::InvalidMagic(msg)
+            | Self::UnsupportedVersion(msg)
+            | Self::InvalidUtf8(msg)
+            | Self::TrailingData(msg) => f.write_str(msg),
+            Self::Io { context, detail } => {
+                if detail.is_empty() {
+                    f.write_str(context)
+                } else {
+                    write!(f, "{context}: {detail}")
+                }
+            }
+        }
+    }
+}
+
+impl std::error::Error for SaveGameError {}
+
+impl From<SaveGameError> for String {
+    fn from(err: SaveGameError) -> Self {
+        err.to_string()
+    }
+}
 
 use crate::load_save_ui::{
     GStream, SaveGameActorHead, SaveGameFileHead, SaveGameGameHead, SaveGameInfo, ACTOR_CAR,
@@ -340,87 +421,113 @@ pub struct BinarySaveSnapshot {
     pub extensions: BinarySaveExtensions,
 }
 
-/// Validate profile number (`0..MAX_PROFILES`) and return `savegame/mafiaNNN.sav`.
-pub fn binary_profile_path(save_dir: &Path, profile_num: u32) -> Result<PathBuf, String> {
+/// Typed variant of [`binary_profile_path`] validating profile number (`0..MAX_PROFILES`) and
+/// returning `savegame/mafiaNNN.sav`.
+pub fn binary_profile_path_typed(
+    save_dir: &Path,
+    profile_num: u32,
+) -> Result<PathBuf, SaveGameError> {
     if (profile_num as usize) >= MAX_PROFILES {
-        return Err(format!(
-            "profile number {profile_num} out of bounds (expected 0..{MAX_PROFILES})"
-        ));
+        return Err(SaveGameError::InvalidProfileNumber {
+            profile_num,
+            max_profiles: MAX_PROFILES,
+        });
     }
     Ok(save_dir
         .join("savegame")
         .join(format!("mafia{profile_num:03}.sav")))
 }
 
-/// Validate profile (`0..MAX_PROFILES`) and slot (`0..PROFILE_SAVE_FILES`) and return
-/// `savegame/mafiaNNN.SSS`.
-pub fn binary_slot_path(save_dir: &Path, profile_num: u32, slot: u32) -> Result<PathBuf, String> {
+/// Validate profile number (`0..MAX_PROFILES`) and return `savegame/mafiaNNN.sav`.
+pub fn binary_profile_path(save_dir: &Path, profile_num: u32) -> Result<PathBuf, String> {
+    binary_profile_path_typed(save_dir, profile_num).map_err(String::from)
+}
+
+/// Typed variant of [`binary_slot_path`] validating profile (`0..MAX_PROFILES`) and slot
+/// (`0..PROFILE_SAVE_FILES`) and returning `savegame/mafiaNNN.SSS`.
+pub fn binary_slot_path_typed(
+    save_dir: &Path,
+    profile_num: u32,
+    slot: u32,
+) -> Result<PathBuf, SaveGameError> {
     if (profile_num as usize) >= MAX_PROFILES {
-        return Err(format!(
-            "profile number {profile_num} out of bounds (expected 0..{MAX_PROFILES})"
-        ));
+        return Err(SaveGameError::InvalidProfileNumber {
+            profile_num,
+            max_profiles: MAX_PROFILES,
+        });
     }
     if (slot as usize) >= PROFILE_SAVE_FILES {
-        return Err(format!(
-            "save slot {slot} out of bounds (expected 0..{PROFILE_SAVE_FILES})"
-        ));
+        return Err(SaveGameError::InvalidSlotNumber {
+            slot,
+            detail: format!("save slot {slot} out of bounds (expected 0..{PROFILE_SAVE_FILES})"),
+        });
     }
     Ok(save_dir
         .join("savegame")
         .join(format!("mafia{profile_num:03}.{slot:03}")))
 }
 
-fn check_finite(val: f32, field: &str) -> Result<f32, String> {
+/// Validate profile (`0..MAX_PROFILES`) and slot (`0..PROFILE_SAVE_FILES`) and return
+/// `savegame/mafiaNNN.SSS`.
+pub fn binary_slot_path(save_dir: &Path, profile_num: u32, slot: u32) -> Result<PathBuf, String> {
+    binary_slot_path_typed(save_dir, profile_num, slot).map_err(String::from)
+}
+
+fn check_finite(val: f32, field: &str) -> Result<f32, SaveGameError> {
     if val.is_finite() {
         Ok(val)
     } else {
-        Err(format!("non-finite float in '{field}'"))
+        Err(SaveGameError::Validation(format!(
+            "non-finite float in '{field}'"
+        )))
     }
 }
 
-fn check_finite_vec2(v: [f32; 2], field: &str) -> Result<(), String> {
+fn check_finite_vec2(v: [f32; 2], field: &str) -> Result<(), SaveGameError> {
     check_finite(v[0], field)?;
     check_finite(v[1], field)?;
     Ok(())
 }
 
-fn check_finite_vec3(v: [f32; 3], field: &str) -> Result<(), String> {
+fn check_finite_vec3(v: [f32; 3], field: &str) -> Result<(), SaveGameError> {
     check_finite(v[0], field)?;
     check_finite(v[1], field)?;
     check_finite(v[2], field)?;
     Ok(())
 }
 
-fn validate_snapshot(snapshot: &BinarySaveSnapshot) -> Result<(), String> {
+fn validate_snapshot(snapshot: &BinarySaveSnapshot) -> Result<(), SaveGameError> {
     let trimmed = snapshot.mission_name.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_MISSION_NAME_BYTES {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "invalid mission_name length ({}): expected 1..={MAX_MISSION_NAME_BYTES}",
             trimmed.len()
-        ));
+        )));
     }
     if snapshot.police_tier > 3 {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "invalid police_tier {} (expected 0..=3)",
             snapshot.police_tier
-        ));
+        )));
     }
     check_finite(snapshot.police_progress, "police_progress")?;
     if !(0.0..=1.0).contains(&snapshot.police_progress) {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "police_progress {} out of range 0.0..=1.0",
             snapshot.police_progress
-        ));
+        )));
     }
     if snapshot.completed_missions.len() > MAX_COMPLETED_MISSIONS {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "completed_missions count {} exceeds {MAX_COMPLETED_MISSIONS}",
             snapshot.completed_missions.len()
-        ));
+        )));
     }
     for mission in &snapshot.completed_missions {
         if mission.len() > MAX_MISSION_NAME_BYTES {
-            return Err("completed mission entry exceeds maximum length".into());
+            return Err(SaveGameError::Validation(
+                "completed mission entry exceeds maximum length".into(),
+            ));
         }
     }
 
@@ -428,10 +535,10 @@ fn validate_snapshot(snapshot: &BinarySaveSnapshot) -> Result<(), String> {
     check_finite_vec3(snapshot.player.pos, "player.pos")?;
     check_finite(snapshot.player.yaw, "player.yaw")?;
     if snapshot.player.active_slot as usize >= BINARY_WEAPON_SLOTS {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "player.active_slot {} out of bounds (expected 0..{BINARY_WEAPON_SLOTS})",
             snapshot.player.active_slot
-        ));
+        )));
     }
 
     // Car validation
@@ -445,28 +552,32 @@ fn validate_snapshot(snapshot: &BinarySaveSnapshot) -> Result<(), String> {
 
     validate_vehicle_damage(&snapshot.extensions.vehicles)?;
     if snapshot.extensions.garage_cars.len() > MAX_GARAGE_CARS {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "garage_cars count {} exceeds {MAX_GARAGE_CARS}",
             snapshot.extensions.garage_cars.len()
-        ));
+        )));
     }
     let mut seen_cars =
         std::collections::HashSet::with_capacity(snapshot.extensions.garage_cars.len());
     for car_id in &snapshot.extensions.garage_cars {
         let trimmed = car_id.trim();
         if trimmed.is_empty() || car_id.len() > MAX_MISSION_NAME_BYTES {
-            return Err("invalid garage_cars entry length".into());
+            return Err(SaveGameError::Validation(
+                "invalid garage_cars entry length".into(),
+            ));
         }
         if !seen_cars.insert(trimmed.to_ascii_lowercase()) {
-            return Err(format!("duplicate garage_cars entry '{trimmed}'"));
+            return Err(SaveGameError::Validation(format!(
+                "duplicate garage_cars entry '{trimmed}'"
+            )));
         }
     }
     validate_slot_weapon_ids(snapshot.extensions.slot_weapon_ids)?;
     if snapshot.extensions.parnik_phase > 3 {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "invalid parnik_phase {} (expected 0..=3)",
             snapshot.extensions.parnik_phase
-        ));
+        )));
     }
     validate_vm_programs(&snapshot.extensions.vm_programs)?;
     validate_vm_programs_full(&snapshot.extensions.vm_programs_full)?;
@@ -479,10 +590,10 @@ fn validate_snapshot(snapshot: &BinarySaveSnapshot) -> Result<(), String> {
 
     // Enemies validation
     if snapshot.enemies.len() > MAX_BINARY_ENEMIES {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "enemies count {} exceeds {MAX_BINARY_ENEMIES}",
             snapshot.enemies.len()
-        ));
+        )));
     }
     for enemy in &snapshot.enemies {
         check_finite_vec2(enemy.anchor_xz, "enemy.anchor_xz")?;
@@ -493,10 +604,10 @@ fn validate_snapshot(snapshot: &BinarySaveSnapshot) -> Result<(), String> {
 
     // Standalone hostiles validation
     if snapshot.standalone_hostiles.len() > MAX_BINARY_HOSTILES {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "standalone_hostiles count {} exceeds {MAX_BINARY_HOSTILES}",
             snapshot.standalone_hostiles.len()
-        ));
+        )));
     }
     for hostile in &snapshot.standalone_hostiles {
         check_finite_vec3(hostile.pos, "hostile.pos")?;
@@ -506,11 +617,13 @@ fn validate_snapshot(snapshot: &BinarySaveSnapshot) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_vehicle_damage(vehicles: &[BinaryVehicleDamage]) -> Result<(), String> {
+fn validate_vehicle_damage(vehicles: &[BinaryVehicleDamage]) -> Result<(), SaveGameError> {
     use crate::combat_gameplay::{VehicleCondition, VEHICLE_ESCAPE_MS};
 
     if vehicles.len() > MAX_BINARY_VEHICLES || vehicles.iter().filter(|v| v.tracked).count() > 1 {
-        return Err("invalid vehicle count or multiple tracked vehicles".into());
+        return Err(SaveGameError::Validation(
+            "invalid vehicle count or multiple tracked vehicles".into(),
+        ));
     }
     let mut slots = std::collections::HashSet::new();
     for v in vehicles {
@@ -524,7 +637,9 @@ fn validate_vehicle_damage(vehicles: &[BinaryVehicleDamage]) -> Result<(), Strin
                 .any(|name| name.is_empty() || name.len() > MAX_VEHICLE_NAME)
             || v.dents.len() > MAX_SAVED_DENTS
         {
-            return Err("invalid or duplicate saved vehicle record".into());
+            return Err(SaveGameError::Validation(
+                "invalid or duplicate saved vehicle record".into(),
+            ));
         }
         check_finite_vec3(v.pos, "vehicle.pos")?;
         check_finite(v.yaw, "vehicle.yaw")?;
@@ -537,7 +652,9 @@ fn validate_vehicle_damage(vehicles: &[BinaryVehicleDamage]) -> Result<(), Strin
         };
         if !valid_condition || !(0.0..=100.0).contains(&v.health) || !(0.0..=1.0).contains(&v.fuel)
         {
-            return Err("invalid saved vehicle condition".into());
+            return Err(SaveGameError::Validation(
+                "invalid saved vehicle condition".into(),
+            ));
         }
         for dent in &v.dents {
             check_finite_vec3(dent.local_point, "dent.local_point")?;
@@ -546,7 +663,7 @@ fn validate_vehicle_damage(vehicles: &[BinaryVehicleDamage]) -> Result<(), Strin
                 || dent.local_point.iter().any(|v| v.abs() > 100.0)
                 || dent.local_inward.iter().any(|v| v.abs() > 1.01)
             {
-                return Err("invalid vehicle dent".into());
+                return Err(SaveGameError::Validation("invalid vehicle dent".into()));
             }
         }
     }
@@ -611,61 +728,61 @@ impl<'a> Cursor<'a> {
         self.data.len().saturating_sub(self.offset)
     }
 
-    fn read_bytes(&mut self, len: usize, label: &str) -> Result<&'a [u8], String> {
-        let end = self
-            .offset
-            .checked_add(len)
-            .ok_or_else(|| format!("offset overflow reading '{label}'"))?;
-        let slice = self
-            .data
-            .get(self.offset..end)
-            .ok_or_else(|| format!("truncated savegame while reading '{label}'"))?;
+    fn read_bytes(&mut self, len: usize, label: &str) -> Result<&'a [u8], SaveGameError> {
+        let end = self.offset.checked_add(len).ok_or_else(|| {
+            SaveGameError::Validation(format!("offset overflow reading '{label}'"))
+        })?;
+        let slice = self.data.get(self.offset..end).ok_or_else(|| {
+            SaveGameError::Truncated(format!("truncated savegame while reading '{label}'"))
+        })?;
         self.offset = end;
         Ok(slice)
     }
 
-    fn read_u8(&mut self, label: &str) -> Result<u8, String> {
+    fn read_u8(&mut self, label: &str) -> Result<u8, SaveGameError> {
         Ok(self.read_bytes(1, label)?[0])
     }
 
-    fn read_u16(&mut self, label: &str) -> Result<u16, String> {
+    fn read_u16(&mut self, label: &str) -> Result<u16, SaveGameError> {
         let b = self.read_bytes(2, label)?;
         Ok(u16::from_le_bytes([b[0], b[1]]))
     }
 
-    fn read_bool(&mut self, label: &str) -> Result<bool, String> {
+    fn read_bool(&mut self, label: &str) -> Result<bool, SaveGameError> {
         match self.read_u8(label)? {
             0 => Ok(false),
             1 => Ok(true),
-            other => Err(format!("invalid boolean byte {other} for '{label}'")),
+            other => Err(SaveGameError::Validation(format!(
+                "invalid boolean byte {other} for '{label}'"
+            ))),
         }
     }
 
-    fn read_u32(&mut self, label: &str) -> Result<u32, String> {
+    fn read_u32(&mut self, label: &str) -> Result<u32, SaveGameError> {
         let b = self.read_bytes(4, label)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    fn read_i32(&mut self, label: &str) -> Result<i32, String> {
+    fn read_i32(&mut self, label: &str) -> Result<i32, SaveGameError> {
         Ok(self.read_u32(label)? as i32)
     }
 
-    fn read_finite_f32(&mut self, label: &str) -> Result<f32, String> {
+    fn read_finite_f32(&mut self, label: &str) -> Result<f32, SaveGameError> {
         let bits = self.read_u32(label)?;
         check_finite(f32::from_bits(bits), label)
     }
 
-    fn read_str(&mut self, max_len: usize, label: &str) -> Result<String, String> {
+    fn read_str(&mut self, max_len: usize, label: &str) -> Result<String, SaveGameError> {
         let len = self.read_u32(label)? as usize;
         if len > max_len {
-            return Err(format!(
+            return Err(SaveGameError::Validation(format!(
                 "string '{label}' length {len} exceeds maximum {max_len}"
-            ));
+            )));
         }
         let raw = self.read_bytes(len, label)?;
         std::str::from_utf8(raw)
             .map(str::to_owned)
-            .map_err(|_| format!("invalid UTF-8 in '{label}'"))
+            .map_err(|_| SaveGameError::InvalidUtf8(format!("invalid UTF-8 in '{label}'")))
     }
 }
 
@@ -686,30 +803,30 @@ fn encode_gstream(magic: u32, plaintext: &[u8]) -> Vec<u8> {
     out
 }
 
-fn decode_gstream(expected_magic: u32, raw: &[u8]) -> Result<Vec<u8>, String> {
+fn decode_gstream(expected_magic: u32, raw: &[u8]) -> Result<Vec<u8>, SaveGameError> {
     if raw.len() < STREAM_HEAD_BYTES {
-        return Err(format!(
+        return Err(SaveGameError::Truncated(format!(
             "savegame file truncated: {} bytes < {STREAM_HEAD_BYTES}-byte GStream header",
             raw.len()
-        ));
+        )));
     }
     if raw.len() > MAX_STREAM_RECORD_BYTES {
-        return Err(format!(
+        return Err(SaveGameError::StreamCipher(format!(
             "savegame file too large: {} bytes > {MAX_STREAM_RECORD_BYTES}",
             raw.len()
-        ));
+        )));
     }
     if !(raw.len() - STREAM_HEAD_BYTES).is_multiple_of(4) {
-        return Err(format!(
+        return Err(SaveGameError::StreamCipher(format!(
             "unaligned GStream payload length {} (expected multiple of 4)",
             raw.len() - STREAM_HEAD_BYTES
-        ));
+        )));
     }
     let magic = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
     if magic != expected_magic {
-        return Err(format!(
+        return Err(SaveGameError::InvalidMagic(format!(
             "wrong GStream magic 0x{magic:08x} (expected 0x{expected_magic:08x})"
-        ));
+        )));
     }
     let mut stream = GStream::new();
     stream.set_params(expected_magic, true, false);
@@ -816,33 +933,35 @@ fn encode_garage_cars(cars: &[String]) -> Vec<u8> {
     buf
 }
 
-fn validate_slot_weapon_ids(slot_weapon_ids: [u16; BINARY_WEAPON_SLOTS]) -> Result<(), String> {
+fn validate_slot_weapon_ids(
+    slot_weapon_ids: [u16; BINARY_WEAPON_SLOTS],
+) -> Result<(), SaveGameError> {
     for (slot_idx, &item_id) in slot_weapon_ids.iter().enumerate() {
         if item_id == 0 {
             continue;
         }
         let Some(spec) = crate::combat_gameplay::mafia_weapon_spec(item_id) else {
-            return Err(format!(
+            return Err(SaveGameError::Validation(format!(
                 "invalid slot_weapon_ids[{slot_idx}] item_id {item_id}"
-            ));
+            )));
         };
         if spec.slot_index != slot_idx {
-            return Err(format!(
+            return Err(SaveGameError::Validation(format!(
                 "slot_weapon_ids[{slot_idx}] item_id {item_id} belongs to slot {}",
                 spec.slot_index
-            ));
+            )));
         }
     }
     Ok(())
 }
 
-fn decode_garage_cars(bytes: &[u8]) -> Result<Vec<String>, String> {
+fn decode_garage_cars(bytes: &[u8]) -> Result<Vec<String>, SaveGameError> {
     let mut c = Cursor::new(bytes);
     let count = c.read_u32("garage_cars.count")? as usize;
     if count > MAX_GARAGE_CARS {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "garage_cars count {count} exceeds {MAX_GARAGE_CARS}"
-        ));
+        )));
     }
     let mut cars = Vec::with_capacity(count);
     let mut seen = std::collections::HashSet::with_capacity(count);
@@ -850,15 +969,19 @@ fn decode_garage_cars(bytes: &[u8]) -> Result<Vec<String>, String> {
         let entry = c.read_str(MAX_MISSION_NAME_BYTES, "garage_cars.entry")?;
         let trimmed = entry.trim();
         if trimmed.is_empty() {
-            return Err("empty garage_cars entry".into());
+            return Err(SaveGameError::Validation("empty garage_cars entry".into()));
         }
         if !seen.insert(trimmed.to_ascii_lowercase()) {
-            return Err(format!("duplicate garage_cars entry '{trimmed}'"));
+            return Err(SaveGameError::Validation(format!(
+                "duplicate garage_cars entry '{trimmed}'"
+            )));
         }
         cars.push(entry);
     }
     if c.remaining() != 0 {
-        return Err("trailing data in GAR1 section".into());
+        return Err(SaveGameError::TrailingData(
+            "trailing data in GAR1 section".into(),
+        ));
     }
     Ok(cars)
 }
@@ -875,7 +998,7 @@ fn encode_arsenal(
     buf
 }
 
-fn decode_arsenal(bytes: &[u8]) -> Result<(u32, [u16; BINARY_WEAPON_SLOTS]), String> {
+fn decode_arsenal(bytes: &[u8]) -> Result<(u32, [u16; BINARY_WEAPON_SLOTS]), SaveGameError> {
     let mut c = Cursor::new(bytes);
     let mask = c.read_u32("arsenal.unlocked_weapons_mask")?;
     let mut slot_ids = [0u16; BINARY_WEAPON_SLOTS];
@@ -883,7 +1006,9 @@ fn decode_arsenal(bytes: &[u8]) -> Result<(u32, [u16; BINARY_WEAPON_SLOTS]), Str
         *slot = c.read_u16("arsenal.slot_weapon_id")?;
     }
     if c.remaining() != 0 {
-        return Err("trailing data in ARS1 section".into());
+        return Err(SaveGameError::TrailingData(
+            "trailing data in ARS1 section".into(),
+        ));
     }
     validate_slot_weapon_ids(slot_ids)?;
     Ok((mask, slot_ids))
@@ -912,7 +1037,9 @@ fn encode_ammo_and_chapter_state(
 
 type DecodedAmmoAndChapterState = ([Option<(u16, u16)>; 15], bool, u8);
 
-fn decode_ammo_and_chapter_state(bytes: &[u8]) -> Result<DecodedAmmoAndChapterState, String> {
+fn decode_ammo_and_chapter_state(
+    bytes: &[u8],
+) -> Result<DecodedAmmoAndChapterState, SaveGameError> {
     let mut c = Cursor::new(bytes);
     let mut item_ammo = [None; 15];
     for entry in &mut item_ammo {
@@ -926,41 +1053,43 @@ fn decode_ammo_and_chapter_state(bytes: &[u8]) -> Result<DecodedAmmoAndChapterSt
     let medkit_used = c.read_bool("amo1.medkit_used")?;
     let parnik_phase = c.read_u8("amo1.parnik_phase")?;
     if parnik_phase > 3 {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "invalid parnik_phase {parnik_phase} in AMO1 (expected 0..=3)"
-        ));
+        )));
     }
     if c.remaining() != 0 {
-        return Err("trailing data in AMO1 section".into());
+        return Err(SaveGameError::TrailingData(
+            "trailing data in AMO1 section".into(),
+        ));
     }
     Ok((item_ammo, medkit_used, parnik_phase))
 }
 
-fn validate_vm_programs(vm_programs: &[BinaryVmProgramState]) -> Result<(), String> {
+fn validate_vm_programs(vm_programs: &[BinaryVmProgramState]) -> Result<(), SaveGameError> {
     if vm_programs.len() > MAX_VM_PROGRAMS {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "vm_programs count {} exceeds {MAX_VM_PROGRAMS}",
             vm_programs.len()
-        ));
+        )));
     }
     for entry in vm_programs {
         if entry.kind > 2 {
-            return Err(format!(
+            return Err(SaveGameError::Validation(format!(
                 "invalid vm_program kind {} (expected 0..=2)",
                 entry.kind
-            ));
+            )));
         }
         if entry.continuation > 1 {
-            return Err(format!(
+            return Err(SaveGameError::Validation(format!(
                 "invalid vm_program continuation {} (expected 0..=1)",
                 entry.continuation
-            ));
+            )));
         }
         if entry.floats.len() > MAX_VM_FLOATS {
-            return Err(format!(
+            return Err(SaveGameError::Validation(format!(
                 "vm_program float count {} exceeds {MAX_VM_FLOATS}",
                 entry.floats.len()
-            ));
+            )));
         }
         for &val in &entry.floats {
             check_finite(val, "vm_program.float")?;
@@ -987,21 +1116,21 @@ fn encode_vm_programs(vm_programs: &[BinaryVmProgramState]) -> Vec<u8> {
     buf
 }
 
-fn decode_vm_programs(bytes: &[u8]) -> Result<Vec<BinaryVmProgramState>, String> {
+fn decode_vm_programs(bytes: &[u8]) -> Result<Vec<BinaryVmProgramState>, SaveGameError> {
     let mut c = Cursor::new(bytes);
     let count = c.read_u32("vms1.count")? as usize;
     if count > MAX_VM_PROGRAMS {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "vm_programs count {count} exceeds {MAX_VM_PROGRAMS}"
-        ));
+        )));
     }
     let mut programs = Vec::with_capacity(count);
     for _ in 0..count {
         let kind = c.read_u8("vms1.kind")?;
         if kind > 2 {
-            return Err(format!(
+            return Err(SaveGameError::Validation(format!(
                 "invalid vm_program kind {kind} in VMS1 (expected 0..=2)"
-            ));
+            )));
         }
         let owner_id = c.read_u32("vms1.owner_id")?;
         let program_counter = c.read_u32("vms1.program_counter")?;
@@ -1009,15 +1138,15 @@ fn decode_vm_programs(bytes: &[u8]) -> Result<Vec<BinaryVmProgramState>, String>
         let command_time = c.read_u32("vms1.command_time")?;
         let continuation = c.read_u8("vms1.continuation")?;
         if continuation > 1 {
-            return Err(format!(
+            return Err(SaveGameError::Validation(format!(
                 "invalid vm_program continuation {continuation} in VMS1 (expected 0..=1)"
-            ));
+            )));
         }
         let float_count = c.read_u32("vms1.float_count")? as usize;
         if float_count > MAX_VM_FLOATS {
-            return Err(format!(
+            return Err(SaveGameError::Validation(format!(
                 "vm_program float count {float_count} exceeds {MAX_VM_FLOATS}"
-            ));
+            )));
         }
         let mut floats = Vec::with_capacity(float_count);
         for _ in 0..float_count {
@@ -1034,78 +1163,84 @@ fn decode_vm_programs(bytes: &[u8]) -> Result<Vec<BinaryVmProgramState>, String>
         });
     }
     if c.remaining() != 0 {
-        return Err("trailing data in VMS1 section".into());
+        return Err(SaveGameError::TrailingData(
+            "trailing data in VMS1 section".into(),
+        ));
     }
     Ok(programs)
 }
 
-fn validate_vm_programs_full(entries: &[BinaryVmProgramFullState]) -> Result<(), String> {
+fn validate_vm_programs_full(entries: &[BinaryVmProgramFullState]) -> Result<(), SaveGameError> {
     if entries.len() > MAX_VM_PROGRAMS {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "vm_programs_full count {} exceeds {MAX_VM_PROGRAMS}",
             entries.len()
-        ));
+        )));
     }
     for entry in entries {
         if entry.kind > 2 {
-            return Err(format!(
+            return Err(SaveGameError::Validation(format!(
                 "invalid vm_program_full kind {} (expected 0..=2)",
                 entry.kind
-            ));
+            )));
         }
         if entry.owner_name.len() > MAX_ENTITY_NAME_BYTES {
-            return Err(format!(
+            return Err(SaveGameError::Validation(format!(
                 "vm_program_full owner_name length {} exceeds {MAX_ENTITY_NAME_BYTES}",
                 entry.owner_name.len()
-            ));
+            )));
         }
         if entry.block_mode > 2 {
-            return Err(format!(
+            return Err(SaveGameError::Validation(format!(
                 "invalid vm_program_full block_mode {} (expected 0..=2)",
                 entry.block_mode
-            ));
+            )));
         }
         if entry.ai_priority > 100 {
-            return Err(format!(
+            return Err(SaveGameError::Validation(format!(
                 "invalid vm_program_full ai_priority {} (expected 0..=100)",
                 entry.ai_priority
-            ));
+            )));
         }
         if entry.gosub_stack.len() > MAX_GOSUB_DEPTH {
-            return Err(format!(
+            return Err(SaveGameError::Validation(format!(
                 "vm_program_full gosub_stack depth {} exceeds {MAX_GOSUB_DEPTH}",
                 entry.gosub_stack.len()
-            ));
+            )));
         }
         if entry.floats.len() > MAX_VM_FLOATS {
-            return Err(format!(
+            return Err(SaveGameError::Validation(format!(
                 "vm_program_full float count {} exceeds {MAX_VM_FLOATS}",
                 entry.floats.len()
-            ));
+            )));
         }
         for &val in &entry.floats {
             check_finite(val, "vms2.float")?;
         }
         if entry.actor_reg_names.len() > MAX_VM_REG_REFS {
-            return Err(format!(
+            return Err(SaveGameError::Validation(format!(
                 "vm_program_full actor_reg_names count {} exceeds {MAX_VM_REG_REFS}",
                 entry.actor_reg_names.len()
-            ));
+            )));
         }
         for name in entry.actor_reg_names.iter().flatten() {
             if name.len() > MAX_ENTITY_NAME_BYTES {
-                return Err("vm_program_full actor_reg_name exceeds maximum length".into());
+                return Err(SaveGameError::Validation(
+                    "vm_program_full actor_reg_name exceeds maximum length".into(),
+                ));
             }
         }
         if entry.frame_reg_names.len() > MAX_VM_REG_REFS {
-            return Err(format!(
+            return Err(SaveGameError::Validation(format!(
                 "vm_program_full frame_reg_names count {} exceeds {MAX_VM_REG_REFS}",
                 entry.frame_reg_names.len()
-            ));
+            )));
         }
         for name in entry.frame_reg_names.iter().flatten() {
             if name.len() > MAX_ENTITY_NAME_BYTES {
-                return Err("vm_program_full frame_reg_name exceeds maximum length".into());
+                return Err(SaveGameError::Validation(
+                    "vm_program_full frame_reg_name exceeds maximum length".into(),
+                ));
             }
         }
     }
@@ -1126,7 +1261,7 @@ fn decode_opt_str(
     c: &mut Cursor<'_>,
     max_len: usize,
     label: &str,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, SaveGameError> {
     if c.read_bool(label)? {
         Ok(Some(c.read_str(max_len, label)?))
     } else {
@@ -1170,21 +1305,21 @@ fn encode_vm_programs_full(entries: &[BinaryVmProgramFullState]) -> Vec<u8> {
     buf
 }
 
-fn decode_vm_programs_full(bytes: &[u8]) -> Result<Vec<BinaryVmProgramFullState>, String> {
+fn decode_vm_programs_full(bytes: &[u8]) -> Result<Vec<BinaryVmProgramFullState>, SaveGameError> {
     let mut c = Cursor::new(bytes);
     let count = c.read_u32("vms2.count")? as usize;
     if count > MAX_VM_PROGRAMS {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "vm_programs_full count {count} exceeds {MAX_VM_PROGRAMS}"
-        ));
+        )));
     }
     let mut programs = Vec::with_capacity(count);
     for _ in 0..count {
         let kind = c.read_u8("vms2.kind")?;
         if kind > 2 {
-            return Err(format!(
+            return Err(SaveGameError::Validation(format!(
                 "invalid vm_program_full kind {kind} in VMS2 (expected 0..=2)"
-            ));
+            )));
         }
         let owner_name = c.read_str(MAX_ENTITY_NAME_BYTES, "vms2.owner_name")?;
         let owner_id = c.read_u32("vms2.owner_id")?;
@@ -1197,21 +1332,21 @@ fn decode_vm_programs_full(bytes: &[u8]) -> Result<Vec<BinaryVmProgramFullState>
         let in_block = c.read_bool("vms2.in_block")?;
         let block_mode = c.read_u8("vms2.block_mode")?;
         if block_mode > 2 {
-            return Err(format!(
+            return Err(SaveGameError::Validation(format!(
                 "invalid vm_program_full block_mode {block_mode} in VMS2 (expected 0..=2)"
-            ));
+            )));
         }
         let ai_priority = c.read_u8("vms2.ai_priority")?;
         if ai_priority > 100 {
-            return Err(format!(
+            return Err(SaveGameError::Validation(format!(
                 "invalid vm_program_full ai_priority {ai_priority} in VMS2 (expected 0..=100)"
-            ));
+            )));
         }
         let gosub_len = c.read_u32("vms2.gosub_len")? as usize;
         if gosub_len > MAX_GOSUB_DEPTH {
-            return Err(format!(
+            return Err(SaveGameError::Validation(format!(
                 "vm_program_full gosub_stack depth {gosub_len} exceeds {MAX_GOSUB_DEPTH}"
-            ));
+            )));
         }
         let mut gosub_stack = Vec::with_capacity(gosub_len);
         for _ in 0..gosub_len {
@@ -1219,9 +1354,9 @@ fn decode_vm_programs_full(bytes: &[u8]) -> Result<Vec<BinaryVmProgramFullState>
         }
         let float_len = c.read_u32("vms2.float_len")? as usize;
         if float_len > MAX_VM_FLOATS {
-            return Err(format!(
+            return Err(SaveGameError::Validation(format!(
                 "vm_program_full float count {float_len} exceeds {MAX_VM_FLOATS}"
-            ));
+            )));
         }
         let mut floats = Vec::with_capacity(float_len);
         for _ in 0..float_len {
@@ -1229,9 +1364,9 @@ fn decode_vm_programs_full(bytes: &[u8]) -> Result<Vec<BinaryVmProgramFullState>
         }
         let actor_len = c.read_u32("vms2.actor_reg_len")? as usize;
         if actor_len > MAX_VM_REG_REFS {
-            return Err(format!(
+            return Err(SaveGameError::Validation(format!(
                 "vm_program_full actor_reg_names count {actor_len} exceeds {MAX_VM_REG_REFS}"
-            ));
+            )));
         }
         let mut actor_reg_names = Vec::with_capacity(actor_len);
         for _ in 0..actor_len {
@@ -1243,9 +1378,9 @@ fn decode_vm_programs_full(bytes: &[u8]) -> Result<Vec<BinaryVmProgramFullState>
         }
         let frame_len = c.read_u32("vms2.frame_reg_len")? as usize;
         if frame_len > MAX_VM_REG_REFS {
-            return Err(format!(
+            return Err(SaveGameError::Validation(format!(
                 "vm_program_full frame_reg_names count {frame_len} exceeds {MAX_VM_REG_REFS}"
-            ));
+            )));
         }
         let mut frame_reg_names = Vec::with_capacity(frame_len);
         for _ in 0..frame_len {
@@ -1275,37 +1410,39 @@ fn decode_vm_programs_full(bytes: &[u8]) -> Result<Vec<BinaryVmProgramFullState>
         });
     }
     if c.remaining() != 0 {
-        return Err("trailing data in VMS2 section".into());
+        return Err(SaveGameError::TrailingData(
+            "trailing data in VMS2 section".into(),
+        ));
     }
     Ok(programs)
 }
 
-fn validate_non_empty_name(name: &str, field: &str) -> Result<(), String> {
+fn validate_non_empty_name(name: &str, field: &str) -> Result<(), SaveGameError> {
     if name.trim().is_empty() || name.len() > MAX_ENTITY_NAME_BYTES {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "invalid '{field}' length ({}): expected 1..={MAX_ENTITY_NAME_BYTES}",
             name.len()
-        ));
+        )));
     }
     Ok(())
 }
 
-fn validate_world_state(world: &BinaryWorldActorState) -> Result<(), String> {
+fn validate_world_state(world: &BinaryWorldActorState) -> Result<(), SaveGameError> {
     if world.doors.len() > MAX_WORLD_DOORS {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "wrl1 doors count {} exceeds {MAX_WORLD_DOORS}",
             world.doors.len()
-        ));
+        )));
     }
     for door in &world.doors {
         validate_non_empty_name(&door.frame_name, "wrl1.door.frame_name")?;
         check_finite(door.angle, "wrl1.door.angle")?;
     }
     if world.entities.len() > MAX_WORLD_ENTITIES {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "wrl1 entities count {} exceeds {MAX_WORLD_ENTITIES}",
             world.entities.len()
-        ));
+        )));
     }
     for entity in &world.entities {
         validate_non_empty_name(&entity.frame_name, "wrl1.entity.frame_name")?;
@@ -1317,34 +1454,34 @@ fn validate_world_state(world: &BinaryWorldActorState) -> Result<(), String> {
         }
     }
     if world.detectors.len() > MAX_WORLD_DETECTORS {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "wrl1 detectors count {} exceeds {MAX_WORLD_DETECTORS}",
             world.detectors.len()
-        ));
+        )));
     }
     for det in &world.detectors {
         validate_non_empty_name(&det.frame_name, "wrl1.detector.frame_name")?;
     }
     if world.broken_world_glass.len() > MAX_BROKEN_WORLD_GLASS {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "wrl1 broken_world_glass count {} exceeds {MAX_BROKEN_WORLD_GLASS}",
             world.broken_world_glass.len()
-        ));
+        )));
     }
     for glass in &world.broken_world_glass {
         validate_non_empty_name(glass, "wrl1.broken_world_glass")?;
     }
     if world.mission_objectives.len() > MAX_MISSION_OBJECTIVES {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "wrl1 mission_objectives count {} exceeds {MAX_MISSION_OBJECTIVES}",
             world.mission_objectives.len()
-        ));
+        )));
     }
     if world.unbreakable_cars.len() > MAX_UNBREAKABLE_CARS {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "wrl1 unbreakable_cars count {} exceeds {MAX_UNBREAKABLE_CARS}",
             world.unbreakable_cars.len()
-        ));
+        )));
     }
     for car in &world.unbreakable_cars {
         validate_non_empty_name(car, "wrl1.unbreakable_cars")?;
@@ -1405,14 +1542,14 @@ fn encode_world_state(world: &BinaryWorldActorState) -> Vec<u8> {
     buf
 }
 
-fn decode_world_state(bytes: &[u8]) -> Result<BinaryWorldActorState, String> {
+fn decode_world_state(bytes: &[u8]) -> Result<BinaryWorldActorState, SaveGameError> {
     let mut c = Cursor::new(bytes);
 
     let doors_len = c.read_u32("wrl1.doors.len")? as usize;
     if doors_len > MAX_WORLD_DOORS {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "wrl1 doors count {doors_len} exceeds {MAX_WORLD_DOORS}"
-        ));
+        )));
     }
     let mut doors = Vec::with_capacity(doors_len);
     for _ in 0..doors_len {
@@ -1433,9 +1570,9 @@ fn decode_world_state(bytes: &[u8]) -> Result<BinaryWorldActorState, String> {
 
     let entities_len = c.read_u32("wrl1.entities.len")? as usize;
     if entities_len > MAX_WORLD_ENTITIES {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "wrl1 entities count {entities_len} exceeds {MAX_WORLD_ENTITIES}"
-        ));
+        )));
     }
     let mut entities = Vec::with_capacity(entities_len);
     for _ in 0..entities_len {
@@ -1471,9 +1608,9 @@ fn decode_world_state(bytes: &[u8]) -> Result<BinaryWorldActorState, String> {
 
     let detectors_len = c.read_u32("wrl1.detectors.len")? as usize;
     if detectors_len > MAX_WORLD_DETECTORS {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "wrl1 detectors count {detectors_len} exceeds {MAX_WORLD_DETECTORS}"
-        ));
+        )));
     }
     let mut detectors = Vec::with_capacity(detectors_len);
     for _ in 0..detectors_len {
@@ -1492,9 +1629,9 @@ fn decode_world_state(bytes: &[u8]) -> Result<BinaryWorldActorState, String> {
 
     let glass_len = c.read_u32("wrl1.broken_world_glass.len")? as usize;
     if glass_len > MAX_BROKEN_WORLD_GLASS {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "wrl1 broken_world_glass count {glass_len} exceeds {MAX_BROKEN_WORLD_GLASS}"
-        ));
+        )));
     }
     let mut broken_world_glass = Vec::with_capacity(glass_len);
     for _ in 0..glass_len {
@@ -1505,9 +1642,9 @@ fn decode_world_state(bytes: &[u8]) -> Result<BinaryWorldActorState, String> {
 
     let objectives_len = c.read_u32("wrl1.mission_objectives.len")? as usize;
     if objectives_len > MAX_MISSION_OBJECTIVES {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "wrl1 mission_objectives count {objectives_len} exceeds {MAX_MISSION_OBJECTIVES}"
-        ));
+        )));
     }
     let mut mission_objectives = Vec::with_capacity(objectives_len);
     for _ in 0..objectives_len {
@@ -1522,9 +1659,9 @@ fn decode_world_state(bytes: &[u8]) -> Result<BinaryWorldActorState, String> {
 
     let unbreakable_len = c.read_u32("wrl1.unbreakable_cars.len")? as usize;
     if unbreakable_len > MAX_UNBREAKABLE_CARS {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "wrl1 unbreakable_cars count {unbreakable_len} exceeds {MAX_UNBREAKABLE_CARS}"
-        ));
+        )));
     }
     let mut unbreakable_cars = Vec::with_capacity(unbreakable_len);
     for _ in 0..unbreakable_len {
@@ -1534,7 +1671,9 @@ fn decode_world_state(bytes: &[u8]) -> Result<BinaryWorldActorState, String> {
     }
 
     if c.remaining() != 0 {
-        return Err("trailing data in WRL1 section".into());
+        return Err(SaveGameError::TrailingData(
+            "trailing data in WRL1 section".into(),
+        ));
     }
     Ok(BinaryWorldActorState {
         doors,
@@ -1547,17 +1686,17 @@ fn decode_world_state(bytes: &[u8]) -> Result<BinaryWorldActorState, String> {
     })
 }
 
-fn decode_extensions(g: &mut Cursor<'_>) -> Result<BinarySaveExtensions, String> {
+fn decode_extensions(g: &mut Cursor<'_>) -> Result<BinarySaveExtensions, SaveGameError> {
     let count = g.read_u32("extensions.count")? as usize;
     if count > MAX_EXTENSIONS {
-        return Err("too many save extensions".into());
+        return Err(SaveGameError::Validation("too many save extensions".into()));
     }
     let mut extensions = BinarySaveExtensions::default();
     let mut seen = std::collections::HashSet::new();
     for _ in 0..count {
         let tag = g.read_bytes(4, "extension.tag")?;
         if !seen.insert(tag) {
-            return Err("duplicate save extension".into());
+            return Err(SaveGameError::Validation("duplicate save extension".into()));
         }
         let len = g.read_u32("extension.len")? as usize;
         let payload = g.read_bytes(len, "extension.payload")?;
@@ -1565,7 +1704,9 @@ fn decode_extensions(g: &mut Cursor<'_>) -> Result<BinarySaveExtensions, String>
             extensions.vehicles = decode_vehicles(payload)?;
         } else if tag == b"RAC1" || tag == b"RAC2" {
             if extensions.race.is_some() {
-                return Err("conflicting race save extensions".into());
+                return Err(SaveGameError::Validation(
+                    "conflicting race save extensions".into(),
+                ));
             }
             extensions.race = Some(if tag == b"RAC2" {
                 SavedRace::decode_script(payload)?
@@ -1644,16 +1785,18 @@ fn encode_vehicles(vehicles: &[BinaryVehicleDamage]) -> Vec<u8> {
     buf
 }
 
-fn decode_vehicles(bytes: &[u8]) -> Result<Vec<BinaryVehicleDamage>, String> {
+fn decode_vehicles(bytes: &[u8]) -> Result<Vec<BinaryVehicleDamage>, SaveGameError> {
     use crate::combat_gameplay::VehicleCondition;
-    fn name(c: &mut Cursor<'_>) -> Result<Vec<u8>, String> {
+    fn name(c: &mut Cursor<'_>) -> Result<Vec<u8>, SaveGameError> {
         let len = c.read_u32("vehicle.name.len")? as usize;
         if len > MAX_VEHICLE_NAME {
-            return Err("saved vehicle name too long".into());
+            return Err(SaveGameError::Validation(
+                "saved vehicle name too long".into(),
+            ));
         }
         Ok(c.read_bytes(len, "vehicle.name")?.to_vec())
     }
-    fn vector(c: &mut Cursor<'_>) -> Result<[f32; 3], String> {
+    fn vector(c: &mut Cursor<'_>) -> Result<[f32; 3], SaveGameError> {
         Ok([
             c.read_finite_f32("vehicle.x")?,
             c.read_finite_f32("vehicle.y")?,
@@ -1663,7 +1806,7 @@ fn decode_vehicles(bytes: &[u8]) -> Result<Vec<BinaryVehicleDamage>, String> {
     let mut c = Cursor::new(bytes);
     let count = c.read_u32("vehicles.count")? as usize;
     if count > MAX_BINARY_VEHICLES {
-        return Err("too many saved vehicles".into());
+        return Err(SaveGameError::Validation("too many saved vehicles".into()));
     }
     let mut vehicles = Vec::with_capacity(count);
     for _ in 0..count {
@@ -1674,7 +1817,7 @@ fn decode_vehicles(bytes: &[u8]) -> Result<Vec<BinaryVehicleDamage>, String> {
             1 => BinaryVehicleSlot::Static(index),
             2 => BinaryVehicleSlot::Active(index),
             3 => BinaryVehicleSlot::Traffic(index),
-            _ => return Err("invalid vehicle source".into()),
+            _ => return Err(SaveGameError::Validation("invalid vehicle source".into())),
         };
         let frame_name = name(&mut c)?;
         let model_name = name(&mut c)?;
@@ -1690,7 +1833,11 @@ fn decode_vehicles(bytes: &[u8]) -> Result<Vec<BinaryVehicleDamage>, String> {
                 remaining_ms: c.read_u32("vehicle.remaining_ms")?,
             },
             2 => VehicleCondition::Wreck,
-            _ => return Err("invalid vehicle condition".into()),
+            _ => {
+                return Err(SaveGameError::Validation(
+                    "invalid vehicle condition".into(),
+                ))
+            }
         };
         let mut punctured = [false; 4];
         for flag in &mut punctured {
@@ -1698,7 +1845,9 @@ fn decode_vehicles(bytes: &[u8]) -> Result<Vec<BinaryVehicleDamage>, String> {
         }
         let parts = c.read_u32("vehicle.parts")? as usize;
         if parts > MAX_VEHICLE_PARTS {
-            return Err("too many missing vehicle parts".into());
+            return Err(SaveGameError::Validation(
+                "too many missing vehicle parts".into(),
+            ));
         }
         let mut missing_parts = Vec::with_capacity(parts);
         for _ in 0..parts {
@@ -1706,7 +1855,9 @@ fn decode_vehicles(bytes: &[u8]) -> Result<Vec<BinaryVehicleDamage>, String> {
         }
         let impacts = c.read_u32("vehicle.dents")? as usize;
         if impacts > MAX_SAVED_DENTS {
-            return Err("too many saved vehicle dents".into());
+            return Err(SaveGameError::Validation(
+                "too many saved vehicle dents".into(),
+            ));
         }
         let mut dents = Vec::with_capacity(impacts);
         for _ in 0..impacts {
@@ -1734,7 +1885,9 @@ fn decode_vehicles(bytes: &[u8]) -> Result<Vec<BinaryVehicleDamage>, String> {
         });
     }
     if c.remaining() != 0 {
-        return Err("trailing data in vehicle section".into());
+        return Err(SaveGameError::TrailingData(
+            "trailing data in vehicle section".into(),
+        ));
     }
     Ok(vehicles)
 }
@@ -1809,14 +1962,18 @@ fn encode_hostile_blob(hostile: &BinaryStandaloneHostileState) -> Vec<u8> {
     buf
 }
 
-fn decode_player_blob(bytes: &[u8]) -> Result<BinaryPlayerState, String> {
+fn decode_player_blob(bytes: &[u8]) -> Result<BinaryPlayerState, SaveGameError> {
     let mut c = Cursor::new(bytes);
     if c.read_bytes(4, "player.magic")? != ACTOR_PLAYER_MAGIC {
-        return Err("invalid player actor magic".into());
+        return Err(SaveGameError::InvalidMagic(
+            "invalid player actor magic".into(),
+        ));
     }
     let ver = c.read_u32("player.version")?;
     if ver != ACTOR_BLOB_VERSION {
-        return Err(format!("unsupported player actor version {ver}"));
+        return Err(SaveGameError::UnsupportedVersion(format!(
+            "unsupported player actor version {ver}"
+        )));
     }
     let pos = [
         c.read_finite_f32("player.pos.x")?,
@@ -1828,9 +1985,9 @@ fn decode_player_blob(bytes: &[u8]) -> Result<BinaryPlayerState, String> {
     let max_health = c.read_i32("player.max_health")?;
     let active_slot = c.read_u8("player.active_slot")?;
     if active_slot as usize >= BINARY_WEAPON_SLOTS {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "player.active_slot {active_slot} out of bounds (expected 0..{BINARY_WEAPON_SLOTS})"
-        ));
+        )));
     }
     let holstered = c.read_bool("player.holstered")?;
     let in_car = c.read_bool("player.in_car")?;
@@ -1853,14 +2010,18 @@ fn decode_player_blob(bytes: &[u8]) -> Result<BinaryPlayerState, String> {
     })
 }
 
-fn decode_car_blob(bytes: &[u8]) -> Result<BinaryCarState, String> {
+fn decode_car_blob(bytes: &[u8]) -> Result<BinaryCarState, SaveGameError> {
     let mut c = Cursor::new(bytes);
     if c.read_bytes(4, "car.magic")? != ACTOR_CAR_MAGIC {
-        return Err("invalid car actor magic".into());
+        return Err(SaveGameError::InvalidMagic(
+            "invalid car actor magic".into(),
+        ));
     }
     let ver = c.read_u32("car.version")?;
     if ver != ACTOR_BLOB_VERSION {
-        return Err(format!("unsupported car actor version {ver}"));
+        return Err(SaveGameError::UnsupportedVersion(format!(
+            "unsupported car actor version {ver}"
+        )));
     }
     let pos = [
         c.read_finite_f32("car.pos.x")?,
@@ -1885,14 +2046,18 @@ fn decode_car_blob(bytes: &[u8]) -> Result<BinaryCarState, String> {
     })
 }
 
-fn decode_enemy_blob(bytes: &[u8]) -> Result<BinaryEnemyState, String> {
+fn decode_enemy_blob(bytes: &[u8]) -> Result<BinaryEnemyState, SaveGameError> {
     let mut c = Cursor::new(bytes);
     if c.read_bytes(4, "enemy.magic")? != ACTOR_ENEMY_MAGIC {
-        return Err("invalid enemy actor magic".into());
+        return Err(SaveGameError::InvalidMagic(
+            "invalid enemy actor magic".into(),
+        ));
     }
     let ver = c.read_u32("enemy.version")?;
     if ver != ACTOR_BLOB_VERSION {
-        return Err(format!("unsupported enemy actor version {ver}"));
+        return Err(SaveGameError::UnsupportedVersion(format!(
+            "unsupported enemy actor version {ver}"
+        )));
     }
     let index = c.read_u32("enemy.index")?;
     let anchor_xz = [
@@ -1917,14 +2082,18 @@ fn decode_enemy_blob(bytes: &[u8]) -> Result<BinaryEnemyState, String> {
     })
 }
 
-fn decode_hostile_blob(bytes: &[u8]) -> Result<BinaryStandaloneHostileState, String> {
+fn decode_hostile_blob(bytes: &[u8]) -> Result<BinaryStandaloneHostileState, SaveGameError> {
     let mut c = Cursor::new(bytes);
     if c.read_bytes(4, "hostile.magic")? != ACTOR_HOSTILE_MAGIC {
-        return Err("invalid hostile actor magic".into());
+        return Err(SaveGameError::InvalidMagic(
+            "invalid hostile actor magic".into(),
+        ));
     }
     let ver = c.read_u32("hostile.version")?;
     if ver != ACTOR_BLOB_VERSION {
-        return Err(format!("unsupported hostile actor version {ver}"));
+        return Err(SaveGameError::UnsupportedVersion(format!(
+            "unsupported hostile actor version {ver}"
+        )));
     }
     let hostile_id = c.read_u32("hostile.id")?;
     let pos = [
@@ -1962,40 +2131,53 @@ fn push_actor_record(
 
 // A probe followed by a second open loses both the original error and the
 // identity of the file. Only a missing file at open is an absent slot.
-fn read_save_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+fn read_save_file(path: &Path) -> Result<Option<Vec<u8>>, SaveGameError> {
     use std::io::{ErrorKind, Read};
     let file = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("cannot open save '{}': {error}", path.display())),
+        Err(error) => {
+            return Err(SaveGameError::Io {
+                context: format!("cannot open save '{}'", path.display()),
+                detail: error.to_string(),
+            })
+        }
     };
     let mut bytes = Vec::new();
     file.take(MAX_STREAM_RECORD_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read save '{}': {error}", path.display()))?;
+        .map_err(|error| SaveGameError::Io {
+            context: format!("cannot read save '{}'", path.display()),
+            detail: error.to_string(),
+        })?;
     if bytes.len() > MAX_STREAM_RECORD_BYTES {
-        return Err(format!("save '{}' exceeds the size limit", path.display()));
+        return Err(SaveGameError::StreamCipher(format!(
+            "save '{}' exceeds the size limit",
+            path.display()
+        )));
     }
     Ok(Some(bytes))
 }
 
-fn path_absent(path: &Path) -> Result<bool, String> {
+fn path_absent(path: &Path) -> Result<bool, SaveGameError> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(false),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
-        Err(error) => Err(format!("cannot inspect '{}': {error}", path.display())),
+        Err(error) => Err(SaveGameError::Io {
+            context: format!("cannot inspect '{}'", path.display()),
+            detail: error.to_string(),
+        }),
     }
 }
 
-fn atomic_write_file(target_path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = target_path
-        .parent()
-        .ok_or_else(|| format!("invalid target path '{}'", target_path.display()))?;
-    fs::create_dir_all(parent).map_err(|err| {
-        format!(
-            "failed to create savegame directory '{}': {err}",
-            parent.display()
-        )
+fn atomic_write_file(target_path: &Path, bytes: &[u8]) -> Result<(), SaveGameError> {
+    let parent = target_path.parent().ok_or_else(|| SaveGameError::Io {
+        context: format!("invalid target path '{}'", target_path.display()),
+        detail: String::new(),
+    })?;
+    fs::create_dir_all(parent).map_err(|err| SaveGameError::Io {
+        context: format!("failed to create savegame directory '{}'", parent.display()),
+        detail: err.to_string(),
     })?;
 
     let file_name = target_path
@@ -2005,33 +2187,35 @@ fn atomic_write_file(target_path: &Path, bytes: &[u8]) -> Result<(), String> {
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
     use std::io::Write;
-    let mut tmp = fs::File::create_new(&tmp_path)
-        .map_err(|error| format!("cannot create '{}': {error}", tmp_path.display()))?;
+    let mut tmp = fs::File::create_new(&tmp_path).map_err(|error| SaveGameError::Io {
+        context: format!("cannot create '{}'", tmp_path.display()),
+        detail: error.to_string(),
+    })?;
     let result = tmp.write_all(bytes).and_then(|()| tmp.sync_all());
     drop(tmp);
     // Never delete a valid destination after a failed replace. In particular
     // a sharing violation on Windows can leave the old slot perfectly usable.
     if let Err(error) = result.and_then(|()| fs::rename(&tmp_path, target_path)) {
         let _ = fs::remove_file(&tmp_path);
-        return Err(format!("cannot save '{}': {error}", target_path.display()));
+        return Err(SaveGameError::Io {
+            context: format!("cannot save '{}'", target_path.display()),
+            detail: error.to_string(),
+        });
     }
     Ok(())
 }
 
-/// Serialize `snapshot` into the encrypted binary Mafia 1 savegame format (`GStream`,
-/// `SaveGameFileHead` with `SAVEGAME_HEAD_MAGIC` `"GvaS"`, `SaveGameInfo`, `SaveGameGameHead`,
-/// `"LHRG"` blob, and `SaveGameActorHead` records) at `save_dir/savegame/mafiaNNN.SSS`
-/// using an atomic temp-file + rename, and ensure the companion `mafiaNNN.sav` exists.
-pub fn save_binary_slot(
+/// Typed variant of [`save_binary_slot`] returning structured [`SaveGameError`] diagnostics.
+pub fn save_binary_slot_typed(
     save_dir: &Path,
     profile_num: u32,
     profile_name: &str,
     slot: u32,
     snapshot: &BinarySaveSnapshot,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, SaveGameError> {
     validate_snapshot(snapshot)?;
-    let slot_path = binary_slot_path(save_dir, profile_num, slot)?;
-    profile::ensure_profile(save_dir, profile_num, profile_name)?;
+    let slot_path = binary_slot_path_typed(save_dir, profile_num, slot)?;
+    profile::ensure_profile_typed(save_dir, profile_num, profile_name)?;
 
     // 2. Assemble plaintext savegame payload with 4-byte-aligned native headers & blobs.
     let lhrg_blob = encode_lhrg_blob(snapshot);
@@ -2132,12 +2316,67 @@ pub fn save_binary_slot(
     }
 
     if plaintext.len() + STREAM_HEAD_BYTES > MAX_STREAM_RECORD_BYTES {
-        return Err("serialized binary savegame exceeds MAX_STREAM_RECORD_BYTES".into());
+        return Err(SaveGameError::StreamCipher(
+            "serialized binary savegame exceeds MAX_STREAM_RECORD_BYTES".into(),
+        ));
     }
 
     let encrypted = encode_gstream(SAVEGAME_MAGIC, &plaintext);
     atomic_write_file(&slot_path, &encrypted)?;
     Ok(slot_path)
+}
+
+/// Serialize `snapshot` into the encrypted binary Mafia 1 savegame format (`GStream`,
+/// `SaveGameFileHead` with `SAVEGAME_HEAD_MAGIC` `"GvaS"`, `SaveGameInfo`, `SaveGameGameHead`,
+/// `"LHRG"` blob, and `SaveGameActorHead` records) at `save_dir/savegame/mafiaNNN.SSS`
+/// using an atomic temp-file + rename, and ensure the companion `mafiaNNN.sav` exists.
+pub fn save_binary_slot(
+    save_dir: &Path,
+    profile_num: u32,
+    profile_name: &str,
+    slot: u32,
+    snapshot: &BinarySaveSnapshot,
+) -> Result<PathBuf, String> {
+    save_binary_slot_typed(save_dir, profile_num, profile_name, slot, snapshot)
+        .map_err(String::from)
+}
+
+/// Typed variant of [`inspect_binary_slot_header`] returning structured [`SaveGameError`]
+/// diagnostics.
+pub fn inspect_binary_slot_header_typed(
+    save_dir: &Path,
+    profile_num: u32,
+    slot: u32,
+) -> Result<(SaveGameFileHead, SaveGameInfo, SaveGameGameHead), SaveGameError> {
+    let path = binary_slot_path_typed(save_dir, profile_num, slot)?;
+    let raw = read_save_file(&path)?.ok_or_else(|| SaveGameError::Io {
+        context: format!("missing save '{}'", path.display()),
+        detail: String::new(),
+    })?;
+    let plaintext = decode_gstream(SAVEGAME_MAGIC, &raw)?;
+    let mut c = Cursor::new(&plaintext);
+
+    let sg_head =
+        SaveGameFileHead::from_bytes(c.read_bytes(SAVEGAME_HEAD_BYTES, "SaveGameFileHead")?)
+            .ok_or_else(|| SaveGameError::Validation("malformed SaveGameFileHead".to_string()))?;
+    if sg_head.magic != SAVEGAME_HEAD_MAGIC {
+        return Err(SaveGameError::InvalidMagic(format!(
+            "invalid SaveGameFileHead magic 0x{:08x} (expected SAVEGAME_HEAD_MAGIC 0x{SAVEGAME_HEAD_MAGIC:08x})",
+            sg_head.magic
+        )));
+    }
+    if sg_head.version != SAVEGAME_VERSION {
+        return Err(SaveGameError::UnsupportedVersion(format!(
+            "unsupported SaveGameFileHead version 0x{:x} (expected 0x{SAVEGAME_VERSION:x})",
+            sg_head.version
+        )));
+    }
+    let sg_info = SaveGameInfo::from_bytes(c.read_bytes(SAVEGAME_INFO_BYTES, "SaveGameInfo")?)
+        .ok_or_else(|| SaveGameError::Validation("malformed SaveGameInfo".to_string()))?;
+    let game_head =
+        SaveGameGameHead::from_bytes(c.read_bytes(SAVEGAME_GAME_HEAD_BYTES, "SaveGameGameHead")?)
+            .ok_or_else(|| SaveGameError::Validation("malformed SaveGameGameHead".to_string()))?;
+    Ok((sg_head, sg_info, game_head))
 }
 
 /// Inspect and validate the native encrypted headers of `savegame/mafiaNNN.SSS`
@@ -2147,32 +2386,21 @@ pub fn inspect_binary_slot_header(
     profile_num: u32,
     slot: u32,
 ) -> Result<(SaveGameFileHead, SaveGameInfo, SaveGameGameHead), String> {
-    let path = binary_slot_path(save_dir, profile_num, slot)?;
-    let raw = read_save_file(&path)?.ok_or_else(|| format!("missing save '{}'", path.display()))?;
-    let plaintext = decode_gstream(SAVEGAME_MAGIC, &raw)?;
-    let mut c = Cursor::new(&plaintext);
+    inspect_binary_slot_header_typed(save_dir, profile_num, slot).map_err(String::from)
+}
 
-    let sg_head =
-        SaveGameFileHead::from_bytes(c.read_bytes(SAVEGAME_HEAD_BYTES, "SaveGameFileHead")?)
-            .ok_or_else(|| "malformed SaveGameFileHead".to_string())?;
-    if sg_head.magic != SAVEGAME_HEAD_MAGIC {
-        return Err(format!(
-            "invalid SaveGameFileHead magic 0x{:08x} (expected SAVEGAME_HEAD_MAGIC 0x{SAVEGAME_HEAD_MAGIC:08x})",
-            sg_head.magic
-        ));
-    }
-    if sg_head.version != SAVEGAME_VERSION {
-        return Err(format!(
-            "unsupported SaveGameFileHead version 0x{:x} (expected 0x{SAVEGAME_VERSION:x})",
-            sg_head.version
-        ));
-    }
-    let sg_info = SaveGameInfo::from_bytes(c.read_bytes(SAVEGAME_INFO_BYTES, "SaveGameInfo")?)
-        .ok_or_else(|| "malformed SaveGameInfo".to_string())?;
-    let game_head =
-        SaveGameGameHead::from_bytes(c.read_bytes(SAVEGAME_GAME_HEAD_BYTES, "SaveGameGameHead")?)
-            .ok_or_else(|| "malformed SaveGameGameHead".to_string())?;
-    Ok((sg_head, sg_info, game_head))
+/// Typed variant of [`load_binary_slot`] returning structured [`SaveGameError`] diagnostics.
+pub fn load_binary_slot_typed(
+    save_dir: &Path,
+    profile_num: u32,
+    slot: u32,
+) -> Result<BinarySaveSnapshot, SaveGameError> {
+    let path = binary_slot_path_typed(save_dir, profile_num, slot)?;
+    let raw = read_save_file(&path)?.ok_or_else(|| SaveGameError::Io {
+        context: format!("missing save '{}'", path.display()),
+        detail: String::new(),
+    })?;
+    decode_binary_savegame_bytes_typed(&raw)
 }
 
 /// Decrypt, validate, and deserialize a binary mid-mission savegame from
@@ -2182,39 +2410,38 @@ pub fn load_binary_slot(
     profile_num: u32,
     slot: u32,
 ) -> Result<BinarySaveSnapshot, String> {
-    let path = binary_slot_path(save_dir, profile_num, slot)?;
-    let raw = read_save_file(&path)?.ok_or_else(|| format!("missing save '{}'", path.display()))?;
-    decode_binary_savegame_bytes(&raw)
+    load_binary_slot_typed(save_dir, profile_num, slot).map_err(String::from)
 }
 
-/// Decode and strictly validate raw encrypted bytes of a `mafiaNNN.SSS` file.
-pub fn decode_binary_savegame_bytes(raw: &[u8]) -> Result<BinarySaveSnapshot, String> {
+/// Typed variant of [`decode_binary_savegame_bytes`] returning structured [`SaveGameError`]
+/// diagnostics.
+pub fn decode_binary_savegame_bytes_typed(raw: &[u8]) -> Result<BinarySaveSnapshot, SaveGameError> {
     let plaintext = decode_gstream(SAVEGAME_MAGIC, raw)?;
     let mut c = Cursor::new(&plaintext);
 
     // 1. Validate native SaveGameFileHead (`SAVEGAME_HEAD_MAGIC` = "GvaS", `SAVEGAME_VERSION`).
     let sg_head =
         SaveGameFileHead::from_bytes(c.read_bytes(SAVEGAME_HEAD_BYTES, "SaveGameFileHead")?)
-            .ok_or_else(|| "malformed SaveGameFileHead".to_string())?;
+            .ok_or_else(|| SaveGameError::Validation("malformed SaveGameFileHead".to_string()))?;
     if sg_head.magic != SAVEGAME_HEAD_MAGIC {
-        return Err(format!(
+        return Err(SaveGameError::InvalidMagic(format!(
             "invalid SaveGameFileHead magic 0x{:08x} (expected 0x{SAVEGAME_HEAD_MAGIC:08x})",
             sg_head.magic
-        ));
+        )));
     }
     if sg_head.version != SAVEGAME_VERSION {
-        return Err(format!(
+        return Err(SaveGameError::UnsupportedVersion(format!(
             "unsupported SaveGameFileHead version 0x{:x} (expected 0x{SAVEGAME_VERSION:x})",
             sg_head.version
-        ));
+        )));
     }
 
     // 2. Read SaveGameInfo & SaveGameGameHead.
     let _sg_info = SaveGameInfo::from_bytes(c.read_bytes(SAVEGAME_INFO_BYTES, "SaveGameInfo")?)
-        .ok_or_else(|| "malformed SaveGameInfo".to_string())?;
+        .ok_or_else(|| SaveGameError::Validation("malformed SaveGameInfo".to_string()))?;
     let game_head =
         SaveGameGameHead::from_bytes(c.read_bytes(SAVEGAME_GAME_HEAD_BYTES, "SaveGameGameHead")?)
-            .ok_or_else(|| "malformed SaveGameGameHead".to_string())?;
+            .ok_or_else(|| SaveGameError::Validation("malformed SaveGameGameHead".to_string()))?;
 
     let game_blob_len = game_head.size as usize;
     let groups_len = game_head.groups_size as usize;
@@ -2224,24 +2451,30 @@ pub fn decode_binary_savegame_bytes(raw: &[u8]) -> Result<BinarySaveSnapshot, St
         || groups_len > MAX_STREAM_RECORD_BYTES
         || follow_len > MAX_STREAM_RECORD_BYTES
     {
-        return Err("invalid SaveGameGameHead section size".into());
+        return Err(SaveGameError::Validation(
+            "invalid SaveGameGameHead section size".into(),
+        ));
     }
 
     // 3. Parse the host game-state blob.
     let lhrg_bytes = c.read_bytes(game_blob_len, "LHRG game-state blob")?;
     let mut g = Cursor::new(lhrg_bytes);
     if g.read_bytes(4, "LHRG.magic")? != LHRG_MAGIC {
-        return Err("missing LHRG game-state magic".into());
+        return Err(SaveGameError::InvalidMagic(
+            "missing LHRG game-state magic".into(),
+        ));
     }
     let lhrg_ver = g.read_u32("LHRG.version")?;
     if !(LHRG_VERSION_V1..=LHRG_VERSION).contains(&lhrg_ver) {
-        return Err(format!(
+        return Err(SaveGameError::UnsupportedVersion(format!(
             "unsupported LHRG version {lhrg_ver} (expected {LHRG_VERSION_V1}..={LHRG_VERSION})"
-        ));
+        )));
     }
     let mission_name = g.read_str(MAX_MISSION_NAME_BYTES, "LHRG.mission_name")?;
     if mission_name.trim().is_empty() {
-        return Err("LHRG.mission_name must not be empty".into());
+        return Err(SaveGameError::Validation(
+            "LHRG.mission_name must not be empty".into(),
+        ));
     }
     let elapsed_ms = g.read_u32("LHRG.elapsed_ms")?;
     let chapter_phase = g.read_u8("LHRG.chapter_phase")?;
@@ -2253,13 +2486,15 @@ pub fn decode_binary_savegame_bytes(raw: &[u8]) -> Result<BinarySaveSnapshot, St
     let extreme_challenge_accepted = g.read_bool("LHRG.extreme_challenge_accepted")?;
     let police_tier = g.read_u8("LHRG.police_tier")?;
     if police_tier > 3 {
-        return Err(format!("LHRG.police_tier {police_tier} out of range 0..=3"));
+        return Err(SaveGameError::Validation(format!(
+            "LHRG.police_tier {police_tier} out of range 0..=3"
+        )));
     }
     let police_progress = g.read_finite_f32("LHRG.police_progress")?;
     if !(0.0..=1.0).contains(&police_progress) {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "LHRG.police_progress {police_progress} out of range 0.0..=1.0"
-        ));
+        )));
     }
     let championship_round = g.read_u32("LHRG.championship_round")?;
     let championship_points = [
@@ -2270,9 +2505,9 @@ pub fn decode_binary_savegame_bytes(raw: &[u8]) -> Result<BinarySaveSnapshot, St
     ];
     let completed_count = g.read_u32("LHRG.completed_missions.len")? as usize;
     if completed_count > MAX_COMPLETED_MISSIONS {
-        return Err(format!(
+        return Err(SaveGameError::Validation(format!(
             "completed_missions count {completed_count} exceeds {MAX_COMPLETED_MISSIONS}"
-        ));
+        )));
     }
     let mut completed_missions = Vec::with_capacity(completed_count);
     for _ in 0..completed_count {
@@ -2289,10 +2524,10 @@ pub fn decode_binary_savegame_bytes(raw: &[u8]) -> Result<BinarySaveSnapshot, St
         BinarySaveExtensions::default()
     };
     if g.remaining() > 3 {
-        return Err(format!(
+        return Err(SaveGameError::TrailingData(format!(
             "unexpected trailing bytes in LHRG payload ({} remaining)",
             g.remaining()
-        ));
+        )));
     }
 
     // Skip optional native AI groups / follow sections if present.
@@ -2313,62 +2548,80 @@ pub fn decode_binary_savegame_bytes(raw: &[u8]) -> Result<BinarySaveSnapshot, St
     while c.remaining() > 0 {
         actor_count += 1;
         if actor_count > MAX_SAVE_ACTORS {
-            return Err(format!("actor record count exceeds {MAX_SAVE_ACTORS}"));
+            return Err(SaveGameError::Validation(format!(
+                "actor record count exceeds {MAX_SAVE_ACTORS}"
+            )));
         }
         let actor_head = SaveGameActorHead::from_bytes(
             c.read_bytes(SAVEGAME_ACTOR_HEAD_BYTES, "SaveGameActorHead")?,
         )
-        .ok_or_else(|| "malformed SaveGameActorHead".to_string())?;
+        .ok_or_else(|| SaveGameError::Validation("malformed SaveGameActorHead".to_string()))?;
         let payload_len = actor_head.size as usize;
         if payload_len == 0 || payload_len > MAX_STREAM_RECORD_BYTES {
-            return Err(format!(
+            return Err(SaveGameError::Validation(format!(
                 "invalid SaveGameActorHead payload size {payload_len}"
-            ));
+            )));
         }
         let payload = c.read_bytes(payload_len, "actor payload")?;
 
         match actor_head.actor_type {
             ACTOR_PLAYER => {
                 if player.is_some() {
-                    return Err("duplicate ACTOR_PLAYER record in savegame".into());
+                    return Err(SaveGameError::Validation(
+                        "duplicate ACTOR_PLAYER record in savegame".into(),
+                    ));
                 }
                 player = Some(decode_player_blob(payload)?);
             }
             ACTOR_CAR => {
                 if car.is_some() {
-                    return Err("duplicate ACTOR_CAR record in savegame".into());
+                    return Err(SaveGameError::Validation(
+                        "duplicate ACTOR_CAR record in savegame".into(),
+                    ));
                 }
                 car = Some(decode_car_blob(payload)?);
             }
             ACTOR_ENTITY => {
                 if payload.len() < 4 {
-                    return Err("truncated ACTOR_ENTITY payload".into());
+                    return Err(SaveGameError::Truncated(
+                        "truncated ACTOR_ENTITY payload".into(),
+                    ));
                 }
                 match &payload[0..4] {
                     m if m == ACTOR_ENEMY_MAGIC => {
                         if enemies.len() >= MAX_BINARY_ENEMIES {
-                            return Err(format!("enemy count exceeds {MAX_BINARY_ENEMIES}"));
+                            return Err(SaveGameError::Validation(format!(
+                                "enemy count exceeds {MAX_BINARY_ENEMIES}"
+                            )));
                         }
                         enemies.push(decode_enemy_blob(payload)?);
                     }
                     m if m == ACTOR_HOSTILE_MAGIC => {
                         if standalone_hostiles.len() >= MAX_BINARY_HOSTILES {
-                            return Err(format!(
+                            return Err(SaveGameError::Validation(format!(
                                 "standalone hostile count exceeds {MAX_BINARY_HOSTILES}"
-                            ));
+                            )));
                         }
                         standalone_hostiles.push(decode_hostile_blob(payload)?);
                     }
-                    _ => return Err("unknown ACTOR_ENTITY payload magic".into()),
+                    _ => {
+                        return Err(SaveGameError::InvalidMagic(
+                            "unknown ACTOR_ENTITY payload magic".into(),
+                        ))
+                    }
                 }
             }
             other => {
-                return Err(format!("unsupported SaveGameActorHead actor_type {other}"));
+                return Err(SaveGameError::Validation(format!(
+                    "unsupported SaveGameActorHead actor_type {other}"
+                )));
             }
         }
     }
 
-    let player = player.ok_or_else(|| "missing required ACTOR_PLAYER record".to_string())?;
+    let player = player.ok_or_else(|| {
+        SaveGameError::Validation("missing required ACTOR_PLAYER record".to_string())
+    })?;
 
     let snapshot = BinarySaveSnapshot {
         mission_name,
@@ -2394,6 +2647,11 @@ pub fn decode_binary_savegame_bytes(raw: &[u8]) -> Result<BinarySaveSnapshot, St
     };
     validate_snapshot(&snapshot)?;
     Ok(snapshot)
+}
+
+/// Decode and strictly validate raw encrypted bytes of a `mafiaNNN.SSS` file.
+pub fn decode_binary_savegame_bytes(raw: &[u8]) -> Result<BinarySaveSnapshot, String> {
+    decode_binary_savegame_bytes_typed(raw).map_err(String::from)
 }
 
 #[cfg(test)]
@@ -2673,6 +2931,7 @@ mod tests {
         future.extend_from_slice(&encoded[4..]);
         assert!(decode_extensions(&mut Cursor::new(&future))
             .unwrap_err()
+            .to_string()
             .contains("duplicate"));
         for n in 0..encoded.len() {
             assert!(decode_extensions(&mut Cursor::new(&encoded[..n])).is_err());
@@ -3453,6 +3712,157 @@ mod tests {
         save_binary_slot(&dir, 0, "Tommy", 2, &snap).expect("save full v3");
         let loaded_full = load_binary_slot(&dir, 0, 2).expect("load full v3");
         assert_eq!(loaded_full, snap);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_game_error_reports_exact_variants_and_display_strings() {
+        let dir = unique_test_dir("typed_errors");
+        let snap = rich_snapshot();
+
+        // 1. InvalidProfileNumber & InvalidSlotNumber
+        let err_prof = save_binary_slot_typed(&dir, MAX_PROFILES as u32, "Tommy", 0, &snap)
+            .expect_err("out-of-bounds profile");
+        assert_eq!(
+            err_prof,
+            SaveGameError::InvalidProfileNumber {
+                profile_num: MAX_PROFILES as u32,
+                max_profiles: MAX_PROFILES,
+            }
+        );
+        assert!(err_prof.to_string().contains("profile number"));
+        assert_eq!(String::from(err_prof.clone()), err_prof.to_string());
+
+        let err_slot = save_binary_slot_typed(&dir, 0, "Tommy", PROFILE_SAVE_FILES as u32, &snap)
+            .expect_err("out-of-bounds slot");
+        assert!(matches!(
+            err_slot,
+            SaveGameError::InvalidSlotNumber { slot, .. } if slot == PROFILE_SAVE_FILES as u32
+        ));
+        assert!(err_slot.to_string().contains("save slot"));
+
+        // 2. Validation (non-finite float)
+        let mut nan_snap = rich_snapshot();
+        nan_snap.player.pos[0] = f32::NAN;
+        let err_val = save_binary_slot_typed(&dir, 0, "Tommy", 0, &nan_snap)
+            .expect_err("NaN validation error");
+        assert!(matches!(err_val, SaveGameError::Validation(_)));
+        assert!(err_val.to_string().contains("non-finite float"));
+
+        // 3. Io (missing slot file on load and header inspection)
+        let err_missing = load_binary_slot_typed(&dir, 0, 9).expect_err("missing slot");
+        assert!(matches!(err_missing, SaveGameError::Io { .. }));
+        assert!(err_missing.to_string().contains("missing save"));
+
+        let err_hdr_missing =
+            inspect_binary_slot_header_typed(&dir, 0, 9).expect_err("missing header");
+        assert!(matches!(err_hdr_missing, SaveGameError::Io { .. }));
+
+        // Save a valid slot and derive malformed variants from it.
+        let path = save_binary_slot_typed(&dir, 0, "Tommy", 0, &snap).expect("save valid");
+        let valid_bytes = fs::read(&path).expect("read valid save");
+        assert_eq!(
+            load_binary_slot_typed(&dir, 0, 0).expect("typed load"),
+            snap
+        );
+        let (sg_head, _, _) = inspect_binary_slot_header_typed(&dir, 0, 0).expect("typed inspect");
+        assert_eq!(sg_head.magic, SAVEGAME_HEAD_MAGIC);
+
+        // 4. Truncated (short GStream header and mid-payload cut)
+        let err_trunc_hdr = decode_binary_savegame_bytes_typed(&valid_bytes[..10])
+            .expect_err("truncated gstream header");
+        assert!(matches!(err_trunc_hdr, SaveGameError::Truncated(_)));
+        assert!(err_trunc_hdr.to_string().contains("truncated"));
+
+        let err_trunc_body =
+            decode_binary_savegame_bytes_typed(&valid_bytes[..STREAM_HEAD_BYTES + 12])
+                .expect_err("truncated payload");
+        assert!(matches!(err_trunc_body, SaveGameError::Truncated(_)));
+        assert!(err_trunc_body.to_string().contains("truncated"));
+
+        // 5. StreamCipher (unaligned payload length)
+        let mut unaligned = valid_bytes.clone();
+        unaligned.push(0xaa);
+        let err_cipher =
+            decode_binary_savegame_bytes_typed(&unaligned).expect_err("unaligned stream");
+        assert!(matches!(err_cipher, SaveGameError::StreamCipher(_)));
+        assert!(err_cipher.to_string().contains("unaligned GStream"));
+
+        // 6. InvalidMagic (wrong GStream magic & wrong SaveGameFileHead magic)
+        let mut bad_stream_magic = valid_bytes.clone();
+        bad_stream_magic[0..4].copy_from_slice(&PROFILE_MAGIC.to_le_bytes());
+        let err_stream_magic =
+            decode_binary_savegame_bytes_typed(&bad_stream_magic).expect_err("wrong GStream magic");
+        assert!(matches!(err_stream_magic, SaveGameError::InvalidMagic(_)));
+        assert!(err_stream_magic.to_string().contains("wrong GStream magic"));
+
+        let mut bad_head_plain = decode_gstream(SAVEGAME_MAGIC, &valid_bytes).expect("decrypt");
+        bad_head_plain[0..4].copy_from_slice(&SAVEGAME_MAGIC.to_le_bytes());
+        let err_head_magic =
+            decode_binary_savegame_bytes_typed(&encode_gstream(SAVEGAME_MAGIC, &bad_head_plain))
+                .expect_err("bad SaveGameFileHead magic");
+        assert!(matches!(err_head_magic, SaveGameError::InvalidMagic(_)));
+        assert!(err_head_magic
+            .to_string()
+            .contains("invalid SaveGameFileHead magic"));
+
+        // 7. UnsupportedVersion (bad SaveGameFileHead version & bad LHRG version)
+        let mut bad_head_ver = decode_gstream(SAVEGAME_MAGIC, &valid_bytes).expect("decrypt");
+        bad_head_ver[4..8].copy_from_slice(&(SAVEGAME_VERSION + 99).to_le_bytes());
+        let err_head_ver =
+            decode_binary_savegame_bytes_typed(&encode_gstream(SAVEGAME_MAGIC, &bad_head_ver))
+                .expect_err("bad SaveGameFileHead version");
+        assert!(matches!(err_head_ver, SaveGameError::UnsupportedVersion(_)));
+        assert!(err_head_ver
+            .to_string()
+            .contains("unsupported SaveGameFileHead version"));
+
+        let lhrg_off = SAVEGAME_HEAD_BYTES + SAVEGAME_INFO_BYTES + SAVEGAME_GAME_HEAD_BYTES;
+        let mut bad_lhrg_ver = decode_gstream(SAVEGAME_MAGIC, &valid_bytes).expect("decrypt");
+        bad_lhrg_ver[lhrg_off + 4..lhrg_off + 8].copy_from_slice(&99_u32.to_le_bytes());
+        let err_lhrg_ver =
+            decode_binary_savegame_bytes_typed(&encode_gstream(SAVEGAME_MAGIC, &bad_lhrg_ver))
+                .expect_err("bad LHRG version");
+        assert!(matches!(err_lhrg_ver, SaveGameError::UnsupportedVersion(_)));
+        assert!(err_lhrg_ver
+            .to_string()
+            .contains("unsupported LHRG version"));
+
+        // 8. InvalidUtf8 (non-UTF-8 byte in LHRG.mission_name)
+        let mut bad_utf8 = decode_gstream(SAVEGAME_MAGIC, &valid_bytes).expect("decrypt");
+        // LHRG layout: 4 magic + 4 ver + 4 mission_name_len + mission_name bytes
+        bad_utf8[lhrg_off + 12] = 0xff;
+        let err_utf8 =
+            decode_binary_savegame_bytes_typed(&encode_gstream(SAVEGAME_MAGIC, &bad_utf8))
+                .expect_err("invalid UTF-8");
+        assert!(matches!(err_utf8, SaveGameError::InvalidUtf8(_)));
+        assert!(err_utf8.to_string().contains("invalid UTF-8"));
+
+        // 9. TrailingData (extra bytes inside LHRG payload)
+        let trailing_plain = decode_gstream(SAVEGAME_MAGIC, &valid_bytes).expect("decrypt");
+        let old_game_head = SaveGameGameHead::from_bytes(
+            &trailing_plain[SAVEGAME_HEAD_BYTES + SAVEGAME_INFO_BYTES..lhrg_off],
+        )
+        .expect("game head");
+        let old_lhrg_len = old_game_head.size as usize;
+        let mut rebuilt = Vec::new();
+        rebuilt.extend_from_slice(&trailing_plain[..SAVEGAME_HEAD_BYTES + SAVEGAME_INFO_BYTES]);
+        let mut grown_head = old_game_head;
+        grown_head.size = (old_lhrg_len + 4) as u32;
+        rebuilt.extend_from_slice(&grown_head.to_bytes());
+        rebuilt.extend_from_slice(&trailing_plain[lhrg_off..lhrg_off + old_lhrg_len]);
+        rebuilt.extend_from_slice(&[0u8; 4]);
+        rebuilt.extend_from_slice(&trailing_plain[lhrg_off + old_lhrg_len..]);
+        let err_trailing =
+            decode_binary_savegame_bytes_typed(&encode_gstream(SAVEGAME_MAGIC, &rebuilt))
+                .expect_err("trailing LHRG data");
+        assert!(matches!(err_trailing, SaveGameError::TrailingData(_)));
+        assert!(err_trailing.to_string().contains("trailing bytes in LHRG"));
+
+        // Verify std::error::Error trait object works cleanly.
+        let std_err: &dyn std::error::Error = &err_trailing;
+        assert_eq!(std_err.to_string(), err_trailing.to_string());
 
         let _ = fs::remove_dir_all(&dir);
     }

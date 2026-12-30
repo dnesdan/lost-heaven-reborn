@@ -16,6 +16,8 @@ struct LabEnvironment {
  sun_view_proj: mat4x4<f32>,
  shadow_params: vec4<f32>,
  water_uv_scroll: vec4<f32>,
+ planar_plane: vec4<f32>,
+ fog_mode_density: vec4<f32>,
 };
 @group(0) @binding(1) var<uniform> lab: LabEnvironment;
 struct DynamicLight {
@@ -24,19 +26,91 @@ struct DynamicLight {
  dir_outer: vec4<f32>,
  inner_pad: vec4<f32>,
 };
-struct DynamicLightsUniform {
+struct DynamicLightsBuffer {
  count: vec4<u32>,
- lights: array<DynamicLight, 8>,
+ lights: array<DynamicLight>,
 };
-@group(0) @binding(2) var<uniform> dynamic_lights: DynamicLightsUniform;
+@group(0) @binding(2) var<storage, read> dynamic_lights: DynamicLightsBuffer;
 @group(0) @binding(3) var planar_reflection_texture: texture_2d<f32>;
 @group(0) @binding(4) var planar_reflection_sampler: sampler;
 @group(0) @binding(5) var sun_shadow_texture: texture_depth_2d;
 @group(0) @binding(6) var sun_shadow_sampler: sampler_comparison;
+struct GpuDrawInstance {
+ model: mat4x4<f32>,
+ normal_mat: mat4x4<f32>,
+ mat_color: vec4<f32>,
+ mat_cutoff: vec4<f32>,
+ mat_reflection: vec4<f32>,
+ mat_env_params: vec4<f32>,
+ mat_flags: vec4<f32>,
+ skin_params: vec4<u32>,
+};
+@group(0) @binding(7) var<storage, read> draw_instances: array<GpuDrawInstance>;
+struct GpuBoneMatrixPair {
+ pos_mat: mat4x4<f32>,
+ norm_mat: mat4x4<f32>,
+};
+@group(0) @binding(8) var<storage, read> bone_matrices: array<GpuBoneMatrixPair>;
+struct GpuProjector {
+ inv_world: mat4x4<f32>,
+ dir_reverse: vec4<f32>,
+ color_alpha: vec4<f32>,
+ params: vec4<f32>,
+};
+struct ProjectorsUniform {
+ count: vec4<u32>,
+ projectors: array<GpuProjector, 8>,
+};
+@group(0) @binding(9) var<uniform> projectors: ProjectorsUniform;
+@group(0) @binding(10) var projector_textures: texture_2d_array<f32>;
+@group(0) @binding(11) var projector_sampler: sampler;
 @group(1) @binding(0) var color_texture: texture_2d<f32>;
 @group(1) @binding(1) var color_sampler: sampler;
-struct Output { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) uv2: vec2<f32>, @location(2) diffuse: vec4<f32>, @location(3) world: vec3<f32>, @location(4) normal: vec3<f32> };
-fn basic_vertex(position: vec3<f32>, uv: vec2<f32>) -> Output {
+struct Output {
+ @builtin(position) position: vec4<f32>,
+ @location(0) uv: vec2<f32>,
+ @location(1) uv2: vec2<f32>,
+ @location(2) diffuse: vec4<f32>,
+ @location(3) world: vec3<f32>,
+ @location(4) normal: vec3<f32>,
+ @location(5) @interpolate(flat) draw_id: u32,
+};
+struct SkinnedVertex {
+ position: vec3<f32>,
+ normal: vec3<f32>,
+};
+fn skin_pos_nrm(
+ position: vec3<f32>,
+ normal: vec3<f32>,
+ joints: vec2<u32>,
+ weight: f32,
+ bone_offset: u32,
+ bone_count: u32,
+) -> SkinnedVertex {
+ if bone_count == 0u {
+   return SkinnedVertex(position, normal);
+ }
+ let total_bones = arrayLength(&bone_matrices);
+ if total_bones == 0u || bone_offset >= total_bones {
+   return SkinnedVertex(position, normal);
+ }
+ let avail = min(bone_count, total_bones - bone_offset);
+ let j0 = bone_offset + min(joints.x, avail - 1u);
+ let b0 = bone_matrices[j0];
+ let p0 = (b0.pos_mat * vec4<f32>(position, 1.0)).xyz;
+ let has_nrm = dot(normal, normal) > 0.25;
+ let n0 = select(vec3<f32>(0.0), (b0.norm_mat * vec4<f32>(normal, 0.0)).xyz, has_nrm);
+ if joints.x == joints.y || weight == 1.0 {
+   return SkinnedVertex(p0, n0);
+ }
+ let j1 = bone_offset + min(joints.y, avail - 1u);
+ let b1 = bone_matrices[j1];
+ let p1 = (b1.pos_mat * vec4<f32>(position, 1.0)).xyz;
+ let n1 = select(vec3<f32>(0.0), (b1.norm_mat * vec4<f32>(normal, 0.0)).xyz, has_nrm);
+ let w1 = 1.0 - weight;
+ return SkinnedVertex(p0 * weight + p1 * w1, n0 * weight + n1 * w1);
+}
+fn basic_vertex(position: vec3<f32>, uv: vec2<f32>, draw_id: u32) -> Output {
  var result: Output;
  result.position = camera.view_projection * vec4<f32>(position, 1.0);
  result.world = position;
@@ -44,39 +118,129 @@ fn basic_vertex(position: vec3<f32>, uv: vec2<f32>) -> Output {
  result.uv2 = vec2<f32>(0.0);
  result.diffuse = vec4<f32>(0.0);
  result.normal = vec3<f32>(0.0);
+ result.draw_id = draw_id;
  return result;
 }
-@vertex fn vs_shadow(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {
- return camera.view_projection * vec4<f32>(position, 1.0);
+@vertex fn vs_shadow(
+ @location(0) position: vec3<f32>,
+ @builtin(instance_index) instance_index: u32,
+) -> @builtin(position) vec4<f32> {
+ let inst = draw_instances[instance_index];
+ let world = inst.model * vec4<f32>(position, 1.0);
+ return camera.view_projection * world;
+}
+@vertex fn vs_shadow_skinned(
+ @location(0) position: vec3<f32>,
+ @location(5) joints: vec2<u32>,
+ @location(6) weight: f32,
+ @builtin(instance_index) instance_index: u32,
+) -> @builtin(position) vec4<f32> {
+ let inst = draw_instances[instance_index];
+ let skinned = skin_pos_nrm(position, vec3<f32>(0.0), joints, weight, inst.skin_params.x, inst.skin_params.y);
+ let world = inst.model * vec4<f32>(skinned.position, 1.0);
+ return camera.view_projection * world;
 }
 struct ShadowCutoutOutput {
  @builtin(position) position: vec4<f32>,
  @location(0) uv: vec2<f32>,
+ @location(1) @interpolate(flat) draw_id: u32,
 };
-@vertex fn vs_shadow_cutout(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>) -> ShadowCutoutOutput {
+@vertex fn vs_shadow_cutout(
+ @location(0) position: vec3<f32>,
+ @location(1) uv: vec2<f32>,
+ @builtin(instance_index) instance_index: u32,
+) -> ShadowCutoutOutput {
+ let inst = draw_instances[instance_index];
  var result: ShadowCutoutOutput;
- result.position = camera.view_projection * vec4<f32>(position, 1.0);
+ let world = inst.model * vec4<f32>(position, 1.0);
+ result.position = camera.view_projection * world;
  result.uv = uv;
+ result.draw_id = instance_index;
  return result;
 }
-@vertex fn vertex(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>) -> Output {
- return basic_vertex(position, uv);
+@vertex fn vs_shadow_cutout_skinned(
+ @location(0) position: vec3<f32>,
+ @location(1) uv: vec2<f32>,
+ @location(5) joints: vec2<u32>,
+ @location(6) weight: f32,
+ @builtin(instance_index) instance_index: u32,
+) -> ShadowCutoutOutput {
+ let inst = draw_instances[instance_index];
+ let skinned = skin_pos_nrm(position, vec3<f32>(0.0), joints, weight, inst.skin_params.x, inst.skin_params.y);
+ var result: ShadowCutoutOutput;
+ let world = inst.model * vec4<f32>(skinned.position, 1.0);
+ result.position = camera.view_projection * world;
+ result.uv = uv;
+ result.draw_id = instance_index;
+ return result;
 }
-@vertex fn vertex_lab(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>) -> Output {
- var result = basic_vertex(position, uv);
- let world = lab.model * vec4<f32>(position, 1.0);
- result.world = world.xyz;
+@vertex fn vertex(
+ @location(0) position: vec3<f32>,
+ @location(1) uv: vec2<f32>,
+ @builtin(instance_index) instance_index: u32,
+) -> Output {
+ let inst = draw_instances[instance_index];
+ let world = (inst.model * vec4<f32>(position, 1.0)).xyz;
+ return basic_vertex(world, uv, instance_index);
+}
+@vertex fn vertex_lab(
+ @location(0) position: vec3<f32>,
+ @location(1) uv: vec2<f32>,
+ @builtin(instance_index) instance_index: u32,
+) -> Output {
+ let inst = draw_instances[instance_index];
+ let world = lab.model * (inst.model * vec4<f32>(position, 1.0));
+ var result = basic_vertex(world.xyz, uv, instance_index);
  result.position = camera.view_projection * world;
  return result;
 }
-@vertex fn vertex_original(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) uv2: vec2<f32>, @location(3) diffuse: vec4<f32>, @location(4) normal: vec3<f32>) -> Output {
+@vertex fn vertex_original(
+ @location(0) position: vec3<f32>,
+ @location(1) uv: vec2<f32>,
+ @location(2) uv2: vec2<f32>,
+ @location(3) diffuse: vec4<f32>,
+ @location(4) normal: vec3<f32>,
+ @builtin(instance_index) instance_index: u32,
+) -> Output {
+ let inst = draw_instances[instance_index];
  var result: Output;
- let world = lab.model * vec4<f32>(position, 1.0);
+ let world = lab.model * (inst.model * vec4<f32>(position, 1.0));
  result.world = world.xyz;
  result.position = camera.view_projection * world;
  result.uv = uv; result.uv2 = uv2; result.diffuse = diffuse;
+ result.draw_id = instance_index;
  if dot(normal, normal) > 0.25 {
-   let transformed = (lab.model * vec4<f32>(normal, 0.0)).xyz;
+   let inst_nrm = (inst.normal_mat * vec4<f32>(normal, 0.0)).xyz;
+   let transformed = (lab.model * vec4<f32>(inst_nrm, 0.0)).xyz;
+   let len2 = dot(transformed, transformed);
+   result.normal = select(vec3<f32>(0.0), transformed * inverseSqrt(max(len2, 1e-12)), len2 > 1e-8);
+ } else {
+   result.normal = vec3<f32>(0.0);
+ }
+ return result;
+}
+@vertex fn vertex_original_skinned(
+ @location(0) position: vec3<f32>,
+ @location(1) uv: vec2<f32>,
+ @location(2) uv2: vec2<f32>,
+ @location(3) diffuse: vec4<f32>,
+ @location(4) normal: vec3<f32>,
+ @location(5) joints: vec2<u32>,
+ @location(6) weight: f32,
+ @builtin(instance_index) instance_index: u32,
+) -> Output {
+ let inst = draw_instances[instance_index];
+ let has_rest_normal = dot(normal, normal) > 0.25;
+ let skinned = skin_pos_nrm(position, normal, joints, weight, inst.skin_params.x, inst.skin_params.y);
+ var result: Output;
+ let world = lab.model * (inst.model * vec4<f32>(skinned.position, 1.0));
+ result.world = world.xyz;
+ result.position = camera.view_projection * world;
+ result.uv = uv; result.uv2 = uv2; result.diffuse = diffuse;
+ result.draw_id = instance_index;
+ if has_rest_normal {
+   let inst_nrm = (inst.normal_mat * vec4<f32>(skinned.normal, 0.0)).xyz;
+   let transformed = (lab.model * vec4<f32>(inst_nrm, 0.0)).xyz;
    let len2 = dot(transformed, transformed);
    result.normal = select(vec3<f32>(0.0), transformed * inverseSqrt(max(len2, 1e-12)), len2 > 1e-8);
  } else {
@@ -85,7 +249,7 @@ struct ShadowCutoutOutput {
  return result;
 }
 @fragment fn fragment(input: Output) -> @location(0) vec4<f32> {
- if lab.planar_reflection.w > 0.5 && input.world.y < lab.planar_reflection.y { discard; }
+ if lab.planar_reflection.w > 0.5 && (dot(input.world, lab.planar_plane.xyz) + lab.planar_plane.w) < 0.0 { discard; }
  return textureSample(color_texture, color_sampler, input.uv);
 }
 
@@ -107,7 +271,18 @@ fn surface_normal(input: Output) -> vec3<f32> {
  }
  return fallback;
 }
-fn lab_color(input: Output, source: vec4<f32>, normal: vec3<f32>) -> vec4<f32> {
+fn compute_fog_factor(distance: f32) -> f32 {
+ let mode = lab.fog_mode_density.x;
+ if mode < 0.5 {
+   return clamp((distance - lab.fog_color_start.w) / max(lab.fog.x - lab.fog_color_start.w, 1e-5), 0.0, 1.0);
+ }
+ let d = max(distance, 0.0) * max(lab.fog_mode_density.y, 0.0);
+ if mode < 1.5 {
+   return clamp(1.0 - exp(-d), 0.0, 1.0);
+ }
+ return clamp(1.0 - exp(-(d * d)), 0.0, 1.0);
+}
+fn lab_color(input: Output, source: vec4<f32>, normal: vec3<f32>, no_fog: bool) -> vec4<f32> {
  if lab.controls.x == 0.0 { return source; }
  if lab.controls.w == 2.0 { return vec4<f32>(normal * 0.5 + vec3<f32>(0.5), source.a); }
  if lab.controls.w == 3.0 { return vec4<f32>(fract(input.uv), 0.25, source.a); }
@@ -118,25 +293,100 @@ fn lab_color(input: Output, source: vec4<f32>, normal: vec3<f32>) -> vec4<f32> {
  }
  let luminance = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
  rgb = mix(vec3<f32>(luminance), rgb, lab.controls.z) * lab.controls.y;
- if lab.fog.y != 0.0 {
-   let distance = length(input.world - lab.eye_time.xyz);
-   let amount = clamp((distance - lab.fog_color_start.w) / (lab.fog.x - lab.fog_color_start.w), 0.0, 1.0);
-   rgb = mix(rgb, lab.fog_color_start.rgb, amount);
- }
- if lab.layered_fog_heights_enabled.z != 0.0 {
-   let bottom_y = lab.layered_fog_heights_enabled.x;
-   let top_y = lab.layered_fog_heights_enabled.y;
-   let density = lab.layered_fog_color_density.w;
-   let span = max(top_y - bottom_y, 0.001);
-   let height_t = clamp((top_y - input.world.y) / span, 0.0, 1.0);
-   let dist = length(input.world - lab.eye_time.xyz);
-   let layer_amount = clamp(1.0 - exp(-dist * density * height_t), 0.0, 1.0);
-   rgb = mix(rgb, lab.layered_fog_color_density.rgb, layer_amount);
+ if !no_fog {
+   if lab.fog.y != 0.0 {
+     let distance = length(input.world - lab.eye_time.xyz);
+     let amount = compute_fog_factor(distance);
+     rgb = mix(rgb, lab.fog_color_start.rgb, amount);
+   }
+   if lab.layered_fog_heights_enabled.z != 0.0 {
+     let bottom_y = lab.layered_fog_heights_enabled.x;
+     let top_y = lab.layered_fog_heights_enabled.y;
+     let density = lab.layered_fog_color_density.w;
+     let span = max(top_y - bottom_y, 0.001);
+     let height_t = clamp((top_y - input.world.y) / span, 0.0, 1.0);
+     let dist = length(input.world - lab.eye_time.xyz);
+     let layer_amount = clamp(1.0 - exp(-dist * density * height_t), 0.0, 1.0);
+     rgb = mix(rgb, lab.layered_fog_color_density.rgb, layer_amount);
+   }
  }
  return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), source.a);
 }
+fn apply_projectors(world: vec3<f32>, normal: vec3<f32>, base_rgb: vec3<f32>) -> vec3<f32> {
+ let count = min(projectors.count.x, 8u);
+ if count == 0u { return base_rgb; }
+ if lab.controls.x != 0.0 && lab.controls.w >= 2.0 { return base_rgb; }
+ var rgb = base_rgb;
+ for (var i = 0u; i < count; i += 1u) {
+   let proj = projectors.projectors[i];
+   let is_ortho = proj.params.y > 0.5;
+   let local = (proj.inv_world * vec4<f32>(world, 1.0)).xyz;
+   let z = local.z;
+   let min_z = select(0.0001, 0.0, is_ortho);
+   if z <= min_z || z >= 1.0 { continue; }
+   let scale = select(z, 1.0, is_ortho);
+   let px = local.x / scale;
+   let py = local.y / scale;
+   if abs(px) > 1.0 || abs(py) > 1.0 { continue; }
+   let dir = proj.dir_reverse.xyz;
+   let reverse = proj.dir_reverse.w;
+   let facing = dot(normal, -dir);
+   if facing <= -reverse { continue; }
+   let facing_fade = smoothstep(-reverse, -reverse + 0.15, facing);
+   let edge = max(abs(px), abs(py));
+   let edge_fade = 1.0 - smoothstep(0.85, 1.0, edge);
+   let mode_u = u32(round(max(proj.params.x, 0.0)));
+   let is_blend = (mode_u & 1u) != 0u;
+   let fade_bits = mode_u & 12u;
+   var z_fade = 1.0;
+   if fade_bits == 4u {
+     z_fade = clamp(1.0 - z, 0.0, 1.0);
+   } else if fade_bits == 8u {
+     z_fade = clamp(1.0 - abs(z * 2.0 - 1.0), 0.0, 1.0);
+   }
+   let uv = vec2<f32>(px * 0.5 + 0.5, 0.5 - py * 0.5);
+   var proj_sample = vec4<f32>(1.0);
+   let layer_f = proj.params.z;
+   if layer_f >= -0.5 {
+     let layer_u = min(u32(round(layer_f)), 7u);
+     proj_sample = textureSampleLevel(projector_textures, projector_sampler, uv, layer_u, 0.0);
+   } else {
+     let shape = u32(round(max(proj.params.w, 0.0)));
+     let p = vec2<f32>(px, py);
+     if shape == 0u {
+       // Dual-beam headlight projection.
+       let left_d = length(vec2<f32>((px + 0.34) * 1.45, py * 1.35));
+       let right_d = length(vec2<f32>((px - 0.34) * 1.45, py * 1.35));
+       let left_beam = exp(-left_d * left_d * 2.2) * (1.0 - smoothstep(0.35, 1.0, left_d));
+       let right_beam = exp(-right_d * right_d * 2.2) * (1.0 - smoothstep(0.35, 1.0, right_d));
+       let center_r = length(vec2<f32>(px * 0.95, py * 1.15));
+       let fill = (1.0 - smoothstep(0.15, 0.98, center_r)) * 0.45;
+       let mask = clamp(max(left_beam, right_beam) * 0.95 + fill, 0.0, 1.0);
+       proj_sample = vec4<f32>(vec3<f32>(1.0), mask);
+     } else if shape == 1u {
+       // Radial brake / spotlight glow.
+       let r = length(p);
+       let mask = exp(-r * r * 2.6) * (1.0 - smoothstep(0.25, 1.0, r));
+       proj_sample = vec4<f32>(vec3<f32>(1.0), mask);
+     } else {
+       // Rounded-rect projected shadow.
+       let d = length(max(abs(p) - vec2<f32>(0.55, 0.70), vec2<f32>(0.0)));
+       let mask = 1.0 - smoothstep(0.05, 0.32, d);
+       proj_sample = vec4<f32>(vec3<f32>(1.0), mask);
+     }
+   }
+   let weight = proj.color_alpha.w * z_fade * edge_fade * facing_fade;
+   let proj_rgb = proj_sample.rgb * proj.color_alpha.rgb;
+   if is_blend {
+     rgb = mix(rgb, proj_rgb, clamp(proj_sample.a * weight, 0.0, 1.0));
+   } else {
+     rgb += proj_rgb * (proj_sample.a * weight);
+   }
+ }
+ return clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+}
 fn apply_dynamic_lights(world: vec3<f32>, normal: vec3<f32>, base_rgb: vec3<f32>) -> vec3<f32> {
- let count = min(dynamic_lights.count.x, 8u);
+ let count = min(dynamic_lights.count.x, arrayLength(&dynamic_lights.lights));
  if count == 0u { return base_rgb; }
  var accum = vec3<f32>(0.0);
  for (var i = 0u; i < count; i += 1u) {
@@ -144,8 +394,9 @@ fn apply_dynamic_lights(world: vec3<f32>, normal: vec3<f32>, base_rgb: vec3<f32>
    let radius = light.pos_radius.w;
    if radius <= 0.0 { continue; }
    let to_light = light.pos_radius.xyz - world;
-   let dist = length(to_light);
-   if dist >= radius { continue; }
+   let dist_sq = dot(to_light, to_light);
+   if dist_sq >= radius * radius { continue; }
+   let dist = sqrt(dist_sq);
    let t = clamp(1.0 - dist / radius, 0.0, 1.0);
    let atten = t * t;
    let ldir = to_light / max(dist, 0.0001);
@@ -155,8 +406,8 @@ fn apply_dynamic_lights(world: vec3<f32>, normal: vec3<f32>, base_rgb: vec3<f32>
      let cos_theta = select(dot(-ldir, sdir), 1.0, dist < 0.0001);
      let outer = light.dir_outer.w;
      let inner = light.inner_pad.x;
-     let t = clamp((cos_theta - outer) / max(inner - outer, 1e-6), 0.0, 1.0);
-     spot = t * t * (3.0 - 2.0 * t);
+     let st = clamp((cos_theta - outer) / max(inner - outer, 1e-6), 0.0, 1.0);
+     spot = st * st * (3.0 - 2.0 * st);
    }
    let ndotl = 0.35 + 0.65 * max(dot(normal, ldir), 0.0);
    accum += (base_rgb * 0.85 + vec3<f32>(0.15)) * light.color_intensity.rgb * (light.color_intensity.w * atten * spot * ndotl);
@@ -181,63 +432,170 @@ fn sample_sun_shadow(world_pos: vec3<f32>, strength_scale: f32) -> f32 {
  return mix(1.0 - lab.shadow_params.y * strength_scale, 1.0, pcf);
 }
 @fragment fn fragment_lab(input: Output) -> @location(0) vec4<f32> {
- if lab.planar_reflection.w > 0.5 && input.world.y < lab.planar_reflection.y { discard; }
+ if lab.planar_reflection.w > 0.5 && (dot(input.world, lab.planar_plane.xyz) + lab.planar_plane.w) < 0.0 { discard; }
  let normal = lab_normal(input);
  var source = textureSample(color_texture, color_sampler, input.uv);
  if lab.shadow_params.x > 0.5 {
    source = vec4<f32>(source.rgb * sample_sun_shadow(input.world, 1.0), source.a);
  }
- let color = lab_color(input, source, normal);
+ let color = lab_color(input, source, normal, false);
  let lit = apply_dynamic_lights(input.world, normal, color.rgb);
- return vec4<f32>(lit, color.a);
+ let projected = apply_projectors(input.world, normal, lit);
+ return vec4<f32>(projected, color.a);
 }
 // Host inspection cutoff, not reconstructed original alpha-test behavior.
 @fragment fn fragment_inspection_cutout(input: Output) -> @location(0) vec4<f32> {
- if lab.planar_reflection.w > 0.5 && input.world.y < lab.planar_reflection.y { discard; }
+ if lab.planar_reflection.w > 0.5 && (dot(input.world, lab.planar_plane.xyz) + lab.planar_plane.w) < 0.0 { discard; }
  let normal = lab_normal(input);
  let color = textureSample(color_texture, color_sampler, input.uv);
  if color.a < 0.5 { discard; }
- let lit = lab_color(input, color, normal);
+ let lit = lab_color(input, color, normal, false);
  return vec4<f32>(apply_dynamic_lights(input.world, normal, lit.rgb), lit.a);
 }
 
-struct MaterialParameters { color: vec4<f32>, cutoff: vec4<f32>, reflection: vec4<f32> };
+struct MaterialParameters {
+ color: vec4<f32>,
+ cutoff: vec4<f32>,
+ reflection: vec4<f32>,
+ env_params: vec4<f32>,
+ flags: vec4<f32>,
+};
 @group(2) @binding(0) var<uniform> material: MaterialParameters;
+@group(2) @binding(1) var env_texture: texture_2d<f32>;
+@group(2) @binding(2) var env_sampler: sampler;
 @group(3) @binding(0) var lighting_texture: texture_2d<f32>;
 @group(3) @binding(1) var lighting_sampler: sampler;
+fn effective_material(draw_id: u32) -> MaterialParameters {
+ let inst = draw_instances[draw_id];
+ var mat: MaterialParameters;
+ if (inst.skin_params.z & 1u) != 0u {
+   mat = MaterialParameters(
+     inst.mat_color,
+     inst.mat_cutoff,
+     inst.mat_reflection,
+     inst.mat_env_params,
+     inst.mat_flags,
+   );
+ } else {
+   mat = material;
+ }
+ if (inst.skin_params.z & 2u) != 0u {
+   mat.cutoff.y = 0.0;
+ }
+ return mat;
+}
 @fragment fn fs_shadow_cutout(input: ShadowCutoutOutput) {
- let alpha = textureSample(color_texture, color_sampler, input.uv).a * material.color.a;
- if alpha < material.cutoff.x { discard; }
+ let mat = effective_material(input.draw_id);
+ let alpha = textureSample(color_texture, color_sampler, input.uv).a * mat.color.a;
+ if alpha < mat.cutoff.x { discard; }
 }
 // Original material decisions only; legacy inspection and menu shaders above
 // keep their separately selected presentation policy.
-fn original_color(input: Output, normal: vec3<f32>) -> vec4<f32> {
+fn original_color(input: Output, normal: vec3<f32>, mat: MaterialParameters) -> vec4<f32> {
  var uv = input.uv;
- if lab.water_uv_scroll.z > 0.5 && lab.planar_reflection.x > 0.5 && material.reflection.w > 0.5 && abs(normal.y) > 0.85 && abs(input.world.y - lab.planar_reflection.y) < 1.5 {
+ if lab.water_uv_scroll.z > 0.5
+   && mat.flags.y > 0.5
+   && mat.reflection.w > 0.5
+   && abs(normal.y) > 0.85
+   && (lab.planar_reflection.x <= 0.5
+       || (lab.planar_reflection.y > 0.5
+           && abs(dot(input.world, lab.planar_plane.xyz) + lab.planar_plane.w) < 1.5))
+ {
    uv += lab.water_uv_scroll.xy;
  }
  let base = textureSample(color_texture, color_sampler, uv);
- var color = base * material.color;
- if material.cutoff.y == 1.0 {
+ var color = base * mat.color;
+ if mat.cutoff.y == 1.0 {
    let illumination = clamp(textureSample(lighting_texture, lighting_sampler, input.uv2).rgb + input.diffuse.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
    var rgb = illumination;
-   if material.cutoff.w != 0.0 { rgb = illumination * base.rgb * material.cutoff.z; }
+   if mat.cutoff.w != 0.0 { rgb = illumination * base.rgb * mat.cutoff.z; }
    color = vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), color.a);
- } else if material.cutoff.y == 2.0 {
-   color = vec4<f32>(clamp(base.rgb * input.diffuse.rgb * material.cutoff.z, vec3<f32>(0.0), vec3<f32>(1.0)), color.a);
+ } else if mat.cutoff.y == 2.0 {
+   color = vec4<f32>(clamp(base.rgb * input.diffuse.rgb * mat.cutoff.z, vec3<f32>(0.0), vec3<f32>(1.0)), color.a);
  }
- if color.a < material.cutoff.x { discard; }
+ if color.a < mat.cutoff.x { discard; }
  return color;
 }
 
-fn apply_reflection(world: vec3<f32>, normal: vec3<f32>, base_rgb: vec3<f32>, frag_pos: vec2<f32>) -> vec3<f32> {
- let strength = material.reflection.w;
+fn apply_reflection(world: vec3<f32>, normal: vec3<f32>, base_rgb: vec3<f32>, frag_pos: vec2<f32>, mat: MaterialParameters) -> vec3<f32> {
+ let strength = mat.reflection.w;
  if strength <= 0.001 { return base_rgb; }
  if lab.controls.x != 0.0 && lab.controls.w >= 2.0 { return base_rgb; }
  let to_eye = lab.eye_time.xyz - world;
  let to_eye_len = length(to_eye);
  let v = select(vec3<f32>(0.0, 0.0, 1.0), to_eye / max(to_eye_len, 0.0001), to_eye_len > 0.0001);
  let r = reflect(-v, normal);
+ var planar_weight = 0.0;
+ var planar_rgb = vec3<f32>(0.0);
+ var planar_is_water = false;
+ if mat.flags.y > 0.5 && lab.planar_reflection.x > 0.5 {
+   planar_is_water = lab.planar_reflection.y > 0.5;
+   let plane_dist = abs(dot(world, lab.planar_plane.xyz) + lab.planar_plane.w);
+   let inner_dist = select(0.12, 1.5, planar_is_water);
+   let max_dist = select(0.35, 4.0, planar_is_water);
+   let normal_align = abs(dot(normal, lab.planar_plane.xyz));
+   planar_weight = (1.0 - smoothstep(inner_dist, max_dist, plane_dist)) * smoothstep(0.85, 0.94, normal_align);
+   if planar_weight > 0.001 {
+     var refl_uv = frag_pos / max(lab.viewport_wind.xy, vec2<f32>(1.0));
+     if planar_is_water {
+       let t = lab.eye_time.w;
+       let ripple = lab.planar_reflection.z;
+       refl_uv += vec2<f32>(
+         sin(world.x * 1.3 + t * 2.4) * cos(world.z * 1.1 - t * 1.9),
+         cos(world.z * 1.4 + t * 2.1) * sin(world.x * 0.9 + t * 1.7),
+       ) * ripple;
+     }
+     refl_uv = clamp(refl_uv, vec2<f32>(0.002), vec2<f32>(0.998));
+     planar_rgb = textureSampleLevel(planar_reflection_texture, planar_reflection_sampler, refl_uv, 0.0).rgb;
+     if lab.viewport_wind.w != 0.0 {
+       planar_rgb = select(planar_rgb * 12.92, 1.055 * pow(max(planar_rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - 0.055, planar_rgb > vec3<f32>(0.0031308));
+     }
+   }
+ }
+ if planar_weight <= 0.001 && mat.env_params.x > 0.5 {
+   let env_mode = u32(round(max(mat.env_params.y, 0.0)));
+   let env_blend = u32(round(max(mat.env_params.z, 0.0)));
+   let env_scale = select(mat.env_params.w, 1.0, abs(mat.env_params.w) < 1e-5);
+   let env_ofs = mat.flags.zw;
+   var env_uv = vec2<f32>(0.5, 0.5);
+   if env_mode == 0u {
+     // ENVMODE_REFLECT_Z
+     env_uv = vec2<f32>(r.x * 0.5 + 0.5, 0.5 - r.y * 0.5) * env_scale + env_ofs;
+   } else if env_mode == 1u {
+     // ENVMODE_REFLECT_Y
+     env_uv = vec2<f32>(r.x * 0.5 + 0.5, r.z * 0.5 + 0.5) * env_scale + env_ofs;
+   } else if env_mode == 2u {
+     // ENVMODE_PROJECT_Y
+     env_uv = vec2<f32>(world.x, world.z) * env_scale + env_ofs;
+   } else if env_mode == 3u {
+     // ENVMODE_PROJECT_X
+     env_uv = vec2<f32>(world.z, -world.y) * env_scale + env_ofs;
+   } else {
+     // ENVMODE_PROJECT_Z (4u)
+     env_uv = vec2<f32>(world.x, -world.y) * env_scale + env_ofs;
+   }
+   let env_sample = textureSampleLevel(env_texture, env_sampler, env_uv, 0.0);
+   let env_tex_rgb = env_sample.rgb * mat.reflection.rgb;
+   let factor = clamp(strength, 0.0, 1.0);
+   var out_rgb = base_rgb;
+   if env_blend == 2u {
+     // ENVBLEND_ALPHA
+     out_rgb = mix(base_rgb, env_tex_rgb, clamp(env_sample.a * factor, 0.0, 1.0));
+   } else if env_blend == 3u {
+     // ENVBLEND_MODULATE
+     out_rgb = mix(base_rgb, base_rgb * env_tex_rgb, factor);
+   } else if env_blend == 4u {
+     // ENVBLEND_MODULATE2X
+     out_rgb = mix(base_rgb, clamp(base_rgb * env_tex_rgb * 2.0, vec3<f32>(0.0), vec3<f32>(1.0)), factor);
+   } else if env_blend == 5u {
+     // ENVBLEND_ADD
+     out_rgb = base_rgb + env_tex_rgb * factor;
+   } else {
+     // ENVBLEND_FACTOR (1u default)
+     out_rgb = mix(base_rgb, env_tex_rgb, factor);
+   }
+   return clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+ }
  let horizon = lab.fog_color_start.rgb;
  let zenith = mix(vec3<f32>(0.24, 0.38, 0.58), horizon, 0.25);
  let ground = vec3<f32>(0.14, 0.13, 0.12);
@@ -246,39 +604,30 @@ fn apply_reflection(world: vec3<f32>, normal: vec3<f32>, base_rgb: vec3<f32>, fr
  let sky_env = mix(horizon, zenith, pow(up_t, 0.65));
  let ground_env = mix(horizon * 0.55, ground, pow(down_t, 0.55));
  var env_rgb = mix(ground_env, sky_env, smoothstep(-0.08, 0.08, r.y));
- if lab.planar_reflection.x > 0.5 {
-   let plane_dist = abs(world.y - lab.planar_reflection.y);
-   let planar_weight = (1.0 - smoothstep(1.5, 4.0, plane_dist)) * smoothstep(0.85, 0.94, abs(normal.y));
-   if planar_weight > 0.001 {
-     var refl_uv = frag_pos / max(lab.viewport_wind.xy, vec2<f32>(1.0));
-     let t = lab.eye_time.w;
-     let ripple = lab.planar_reflection.z;
-     refl_uv += vec2<f32>(
-       sin(world.x * 1.3 + t * 2.4) * cos(world.z * 1.1 - t * 1.9),
-       cos(world.z * 1.4 + t * 2.1) * sin(world.x * 0.9 + t * 1.7),
-     ) * ripple;
-     refl_uv = clamp(refl_uv, vec2<f32>(0.002), vec2<f32>(0.998));
-     var planar_rgb = textureSampleLevel(planar_reflection_texture, planar_reflection_sampler, refl_uv, 0.0).rgb;
-     if lab.viewport_wind.w != 0.0 {
-       planar_rgb = select(planar_rgb * 12.92, 1.055 * pow(max(planar_rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - 0.055, planar_rgb > vec3<f32>(0.0031308));
-     }
-     env_rgb = mix(env_rgb, clamp(planar_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 0.85 * planar_weight);
+ var planar_mirror_weight = 0.0;
+ if planar_weight > 0.001 {
+   let blend_cap = select(0.95, 0.85, planar_is_water);
+   env_rgb = mix(env_rgb, clamp(planar_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), blend_cap * planar_weight);
+   if !planar_is_water {
+     planar_mirror_weight = planar_weight;
    }
  }
  let sun_raw = lab.sun_direction_ambient.xyz;
  let sun_len = length(sun_raw);
  let sun_dir = select(vec3<f32>(0.0, 1.0, 0.0), sun_raw / max(sun_len, 0.0001), sun_len > 0.0001);
  let sun_spec = pow(max(dot(r, sun_dir), 0.0), 28.0);
- let sun_glint = lab.sun_color_intensity.rgb * (lab.sun_color_intensity.w * sun_spec * strength) * material.reflection.rgb;
+ let sun_glint = lab.sun_color_intensity.rgb * (lab.sun_color_intensity.w * sun_spec * strength) * mat.reflection.rgb;
  let ndotv = clamp(dot(normal, v), 0.0, 1.0);
- let fresnel = 0.25 + 0.75 * pow(1.0 - ndotv, 3.0);
- let mix_factor = clamp(strength * fresnel, 0.0, 0.92);
- let rgb = mix(base_rgb, env_rgb * material.reflection.rgb, mix_factor) + sun_glint;
+ let fresnel_base = 0.25 + 0.75 * pow(1.0 - ndotv, 3.0);
+ let fresnel = mix(fresnel_base, 1.0, planar_mirror_weight);
+ let mix_cap = mix(0.92, 0.95, planar_mirror_weight);
+ let mix_factor = clamp(strength * fresnel, 0.0, mix_cap);
+ let rgb = mix(base_rgb, env_rgb * mat.reflection.rgb, mix_factor) + sun_glint;
  return clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-fn apply_dynamic_mesh_lighting(input: Output, normal: vec3<f32>, base_rgb: vec3<f32>) -> vec3<f32> {
- if lab.water_uv_scroll.w < 0.5 || material.cutoff.y != 0.0 || dot(input.normal, input.normal) <= 1e-4 {
+fn apply_dynamic_mesh_lighting(input: Output, normal: vec3<f32>, base_rgb: vec3<f32>, mat: MaterialParameters) -> vec3<f32> {
+ if lab.water_uv_scroll.w < 0.5 || mat.cutoff.y != 0.0 || dot(input.normal, input.normal) <= 1e-4 {
    return base_rgb;
  }
  if lab.controls.x != 0.0 && lab.controls.w != 0.0 {
@@ -305,31 +654,33 @@ fn apply_dynamic_mesh_lighting(input: Output, normal: vec3<f32>, base_rgb: vec3<
 }
 
 fn shade_original(input: Output) -> vec4<f32> {
+ let mat = effective_material(input.draw_id);
  let normal = surface_normal(input);
- let base = original_color(input, normal);
- var surface_rgb = apply_dynamic_mesh_lighting(input, normal, base.rgb);
+ let base = original_color(input, normal, mat);
+ var surface_rgb = apply_dynamic_mesh_lighting(input, normal, base.rgb, mat);
  if lab.shadow_params.x > 0.5 {
    var shadow_scale = 1.0;
-   if material.cutoff.y == 1.0 {
+   if mat.cutoff.y == 1.0 {
      let lm_luma = dot(surface_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
      shadow_scale = mix(0.35, 0.65, clamp((lm_luma - 0.15) / 0.50, 0.0, 1.0));
    }
    surface_rgb *= sample_sun_shadow(input.world, shadow_scale);
  }
- let color = lab_color(input, vec4<f32>(surface_rgb, base.a), normal);
+ surface_rgb = apply_projectors(input.world, normal, surface_rgb);
+ let color = lab_color(input, vec4<f32>(surface_rgb, base.a), normal, mat.flags.x > 0.5);
  let lit = apply_dynamic_lights(input.world, normal, color.rgb);
- return vec4<f32>(apply_reflection(input.world, normal, lit, input.position.xy), color.a);
+ return vec4<f32>(apply_reflection(input.world, normal, lit, input.position.xy, mat), color.a);
 }
 
 @fragment fn fragment_original(input: Output) -> @location(0) vec4<f32> {
- if lab.planar_reflection.w > 0.5 && input.world.y < lab.planar_reflection.y { discard; }
+ if lab.planar_reflection.w > 0.5 && (dot(input.world, lab.planar_plane.xyz) + lab.planar_plane.w) < 0.0 { discard; }
  return shade_original(input);
 }
 
 // An sRGB attachment encodes shader RGB on write. Decode the original code
 // values here so opaque Original draws retain their source color bytes.
 @fragment fn fragment_original_srgb(input: Output) -> @location(0) vec4<f32> {
- if lab.planar_reflection.w > 0.5 && input.world.y < lab.planar_reflection.y { discard; }
+ if lab.planar_reflection.w > 0.5 && (dot(input.world, lab.planar_plane.xyz) + lab.planar_plane.w) < 0.0 { discard; }
  let color = shade_original(input);
  let rgb = select(color.rgb / 12.92, pow((color.rgb + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), color.rgb > vec3<f32>(0.04045));
  return vec4<f32>(rgb, color.a);
@@ -564,4 +915,63 @@ struct WorldFxOutput {
    out_rgb = select(out_rgb / 12.92, pow((out_rgb + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), out_rgb > vec3<f32>(0.04045));
  }
  return vec4<f32>(out_rgb, clamp(alpha, 0.0, 1.0));
+}
+
+// Textured & animated 3D world FX sprites (smoke sheets, explosion sprites, decals, particle atlases).
+struct TexturedWorldFxOutput {
+ @builtin(position) position: vec4<f32>,
+ @location(0) uv: vec2<f32>,
+ @location(1) color: vec4<f32>,
+ @location(2) world: vec3<f32>,
+ @location(3) blend_flag: f32,
+};
+@vertex fn vertex_world_fx_textured(
+ @location(0) position: vec3<f32>,
+ @location(1) uv: vec2<f32>,
+ @location(2) color: vec4<f32>,
+ @location(3) blend_flag: f32,
+) -> TexturedWorldFxOutput {
+ var result: TexturedWorldFxOutput;
+ result.position = camera.view_projection * vec4<f32>(position, 1.0);
+ result.uv = uv;
+ result.color = color;
+ result.world = position;
+ result.blend_flag = blend_flag;
+ return result;
+}
+@fragment fn fragment_world_fx_textured(input: TexturedWorldFxOutput) -> @location(0) vec4<f32> {
+ let sampled = textureSample(color_texture, color_sampler, input.uv) * input.color;
+ if sampled.a < 0.002 { discard; }
+ var rgb = sampled.rgb;
+ let is_additive = input.blend_flag > 0.5;
+ if lab.controls.x != 0.0 {
+   if lab.fog.y != 0.0 {
+     let dist = length(input.world - lab.eye_time.xyz);
+     let fog_t = compute_fog_factor(dist);
+     if is_additive {
+       rgb *= (1.0 - fog_t);
+     } else {
+       rgb = mix(rgb, lab.fog_color_start.rgb, fog_t);
+     }
+   }
+   if lab.layered_fog_heights_enabled.z != 0.0 {
+     let bottom_y = lab.layered_fog_heights_enabled.x;
+     let top_y = lab.layered_fog_heights_enabled.y;
+     let density = lab.layered_fog_color_density.w;
+     let span = max(top_y - bottom_y, 0.001);
+     let height_t = clamp((top_y - input.world.y) / span, 0.0, 1.0);
+     let dist = length(input.world - lab.eye_time.xyz);
+     let layer_t = clamp(1.0 - exp(-dist * density * height_t), 0.0, 1.0);
+     if is_additive {
+       rgb *= (1.0 - layer_t);
+     } else {
+       rgb = mix(rgb, lab.layered_fog_color_density.rgb, layer_t);
+     }
+   }
+ }
+ var out_rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+ if lab.viewport_wind.w != 0.0 {
+   out_rgb = select(out_rgb / 12.92, pow((out_rgb + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), out_rgb > vec3<f32>(0.04045));
+ }
+ return vec4<f32>(out_rgb, clamp(sampled.a, 0.0, 1.0));
 }

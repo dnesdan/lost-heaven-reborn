@@ -31,7 +31,7 @@ use lhr_engine::{
     frame_transform::FrameKey, mission_load_session::MissionLoadSession,
     scene_ownership::SectorKey, scene_weather,
 };
-use lhr_render::{DebugView, LabEnvironment, Renderer, Weather};
+use lhr_render::{DebugView, FogMode, LabEnvironment, Renderer, Weather};
 
 /// Default camera far clip plane in meters when a scene has no active camera.
 const DEFAULT_CAMERA_FAR_M: f32 = 280.0;
@@ -53,10 +53,12 @@ const FALLBACK_NIGHT_SKY: [f32; 3] = [0.065, 0.095, 0.165];
 /// Nighttime Lost Heaven fallback atmospheric street-haze fog color.
 const FALLBACK_NIGHT_FOG: [f32; 3] = [0.075, 0.095, 0.145];
 
-/// Extracted `I3DLIGHT_FOG` / `I3DLIGHT_POINTFOG` parameters from a live scene.
+/// Extracted `I3DLIGHT_FOG` / `I3DLIGHT_POINTAMBIENT` / `I3DLIGHT_POINTFOG`
+/// parameters from a live scene.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ExtractedFogLight {
-    /// LS3DF light type (`5` = `I3DLIGHT_FOG`, `7` = `I3DLIGHT_POINTFOG`).
+    /// LS3DF light type (`5` = `I3DLIGHT_FOG`, `6` = `I3DLIGHT_POINTAMBIENT`,
+    /// `7` = `I3DLIGHT_POINTFOG`).
     pub light_type: u32,
     /// Unscaled diffuse RGB (`0.0..=1.0`).
     pub color: [f32; 3],
@@ -64,6 +66,11 @@ pub struct ExtractedFogLight {
     pub near_frac: f32,
     /// Far fog fraction (`range[1] * 0.01`, e.g. `1.00` for 100%).
     pub far_frac: f32,
+    /// Fog attenuation mode (`Linear`, `Exp`, or `Exp2`).
+    pub fog_mode: FogMode,
+    /// Raw exponential fog density (`light.range[0].clamp(0.0, 10.0)` for
+    /// `Exp` / `Exp2`, `0.0` for `Linear`).
+    pub density: f32,
 }
 
 /// Extracted `I3DLIGHT_LAYEREDFOG` (type `8`) height-attenuated fog parameters.
@@ -213,6 +220,60 @@ pub fn presentation_camera_eye(
     reflect_eye_to_gpu(fallback_pc_pos)
 }
 
+fn extract_fog_light_fields(
+    light_type: u32,
+    raw_color: [f32; 3],
+    range: [f32; 2],
+    near_scaled: f32,
+    far_scaled: f32,
+) -> Option<ExtractedFogLight> {
+    let fog_mode = match light_type {
+        5 => FogMode::Linear,
+        6 => FogMode::Exp,
+        7 => FogMode::Exp2,
+        _ => return None,
+    };
+    let color = sanitize_rgb(raw_color);
+    if !rgb_is_nonzero(color) {
+        return None;
+    }
+    let (near_frac, far_frac) = if far_scaled.is_finite() && far_scaled > 0.0 {
+        (
+            if near_scaled.is_finite() {
+                near_scaled
+            } else {
+                0.0
+            },
+            far_scaled,
+        )
+    } else {
+        (
+            if range[0].is_finite() {
+                range[0] * 0.01
+            } else {
+                0.2
+            },
+            if range[1].is_finite() && range[1] > 0.0 {
+                range[1] * 0.01
+            } else {
+                1.0
+            },
+        )
+    };
+    let density = match light_type {
+        6 | 7 if range[0].is_finite() => range[0].clamp(0.0, 10.0),
+        _ => 0.0,
+    };
+    Some(ExtractedFogLight {
+        light_type,
+        color,
+        near_frac,
+        far_frac,
+        fog_mode,
+        density,
+    })
+}
+
 fn read_fog_light_from_key(
     arena: &lhr_engine::model_loading::ModelArena,
     key: FrameKey,
@@ -222,46 +283,69 @@ fn read_fog_light_from_key(
         return None;
     }
     let light = arena.light(key).ok()?;
-    if !matches!(light.light_type, 5 | 7) {
-        return None;
+    extract_fog_light_fields(
+        light.light_type,
+        light.color,
+        light.range,
+        light.near_scaled,
+        light.far_scaled,
+    )
+}
+
+fn candidate_sector_order(
+    camera_sector: Option<SectorKey>,
+    primary_sector: SectorKey,
+) -> [Option<SectorKey>; 2] {
+    match camera_sector {
+        Some(sec) if sec != primary_sector => [Some(sec), Some(primary_sector)],
+        _ => [Some(primary_sector), None],
     }
-    let color = sanitize_rgb(light.color);
-    if !rgb_is_nonzero(color) {
-        return None;
+}
+
+fn read_sector_fog_light(
+    arena: &lhr_engine::model_loading::ModelArena,
+    sector_key: SectorKey,
+) -> Option<ExtractedFogLight> {
+    let sector = arena.sector(sector_key).ok()?;
+    // Fast-path: sector's selected fog_light pointer.
+    if let Some(fog_key) = sector.fog_light {
+        if let Some(fog) = read_fog_light_from_key(arena, fog_key) {
+            return Some(fog);
+        }
     }
-    let (near_frac, far_frac) = if light.far_scaled.is_finite() && light.far_scaled > 0.0 {
-        (
-            if light.near_scaled.is_finite() {
-                light.near_scaled
-            } else {
-                0.0
-            },
-            light.far_scaled,
-        )
-    } else {
-        (
-            if light.range[0].is_finite() {
-                light.range[0] * 0.01
-            } else {
-                0.2
-            },
-            if light.range[1].is_finite() && light.range[1] > 0.0 {
-                light.range[1] * 0.01
-            } else {
-                1.0
-            },
-        )
-    };
-    Some(ExtractedFogLight {
-        light_type: light.light_type,
-        color,
-        near_frac,
-        far_frac,
-    })
+    // Fallback scan over active lights of type 5 | 6 | 7 in this sector.
+    for &light_key in &sector.lights {
+        if let Some(fog) = read_fog_light_from_key(arena, light_key) {
+            return Some(fog);
+        }
+    }
+    None
+}
+
+fn select_fog_light_for_sectors<F>(
+    candidate_sectors: [Option<SectorKey>; 2],
+    mut read_sector_fog: F,
+) -> Option<ExtractedFogLight>
+where
+    F: FnMut(SectorKey) -> Option<ExtractedFogLight>,
+{
+    for sector_key in candidate_sectors.into_iter().flatten() {
+        if let Some(fog) = read_sector_fog(sector_key) {
+            return Some(fog);
+        }
+    }
+    None
 }
 
 /// Extract real fog, ambient, directional sun, camera far-plane, and weather
 /// words directly from a live [`MissionLoadSession`].
+///
+/// # Ordering invariant
+///
+/// Callers must run a scene snapshot pass (`snapshot_loaded_resident_scene` or
+/// `snapshot_loaded_scene`) before calling this function so that
+/// `ModelArena::camera_update` -> `ModelArena::scene_get_sector` has already
+/// refreshed the active camera's live `cam.sector` membership.
 pub fn extract_scene_atmosphere(session: &MissionLoadSession) -> ExtractedSceneAtmosphere {
     let mut out = ExtractedSceneAtmosphere::default();
     let Ok(Some(scene_key)) = session.scene() else {
@@ -286,11 +370,14 @@ pub fn extract_scene_atmosphere(session: &MissionLoadSession) -> ExtractedSceneA
         }
     }
 
-    // Check camera sector first, then Primary sector (deduplicated, allocation-free).
-    let candidate_sectors: [Option<SectorKey>; 2] = match camera_sector {
-        Some(sec) if sec != primary_sector => [Some(sec), Some(primary_sector)],
-        _ => [Some(primary_sector), None],
-    };
+    // Check active camera's live sector first, then Primary sector (deduplicated, allocation-free).
+    let candidate_sectors = candidate_sector_order(camera_sector, primary_sector);
+
+    // Resolve fog from the active camera sector first (its `fog_light` or active
+    // lights of type 5 | 6 | 7) before falling back to `primary_sector`.
+    out.fog_light = select_fog_light_for_sectors(candidate_sectors, |sector_key| {
+        read_sector_fog_light(arena, sector_key)
+    });
 
     let mut best_ambient_lum: f32 = 0.0;
     let mut best_sun_lum: f32 = 0.0;
@@ -300,14 +387,7 @@ pub fn extract_scene_atmosphere(session: &MissionLoadSession) -> ExtractedSceneA
             continue;
         };
 
-        // Fast-path: sector's selected fog_light pointer.
-        if out.fog_light.is_none() {
-            if let Some(fog_key) = sector.fog_light {
-                out.fog_light = read_fog_light_from_key(arena, fog_key);
-            }
-        }
-
-        // Single pass over sector lights for fallback fog, ambient, and sun.
+        // Single pass over sector lights for layered fog, ambient, and directional sun.
         for &light_key in &sector.lights {
             let Ok(state) = arena.state(light_key) else {
                 continue;
@@ -319,9 +399,6 @@ pub fn extract_scene_atmosphere(session: &MissionLoadSession) -> ExtractedSceneA
                 continue;
             };
             match light.light_type {
-                5 | 7 if out.fog_light.is_none() => {
-                    out.fog_light = read_fog_light_from_key(arena, light_key);
-                }
                 8 if out.layered_fog.is_none() => {
                     // I3DLIGHT_LAYEREDFOG: height-attenuated ground/river mist.
                     let color = sanitize_rgb(light.color);
@@ -486,43 +563,73 @@ pub fn build_lab_environment_with_draw_distance(
         None => is_night_mission(mission_name),
     };
 
-    // 1. Fog parameters from real I3DLIGHT_FOG / I3DLIGHT_POINTFOG, or authentic fallback.
-    let (fog_color, fog_start, fog_end, fog_from_scene) = match atmosphere.fog_light {
-        Some(fog) if rgb_is_nonzero(sanitize_rgb(fog.color)) => {
-            let color = sanitize_rgb(fog.color);
-            let (start, end) = if fog.light_type == 5 {
-                let far_frac = if fog.far_frac.is_finite() && fog.far_frac > 0.01 {
-                    fog.far_frac.clamp(0.05, 10.0)
+    let defaults = LabEnvironment::default();
+
+    // 1. Fog parameters from real I3DLIGHT_FOG / I3DLIGHT_POINTAMBIENT /
+    //    I3DLIGHT_POINTFOG, or authentic fallback.
+    let (fog_color, fog_start, fog_end, fog_mode, fog_density, fog_from_scene) =
+        match atmosphere.fog_light {
+            Some(fog) if rgb_is_nonzero(sanitize_rgb(fog.color)) => {
+                let color = sanitize_rgb(fog.color);
+                let mode = fog.fog_mode;
+                let density =
+                    if matches!(mode, FogMode::Exp | FogMode::Exp2) && fog.density.is_finite() {
+                        let base = fog.density.clamp(0.0, 10.0);
+                        if dist_scale > 0.0 {
+                            (base / dist_scale).clamp(0.0, 10.0)
+                        } else {
+                            base
+                        }
+                    } else {
+                        0.0
+                    };
+                let (start, end) = if mode == FogMode::Linear {
+                    let far_frac = if fog.far_frac.is_finite() && fog.far_frac > 0.01 {
+                        fog.far_frac.clamp(0.05, 10.0)
+                    } else {
+                        1.0
+                    };
+                    let near_frac = if fog.near_frac.is_finite() {
+                        fog.near_frac.clamp(0.0, 0.98)
+                    } else {
+                        0.25
+                    };
+                    let end = (camera_far * far_frac).clamp(15.0, 100_000.0);
+                    let start = (end * near_frac).clamp(0.0, end - 1.0);
+                    (start, end)
                 } else {
-                    1.0
+                    let end = (camera_far * 0.95).clamp(15.0, 100_000.0);
+                    let start = (end * 0.20).clamp(0.0, end - 1.0);
+                    (start, end)
                 };
-                let near_frac = if fog.near_frac.is_finite() {
-                    fog.near_frac.clamp(0.0, 0.98)
-                } else {
-                    0.25
-                };
-                let end = (camera_far * far_frac).clamp(15.0, 100_000.0);
-                let start = (end * near_frac).clamp(0.0, end - 1.0);
-                (start, end)
-            } else {
-                let end = (camera_far * 0.95).clamp(15.0, 100_000.0);
-                let start = (end * 0.20).clamp(0.0, end - 1.0);
-                (start, end)
-            };
-            (color, start, end, true)
-        }
-        _ => {
-            if night_hint {
-                let end = (camera_far * 0.90).clamp(40.0, 100_000.0);
-                let start = (end * 0.20).clamp(15.0, end - 1.0);
-                (FALLBACK_NIGHT_FOG, start, end, false)
-            } else {
-                let end = camera_far.clamp(60.0, 100_000.0);
-                let start = (end * 0.30).clamp(20.0, end - 1.0);
-                (FALLBACK_DAY_FOG, start, end, false)
+                (color, start, end, mode, density, true)
             }
-        }
-    };
+            _ => {
+                if night_hint {
+                    let end = (camera_far * 0.90).clamp(40.0, 100_000.0);
+                    let start = (end * 0.20).clamp(15.0, end - 1.0);
+                    (
+                        FALLBACK_NIGHT_FOG,
+                        start,
+                        end,
+                        FogMode::Linear,
+                        defaults.fog_density,
+                        false,
+                    )
+                } else {
+                    let end = camera_far.clamp(60.0, 100_000.0);
+                    let start = (end * 0.30).clamp(20.0, end - 1.0);
+                    (
+                        FALLBACK_DAY_FOG,
+                        start,
+                        end,
+                        FogMode::Linear,
+                        defaults.fog_density,
+                        false,
+                    )
+                }
+            }
+        };
 
     // 2. Sky clear color (`background`), harmonized with real scene fog + ambient.
     let background = match (fog_from_scene, ambient_color) {
@@ -599,7 +706,6 @@ pub fn build_lab_environment_with_draw_distance(
         (Weather::Clear, 0.0, 0.15, false)
     };
 
-    let defaults = LabEnvironment::default();
     let (
         layered_fog_enabled,
         layered_fog_color,
@@ -634,6 +740,9 @@ pub fn build_lab_environment_with_draw_distance(
         ),
     };
 
+    let fog_end = fog_end.max(fog_start + 1.0).min(100_000.0);
+    let fog_start = fog_start.min(fog_end - 1.0).max(0.0);
+
     let env = LabEnvironment {
         enabled: true,
         background,
@@ -645,9 +754,11 @@ pub fn build_lab_environment_with_draw_distance(
         exposure: 1.0,
         saturation: 1.0,
         fog_start,
-        fog_end: fog_end.max(fog_start + 1.0),
+        fog_end,
         fog_color,
         fog_enabled: true,
+        fog_mode,
+        fog_density,
         weather,
         precipitation,
         wind,
@@ -776,6 +887,8 @@ mod tests {
                 color: [0.333, 0.376, 0.400],
                 near_frac: 0.30,
                 far_frac: 1.00,
+                fog_mode: FogMode::Linear,
+                density: 0.0,
             }),
             layered_fog: None,
             ambient_color: Some([0.4693, 0.5512, 0.6981]),
@@ -822,6 +935,8 @@ mod tests {
                 color: [0.067, 0.086, 0.141],
                 near_frac: 0.20,
                 far_frac: 0.90,
+                fog_mode: FogMode::Linear,
+                density: 0.0,
             }),
             layered_fog: None,
             ambient_color: Some([0.1083, 0.1272, 0.1611]),
@@ -921,6 +1036,8 @@ mod tests {
                 color: [f32::NAN, 0.5, f32::INFINITY],
                 near_frac: f32::NAN,
                 far_frac: -5.0,
+                fog_mode: FogMode::Linear,
+                density: f32::NAN,
             }),
             layered_fog: None,
             ambient_color: Some([f32::NEG_INFINITY, 2.5, 0.5]),
@@ -1003,6 +1120,202 @@ mod tests {
                     "axis {axis} mismatch for dir={dir:?}: got {gpu_sun:?}, expected {expected:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn point_ambient_type_6_produces_exp_fog_with_raw_density() {
+        let fog = extract_fog_light_fields(6, [0.22, 0.25, 0.30], [0.045, 100.0], 0.00045, 1.0)
+            .expect("type 6 fog light");
+        assert_eq!(fog.light_type, 6);
+        assert_eq!(fog.fog_mode, FogMode::Exp);
+        assert!((fog.density - 0.045).abs() < 1e-6);
+
+        let clamped_hi =
+            extract_fog_light_fields(6, [0.2, 0.2, 0.2], [25.0, 100.0], 0.25, 1.0).unwrap();
+        assert_eq!(clamped_hi.density, 10.0);
+        let clamped_lo =
+            extract_fog_light_fields(6, [0.2, 0.2, 0.2], [-3.0, 100.0], -0.03, 1.0).unwrap();
+        assert_eq!(clamped_lo.density, 0.0);
+        let nonfinite =
+            extract_fog_light_fields(6, [0.2, 0.2, 0.2], [f32::NAN, 100.0], f32::NAN, 1.0).unwrap();
+        assert_eq!(nonfinite.density, 0.0);
+
+        let atmo = ExtractedSceneAtmosphere {
+            fog_light: Some(fog),
+            camera_far: 240.0,
+            ..ExtractedSceneAtmosphere::default()
+        };
+        let (env, fog_real, _, _) = build_lab_environment(&atmo, "freeride");
+        assert!(env.validate().is_ok());
+        assert!(fog_real);
+        assert!(env.fog_enabled);
+        assert_eq!(env.fog_mode, FogMode::Exp);
+        assert!((env.fog_density - 0.045).abs() < 1e-6);
+        assert!(env.fog_start < env.fog_end);
+        assert_eq!(env.fog_color, [0.22, 0.25, 0.30]);
+    }
+
+    #[test]
+    fn point_fog_type_7_produces_exp2_fog_with_raw_density() {
+        let fog = extract_fog_light_fields(7, [0.18, 0.14, 0.10], [0.032, 80.0], 0.00032, 0.8)
+            .expect("type 7 fog light");
+        assert_eq!(fog.light_type, 7);
+        assert_eq!(fog.fog_mode, FogMode::Exp2);
+        assert!((fog.density - 0.032).abs() < 1e-6);
+
+        let atmo = ExtractedSceneAtmosphere {
+            fog_light: Some(fog),
+            camera_far: 200.0,
+            ..ExtractedSceneAtmosphere::default()
+        };
+        let (env, fog_real, _, _) = build_lab_environment(&atmo, "freeride");
+        assert!(env.validate().is_ok());
+        assert!(fog_real);
+        assert!(env.fog_enabled);
+        assert_eq!(env.fog_mode, FogMode::Exp2);
+        assert!((env.fog_density - 0.032).abs() < 1e-6);
+        assert!(env.fog_start < env.fog_end);
+        assert_eq!(env.fog_color, [0.18, 0.14, 0.10]);
+    }
+
+    #[test]
+    fn interior_sector_fog_overrides_exterior_primary_sector_fog() {
+        use lhr_engine::{
+            model_loading::ModelArena, native_precision::Pc24PrecisionState,
+            scene_resources::SceneScreen,
+        };
+
+        struct TestScreen;
+        impl SceneScreen for TestScreen {
+            type Error = ();
+            fn screen_sy(&mut self) -> Result<i32, Self::Error> {
+                Ok(600)
+            }
+            fn screen_sx(&mut self) -> Result<i32, Self::Error> {
+                Ok(800)
+            }
+        }
+
+        let exterior_fog =
+            extract_fog_light_fields(5, [0.333, 0.376, 0.400], [30.0, 100.0], 0.30, 1.0)
+                .expect("exterior fog");
+        let interior_fog =
+            extract_fog_light_fields(6, [0.14, 0.11, 0.08], [0.04, 100.0], 0.0004, 1.0)
+                .expect("interior fog");
+
+        Pc24PrecisionState::default().run(|| {
+            let mut arena = ModelArena::default();
+            let scene = arena.construct_scene_owner_prefix().unwrap();
+            let primary = arena.scene(scene).unwrap().sectors[0];
+            let interior = arena.create_scene_sector(scene).unwrap();
+            arena
+                .set_frame_bound_volume(interior.frame(), [[-5.0, -5.0, -5.0], [5.0, 5.0, 5.0]])
+                .unwrap();
+
+            let mut screen = TestScreen;
+            let camera = arena.create_camera(&mut screen).unwrap();
+            arena.scene_set_active_camera(scene, Some(camera)).unwrap();
+
+            // Inside interior sector (e.g. `sector && hala`): camera sector overrides primary.
+            arena.camera_set_position(camera, [0.0, 0.0, 0.0]).unwrap();
+            arena.camera_update(camera).unwrap();
+            let inside_sector = arena.camera(camera).unwrap().sector;
+            assert_eq!(inside_sector, Some(interior));
+
+            let inside_order = candidate_sector_order(inside_sector, primary);
+            assert_eq!(inside_order, [Some(interior), Some(primary)]);
+
+            let selected_inside = select_fog_light_for_sectors(inside_order, |sec| {
+                if sec == interior {
+                    Some(interior_fog)
+                } else if sec == primary {
+                    Some(exterior_fog)
+                } else {
+                    None
+                }
+            });
+            assert_eq!(selected_inside, Some(interior_fog));
+
+            let (inside_env, fog_real, _, _) = build_lab_environment(
+                &ExtractedSceneAtmosphere {
+                    fog_light: selected_inside,
+                    camera_far: 280.0,
+                    ..ExtractedSceneAtmosphere::default()
+                },
+                "freeride",
+            );
+            assert!(inside_env.validate().is_ok());
+            assert!(fog_real);
+            assert_eq!(inside_env.fog_mode, FogMode::Exp);
+            assert_eq!(inside_env.fog_color, [0.14, 0.11, 0.08]);
+            assert!((inside_env.fog_density - 0.04).abs() < 1e-6);
+
+            // If an interior sector defines no fog light, fall back cleanly to primary sector.
+            let fallback_inside = select_fog_light_for_sectors(inside_order, |sec| {
+                if sec == primary {
+                    Some(exterior_fog)
+                } else {
+                    None
+                }
+            });
+            assert_eq!(fallback_inside, Some(exterior_fog));
+
+            // Stepping back outside switches `cam.sector` to `primary`, restoring exterior fog.
+            arena
+                .camera_set_position(camera, [50.0, 0.0, 50.0])
+                .unwrap();
+            arena.camera_update(camera).unwrap();
+            let outside_sector = arena.camera(camera).unwrap().sector;
+            assert_eq!(outside_sector, Some(primary));
+
+            let outside_order = candidate_sector_order(outside_sector, primary);
+            assert_eq!(outside_order, [Some(primary), None]);
+            let selected_outside = select_fog_light_for_sectors(outside_order, |sec| {
+                if sec == interior {
+                    Some(interior_fog)
+                } else if sec == primary {
+                    Some(exterior_fog)
+                } else {
+                    None
+                }
+            });
+            assert_eq!(selected_outside, Some(exterior_fog));
+        });
+    }
+
+    #[test]
+    fn draw_distance_multiplier_halves_exp_and_exp2_fog_density_at_2x() {
+        for (light_type, mode, base_density) in [
+            (6u32, FogMode::Exp, 0.044_f32),
+            (7u32, FogMode::Exp2, 0.032_f32),
+        ] {
+            let atmo = ExtractedSceneAtmosphere {
+                fog_light: Some(ExtractedFogLight {
+                    light_type,
+                    color: [0.22, 0.25, 0.30],
+                    near_frac: 0.2,
+                    far_frac: 1.0,
+                    fog_mode: mode,
+                    density: base_density,
+                }),
+                camera_far: 240.0,
+                ..ExtractedSceneAtmosphere::default()
+            };
+            let (env_1x, _, _, _) =
+                build_lab_environment_with_draw_distance(&atmo, "freeride", 1.0);
+            let (env_2x, _, _, _) =
+                build_lab_environment_with_draw_distance(&atmo, "freeride", 2.0);
+            let (env_half, _, _, _) =
+                build_lab_environment_with_draw_distance(&atmo, "freeride", 0.5);
+            assert!(env_1x.validate().is_ok());
+            assert!(env_2x.validate().is_ok());
+            assert!(env_half.validate().is_ok());
+            assert_eq!(env_1x.fog_mode, mode);
+            assert_eq!(env_2x.fog_mode, mode);
+            assert!((env_1x.fog_density - base_density).abs() < 1e-6);
+            assert!((env_2x.fog_density - base_density * 0.5).abs() < 1e-6);
+            assert!((env_half.fog_density - base_density * 2.0).abs() < 1e-6);
         }
     }
 }

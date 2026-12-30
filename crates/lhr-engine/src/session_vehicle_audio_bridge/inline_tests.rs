@@ -73,14 +73,6 @@ impl Drop for TempAudioFixture {
     }
 }
 
-fn write_f32(buf: &mut [u8], offset: usize, val: f32) {
-    buf[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
-}
-
-fn write_i32(buf: &mut [u8], offset: usize, val: i32) {
-    buf[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
-}
-
 #[test]
 fn accelerates_through_gears_1_2_3_with_rev_match_smoothing() {
     let params = VehicleDriveParams::bolt_taxi_defaults();
@@ -345,8 +337,8 @@ fn wheel_spin_rate_and_rotation_quaternion_axes() {
 
 #[test]
 fn extracts_valid_vehicle_owner_params_and_falls_back_on_garbage() {
-    let mut raw = vec![0xaa; 0x2000];
-    let mut owner = VehicleOwnerState::from_bytes(raw.clone());
+    let raw = VehicleSpecBuilder::filled(0xaa).build();
+    let mut owner = VehicleOwnerState::from_bytes(raw);
     let _ = owner.construct(0x1000_0000);
     // Uninitialized floats filled with 0xaa should safely yield Bolt Taxi defaults.
     let defaults = VehicleDriveParams::bolt_taxi_defaults();
@@ -354,25 +346,25 @@ fn extracts_valid_vehicle_owner_params_and_falls_back_on_garbage() {
     assert_eq!(fallback.mass_kg, defaults.mass_kg);
     assert_eq!(fallback.max_gear, defaults.max_gear);
 
-    // Populate authentic 4-gear coupe parameters in raw `C_Vehicle` offsets.
-    raw.fill(0);
-    write_f32(&mut raw, VEH_OFF_MASS, 1450.0);
-    write_f32(&mut raw, VEH_OFF_DRIVE_WHEEL_RADIUS, 0.39);
-    write_f32(&mut raw, VEH_OFF_FRONT_AXLE_POS + 8, 1.55);
-    write_f32(&mut raw, VEH_OFF_REAR_AXLE_POS + 8, -1.45);
-    write_f32(&mut raw, VEH_OFF_MIN_ROTATIONS, 15.0); // 900 RPM
-    write_f32(&mut raw, VEH_OFF_MAX_ROTATIONS, 90.0); // 5400 RPM
-    write_i32(&mut raw, VEH_OFF_NUM_GEARS, 4);
-    write_f32(&mut raw, VEH_OFF_REVERSE_GEAR_RATIO, 12.5);
-    write_f32(&mut raw, VEH_OFF_GEAR_RATIOS + 4, 11.8);
-    write_f32(&mut raw, VEH_OFF_GEAR_RATIOS + 8, 7.6);
-    write_f32(&mut raw, VEH_OFF_GEAR_RATIOS + 12, 5.2);
-    write_f32(&mut raw, VEH_OFF_GEAR_RATIOS + 16, 3.8);
-    write_f32(&mut raw, VEH_OFF_MAX_SPEED, 44.0);
-    write_f32(&mut raw, VEH_OFF_STEER_MAX_SLOW, 0.50);
-    write_f32(&mut raw, VEH_OFF_STEER_MAX_FAST, 0.18);
+    // Populate authentic 4-gear coupe parameters via typed `VehicleSpecBuilder`.
+    let spec = VehicleSpecBuilder::new()
+        .mass(1450.0)
+        .drive_wheel_radius(0.39)
+        .front_axle_pos([0.0, 0.0, 1.55])
+        .rear_axle_pos([0.0, 0.0, -1.45])
+        .min_rotations(15.0) // 900 RPM
+        .max_rotations(90.0) // 5400 RPM
+        .num_gears(4)
+        .reverse_gear_ratio(12.5)
+        .gear_ratio(1, 11.8)
+        .gear_ratio(2, 7.6)
+        .gear_ratio(3, 5.2)
+        .gear_ratio(4, 3.8)
+        .max_speed(44.0)
+        .steer_max_slow(0.50)
+        .steer_max_fast(0.18);
 
-    let extracted = VehicleDriveParams::from_vehicle_bytes(&raw);
+    let extracted = VehicleDriveParams::from_vehicle_bytes(spec.as_bytes());
     assert!((extracted.mass_kg - 1450.0).abs() < 1e-3);
     assert!((extracted.wheel_radius_m - 0.39).abs() < 1e-4);
     assert!((extracted.wheelbase_m - 3.0).abs() < 1e-3);
@@ -387,10 +379,10 @@ fn extracts_valid_vehicle_owner_params_and_falls_back_on_garbage() {
 
 #[test]
 fn tuned_gearbox_can_shift_past_the_constructor_speed() {
-    let mut raw = vec![0; 0x2000];
-    write_f32(&mut raw, VEH_OFF_MAX_SPEED, 35.0 / 3.6);
-    write_f32(&mut raw, VEH_OFF_TOP_GEAR_SPEED, 46.0);
-    let params = VehicleDriveParams::from_vehicle_bytes(&raw);
+    let spec = VehicleSpecBuilder::new()
+        .max_speed(35.0 / 3.6)
+        .top_gear_speed(46.0);
+    let params = VehicleDriveParams::from_vehicle_bytes(spec.as_bytes());
     assert_eq!(params.max_forward_speed_mps, 46.0);
     let mut drive = VehicleDriveState::default();
     for _ in 0..1200 {
@@ -398,9 +390,9 @@ fn tuned_gearbox_can_shift_past_the_constructor_speed() {
     }
     assert!(drive.gear > 1, "failed to upshift: {drive:?}");
     assert!(drive.speed_mps > 15.0 && drive.speed_mps <= 46.0);
-    write_f32(&mut raw, VEH_OFF_TOP_GEAR_SPEED, f32::NAN);
+    let spec = spec.top_gear_speed(f32::NAN);
     assert_eq!(
-        VehicleDriveParams::from_vehicle_bytes(&raw).max_forward_speed_mps,
+        VehicleDriveParams::from_vehicle_bytes(spec.as_bytes()).max_forward_speed_mps,
         35.0 / 3.6
     );
 }

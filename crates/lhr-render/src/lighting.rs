@@ -58,15 +58,9 @@ impl Renderer {
             .borrow_mut()
             .retain(|_, entry| entry.source.strong_count() != 0);
         if params_changed || atlas_changed {
-            self.queue.write_buffer(
-                &draw.parameters_buffer,
-                0,
-                bytemuck::cast_slice(&parameters(
-                    draw.policy,
-                    draw.lighting_parameters,
-                    draw.reflection_parameters,
-                )),
-            );
+            let uniform = draw.material_parameters_uniform();
+            self.queue
+                .write_buffer(&draw.parameters_buffer, 0, bytemuck::bytes_of(&uniform));
         }
         Ok(())
     }
@@ -258,15 +252,9 @@ impl Renderer {
         }
         if !params_unchanged {
             draw.lighting_parameters = next_params;
-            self.queue.write_buffer(
-                &draw.parameters_buffer,
-                0,
-                bytemuck::cast_slice(&parameters(
-                    draw.policy,
-                    draw.lighting_parameters,
-                    draw.reflection_parameters,
-                )),
-            );
+            let uniform = draw.material_parameters_uniform();
+            self.queue
+                .write_buffer(&draw.parameters_buffer, 0, bytemuck::bytes_of(&uniform));
         }
         Ok(())
     }

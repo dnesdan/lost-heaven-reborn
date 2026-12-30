@@ -43,6 +43,7 @@ use crate::human_anim_blender::{
     catalog_codes_for, stride_synced_delta_ms, HumanAnimBlender, HumanAnimKey, HumanAnimSetCache,
     HumanLocomotionKind, HumanWeaponStance,
 };
+use crate::i3d_object::ObjectResourceKey;
 use crate::indicators::{INDF_PLAYER, INDF_TACHOMETR, INDF_THIEF};
 use crate::model_loading::{ModelArena, ModelKey};
 use crate::native_precision::Pc24PrecisionState;
@@ -58,7 +59,7 @@ use crate::session_vehicle_audio_bridge::{
     GameplayAudioBridge, VehicleDrive6DofInput, VehicleDriveInput, VehicleDriveParams,
     VehicleDriveState, VehicleDriveStepOutput,
 };
-use crate::visual_resources::MeshLevelKey;
+use crate::visual_resources::{FaceGroupKey, MaterialKey, MeshLevelKey, MeshObjectKey, TextureKey};
 use crate::weapon_models;
 
 #[path = "session_game_tick/combat_tick.rs"]
@@ -83,6 +84,8 @@ mod human_animation;
 pub(super) mod human_damage;
 #[path = "session_game_tick/human_target.rs"]
 mod human_target;
+#[path = "session_game_tick/native_ai.rs"]
+mod native_ai;
 #[path = "session_game_tick/navigation.rs"]
 mod navigation;
 #[path = "session_game_tick/on_foot.rs"]
@@ -156,6 +159,16 @@ mod weapon_inventory;
 pub use weapon_inventory::{
     GlassShardParticle, LiveWeaponInventory, VehicleDeformBackup, WeaponSlotState,
 };
+
+impl crate::session_vehicle_native_sim::VehicleDeformBackupSink for VehicleDeformBackup {
+    fn has_backup(&self, level: MeshLevelKey) -> bool {
+        self.get(level).is_some()
+    }
+
+    fn store_pristine_vertices(&mut self, level: MeshLevelKey, vertices: Vec<[f32; 3]>) {
+        let _ = self.get_or_insert_with(level, || vertices);
+    }
+}
 #[path = "session_game_tick/world_interact_tick.rs"]
 mod world_interact_tick;
 
@@ -366,6 +379,31 @@ pub struct LockpickState {
     pub duration_ms: u32,
 }
 
+/// One swapped face-group entry recorded for a Stage 1 cracked-glass mesh
+/// across all LOD levels and face groups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CrackedGlassGroupSwap {
+    pub level_idx: u32,
+    pub face_group_idx: u32,
+    pub face_group: FaceGroupKey,
+    pub orig_material: MaterialKey,
+    pub cracked_material: MaterialKey,
+}
+
+/// Reversible record of a glass pane currently in the Stage 1 cracked-glass
+/// state (`VE_BreakageGlass` / `2ft19r.bmp` + `2ft19r+.bmp`) before shattering,
+/// storing original mesh/material handles across all LODs and face groups for
+/// shared-mesh isolation and zero-leak retry/teardown restoration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrackedGlassRecord {
+    pub frame: FrameKey,
+    pub object: ObjectResourceKey,
+    pub orig_mesh: Option<MeshObjectKey>,
+    pub cracked_mesh: Option<MeshObjectKey>,
+    pub swaps: Vec<CrackedGlassGroupSwap>,
+    pub cracked_materials: Vec<MaterialKey>,
+}
+
 /// Dropped 3D `.4ds` weapon pickup spawned when a hostile combatant is defeated.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DroppedWeaponPickup {
@@ -560,6 +598,7 @@ pub struct GameplaySessionState {
     pub combat: crate::combat_gameplay::CombatState,
     pub grenade_explosions: crate::grenade_explosions::GrenadeExplosionsState,
     pub hostile_ai: crate::combat_gameplay::HostileAiTracker,
+    pub(crate) native_ai: native_ai::NativeAiState,
     pub ballistics_fx: crate::ballistics_fx::BallisticsFxState,
     pub freeride_economy: crate::freeride_gameplay::FreerideEconomyState,
     pub combat_targets: Vec<crate::combat_gameplay::CombatTarget>,
@@ -593,6 +632,12 @@ pub struct GameplaySessionState {
     /// Intact glass frames hidden (`set_frame_on(f, 0)`) on shatter along with their
     /// original `is_on` value, restored on retry and `release_gameplay_tick_host`.
     pub shattered_glass_frames: Vec<(FrameKey, u32)>,
+    /// Intact glass frames currently in the Stage 1 cracked-glass state
+    /// (`2ft19r.bmp` / `2ft19r+.bmp`), restored cleanly on shatter, retry, and teardown.
+    pub cracked_glass_frames: Vec<CrackedGlassRecord>,
+    /// Lazily loaded cracked-glass diffuse+alpha texture (`2ft19r.bmp` / `2ft19r+.bmp`),
+    /// released on glass restoration and teardown so `live_textures() == 0`.
+    pub cracked_glass_texture: Option<TextureKey>,
     /// Active 3D tumbling glass shard particles (fixed cap `96`, zero-alloc tick).
     pub glass_shards: Vec<GlassShardParticle>,
     /// One-shot audio trigger consumed by [`MissionLoadSession::take_glass_shatter_audio_trigger`].
@@ -776,6 +821,7 @@ impl PartialEq for GameplaySessionState {
             combat,
             grenade_explosions,
             hostile_ai,
+            native_ai,
             ballistics_fx,
             freeride_economy,
             combat_targets,
@@ -792,6 +838,8 @@ impl PartialEq for GameplaySessionState {
             saved_wheel_local_positions,
             punctured_wheel_spark_positions,
             shattered_glass_frames,
+            cracked_glass_frames,
+            cracked_glass_texture,
             glass_shards,
             pending_glass_shatter_sfx,
             dabing_owner,
@@ -907,6 +955,7 @@ impl PartialEq for GameplaySessionState {
             && *combat == other.combat
             && *grenade_explosions == other.grenade_explosions
             && *hostile_ai == other.hostile_ai
+            && *native_ai == other.native_ai
             && *ballistics_fx == other.ballistics_fx
             && *freeride_economy == other.freeride_economy
             && *combat_targets == other.combat_targets
@@ -923,6 +972,8 @@ impl PartialEq for GameplaySessionState {
             && *saved_wheel_local_positions == other.saved_wheel_local_positions
             && *punctured_wheel_spark_positions == other.punctured_wheel_spark_positions
             && *shattered_glass_frames == other.shattered_glass_frames
+            && *cracked_glass_frames == other.cracked_glass_frames
+            && *cracked_glass_texture == other.cracked_glass_texture
             && *glass_shards == other.glass_shards
             && *pending_glass_shatter_sfx == other.pending_glass_shatter_sfx
             && dabing_owners_eq(dabing_owner, &other.dabing_owner)
@@ -1042,6 +1093,7 @@ impl Default for GameplaySessionState {
             combat: crate::combat_gameplay::CombatState::default(),
             grenade_explosions: crate::grenade_explosions::GrenadeExplosionsState::default(),
             hostile_ai: crate::combat_gameplay::HostileAiTracker::default(),
+            native_ai: native_ai::NativeAiState::default(),
             ballistics_fx: crate::ballistics_fx::BallisticsFxState::default(),
             freeride_economy: crate::freeride_gameplay::FreerideEconomyState::default(),
             combat_targets: Vec::new(),
@@ -1058,6 +1110,8 @@ impl Default for GameplaySessionState {
             saved_wheel_local_positions: Vec::new(),
             punctured_wheel_spark_positions: Vec::with_capacity(4),
             shattered_glass_frames: Vec::new(),
+            cracked_glass_frames: Vec::new(),
+            cracked_glass_texture: None,
             glass_shards: Vec::with_capacity(MAX_GLASS_SHARDS),
             pending_glass_shatter_sfx: false,
             dabing_owner: DabingOwner::new(),
@@ -1173,6 +1227,7 @@ impl GameplaySessionState {
     /// `self.hostile_ai` using deterministic IDs and floor height `ground_y`.
     fn register_mission_hostiles(&mut self, ground_y: f32) {
         self.hostile_ai.clear();
+        self.native_ai.reset_dynamic_state();
         let y = finite_or_zero(ground_y);
         if self.campaign_chapter.active {
             for (idx, enemy) in self.campaign_chapter.enemies_slice().iter().enumerate() {
@@ -1619,6 +1674,7 @@ impl MissionLoadSession {
                 self.restore_car_entry_transition();
                 self.restore_carjacked_drivers();
                 self.restore_pumper_dirs();
+                self.restore_cracked_glass_frames();
                 self.release_garage_spawned_car();
                 self.release_police_roadblocks();
                 self.release_hostile_visuals();
@@ -1726,6 +1782,7 @@ impl MissionLoadSession {
                 self.gameplay_tick.ballistics_fx.clear();
                 self.gameplay_tick.grenade_explosions.clear();
                 self.gameplay_tick.hostile_ai.clear();
+                self.gameplay_tick.native_ai.clear();
                 self.gameplay_tick.combat_targets.clear();
 
                 let retry_y = self.game_inline.player_pos()[1];
@@ -2324,6 +2381,7 @@ impl MissionLoadSession {
         self.restore_car_entry_transition();
         self.restore_carjacked_drivers();
         self.restore_pumper_dirs();
+        self.restore_cracked_glass_frames();
         self.detach_carcyclopedia_car_model();
         self.release_garage_spawned_car();
         self.detach_equipped_weapon_mesh()?;
@@ -2485,6 +2543,7 @@ impl MissionLoadSession {
 
         self.gameplay_tick.grenade_explosions.clear();
         self.gameplay_tick.hostile_ai.clear();
+        self.gameplay_tick.native_ai.clear();
         self.restore_sniper_scope_fov();
         self.gameplay_tick = GameplaySessionState::default();
         Ok(())

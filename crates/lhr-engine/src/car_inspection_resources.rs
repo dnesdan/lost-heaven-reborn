@@ -8,6 +8,10 @@ use crate::visual_resources::I3dMaterial;
 
 pub struct CpuInspectionGroup<'a> {
     pub index_bytes: std::cell::Ref<'a, [u8]>,
+    pub ib_handle: u64,
+    pub ib_base: u32,
+    pub ib_revision: u64,
+    pub index_count: u32,
     pub material: Option<&'a I3dMaterial>,
     pub material_key: Option<crate::visual_resources::MaterialKey>,
     pub texture: Option<&'a lhr_assets::Texture>,
@@ -15,12 +19,17 @@ pub struct CpuInspectionGroup<'a> {
     pub texture_flags: u32,
     pub inspection_rgba8_color_key: bool,
     pub texture_identity: Option<TextureKey>,
+    pub env_texture: Option<&'a lhr_assets::Texture>,
+    pub env_texture_identity: Option<TextureKey>,
 }
 pub struct CpuInspectionMesh<'a> {
     /// Borrowed validated source/private manager bytes. The selected FVF
     /// determines stride and UV/diffuse offsets; callers never reinterpret a
     /// source normal as constructed diffuse or use source indices for lit IB.
     pub vertex_bytes: std::cell::Ref<'a, [u8]>,
+    pub vb_handle: u64,
+    pub vb_base: u32,
+    pub vb_revision: u64,
     pub vertex_stride: usize,
     pub color_byte_offset: Option<usize>,
     pub lightmap_uv_byte_offset: Option<usize>,
@@ -50,6 +59,16 @@ impl LoadedVisualResources {
             return Err(LoadedVisualError::IncompleteAdmission);
         }
         Ok(self.objects.get_material_texture(key, random)?)
+    }
+    pub(crate) fn access_material_env_texture(
+        &mut self,
+        key: crate::visual_resources::MaterialKey,
+        random: &mut crate::frame_light::LightCrtRandom,
+    ) -> Result<Option<TextureKey>> {
+        if self.incomplete {
+            return Err(LoadedVisualError::IncompleteAdmission);
+        }
+        Ok(self.objects.get_material_env_texture(key, random)?)
     }
     /// Read-only view of an allocation's live bytes. An active native lock
     /// is read through, never released: a locked `C_VBuffer` hands every
@@ -279,13 +298,18 @@ impl LoadedVisualResources {
                 "inspection UV-only or unknown vertex layout",
             ));
         }
+        let vb_graphics = vertices
+            .graphics
+            .ok_or(LoadedVisualError::InvalidGeometry)?;
+        let vb_handle = CpuVisualStorage::graphics_id(GraphicsBuffer::Vertex(vb_graphics));
+        let vb_revision = self
+            .backend
+            .graphics_revision(GraphicsBuffer::Vertex(vb_graphics))
+            .unwrap_or(0);
+        let vb_base = vertices.base;
         let vertex_bytes = self.inspection_graphics(
-            GraphicsBuffer::Vertex(
-                vertices
-                    .graphics
-                    .ok_or(LoadedVisualError::InvalidGeometry)?,
-            ),
-            vertices.base as usize * vertex_stride,
+            GraphicsBuffer::Vertex(vb_graphics),
+            vb_base as usize * vertex_stride,
             (vertex_count as usize)
                 .checked_mul(vertex_stride)
                 .ok_or(LoadedVisualError::InvalidGeometry)?,
@@ -326,13 +350,21 @@ impl LoadedVisualResources {
             } else {
                 (group.index_buffer, 0)
             };
+            let ib_graphics = descriptor
+                .graphics
+                .ok_or(LoadedVisualError::InvalidGeometry)?;
+            let ib_handle = CpuVisualStorage::graphics_id(GraphicsBuffer::Index(ib_graphics));
+            let ib_revision = self
+                .backend
+                .graphics_revision(GraphicsBuffer::Index(ib_graphics))
+                .unwrap_or(0);
+            let ib_base = descriptor
+                .base
+                .checked_add(first)
+                .ok_or(LoadedVisualError::InvalidGeometry)?;
             let index_bytes = self.inspection_graphics(
-                GraphicsBuffer::Index(
-                    descriptor
-                        .graphics
-                        .ok_or(LoadedVisualError::InvalidGeometry)?,
-                ),
-                (descriptor.base as usize + first as usize) * 2,
+                GraphicsBuffer::Index(ib_graphics),
+                ib_base as usize * 2,
                 (index_count as usize)
                     .checked_mul(2)
                     .ok_or(LoadedVisualError::InvalidGeometry)?,
@@ -346,8 +378,36 @@ impl LoadedVisualResources {
             let owned_texture = texture_key
                 .map(|key| self.cpu_texture_entry(key))
                 .transpose()?;
+            let env_texture_identity = material.and_then(|material| {
+                material.env_texture.or_else(|| {
+                    if material.flags & 0x0100_0000 != 0 {
+                        material.animation.as_ref().and_then(|anim| {
+                            anim.env_textures
+                                .get(anim.env_frame)
+                                .copied()
+                                .flatten()
+                                .or_else(|| anim.env_textures.iter().flatten().copied().next())
+                        })
+                    } else {
+                        None
+                    }
+                })
+            });
+            let env_texture_key = if texture_group.is_none_or(|index| index == group_index as usize)
+            {
+                env_texture_identity
+            } else {
+                None
+            };
+            let owned_env_texture = env_texture_key
+                .map(|key| self.cpu_texture_entry(key))
+                .transpose()?;
             groups.push(CpuInspectionGroup {
                 index_bytes,
+                ib_handle,
+                ib_base,
+                ib_revision,
+                index_count,
                 material,
                 material_key: group.material,
                 texture: owned_texture.map(|texture| &texture.pixels.color),
@@ -356,6 +416,8 @@ impl LoadedVisualResources {
                 inspection_rgba8_color_key: owned_texture
                     .is_some_and(|texture| texture.inspection_rgba8_color_key),
                 texture_identity: material.and_then(|material| material.texture),
+                env_texture: owned_env_texture.map(|texture| &texture.pixels.color),
+                env_texture_identity,
             });
             next = group.next;
         }
@@ -364,6 +426,9 @@ impl LoadedVisualResources {
         }
         Ok(Some(CpuInspectionMesh {
             vertex_bytes,
+            vb_handle,
+            vb_base,
+            vb_revision,
             vertex_count,
             vertex_stride,
             color_byte_offset,
@@ -473,7 +538,18 @@ mod tests {
         assert!(owner.inspection_mesh(object, 0).is_err());
         let view = owner.inspection_mesh(object, 1).unwrap().unwrap();
         assert_eq!(&view.vertex_bytes[..4], &42f32.to_bits().to_le_bytes());
+        assert_eq!(
+            view.vb_handle,
+            CpuVisualStorage::graphics_id(GraphicsBuffer::Vertex(buffer.graphics.unwrap()))
+        );
+        assert_eq!(view.vb_base, buffer.base);
         assert_eq!(*view.groups[0].index_bytes, [0, 0, 1, 0, 2, 0]);
+        assert_eq!(
+            view.groups[0].ib_handle,
+            CpuVisualStorage::graphics_id(GraphicsBuffer::Index(indices.graphics.unwrap()))
+        );
+        assert_eq!(view.groups[0].ib_base, indices.base);
+        assert_eq!(view.groups[0].index_count, 3);
         assert_eq!(view.vertex_count, 3);
         drop(view);
         owner

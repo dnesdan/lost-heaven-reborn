@@ -168,7 +168,6 @@ impl CpuVisualStorage {
         self.graphics.len()
     }
     /// The allocation's host write generation (derived-data invalidation).
-    #[cfg(test)]
     pub(crate) fn graphics_revision(&self, graphics: GraphicsBuffer) -> Option<u64> {
         self.graphics
             .get(&Self::graphics_id(graphics))

@@ -8,6 +8,8 @@ use crate::mission_load_session::MissionLoadSession;
 use crate::model_loading::ModelArena;
 use crate::native_transform::SQuat;
 use crate::script_scheduler::ActorReferenceId;
+pub use crate::session_vehicle_native_sim::NativeDrivetrainStep;
+use crate::vehicle_layout::VehicleView;
 use crate::vehicle_owner::VehicleOwnerState;
 use std::f32::consts::{PI, TAU};
 /// Maximum forward gear count supported by `C_Vehicle::gear_ratios[11]` (`1..=10`).
@@ -42,75 +44,6 @@ pub const AIRBORNE_LAUNCH_CLEARANCE_M: f32 = 0.18;
 
 /// Minimum skid intensity required before tire-screech audio engages.
 pub const SKID_AUDIO_THRESHOLD: f32 = 0.15;
-
-// Verified `C_Vehicle` byte offsets (`mafia-re/game/vehicles/C_Vehicle.h`).
-pub(super) const VEH_OFF_FRONT_AXLE_POS: usize = 0x4c;
-
-pub(super) const VEH_OFF_REAR_AXLE_POS: usize = 0x58;
-
-const VEH_OFF_BRAKE_FORCE_MAX: usize = 0x148;
-
-const VEH_OFF_VEHICLE_SIZE: usize = 0x158;
-
-pub(super) const VEH_OFF_TOP_GEAR_SPEED: usize = 0x388;
-
-const VEH_OFF_HANDBRAKE_FORCE: usize = 0x3b0;
-
-const VEH_OFF_BRAKE_FORCE: usize = 0x3c4;
-
-const VEH_OFF_ENGINE_INERTIA: usize = 0x41c;
-
-pub(super) const VEH_OFF_MAX_SPEED: usize = 0x468;
-
-const VEH_OFF_MOMENT_AT_IDLE: usize = 0x474;
-
-const VEH_OFF_MOMENT_PEAK: usize = 0x478;
-
-const VEH_OFF_MOMENT_AT_POWER: usize = 0x47c;
-
-const VEH_OFF_MOMENT_AT_MAX: usize = 0x480;
-
-const VEH_OFF_PEAK_START_ROT: usize = 0x484;
-
-const VEH_OFF_PEAK_END_ROT: usize = 0x488;
-
-const VEH_OFF_POWER_ROT: usize = 0x48c;
-
-const VEH_OFF_UPSHIFT_ROT: usize = 0x4d4;
-
-const VEH_OFF_DOWNSHIFT_ROT: usize = 0x504;
-
-const VEH_OFF_DRAG_COEF: usize = 0x538;
-
-const VEH_OFF_DRAG_AREA: usize = 0x53c;
-
-pub(super) const VEH_OFF_NUM_GEARS: usize = 0x568;
-
-pub(super) const VEH_OFF_REVERSE_GEAR_RATIO: usize = 0x56c;
-
-pub(super) const VEH_OFF_GEAR_RATIOS: usize = 0x570;
-
-const VEH_OFF_DRIVE_WHEEL_CIRCUMFERENCE: usize = 0x5ac;
-
-pub(super) const VEH_OFF_DRIVE_WHEEL_RADIUS: usize = 0x5b0;
-
-const VEH_OFF_ENGINE_BRAKING: usize = 0x5bc;
-
-pub(super) const VEH_OFF_MIN_ROTATIONS: usize = 0x5ec;
-
-pub(super) const VEH_OFF_MASS: usize = 0x5f4;
-
-const VEH_OFF_EMPTY_MASS: usize = 0x5f8;
-
-pub(super) const VEH_OFF_STEER_MAX_SLOW: usize = 0x608;
-
-pub(super) const VEH_OFF_STEER_MAX_FAST: usize = 0x60c;
-
-const VEH_OFF_STEER_SPEED_SLOW: usize = 0x614;
-
-const VEH_OFF_STEER_BACK_SPEED_SLOW: usize = 0x618;
-
-pub(super) const VEH_OFF_MAX_ROTATIONS: usize = 0x1f9c;
 
 /// Default 1930s Bolt Model T / Taxi idle RPM.
 pub(super) const DEFAULT_IDLE_RPM: f32 = 750.0;
@@ -194,31 +127,6 @@ pub(super) fn sanitize_direction(raw: [f32; 3]) -> [f32; 3] {
         if dir[1].abs() < 1e-6 { 0.0 } else { dir[1] },
         if dir[2].abs() < 1e-6 { 0.0 } else { dir[2] },
     ]
-}
-
-fn read_f32_from_slice(bytes: &[u8], offset: usize) -> Option<f32> {
-    let end = offset.checked_add(4)?;
-    let slice = bytes.get(offset..end)?;
-    let val = f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
-    if val.is_finite() {
-        Some(val)
-    } else {
-        None
-    }
-}
-
-fn read_i32_from_slice(bytes: &[u8], offset: usize) -> Option<i32> {
-    let end = offset.checked_add(4)?;
-    let slice = bytes.get(offset..end)?;
-    Some(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-fn read_vec3_from_slice(bytes: &[u8], offset: usize) -> Option<[f32; 3]> {
-    Some([
-        read_f32_from_slice(bytes, offset)?,
-        read_f32_from_slice(bytes, offset + 4)?,
-        read_f32_from_slice(bytes, offset + 8)?,
-    ])
 }
 
 /// Per-vehicle physical and drivetrain setup parameters extracted from a live
@@ -380,51 +288,25 @@ impl VehicleDriveParams {
         }
     }
 
-    /// Extract per-car setup parameters from a live [`CarActorState`] using
-    /// `known_vehicle_range`, falling back to [`Self::bolt_taxi_defaults`] for
-    /// any field that is unset, uninitialized, or outside physical bounds.
-    pub fn from_car_actor(car: &CarActorState) -> Self {
+    /// Extract per-car setup parameters from a typed [`VehicleView`], falling
+    /// back to [`Self::bolt_taxi_defaults`] for any field that is unset,
+    /// uninitialized, or outside physical bounds.
+    pub fn from_view(view: VehicleView<'_>) -> Self {
         let mut params = Self::bolt_taxi_defaults();
-        let read_f32 = |offset: usize| -> Option<f32> {
-            let slice = car.known_vehicle_range(offset, 4)?;
-            let val = f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
-            if val.is_finite() {
-                Some(val)
-            } else {
-                None
-            }
-        };
-        let read_i32 = |offset: usize| -> Option<i32> {
-            let slice = car.known_vehicle_range(offset, 4)?;
-            Some(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-        };
-        let read_vec3 = |offset: usize| -> Option<[f32; 3]> {
-            let slice = car.known_vehicle_range(offset, 12)?;
-            let v = [
-                f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]),
-                f32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]]),
-                f32::from_le_bytes([slice[8], slice[9], slice[10], slice[11]]),
-            ];
-            if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
-                Some(v)
-            } else {
-                None
-            }
-        };
-        Self::apply_vehicle_reads(&mut params, read_f32, read_i32, read_vec3);
+        Self::apply_vehicle_view(&mut params, view);
         params
+    }
+
+    /// Extract per-car setup parameters from a live [`CarActorState`] via
+    /// [`CarActorState::vehicle_view`], falling back to [`Self::bolt_taxi_defaults`]
+    /// for any field that is unset, uninitialized, or outside physical bounds.
+    pub fn from_car_actor(car: &CarActorState) -> Self {
+        Self::from_view(car.vehicle_view())
     }
 
     /// Extract per-car setup parameters from raw `C_Vehicle` storage bytes.
     pub fn from_vehicle_bytes(bytes: &[u8]) -> Self {
-        let mut params = Self::bolt_taxi_defaults();
-        Self::apply_vehicle_reads(
-            &mut params,
-            |offset| read_f32_from_slice(bytes, offset),
-            |offset| read_i32_from_slice(bytes, offset),
-            |offset| read_vec3_from_slice(bytes, offset),
-        );
-        params
+        Self::from_view(VehicleView::from_bytes(bytes))
     }
 
     /// Extract per-car setup parameters from a [`VehicleOwnerState`].
@@ -433,35 +315,38 @@ impl VehicleDriveParams {
     }
 
     /// Look up `car_actor` inside `session` and extract its live per-car setup
-    /// parameters, falling back cleanly to [`Self::bolt_taxi_defaults`].
+    /// parameters via [`CarActorState::vehicle_view`], falling back cleanly to
+    /// [`Self::bolt_taxi_defaults`].
     pub fn from_session_car(session: &MissionLoadSession, car_actor: ActorReferenceId) -> Self {
         if let Some(loader) = session.loader() {
             if let Ok(car) = loader.content.actors.world.car(car_actor) {
-                return Self::from_car_actor(car);
+                return Self::from_view(car.vehicle_view());
             }
         }
         Self::bolt_taxi_defaults()
     }
 
-    fn apply_vehicle_reads(
-        params: &mut Self,
-        read_f32: impl Fn(usize) -> Option<f32>,
-        read_i32: impl Fn(usize) -> Option<i32>,
-        read_vec3: impl Fn(usize) -> Option<[f32; 3]>,
-    ) {
+    fn apply_vehicle_view(params: &mut Self, view: VehicleView<'_>) {
+        let finite_vec3 = |v: [f32; 3]| v.iter().all(|c| c.is_finite());
+
         // Mass (kg): prefer live `mass`, fall back to `empty_mass`.
-        let mass = read_f32(VEH_OFF_MASS)
+        let mass = view
+            .mass()
             .filter(|&m| (300.0..=15_000.0).contains(&m))
-            .or_else(|| read_f32(VEH_OFF_EMPTY_MASS).filter(|&m| (300.0..=15_000.0).contains(&m)));
+            .or_else(|| {
+                view.empty_mass()
+                    .filter(|&m| (300.0..=15_000.0).contains(&m))
+            });
         if let Some(m) = mass {
             params.mass_kg = m;
         }
 
         // Driven wheel radius (m): `drive_wheel_radius` or `circumference / TAU`.
-        let wheel_radius = read_f32(VEH_OFF_DRIVE_WHEEL_RADIUS)
+        let wheel_radius = view
+            .drive_wheel_radius()
             .filter(|&r| (0.15..=1.2).contains(&r))
             .or_else(|| {
-                read_f32(VEH_OFF_DRIVE_WHEEL_CIRCUMFERENCE)
+                view.drive_wheel_circumference()
                     .map(|c| c / TAU)
                     .filter(|&r| (0.15..=1.2).contains(&r))
             });
@@ -471,17 +356,18 @@ impl VehicleDriveParams {
 
         // Wheelbase (m): axle-to-axle Z span if initialized, else 62% of body length.
         let mut wheelbase_found = false;
-        if let Some(front) = read_vec3(VEH_OFF_FRONT_AXLE_POS) {
-            if let Some(rear) = read_vec3(VEH_OFF_REAR_AXLE_POS) {
-                let span = (front[2] - rear[2]).abs();
-                if (1.4..=6.5).contains(&span) {
-                    params.wheelbase_m = span;
-                    wheelbase_found = true;
-                }
+        if let (Some(front), Some(rear)) = (
+            view.front_axle_pos().filter(|&v| finite_vec3(v)),
+            view.rear_axle_pos().filter(|&v| finite_vec3(v)),
+        ) {
+            let span = (front[2] - rear[2]).abs();
+            if (1.4..=6.5).contains(&span) {
+                params.wheelbase_m = span;
+                wheelbase_found = true;
             }
         }
         if !wheelbase_found {
-            if let Some(size) = read_vec3(VEH_OFF_VEHICLE_SIZE) {
+            if let Some(size) = view.vehicle_size().filter(|&v| finite_vec3(v)) {
                 let est = size[2].abs() * 0.62;
                 if (1.4..=6.5).contains(&est) {
                     params.wheelbase_m = est;
@@ -490,13 +376,13 @@ impl VehicleDriveParams {
         }
 
         // Idle & redline RPM (`C_Vehicle` stores revolutions per second).
-        if let Some(min_rps) = read_f32(VEH_OFF_MIN_ROTATIONS) {
+        if let Some(min_rps) = view.min_rotations() {
             let idle_rpm = min_rps * 60.0;
             if (300.0..=2500.0).contains(&idle_rpm) {
                 params.idle_rpm = idle_rpm;
             }
         }
-        if let Some(max_rps) = read_f32(VEH_OFF_MAX_ROTATIONS) {
+        if let Some(max_rps) = view.max_rotations() {
             let redline_rpm = max_rps * 60.0;
             if redline_rpm > params.idle_rpm + 800.0 && redline_rpm <= 12_000.0 {
                 params.redline_rpm = redline_rpm;
@@ -505,58 +391,61 @@ impl VehicleDriveParams {
 
         // Torque curve RPM knots (ordered strictly within [idle..redline]).
         let rpm_span = (params.redline_rpm - params.idle_rpm).max(800.0);
-        params.peak_start_rpm = read_f32(VEH_OFF_PEAK_START_ROT)
+        params.peak_start_rpm = view
+            .peak_start_rot()
             .map(|r| r * 60.0)
             .filter(|&r| r > params.idle_rpm + 50.0 && r < params.redline_rpm - 200.0)
             .unwrap_or(params.idle_rpm + rpm_span * 0.27);
-        params.peak_end_rpm = read_f32(VEH_OFF_PEAK_END_ROT)
+        params.peak_end_rpm = view
+            .peak_end_rot()
             .map(|r| r * 60.0)
             .filter(|&r| r >= params.peak_start_rpm && r < params.redline_rpm - 100.0)
             .unwrap_or((params.peak_start_rpm + rpm_span * 0.34).min(params.redline_rpm - 150.0));
-        params.power_rpm = read_f32(VEH_OFF_POWER_ROT)
+        params.power_rpm = view
+            .power_rot()
             .map(|r| r * 60.0)
             .filter(|&r| r > params.peak_end_rpm && r < params.redline_rpm)
             .unwrap_or((params.peak_end_rpm + rpm_span * 0.20).min(params.redline_rpm - 50.0));
 
         // Torque curve magnitudes (N·m).
-        if let Some(t) = read_f32(VEH_OFF_MOMENT_AT_IDLE) {
+        if let Some(t) = view.moment_at_idle() {
             if (10.0..=2500.0).contains(&t) {
                 params.torque_idle_nm = t;
             }
         }
-        if let Some(t) = read_f32(VEH_OFF_MOMENT_PEAK) {
+        if let Some(t) = view.moment_peak() {
             if (20.0..=3000.0).contains(&t) {
                 params.torque_peak_nm = t;
             }
         }
-        if let Some(t) = read_f32(VEH_OFF_MOMENT_AT_POWER) {
+        if let Some(t) = view.moment_at_power() {
             if (15.0..=3000.0).contains(&t) {
                 params.torque_power_nm = t;
             }
         }
-        if let Some(t) = read_f32(VEH_OFF_MOMENT_AT_MAX) {
+        if let Some(t) = view.moment_at_max() {
             if (5.0..=2500.0).contains(&t) {
                 params.torque_redline_nm = t;
             }
         }
-        if let Some(b) = read_f32(VEH_OFF_ENGINE_BRAKING) {
+        if let Some(b) = view.engine_braking() {
             if (5.0..=600.0).contains(&b) {
                 params.engine_braking_nm = b;
             }
         }
-        if let Some(inertia) = read_f32(VEH_OFF_ENGINE_INERTIA) {
+        if let Some(inertia) = view.engine_inertia() {
             if (0.04..=4.0).contains(&inertia) {
                 params.engine_inertia = inertia;
             }
         }
 
         // Gear count & gear ratios (`gear_ratios[1..=max_gear]`).
-        if let Some(gears) = read_i32(VEH_OFF_NUM_GEARS) {
+        if let Some(gears) = view.num_gears() {
             if (1..=MAX_FORWARD_GEARS as i32).contains(&gears) {
                 params.max_gear = gears;
             }
         }
-        if let Some(rev) = read_f32(VEH_OFF_REVERSE_GEAR_RATIO) {
+        if let Some(rev) = view.reverse_gear_ratio() {
             if (1.0..=45.0).contains(&rev) {
                 params.reverse_gear_ratio = rev;
             }
@@ -564,7 +453,7 @@ impl VehicleDriveParams {
 
         let mut loaded_ratios = 0usize;
         for g in 1..=(params.max_gear as usize) {
-            if let Some(ratio) = read_f32(VEH_OFF_GEAR_RATIOS + g * 4) {
+            if let Some(ratio) = view.gear_ratio(g) {
                 if (0.8..=45.0).contains(&ratio) {
                     params.forward_gear_ratios[g - 1] = ratio;
                     loaded_ratios += 1;
@@ -588,14 +477,15 @@ impl VehicleDriveParams {
             } else {
                 params.idle_rpm + rpm_span * 0.34
             };
-            params.upshift_rpms[g - 1] = read_f32(VEH_OFF_UPSHIFT_ROT + g * 4)
+            params.upshift_rpms[g - 1] = view
+                .upshift_rot(g)
                 .map(|r| r * 60.0)
                 .filter(|&r| r > params.idle_rpm + 300.0 && r <= params.redline_rpm)
                 .unwrap_or(default_up);
             params.downshift_rpms[g - 1] = if g == 1 {
                 0.0
             } else {
-                read_f32(VEH_OFF_DOWNSHIFT_ROT + g * 4)
+                view.downshift_rot(g)
                     .map(|r| r * 60.0)
                     .filter(|&r| r >= params.idle_rpm && r < params.upshift_rpms[g - 1] - 250.0)
                     .unwrap_or(default_down)
@@ -606,9 +496,10 @@ impl VehicleDriveParams {
         // engine rotations (mafia-re 2a0d9f5 game/vehicles/C_Vehicle.cpp:2892).
         // The separate max_speed field can still contain the constructor's
         // 35 km/h value after tuning. It is not a suitable drivetrain limiter.
-        let top_speed = read_f32(VEH_OFF_TOP_GEAR_SPEED)
+        let top_speed = view
+            .top_gear_speed()
             .filter(|&s| (6.0..=90.0).contains(&s))
-            .or_else(|| read_f32(VEH_OFF_MAX_SPEED).filter(|&s| (6.0..=90.0).contains(&s)));
+            .or_else(|| view.max_speed().filter(|&s| (6.0..=90.0).contains(&s)));
         if let Some(s) = top_speed {
             params.max_forward_speed_mps = s;
         } else if loaded_ratios > 0 {
@@ -620,49 +511,51 @@ impl VehicleDriveParams {
         }
 
         // Aerodynamic drag.
-        if let Some(cd) = read_f32(VEH_OFF_DRAG_COEF) {
+        if let Some(cd) = view.drag_coef() {
             if (0.03..=1.5).contains(&cd) {
                 params.drag_coef = cd;
             }
         }
-        if let Some(area) = read_f32(VEH_OFF_DRAG_AREA) {
+        if let Some(area) = view.drag_area() {
             if (0.3..=8.0).contains(&area) {
                 params.drag_area_m2 = area;
             }
         }
 
         // Brake & handbrake deceleration derived from force / mass.
-        let brake_force = read_f32(VEH_OFF_BRAKE_FORCE)
+        let brake_force = view
+            .brake_force()
             .filter(|&f| (2000.0..=80_000.0).contains(&f))
             .or_else(|| {
-                read_f32(VEH_OFF_BRAKE_FORCE_MAX).filter(|&f| (2000.0..=80_000.0).contains(&f))
+                view.brake_force_max()
+                    .filter(|&f| (2000.0..=80_000.0).contains(&f))
             });
         if let Some(f) = brake_force {
             params.brake_decel_mps2 = (f / params.mass_kg).clamp(8.0, 26.0);
         }
-        if let Some(hf) = read_f32(VEH_OFF_HANDBRAKE_FORCE) {
+        if let Some(hf) = view.handbrake_force() {
             if (2000.0..=90_000.0).contains(&hf) {
                 params.handbrake_decel_mps2 = (hf / params.mass_kg).clamp(10.0, 30.0);
             }
         }
 
         // Steering lock & turn-in speed.
-        if let Some(slow) = read_f32(VEH_OFF_STEER_MAX_SLOW) {
+        if let Some(slow) = view.steer_max_slow() {
             if (0.15..=0.90).contains(&slow) {
                 params.steer_max_slow_rad = slow;
             }
         }
-        if let Some(fast) = read_f32(VEH_OFF_STEER_MAX_FAST) {
+        if let Some(fast) = view.steer_max_fast() {
             if (0.06..=params.steer_max_slow_rad).contains(&fast) {
                 params.steer_max_fast_rad = fast;
             }
         }
-        if let Some(speed) = read_f32(VEH_OFF_STEER_SPEED_SLOW) {
+        if let Some(speed) = view.steer_speed_slow() {
             if (0.5..=12.0).contains(&speed) {
                 params.steer_speed_rad_s = speed;
             }
         }
-        if let Some(ret) = read_f32(VEH_OFF_STEER_BACK_SPEED_SLOW) {
+        if let Some(ret) = view.steer_back_speed_slow() {
             if (0.5..=14.0).contains(&ret) {
                 params.steer_return_speed_rad_s = ret;
             }
@@ -1037,6 +930,10 @@ pub struct VehicleDrive6DofInput {
     /// Vehicle heading yaw in radians (Mafia LH: `fwd = [sin(yaw), cos(yaw)]`,
     /// `right = [cos(yaw), -sin(yaw)]`; default `0.0`).
     pub heading_yaw_rad: f32,
+    /// Optional native `C_Vehicle` drivetrain step evaluated via `VehicleDrivetrainState`
+    /// (`compute_moment`, `motor_force`, `motor_rot`). When `None` (default), the built-in
+    /// analytical drivetrain runs bit-identically for all existing tests and synthetic cars.
+    pub native_drivetrain: Option<NativeDrivetrainStep>,
 }
 
 impl Default for VehicleDrive6DofInput {
@@ -1048,6 +945,7 @@ impl Default for VehicleDrive6DofInput {
             external_vel_impulse_xz: [0.0, 0.0],
             external_yaw_impulse: 0.0,
             heading_yaw_rad: 0.0,
+            native_drivetrain: None,
         }
     }
 }
@@ -1314,6 +1212,7 @@ fn step_engine_and_drivetrain(
     slope_cos: f32,
     surface_grip: f32,
     tires_on_ground: bool,
+    native_drivetrain: Option<NativeDrivetrainStep>,
     idle_rpm: f32,
     redline_rpm: f32,
     max_gear: i32,
@@ -1324,120 +1223,188 @@ fn step_engine_and_drivetrain(
 ) -> DrivetrainStep {
     state.shift_cooldown_s = (state.shift_cooldown_s - dt).max(0.0);
     let prev_speed = flush_normal(state.speed_mps);
-    let just_shifted = step_gearbox_and_clutch(
-        state,
-        params,
-        throttle,
-        brake,
-        handbrake,
-        manual_transmission,
-        manual_shift_delta,
-        fuel_empty,
-        prev_speed,
-        max_gear,
-        redline_rpm,
-        circumference,
-        dt,
-    );
+    let valid_native = native_drivetrain.filter(|ndt| {
+        ndt.drive_force_n.is_finite()
+            && ndt.engine_rpm.is_finite()
+            && ndt.clutch_engagement.is_finite()
+            && ndt.engine_load.is_finite()
+    });
 
-    // 2. Resolve effective engine throttle & service braking for current gear.
-    let (engine_throttle, service_brake) = if fuel_empty {
-        // Empty tank cuts both forward and reverse drive power while preserving braking.
-        let effective_brake = if manual_transmission {
-            brake
-        } else if prev_speed < -0.05 {
-            throttle.max(brake)
+    let (just_shifted, engine_throttle, service_brake, gear_ratio, raw_drive_force_override) =
+        if let Some(ndt) = valid_native {
+            let prev_gear = state.gear;
+            state.gear = i32::from(ndt.gear).clamp(-1, max_gear);
+            state.target_gear = state.gear;
+            state.shift_timer_s = 0.0;
+            state.reverse_hold_s = 0.0;
+            state.clutch_engagement = ndt.clutch_engagement.clamp(0.0, 1.0);
+            let just_shifted = state.gear != prev_gear;
+
+            let (engine_throttle, service_brake) = if fuel_empty {
+                let effective_brake = if manual_transmission {
+                    brake
+                } else if prev_speed < -0.05 {
+                    throttle.max(brake)
+                } else {
+                    brake
+                };
+                (0.0, effective_brake)
+            } else if manual_transmission {
+                (throttle, brake)
+            } else if state.gear < 0 {
+                (brake, throttle)
+            } else {
+                (throttle, brake)
+            };
+
+            if fuel_empty || ndt.engine_rpm <= 0.0 {
+                state.rpm = 0.0;
+                state.engine_load = 0.0;
+            } else {
+                state.rpm = ndt.engine_rpm.clamp(idle_rpm, redline_rpm);
+                state.engine_load = ndt.engine_load.clamp(0.0, 1.0);
+            }
+            let gear_ratio = params.gear_ratio(state.gear);
+            let raw_force = if fuel_empty || ndt.engine_rpm <= 0.0 {
+                0.0
+            } else {
+                ndt.drive_force_n
+            };
+            (
+                just_shifted,
+                engine_throttle,
+                service_brake,
+                gear_ratio,
+                Some(raw_force),
+            )
         } else {
-            brake
-        };
-        (0.0, effective_brake)
-    } else if manual_transmission {
-        // In manual mode: accelerator always drives the selected gear (including Reverse),
-        // and brake pedal always applies service brakes without auto-reversing.
-        (throttle, brake)
-    } else if state.gear < 0 {
-        // In automatic reverse: `brake` pedal drives backward, `throttle` pedal brakes forward.
-        (brake, throttle)
-    } else {
-        (throttle, brake)
-    };
+            let just_shifted = step_gearbox_and_clutch(
+                state,
+                params,
+                throttle,
+                brake,
+                handbrake,
+                manual_transmission,
+                manual_shift_delta,
+                fuel_empty,
+                prev_speed,
+                max_gear,
+                redline_rpm,
+                circumference,
+                dt,
+            );
 
-    // 3. Engine torque & RPM integration with clutch / rev-match smoothing.
-    let active_throttle = if fuel_empty {
-        0.0
-    } else if handbrake && state.gear != 0 {
-        params.idle_throttle()
-    } else {
-        engine_throttle.max(params.idle_throttle())
-    };
-    let torque_nm = if fuel_empty {
-        0.0
-    } else {
-        params.compute_engine_torque_nm(state.rpm, active_throttle)
-    };
+            // 2. Resolve effective engine throttle & service braking for current gear.
+            let (engine_throttle, service_brake) = if fuel_empty {
+                // Empty tank cuts both forward and reverse drive power while preserving braking.
+                let effective_brake = if manual_transmission {
+                    brake
+                } else if prev_speed < -0.05 {
+                    throttle.max(brake)
+                } else {
+                    brake
+                };
+                (0.0, effective_brake)
+            } else if manual_transmission {
+                // In manual mode: accelerator always drives the selected gear (including Reverse),
+                // and brake pedal always applies service brakes without auto-reversing.
+                (throttle, brake)
+            } else if state.gear < 0 {
+                // In automatic reverse: `brake` pedal drives backward, `throttle` pedal brakes forward.
+                (brake, throttle)
+            } else {
+                (throttle, brake)
+            };
 
-    // Smooth engine load (0..1) for audio modulation.
-    if fuel_empty {
-        state.engine_load = 0.0;
-    } else {
-        let target_load = if state.gear == 0 {
-            engine_throttle * 0.75
-        } else if torque_nm > 0.0 {
-            (engine_throttle * 0.75
-                + (torque_nm / params.torque_peak_nm.max(1.0)).clamp(0.0, 1.0) * 0.25)
-                .clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let load_rate = if target_load > state.engine_load {
-            6.5
-        } else {
-            4.5
-        };
-        state.engine_load = move_toward(state.engine_load, target_load, load_rate * dt);
-    }
+            // 3. Engine torque & RPM integration with clutch / rev-match smoothing.
+            let active_throttle = if fuel_empty {
+                0.0
+            } else if handbrake && state.gear != 0 {
+                params.idle_throttle()
+            } else {
+                engine_throttle.max(params.idle_throttle())
+            };
+            let torque_nm = if fuel_empty {
+                0.0
+            } else {
+                params.compute_engine_torque_nm(state.rpm, active_throttle)
+            };
 
-    let gear_ratio = params.gear_ratio(state.gear);
-    let wheel_coupled_rpm = if state.gear == 0 {
-        idle_rpm
-    } else {
-        ((prev_speed.abs() / circumference) * gear_ratio * 60.0).clamp(idle_rpm, redline_rpm)
-    };
+            // Smooth engine load (0..1) for audio modulation.
+            if fuel_empty {
+                state.engine_load = 0.0;
+            } else {
+                let target_load = if state.gear == 0 {
+                    engine_throttle * 0.75
+                } else if torque_nm > 0.0 {
+                    (engine_throttle * 0.75
+                        + (torque_nm / params.torque_peak_nm.max(1.0)).clamp(0.0, 1.0) * 0.25)
+                        .clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let load_rate = if target_load > state.engine_load {
+                    6.5
+                } else {
+                    4.5
+                };
+                state.engine_load = move_toward(state.engine_load, target_load, load_rate * dt);
+            }
 
-    if fuel_empty {
-        // Stalled engine: RPM drops to 0.0 cleanly.
-        state.rpm = 0.0;
-    } else if state.gear == 0 || (handbrake && prev_speed.abs() < 0.2) || !tires_on_ground {
-        // Free-revving in Neutral, held stationary by handbrake, or wheels unloaded in midair.
-        let free_accel_rpm_s = (torque_nm / (params.engine_inertia.max(0.05) * TAU)) * 18.0;
-        let target_free = (idle_rpm + engine_throttle * (redline_rpm - idle_rpm) * 0.92)
-            .clamp(idle_rpm, redline_rpm);
-        let raw_next = (state.rpm + free_accel_rpm_s * dt).clamp(idle_rpm, redline_rpm);
-        let alpha = (6.0 * dt).min(1.0);
-        state.rpm = (raw_next + (target_free - raw_next) * alpha).clamp(idle_rpm, redline_rpm);
-    } else if state.shift_timer_s > 0.0 {
-        // Clutch rev-match smoothing toward the destination gear's coupled RPM.
-        let next_ratio = params.gear_ratio(state.target_gear);
-        let match_rpm =
-            ((prev_speed.abs() / circumference) * next_ratio * 60.0).clamp(idle_rpm, redline_rpm);
-        let rev_match_alpha = (11.0 * dt).min(1.0);
-        state.rpm =
-            (state.rpm + (match_rpm - state.rpm) * rev_match_alpha).clamp(idle_rpm, redline_rpm);
-    } else {
-        // Coupled drivetrain with realistic low-speed launch slip below ~1750 RPM.
-        let slip_rpm = (idle_rpm + (redline_rpm - idle_rpm) * 0.26).min(redline_rpm);
-        let launch_rev = if prev_speed.abs() < 4.0 && engine_throttle > 0.05 {
-            idle_rpm + engine_throttle * (slip_rpm - idle_rpm)
-        } else {
-            idle_rpm
+            let gear_ratio = params.gear_ratio(state.gear);
+            let wheel_coupled_rpm = if state.gear == 0 {
+                idle_rpm
+            } else {
+                ((prev_speed.abs() / circumference) * gear_ratio * 60.0)
+                    .clamp(idle_rpm, redline_rpm)
+            };
+
+            if fuel_empty {
+                // Stalled engine: RPM drops to 0.0 cleanly.
+                state.rpm = 0.0;
+            } else if state.gear == 0 || (handbrake && prev_speed.abs() < 0.2) || !tires_on_ground {
+                // Free-revving in Neutral, held stationary by handbrake, or wheels unloaded in midair.
+                let free_accel_rpm_s = (torque_nm / (params.engine_inertia.max(0.05) * TAU)) * 18.0;
+                let target_free = (idle_rpm + engine_throttle * (redline_rpm - idle_rpm) * 0.92)
+                    .clamp(idle_rpm, redline_rpm);
+                let raw_next = (state.rpm + free_accel_rpm_s * dt).clamp(idle_rpm, redline_rpm);
+                let alpha = (6.0 * dt).min(1.0);
+                state.rpm =
+                    (raw_next + (target_free - raw_next) * alpha).clamp(idle_rpm, redline_rpm);
+            } else if state.shift_timer_s > 0.0 {
+                // Clutch rev-match smoothing toward the destination gear's coupled RPM.
+                let next_ratio = params.gear_ratio(state.target_gear);
+                let match_rpm = ((prev_speed.abs() / circumference) * next_ratio * 60.0)
+                    .clamp(idle_rpm, redline_rpm);
+                let rev_match_alpha = (11.0 * dt).min(1.0);
+                state.rpm = (state.rpm + (match_rpm - state.rpm) * rev_match_alpha)
+                    .clamp(idle_rpm, redline_rpm);
+            } else {
+                // Coupled drivetrain with realistic low-speed launch slip below ~1750 RPM.
+                let slip_rpm = (idle_rpm + (redline_rpm - idle_rpm) * 0.26).min(redline_rpm);
+                let launch_rev = if prev_speed.abs() < 4.0 && engine_throttle > 0.05 {
+                    idle_rpm + engine_throttle * (slip_rpm - idle_rpm)
+                } else {
+                    idle_rpm
+                };
+                let target_rpm = wheel_coupled_rpm
+                    .max(launch_rev)
+                    .clamp(idle_rpm, redline_rpm);
+                let couple_rate = 10.0 + 8.0 * state.clutch_engagement;
+                let alpha = (couple_rate * dt).min(1.0);
+                state.rpm =
+                    (state.rpm + (target_rpm - state.rpm) * alpha).clamp(idle_rpm, redline_rpm);
+            }
+
+            let raw_force = (torque_nm * gear_ratio * state.clutch_engagement) / wheel_radius;
+            (
+                just_shifted,
+                engine_throttle,
+                service_brake,
+                gear_ratio,
+                Some(raw_force),
+            )
         };
-        let target_rpm = wheel_coupled_rpm
-            .max(launch_rev)
-            .clamp(idle_rpm, redline_rpm);
-        let couple_rate = 10.0 + 8.0 * state.clutch_engagement;
-        let alpha = (couple_rate * dt).min(1.0);
-        state.rpm = (state.rpm + (target_rpm - state.rpm) * alpha).clamp(idle_rpm, redline_rpm);
-    }
 
     // 4. Longitudinal forces: drive, slope gravity (`-9.81 * slope_sin`),
     //    aero drag, rolling resistance, braking, and handbrake.
@@ -1467,7 +1434,7 @@ fn step_engine_and_drivetrain(
     let mut wheel_drive_force =
         if tires_on_ground && !fuel_empty && state.gear != 0 && !handbrake && service_brake <= 0.05
         {
-            let raw_force = (torque_nm * gear_ratio * state.clutch_engagement) / wheel_radius;
+            let raw_force = raw_drive_force_override.unwrap_or(0.0);
             let clamped_force = if speed_cap_reached && raw_force > 0.0 {
                 0.0
             } else {
@@ -1923,6 +1890,7 @@ pub fn step_vehicle_drive_6dof(
         slope_cos,
         surface_grip,
         tires_on_ground,
+        env.native_drivetrain,
         idle_rpm,
         redline_rpm,
         max_gear,
@@ -1996,7 +1964,7 @@ pub fn step_vehicle_drive_6dof(
         0.0
     };
 
-    let rpm_norm = if fuel_empty {
+    let rpm_norm = if fuel_empty || state.rpm <= 0.0 {
         0.0
     } else {
         clamp01((state.rpm - idle_rpm) / (redline_rpm - idle_rpm))

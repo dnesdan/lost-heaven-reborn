@@ -3,14 +3,15 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    apply_scene_camera_to_frame, apply_session_visual_environment, boot_mission_session,
-    camera_mode_label_for, estimate_rpm_norm, first_mission_capture, is_carcyclopedia_mission,
-    is_menu_or_cutscene_mission, is_night_mission, playback, playback_stopped, race_capture,
-    resolve_planar_reflection_config, resolve_scene_camera_for_snapshot, script_menu,
-    teardown_live_resources, validate_mission_name, validate_model_directories, validate_root_path,
-    validate_viewport, BootInfo, CarcyclopediaHostState, SceneCameraPose, SceneGpuSync,
-    TickSummary, CAMERA_MODE_LABELS, DEFAULT_CAPTURE_VIEWPORT, FIXED_TICK_MS,
-    INTERACTIVE_AUDIO_SAMPLE_RATE, MAX_SCRIPTED_TICKS,
+    apply_scene_camera_to_resident_snapshot, apply_session_visual_environment_with_draw_distance,
+    boot_mission_session, camera_mode_label_for, estimate_rpm_norm, first_mission_capture,
+    gpu_sync, is_carcyclopedia_mission, is_menu_or_cutscene_mission, is_night_mission, playback,
+    playback_stopped, race_capture, resolve_planar_reflection_config,
+    resolve_scene_camera_for_resident_snapshot, script_menu, teardown_live_resources,
+    validate_mission_name, validate_model_directories, validate_root_path, validate_viewport,
+    BootInfo, CarcyclopediaHostState, SceneCameraPose, SceneGpuSync, TickSummary,
+    CAMERA_MODE_LABELS, DEFAULT_CAPTURE_VIEWPORT, FIXED_TICK_MS, INTERACTIVE_AUDIO_SAMPLE_RATE,
+    MAX_SCRIPTED_TICKS,
 };
 use lhr_engine::{
     cutscene_camera::CutsceneTimelineState,
@@ -801,6 +802,7 @@ pub fn apply_saved_profile_to_session(
 #[allow(clippy::too_many_arguments)]
 fn capture_frame_with_hud(
     session: &mut MissionLoadSession,
+    installation: &lhr_assets::Installation,
     menu: &script_menu::MenuController,
     text_db: Option<&lhr_assets::TextDb>,
     hud_assets: Option<&MafiaHudAssets>,
@@ -820,8 +822,13 @@ fn capture_frame_with_hud(
 ) -> Result<(), String> {
     ensure_parent_dir(path)?;
     let mut snapshot = session
-        .snapshot_loaded_scene(viewport, sequence)
-        .map_err(|error| format!("Snapshot loaded scene failed: {error}"))?;
+        .snapshot_loaded_resident_scene(
+            viewport,
+            sequence,
+            options.draw_distance_multiplier,
+            &mut |key| gpu_sync.is_resident(key),
+        )
+        .map_err(|error| format!("Resident scene snapshot failed: {error}"))?;
     if let Some(cc) = carcyclopedia {
         let (turntable_anchor_pc, showroom_camera_pc) = session.carcyclopedia_showroom_anchors();
         let orbit_pose = cc.compute_orbit_camera_pose(
@@ -829,7 +836,7 @@ fn capture_frame_with_hud(
             showroom_camera_pc,
             boot_scene_camera,
         );
-        apply_scene_camera_to_frame(&orbit_pose, viewport, &mut snapshot.frame);
+        apply_scene_camera_to_resident_snapshot(&orbit_pose, viewport, &mut snapshot);
         summary.camera_pos = orbit_pose.eye_pc;
         summary.camera_target = [
             orbit_pose.eye_pc[0] + orbit_pose.forward_pc[0] * 10.0,
@@ -837,7 +844,7 @@ fn capture_frame_with_hud(
             orbit_pose.eye_pc[2] + orbit_pose.forward_pc[2] * 10.0,
         ];
     } else if use_scene_camera {
-        resolve_scene_camera_for_snapshot(
+        resolve_scene_camera_for_resident_snapshot(
             boot_scene_camera,
             session,
             &mut snapshot,
@@ -855,7 +862,7 @@ fn capture_frame_with_hud(
             .dialog_camera_pose
             .is_some()
     {
-        resolve_scene_camera_for_snapshot(None, session, &mut snapshot, viewport, summary);
+        resolve_scene_camera_for_resident_snapshot(None, session, &mut snapshot, viewport, summary);
     }
     let elapsed_ms = session.gameplay_tick_state().elapsed_ms;
     let preview_seconds = if elapsed_ms > 0 {
@@ -863,12 +870,13 @@ fn capture_frame_with_hud(
     } else {
         summary.tick_count as f32 * (FIXED_TICK_MS as f32 * 0.001)
     };
-    apply_session_visual_environment(
+    apply_session_visual_environment_with_draw_distance(
         renderer,
         session,
         mission_label,
         summary.camera_pos,
         preview_seconds,
+        options.draw_distance_multiplier,
     )
     .map_err(|error| format!("Visual environment setup failed: {error}"))?;
     if !options.sun_shadows {
@@ -882,23 +890,39 @@ fn capture_frame_with_hud(
         preview_seconds,
     )
     .map_err(|error| format!("World FX and dynamic lights setup failed: {error}"))?;
-    renderer.set_planar_reflection(resolve_planar_reflection_config(
-        options,
-        snapshot.detected_water_plane_y,
-        mission_label,
-    ));
-    gpu_sync.sync(
-        renderer,
-        snapshot.scene.meshes,
-        &snapshot.lighting,
-        &snapshot.draw_normals,
-        &snapshot.reflections,
-    )?;
+    gpu_sync.load_default_headlight_projector_texture(installation);
+    let (session_projectors, projector_textures) =
+        session_world_fx::build_session_projectors_for_summary(
+            session,
+            &world_fx_summary,
+            summary.in_car,
+            summary.car_gear,
+            summary.brake_input,
+            summary.handbrake,
+            &snapshot.projectors,
+            gpu_sync.default_headlight_projector_texture(),
+        );
+    gpu_sync.sync_projectors(renderer, &session_projectors, &projector_textures)?;
+    let mesh_ids = gpu_sync.sync_resident(renderer, &mut snapshot)?;
+    session
+        .gameplay_tick_state_mut()
+        .set_detected_water_plane_y(snapshot.detected_water_plane_y);
+    let planar_cfg = if snapshot.detected_mirror_plane.is_some() {
+        gpu_sync::resolve_planar_reflection_from_mirror_or_water(
+            snapshot.detected_mirror_plane,
+            snapshot.detected_water_plane_y,
+            options.planar_reflections,
+        )
+    } else {
+        resolve_planar_reflection_config(options, snapshot.detected_water_plane_y, mission_label)
+    };
+    renderer.set_planar_reflection(planar_cfg);
+    let resident_frame = snapshot.into_resident_scene_frame(&mesh_ids)?;
     renderer
-        .capture_scene_frame(viewport[0], viewport[1], &snapshot.frame, path)
+        .capture_resident_scene_frame(viewport[0], viewport[1], &resident_frame, path)
         .map_err(|error| {
             format!(
-                "DX12 scene frame capture to {} failed: {error}",
+                "DX12 resident scene frame capture to {} failed: {error}",
                 path.display()
             )
         })?;
@@ -1033,6 +1057,28 @@ fn execute_scripted_capture(
     ))
     .map_err(|error| format!("Offscreen DX12 renderer initialization failed: {error}"))?;
     let mut gpu_sync = SceneGpuSync::default();
+    let result = execute_scripted_capture_with_renderer(
+        session,
+        config,
+        boot_info,
+        sequence,
+        audio,
+        &mut renderer,
+        &mut gpu_sync,
+    );
+    gpu_sync.clear_resident_pool(&mut renderer);
+    result
+}
+
+fn execute_scripted_capture_with_renderer(
+    session: &mut MissionLoadSession,
+    config: &ScriptedCaptureConfig,
+    boot_info: &BootInfo,
+    sequence: &mut SceneSnapshotSequence,
+    audio: &mut playback::Playback,
+    renderer: &mut Renderer,
+    gpu_sync: &mut SceneGpuSync,
+) -> Result<ScriptedCaptureReport, String> {
     let installation = session.installation_arc();
     let text_db = load_localized_text_db(&installation);
     let hud_assets = Some(MafiaHudAssets::load(&installation));
@@ -1191,12 +1237,13 @@ fn execute_scripted_capture(
             if *target_tick == completed_tick {
                 capture_frame_with_hud(
                     session,
+                    &installation,
                     &menu,
                     text_db.as_ref(),
                     hud_assets.as_ref(),
                     &options,
-                    &mut renderer,
-                    &mut gpu_sync,
+                    renderer,
+                    gpu_sync,
                     config.viewport,
                     sequence,
                     &mut summary,
@@ -1215,12 +1262,13 @@ fn execute_scripted_capture(
 
     capture_frame_with_hud(
         session,
+        &installation,
         &menu,
         text_db.as_ref(),
         hud_assets.as_ref(),
         &options,
-        &mut renderer,
-        &mut gpu_sync,
+        renderer,
+        gpu_sync,
         config.viewport,
         sequence,
         &mut summary,

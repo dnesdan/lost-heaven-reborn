@@ -246,10 +246,10 @@ impl CarRuntime {
                 },
                 stack: GAME_STACK,
                 registers: CarInitRegisters {
-                    ebx: 0,
-                    ebp: 0,
-                    esi: 0,
-                    edi: 0,
+                    saved_base: 0,
+                    saved_frame: 0,
+                    saved_source: 0,
+                    saved_dest: 0,
                 },
             },
             level_table_started: false,
@@ -436,10 +436,10 @@ impl CarRuntime {
                 .map_err(|e| format!("Driving spawn publication: {e:?}"))?;
         }
         let registers = CarInitRegisters {
-            ebx: 0,
-            ebp: 0,
-            esi: 0,
-            edi: 0,
+            saved_base: 0,
+            saved_frame: 0,
+            saved_source: 0,
+            saved_dest: 0,
         };
         let mut init_scratch = CarInitScratch {
             address: INIT_STACK,
@@ -460,10 +460,10 @@ impl CarRuntime {
                 bytes: [options.allocator_fill; CAR_CONSTRUCTION_STACK_BYTES],
             },
             CarConstructionRegisters {
-                ebx: 0,
-                ebp: 0,
-                esi: 0,
-                edi: 0,
+                saved_base: 0,
+                saved_frame: 0,
+                saved_source: 0,
+                saved_dest: 0,
                 seh: 0,
             },
             init_scratch,

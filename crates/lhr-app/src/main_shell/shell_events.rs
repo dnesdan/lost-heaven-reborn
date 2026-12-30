@@ -466,13 +466,13 @@ pub(crate) struct MainShellApp {
     menu_credits_rect: Option<[f32; 4]>,
     menu_profile_rect: Option<[f32; 4]>,
     hud_assets: Option<lhr_engine::mafia_hud_assets::MafiaHudAssets>,
+    retail_menus: lhr_engine::menu_gpu_widgets::RetailMenuCatalog,
     menu_music: Option<MenuMusicPlayer>,
     menu_pointer_physical: Option<[f32; 2]>,
     scene_selector_open: bool,
     scene_selector_index: usize,
     options: lhr_engine::game_options::GameOptions,
-    options_open: bool,
-    options_selected_index: usize,
+    options_state: live_gameplay_host::shared_bridge::OptionsModalState,
     credits_screen: Option<CreditsScreenState>,
     profile_select: Option<ProfileSelectState>,
     load_game_browser: Option<LoadGameBrowserState>,
@@ -552,6 +552,17 @@ impl MainShellApp {
         } else {
             [0.0, 0.0, 1.0]
         };
+        let retail_menus = match cached_installation.as_deref() {
+            Some(installation) => {
+                lhr_engine::menu_gpu_widgets::RetailMenuCatalog::load_with_assets(
+                    installation,
+                    hud_assets.as_ref(),
+                )
+            }
+            None => {
+                lhr_engine::menu_gpu_widgets::RetailMenuCatalog::from_assets(hud_assets.as_ref())
+            }
+        };
         let pending_intro_logos = app.options.play_intro_logos
             && app.mode == AppMode::Menu
             && !app.options.headless
@@ -568,13 +579,13 @@ impl MainShellApp {
             menu_credits_rect,
             menu_profile_rect,
             hud_assets,
+            retail_menus,
             menu_music,
             menu_pointer_physical: None,
             scene_selector_open: false,
             scene_selector_index: 0,
             options,
-            options_open: false,
-            options_selected_index: 0,
+            options_state: live_gameplay_host::shared_bridge::OptionsModalState::default(),
             credits_screen: None,
             profile_select: None,
             load_game_browser: None,
@@ -609,6 +620,16 @@ impl MainShellApp {
         self.leak_tracker.record_error(context, error);
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn options_open(&self) -> bool {
+        self.options_state.open
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn options_state(&self) -> &live_gameplay_host::shared_bridge::OptionsModalState {
+        &self.options_state
+    }
+
     fn menu_camera_selection_index(&self) -> usize {
         if self.load_game_browser.is_some() {
             return 1;
@@ -616,7 +637,7 @@ impl MainShellApp {
         if self.scene_selector_open {
             return 4;
         }
-        if self.options_open {
+        if self.options_state.open {
             return 5;
         }
         if self.credits_screen.is_some() || self.profile_select.is_some() {
@@ -714,12 +735,146 @@ impl MainShellApp {
         }
     }
 
+    fn uses_gpu_modal_overlay(&self) -> bool {
+        !self.app.options.headless
+            && (self.credits_screen.is_some()
+                || self.profile_select.is_some()
+                || self.load_game_browser.is_some()
+                || self.options_state.open)
+    }
+
+    fn build_active_gpu_modal_batch(
+        &self,
+        viewport: [u32; 2],
+    ) -> Option<lhr_render::HudSpriteBatch> {
+        use lhr_engine::menu_gpu_widgets::{
+            build_credits_gpu_batch, build_load_game_gpu_batch, build_profile_select_gpu_batch,
+            MenuCreditsLineView, MenuCreditsView, MenuLoadGameView, MenuProfileModalView,
+            MenuProfileSelectView,
+        };
+
+        if let Some(credits) = self.credits_screen.as_ref() {
+            let view = MenuCreditsView {
+                header: "AUTOŘI — MAFIA".to_string(),
+                lines: credits
+                    .lines
+                    .iter()
+                    .map(|l| MenuCreditsLineView {
+                        credit_type: l.credit_type,
+                        y: l.y,
+                        title: l.title.clone(),
+                        text: l.text.clone(),
+                        text2: l.text2.clone(),
+                    })
+                    .collect(),
+                scroll_y: credits.scroll_y,
+                total_height: credits.total_height,
+                footer_hint: "[Šipky] Posun   [Esc / Enter] Zpět".to_string(),
+            };
+            return Some(build_credits_gpu_batch(&self.retail_menus, &view, viewport));
+        }
+
+        if let Some(ps) = self.profile_select.as_ref() {
+            let modal = if let Some(edit) = ps.name_edit.as_ref() {
+                let caret_visible =
+                    (self.menu_camera_started_at.elapsed().as_millis() % 1000) < 500;
+                let (title, confirm_label) = match edit.kind {
+                    crate::profile_select::ProfileNameEditKind::Create => {
+                        ("NOVÝ PROFIL".to_string(), "Vytvořit".to_string())
+                    }
+                    crate::profile_select::ProfileNameEditKind::Rename { .. } => {
+                        ("PŘEJMENOVAT PROFIL".to_string(), "Uložit".to_string())
+                    }
+                };
+                Some(MenuProfileModalView::CreateOrRename {
+                    title,
+                    input_buffer: edit.buffer.clone(),
+                    caret_visible,
+                    confirm_label,
+                    cancel_label: "Zrušit".to_string(),
+                    selected_button: 0,
+                })
+            } else if let Some(del_idx) = ps.confirm_delete {
+                let target_profile_name = ps
+                    .profiles
+                    .get(del_idx)
+                    .map(|(_, name)| name.clone())
+                    .unwrap_or_default();
+                Some(MenuProfileModalView::ConfirmDelete {
+                    title: "SMAZAT PROFIL".to_string(),
+                    target_profile_name,
+                    prompt_text: "Opravdu chcete smazat tento profil?".to_string(),
+                    confirm_selected: true,
+                })
+            } else {
+                None
+            };
+            let active_profile_index = ps
+                .profiles
+                .iter()
+                .position(|(num, _)| *num == ps.active_profile_number);
+            let view = MenuProfileSelectView {
+                title: "VÝBĚR PROFILU".to_string(),
+                profiles: ps.profiles.iter().map(|(_, name)| name.clone()).collect(),
+                active_profile_index,
+                selected_index: ps.selected_index,
+                include_create_row: true,
+                modal,
+                status_message: ps.status_message.clone(),
+                footer_hint:
+                    "Šipky: Výběr  |  Enter: Aktivovat  |  N: Nový  |  F2: Přejmenovat  |  Del: Smazat  |  Esc: Zpět"
+                        .to_string(),
+            };
+            return Some(build_profile_select_gpu_batch(
+                &self.retail_menus,
+                &view,
+                viewport,
+            ));
+        }
+
+        if let Some(browser) = self.load_game_browser.as_ref() {
+            let view = MenuLoadGameView {
+                title: format!("NAHRÁT HRU — {}", browser.profile_name),
+                profile_name: browser.profile_name.clone(),
+                slots: browser
+                    .slots
+                    .iter()
+                    .map(live_gameplay_host::shared_bridge::save_slot_metadata_to_gpu_view)
+                    .collect(),
+                include_back_row: true,
+                selected_index: browser.selected_index,
+                status_message: browser.status_message.clone(),
+                footer_hint: "Šipky / WASD: Výběr  |  Enter: Načíst  |  Del: Smazat  |  Esc: Zpět"
+                    .to_string(),
+            };
+            return Some(build_load_game_gpu_batch(
+                &self.retail_menus,
+                &view,
+                viewport,
+            ));
+        }
+
+        if self.options_state.open {
+            return Some(
+                live_gameplay_host::shared_bridge::build_options_or_controls_gpu_batch(
+                    &self.retail_menus,
+                    &self.options,
+                    &self.options_state,
+                    viewport,
+                ),
+            );
+        }
+
+        None
+    }
+
     fn refresh_menu_overlay(&self) -> Result<(), String> {
-        if !self.scene_selector_open
-            && !self.options_open
-            && self.credits_screen.is_none()
-            && self.profile_select.is_none()
-            && self.load_game_browser.is_none()
+        if self.uses_gpu_modal_overlay()
+            || (!self.scene_selector_open
+                && !self.options_state.open
+                && self.credits_screen.is_none()
+                && self.profile_select.is_none()
+                && self.load_game_browser.is_none())
         {
             return self.app.refresh_menu();
         }
@@ -740,11 +895,8 @@ impl MainShellApp {
                                 .map(LoadGameBrowserState::to_overlay)
                         })
                         .or_else(|| {
-                            self.options_open.then(|| {
-                                build_options_menu_overlay(
-                                    &self.options,
-                                    self.options_selected_index,
-                                )
+                            self.options_state.open.then(|| {
+                                build_options_menu_overlay(&self.options, &self.options_state)
                             })
                         })
                 } else {
@@ -753,7 +905,7 @@ impl MainShellApp {
                 scene_selector: (self.credits_screen.is_none()
                     && self.profile_select.is_none()
                     && self.load_game_browser.is_none()
-                    && !self.options_open
+                    && !self.options_state.open
                     && self.scene_selector_open)
                     .then(|| build_scene_selector_overlay(self.scene_selector_index)),
                 ..lhr_engine::session_hud_overlay::LiveHudTelemetry::default()
@@ -847,8 +999,7 @@ impl MainShellApp {
                 self.credits_screen = None;
                 self.profile_select = None;
                 self.load_game_browser = None;
-                self.options_open = true;
-                self.options_selected_index = 0;
+                self.options_state.open_root();
                 if let Err(error) = self.refresh_menu_overlay() {
                     self.app.fail(event_loop, &error);
                 }
@@ -858,7 +1009,7 @@ impl MainShellApp {
             }
             MenuShellTransition::OpenCredits => {
                 self.scene_selector_open = false;
-                self.options_open = false;
+                self.options_state.close();
                 self.profile_select = None;
                 self.load_game_browser = None;
                 let cached_inst = self
@@ -880,7 +1031,7 @@ impl MainShellApp {
             }
             MenuShellTransition::OpenProfileSelect => {
                 self.scene_selector_open = false;
-                self.options_open = false;
+                self.options_state.close();
                 self.credits_screen = None;
                 self.load_game_browser = None;
                 let save_dir = lhr_engine::save_profile::default_save_dir();
@@ -923,7 +1074,7 @@ impl MainShellApp {
                     self.credits_screen = None;
                     self.profile_select = None;
                     self.load_game_browser = None;
-                    self.options_open = false;
+                    self.options_state.close();
                     self.scene_selector_open = false;
                     if let Err(error) = self.refresh_menu_overlay() {
                         self.app.fail(event_loop, &error);
@@ -938,7 +1089,7 @@ impl MainShellApp {
 
     fn open_load_game_browser(&mut self, event_loop: &ActiveEventLoop) {
         self.scene_selector_open = false;
-        self.options_open = false;
+        self.options_state.close();
         self.credits_screen = None;
         self.profile_select = None;
         let save_dir = lhr_engine::save_profile::default_save_dir();
@@ -1046,7 +1197,7 @@ impl MainShellApp {
             Ok(()) => {
                 self.active_launch = Some(launch);
                 self.scene_selector_open = false;
-                self.options_open = false;
+                self.options_state.close();
                 self.load_game_browser = None;
                 self.app.keys.clear();
                 self.app.menu_shift = false;
@@ -1886,6 +2037,7 @@ impl App {
         &mut self,
         event_loop: &ActiveEventLoop,
         lab_frame: &Option<engine_lab::UiFrame>,
+        render_hud_batch: bool,
     ) -> bool {
         if let (Some(native), Some(renderer), Some(ui)) =
             (&mut self.native_lab, &self.renderer, lab_frame)
@@ -1905,6 +2057,15 @@ impl App {
             let view = texture.create_view(&Default::default());
             let mut encoder =
                 render_app_scene_encoder(renderer, &view, config, scene_frame, mode, camera)?;
+            if render_hud_batch {
+                renderer.render_hud_batch_over(
+                    &mut encoder,
+                    &view,
+                    config.width,
+                    config.height,
+                    [config.width as f32, config.height as f32],
+                )?;
+            }
             let mut commands = match (native_lab.as_mut(), lab_frame) {
                 (Some(native), Some(ui)) => native.paint(renderer, &mut encoder, &view, ui),
                 _ => Vec::new(),
@@ -1970,6 +2131,14 @@ impl App {
     }
 
     fn handle_app_redraw(&mut self, event_loop: &ActiveEventLoop) {
+        self.handle_app_redraw_with_hud_batch(event_loop, false);
+    }
+
+    fn handle_app_redraw_with_hud_batch(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        render_hud_batch: bool,
+    ) {
         if self.window.as_ref().is_some_and(|w| {
             let size = w.inner_size();
             size.width == 0 || size.height == 0
@@ -1988,7 +2157,7 @@ impl App {
         if !self.sync_redraw_scene_state(event_loop) {
             return;
         }
-        if !self.present_redraw_frame(event_loop, &lab_frame) {
+        if !self.present_redraw_frame(event_loop, &lab_frame, render_hud_batch) {
             return;
         }
         if let (Some(native), Some(renderer), Some(ui)) =
@@ -2366,15 +2535,17 @@ impl MainShellApp {
         let format = self.app.config.as_ref().map(|c| c.format);
         let linear = self.app.options.linear;
         self.fmv
-            .finish_current_and_advance(live_gameplay_host::InWindowFmvPlayer::stop, |entry| {
-                live_gameplay_host::InWindowFmvPlayer::try_open(
-                    root.as_deref()?,
-                    entry,
-                    gpu.clone()?,
-                    format?,
-                    linear,
-                )
-            });
+            .finish_current_and_advance(
+                live_gameplay_host::InWindowFmvPlayer::stop,
+                |entry| match (root.as_deref(), gpu.clone(), format) {
+                    (Some(root), Some(gpu), Some(format)) => {
+                        live_gameplay_host::InWindowFmvPlayer::try_open_typed(
+                            root, entry, gpu, format, linear,
+                        )
+                    }
+                    _ => live_gameplay_host::FmvOpenOutcome::Skipped,
+                },
+            );
         if !self.fmv.is_active() {
             self.resume_menu_after_fmv(event_loop);
             return;
@@ -2428,7 +2599,7 @@ impl MainShellApp {
         {
             return true;
         }
-        if self.options_open && self.handle_options_modal_event(event_loop, event) {
+        if self.options_state.open && self.handle_options_modal_event(event_loop, event) {
             return true;
         }
         if self.scene_selector_open && self.handle_scene_selector_modal_event(event_loop, event) {
@@ -2455,7 +2626,8 @@ impl MainShellApp {
             }
             WindowEvent::CursorMoved { .. } => {
                 self.scene_selector_open
-                    || self.options_open
+                    || self.options_state.open
+                    || self.load_game_browser.is_some()
                     || self.credits_screen.is_some()
                     || self.profile_select.is_some()
             }
@@ -2656,51 +2828,135 @@ impl MainShellApp {
         event_loop: &ActiveEventLoop,
         event: &WindowEvent,
     ) -> bool {
-        let WindowEvent::KeyboardInput {
-            event: key_event,
-            is_synthetic,
-            ..
-        } = event
-        else {
-            return false;
-        };
-        // Consume all keyboard input while Options modal is open so held
-        // keys never fall through to the underlying Czech Main Menu.
-        if key_event.state != ElementState::Pressed || *is_synthetic {
-            return true;
-        }
-        let PhysicalKey::Code(code) = key_event.physical_key else {
-            return true;
-        };
-        let allow_repeat = matches!(
-            code,
-            KeyCode::ArrowUp
-                | KeyCode::ArrowDown
-                | KeyCode::ArrowLeft
-                | KeyCode::ArrowRight
-                | KeyCode::KeyW
-                | KeyCode::KeyS
-                | KeyCode::KeyA
-                | KeyCode::KeyD
-        );
-        if key_event.repeat && !allow_repeat {
-            return true;
-        }
-        let prev_display_mode = self.options.display_mode;
-        let prev_resolution = self.options.resolution_preset;
-        let prev_vsync = self.options.vsync;
-        if let OptionsMenuKeyOutcome::RefreshOverlay { save } = handle_options_menu_key(
-            &mut self.options_open,
-            &mut self.options_selected_index,
-            &mut self.options,
-            code,
-        ) {
-            if save {
-                self.apply_saved_menu_options(prev_display_mode, prev_resolution, prev_vsync);
+        match event {
+            WindowEvent::MouseInput { state, button, .. } => {
+                // Consume ALL mouse button events while Options/Controls/Rebind is open
+                // so clicks never leak into the underlying Main Menu.
+                if *state == ElementState::Pressed {
+                    let prev_display_mode = self.options.display_mode;
+                    let prev_resolution = self.options.resolution_preset;
+                    let prev_vsync = self.options.vsync;
+                    if let OptionsMenuKeyOutcome::RefreshOverlay { save } =
+                        live_gameplay_host::shared_bridge::handle_options_modal_mouse(
+                            &mut self.options_state,
+                            &mut self.options,
+                            *button,
+                        )
+                    {
+                        if save {
+                            self.apply_saved_menu_options(
+                                prev_display_mode,
+                                prev_resolution,
+                                prev_vsync,
+                            );
+                        }
+                        self.refresh_menu_and_redraw(event_loop);
+                    }
+                }
+                true
             }
-            self.refresh_menu_and_redraw(event_loop);
+            WindowEvent::KeyboardInput {
+                event: key_event,
+                is_synthetic,
+                ..
+            } => {
+                // Consume all keyboard input while Options modal is open so held
+                // keys never fall through to the underlying Czech Main Menu.
+                if key_event.state != ElementState::Pressed || *is_synthetic {
+                    return true;
+                }
+                let PhysicalKey::Code(code) = key_event.physical_key else {
+                    return true;
+                };
+                if key_event.repeat
+                    && (self.options_state.is_capturing()
+                        || self.options_state.pending_conflict.is_some())
+                {
+                    return true;
+                }
+                let allow_repeat = if self.options_state.controls_open {
+                    matches!(
+                        code,
+                        KeyCode::ArrowUp | KeyCode::ArrowDown | KeyCode::KeyW | KeyCode::KeyS
+                    )
+                } else {
+                    matches!(
+                        code,
+                        KeyCode::ArrowUp
+                            | KeyCode::ArrowDown
+                            | KeyCode::ArrowLeft
+                            | KeyCode::ArrowRight
+                            | KeyCode::KeyW
+                            | KeyCode::KeyS
+                            | KeyCode::KeyA
+                            | KeyCode::KeyD
+                    )
+                };
+                if key_event.repeat && !allow_repeat {
+                    return true;
+                }
+                let prev_display_mode = self.options.display_mode;
+                let prev_resolution = self.options.resolution_preset;
+                let prev_vsync = self.options.vsync;
+                if let OptionsMenuKeyOutcome::RefreshOverlay { save } = handle_options_menu_key(
+                    &mut self.options_state,
+                    &mut self.options,
+                    code,
+                    key_event.repeat,
+                ) {
+                    if save {
+                        self.apply_saved_menu_options(
+                            prev_display_mode,
+                            prev_resolution,
+                            prev_vsync,
+                        );
+                    }
+                    self.refresh_menu_and_redraw(event_loop);
+                }
+                true
+            }
+            _ => false,
         }
-        true
+    }
+
+    fn handle_menu_redraw(&mut self, event_loop: &ActiveEventLoop) {
+        let viewport = self
+            .app
+            .config
+            .as_ref()
+            .map(|c| [c.width, c.height])
+            .or_else(|| {
+                self.app.window.as_ref().map(|w| {
+                    let s = w.inner_size();
+                    [s.width, s.height]
+                })
+            })
+            .unwrap_or([640, 480]);
+        let render_hud_batch = if self.uses_gpu_modal_overlay() {
+            if let Some(batch) = self.build_active_gpu_modal_batch(viewport) {
+                if let Some(renderer) = self.app.renderer.as_mut() {
+                    if let Err(error) = renderer.upload_hud_batch(&batch) {
+                        self.app.fail(event_loop, &error);
+                        return;
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                if let Some(renderer) = self.app.renderer.as_mut() {
+                    renderer.clear_hud_batch();
+                }
+                false
+            }
+        } else {
+            if let Some(renderer) = self.app.renderer.as_mut() {
+                renderer.clear_hud_batch();
+            }
+            false
+        };
+        self.app
+            .handle_app_redraw_with_hud_batch(event_loop, render_hud_batch);
     }
 
     fn apply_saved_menu_options(
@@ -2874,7 +3130,8 @@ impl MainShellApp {
 
     fn handle_main_menu_left_click(&mut self, event_loop: &ActiveEventLoop) {
         if self.scene_selector_open
-            || self.options_open
+            || self.options_state.open
+            || self.load_game_browser.is_some()
             || self.credits_screen.is_some()
             || self.profile_select.is_some()
         {
@@ -2970,15 +3227,15 @@ impl ApplicationHandler for MainShellApp {
             let gpu = self.app.renderer.as_ref().map(|r| r.render_device());
             let format = self.app.config.as_ref().map(|c| c.format);
             let linear = self.app.options.linear;
-            self.fmv.start_next_available(|entry| {
-                live_gameplay_host::InWindowFmvPlayer::try_open(
-                    root.as_deref()?,
-                    entry,
-                    gpu.clone()?,
-                    format?,
-                    linear,
-                )
-            });
+            self.fmv
+                .start_next_available(|entry| match (root.as_deref(), gpu.clone(), format) {
+                    (Some(root), Some(gpu), Some(format)) => {
+                        live_gameplay_host::InWindowFmvPlayer::try_open_typed(
+                            root, entry, gpu, format, linear,
+                        )
+                    }
+                    _ => live_gameplay_host::FmvOpenOutcome::Skipped,
+                });
             if self.fmv.is_active() {
                 self.fmv_next_frame_at = std::time::Instant::now();
                 if let Some(window) = self.app.window.as_ref() {
@@ -3021,9 +3278,14 @@ impl ApplicationHandler for MainShellApp {
         if !self.observe_menu_pointer_event(event_loop, &event) {
             return;
         }
-        if self.interactive_menu_active() && self.handle_interactive_menu_event(event_loop, &event)
-        {
-            return;
+        if self.interactive_menu_active() {
+            if matches!(event, WindowEvent::RedrawRequested) {
+                self.handle_menu_redraw(event_loop);
+                return;
+            }
+            if self.handle_interactive_menu_event(event_loop, &event) {
+                return;
+            }
         }
         self.app.window_event(event_loop, window_id, event);
     }

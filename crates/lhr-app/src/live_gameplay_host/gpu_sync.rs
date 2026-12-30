@@ -3,39 +3,72 @@
 #![forbid(unsafe_code)]
 
 use lhr_engine::{
+    car_inspection::{DetectedMirrorPlane, ResidentSceneSnapshot, StaticMeshKey},
     mafia_hud_assets::MafiaHudAssets,
     session_hud_overlay::{
-        build_hud_overlay_mesh, build_hud_overlay_texture_with_assets_into,
-        hud_overlay_fingerprint, LiveHudTelemetry,
+        build_gpu_hud_sprite_batch, build_hud_overlay_mesh,
+        build_hud_overlay_texture_with_assets_into, hud_overlay_fingerprint, hud_uses_cpu_fallback,
+        GpuHudAtlasCache, LiveHudTelemetry,
     },
 };
-use lhr_render::{Mesh, MeshLighting, RenderMaterial, Renderer, Vertex};
-use std::{ops::Range, sync::Arc};
+use lhr_render::{
+    Mesh, MeshLighting, PlanarReflectionConfig, RenderMaterial, Renderer, ResidentMeshDesc,
+    ResidentMeshId, SceneProjector, Vertex,
+};
+#[cfg(test)]
+use std::ops::Range;
+use std::{collections::HashMap, sync::Arc};
+
+/// Resident pool hysteresis threshold: entries unused for `<= 300` frames are
+/// retained in GPU memory so brief camera pans / frustum culls never re-upload.
+pub(crate) const RESIDENT_POOL_EVICT_AFTER_FRAMES: u64 = 300;
+/// Soft upper bound on cached GPU-resident meshes before oldest entries are evicted.
+pub(crate) const RESIDENT_POOL_MAX_ENTRIES: usize = 8192;
+
+/// Bookkeeping metadata for one GPU-resident static/dynamic/skinned mesh slot.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ResidentPoolEntry {
+    pub(crate) id: ResidentMeshId,
+    pub(crate) last_used_frame: u64,
+    pub(crate) water_local_y: Option<f32>,
+    pub(crate) dynamic_lighting_fp: Option<u64>,
+    pub(crate) dynamic_vertex_fp: Option<u64>,
+}
 
 /// Incremental GPU scene synchronizer over [`lhr_render::Renderer`].
 ///
-/// When the mesh topology/texture set is stable across frames, only modified
-/// vertex buffers (e.g. moving player/car/wheels) and materials are updated in
-/// place; when visibility or city block streaming changes the mesh set, only
-/// the differing inner draw range is replaced while preserving cached GPU
-/// textures.
+/// Supports both:
+/// - The high-FPS GPU-resident scene pool (`sync_resident` / `is_resident` /
+///   `clear_resident_pool`) paired with batched GPU 2D HUD routing
+///   (`sync_gpu_hud_or_fallback`), and
+/// - The legacy `sync` (test-only) / `sync_hud_overlay` draw-splice path used by
+///   fullscreen static CPU modal overlays.
 ///
-/// When an interactive GPU HUD overlay is installed via [`Self::sync_hud_overlay`],
+/// When an interactive CPU HUD overlay is installed via [`Self::sync_hud_overlay`],
 /// it occupies the exact trailing draw slot (`self.meshes.len()`, i.e.
 /// `renderer.draws.last()`), outside `0..self.meshes.len()`, so scene mesh
 /// splicing automatically preserves the HUD draw without reallocating its GPU
 /// texture across frames.
 #[derive(Default)]
-pub(super) struct SceneGpuSync {
+pub(crate) struct SceneGpuSync {
     meshes: Vec<Mesh>,
+    #[cfg(test)]
     has_lighting: Vec<bool>,
+    #[cfg(test)]
     last_draw_lighting_fingerprints: Vec<Option<u64>>,
+    #[cfg(test)]
     last_draw_normals: Vec<Option<(usize, u64)>>,
+    #[cfg(test)]
     reflections: Vec<(f32, [f32; 3])>,
     pub(super) hud_overlay_viewport: Option<[u32; 2]>,
     hud_overlay_empty: bool,
     hud_rgba_scratch: Vec<u8>,
     last_hud_fingerprint: Option<(u64, Option<usize>)>,
+    resident_pool: HashMap<StaticMeshKey, ResidentPoolEntry>,
+    resident_frame_counter: u64,
+    gpu_hud_active: bool,
+    default_headlight_projector_texture: Option<Arc<lhr_render::Texture>>,
+    default_headlight_projector_loaded: bool,
 }
 
 #[inline]
@@ -88,6 +121,7 @@ pub(super) fn mesh_lighting_fingerprint(lighting: &MeshLighting) -> u64 {
     h
 }
 
+#[cfg(test)]
 pub(super) fn mesh_normals_fingerprint(normals: &[[f32; 3]]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325_u64;
     fnv_mix_u64(&mut h, normals.len() as u64);
@@ -97,6 +131,55 @@ pub(super) fn mesh_normals_fingerprint(normals: &[[f32; 3]]) -> u64 {
         fnv_mix_u64(&mut h, u64::from(z.to_bits()));
     }
     h
+}
+
+pub(super) fn mesh_vertices_fingerprint(vertices: &[Vertex]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    fnv_mix_u64(&mut h, vertices.len() as u64);
+    for v in vertices {
+        let xy = u64::from(v.position[0].to_bits()) | (u64::from(v.position[1].to_bits()) << 32);
+        let zu = u64::from(v.position[2].to_bits()) | (u64::from(v.uv[0].to_bits()) << 32);
+        fnv_mix_u64(&mut h, xy);
+        fnv_mix_u64(&mut h, zu);
+        fnv_mix_u64(&mut h, u64::from(v.uv[1].to_bits()));
+    }
+    h
+}
+
+/// Remove resident mesh entries unused for more than `max_idle_frames` frames,
+/// and if the pool still exceeds `max_entries`, evict the oldest entries from
+/// prior frames (`last_used_frame < frame_counter`) until `pool.len() <= max_entries`.
+/// Returns every evicted GPU mesh id so the caller can release them cleanly.
+pub(crate) fn evict_stale_resident_entries(
+    pool: &mut HashMap<StaticMeshKey, ResidentPoolEntry>,
+    frame_counter: u64,
+    max_idle_frames: u64,
+    max_entries: usize,
+) -> Vec<ResidentMeshId> {
+    let mut evicted = Vec::new();
+    pool.retain(|_, entry| {
+        if frame_counter.saturating_sub(entry.last_used_frame) <= max_idle_frames {
+            true
+        } else {
+            evicted.push(entry.id);
+            false
+        }
+    });
+    if pool.len() > max_entries {
+        let excess = pool.len() - max_entries;
+        let mut by_age: Vec<(u64, u32, StaticMeshKey)> = pool
+            .iter()
+            .filter(|(_, entry)| entry.last_used_frame < frame_counter)
+            .map(|(&key, entry)| (entry.last_used_frame, entry.id.0, key))
+            .collect();
+        by_age.sort_unstable_by_key(|&(last_used, id, _)| (last_used, id));
+        for (_, _, key) in by_age.into_iter().take(excess) {
+            if let Some(entry) = pool.remove(&key) {
+                evicted.push(entry.id);
+            }
+        }
+    }
+    evicted
 }
 
 fn hud_raster_viewport(viewport: [u32; 2]) -> [u32; 2] {
@@ -133,7 +216,41 @@ pub(super) fn hud_overlay_slot_action(
     }
 }
 
+/// Resolve planar reflection parameters for either a detected `I3D_mirror` plane
+/// (vertical wall mirror such as `autosalon/zrcadlo.4ds` or horizontal puddle
+/// `kaluz*.4ds`) or a horizontal river/water plane at `water_y`.
+#[allow(dead_code)]
+pub(crate) fn resolve_planar_reflection_from_mirror_or_water(
+    mirror: Option<DetectedMirrorPlane>,
+    water_y: Option<f32>,
+    enabled: bool,
+) -> PlanarReflectionConfig {
+    if !enabled {
+        return PlanarReflectionConfig::default();
+    }
+    if let Some(m) = mirror {
+        if !m.is_horizontal {
+            PlanarReflectionConfig::from_plane(m.normal, m.center, false, 0.0, 1)
+        } else {
+            PlanarReflectionConfig::from_plane(m.normal, m.center, true, 0.004, 2)
+        }
+    } else if let Some(y) = water_y.filter(|v| v.is_finite()) {
+        PlanarReflectionConfig {
+            enabled: true,
+            plane_y: y,
+            plane_normal: [0.0, 1.0, 0.0],
+            plane_d: None,
+            is_water: true,
+            ripple_strength: 0.012,
+            scale_divisor: 2,
+        }
+    } else {
+        PlanarReflectionConfig::default()
+    }
+}
+
 impl SceneGpuSync {
+    #[cfg(test)]
     pub(super) fn sync(
         &mut self,
         renderer: &mut Renderer,
@@ -375,10 +492,263 @@ impl SceneGpuSync {
         Ok(())
     }
 
+    /// Returns `true` if `key` is already uploaded in the persistent GPU resident pool.
+    pub(crate) fn is_resident(&self, key: StaticMeshKey) -> bool {
+        self.resident_pool.contains_key(&key)
+    }
+
+    /// Returns `true` when the active live HUD is routed through the batched GPU 2D path.
+    pub(crate) fn is_gpu_hud_active(&self) -> bool {
+        self.gpu_hud_active
+    }
+
+    /// Synchronize a [`ResidentSceneSnapshot`] against the persistent GPU-resident
+    /// mesh pool, uploading only cache misses and changed dynamic vertices/lighting,
+    /// evicting entries unused for more than 300 frames (or beyond the 8192 cap),
+    /// and returning per-draw [`ResidentMeshId`]s aligned with `snapshot.draws`.
+    pub(crate) fn sync_resident(
+        &mut self,
+        renderer: &mut Renderer,
+        snapshot: &mut ResidentSceneSnapshot,
+    ) -> Result<Vec<ResidentMeshId>, String> {
+        self.resident_frame_counter = self.resident_frame_counter.saturating_add(1);
+        let frame_counter = self.resident_frame_counter;
+        let mut mesh_ids = Vec::with_capacity(snapshot.draws.len());
+        let mut fallback_water_ys: Vec<f32> = Vec::new();
+        let need_water_fallback = snapshot.detected_water_plane_y.is_none();
+
+        for draw in &snapshot.draws {
+            if let Some(entry) = self.resident_pool.get_mut(&draw.key) {
+                entry.last_used_frame = frame_counter;
+                if let Some(verts) = draw.dynamic_vertices.as_deref() {
+                    let fp = mesh_vertices_fingerprint(verts);
+                    if entry.dynamic_vertex_fp != Some(fp) {
+                        renderer.update_resident_mesh_vertices(entry.id, verts)?;
+                        entry.dynamic_vertex_fp = Some(fp);
+                    }
+                }
+                if let Some(lit) = draw.dynamic_lighting.as_ref() {
+                    let fp = mesh_lighting_fingerprint(lit);
+                    if entry.dynamic_lighting_fp != Some(fp) {
+                        renderer.update_resident_mesh_lighting(entry.id, Some(lit))?;
+                        entry.dynamic_lighting_fp = Some(fp);
+                    }
+                }
+                if need_water_fallback && draw.is_water_candidate {
+                    if let Some(local_y) = entry.water_local_y {
+                        let world_y = draw
+                            .model
+                            .transform_point3(glam::Vec3::new(0.0, local_y, 0.0))
+                            .y;
+                        if world_y.is_finite() {
+                            fallback_water_ys.push(world_y);
+                        }
+                    }
+                }
+                mesh_ids.push(entry.id);
+            } else {
+                let payload = draw
+                    .payload
+                    .as_ref()
+                    .ok_or("Resident scene draw missing upload payload on cache miss")?;
+                let id = renderer.upload_resident_mesh(&ResidentMeshDesc {
+                    vertices: &payload.vertices,
+                    indices: &payload.indices,
+                    normals: payload.normals.as_deref(),
+                    lighting: payload.lighting.as_ref(),
+                    skin_weights: payload.skin_weights.as_deref(),
+                    texture: payload.texture.clone(),
+                    srgb_texture: matches!(draw.material, RenderMaterial::Legacy),
+                    generate_mipmaps: true,
+                    env_map: payload.env_map.as_ref(),
+                })?;
+                let mut dynamic_vertex_fp = None;
+                if let Some(verts) = draw.dynamic_vertices.as_deref() {
+                    if let Err(err) = renderer.update_resident_mesh_vertices(id, verts) {
+                        let _ = renderer.free_resident_mesh(id);
+                        return Err(err);
+                    }
+                    dynamic_vertex_fp = Some(mesh_vertices_fingerprint(verts));
+                }
+                let mut dynamic_lighting_fp = None;
+                if let Some(lit) = draw.dynamic_lighting.as_ref() {
+                    if let Err(err) = renderer.update_resident_mesh_lighting(id, Some(lit)) {
+                        let _ = renderer.free_resident_mesh(id);
+                        return Err(err);
+                    }
+                    dynamic_lighting_fp = Some(mesh_lighting_fingerprint(lit));
+                }
+                if need_water_fallback && draw.is_water_candidate {
+                    if let Some(local_y) = payload.water_local_y {
+                        let world_y = draw
+                            .model
+                            .transform_point3(glam::Vec3::new(0.0, local_y, 0.0))
+                            .y;
+                        if world_y.is_finite() {
+                            fallback_water_ys.push(world_y);
+                        }
+                    }
+                }
+                self.resident_pool.insert(
+                    draw.key,
+                    ResidentPoolEntry {
+                        id,
+                        last_used_frame: frame_counter,
+                        water_local_y: payload.water_local_y,
+                        dynamic_lighting_fp,
+                        dynamic_vertex_fp,
+                    },
+                );
+                mesh_ids.push(id);
+            }
+        }
+
+        if need_water_fallback && !fallback_water_ys.is_empty() {
+            fallback_water_ys.sort_by(f32::total_cmp);
+            snapshot.detected_water_plane_y = Some(fallback_water_ys[fallback_water_ys.len() / 2]);
+        }
+
+        let evicted = evict_stale_resident_entries(
+            &mut self.resident_pool,
+            frame_counter,
+            RESIDENT_POOL_EVICT_AFTER_FRAMES,
+            RESIDENT_POOL_MAX_ENTRIES,
+        );
+        for id in evicted {
+            let _ = renderer.free_resident_mesh(id);
+        }
+
+        Ok(mesh_ids)
+    }
+
+    /// Release all GPU-resident meshes held in the pool (called on mission reload / close).
+    pub(crate) fn clear_resident_pool(&mut self, renderer: &mut Renderer) {
+        for (_, entry) in self.resident_pool.drain() {
+            let _ = renderer.free_resident_mesh(entry.id);
+        }
+        self.resident_frame_counter = 0;
+    }
+
+    /// Lazily load `maps/9projector.bmp` once from `installation` for projected
+    /// vehicle headlight beams (`ProjectorMode::AddFade`), skipping repeated
+    /// archive/filesystem probes if the optional asset is absent.
+    #[allow(dead_code)]
+    pub(crate) fn load_default_headlight_projector_texture(
+        &mut self,
+        installation: &lhr_assets::Installation,
+    ) {
+        if self.default_headlight_projector_loaded {
+            return;
+        }
+        self.default_headlight_projector_loaded = true;
+        let Ok(Some(bytes)) = installation.read_optional("maps/9projector.bmp") else {
+            return;
+        };
+        let decoded = lhr_assets::decode_bmp_original(&bytes)
+            .ok()
+            .or_else(|| lhr_assets::decode_bmp(&bytes).ok());
+        if let Some(tex) = decoded {
+            let expected_len = (tex.width as usize)
+                .checked_mul(tex.height as usize)
+                .and_then(|px| px.checked_mul(4));
+            if tex.width > 0
+                && tex.height > 0
+                && tex.width <= 8192
+                && tex.height <= 8192
+                && expected_len == Some(tex.rgba.len())
+            {
+                self.default_headlight_projector_texture = Some(Arc::new(lhr_render::Texture {
+                    width: tex.width,
+                    height: tex.height,
+                    rgba: tex.rgba,
+                    repeat: [false, false],
+                }));
+            }
+        }
+    }
+
+    /// Return the cached `maps/9projector.bmp` headlight projector texture, if loaded.
+    #[allow(dead_code)]
+    pub(crate) fn default_headlight_projector_texture(&self) -> Option<&Arc<lhr_render::Texture>> {
+        self.default_headlight_projector_texture.as_ref()
+    }
+
+    /// Synchronize active world-space scene projectors (`I3D_projector`) and
+    /// their optional textures with `renderer`, clearing GPU projectors when empty.
+    #[allow(dead_code)]
+    pub(crate) fn sync_projectors(
+        &mut self,
+        renderer: &mut Renderer,
+        projectors: &[SceneProjector],
+        textures: &[Option<Arc<lhr_render::Texture>>],
+    ) -> Result<(), String> {
+        if projectors.is_empty() {
+            renderer.clear_projectors();
+            Ok(())
+        } else {
+            renderer.set_projectors(projectors, textures)
+        }
+    }
+
+    /// Associated-function alias of [`resolve_planar_reflection_from_mirror_or_water`].
+    #[allow(dead_code)]
+    pub(crate) fn resolve_planar_reflection_from_mirror_or_water(
+        mirror: Option<DetectedMirrorPlane>,
+        water_y: Option<f32>,
+        enabled: bool,
+    ) -> PlanarReflectionConfig {
+        resolve_planar_reflection_from_mirror_or_water(mirror, water_y, enabled)
+    }
+
+    /// Clear the batched GPU 2D HUD and switch back to the CPU overlay path.
+    pub(crate) fn clear_gpu_hud(&mut self, renderer: &mut Renderer) {
+        renderer.clear_hud_batch();
+        self.gpu_hud_active = false;
+    }
+
+    /// Clear the batched GPU 2D HUD while keeping GPU HUD rendering active so
+    /// bare menu/cutscene frames emit zero HUD draw calls without a 1×1 CPU upload.
+    pub(crate) fn sync_empty_gpu_hud(&mut self, renderer: &mut Renderer) {
+        renderer.clear_hud_batch();
+        self.gpu_hud_active = true;
+    }
+
+    /// Route live gameplay/cutscene HUD to the batched GPU 2D sprite pipeline
+    /// (`Ok(true)`), and route static fullscreen modals to the fingerprinted
+    /// CPU RGBA8 overlay (`Ok(false)`).
+    pub(crate) fn sync_gpu_hud_or_fallback(
+        &mut self,
+        renderer: &mut Renderer,
+        viewport: [u32; 2],
+        telemetry: &LiveHudTelemetry,
+        script_menu_open: bool,
+        hud_assets: Option<&MafiaHudAssets>,
+        gpu_hud_atlas: &GpuHudAtlasCache,
+    ) -> Result<bool, String> {
+        if hud_uses_cpu_fallback(telemetry, script_menu_open) {
+            renderer.clear_hud_batch();
+            self.gpu_hud_active = false;
+            self.sync_hud_overlay(renderer, viewport, telemetry, hud_assets)?;
+            Ok(false)
+        } else {
+            let batch = build_gpu_hud_sprite_batch(
+                telemetry,
+                viewport[0],
+                viewport[1],
+                hud_assets,
+                gpu_hud_atlas,
+            );
+            renderer.upload_hud_batch(&batch)?;
+            self.gpu_hud_active = true;
+            Ok(true)
+        }
+    }
+
     /// Synchronize a fully transparent 1×1 HUD overlay (suppressing the in-game
     /// combat HUD on menu and cutscene scenes while preserving the trailing
     /// overlay draw slot so opening the `Esc` pause menu remains seamless).
     /// Skips re-uploading on subsequent frames while already empty.
+    #[allow(dead_code)]
     pub(super) fn sync_empty_hud_overlay(
         &mut self,
         renderer: &mut Renderer,
@@ -400,6 +770,45 @@ impl SceneGpuSync {
     }
 }
 
+#[cfg(test)]
+impl SceneGpuSync {
+    pub(super) fn insert_resident_entry_for_test(
+        &mut self,
+        key: StaticMeshKey,
+        id: ResidentMeshId,
+        last_used_frame: u64,
+    ) {
+        self.resident_pool.insert(
+            key,
+            ResidentPoolEntry {
+                id,
+                last_used_frame,
+                water_local_y: None,
+                dynamic_lighting_fp: None,
+                dynamic_vertex_fp: None,
+            },
+        );
+    }
+
+    pub(super) fn resident_pool_len(&self) -> usize {
+        self.resident_pool.len()
+    }
+
+    pub(super) fn evict_resident_entries_for_test(
+        &mut self,
+        frame_counter: u64,
+    ) -> Vec<ResidentMeshId> {
+        self.resident_frame_counter = frame_counter;
+        evict_stale_resident_entries(
+            &mut self.resident_pool,
+            frame_counter,
+            RESIDENT_POOL_EVICT_AFTER_FRAMES,
+            RESIDENT_POOL_MAX_ENTRIES,
+        )
+    }
+}
+
+#[cfg(test)]
 fn vertices_equal(a: &[Vertex], b: &[Vertex]) -> bool {
     a.len() == b.len()
         && a.iter()
@@ -407,6 +816,7 @@ fn vertices_equal(a: &[Vertex], b: &[Vertex]) -> bool {
             .all(|(va, vb)| va.position == vb.position && va.uv == vb.uv)
 }
 
+#[cfg(test)]
 fn same_draw_storage(a: &Mesh, b: &Mesh) -> bool {
     a.vertices.len() == b.vertices.len()
         && a.indices == b.indices
@@ -425,6 +835,7 @@ fn same_draw_storage(a: &Mesh, b: &Mesh) -> bool {
         }
 }
 
+#[cfg(test)]
 pub(super) fn mesh_replacement_ranges(
     current: &[Mesh],
     next: &[Mesh],
@@ -441,4 +852,104 @@ pub(super) fn mesh_replacement_ranges(
         .take_while(|(a, b)| same_draw_storage(a, b))
         .count();
     (prefix..current.len() - suffix, prefix..next.len() - suffix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_24bit_bmp(width: u32, height: u32, bgr: [u8; 3]) -> Vec<u8> {
+        let row_stride = (width as usize * 3 + 3) & !3;
+        let pixel_bytes = row_stride * height as usize;
+        let file_size = 54 + pixel_bytes;
+        let mut out = Vec::with_capacity(file_size);
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&(file_size as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&54u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&(width as i32).to_le_bytes());
+        out.extend_from_slice(&(height as i32).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&24u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..height {
+            for _ in 0..width {
+                out.extend_from_slice(&bgr);
+            }
+            out.resize(out.len() + (row_stride - width as usize * 3), 0);
+        }
+        out
+    }
+
+    #[test]
+    fn resolve_planar_reflection_handles_disabled_water_and_absent_planes() {
+        let disabled = resolve_planar_reflection_from_mirror_or_water(None, Some(-4.8), false);
+        assert!(!disabled.enabled);
+
+        let water = resolve_planar_reflection_from_mirror_or_water(None, Some(-4.8), true);
+        assert!(water.enabled);
+        assert_eq!(water.plane_y, -4.8);
+        assert_eq!(water.plane_normal, [0.0, 1.0, 0.0]);
+        assert_eq!(water.plane_d, None);
+        assert!(water.is_water);
+        assert!((water.ripple_strength - 0.012).abs() < 1e-6);
+        assert_eq!(water.scale_divisor, 2);
+
+        let none = SceneGpuSync::resolve_planar_reflection_from_mirror_or_water(None, None, true);
+        assert!(!none.enabled);
+
+        let nonfinite = resolve_planar_reflection_from_mirror_or_water(None, Some(f32::NAN), true);
+        assert!(!nonfinite.enabled);
+    }
+
+    #[test]
+    fn load_default_headlight_projector_texture_loads_bmp_once_and_handles_absence() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root =
+            std::env::temp_dir().join(format!("lhr-gpu-sync-proj-{}-{unique}", std::process::id()));
+        let maps = root.join("maps");
+        std::fs::create_dir_all(&maps).unwrap();
+
+        let installation = lhr_assets::Installation::open(&root).unwrap();
+        let mut absent_sync = SceneGpuSync::default();
+        absent_sync.load_default_headlight_projector_texture(&installation);
+        assert!(absent_sync.default_headlight_projector_texture().is_none());
+
+        std::fs::write(
+            maps.join("9projector.bmp"),
+            minimal_24bit_bmp(4, 4, [64, 180, 255]),
+        )
+        .unwrap();
+        let installation_with_bmp = lhr_assets::Installation::open(&root).unwrap();
+        let mut present_sync = SceneGpuSync::default();
+        present_sync.load_default_headlight_projector_texture(&installation_with_bmp);
+        let tex = present_sync
+            .default_headlight_projector_texture()
+            .expect("9projector.bmp loaded");
+        assert_eq!(tex.width, 4);
+        assert_eq!(tex.height, 4);
+        assert_eq!(tex.repeat, [false, false]);
+        assert_eq!(tex.rgba.len(), 64);
+        assert_eq!(&tex.rgba[0..4], &[255, 180, 64, 255]);
+
+        let ptr_before = Arc::as_ptr(tex);
+        present_sync.load_default_headlight_projector_texture(&installation_with_bmp);
+        let ptr_after = Arc::as_ptr(
+            present_sync
+                .default_headlight_projector_texture()
+                .expect("cached texture"),
+        );
+        assert_eq!(ptr_before, ptr_after);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

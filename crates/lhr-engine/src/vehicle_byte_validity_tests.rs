@@ -63,10 +63,10 @@ fn actual_vehicle_owner_diagnostics_and_reborrows_preserve_unknown_record_bits()
             bytes: [0; CAR_INIT_STACK_BYTES],
         },
         CarInitRegisters {
-            ebx: 0,
-            ebp: 0,
-            esi: 0,
-            edi: 0,
+            saved_base: 0,
+            saved_frame: 0,
+            saved_source: 0,
+            saved_dest: 0,
         },
     )
     .unwrap();

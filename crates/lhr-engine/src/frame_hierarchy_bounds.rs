@@ -224,10 +224,10 @@ impl ModelArena {
         ) || self.frames[fi].mirror.is_some()
         {
             if kind == FrameKind::Singlemesh {
-                // Joint::UpdateV invalidates the derived bound. Re-evaluate
-                // the owned definition and pose through its cached native
-                // bounds wrapper before publishing hierarchy bounds.
-                self.refresh_owned_singlemesh_pose(key)?;
+                // Joint::UpdateV invalidates the derived bound. Re-evaluate only
+                // the cached native bounds (without full CPU vertex skinning)
+                // and mark the CPU skin pose stale when joint updates refresh it.
+                self.refresh_owned_singlemesh_bounds(key)?;
                 let bounds = self.graph.singlemesh_bound_volume(key)?;
                 self.frames[fi].visual_bounds = Some(MeshBoundVolume {
                     bbox: [bounds.bbox.min, bounds.bbox.max],
@@ -520,5 +520,75 @@ mod tests {
         assert_ne!(arena.state(sector).unwrap().flags & 0x40, 0);
         assert_eq!(arena.hierarchy_bounds_snapshot(sector).unwrap(), before);
         assert_eq!(before.bbox, [[-10000.; 3], [10000.; 3]]);
+    }
+
+    #[test]
+    fn hr_bound_volume_w_refreshes_singlemesh_bounds_without_cpu_skinning_and_marks_cpu_stale() {
+        let dir = std::env::temp_dir().join(format!(
+            "lhr-hr-bound-singlemesh-stale-{}-{}",
+            std::process::id(),
+            crate::frame_lookup::incarnation()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let installation = lhr_assets::Installation::open(&dir).unwrap();
+        let source = crate::model_loading::tests::skinned_source();
+        let mut arena = ModelArena::default();
+        let model = arena.create_model().unwrap();
+        let content = arena.load_parsed_into_model(model, source).unwrap();
+        arena
+            .load_plain_visual_resources(model, &installation)
+            .unwrap();
+        let visual = content.frames()[0];
+        let joint = content.frames()[1];
+
+        let initial_bounds = arena.hr_bound_volume_w(visual).unwrap();
+        let initial_pos = arena.owned_singlemesh_selected_vertices(visual, 0).unwrap()[0].position;
+
+        // Move joint and update frame: clears 0x20000 and increments joints_changed.
+        arena.graph.assign_position(joint, [9.0, 0.0, 0.0]).unwrap();
+        arena.update_frame(model.root()).unwrap();
+
+        // `hr_bound_volume_w` updates bounds without full CPU vertex skinning,
+        // leaving the CPU pose marked stale so direct CPU reads fail cleanly.
+        let moved_bounds = arena.hr_bound_volume_w(visual).unwrap();
+        assert_ne!(moved_bounds.bbox, initial_bounds.bbox);
+        assert_ne!(arena.state(visual).unwrap().visual_flags & 0x20000, 0);
+        assert!(
+            arena.owned_singlemesh_selected_vertices(visual, 0).is_err(),
+            "stale CPU pose after bounds-only refresh must be rejected"
+        );
+
+        // Explicit CPU prepare rebuilds CPU vertices and clears the stale flag.
+        arena
+            .prepare_owned_selected_singlemesh_lod(visual, 0)
+            .unwrap();
+        let refreshed_pos =
+            arena.owned_singlemesh_selected_vertices(visual, 0).unwrap()[0].position;
+        assert_ne!(refreshed_pos, initial_pos);
+        assert_eq!(
+            arena.hr_bound_volume_w(visual).unwrap().bbox,
+            moved_bounds.bbox
+        );
+
+        // Move joint again, refresh bounds only, then verify SharedAnimationModel::prepare_skin_pose(true)
+        // forces CPU rebuild even though 0x20000 is already set.
+        arena
+            .graph
+            .assign_position(joint, [14.0, 0.0, 0.0])
+            .unwrap();
+        arena.update_frame(model.root()).unwrap();
+        let moved_bounds2 = arena.hr_bound_volume_w(visual).unwrap();
+        assert_ne!(moved_bounds2.bbox, moved_bounds.bbox);
+        assert!(arena.owned_singlemesh_selected_vertices(visual, 0).is_err());
+        crate::model_loading::SharedAnimationModel::borrow(&mut arena, model)
+            .unwrap()
+            .prepare_skin_pose(true)
+            .unwrap();
+        let refreshed_pos2 =
+            arena.owned_singlemesh_selected_vertices(visual, 0).unwrap()[0].position;
+        assert_ne!(refreshed_pos2, refreshed_pos);
+
+        arena.close(model).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

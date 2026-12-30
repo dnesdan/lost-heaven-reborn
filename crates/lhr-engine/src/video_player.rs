@@ -5,13 +5,16 @@
 //! - Startup logo & intro video definitions matching `game/Main.cpp:1199-1203`.
 //! - Exact `PlayLogo` letterbox & multi-monitor rectangle calculation (`game/tools.cpp:85-100`).
 //! - Case-insensitive video path resolution (`.avi` -> `.bik` -> `.mp4`) with traversal rejection.
-//! - Pure-Rust uncompressed RIFF/AVI (`BI_RGB` 24-bit / 32-bit) decoding with `ffprobe`/`ffmpeg`
-//!   fallback for `.bik`, compressed `.avi`, `.mp4`, etc.
+//! - Pure-Rust uncompressed RIFF/AVI (`BI_RGB` 24-bit / 32-bit + PCM `01wb` audio) decoding and
+//!   streaming via [`NativeAviBackend`], with [`FfmpegCliBackend`] (`ffprobe`/`ffmpeg`) fallback
+//!   for `.bik`, compressed `.avi`, `.mp4`, etc.
 //! - Letterboxed RGBA8 blitting onto an opaque black canvas for DX12 upload or PNG capture.
 //! - Frame-timed playback state with pause, finish, and user skip support.
 
+use std::cell::RefCell;
+use std::fmt;
 use std::fs;
-use std::io::{ErrorKind, Read};
+use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +22,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 
 use crate::runtime_audio::DeviceAudioOutput;
+use crate::session_vehicle_audio_bridge::mafia_music::resample_stereo_pcm;
 
 /// Startup logo sequence from `game/Main.cpp:1199-1203`.
 pub const STARTUP_LOGO_VIDEOS: [(&str, f32, f32); 3] = [
@@ -45,6 +49,22 @@ pub const MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum file size read into memory for the pure-Rust uncompressed AVI path (128 MiB).
 pub const MAX_AVI_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
+/// Maximum RIFF/AVI `hdrl` header list size read into memory when probing or streaming (4 MiB).
+const MAX_AVI_HDRL_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Maximum nesting depth of RIFF/AVI `LIST 'rec '` containers inside `movi`.
+const MAX_AVI_REC_DEPTH: usize = 16;
+
+/// Maximum raw DIB payload accepted for a single native AVI frame (16 MiB).
+const MAX_NATIVE_AVI_FRAME_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum decoded stereo `f32` PCM buffer budget for native AVI audio (64 MiB).
+const MAX_NATIVE_AVI_AUDIO_DECODE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum stereo `f32` frames fitting within [`MAX_NATIVE_AVI_AUDIO_DECODE_BYTES`].
+const MAX_NATIVE_AVI_AUDIO_FRAMES: usize =
+    MAX_NATIVE_AVI_AUDIO_DECODE_BYTES / (VIDEO_AUDIO_CHANNELS * std::mem::size_of::<f32>());
+
 /// Canonical decoded video audio sample rate in Hz (44.1 kHz stereo interleaved `f32`).
 pub const VIDEO_AUDIO_SAMPLE_RATE: u32 = 44_100;
 
@@ -66,6 +86,171 @@ const MAX_VIDEO_SKIPPED_FRAMES_PER_TICK: usize = 8;
 const AV_SYNC_DEADBAND_MS: f64 = 15.0;
 /// Maximum single-tick audio-clock correction in milliseconds for gentle A/V locking.
 const AV_SYNC_MAX_CORRECTION_MS: f64 = 80.0;
+
+thread_local! {
+    static LAST_MISSING_EXTERNAL_TOOL_HINT: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+fn record_missing_external_tool_hint(err: &VideoDecodeError) {
+    if let VideoDecodeError::ExternalToolMissing { .. } = err {
+        let hint = err.to_string();
+        LAST_MISSING_EXTERNAL_TOOL_HINT.with(|cell| {
+            *cell.borrow_mut() = Some(hint);
+        });
+    }
+}
+
+/// Returns the most recent user-facing hint recorded on the current thread when optional
+/// `ffprobe`/`ffmpeg` was missing on `PATH` while opening a cinematic.
+#[must_use]
+pub fn last_missing_external_tool_hint() -> Option<String> {
+    LAST_MISSING_EXTERNAL_TOOL_HINT.with(|cell| cell.borrow().clone())
+}
+
+/// Returns and clears the most recent user-facing hint recorded on the current thread when
+/// optional `ffprobe`/`ffmpeg` was missing on `PATH` while opening a cinematic.
+#[must_use]
+pub fn take_last_missing_external_tool_hint() -> Option<String> {
+    LAST_MISSING_EXTERNAL_TOOL_HINT.with(|cell| cell.borrow_mut().take())
+}
+
+/// Clears any recorded missing external tool hint on the current thread.
+pub fn clear_missing_external_tool_hint() {
+    LAST_MISSING_EXTERNAL_TOOL_HINT.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+}
+
+/// Formats a 4-byte media FourCC into a human-readable ASCII code (e.g. `"IV50"`, `"BIKi"`,
+/// `"MJPG"`) or hex representation when non-printable.
+#[must_use]
+pub fn format_fourcc(fourcc: [u8; 4]) -> String {
+    if fourcc == [0, 0, 0, 0] {
+        return "BI_RGB".to_string();
+    }
+    if fourcc.iter().all(|&b| (0x20..=0x7E).contains(&b)) && fourcc.iter().any(u8::is_ascii_graphic)
+    {
+        return String::from_utf8_lossy(&fourcc).into_owned();
+    }
+    format!("0x{:08X}", u32::from_le_bytes(fourcc))
+}
+
+/// Structured error type for video probing, buffered decoding, and streaming backends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VideoDecodeError {
+    /// Target video file does not exist or is not a regular file.
+    FileNotFound { path: PathBuf },
+    /// Caller supplied an invalid decode parameter (e.g. `max_frames == 0`).
+    InvalidArgument { detail: String },
+    /// Container or video stream uses a codec not supported by the selected backend.
+    UnsupportedCodec { codec: String, path: PathBuf },
+    /// Optional external CLI decoder (`ffprobe`/`ffmpeg`) was not found on `PATH`.
+    ExternalToolMissing {
+        tool: &'static str,
+        path: PathBuf,
+        detail: String,
+    },
+    /// Container framing, headers, dimensions, or frame payload are malformed or unsupported.
+    ContainerError { detail: String },
+    /// Filesystem or process-spawning I/O error.
+    Io {
+        context: &'static str,
+        detail: String,
+    },
+    /// External CLI tool exited with a non-zero status.
+    ProcessFailed {
+        tool: &'static str,
+        status: String,
+        stderr: String,
+    },
+}
+
+impl VideoDecodeError {
+    /// Returns `true` when this error indicates a missing optional `ffmpeg`/`ffprobe` binary.
+    #[must_use]
+    pub const fn is_external_tool_missing(&self) -> bool {
+        matches!(self, Self::ExternalToolMissing { .. })
+    }
+
+    /// Returns a user-facing hint string when this error is [`Self::ExternalToolMissing`].
+    #[must_use]
+    pub fn missing_external_tool_hint(&self) -> Option<String> {
+        self.is_external_tool_missing().then(|| self.to_string())
+    }
+}
+
+impl fmt::Display for VideoDecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FileNotFound { path } => {
+                write!(f, "video file does not exist: {}", path.display())
+            }
+            Self::InvalidArgument { detail } => f.write_str(detail),
+            Self::UnsupportedCodec { codec, path } => {
+                write!(f, "unsupported video codec '{codec}' in {}", path.display())
+            }
+            Self::ExternalToolMissing { tool, path, detail } => write!(
+                f,
+                "optional external tool '{tool}' not found on PATH while opening {} \
+                 (install ffmpeg/ffprobe on PATH to decode retail .bik/.avi cinematics): {detail}",
+                path.display()
+            ),
+            Self::ContainerError { detail } => f.write_str(detail),
+            Self::Io { context, detail } => write!(f, "{context}: {detail}"),
+            Self::ProcessFailed {
+                tool,
+                status,
+                stderr,
+            } => {
+                let trimmed = stderr.trim();
+                if trimmed.is_empty() {
+                    write!(f, "{tool} exited with {status}")
+                } else {
+                    write!(f, "{tool} exited with {status}: {trimmed}")
+                }
+            }
+        }
+    }
+}
+
+impl std::error::Error for VideoDecodeError {}
+
+impl From<VideoDecodeError> for String {
+    fn from(err: VideoDecodeError) -> Self {
+        err.to_string()
+    }
+}
+
+/// Probed container/stream metadata reported by a [`VideoDecoderBackend`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoStreamInfo {
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub codec_fourcc: Option<[u8; 4]>,
+    pub has_audio: bool,
+}
+
+/// Pluggable video decoder backend capable of probing, buffered RGBA8 decoding, and on-demand
+/// RGBA8 streaming.
+pub trait VideoDecoderBackend: Send + Sync {
+    /// Stable short backend identifier (e.g. `"native-avi"`, `"ffmpeg-cli"`).
+    fn name(&self) -> &'static str;
+
+    /// Probes stream dimensions, frame rate, codec FourCC, and audio presence without decoding
+    /// all video frames.
+    fn probe(&self, path: &Path) -> Result<VideoStreamInfo, VideoDecodeError>;
+
+    /// Decodes up to `max_frames` RGBA8 frames (plus any decodable audio track) into memory.
+    fn decode_buffered(
+        &self,
+        path: &Path,
+        max_frames: usize,
+    ) -> Result<DecodedVideo, VideoDecodeError>;
+
+    /// Opens an incremental RGBA8 [`StreamingVideoPlayer`] over `path`.
+    fn open_streaming(&self, path: &Path) -> Result<StreamingVideoPlayer, VideoDecodeError>;
+}
 
 /// Video presentation rectangle matching Mafia's `IShow::SetRect` (`IShow.cpp:784-785`,
 /// `tools.cpp:85-100`).
@@ -292,70 +477,204 @@ pub struct DecodedVideo {
     pub height: u32,
     pub fps: f32,
     pub frames_rgba: Vec<Vec<u8>>,
-    /// Interleaved 44.1 kHz stereo `f32` PCM samples, empty when no audio track or `ffmpeg` absent.
+    /// Interleaved 44.1 kHz stereo `f32` PCM samples, empty when no decodable audio track is present.
     pub audio_pcm: Vec<f32>,
+}
+
+fn combine_backend_errors(
+    avi_err: VideoDecodeError,
+    ffmpeg_err: VideoDecodeError,
+) -> VideoDecodeError {
+    match ffmpeg_err {
+        VideoDecodeError::ExternalToolMissing { tool, path, detail } => {
+            let enriched_detail = match avi_err {
+                VideoDecodeError::UnsupportedCodec { codec, .. } => {
+                    format!("codec '{codec}' is not natively supported ({detail})")
+                }
+                _ => detail,
+            };
+            let combined = VideoDecodeError::ExternalToolMissing {
+                tool,
+                path,
+                detail: enriched_detail,
+            };
+            record_missing_external_tool_hint(&combined);
+            combined
+        }
+        other => other,
+    }
+}
+
+/// Probes a video file's dimensions, frame rate, codec FourCC, and audio presence using
+/// [`NativeAviBackend`] first and falling back to [`FfmpegCliBackend`].
+pub fn probe_video_file_typed(path: &Path) -> Result<VideoStreamInfo, VideoDecodeError> {
+    clear_missing_external_tool_hint();
+    if !path.is_file() {
+        return Err(VideoDecodeError::FileNotFound {
+            path: path.to_path_buf(),
+        });
+    }
+    match NativeAviBackend.probe(path) {
+        Ok(info) => Ok(info),
+        Err(avi_err) => FfmpegCliBackend::new()
+            .probe(path)
+            .map_err(|ffmpeg_err| combine_backend_errors(avi_err, ffmpeg_err)),
+    }
+}
+
+/// Typed variant of [`decode_video_file`] returning structured [`VideoDecodeError`] diagnostics.
+///
+/// Strategy:
+/// 1. Tries [`NativeAviBackend`] (pure-Rust uncompressed RIFF/AVI `BI_RGB` video + `01wb` PCM
+///    audio) first with zero external dependencies.
+/// 2. Falls back to [`FfmpegCliBackend`] (`ffprobe` + `ffmpeg` on `PATH`) for `.bik`, compressed
+///    `.avi`, `.mp4`, etc.
+pub fn decode_video_file_typed(
+    path: &Path,
+    max_frames: usize,
+) -> Result<DecodedVideo, VideoDecodeError> {
+    clear_missing_external_tool_hint();
+    let effective_max_frames = max_frames.min(MAX_DECODED_FRAMES);
+    if effective_max_frames == 0 {
+        return Err(VideoDecodeError::InvalidArgument {
+            detail: "max_frames must be greater than 0".to_string(),
+        });
+    }
+    if !path.is_file() {
+        return Err(VideoDecodeError::FileNotFound {
+            path: path.to_path_buf(),
+        });
+    }
+
+    match NativeAviBackend.decode_buffered(path, effective_max_frames) {
+        Ok(decoded) => Ok(decoded),
+        Err(avi_err) => FfmpegCliBackend::new()
+            .decode_buffered(path, effective_max_frames)
+            .map_err(|ffmpeg_err| combine_backend_errors(avi_err, ffmpeg_err)),
+    }
 }
 
 /// Decodes a video file into RGBA8 frames, bounded by `max_frames` (clamped to
 /// [`MAX_DECODED_FRAMES`]) and [`MAX_VIDEO_WIDTH`] x [`MAX_VIDEO_HEIGHT`].
 ///
 /// Strategy:
-/// 1. Tries the built-in pure-Rust uncompressed RIFF/AVI (`BI_RGB` 24-bit/32-bit `00db`/`00dc`)
-///    decoder first so uncompressed `.avi` files work with zero external dependencies.
+/// 1. Tries the built-in pure-Rust uncompressed RIFF/AVI (`BI_RGB` 24-bit/32-bit `00db`/`00dc`
+///    and PCM `01wb` audio) decoder first so uncompressed `.avi` files work with zero external
+///    dependencies.
 /// 2. Falls back to `ffprobe` + `ffmpeg` on `PATH` for `.bik`, compressed `.avi`, `.mp4`, etc.
 pub fn decode_video_file(path: &Path, max_frames: usize) -> Result<DecodedVideo, String> {
-    let effective_max_frames = max_frames.min(MAX_DECODED_FRAMES);
-    if effective_max_frames == 0 {
-        return Err("max_frames must be greater than 0".to_string());
-    }
-    if !path.is_file() {
-        return Err(format!("video file does not exist: {}", path.display()));
-    }
-
-    let mut header = [0_u8; 12];
-    let is_avi_riff = fs::File::open(path)
-        .and_then(|mut file| file.read_exact(&mut header))
-        .is_ok()
-        && &header[0..4] == b"RIFF"
-        && &header[8..12] == b"AVI ";
-
-    let avi_err = if is_avi_riff {
-        let file_len = fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
-        if file_len <= MAX_AVI_FILE_BYTES {
-            let bytes = fs::read(path)
-                .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-            let result = decode_uncompressed_avi(&bytes, effective_max_frames);
-            drop(bytes);
-            match result {
-                Ok(decoded) => return Ok(decoded),
-                Err(err) => Some(err),
-            }
-        } else {
-            Some(format!(
-                "AVI file size {file_len} exceeds native in-memory cap {MAX_AVI_FILE_BYTES}"
-            ))
-        }
-    } else {
-        None
-    };
-
-    decode_via_ffmpeg(path, effective_max_frames).map_err(|ffmpeg_err| match avi_err {
-        Some(err) => format!("AVI decode failed ({err}); ffmpeg fallback failed ({ffmpeg_err})"),
-        None => ffmpeg_err,
-    })
+    decode_video_file_typed(path, max_frames).map_err(String::from)
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AviAudioFormat {
+    stream_index: u32,
+    format_tag: u16,
+    channels: u16,
+    sample_rate: u32,
+    block_align: u16,
+    bits_per_sample: u16,
+}
+
+impl AviAudioFormat {
+    fn is_native_pcm(self) -> bool {
+        if self.format_tag != 1
+            || !(self.channels == 1 || self.channels == 2)
+            || !(self.bits_per_sample == 8 || self.bits_per_sample == 16)
+            || !(1..=384_000).contains(&self.sample_rate)
+        {
+            return false;
+        }
+        let expected_align = self.channels * (self.bits_per_sample / 8);
+        self.block_align == 0 || self.block_align == expected_align
+    }
+
+    fn frame_stride(self) -> usize {
+        usize::from(self.channels) * usize::from(self.bits_per_sample / 8)
+    }
+}
+
+#[derive(Debug, Default, Clone)]
 struct AviHeaderInfo {
     width: u32,
     height: u32,
     top_down: bool,
     bit_count: u16,
     compression: u32,
+    video_handler_fourcc: Option<[u8; 4]>,
     has_video_format: bool,
     video_stream_index: Option<u32>,
-    fps: Option<f32>,
-    avih_fps: Option<f32>,
+    fps: Option<f64>,
+    avih_fps: Option<f64>,
+    audio_stream_index: Option<u32>,
+    audio_format: Option<AviAudioFormat>,
+}
+
+impl AviHeaderInfo {
+    fn effective_fps(&self) -> f64 {
+        self.fps.or(self.avih_fps).unwrap_or(30.0)
+    }
+
+    fn codec_fourcc(&self) -> Option<[u8; 4]> {
+        if self.compression != 0 {
+            Some(self.compression.to_le_bytes())
+        } else {
+            self.video_handler_fourcc
+                .filter(|&f| f != [0, 0, 0, 0])
+                .or(Some([0, 0, 0, 0]))
+        }
+    }
+
+    fn to_stream_info(&self) -> VideoStreamInfo {
+        VideoStreamInfo {
+            width: self.width,
+            height: self.height,
+            fps: self.effective_fps(),
+            codec_fourcc: self.codec_fourcc(),
+            has_audio: self.audio_stream_index.is_some() || self.audio_format.is_some(),
+        }
+    }
+
+    fn validate_dimensions(&self) -> Result<(), VideoDecodeError> {
+        if !self.has_video_format {
+            return Err(VideoDecodeError::ContainerError {
+                detail: "AVI missing video stream format (strf)".to_string(),
+            });
+        }
+        if self.width == 0 || self.height == 0 {
+            return Err(VideoDecodeError::ContainerError {
+                detail: "AVI has zero dimensions".to_string(),
+            });
+        }
+        if self.width > MAX_VIDEO_WIDTH || self.height > MAX_VIDEO_HEIGHT {
+            return Err(VideoDecodeError::ContainerError {
+                detail: format!(
+                    "AVI dimensions {}x{} exceed maximum {}x{}",
+                    self.width, self.height, MAX_VIDEO_WIDTH, MAX_VIDEO_HEIGHT
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_native_video(&self, path: &Path) -> Result<(), VideoDecodeError> {
+        self.validate_dimensions()?;
+        if self.compression != 0 {
+            return Err(VideoDecodeError::UnsupportedCodec {
+                codec: format_fourcc(self.compression.to_le_bytes()),
+                path: path.to_path_buf(),
+            });
+        }
+        if self.bit_count != 24 && self.bit_count != 32 {
+            return Err(VideoDecodeError::ContainerError {
+                detail: format!(
+                    "AVI bit depth {} unsupported natively (expected 24 or 32)",
+                    self.bit_count
+                ),
+            });
+        }
+        Ok(())
+    }
 }
 
 fn read_u16_le(data: &[u8], offset: usize) -> Option<u16> {
@@ -373,9 +692,16 @@ fn read_i32_le(data: &[u8], offset: usize) -> Option<i32> {
     Some(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AviStreamKind {
+    Unknown,
+    Video,
+    Audio,
+}
+
 fn parse_strl_chunks(data: &[u8], stream_index: u32, info: &mut AviHeaderInfo) {
     let mut pos = 0_usize;
-    let mut is_video_stream = false;
+    let mut stream_kind = AviStreamKind::Unknown;
 
     while pos + 8 <= data.len() {
         let fourcc = &data[pos..pos + 4];
@@ -385,32 +711,71 @@ fn parse_strl_chunks(data: &[u8], stream_index: u32, info: &mut AviHeaderInfo) {
         let payload = &data[pos..end];
 
         if fourcc == b"strh" && payload.len() >= 28 {
-            if &payload[0..4] == b"vids" {
-                is_video_stream = true;
-                if info.video_stream_index.is_none() {
-                    info.video_stream_index = Some(stream_index);
-                }
-                let scale = read_u32_le(payload, 20).unwrap_or(0);
-                let rate = read_u32_le(payload, 24).unwrap_or(0);
-                if scale > 0 && rate > 0 {
-                    let fps = (rate as f32) / (scale as f32);
-                    if fps.is_finite() && fps > 0.0 {
-                        info.fps = Some(fps);
+            match &payload[0..4] {
+                b"vids" => {
+                    stream_kind = AviStreamKind::Video;
+                    if info.video_stream_index.is_none() {
+                        info.video_stream_index = Some(stream_index);
+                        info.video_handler_fourcc =
+                            Some([payload[4], payload[5], payload[6], payload[7]]);
+                        let scale = read_u32_le(payload, 20).unwrap_or(0);
+                        let rate = read_u32_le(payload, 24).unwrap_or(0);
+                        if scale > 0 && rate > 0 {
+                            let fps = f64::from(rate) / f64::from(scale);
+                            if fps.is_finite() && fps > 0.0 {
+                                info.fps = Some(fps);
+                            }
+                        }
                     }
                 }
+                b"auds" => {
+                    stream_kind = AviStreamKind::Audio;
+                    if info.audio_stream_index.is_none() {
+                        info.audio_stream_index = Some(stream_index);
+                    }
+                }
+                _ => {
+                    stream_kind = AviStreamKind::Unknown;
+                }
             }
-        } else if fourcc == b"strf" && is_video_stream && payload.len() >= 40 {
-            let bi_width = read_i32_le(payload, 4).unwrap_or(0);
-            let bi_height = read_i32_le(payload, 8).unwrap_or(0);
-            let bi_bit_count = read_u16_le(payload, 14).unwrap_or(0);
-            let bi_compression = read_u32_le(payload, 16).unwrap_or(u32::MAX);
-            if bi_width > 0 && bi_height != 0 {
-                info.width = bi_width as u32;
-                info.top_down = bi_height < 0;
-                info.height = bi_height.unsigned_abs();
-                info.bit_count = bi_bit_count;
-                info.compression = bi_compression;
-                info.has_video_format = true;
+        } else if fourcc == b"strf" {
+            match stream_kind {
+                AviStreamKind::Video
+                    if info.video_stream_index == Some(stream_index) && payload.len() >= 40 =>
+                {
+                    let bi_width = read_i32_le(payload, 4).unwrap_or(0);
+                    let bi_height = read_i32_le(payload, 8).unwrap_or(0);
+                    let bi_bit_count = read_u16_le(payload, 14).unwrap_or(0);
+                    let bi_compression = read_u32_le(payload, 16).unwrap_or(u32::MAX);
+                    if bi_width > 0 && bi_height != 0 {
+                        info.width = bi_width as u32;
+                        info.top_down = bi_height < 0;
+                        info.height = bi_height.unsigned_abs();
+                        info.bit_count = bi_bit_count;
+                        info.compression = bi_compression;
+                        info.has_video_format = true;
+                    }
+                }
+                AviStreamKind::Audio
+                    if info.audio_stream_index == Some(stream_index)
+                        && info.audio_format.is_none()
+                        && payload.len() >= 16 =>
+                {
+                    let format_tag = read_u16_le(payload, 0).unwrap_or(0);
+                    let channels = read_u16_le(payload, 2).unwrap_or(0);
+                    let sample_rate = read_u32_le(payload, 4).unwrap_or(0);
+                    let block_align = read_u16_le(payload, 12).unwrap_or(0);
+                    let bits_per_sample = read_u16_le(payload, 14).unwrap_or(0);
+                    info.audio_format = Some(AviAudioFormat {
+                        stream_index,
+                        format_tag,
+                        channels,
+                        sample_rate,
+                        block_align,
+                        bits_per_sample,
+                    });
+                }
+                _ => {}
             }
         }
 
@@ -432,7 +797,7 @@ fn parse_hdrl_chunks(data: &[u8], info: &mut AviHeaderInfo) {
         if fourcc == b"avih" && payload.len() >= 40 {
             let microsec_per_frame = read_u32_le(payload, 0).unwrap_or(0);
             if microsec_per_frame > 0 {
-                let fps = 1_000_000.0_f32 / (microsec_per_frame as f32);
+                let fps = 1_000_000.0_f64 / f64::from(microsec_per_frame);
                 if fps.is_finite() && fps > 0.0 {
                     info.avih_fps = Some(fps);
                 }
@@ -467,33 +832,196 @@ fn is_matching_video_chunk(fourcc: &[u8], expected_stream: u32) -> bool {
     stream_idx == expected_stream
 }
 
-fn decode_avi_dib_frame(
+fn is_matching_audio_chunk(fourcc: &[u8], expected_stream: u32) -> bool {
+    if fourcc.len() != 4 || &fourcc[2..4] != b"wb" {
+        return false;
+    }
+    let d0 = fourcc[0];
+    let d1 = fourcc[1];
+    if !d0.is_ascii_digit() || !d1.is_ascii_digit() {
+        return false;
+    }
+    let stream_idx = u32::from(d0 - b'0') * 10 + u32::from(d1 - b'0');
+    stream_idx == expected_stream
+}
+
+fn max_avi_pcm_out_frames() -> usize {
+    (MAX_VIDEO_AUDIO_SAMPLES / VIDEO_AUDIO_CHANNELS).min(MAX_NATIVE_AVI_AUDIO_FRAMES)
+}
+
+fn max_avi_pcm_src_frames(fmt: AviAudioFormat) -> usize {
+    if !fmt.is_native_pcm() {
+        return 0;
+    }
+    let max_out_frames = max_avi_pcm_out_frames();
+    if fmt.sample_rate == VIDEO_AUDIO_SAMPLE_RATE {
+        return max_out_frames;
+    }
+    let scaled = (((max_out_frames as f64) * f64::from(fmt.sample_rate)
+        / f64::from(VIDEO_AUDIO_SAMPLE_RATE))
+    .ceil() as usize)
+        .saturating_add(4);
+    scaled.min(MAX_NATIVE_AVI_AUDIO_FRAMES)
+}
+
+fn max_raw_avi_audio_bytes(fmt: AviAudioFormat) -> usize {
+    if !fmt.is_native_pcm() {
+        return 0;
+    }
+    max_avi_pcm_src_frames(fmt)
+        .saturating_mul(fmt.frame_stride())
+        .min(MAX_AVI_FILE_BYTES as usize)
+}
+
+fn decode_avi_pcm_audio(raw_audio: &[u8], fmt: AviAudioFormat) -> Vec<f32> {
+    if !fmt.is_native_pcm() || raw_audio.is_empty() {
+        return Vec::new();
+    }
+    let frame_stride = fmt.frame_stride();
+    if frame_stride == 0 {
+        return Vec::new();
+    }
+    let src_frames = raw_audio.len() / frame_stride;
+    if src_frames == 0 {
+        return Vec::new();
+    }
+    let max_out_frames = max_avi_pcm_out_frames();
+    let max_src_frames = max_avi_pcm_src_frames(fmt);
+    let take_frames = src_frames.min(max_src_frames);
+    let slice = &raw_audio[..take_frames * frame_stride];
+
+    let mut stereo = Vec::with_capacity(take_frames.saturating_mul(VIDEO_AUDIO_CHANNELS));
+    match (fmt.bits_per_sample, fmt.channels) {
+        (8, 1) => {
+            for &b in slice {
+                let s = ((f32::from(b) - 128.0) / 128.0).clamp(-1.0, 1.0);
+                stereo.push(s);
+                stereo.push(s);
+            }
+        }
+        (8, 2) => {
+            for &pair in slice.as_chunks::<2>().0 {
+                stereo.push(((f32::from(pair[0]) - 128.0) / 128.0).clamp(-1.0, 1.0));
+                stereo.push(((f32::from(pair[1]) - 128.0) / 128.0).clamp(-1.0, 1.0));
+            }
+        }
+        (16, 1) => {
+            for &sample in slice.as_chunks::<2>().0 {
+                let s = (f32::from(i16::from_le_bytes(sample)) / 32_768.0).clamp(-1.0, 1.0);
+                stereo.push(s);
+                stereo.push(s);
+            }
+        }
+        (16, 2) => {
+            for &frame in slice.as_chunks::<4>().0 {
+                let l = (f32::from(i16::from_le_bytes([frame[0], frame[1]])) / 32_768.0)
+                    .clamp(-1.0, 1.0);
+                let r = (f32::from(i16::from_le_bytes([frame[2], frame[3]])) / 32_768.0)
+                    .clamp(-1.0, 1.0);
+                stereo.push(l);
+                stereo.push(r);
+            }
+        }
+        _ => return Vec::new(),
+    }
+
+    if fmt.sample_rate == VIDEO_AUDIO_SAMPLE_RATE {
+        return stereo;
+    }
+
+    resample_stereo_pcm(
+        &stereo,
+        fmt.sample_rate,
+        VIDEO_AUDIO_SAMPLE_RATE,
+        max_out_frames,
+    )
+}
+
+fn avi_dib_required_bytes(
+    width: u32,
+    height: u32,
+    bit_count: u16,
+) -> Result<usize, VideoDecodeError> {
+    let w = width as usize;
+    let h = height as usize;
+    let stride = match bit_count {
+        24 => {
+            let row_bytes = w
+                .checked_mul(3)
+                .ok_or_else(|| VideoDecodeError::ContainerError {
+                    detail: "row stride overflow".to_string(),
+                })?;
+            row_bytes.checked_add(3).map(|v| v & !3).ok_or_else(|| {
+                VideoDecodeError::ContainerError {
+                    detail: "row stride overflow".to_string(),
+                }
+            })?
+        }
+        32 => w
+            .checked_mul(4)
+            .ok_or_else(|| VideoDecodeError::ContainerError {
+                detail: "row stride overflow".to_string(),
+            })?,
+        other => {
+            return Err(VideoDecodeError::ContainerError {
+                detail: format!("unsupported AVI BI_RGB bit depth: {other}"),
+            });
+        }
+    };
+    let needed = stride
+        .checked_mul(h)
+        .ok_or_else(|| VideoDecodeError::ContainerError {
+            detail: "frame buffer overflow".to_string(),
+        })?;
+    if needed > MAX_NATIVE_AVI_FRAME_CHUNK_BYTES {
+        return Err(VideoDecodeError::ContainerError {
+            detail: format!(
+                "AVI DIB frame size {needed} exceeds cap {MAX_NATIVE_AVI_FRAME_CHUNK_BYTES}"
+            ),
+        });
+    }
+    Ok(needed)
+}
+
+fn decode_avi_dib_frame_into(
     payload: &[u8],
     width: u32,
     height: u32,
     bit_count: u16,
     top_down: bool,
-) -> Result<Vec<u8>, String> {
+    rgba: &mut Vec<u8>,
+) -> Result<(), VideoDecodeError> {
     let w = width as usize;
     let h = height as usize;
-    let mut rgba = vec![
-        0_u8;
-        w.checked_mul(h)
-            .and_then(|v| v.checked_mul(4))
-            .ok_or("frame size overflow")?
-    ];
+    let rgba_len = w
+        .checked_mul(h)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| VideoDecodeError::ContainerError {
+            detail: "frame size overflow".to_string(),
+        })?;
+    rgba.resize(rgba_len, 0);
 
     match bit_count {
         24 => {
-            let row_bytes = w.checked_mul(3).ok_or("row stride overflow")?;
+            let row_bytes = w
+                .checked_mul(3)
+                .ok_or_else(|| VideoDecodeError::ContainerError {
+                    detail: "row stride overflow".to_string(),
+                })?;
             let stride = row_bytes.div_ceil(4) * 4;
-            let needed = stride.checked_mul(h).ok_or("frame buffer overflow")?;
+            let needed = stride
+                .checked_mul(h)
+                .ok_or_else(|| VideoDecodeError::ContainerError {
+                    detail: "frame buffer overflow".to_string(),
+                })?;
             if payload.len() < needed {
-                return Err(format!(
-                    "truncated 24-bit AVI frame: got {} bytes, need {}",
-                    payload.len(),
-                    needed
-                ));
+                return Err(VideoDecodeError::ContainerError {
+                    detail: format!(
+                        "truncated 24-bit AVI frame: got {} bytes, need {}",
+                        payload.len(),
+                        needed
+                    ),
+                });
             }
             for y in 0..h {
                 let src_y = if top_down { y } else { h - 1 - y };
@@ -508,17 +1036,27 @@ fn decode_avi_dib_frame(
                     dst_row[d + 3] = 255;
                 }
             }
-            Ok(rgba)
+            Ok(())
         }
         32 => {
-            let stride = w.checked_mul(4).ok_or("row stride overflow")?;
-            let needed = stride.checked_mul(h).ok_or("frame buffer overflow")?;
+            let stride = w
+                .checked_mul(4)
+                .ok_or_else(|| VideoDecodeError::ContainerError {
+                    detail: "row stride overflow".to_string(),
+                })?;
+            let needed = stride
+                .checked_mul(h)
+                .ok_or_else(|| VideoDecodeError::ContainerError {
+                    detail: "frame buffer overflow".to_string(),
+                })?;
             if payload.len() < needed {
-                return Err(format!(
-                    "truncated 32-bit AVI frame: got {} bytes, need {}",
-                    payload.len(),
-                    needed
-                ));
+                return Err(VideoDecodeError::ContainerError {
+                    detail: format!(
+                        "truncated 32-bit AVI frame: got {} bytes, need {}",
+                        payload.len(),
+                        needed
+                    ),
+                });
             }
             // In 32-bit BI_RGB DIBs, the 4th byte is often reserved (0 = BGRX).
             let has_nonzero_alpha = payload[..needed]
@@ -542,30 +1080,78 @@ fn decode_avi_dib_frame(
                     };
                 }
             }
-            Ok(rgba)
+            Ok(())
         }
-        other => Err(format!("unsupported AVI BI_RGB bit depth: {other}")),
+        other => Err(VideoDecodeError::ContainerError {
+            detail: format!("unsupported AVI BI_RGB bit depth: {other}"),
+        }),
     }
 }
 
-fn collect_movi_frames(
+fn decode_avi_dib_frame(
+    payload: &[u8],
+    width: u32,
+    height: u32,
+    bit_count: u16,
+    top_down: bool,
+) -> Result<Vec<u8>, VideoDecodeError> {
+    let mut rgba = Vec::new();
+    decode_avi_dib_frame_into(payload, width, height, bit_count, top_down, &mut rgba)?;
+    Ok(rgba)
+}
+
+fn collect_movi_chunks(
     data: &[u8],
     info: &AviHeaderInfo,
-    expected_stream: u32,
+    expected_video_stream: u32,
     max_frames: usize,
+    audio_stream: Option<(u32, usize)>,
     frames: &mut Vec<Vec<u8>>,
-) -> Result<(), String> {
+    raw_audio: &mut Vec<u8>,
+) -> Result<(), VideoDecodeError> {
+    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(2);
+    stack.push((data.len(), data.len()));
     let mut pos = 0_usize;
-    while pos + 8 <= data.len() && frames.len() < max_frames {
+
+    while let Some(&(active_end, pop_next)) = stack.last() {
+        let audio_done = audio_stream.is_none_or(|(_, cap)| raw_audio.len() >= cap);
+        if frames.len() >= max_frames && audio_done {
+            break;
+        }
+        if pos.saturating_add(8) > active_end {
+            stack.pop();
+            pos = if let Some(&(parent_end, _)) = stack.last() {
+                pop_next.min(parent_end)
+            } else {
+                pop_next
+            };
+            continue;
+        }
+
         let fourcc = &data[pos..pos + 4];
         let size = read_u32_le(data, pos + 4).unwrap_or(0) as usize;
-        pos += 8;
-        let end = pos.saturating_add(size).min(data.len());
-        let payload = &data[pos..end];
+        let payload_start = pos + 8;
+        let payload_end = payload_start.saturating_add(size).min(active_end);
+        let next_pos = payload_end.saturating_add(size & 1);
+        let payload = &data[payload_start..payload_end];
 
         if fourcc == b"LIST" && payload.len() >= 4 && &payload[0..4] == b"rec " {
-            collect_movi_frames(&payload[4..], info, expected_stream, max_frames, frames)?;
-        } else if is_matching_video_chunk(fourcc, expected_stream) && !payload.is_empty() {
+            if stack.len() >= MAX_AVI_REC_DEPTH {
+                return Err(VideoDecodeError::ContainerError {
+                    detail: format!(
+                        "AVI movi LIST 'rec ' nesting exceeds maximum depth {MAX_AVI_REC_DEPTH}"
+                    ),
+                });
+            }
+            stack.push((payload_end, next_pos));
+            pos = payload_start + 4;
+            continue;
+        }
+
+        if frames.len() < max_frames
+            && is_matching_video_chunk(fourcc, expected_video_stream)
+            && !payload.is_empty()
+        {
             let frame = decode_avi_dib_frame(
                 payload,
                 info.width,
@@ -574,16 +1160,244 @@ fn collect_movi_frames(
                 info.top_down,
             )?;
             frames.push(frame);
+        } else if let Some((expected_audio_stream, max_audio_bytes)) = audio_stream {
+            if raw_audio.len() < max_audio_bytes
+                && is_matching_audio_chunk(fourcc, expected_audio_stream)
+                && !payload.is_empty()
+            {
+                let take = payload.len().min(max_audio_bytes - raw_audio.len());
+                raw_audio.extend_from_slice(&payload[..take]);
+            }
         }
 
-        pos = end.saturating_add(size & 1);
+        pos = next_pos;
     }
     Ok(())
 }
 
-fn decode_uncompressed_avi(bytes: &[u8], max_frames: usize) -> Result<DecodedVideo, String> {
-    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"AVI " {
-        return Err("not a RIFF AVI file".to_string());
+fn classify_non_avi_header(header: &[u8; 12], path: &Path) -> VideoDecodeError {
+    if &header[0..3] == b"BIK" || &header[0..3] == b"KB2" {
+        return VideoDecodeError::UnsupportedCodec {
+            codec: format_fourcc([header[0], header[1], header[2], header[3]]),
+            path: path.to_path_buf(),
+        };
+    }
+    if &header[4..8] == b"ftyp" {
+        return VideoDecodeError::UnsupportedCodec {
+            codec: format_fourcc([header[8], header[9], header[10], header[11]]),
+            path: path.to_path_buf(),
+        };
+    }
+    VideoDecodeError::ContainerError {
+        detail: "not a RIFF AVI file".to_string(),
+    }
+}
+
+fn parse_avi_file_layout(
+    reader: &mut BufReader<fs::File>,
+    file_len: u64,
+    path: &Path,
+) -> Result<(AviHeaderInfo, Vec<(u64, u64)>), VideoDecodeError> {
+    let mut header = [0_u8; 12];
+    if file_len < 12 {
+        return Err(VideoDecodeError::ContainerError {
+            detail: "not a RIFF AVI file".to_string(),
+        });
+    }
+    reader
+        .read_exact(&mut header)
+        .map_err(|err| VideoDecodeError::Io {
+            context: "failed to read video header",
+            detail: err.to_string(),
+        })?;
+    if &header[0..4] != b"RIFF" || &header[8..12] != b"AVI " {
+        return Err(classify_non_avi_header(&header, path));
+    }
+
+    let riff_size = u64::from(u32::from_le_bytes([
+        header[4], header[5], header[6], header[7],
+    ]));
+    let riff_end = riff_size.saturating_add(8).min(file_len);
+
+    let mut info = AviHeaderInfo::default();
+    let mut movi_ranges: Vec<(u64, u64)> = Vec::new();
+    let mut pos = 12_u64;
+
+    while pos + 8 <= riff_end {
+        reader
+            .seek(SeekFrom::Start(pos))
+            .map_err(|err| VideoDecodeError::Io {
+                context: "failed to seek AVI container",
+                detail: err.to_string(),
+            })?;
+        let mut chunk_hdr = [0_u8; 8];
+        reader
+            .read_exact(&mut chunk_hdr)
+            .map_err(|err| VideoDecodeError::Io {
+                context: "failed to read AVI chunk header",
+                detail: err.to_string(),
+            })?;
+        let size = u64::from(u32::from_le_bytes([
+            chunk_hdr[4],
+            chunk_hdr[5],
+            chunk_hdr[6],
+            chunk_hdr[7],
+        ]));
+        let payload_start = pos + 8;
+        let payload_end = payload_start.saturating_add(size).min(riff_end);
+        let next_pos = payload_end.saturating_add(size & 1);
+
+        if &chunk_hdr[0..4] == b"LIST" && payload_end >= payload_start + 4 {
+            let mut list_type = [0_u8; 4];
+            reader
+                .read_exact(&mut list_type)
+                .map_err(|err| VideoDecodeError::Io {
+                    context: "failed to read AVI LIST type",
+                    detail: err.to_string(),
+                })?;
+            match &list_type {
+                b"hdrl" => {
+                    let hdrl_len = payload_end - (payload_start + 4);
+                    if hdrl_len > MAX_AVI_HDRL_BYTES {
+                        return Err(VideoDecodeError::ContainerError {
+                            detail: format!(
+                                "AVI hdrl list size {hdrl_len} exceeds cap {MAX_AVI_HDRL_BYTES}"
+                            ),
+                        });
+                    }
+                    let mut hdrl_buf = vec![0_u8; hdrl_len as usize];
+                    reader
+                        .read_exact(&mut hdrl_buf)
+                        .map_err(|err| VideoDecodeError::Io {
+                            context: "failed to read AVI hdrl list",
+                            detail: err.to_string(),
+                        })?;
+                    parse_hdrl_chunks(&hdrl_buf, &mut info);
+                }
+                b"movi" => {
+                    movi_ranges.push((payload_start + 4, payload_end));
+                }
+                _ => {}
+            }
+        }
+
+        pos = next_pos;
+    }
+
+    Ok((info, movi_ranges))
+}
+
+fn collect_movi_audio_from_reader(
+    reader: &mut BufReader<fs::File>,
+    movi_ranges: &[(u64, u64)],
+    audio_fmt: AviAudioFormat,
+) -> Result<Vec<f32>, VideoDecodeError> {
+    let max_bytes = max_raw_avi_audio_bytes(audio_fmt);
+    if max_bytes == 0 || movi_ranges.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut raw_audio = Vec::new();
+    for &(movi_start, movi_end) in movi_ranges {
+        if raw_audio.len() >= max_bytes {
+            break;
+        }
+        let mut stack: Vec<(u64, u64)> = vec![(movi_end, movi_end)];
+        let mut pos = movi_start;
+
+        while let Some(&(active_end, pop_next)) = stack.last() {
+            if raw_audio.len() >= max_bytes {
+                break;
+            }
+            if pos.saturating_add(8) > active_end {
+                stack.pop();
+                pos = if let Some(&(parent_end, _)) = stack.last() {
+                    pop_next.min(parent_end)
+                } else {
+                    pop_next
+                };
+                continue;
+            }
+            reader
+                .seek(SeekFrom::Start(pos))
+                .map_err(|err| VideoDecodeError::Io {
+                    context: "failed to seek AVI movi audio",
+                    detail: err.to_string(),
+                })?;
+            let mut chunk_hdr = [0_u8; 8];
+            reader
+                .read_exact(&mut chunk_hdr)
+                .map_err(|err| VideoDecodeError::Io {
+                    context: "failed to read AVI movi chunk header",
+                    detail: err.to_string(),
+                })?;
+            let size = u64::from(u32::from_le_bytes([
+                chunk_hdr[4],
+                chunk_hdr[5],
+                chunk_hdr[6],
+                chunk_hdr[7],
+            ]));
+            let payload_start = pos + 8;
+            let payload_end = payload_start.saturating_add(size).min(active_end);
+            let next_pos = payload_end.saturating_add(size & 1);
+
+            if &chunk_hdr[0..4] == b"LIST" && payload_end >= payload_start + 4 {
+                let mut list_type = [0_u8; 4];
+                reader
+                    .read_exact(&mut list_type)
+                    .map_err(|err| VideoDecodeError::Io {
+                        context: "failed to read AVI rec list type",
+                        detail: err.to_string(),
+                    })?;
+                if &list_type == b"rec " {
+                    if stack.len() >= MAX_AVI_REC_DEPTH {
+                        return Err(VideoDecodeError::ContainerError {
+                            detail: format!(
+                                "AVI movi LIST 'rec ' nesting exceeds maximum depth {MAX_AVI_REC_DEPTH}"
+                            ),
+                        });
+                    }
+                    stack.push((payload_end, next_pos));
+                    pos = payload_start + 4;
+                    continue;
+                }
+            } else if is_matching_audio_chunk(&chunk_hdr[0..4], audio_fmt.stream_index)
+                && payload_end > payload_start
+            {
+                let chunk_len = (payload_end - payload_start) as usize;
+                let take = chunk_len.min(max_bytes - raw_audio.len());
+                if take > 0 {
+                    let prev_len = raw_audio.len();
+                    raw_audio.resize(prev_len + take, 0);
+                    reader
+                        .read_exact(&mut raw_audio[prev_len..prev_len + take])
+                        .map_err(|err| VideoDecodeError::Io {
+                            context: "failed to read AVI PCM audio chunk",
+                            detail: err.to_string(),
+                        })?;
+                }
+            }
+
+            pos = next_pos;
+        }
+    }
+
+    Ok(decode_avi_pcm_audio(&raw_audio, audio_fmt))
+}
+
+fn decode_uncompressed_avi_typed(
+    path: &Path,
+    bytes: &[u8],
+    max_frames: usize,
+) -> Result<DecodedVideo, VideoDecodeError> {
+    if bytes.len() < 12 {
+        return Err(VideoDecodeError::ContainerError {
+            detail: "not a RIFF AVI file".to_string(),
+        });
+    }
+    let header: [u8; 12] = bytes[0..12].try_into().unwrap();
+    if &header[0..4] != b"RIFF" || &header[8..12] != b"AVI " {
+        return Err(classify_non_avi_header(&header, path));
     }
 
     let riff_size = read_u32_le(bytes, 4).unwrap_or(0) as usize;
@@ -611,81 +1425,455 @@ fn decode_uncompressed_avi(bytes: &[u8], max_frames: usize) -> Result<DecodedVid
         pos = end.saturating_add(size & 1);
     }
 
-    if !info.has_video_format {
-        return Err("AVI missing video stream format (strf)".to_string());
-    }
-    if info.compression != 0 {
-        return Err(format!(
-            "AVI uses compressed FourCC 0x{:08x}; only BI_RGB (0) is supported natively",
-            info.compression
-        ));
-    }
-    if info.bit_count != 24 && info.bit_count != 32 {
-        return Err(format!(
-            "AVI bit depth {} unsupported natively (expected 24 or 32)",
-            info.bit_count
-        ));
-    }
-    if info.width == 0 || info.height == 0 {
-        return Err("AVI has zero dimensions".to_string());
-    }
-    if info.width > MAX_VIDEO_WIDTH || info.height > MAX_VIDEO_HEIGHT {
-        return Err(format!(
-            "AVI dimensions {}x{} exceed maximum {}x{}",
-            info.width, info.height, MAX_VIDEO_WIDTH, MAX_VIDEO_HEIGHT
-        ));
-    }
+    info.validate_native_video(path)?;
 
     let frame_bytes = (info.width as usize)
         .checked_mul(info.height as usize)
         .and_then(|v| v.checked_mul(4))
-        .ok_or_else(|| "AVI frame byte size overflow".to_string())?;
+        .ok_or_else(|| VideoDecodeError::ContainerError {
+            detail: "AVI frame byte size overflow".to_string(),
+        })?;
     let budget_frames = MAX_DECODED_BYTES / frame_bytes;
     if budget_frames == 0 {
-        return Err(format!(
-            "AVI single frame ({frame_bytes} bytes) exceeds decoded budget {MAX_DECODED_BYTES}"
-        ));
+        return Err(VideoDecodeError::ContainerError {
+            detail: format!(
+                "AVI single frame ({frame_bytes} bytes) exceeds decoded budget {MAX_DECODED_BYTES}"
+            ),
+        });
     }
     let capped_frames = max_frames.min(budget_frames);
 
-    let expected_stream = info.video_stream_index.unwrap_or(0);
+    let expected_video_stream = info.video_stream_index.unwrap_or(0);
+    let native_audio = info.audio_format.filter(|fmt| fmt.is_native_pcm());
+    let audio_collect_spec =
+        native_audio.map(|fmt| (fmt.stream_index, max_raw_avi_audio_bytes(fmt)));
+
     let mut frames_rgba = Vec::new();
+    let mut raw_audio = Vec::new();
     for movi in movi_slices {
-        collect_movi_frames(
+        collect_movi_chunks(
             movi,
             &info,
-            expected_stream,
+            expected_video_stream,
             capped_frames,
+            audio_collect_spec,
             &mut frames_rgba,
+            &mut raw_audio,
         )?;
-        if frames_rgba.len() >= capped_frames {
+        let audio_done = audio_collect_spec.is_none_or(|(_, cap)| raw_audio.len() >= cap);
+        if frames_rgba.len() >= capped_frames && audio_done {
             break;
         }
     }
 
     if frames_rgba.is_empty() {
-        return Err("AVI contains no decodable video frames".to_string());
+        return Err(VideoDecodeError::ContainerError {
+            detail: "AVI contains no decodable video frames".to_string(),
+        });
     }
 
-    let fps = info.fps.or(info.avih_fps).unwrap_or(30.0);
+    let audio_pcm = match native_audio {
+        Some(fmt) => decode_avi_pcm_audio(&raw_audio, fmt),
+        None => Vec::new(),
+    };
 
     Ok(DecodedVideo {
         width: info.width,
         height: info.height,
-        fps,
+        fps: info.effective_fps() as f32,
         frames_rgba,
-        audio_pcm: Vec::new(),
+        audio_pcm,
     })
 }
 
-fn parse_ffprobe_rate(value: &str) -> Option<f32> {
+/// Pure-Rust streaming frame reader for uncompressed RIFF/AVI (`BI_RGB` 24-bit/32-bit) files.
+///
+/// Streams video frames sequentially from disk using [`BufReader`] + [`Seek`] without buffering
+/// the whole movie in memory and with zero `ffprobe`/`ffmpeg` subprocesses. When an uncompressed
+/// PCM `auds` (`WAVEFORMATEX` 8-bit/16-bit mono/stereo) track is present, its `01wb` audio chunks
+/// are extracted into 44.1 kHz stereo `f32` PCM natively.
+pub struct NativeAviStream {
+    reader: BufReader<fs::File>,
+    info: AviHeaderInfo,
+    expected_video_stream: u32,
+    frame_bytes: usize,
+    required_dib_bytes: usize,
+    movi_ranges: Vec<(u64, u64)>,
+    movi_index: usize,
+    list_stack: Vec<(u64, u64)>,
+    current_pos: u64,
+    raw_frame_scratch: Vec<u8>,
+    audio_pcm: Vec<f32>,
+    eof: bool,
+}
+
+impl NativeAviStream {
+    /// Opens an uncompressed RIFF/AVI file for pure-Rust incremental RGBA8 frame streaming.
+    pub fn open(path: &Path) -> Result<Self, VideoDecodeError> {
+        if !path.is_file() {
+            return Err(VideoDecodeError::FileNotFound {
+                path: path.to_path_buf(),
+            });
+        }
+        let file = fs::File::open(path).map_err(|err| VideoDecodeError::Io {
+            context: "failed to open AVI file",
+            detail: err.to_string(),
+        })?;
+        let file_len = file
+            .metadata()
+            .map_err(|err| VideoDecodeError::Io {
+                context: "failed to stat AVI file",
+                detail: err.to_string(),
+            })?
+            .len();
+        let mut reader = BufReader::new(file);
+        let (info, movi_ranges) = parse_avi_file_layout(&mut reader, file_len, path)?;
+        info.validate_native_video(path)?;
+        if movi_ranges.is_empty() {
+            return Err(VideoDecodeError::ContainerError {
+                detail: "AVI missing movi chunk".to_string(),
+            });
+        }
+        let frame_bytes = (info.width as usize)
+            .checked_mul(info.height as usize)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| VideoDecodeError::ContainerError {
+                detail: "AVI streaming frame byte size overflow".to_string(),
+            })?;
+        let required_dib_bytes = avi_dib_required_bytes(info.width, info.height, info.bit_count)?;
+
+        let audio_pcm = match info.audio_format.filter(|fmt| fmt.is_native_pcm()) {
+            Some(fmt) => collect_movi_audio_from_reader(&mut reader, &movi_ranges, fmt)?,
+            None => Vec::new(),
+        };
+
+        let expected_video_stream = info.video_stream_index.unwrap_or(0);
+        Ok(Self {
+            reader,
+            info,
+            expected_video_stream,
+            frame_bytes,
+            required_dib_bytes,
+            movi_ranges,
+            movi_index: 0,
+            list_stack: Vec::with_capacity(2),
+            current_pos: 0,
+            raw_frame_scratch: Vec::new(),
+            audio_pcm,
+            eof: false,
+        })
+    }
+
+    /// Returns probed stream metadata for this AVI.
+    #[must_use]
+    pub fn stream_info(&self) -> VideoStreamInfo {
+        self.info.to_stream_info()
+    }
+
+    /// Video frame width in pixels.
+    #[must_use]
+    pub const fn width(&self) -> u32 {
+        self.info.width
+    }
+
+    /// Video frame height in pixels.
+    #[must_use]
+    pub const fn height(&self) -> u32 {
+        self.info.height
+    }
+
+    /// Video frame rate in frames per second.
+    #[must_use]
+    pub fn fps(&self) -> f32 {
+        self.info.effective_fps() as f32
+    }
+
+    /// Pure-Rust extracted 44.1 kHz stereo `f32` PCM audio track (empty if no PCM audio stream).
+    #[must_use]
+    pub fn audio_pcm(&self) -> &[f32] {
+        &self.audio_pcm
+    }
+
+    fn take_audio_pcm(&mut self) -> Vec<f32> {
+        std::mem::take(&mut self.audio_pcm)
+    }
+
+    /// Reads and decodes the next RGBA8 frame into `buf`, reusing `buf`'s existing allocation.
+    ///
+    /// Returns `Ok(true)` when a frame was written, `Ok(false)` at clean end-of-stream, or `Err`
+    /// on malformed/truncated frame data or I/O failure.
+    pub fn next_frame_into(&mut self, buf: &mut Vec<u8>) -> Result<bool, VideoDecodeError> {
+        if self.eof {
+            buf.clear();
+            return Ok(false);
+        }
+
+        loop {
+            if self.list_stack.is_empty() {
+                if self.movi_index >= self.movi_ranges.len() {
+                    self.eof = true;
+                    buf.clear();
+                    return Ok(false);
+                }
+                let (movi_start, movi_end) = self.movi_ranges[self.movi_index];
+                self.movi_index += 1;
+                self.list_stack.push((movi_end, movi_end));
+                self.current_pos = movi_start;
+                self.reader
+                    .seek(SeekFrom::Start(movi_start))
+                    .map_err(|err| VideoDecodeError::Io {
+                        context: "failed to seek AVI movi list",
+                        detail: err.to_string(),
+                    })?;
+            }
+
+            let &(active_end, pop_next) = self.list_stack.last().unwrap();
+            if self.current_pos.saturating_add(8) > active_end {
+                self.list_stack.pop();
+                self.current_pos = if let Some(&(parent_end, _)) = self.list_stack.last() {
+                    pop_next.min(parent_end)
+                } else {
+                    pop_next
+                };
+                if !self.list_stack.is_empty() {
+                    self.reader
+                        .seek(SeekFrom::Start(self.current_pos))
+                        .map_err(|err| VideoDecodeError::Io {
+                            context: "failed to seek after AVI rec list",
+                            detail: err.to_string(),
+                        })?;
+                }
+                continue;
+            }
+
+            let mut chunk_hdr = [0_u8; 8];
+            self.reader
+                .read_exact(&mut chunk_hdr)
+                .map_err(|err| VideoDecodeError::Io {
+                    context: "failed to read AVI frame chunk header",
+                    detail: err.to_string(),
+                })?;
+            let size = u64::from(u32::from_le_bytes([
+                chunk_hdr[4],
+                chunk_hdr[5],
+                chunk_hdr[6],
+                chunk_hdr[7],
+            ]));
+            let payload_start = self.current_pos + 8;
+            let payload_end = payload_start.saturating_add(size).min(active_end);
+            let next_pos = payload_end.saturating_add(size & 1);
+
+            if &chunk_hdr[0..4] == b"LIST" && payload_end >= payload_start + 4 {
+                let mut list_type = [0_u8; 4];
+                self.reader
+                    .read_exact(&mut list_type)
+                    .map_err(|err| VideoDecodeError::Io {
+                        context: "failed to read AVI rec list type",
+                        detail: err.to_string(),
+                    })?;
+                if &list_type == b"rec " {
+                    if self.list_stack.len() >= MAX_AVI_REC_DEPTH {
+                        return Err(VideoDecodeError::ContainerError {
+                            detail: format!(
+                                "AVI movi LIST 'rec ' nesting exceeds maximum depth {MAX_AVI_REC_DEPTH}"
+                            ),
+                        });
+                    }
+                    self.list_stack.push((payload_end, next_pos));
+                    self.current_pos = payload_start + 4;
+                    continue;
+                }
+                self.reader.seek(SeekFrom::Start(next_pos)).map_err(|err| {
+                    VideoDecodeError::Io {
+                        context: "failed to skip AVI nested list",
+                        detail: err.to_string(),
+                    }
+                })?;
+                self.current_pos = next_pos;
+                continue;
+            }
+
+            if is_matching_video_chunk(&chunk_hdr[0..4], self.expected_video_stream)
+                && payload_end > payload_start
+            {
+                if size > self.required_dib_bytes as u64 {
+                    return Err(VideoDecodeError::ContainerError {
+                        detail: format!(
+                            "AVI frame chunk size {size} exceeds required DIB size {} (cap {MAX_NATIVE_AVI_FRAME_CHUNK_BYTES})",
+                            self.required_dib_bytes
+                        ),
+                    });
+                }
+                let payload_len = (payload_end - payload_start) as usize;
+                self.raw_frame_scratch.resize(payload_len, 0);
+                self.reader
+                    .read_exact(&mut self.raw_frame_scratch)
+                    .map_err(|err| VideoDecodeError::Io {
+                        context: "failed to read AVI frame payload",
+                        detail: err.to_string(),
+                    })?;
+                if next_pos > payload_end {
+                    self.reader.seek(SeekFrom::Start(next_pos)).map_err(|err| {
+                        VideoDecodeError::Io {
+                            context: "failed to skip AVI chunk padding byte",
+                            detail: err.to_string(),
+                        }
+                    })?;
+                }
+                self.current_pos = next_pos;
+                decode_avi_dib_frame_into(
+                    &self.raw_frame_scratch,
+                    self.info.width,
+                    self.info.height,
+                    self.info.bit_count,
+                    self.info.top_down,
+                    buf,
+                )?;
+                return Ok(true);
+            }
+
+            self.reader
+                .seek(SeekFrom::Start(next_pos))
+                .map_err(|err| VideoDecodeError::Io {
+                    context: "failed to skip non-video AVI chunk",
+                    detail: err.to_string(),
+                })?;
+            self.current_pos = next_pos;
+        }
+    }
+
+    /// Reads the next tightly packed RGBA8 frame (`width * height * 4` bytes), returning `Ok(None)`
+    /// cleanly at end-of-stream.
+    pub fn next_frame(&mut self) -> Result<Option<Vec<u8>>, VideoDecodeError> {
+        let mut buf = Vec::with_capacity(self.frame_bytes);
+        if self.next_frame_into(&mut buf)? {
+            Ok(Some(buf))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+/// Pure-Rust [`VideoDecoderBackend`] for uncompressed RIFF/AVI (`BI_RGB` 24-bit/32-bit) video
+/// with optional uncompressed PCM (`WAVEFORMATEX` 8-bit/16-bit mono/stereo) `01wb` audio.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NativeAviBackend;
+
+impl VideoDecoderBackend for NativeAviBackend {
+    fn name(&self) -> &'static str {
+        "native-avi"
+    }
+
+    fn probe(&self, path: &Path) -> Result<VideoStreamInfo, VideoDecodeError> {
+        if !path.is_file() {
+            return Err(VideoDecodeError::FileNotFound {
+                path: path.to_path_buf(),
+            });
+        }
+        let file = fs::File::open(path).map_err(|err| VideoDecodeError::Io {
+            context: "failed to open video file",
+            detail: err.to_string(),
+        })?;
+        let file_len = file
+            .metadata()
+            .map_err(|err| VideoDecodeError::Io {
+                context: "failed to stat video file",
+                detail: err.to_string(),
+            })?
+            .len();
+        let mut reader = BufReader::new(file);
+        let (info, _) = parse_avi_file_layout(&mut reader, file_len, path)?;
+        info.validate_dimensions()?;
+        Ok(info.to_stream_info())
+    }
+
+    fn decode_buffered(
+        &self,
+        path: &Path,
+        max_frames: usize,
+    ) -> Result<DecodedVideo, VideoDecodeError> {
+        let effective_max_frames = max_frames.min(MAX_DECODED_FRAMES);
+        if effective_max_frames == 0 {
+            return Err(VideoDecodeError::InvalidArgument {
+                detail: "max_frames must be greater than 0".to_string(),
+            });
+        }
+        if !path.is_file() {
+            return Err(VideoDecodeError::FileNotFound {
+                path: path.to_path_buf(),
+            });
+        }
+
+        let mut header = [0_u8; 12];
+        let mut file = fs::File::open(path).map_err(|err| VideoDecodeError::Io {
+            context: "failed to open video file",
+            detail: err.to_string(),
+        })?;
+        let file_len = file
+            .metadata()
+            .map_err(|err| VideoDecodeError::Io {
+                context: "failed to stat video file",
+                detail: err.to_string(),
+            })?
+            .len();
+        if file_len < 12 {
+            return Err(VideoDecodeError::ContainerError {
+                detail: "not a RIFF AVI file".to_string(),
+            });
+        }
+        file.read_exact(&mut header)
+            .map_err(|err| VideoDecodeError::Io {
+                context: "failed to read video header",
+                detail: err.to_string(),
+            })?;
+        drop(file);
+        if &header[0..4] != b"RIFF" || &header[8..12] != b"AVI " {
+            return Err(classify_non_avi_header(&header, path));
+        }
+        if file_len > MAX_AVI_FILE_BYTES {
+            return Err(VideoDecodeError::ContainerError {
+                detail: format!(
+                    "AVI file size {file_len} exceeds native in-memory cap {MAX_AVI_FILE_BYTES}"
+                ),
+            });
+        }
+
+        let bytes = fs::read(path).map_err(|err| VideoDecodeError::Io {
+            context: "failed to read AVI file",
+            detail: err.to_string(),
+        })?;
+        decode_uncompressed_avi_typed(path, &bytes, effective_max_frames)
+    }
+
+    fn open_streaming(&self, path: &Path) -> Result<StreamingVideoPlayer, VideoDecodeError> {
+        let mut stream = NativeAviStream::open(path)?;
+        let width = stream.width();
+        let height = stream.height();
+        let fps = stream.fps();
+        let frame_bytes = stream.frame_bytes;
+        let audio_pcm = stream.take_audio_pcm();
+        Ok(StreamingVideoPlayer {
+            width,
+            height,
+            fps,
+            frame_bytes,
+            backend_name: self.name(),
+            reader: StreamingFrameReader::NativeAvi(stream),
+            audio_pcm,
+            audio_stream: None,
+            eof: false,
+        })
+    }
+}
+
+fn parse_ffprobe_rate(value: &str) -> Option<f64> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return None;
     }
     if let Some((num_s, den_s)) = trimmed.split_once('/') {
-        let num: f32 = num_s.trim().parse().ok()?;
-        let den: f32 = den_s.trim().parse().ok()?;
+        let num: f64 = num_s.trim().parse().ok()?;
+        let den: f64 = den_s.trim().parse().ok()?;
         if den > 0.0 && num > 0.0 {
             let rate = num / den;
             if rate.is_finite() && rate > 0.0 {
@@ -694,7 +1882,7 @@ fn parse_ffprobe_rate(value: &str) -> Option<f32> {
         }
         None
     } else {
-        let rate: f32 = trimmed.parse().ok()?;
+        let rate: f64 = trimmed.parse().ok()?;
         if rate.is_finite() && rate > 0.0 {
             Some(rate)
         } else {
@@ -703,61 +1891,25 @@ fn parse_ffprobe_rate(value: &str) -> Option<f32> {
     }
 }
 
-fn probe_video_via_ffprobe(path: &Path) -> Result<(u32, u32, f32), String> {
-    let output = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=width,height,avg_frame_rate,r_frame_rate",
-            "-of",
-            "default=noprint_wrappers=1:nokey=0",
-        ])
-        .arg(path)
-        .output()
-        .map_err(|err| format!("failed to spawn ffprobe: {err}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "ffprobe exited with {}: {}",
-            output.status,
-            stderr.trim()
-        ));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut width: Option<u32> = None;
-    let mut height: Option<u32> = None;
-    let mut avg_fps: Option<f32> = None;
-    let mut r_fps: Option<f32> = None;
-
-    for line in stdout.lines() {
-        if let Some((key, val)) = line.split_once('=') {
-            match key.trim() {
-                "width" => width = val.trim().parse::<u32>().ok(),
-                "height" => height = val.trim().parse::<u32>().ok(),
-                "avg_frame_rate" => avg_fps = parse_ffprobe_rate(val),
-                "r_frame_rate" => r_fps = parse_ffprobe_rate(val),
-                _ => {}
-            }
+fn map_tool_spawn_error(tool: &'static str, path: &Path, err: std::io::Error) -> VideoDecodeError {
+    if err.kind() == ErrorKind::NotFound {
+        let missing = VideoDecodeError::ExternalToolMissing {
+            tool,
+            path: path.to_path_buf(),
+            detail: err.to_string(),
+        };
+        record_missing_external_tool_hint(&missing);
+        missing
+    } else {
+        VideoDecodeError::Io {
+            context: if tool == "ffprobe" {
+                "failed to spawn ffprobe"
+            } else {
+                "failed to spawn ffmpeg"
+            },
+            detail: err.to_string(),
         }
     }
-
-    let w = width.ok_or_else(|| "ffprobe did not report video width".to_string())?;
-    let h = height.ok_or_else(|| "ffprobe did not report video height".to_string())?;
-    if w == 0 || h == 0 {
-        return Err("ffprobe reported zero video dimensions".to_string());
-    }
-    if w > MAX_VIDEO_WIDTH || h > MAX_VIDEO_HEIGHT {
-        return Err(format!(
-            "video dimensions {w}x{h} exceed maximum {MAX_VIDEO_WIDTH}x{MAX_VIDEO_HEIGHT}"
-        ));
-    }
-    let fps = avg_fps.or(r_fps).unwrap_or(30.0);
-    Ok((w, h, fps))
 }
 
 /// Decodes a video file's audio track via `ffmpeg` into interleaved 44.1 kHz stereo `f32` PCM,
@@ -765,8 +1917,8 @@ fn probe_video_via_ffprobe(path: &Path) -> Result<(u32, u32, f32), String> {
 ///
 /// Returns an empty vector if `ffmpeg` is absent, the container has no audio stream, or decoding
 /// fails.
-fn decode_audio_track_via_ffmpeg(path: &Path) -> Vec<f32> {
-    let mut child = match Command::new("ffmpeg")
+fn decode_audio_track_via_ffmpeg(ffmpeg_bin: &str, path: &Path) -> Vec<f32> {
+    let mut child = match Command::new(ffmpeg_bin)
         .args(["-v", "error", "-i"])
         .arg(path)
         .args([
@@ -837,65 +1989,379 @@ fn decode_audio_track_via_ffmpeg(path: &Path) -> Vec<f32> {
     pcm
 }
 
-fn decode_via_ffmpeg(path: &Path, max_frames: usize) -> Result<DecodedVideo, String> {
-    let (width, height, fps) = probe_video_via_ffprobe(path)?;
-    let frame_bytes = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|v| v.checked_mul(4))
-        .ok_or_else(|| "frame byte size overflow".to_string())?;
-    let budget_frames = MAX_DECODED_BYTES / frame_bytes;
-    if budget_frames == 0 {
-        return Err(format!(
-            "single frame ({frame_bytes} bytes) exceeds decoded budget {MAX_DECODED_BYTES}"
-        ));
+/// Optional external CLI [`VideoDecoderBackend`] delegating `.bik`, compressed `.avi`, and `.mp4`
+/// decoding to `ffprobe` and `ffmpeg` on `PATH`.
+///
+/// Detects missing `ffprobe`/`ffmpeg` executables (`std::io::ErrorKind::NotFound`) and returns
+/// [`VideoDecodeError::ExternalToolMissing`] with an explicit user-facing message explaining that
+/// optional `ffmpeg`/`ffprobe` is needed for retail `.bik`/`.avi` cinematics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FfmpegCliBackend {
+    ffprobe_bin: String,
+    ffmpeg_bin: String,
+}
+
+impl Default for FfmpegCliBackend {
+    fn default() -> Self {
+        Self::new()
     }
-    let capped_frames = max_frames.min(budget_frames);
-    let frame_count_arg = capped_frames.to_string();
+}
 
-    let output = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(path)
-        .args([
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgba",
-            "-frames:v",
-            &frame_count_arg,
-            "-",
-        ])
-        .output()
-        .map_err(|err| format!("failed to spawn ffmpeg: {err}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "ffmpeg exited with {}: {}",
-            output.status,
-            stderr.trim()
-        ));
+impl FfmpegCliBackend {
+    /// Creates an [`FfmpegCliBackend`] resolving `"ffprobe"` and `"ffmpeg"` from `PATH`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            ffprobe_bin: "ffprobe".to_string(),
+            ffmpeg_bin: "ffmpeg".to_string(),
+        }
     }
 
-    let frames_rgba: Vec<Vec<u8>> = output
-        .stdout
-        .chunks_exact(frame_bytes)
-        .take(capped_frames)
-        .map(|chunk| chunk.to_vec())
-        .collect();
+    /// Creates an [`FfmpegCliBackend`] with explicit `ffprobe` and `ffmpeg` executable paths.
+    #[must_use]
+    pub fn with_tool_paths(ffprobe_bin: impl Into<String>, ffmpeg_bin: impl Into<String>) -> Self {
+        Self {
+            ffprobe_bin: ffprobe_bin.into(),
+            ffmpeg_bin: ffmpeg_bin.into(),
+        }
+    }
+}
 
-    if frames_rgba.is_empty() {
-        return Err("ffmpeg produced no complete RGBA frames".to_string());
+fn read_bounded_reader<R: Read>(
+    reader: R,
+    max_bytes: usize,
+) -> std::io::Result<Result<Vec<u8>, usize>> {
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    reader.take(limit).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        Ok(Err(buf.len()))
+    } else {
+        Ok(Ok(buf))
+    }
+}
+
+impl VideoDecoderBackend for FfmpegCliBackend {
+    fn name(&self) -> &'static str {
+        "ffmpeg-cli"
     }
 
-    let audio_pcm = decode_audio_track_via_ffmpeg(path);
+    fn probe(&self, path: &Path) -> Result<VideoStreamInfo, VideoDecodeError> {
+        clear_missing_external_tool_hint();
+        if !path.is_file() {
+            return Err(VideoDecodeError::FileNotFound {
+                path: path.to_path_buf(),
+            });
+        }
+        let output = Command::new(&self.ffprobe_bin)
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,codec_tag_string,width,height,avg_frame_rate,r_frame_rate",
+                "-of",
+                "default=noprint_wrappers=0:nokey=0",
+            ])
+            .arg(path)
+            .output()
+            .map_err(|err| map_tool_spawn_error("ffprobe", path, err))?;
 
-    Ok(DecodedVideo {
-        width,
-        height,
-        fps,
-        frames_rgba,
-        audio_pcm,
-    })
+        if !output.status.success() {
+            return Err(VideoDecodeError::ProcessFailed {
+                tool: "ffprobe",
+                status: output.status.to_string(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut width: Option<u32> = None;
+        let mut height: Option<u32> = None;
+        let mut avg_fps: Option<f64> = None;
+        let mut r_fps: Option<f64> = None;
+        let mut codec_fourcc: Option<[u8; 4]> = None;
+        let mut has_audio = false;
+
+        let mut stream_type: Option<String> = None;
+        let mut cur_width: Option<u32> = None;
+        let mut cur_height: Option<u32> = None;
+        let mut cur_avg_fps: Option<f64> = None;
+        let mut cur_r_fps: Option<f64> = None;
+        let mut cur_tag: Option<[u8; 4]> = None;
+
+        let mut flush_stream = |st: &mut Option<String>,
+                                cw: &mut Option<u32>,
+                                ch: &mut Option<u32>,
+                                caf: &mut Option<f64>,
+                                crf: &mut Option<f64>,
+                                ctag: &mut Option<[u8; 4]>| {
+            match st.as_deref() {
+                Some("audio") => {
+                    has_audio = true;
+                }
+                Some("video") | None if width.is_none() && cw.is_some() && ch.is_some() => {
+                    width = *cw;
+                    height = *ch;
+                    avg_fps = *caf;
+                    r_fps = *crf;
+                    codec_fourcc = *ctag;
+                }
+                _ => {}
+            }
+            *st = None;
+            *cw = None;
+            *ch = None;
+            *caf = None;
+            *crf = None;
+            *ctag = None;
+        };
+
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if trimmed == "[STREAM]" || trimmed == "[/STREAM]" {
+                flush_stream(
+                    &mut stream_type,
+                    &mut cur_width,
+                    &mut cur_height,
+                    &mut cur_avg_fps,
+                    &mut cur_r_fps,
+                    &mut cur_tag,
+                );
+                continue;
+            }
+            if let Some((key, val)) = trimmed.split_once('=') {
+                let v = val.trim();
+                match key.trim() {
+                    "codec_type" => stream_type = Some(v.to_string()),
+                    "codec_tag_string" => {
+                        if v.len() == 4 && v.is_ascii() {
+                            let b = v.as_bytes();
+                            cur_tag = Some([b[0], b[1], b[2], b[3]]);
+                        }
+                    }
+                    "width" => cur_width = v.parse::<u32>().ok(),
+                    "height" => cur_height = v.parse::<u32>().ok(),
+                    "avg_frame_rate" => cur_avg_fps = parse_ffprobe_rate(v),
+                    "r_frame_rate" => cur_r_fps = parse_ffprobe_rate(v),
+                    _ => {}
+                }
+            }
+        }
+        flush_stream(
+            &mut stream_type,
+            &mut cur_width,
+            &mut cur_height,
+            &mut cur_avg_fps,
+            &mut cur_r_fps,
+            &mut cur_tag,
+        );
+
+        let w = width.ok_or_else(|| VideoDecodeError::ContainerError {
+            detail: "ffprobe did not report video width".to_string(),
+        })?;
+        let h = height.ok_or_else(|| VideoDecodeError::ContainerError {
+            detail: "ffprobe did not report video height".to_string(),
+        })?;
+        if w == 0 || h == 0 {
+            return Err(VideoDecodeError::ContainerError {
+                detail: "ffprobe reported zero video dimensions".to_string(),
+            });
+        }
+        if w > MAX_VIDEO_WIDTH || h > MAX_VIDEO_HEIGHT {
+            return Err(VideoDecodeError::ContainerError {
+                detail: format!(
+                    "video dimensions {w}x{h} exceed maximum {MAX_VIDEO_WIDTH}x{MAX_VIDEO_HEIGHT}"
+                ),
+            });
+        }
+        let fps = avg_fps.or(r_fps).unwrap_or(30.0);
+        Ok(VideoStreamInfo {
+            width: w,
+            height: h,
+            fps,
+            codec_fourcc,
+            has_audio,
+        })
+    }
+
+    fn decode_buffered(
+        &self,
+        path: &Path,
+        max_frames: usize,
+    ) -> Result<DecodedVideo, VideoDecodeError> {
+        clear_missing_external_tool_hint();
+        let effective_max_frames = max_frames.min(MAX_DECODED_FRAMES);
+        if effective_max_frames == 0 {
+            return Err(VideoDecodeError::InvalidArgument {
+                detail: "max_frames must be greater than 0".to_string(),
+            });
+        }
+        let info = self.probe(path)?;
+        let frame_bytes = (info.width as usize)
+            .checked_mul(info.height as usize)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| VideoDecodeError::ContainerError {
+                detail: "frame byte size overflow".to_string(),
+            })?;
+        let budget_frames = MAX_DECODED_BYTES / frame_bytes;
+        if budget_frames == 0 {
+            return Err(VideoDecodeError::ContainerError {
+                detail: format!(
+                    "single frame ({frame_bytes} bytes) exceeds decoded budget {MAX_DECODED_BYTES}"
+                ),
+            });
+        }
+        let capped_frames = effective_max_frames.min(budget_frames);
+        let max_bytes = capped_frames
+            .checked_mul(frame_bytes)
+            .ok_or_else(|| VideoDecodeError::ContainerError {
+                detail: "decoded frame buffer byte size overflow".to_string(),
+            })?
+            .min(MAX_DECODED_BYTES);
+        let frame_count_arg = capped_frames.to_string();
+
+        let mut child = Command::new(&self.ffmpeg_bin)
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args([
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "-frames:v",
+                &frame_count_arg,
+                "-",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| map_tool_spawn_error("ffmpeg", path, err))?;
+
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(VideoDecodeError::Io {
+                context: "failed to capture ffmpeg stdout pipe",
+                detail: "stdout pipe unavailable".to_string(),
+            });
+        };
+
+        let buf = match read_bounded_reader(stdout, max_bytes) {
+            Ok(Ok(buf)) => buf,
+            Ok(Err(_)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(VideoDecodeError::ContainerError {
+                    detail: format!(
+                        "ffmpeg decoded output exceeded bounded buffer size ({max_bytes} bytes)"
+                    ),
+                });
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(VideoDecodeError::Io {
+                    context: "failed to read ffmpeg decoded video stdout",
+                    detail: err.to_string(),
+                });
+            }
+        };
+
+        let status = child.wait().map_err(|err| VideoDecodeError::Io {
+            context: "failed to wait for ffmpeg process",
+            detail: err.to_string(),
+        })?;
+
+        if !status.success() {
+            return Err(VideoDecodeError::ProcessFailed {
+                tool: "ffmpeg",
+                status: status.to_string(),
+                stderr: String::new(),
+            });
+        }
+
+        let frames_rgba: Vec<Vec<u8>> = buf
+            .chunks_exact(frame_bytes)
+            .take(capped_frames)
+            .map(|chunk| chunk.to_vec())
+            .collect();
+
+        if frames_rgba.is_empty() {
+            return Err(VideoDecodeError::ContainerError {
+                detail: "ffmpeg produced no complete RGBA frames".to_string(),
+            });
+        }
+
+        let audio_pcm = if info.has_audio {
+            decode_audio_track_via_ffmpeg(&self.ffmpeg_bin, path)
+        } else {
+            Vec::new()
+        };
+
+        Ok(DecodedVideo {
+            width: info.width,
+            height: info.height,
+            fps: info.fps as f32,
+            frames_rgba,
+            audio_pcm,
+        })
+    }
+
+    fn open_streaming(&self, path: &Path) -> Result<StreamingVideoPlayer, VideoDecodeError> {
+        clear_missing_external_tool_hint();
+        if !path.is_file() {
+            return Err(VideoDecodeError::FileNotFound {
+                path: path.to_path_buf(),
+            });
+        }
+
+        let info = self.probe(path)?;
+        let frame_bytes = (info.width as usize)
+            .checked_mul(info.height as usize)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| VideoDecodeError::ContainerError {
+                detail: "streaming video frame byte size overflow".to_string(),
+            })?;
+
+        let mut child = Command::new(&self.ffmpeg_bin)
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args(["-an", "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| map_tool_spawn_error("ffmpeg", path, err))?;
+
+        let stdout = child.stdout.take().ok_or_else(|| {
+            let _ = child.kill();
+            let _ = child.wait();
+            VideoDecodeError::Io {
+                context: "failed to capture ffmpeg stdout pipe",
+                detail: "stdout pipe unavailable".to_string(),
+            }
+        })?;
+
+        let audio_stream = info.has_audio.then(|| {
+            StreamingAudioTrack::spawn_with_bin(self.ffmpeg_bin.clone(), path.to_path_buf(), 0)
+        });
+
+        Ok(StreamingVideoPlayer {
+            width: info.width,
+            height: info.height,
+            fps: info.fps as f32,
+            frame_bytes,
+            backend_name: self.name(),
+            reader: StreamingFrameReader::RawRgbaPipe {
+                child: Some(child),
+                stdout: Some(Box::new(stdout)),
+            },
+            audio_pcm: Vec::new(),
+            audio_stream,
+            eof: false,
+        })
+    }
 }
 
 /// Background streaming FMV audio reader backed by a spawned `ffmpeg` `f32le`
@@ -904,6 +2370,7 @@ fn decode_via_ffmpeg(path: &Path, max_frames: usize) -> Result<DecodedVideo, Str
 /// Dropping or stopping cleanly kills and reaps the `ffmpeg` child process and
 /// joins the background reader thread with zero zombie processes.
 struct StreamingAudioTrack {
+    ffmpeg_bin: String,
     path: PathBuf,
     rx: Option<mpsc::Receiver<Vec<f32>>>,
     stop_flag: Arc<AtomicBool>,
@@ -913,10 +2380,15 @@ struct StreamingAudioTrack {
 
 impl StreamingAudioTrack {
     fn spawn(path: PathBuf, start_ms: u64) -> Self {
+        Self::spawn_with_bin("ffmpeg".to_string(), path, start_ms)
+    }
+
+    fn spawn_with_bin(ffmpeg_bin: String, path: PathBuf, start_ms: u64) -> Self {
         let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(VIDEO_AUDIO_STREAM_CHANNEL_CHUNKS);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
 
+        let worker_bin = ffmpeg_bin.clone();
         let worker_path = path.clone();
         let worker_stop = Arc::clone(&stop_flag);
         let worker_child = Arc::clone(&child_slot);
@@ -927,7 +2399,7 @@ impl StreamingAudioTrack {
                 if worker_stop.load(Ordering::Acquire) {
                     return;
                 }
-                let mut cmd = Command::new("ffmpeg");
+                let mut cmd = Command::new(&worker_bin);
                 cmd.args(["-v", "error"]);
                 if start_ms > 0 {
                     let ss = format!("{:.3}", start_ms as f64 / 1000.0);
@@ -1058,6 +2530,7 @@ impl StreamingAudioTrack {
             .ok();
 
         Self {
+            ffmpeg_bin,
             path,
             rx: Some(rx),
             stop_flag,
@@ -1094,69 +2567,60 @@ impl Drop for StreamingAudioTrack {
     }
 }
 
-/// On-demand streaming RGBA8 video decoder backed by a spawned `ffmpeg` stdout pipe.
+enum StreamingFrameReader {
+    NativeAvi(NativeAviStream),
+    RawRgbaPipe {
+        child: Option<Child>,
+        stdout: Option<Box<dyn Read + Send>>,
+    },
+}
+
+/// On-demand streaming RGBA8 video decoder backed either by pure-Rust [`NativeAviStream`] (for
+/// uncompressed RIFF/AVI files with zero `ffmpeg` dependency) or by a spawned `ffmpeg` stdout
+/// pipe (for `.bik`, compressed `.avi`, `.mp4`, etc.).
 ///
 /// Unlike [`DecodedVideo`], which buffers frames in RAM up to [`MAX_DECODED_FRAMES`], this
-/// streams video frames incrementally and streams audio chunks on a bounded background thread so
-/// multi-minute retail FMVs (`.bik`, Indeo `.avi`, `.mp4`) open instantly and play end-to-end
-/// with bounded RAM. Dropping the player kills and waits on child processes cleanly so skipping
-/// or closing never leaves zombie processes.
+/// streams video frames incrementally so multi-minute FMVs open quickly and play end-to-end with
+/// bounded RAM. Dropping the player kills and waits on child processes cleanly so skipping or
+/// closing never leaves zombie processes.
 pub struct StreamingVideoPlayer {
     width: u32,
     height: u32,
     fps: f32,
     frame_bytes: usize,
-    child: Option<Child>,
-    stdout: Option<Box<dyn Read + Send>>,
+    backend_name: &'static str,
+    reader: StreamingFrameReader,
     audio_pcm: Vec<f32>,
     audio_stream: Option<StreamingAudioTrack>,
     eof: bool,
 }
 
 impl StreamingVideoPlayer {
-    /// Opens a video file for on-demand RGBA8 streaming via `ffprobe` + `ffmpeg`, spawning a
-    /// non-blocking background audio stream reader over a bounded channel instead of pre-decoding
-    /// the entire audio track into RAM.
-    pub fn open(path: &Path) -> Result<Self, String> {
+    /// Typed variant of [`Self::open`] returning structured [`VideoDecodeError`] diagnostics.
+    ///
+    /// Tries pure-Rust [`NativeAviBackend`] first so uncompressed `.avi` files (with optional
+    /// PCM `01wb` audio) stream directly without requiring `ffprobe`/`ffmpeg`, falling back to
+    /// [`FfmpegCliBackend`] for `.bik`, compressed `.avi`, `.mp4`, etc.
+    pub fn open_typed(path: &Path) -> Result<Self, VideoDecodeError> {
+        clear_missing_external_tool_hint();
         if !path.is_file() {
-            return Err(format!("video file does not exist: {}", path.display()));
+            return Err(VideoDecodeError::FileNotFound {
+                path: path.to_path_buf(),
+            });
         }
 
-        let (width, height, fps) = probe_video_via_ffprobe(path)?;
-        let frame_bytes = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|v| v.checked_mul(4))
-            .ok_or_else(|| "streaming video frame byte size overflow".to_string())?;
+        match NativeAviBackend.open_streaming(path) {
+            Ok(player) => Ok(player),
+            Err(avi_err) => FfmpegCliBackend::new()
+                .open_streaming(path)
+                .map_err(|ffmpeg_err| combine_backend_errors(avi_err, ffmpeg_err)),
+        }
+    }
 
-        let mut child = Command::new("ffmpeg")
-            .args(["-v", "error", "-i"])
-            .arg(path)
-            .args(["-an", "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|err| format!("failed to spawn ffmpeg streaming decoder: {err}"))?;
-
-        let stdout = child.stdout.take().ok_or_else(|| {
-            let _ = child.kill();
-            let _ = child.wait();
-            "failed to capture ffmpeg stdout pipe".to_string()
-        })?;
-
-        let audio_stream = Some(StreamingAudioTrack::spawn(path.to_path_buf(), 0));
-
-        Ok(Self {
-            width,
-            height,
-            fps,
-            frame_bytes,
-            child: Some(child),
-            stdout: Some(Box::new(stdout)),
-            audio_pcm: Vec::new(),
-            audio_stream,
-            eof: false,
-        })
+    /// Opens a video file for on-demand RGBA8 streaming via [`NativeAviBackend`] (pure Rust) or
+    /// [`FfmpegCliBackend`] (`ffprobe` + `ffmpeg`).
+    pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_typed(path).map_err(String::from)
     }
 
     #[cfg(test)]
@@ -1172,12 +2636,21 @@ impl StreamingVideoPlayer {
             height,
             fps,
             frame_bytes,
-            child: None,
-            stdout: Some(reader),
+            backend_name: "test-reader",
+            reader: StreamingFrameReader::RawRgbaPipe {
+                child: None,
+                stdout: Some(reader),
+            },
             audio_pcm: Vec::new(),
             audio_stream: None,
             eof: false,
         }
+    }
+
+    /// Identifier of the active streaming backend (e.g. `"native-avi"` or `"ffmpeg-cli"`).
+    #[must_use]
+    pub const fn backend_name(&self) -> &'static str {
+        self.backend_name
     }
 
     /// Video frame width in pixels.
@@ -1198,11 +2671,16 @@ impl StreamingVideoPlayer {
         self.fps
     }
 
-    /// Pre-buffered 44.1 kHz stereo `f32` audio track (always empty for streaming playback, which
-    /// decodes FMV audio incrementally on a background thread).
+    /// Pre-buffered 44.1 kHz stereo `f32` audio track (populated for pure-Rust AVI streams with
+    /// PCM audio; empty for `ffmpeg`-backed streaming playback, which decodes FMV audio
+    /// incrementally on a background thread).
     #[must_use]
     pub fn audio_pcm(&self) -> &[f32] {
         &self.audio_pcm
+    }
+
+    fn take_audio_pcm(&mut self) -> Vec<f32> {
+        std::mem::take(&mut self.audio_pcm)
     }
 
     fn take_audio_stream(&mut self) -> Option<StreamingAudioTrack> {
@@ -1220,42 +2698,72 @@ impl StreamingVideoPlayer {
         if self.eof {
             return Some(false);
         }
-        let Some(stdout) = self.stdout.as_mut() else {
-            self.eof = true;
-            return Some(false);
-        };
 
-        buf.resize(self.frame_bytes, 0);
-        let mut total_read = 0_usize;
-        while total_read < self.frame_bytes {
-            match stdout.read(&mut buf[total_read..]) {
-                Ok(0) => {
+        let mut had_read_error = false;
+        let outcome = match &mut self.reader {
+            StreamingFrameReader::NativeAvi(stream) => match stream.next_frame_into(buf) {
+                Ok(true) => Some(true),
+                Ok(false) => {
                     self.eof = true;
-                    self.stdout.take();
-                    if let Some(mut child) = self.child.take() {
-                        let _ = child.wait();
-                    }
                     buf.clear();
-                    return Some(false);
+                    Some(false)
                 }
-                Ok(n) => {
-                    total_read += n;
-                }
-                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                 Err(_) => {
                     self.eof = true;
-                    self.stop_child();
                     buf.clear();
-                    return None;
+                    None
                 }
-            }
-        }
+            },
+            StreamingFrameReader::RawRgbaPipe { child, stdout } => {
+                if stdout.is_none() {
+                    self.eof = true;
+                    return Some(false);
+                }
 
-        Some(true)
+                buf.resize(self.frame_bytes, 0);
+                let mut total_read = 0_usize;
+                let mut result = Some(true);
+                while total_read < self.frame_bytes {
+                    let read_res = stdout
+                        .as_mut()
+                        .expect("stdout presence verified above")
+                        .read(&mut buf[total_read..]);
+                    match read_res {
+                        Ok(0) => {
+                            self.eof = true;
+                            stdout.take();
+                            if let Some(mut c) = child.take() {
+                                let _ = c.wait();
+                            }
+                            buf.clear();
+                            result = Some(false);
+                            break;
+                        }
+                        Ok(n) => {
+                            total_read += n;
+                        }
+                        Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            self.eof = true;
+                            had_read_error = true;
+                            buf.clear();
+                            result = None;
+                            break;
+                        }
+                    }
+                }
+                result
+            }
+        };
+
+        if had_read_error {
+            self.stop_child();
+        }
+        outcome
     }
 
-    /// Reads the next tightly packed RGBA8 frame (`width * height * 4` bytes) from the `ffmpeg`
-    /// pipe, returning `Ok(None)` cleanly at end-of-stream.
+    /// Reads the next tightly packed RGBA8 frame (`width * height * 4` bytes) from the active
+    /// video stream, returning `Ok(None)` cleanly at end-of-stream.
     pub fn next_frame(&mut self) -> Result<Option<Vec<u8>>, String> {
         let mut buf = Vec::with_capacity(self.frame_bytes);
         match self.next_frame_into(&mut buf) {
@@ -1266,10 +2774,12 @@ impl StreamingVideoPlayer {
     }
 
     fn stop_child(&mut self) {
-        self.stdout.take();
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let StreamingFrameReader::RawRgbaPipe { child, stdout } = &mut self.reader {
+            stdout.take();
+            if let Some(mut c) = child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
         }
         if let Some(mut stream) = self.audio_stream.take() {
             stream.stop();
@@ -1289,6 +2799,7 @@ enum VideoAudioSource {
         cursor: usize,
     },
     Streaming {
+        ffmpeg_bin: String,
         path: PathBuf,
         stream: Option<StreamingAudioTrack>,
         remainder: Vec<f32>,
@@ -1308,6 +2819,13 @@ pub struct VideoAudioPlayer {
     output: Option<DeviceAudioOutput>,
 }
 
+fn open_video_audio_device() -> Option<DeviceAudioOutput> {
+    if cfg!(test) {
+        return None;
+    }
+    DeviceAudioOutput::open_default(VIDEO_AUDIO_SAMPLE_RATE).ok()
+}
+
 impl VideoAudioPlayer {
     /// Starts playing an in-memory `audio_pcm` track on the default native audio device if
     /// available.
@@ -1324,14 +2842,11 @@ impl VideoAudioPlayer {
             output: None,
         };
         if has_samples {
-            match DeviceAudioOutput::open_default(VIDEO_AUDIO_SAMPLE_RATE) {
-                Ok(output) => {
-                    player.output = Some(output);
-                    player.pump();
-                }
-                Err(_) => {
-                    player.device_unavailable = true;
-                }
+            if let Some(output) = open_video_audio_device() {
+                player.output = Some(output);
+                player.pump();
+            } else {
+                player.device_unavailable = true;
             }
         }
         player
@@ -1344,9 +2859,11 @@ impl VideoAudioPlayer {
     }
 
     fn start_streaming(stream: StreamingAudioTrack) -> Self {
+        let ffmpeg_bin = stream.ffmpeg_bin.clone();
         let path = stream.path.clone();
         let mut player = Self {
             source: VideoAudioSource::Streaming {
+                ffmpeg_bin,
                 path,
                 stream: Some(stream),
                 remainder: Vec::new(),
@@ -1461,19 +2978,16 @@ impl VideoAudioPlayer {
                         }
                     }
 
-                    match DeviceAudioOutput::open_default(VIDEO_AUDIO_SAMPLE_RATE) {
-                        Ok(output) => {
-                            self.output = Some(output);
+                    if let Some(output) = open_video_audio_device() {
+                        self.output = Some(output);
+                    } else {
+                        self.device_unavailable = true;
+                        if let Some(mut stream) = stream_opt.take() {
+                            stream.stop();
                         }
-                        Err(_) => {
-                            self.device_unavailable = true;
-                            if let Some(mut stream) = stream_opt.take() {
-                                stream.stop();
-                            }
-                            remainder.clear();
-                            *remainder_cursor = 0;
-                            return;
-                        }
+                        remainder.clear();
+                        *remainder_cursor = 0;
+                        return;
                     }
                 }
 
@@ -1599,14 +3113,18 @@ impl VideoAudioPlayer {
         match &mut self.source {
             VideoAudioSource::Buffered { pcm, cursor } => {
                 if *cursor + 2 <= pcm.len() {
-                    if let Ok(output) = DeviceAudioOutput::open_default(VIDEO_AUDIO_SAMPLE_RATE) {
+                    if let Some(output) = open_video_audio_device() {
                         self.output = Some(output);
                         self.pump();
                     }
                 }
             }
             VideoAudioSource::Streaming {
-                path, stream, eof, ..
+                ffmpeg_bin,
+                path,
+                stream,
+                eof,
+                ..
             } => {
                 let start_ms = if elapsed_ms.is_finite() && elapsed_ms > 0.0 {
                     elapsed_ms.round() as u64
@@ -1614,7 +3132,11 @@ impl VideoAudioPlayer {
                     0
                 };
                 *eof = false;
-                *stream = Some(StreamingAudioTrack::spawn(path.clone(), start_ms));
+                *stream = Some(StreamingAudioTrack::spawn_with_bin(
+                    ffmpeg_bin.clone(),
+                    path.clone(),
+                    start_ms,
+                ));
                 self.pump();
             }
         }
@@ -1657,7 +3179,7 @@ fn sync_video_elapsed_ms(prev_elapsed_ms: f64, dt_ms: u32, audio_clock_ms: Optio
 
 enum InteractiveVideoSource {
     Streaming {
-        player: StreamingVideoPlayer,
+        player: Box<StreamingVideoPlayer>,
         has_frame: bool,
     },
     Buffered(DecodedVideo),
@@ -1685,34 +3207,56 @@ pub struct InteractiveVideoPlayback {
 }
 
 impl InteractiveVideoPlayback {
-    /// Opens `path` using [`StreamingVideoPlayer`] when available, falling back to
-    /// [`decode_video_file`] for pure-Rust uncompressed RIFF/AVI playback.
+    /// Typed variant of [`Self::open`] returning structured [`VideoDecodeError`] diagnostics.
     ///
-    /// Audio playback is deferred until the first [`InteractiveVideoPlayback::advance`] tick so
-    /// CPAL output does not start before window/GPU initialization finishes.
-    pub fn open(path: &Path) -> Result<Self, String> {
-        if let Ok(mut player) = StreamingVideoPlayer::open(path) {
-            let mut frame_scratch = Vec::with_capacity(player.frame_bytes);
-            if player.next_frame_into(&mut frame_scratch) == Some(true) {
-                let pending_audio = player.take_audio_stream().map(PendingVideoAudio::Streaming);
-                return Ok(Self {
-                    source: InteractiveVideoSource::Streaming {
-                        player,
-                        has_frame: true,
-                    },
-                    frame_scratch,
-                    pending_audio,
-                    audio: None,
-                    current_frame_index: 0,
-                    elapsed_ms: 0.0,
-                    paused: false,
-                    finished: false,
-                    skipped: false,
-                });
-            }
+    /// Opens `path` using [`StreamingVideoPlayer`] (pure-Rust [`NativeAviBackend`] first, then
+    /// [`FfmpegCliBackend`]), falling back to buffered [`decode_video_file_typed`] only when
+    /// needed. Audio playback is deferred until the first [`InteractiveVideoPlayback::advance`]
+    /// tick so CPAL output does not start before window/GPU initialization finishes.
+    pub fn open_typed(path: &Path) -> Result<Self, VideoDecodeError> {
+        clear_missing_external_tool_hint();
+        if !path.is_file() {
+            return Err(VideoDecodeError::FileNotFound {
+                path: path.to_path_buf(),
+            });
         }
 
-        let mut decoded = decode_video_file(path, MAX_DECODED_FRAMES)?;
+        match StreamingVideoPlayer::open_typed(path) {
+            Ok(mut player) => {
+                let mut frame_scratch = Vec::with_capacity(player.frame_bytes);
+                if player.next_frame_into(&mut frame_scratch) == Some(true) {
+                    let pending_audio = if let Some(stream) = player.take_audio_stream() {
+                        Some(PendingVideoAudio::Streaming(stream))
+                    } else {
+                        let pcm = player.take_audio_pcm();
+                        (!pcm.is_empty()).then_some(PendingVideoAudio::Buffered(pcm))
+                    };
+                    return Ok(Self {
+                        source: InteractiveVideoSource::Streaming {
+                            player: Box::new(player),
+                            has_frame: true,
+                        },
+                        frame_scratch,
+                        pending_audio,
+                        audio: None,
+                        current_frame_index: 0,
+                        elapsed_ms: 0.0,
+                        paused: false,
+                        finished: false,
+                        skipped: false,
+                    });
+                }
+            }
+            Err(
+                err @ (VideoDecodeError::FileNotFound { .. }
+                | VideoDecodeError::ExternalToolMissing { .. }),
+            ) => {
+                return Err(err);
+            }
+            Err(_) => {}
+        }
+
+        let mut decoded = decode_video_file_typed(path, MAX_DECODED_FRAMES)?;
         let finished = decoded.frames_rgba.is_empty();
         let audio_pcm = std::mem::take(&mut decoded.audio_pcm);
         let pending_audio =
@@ -1728,6 +3272,15 @@ impl InteractiveVideoPlayback {
             finished,
             skipped: false,
         })
+    }
+
+    /// Opens `path` using [`StreamingVideoPlayer`] when available, falling back to
+    /// [`decode_video_file`] for buffered playback.
+    ///
+    /// Audio playback is deferred until the first [`InteractiveVideoPlayback::advance`] tick so
+    /// CPAL output does not start before window/GPU initialization finishes.
+    pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_typed(path).map_err(String::from)
     }
 
     /// Returns `true` when backed by [`StreamingVideoPlayer`].
@@ -2649,7 +4202,7 @@ mod tests {
 
         let mut playback = InteractiveVideoPlayback {
             source: InteractiveVideoSource::Streaming {
-                player,
+                player: Box::new(player),
                 has_frame: true,
             },
             frame_scratch,
@@ -2714,5 +4267,723 @@ mod tests {
         assert_eq!(frames_to_elapsed_ms(0), 0);
         assert_eq!(frames_to_elapsed_ms(44_100), 1_000);
         assert_eq!(frames_to_elapsed_ms(22_050), 500);
+    }
+
+    /// Builds a valid uncompressed 24-bit BI_RGB RIFF/AVI file with an interleaved `auds`
+    /// (`WAVEFORMATEX` PCM) `01wb` audio track.
+    fn build_uncompressed_avi_24_with_pcm_audio(
+        width: u32,
+        height: u32,
+        fps: u32,
+        frame_rgb: &[[u8; 3]],
+        channels: u16,
+        sample_rate: u32,
+        bits_per_sample: u16,
+        audio_chunks: &[&[u8]],
+        wrap_in_rec_list: bool,
+    ) -> Vec<u8> {
+        let row_bytes = (width as usize) * 3;
+        let stride = row_bytes.div_ceil(4) * 4;
+        let frame_size = stride * (height as usize);
+        let microsec_per_frame = 1_000_000 / fps.max(1);
+        let block_align = channels * (bits_per_sample / 8);
+        let avg_bytes_per_sec = sample_rate * u32::from(block_align);
+
+        // avih (56 bytes) with 2 streams (vids + auds)
+        let mut avih = vec![0_u8; 56];
+        avih[0..4].copy_from_slice(&microsec_per_frame.to_le_bytes());
+        avih[16..20].copy_from_slice(&(frame_rgb.len() as u32).to_le_bytes());
+        avih[24..28].copy_from_slice(&2_u32.to_le_bytes()); // dwStreams
+        avih[28..32].copy_from_slice(&(frame_size as u32).to_le_bytes());
+        avih[32..36].copy_from_slice(&width.to_le_bytes());
+        avih[36..40].copy_from_slice(&height.to_le_bytes());
+
+        // Stream 0: vids strh + BITMAPINFOHEADER strf
+        let mut vids_strh = vec![0_u8; 56];
+        vids_strh[0..4].copy_from_slice(b"vids");
+        vids_strh[4..8].copy_from_slice(b"DIB ");
+        vids_strh[20..24].copy_from_slice(&1_u32.to_le_bytes());
+        vids_strh[24..28].copy_from_slice(&fps.max(1).to_le_bytes());
+        vids_strh[32..36].copy_from_slice(&(frame_rgb.len() as u32).to_le_bytes());
+
+        let mut vids_strf = vec![0_u8; 40];
+        vids_strf[0..4].copy_from_slice(&40_u32.to_le_bytes());
+        vids_strf[4..8].copy_from_slice(&(width as i32).to_le_bytes());
+        vids_strf[8..12].copy_from_slice(&(height as i32).to_le_bytes());
+        vids_strf[12..14].copy_from_slice(&1_u16.to_le_bytes());
+        vids_strf[14..16].copy_from_slice(&24_u16.to_le_bytes());
+        vids_strf[16..20].copy_from_slice(&0_u32.to_le_bytes()); // BI_RGB
+        vids_strf[20..24].copy_from_slice(&(frame_size as u32).to_le_bytes());
+
+        let mut vids_strl = Vec::new();
+        write_chunk(&mut vids_strl, b"strh", &vids_strh);
+        write_chunk(&mut vids_strl, b"strf", &vids_strf);
+
+        // Stream 1: auds strh + WAVEFORMATEX strf (18 bytes)
+        let mut auds_strh = vec![0_u8; 56];
+        auds_strh[0..4].copy_from_slice(b"auds");
+        auds_strh[20..24].copy_from_slice(&u32::from(block_align).to_le_bytes());
+        auds_strh[24..28].copy_from_slice(&avg_bytes_per_sec.to_le_bytes());
+        auds_strh[44..48].copy_from_slice(&u32::from(block_align).to_le_bytes());
+
+        let mut auds_strf = vec![0_u8; 18];
+        auds_strf[0..2].copy_from_slice(&1_u16.to_le_bytes()); // WAVE_FORMAT_PCM
+        auds_strf[2..4].copy_from_slice(&channels.to_le_bytes());
+        auds_strf[4..8].copy_from_slice(&sample_rate.to_le_bytes());
+        auds_strf[8..12].copy_from_slice(&avg_bytes_per_sec.to_le_bytes());
+        auds_strf[12..14].copy_from_slice(&block_align.to_le_bytes());
+        auds_strf[14..16].copy_from_slice(&bits_per_sample.to_le_bytes());
+
+        let mut auds_strl = Vec::new();
+        write_chunk(&mut auds_strl, b"strh", &auds_strh);
+        write_chunk(&mut auds_strl, b"strf", &auds_strf);
+
+        let mut hdrl_body = Vec::new();
+        write_chunk(&mut hdrl_body, b"avih", &avih);
+        write_list(&mut hdrl_body, b"strl", &vids_strl);
+        write_list(&mut hdrl_body, b"strl", &auds_strl);
+
+        let mut movi_body = Vec::new();
+        let total_slots = frame_rgb.len().max(audio_chunks.len());
+        for idx in 0..total_slots {
+            let mut target = Vec::new();
+            let dst = if wrap_in_rec_list {
+                &mut target
+            } else {
+                &mut movi_body
+            };
+            if let Some(&[r, g, b]) = frame_rgb.get(idx) {
+                let mut dib = vec![0_u8; frame_size];
+                for y in 0..(height as usize) {
+                    let row = &mut dib[y * stride..y * stride + row_bytes];
+                    for x in 0..(width as usize) {
+                        row[x * 3] = b;
+                        row[x * 3 + 1] = g;
+                        row[x * 3 + 2] = r;
+                    }
+                }
+                write_chunk(dst, b"00db", &dib);
+            }
+            if let Some(&audio) = audio_chunks.get(idx) {
+                write_chunk(dst, b"01wb", audio);
+            }
+            if wrap_in_rec_list {
+                write_list(&mut movi_body, b"rec ", &target);
+            }
+        }
+
+        let mut avi_body = Vec::new();
+        avi_body.extend_from_slice(b"AVI ");
+        write_list(&mut avi_body, b"hdrl", &hdrl_body);
+        write_list(&mut avi_body, b"movi", &movi_body);
+
+        let mut riff = Vec::with_capacity(8 + avi_body.len());
+        riff.extend_from_slice(b"RIFF");
+        riff.extend_from_slice(&(avi_body.len() as u32).to_le_bytes());
+        riff.extend_from_slice(&avi_body);
+        riff
+    }
+
+    fn build_compressed_avi_fourcc(width: u32, height: u32, fps: u32, fourcc: [u8; 4]) -> Vec<u8> {
+        let mut bytes = build_uncompressed_avi_24(width, height, fps, &[[10, 20, 30]]);
+        // Patch strh fccHandler ("DIB ") and strf biCompression (0) to `fourcc`.
+        if let Some(pos) = bytes.windows(4).position(|w| w == b"DIB ") {
+            bytes[pos..pos + 4].copy_from_slice(&fourcc);
+        }
+        if let Some(strf_pos) = bytes.windows(4).position(|w| w == b"strf") {
+            let bi_comp_off = strf_pos + 8 + 16;
+            bytes[bi_comp_off..bi_comp_off + 4].copy_from_slice(&fourcc);
+        }
+        bytes
+    }
+
+    #[test]
+    fn native_avi_decodes_video_and_pcm_01wb_audio_16bit_stereo_and_8bit_mono() {
+        let root = unique_temp_dir("avi_audio");
+
+        // 1. 16-bit stereo PCM @ 22,050 Hz split across two 01wb chunks (L = +0.5, R = -0.5).
+        let mut chunk_a = Vec::new();
+        let mut chunk_b = Vec::new();
+        for _ in 0..100 {
+            chunk_a.extend_from_slice(&16_384_i16.to_le_bytes());
+            chunk_a.extend_from_slice(&(-16_384_i16).to_le_bytes());
+            chunk_b.extend_from_slice(&16_384_i16.to_le_bytes());
+            chunk_b.extend_from_slice(&(-16_384_i16).to_le_bytes());
+        }
+        let stereo_path = root.join("stereo_16bit.avi");
+        let stereo_avi = build_uncompressed_avi_24_with_pcm_audio(
+            16,
+            12,
+            10,
+            &[[210, 30, 40], [40, 200, 60]],
+            2,
+            22_050,
+            16,
+            &[&chunk_a, &chunk_b],
+            false,
+        );
+        fs::write(&stereo_path, &stereo_avi).expect("write stereo pcm avi");
+
+        let info = NativeAviBackend
+            .probe(&stereo_path)
+            .expect("probe native AVI");
+        assert_eq!(info.width, 16);
+        assert_eq!(info.height, 12);
+        assert!((info.fps - 10.0).abs() < 0.01);
+        assert_eq!(info.codec_fourcc, Some(*b"DIB "));
+        assert!(info.has_audio);
+
+        let decoded = NativeAviBackend
+            .decode_buffered(&stereo_path, 2)
+            .expect("decode native AVI with 16-bit stereo 01wb PCM");
+        assert_eq!(decoded.frames_rgba.len(), 2);
+        assert_eq!(&decoded.frames_rgba[0][0..4], &[210, 30, 40, 255]);
+        assert_eq!(&decoded.frames_rgba[1][0..4], &[40, 200, 60, 255]);
+        // 200 frames @ 22,050 Hz -> 400 stereo frames @ 44,100 Hz = 800 f32 samples.
+        assert_eq!(decoded.audio_pcm.len(), 800);
+        for &pair in decoded.audio_pcm.as_chunks::<2>().0 {
+            assert!((pair[0] - 0.5).abs() < 1e-4, "left={}", pair[0]);
+            assert!((pair[1] - (-0.5)).abs() < 1e-4, "right={}", pair[1]);
+        }
+
+        // Top-level decode_video_file_typed uses NativeAviBackend directly without ffmpeg.
+        let via_facade = decode_video_file_typed(&stereo_path, 2).expect("decode_video_file_typed");
+        assert_eq!(via_facade, decoded);
+
+        // 2. 8-bit mono PCM @ 22,050 Hz inside LIST rec chunks (192u8 => +0.5 duplicated L/R).
+        let mono_chunk = vec![192_u8; 50];
+        let mono_path = root.join("mono_8bit_rec.avi");
+        let mono_avi = build_uncompressed_avi_24_with_pcm_audio(
+            8,
+            8,
+            15,
+            &[[10, 20, 230]],
+            1,
+            22_050,
+            8,
+            &[&mono_chunk],
+            true,
+        );
+        fs::write(&mono_path, &mono_avi).expect("write mono 8-bit avi");
+
+        let mono_decoded = NativeAviBackend
+            .decode_buffered(&mono_path, 4)
+            .expect("decode 8-bit mono PCM AVI");
+        assert_eq!(mono_decoded.frames_rgba.len(), 1);
+        assert_eq!(&mono_decoded.frames_rgba[0][0..4], &[10, 20, 230, 255]);
+        // 50 mono frames @ 22,050 Hz -> 100 stereo frames @ 44,100 Hz = 200 f32 samples.
+        assert_eq!(mono_decoded.audio_pcm.len(), 200);
+        for &pair in mono_decoded.audio_pcm.as_chunks::<2>().0 {
+            assert!((pair[0] - 0.5).abs() < 1e-4);
+            assert!((pair[1] - 0.5).abs() < 1e-4);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_avi_backend_streams_frames_and_audio_without_ffmpeg() {
+        let root = unique_temp_dir("avi_native_stream");
+        let avi_path = root.join("stream_rec.avi");
+
+        let mut audio_a = Vec::new();
+        for _ in 0..64 {
+            audio_a.extend_from_slice(&8_192_i16.to_le_bytes()); // +0.25
+            audio_a.extend_from_slice(&(-8_192_i16).to_le_bytes()); // -0.25
+        }
+        let avi_bytes = build_uncompressed_avi_24_with_pcm_audio(
+            12,
+            8,
+            10,
+            &[[255, 0, 0], [0, 255, 0], [0, 0, 255]],
+            2,
+            44_100,
+            16,
+            &[&audio_a],
+            true,
+        );
+        fs::write(&avi_path, &avi_bytes).expect("write streaming avi");
+
+        // Exercise NativeAviBackend::open_streaming directly (zero ffmpeg).
+        let mut player = NativeAviBackend
+            .open_streaming(&avi_path)
+            .expect("open native AVI streaming player");
+        assert_eq!(player.backend_name(), "native-avi");
+        assert_eq!(player.width(), 12);
+        assert_eq!(player.height(), 8);
+        assert!((player.fps() - 10.0).abs() < 0.01);
+        assert_eq!(player.audio_pcm().len(), 128);
+        assert!((player.audio_pcm()[0] - 0.25).abs() < 1e-4);
+        assert!((player.audio_pcm()[1] - (-0.25)).abs() < 1e-4);
+
+        let frame_bytes = 12 * 8 * 4;
+        let mut scratch = Vec::with_capacity(frame_bytes);
+        let ptr = scratch.as_ptr();
+        let cap = scratch.capacity();
+
+        assert_eq!(player.next_frame_into(&mut scratch), Some(true));
+        assert_eq!(&scratch[0..4], &[255, 0, 0, 255]);
+        assert_eq!(scratch.as_ptr(), ptr);
+        assert_eq!(scratch.capacity(), cap);
+
+        assert_eq!(player.next_frame_into(&mut scratch), Some(true));
+        assert_eq!(&scratch[0..4], &[0, 255, 0, 255]);
+        assert_eq!(scratch.as_ptr(), ptr);
+
+        assert_eq!(player.next_frame_into(&mut scratch), Some(true));
+        assert_eq!(&scratch[0..4], &[0, 0, 255, 255]);
+        assert_eq!(scratch.as_ptr(), ptr);
+
+        assert_eq!(player.next_frame_into(&mut scratch), Some(false));
+        assert!(scratch.is_empty());
+
+        // Top-level StreamingVideoPlayer::open_typed and InteractiveVideoPlayback::open_typed
+        // also select the pure-Rust native-avi streaming backend directly.
+        let top_stream =
+            StreamingVideoPlayer::open_typed(&avi_path).expect("StreamingVideoPlayer::open_typed");
+        assert_eq!(top_stream.backend_name(), "native-avi");
+        assert_eq!(top_stream.audio_pcm().len(), 128);
+        drop(top_stream);
+
+        let mut interactive = InteractiveVideoPlayback::open_typed(&avi_path)
+            .expect("InteractiveVideoPlayback::open_typed");
+        assert!(interactive.is_streaming());
+        assert!(interactive.pending_audio.is_some());
+        assert_eq!(
+            &interactive.current_frame().unwrap()[0..4],
+            &[255, 0, 0, 255]
+        );
+        assert_eq!(&interactive.advance(110).unwrap()[0..4], &[0, 255, 0, 255]);
+        assert_eq!(&interactive.advance(100).unwrap()[0..4], &[0, 0, 255, 255]);
+        assert!(interactive.advance(100).is_none());
+        assert!(interactive.finished);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fourcc_formatting_and_unsupported_codec_errors() {
+        assert_eq!(format_fourcc(*b"IV50"), "IV50");
+        assert_eq!(format_fourcc(*b"BIKi"), "BIKi");
+        assert_eq!(format_fourcc(*b"MJPG"), "MJPG");
+        assert_eq!(format_fourcc([0, 0, 0, 0]), "BI_RGB");
+        assert_eq!(format_fourcc([1, 0, 0, 0]), "0x00000001");
+
+        let root = unique_temp_dir("fourcc_errors");
+
+        // Compressed Indeo 5 (IV50) AVI: probe succeeds with FourCC, decode/stream reject cleanly.
+        let iv50_path = root.join("indeo.avi");
+        let iv50_bytes = build_compressed_avi_fourcc(320, 240, 25, *b"IV50");
+        fs::write(&iv50_path, &iv50_bytes).expect("write iv50 avi");
+
+        let probed = NativeAviBackend.probe(&iv50_path).expect("probe IV50 AVI");
+        assert_eq!(probed.width, 320);
+        assert_eq!(probed.height, 240);
+        assert_eq!(probed.codec_fourcc, Some(*b"IV50"));
+
+        let err_buf = NativeAviBackend
+            .decode_buffered(&iv50_path, 4)
+            .expect_err("IV50 decode must return UnsupportedCodec");
+        assert_eq!(
+            err_buf,
+            VideoDecodeError::UnsupportedCodec {
+                codec: "IV50".to_string(),
+                path: iv50_path.clone(),
+            }
+        );
+        assert!(err_buf.to_string().contains("IV50"));
+
+        let err_stream = NativeAviBackend
+            .open_streaming(&iv50_path)
+            .err()
+            .expect("IV50 streaming must return UnsupportedCodec");
+        assert_eq!(err_stream, err_buf);
+
+        // Bink (.bik) file starting with BIKi returns UnsupportedCodec("BIKi").
+        let bik_path = root.join("logo1.bik");
+        fs::write(&bik_path, b"BIKi\x00\x00\x00\x00\x00\x00\x00\x00").expect("write bik");
+        let bik_err = NativeAviBackend
+            .decode_buffered(&bik_path, 4)
+            .expect_err("BIKi must return UnsupportedCodec");
+        assert_eq!(
+            bik_err,
+            VideoDecodeError::UnsupportedCodec {
+                codec: "BIKi".to_string(),
+                path: bik_path.clone(),
+            }
+        );
+        assert!(bik_err.to_string().contains("BIKi"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ffmpeg_cli_backend_reports_external_tool_missing_with_clear_hint() {
+        let root = unique_temp_dir("ffmpeg_missing");
+        let bik_path = root.join("logo1.bik");
+        fs::write(&bik_path, b"BIKi\x00\x00\x00\x00\x00\x00\x00\x00").expect("write bik");
+
+        clear_missing_external_tool_hint();
+        assert!(last_missing_external_tool_hint().is_none());
+
+        let backend = FfmpegCliBackend::with_tool_paths(
+            "lhr_nonexistent_ffprobe_tool_for_unit_test",
+            "lhr_nonexistent_ffmpeg_tool_for_unit_test",
+        );
+        assert_eq!(backend.name(), "ffmpeg-cli");
+
+        let probe_err = backend
+            .probe(&bik_path)
+            .expect_err("missing ffprobe should return ExternalToolMissing");
+        assert!(probe_err.is_external_tool_missing());
+        assert!(matches!(
+            probe_err,
+            VideoDecodeError::ExternalToolMissing {
+                tool: "ffprobe",
+                ref path,
+                ..
+            } if path == &bik_path
+        ));
+
+        let display = probe_err.to_string();
+        assert!(display.contains("ffprobe"), "missing tool name: {display}");
+        assert!(
+            display.contains("ffmpeg"),
+            "missing ffmpeg guidance: {display}"
+        );
+        assert!(display.contains(".bik"), "missing .bik mention: {display}");
+        assert!(display.contains(".avi"), "missing .avi mention: {display}");
+        assert_eq!(String::from(probe_err.clone()), display);
+        assert_eq!(
+            probe_err.missing_external_tool_hint().as_deref(),
+            Some(display.as_str())
+        );
+        assert_eq!(
+            last_missing_external_tool_hint().as_deref(),
+            Some(display.as_str())
+        );
+
+        // Verify decode_buffered and open_streaming also surface ExternalToolMissing cleanly.
+        let decode_err = backend
+            .decode_buffered(&bik_path, 4)
+            .expect_err("decode_buffered should return ExternalToolMissing");
+        assert!(decode_err.is_external_tool_missing());
+
+        let stream_err = backend
+            .open_streaming(&bik_path)
+            .err()
+            .expect("open_streaming should return ExternalToolMissing");
+        assert!(stream_err.is_external_tool_missing());
+
+        // Verify std::error::Error impl compiles cleanly and hint clears cleanly.
+        let as_std_err: &dyn std::error::Error = &probe_err;
+        assert_eq!(as_std_err.to_string(), display);
+        clear_missing_external_tool_hint();
+        assert!(last_missing_external_tool_hint().is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn build_avi_with_custom_movi(
+        width: u32,
+        height: u32,
+        fps: u32,
+        with_audio_stream: bool,
+        movi_body: &[u8],
+    ) -> Vec<u8> {
+        let row_bytes = (width as usize) * 3;
+        let stride = row_bytes.div_ceil(4) * 4;
+        let frame_size = stride * (height as usize);
+        let microsec_per_frame = 1_000_000 / fps.max(1);
+
+        let mut avih = vec![0_u8; 56];
+        avih[0..4].copy_from_slice(&microsec_per_frame.to_le_bytes());
+        avih[16..20].copy_from_slice(&1_u32.to_le_bytes());
+        avih[24..28]
+            .copy_from_slice(&(if with_audio_stream { 2_u32 } else { 1_u32 }).to_le_bytes());
+        avih[28..32].copy_from_slice(&(frame_size as u32).to_le_bytes());
+        avih[32..36].copy_from_slice(&width.to_le_bytes());
+        avih[36..40].copy_from_slice(&height.to_le_bytes());
+
+        let mut vids_strh = vec![0_u8; 56];
+        vids_strh[0..4].copy_from_slice(b"vids");
+        vids_strh[4..8].copy_from_slice(b"DIB ");
+        vids_strh[20..24].copy_from_slice(&1_u32.to_le_bytes());
+        vids_strh[24..28].copy_from_slice(&fps.max(1).to_le_bytes());
+        vids_strh[32..36].copy_from_slice(&1_u32.to_le_bytes());
+
+        let mut vids_strf = vec![0_u8; 40];
+        vids_strf[0..4].copy_from_slice(&40_u32.to_le_bytes());
+        vids_strf[4..8].copy_from_slice(&(width as i32).to_le_bytes());
+        vids_strf[8..12].copy_from_slice(&(height as i32).to_le_bytes());
+        vids_strf[12..14].copy_from_slice(&1_u16.to_le_bytes());
+        vids_strf[14..16].copy_from_slice(&24_u16.to_le_bytes());
+        vids_strf[16..20].copy_from_slice(&0_u32.to_le_bytes());
+        vids_strf[20..24].copy_from_slice(&(frame_size as u32).to_le_bytes());
+
+        let mut vids_strl = Vec::new();
+        write_chunk(&mut vids_strl, b"strh", &vids_strh);
+        write_chunk(&mut vids_strl, b"strf", &vids_strf);
+
+        let mut hdrl_body = Vec::new();
+        write_chunk(&mut hdrl_body, b"avih", &avih);
+        write_list(&mut hdrl_body, b"strl", &vids_strl);
+
+        if with_audio_stream {
+            let mut auds_strh = vec![0_u8; 56];
+            auds_strh[0..4].copy_from_slice(b"auds");
+            auds_strh[20..24].copy_from_slice(&1_u32.to_le_bytes());
+            auds_strh[24..28].copy_from_slice(&22_050_u32.to_le_bytes());
+            auds_strh[44..48].copy_from_slice(&1_u32.to_le_bytes());
+
+            let mut auds_strf = vec![0_u8; 18];
+            auds_strf[0..2].copy_from_slice(&1_u16.to_le_bytes());
+            auds_strf[2..4].copy_from_slice(&1_u16.to_le_bytes());
+            auds_strf[4..8].copy_from_slice(&22_050_u32.to_le_bytes());
+            auds_strf[8..12].copy_from_slice(&22_050_u32.to_le_bytes());
+            auds_strf[12..14].copy_from_slice(&1_u16.to_le_bytes());
+            auds_strf[14..16].copy_from_slice(&8_u16.to_le_bytes());
+
+            let mut auds_strl = Vec::new();
+            write_chunk(&mut auds_strl, b"strh", &auds_strh);
+            write_chunk(&mut auds_strl, b"strf", &auds_strf);
+            write_list(&mut hdrl_body, b"strl", &auds_strl);
+        }
+
+        let mut avi_body = Vec::new();
+        avi_body.extend_from_slice(b"AVI ");
+        write_list(&mut avi_body, b"hdrl", &hdrl_body);
+        write_list(&mut avi_body, b"movi", movi_body);
+
+        let mut riff = Vec::with_capacity(8 + avi_body.len());
+        riff.extend_from_slice(b"RIFF");
+        riff.extend_from_slice(&(avi_body.len() as u32).to_le_bytes());
+        riff.extend_from_slice(&avi_body);
+        riff
+    }
+
+    #[test]
+    fn native_avi_rejects_deeply_nested_rec_lists_without_stack_overflow() {
+        let root = unique_temp_dir("avi_rec_depth");
+        let width = 8_u32;
+        let height = 8_u32;
+        let dib = vec![0x40_u8; (width as usize) * 3 * (height as usize)];
+
+        let mut inner = Vec::new();
+        write_chunk(&mut inner, b"00db", &dib);
+        write_chunk(&mut inner, b"01wb", &[192_u8; 32]);
+
+        let wrap_nested = |payload: &[u8], depth: usize| -> Vec<u8> {
+            let mut cur = payload.to_vec();
+            for _ in 0..depth {
+                let mut wrapped = Vec::with_capacity(cur.len() + 12);
+                write_list(&mut wrapped, b"rec ", &cur);
+                cur = wrapped;
+            }
+            cur
+        };
+
+        // 64 levels of nested LIST 'rec ' must fail cleanly on depth cap without stack overflow.
+        let deep_movi = wrap_nested(&inner, 64);
+
+        // 1. With audio stream: both buffered decode (collect_movi_chunks) and streaming open
+        //    (collect_movi_audio_from_reader) reject the excessive nesting cleanly.
+        let deep_audio_path = root.join("deep_rec_audio.avi");
+        let deep_audio_avi = build_avi_with_custom_movi(width, height, 10, true, &deep_movi);
+        fs::write(&deep_audio_path, &deep_audio_avi).expect("write deep audio avi");
+
+        let buf_err = NativeAviBackend
+            .decode_buffered(&deep_audio_path, 4)
+            .expect_err("64-deep rec list must be rejected in buffered decode");
+        assert!(
+            matches!(buf_err, VideoDecodeError::ContainerError { ref detail } if detail.contains("nesting")),
+            "unexpected buffered error: {buf_err:?}"
+        );
+
+        let stream_audio_err = NativeAviStream::open(&deep_audio_path)
+            .err()
+            .expect("64-deep rec list must be rejected while scanning movi audio");
+        assert!(
+            matches!(stream_audio_err, VideoDecodeError::ContainerError { ref detail } if detail.contains("nesting")),
+            "unexpected streaming audio error: {stream_audio_err:?}"
+        );
+
+        // 2. Video-only stream: NativeAviStream::next_frame_into enforces the exact same cap.
+        let deep_video_path = root.join("deep_rec_video.avi");
+        let deep_video_avi = build_avi_with_custom_movi(width, height, 10, false, &deep_movi);
+        fs::write(&deep_video_path, &deep_video_avi).expect("write deep video avi");
+
+        let mut stream = NativeAviStream::open(&deep_video_path).expect("open video-only avi");
+        let mut scratch = Vec::new();
+        let next_err = stream
+            .next_frame_into(&mut scratch)
+            .expect_err("64-deep rec list must be rejected in next_frame_into");
+        assert!(
+            matches!(next_err, VideoDecodeError::ContainerError { ref detail } if detail.contains("nesting")),
+            "unexpected next_frame_into error: {next_err:?}"
+        );
+
+        // 3. Shallow valid nesting (depth 2 < MAX_AVI_REC_DEPTH) still decodes and streams cleanly.
+        let shallow_movi = wrap_nested(&inner, 2);
+        let shallow_path = root.join("shallow_rec.avi");
+        let shallow_avi = build_avi_with_custom_movi(width, height, 10, true, &shallow_movi);
+        fs::write(&shallow_path, &shallow_avi).expect("write shallow avi");
+
+        let decoded = NativeAviBackend
+            .decode_buffered(&shallow_path, 4)
+            .expect("shallow rec nesting decodes cleanly");
+        assert_eq!(decoded.frames_rgba.len(), 1);
+        assert!(!decoded.audio_pcm.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_avi_bounds_oversized_frame_chunk_and_pcm_audio_amplification() {
+        let root = unique_temp_dir("avi_bounds");
+        let width = 16_u32;
+        let height = 12_u32;
+        // 16x12 24-bit DIB requires exactly 48 * 12 = 576 bytes.
+        let required_bytes = avi_dib_required_bytes(width, height, 24).expect("required dib bytes");
+        assert_eq!(required_bytes, 576);
+
+        // 1. Oversized actual 00db payload (64 KiB >> 576 bytes) is rejected before resizing scratch.
+        let mut oversized_movi = Vec::new();
+        let huge_payload = vec![0x55_u8; 64 * 1024];
+        write_chunk(&mut oversized_movi, b"00db", &huge_payload);
+        let oversized_path = root.join("oversized_00db.avi");
+        let oversized_avi = build_avi_with_custom_movi(width, height, 10, false, &oversized_movi);
+        fs::write(&oversized_path, &oversized_avi).expect("write oversized 00db avi");
+
+        let mut stream = NativeAviStream::open(&oversized_path).expect("open oversized avi");
+        let mut rgba = Vec::new();
+        let err = stream
+            .next_frame_into(&mut rgba)
+            .expect_err("oversized 00db chunk must be rejected");
+        assert!(
+            matches!(err, VideoDecodeError::ContainerError { ref detail } if detail.contains("exceeds required DIB size")),
+            "unexpected oversized chunk error: {err:?}"
+        );
+        assert_eq!(
+            stream.raw_frame_scratch.capacity(),
+            0,
+            "raw_frame_scratch must not allocate before size bound check"
+        );
+
+        // 2. Forged 256 MiB 00db chunk header inside a tiny file is rejected with zero allocation.
+        let mut forged_movi = Vec::new();
+        forged_movi.extend_from_slice(b"00db");
+        forged_movi.extend_from_slice(&(256_u32 * 1024 * 1024).to_le_bytes());
+        forged_movi.extend_from_slice(&[0_u8; 64]);
+        let forged_path = root.join("forged_256m_00db.avi");
+        let forged_avi = build_avi_with_custom_movi(width, height, 10, false, &forged_movi);
+        fs::write(&forged_path, &forged_avi).expect("write forged 256m avi");
+
+        let mut forged_stream = NativeAviStream::open(&forged_path).expect("open forged avi");
+        let forged_err = forged_stream
+            .next_frame_into(&mut rgba)
+            .expect_err("forged 256 MiB 00db chunk must be rejected");
+        assert!(
+            matches!(forged_err, VideoDecodeError::ContainerError { ref detail } if detail.contains("exceeds required DIB size")),
+            "unexpected forged chunk error: {forged_err:?}"
+        );
+        assert_eq!(forged_stream.raw_frame_scratch.capacity(), 0);
+
+        // 3. Adversarial 8-bit mono @ 384 kHz audio cannot amplify raw bytes into a 1 GiB Vec<f32>.
+        let mono_384k = AviAudioFormat {
+            stream_index: 1,
+            format_tag: 1,
+            channels: 1,
+            sample_rate: 384_000,
+            block_align: 1,
+            bits_per_sample: 8,
+        };
+        let max_src = max_avi_pcm_src_frames(mono_384k);
+        let decoded_stereo_bytes = max_src * VIDEO_AUDIO_CHANNELS * std::mem::size_of::<f32>();
+        assert!(
+            decoded_stereo_bytes <= MAX_NATIVE_AVI_AUDIO_DECODE_BYTES,
+            "8-bit mono intermediate stereo buffer {decoded_stereo_bytes} exceeded cap {MAX_NATIVE_AVI_AUDIO_DECODE_BYTES}"
+        );
+        assert!(
+            max_raw_avi_audio_bytes(mono_384k) <= MAX_NATIVE_AVI_AUDIO_FRAMES,
+            "raw 8-bit mono cap should stay bounded to <= 8 MiB"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn take_last_missing_external_tool_hint_and_ffmpeg_cli_entry_clears_stale_tls() {
+        let root = unique_temp_dir("ffmpeg_tls_clear");
+        let bik_path = root.join("intro.bik");
+        fs::write(&bik_path, b"BIKi\x00\x00\x00\x00\x00\x00\x00\x00").expect("write bik");
+        let missing_file = root.join("nonexistent.bik");
+
+        clear_missing_external_tool_hint();
+        let backend = FfmpegCliBackend::with_tool_paths(
+            "lhr_nonexistent_ffprobe_tls_test",
+            "lhr_nonexistent_ffmpeg_tls_test",
+        );
+
+        // Missing tool sets TLS hint; take_last_missing_external_tool_hint() returns & clears it.
+        assert!(backend
+            .probe(&bik_path)
+            .expect_err("missing ffprobe")
+            .is_external_tool_missing());
+        let taken = take_last_missing_external_tool_hint()
+            .expect("take_last_missing_external_tool_hint should return recorded hint");
+        assert!(taken.contains("ffprobe"));
+        assert!(take_last_missing_external_tool_hint().is_none());
+        assert!(last_missing_external_tool_hint().is_none());
+
+        // Direct FfmpegCliBackend::{probe, decode_buffered, open_streaming} clear any stale hint at entry.
+        assert!(backend
+            .probe(&bik_path)
+            .expect_err("missing ffprobe")
+            .is_external_tool_missing());
+        assert!(last_missing_external_tool_hint().is_some());
+        assert!(matches!(
+            backend.probe(&missing_file),
+            Err(VideoDecodeError::FileNotFound { .. })
+        ));
+        assert!(last_missing_external_tool_hint().is_none());
+
+        assert!(backend
+            .probe(&bik_path)
+            .expect_err("missing ffprobe")
+            .is_external_tool_missing());
+        assert!(last_missing_external_tool_hint().is_some());
+        assert!(matches!(
+            backend.decode_buffered(&bik_path, 0),
+            Err(VideoDecodeError::InvalidArgument { .. })
+        ));
+        assert!(last_missing_external_tool_hint().is_none());
+
+        assert!(backend
+            .probe(&bik_path)
+            .expect_err("missing ffprobe")
+            .is_external_tool_missing());
+        assert!(last_missing_external_tool_hint().is_some());
+        assert!(matches!(
+            backend.open_streaming(&missing_file),
+            Err(VideoDecodeError::FileNotFound { .. })
+        ));
+        assert!(last_missing_external_tool_hint().is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_bounded_reader_enforces_byte_cap_without_oom() {
+        let exact = read_bounded_reader(std::io::Cursor::new(vec![0x5A_u8; 128]), 128)
+            .expect("read exact")
+            .expect("within cap");
+        assert_eq!(exact.len(), 128);
+        assert!(exact.iter().all(|&b| b == 0x5A));
+
+        let exceeded = read_bounded_reader(std::io::repeat(0xAA), 128)
+            .expect("bounded read of infinite stream should succeed")
+            .expect_err("infinite stream must trigger bounded-size error");
+        assert_eq!(exceeded, 129);
     }
 }

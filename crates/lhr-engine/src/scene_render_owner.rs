@@ -54,6 +54,9 @@ pub struct CanonicalSceneState {
     pub lighting: Vec<Option<lhr_render::MeshLighting>>,
     pub draw_normals: Vec<Option<Vec<[f32; 3]>>>,
     pub reflections: Vec<(f32, [f32; 3])>,
+    pub env_maps: Vec<Option<lhr_render::MeshEnvMap>>,
+    pub planar_reflectors: Vec<bool>,
+    pub no_fog_flags: Vec<bool>,
     cleanup_failure: Option<String>,
     // Keep startup data through automatic dropping of every source field too.
     startup_patches: Option<crate::program_patch::ProgramPatchLease>,
@@ -136,7 +139,15 @@ pub struct CanonicalSceneSnapshot {
     pub lighting: Vec<Option<lhr_render::MeshLighting>>,
     pub draw_normals: Vec<Option<Vec<[f32; 3]>>>,
     pub reflections: Vec<(f32, [f32; 3])>,
+    pub env_maps: Vec<Option<lhr_render::MeshEnvMap>>,
+    pub planar_reflectors: Vec<bool>,
+    pub no_fog_flags: Vec<bool>,
     pub detected_water_plane_y: Option<f32>,
+    pub detected_mirror_plane: Option<crate::car_inspection::DetectedMirrorPlane>,
+    pub projectors: Vec<(
+        lhr_render::SceneProjector,
+        Option<std::sync::Arc<lhr_render::Texture>>,
+    )>,
 }
 impl CanonicalSceneOwner {
     pub fn open(
@@ -193,6 +204,9 @@ impl CanonicalSceneOwner {
             lighting: Vec::new(),
             draw_normals: Vec::new(),
             reflections: Vec::new(),
+            env_maps: Vec::new(),
+            planar_reflectors: Vec::new(),
+            no_fog_flags: Vec::new(),
             cleanup_failure: None,
         };
         state
@@ -463,7 +477,52 @@ impl CanonicalSceneState {
         self.lighting = std::mem::take(&mut snapshot.lighting);
         self.draw_normals = snapshot.draw_normals.clone();
         self.reflections = snapshot.reflections.clone();
+        self.env_maps = snapshot.env_maps.clone();
+        self.planar_reflectors = snapshot.planar_reflectors.clone();
+        self.no_fog_flags = snapshot.no_fog_flags.clone();
         Ok(snapshot)
+    }
+    pub fn snapshot_resident_with_draw_distance(
+        &mut self,
+        viewport: [u32; 2],
+        render_number: u32,
+        draw_distance_multiplier: f32,
+        is_resident: &mut impl FnMut(crate::car_inspection::StaticMeshKey) -> bool,
+    ) -> Result<crate::car_inspection::ResidentSceneSnapshot, String> {
+        crate::native_precision::Pc24PrecisionState::run_owner(
+            self,
+            |o| &mut o.precision,
+            |o| {
+                let scene = o.scene.ok_or("Canonical scene is closed")?;
+                o.resources
+                    .set_viewport(
+                        &o.arena,
+                        scene,
+                        [0, 0, viewport[0] as i32, viewport[1] as i32],
+                    )
+                    .map_err(|e| format!("Scene viewport: {e:?}"))?;
+                let camera = o
+                    .arena
+                    .scene_active_camera(scene)
+                    .map_err(|e| e.to_string())?
+                    .ok_or("Canonical Scene camera absent")?;
+                o.arena
+                    .camera_set_aspect_ratio(camera, viewport[0] as f32 / viewport[1] as f32)
+                    .map_err(|e| e.to_string())?;
+                snapshot_resident_scene_with_draw_distance(
+                    &mut o.arena,
+                    scene,
+                    o.resources
+                        .construction(scene)
+                        .and_then(|c| c.viewport_projection)
+                        .ok_or("Canonical Scene viewport absent")?,
+                    viewport,
+                    render_number,
+                    draw_distance_multiplier,
+                    is_resident,
+                )
+            },
+        )
     }
     pub fn upload_lighting(&self, renderer: &mut lhr_render::Renderer) -> Result<(), String> {
         for (i, lighting) in self.lighting.iter().enumerate() {
@@ -486,6 +545,15 @@ impl CanonicalSceneState {
             } else {
                 renderer.clear_mesh_reflection(i)?;
             }
+        }
+        for (i, env_map) in self.env_maps.iter().enumerate() {
+            renderer.set_mesh_env_map(i, env_map.as_ref())?;
+        }
+        for (i, &is_planar) in self.planar_reflectors.iter().enumerate() {
+            renderer.set_mesh_planar_reflector(i, is_planar);
+        }
+        for (i, &no_fog) in self.no_fog_flags.iter().enumerate() {
+            renderer.set_mesh_no_fog(i, no_fog);
         }
         Ok(())
     }
@@ -605,6 +673,9 @@ impl CanonicalSceneState {
                 o.lighting.clear();
                 o.draw_normals.clear();
                 o.reflections.clear();
+                o.env_maps.clear();
+                o.planar_reflectors.clear();
+                o.no_fog_flags.clear();
                 o.startup_patches = None;
                 o.closed = true;
                 Ok(())
@@ -755,12 +826,21 @@ pub fn snapshot_scene_with_draw_distance(
                 camera,
             )?;
         let detected_water_plane_y = world_snapshot.detected_water_plane_y;
+        let detected_mirror_plane = world_snapshot.detected_mirror_plane.or_else(|| {
+            backdrop_snapshot
+                .as_ref()
+                .and_then(|bg| bg.detected_mirror_plane)
+        });
+        let projectors = world_snapshot.projectors;
         let (
             scene_meshes,
             draw_frames,
             lighting,
             draw_normals,
             reflections,
+            env_maps,
+            planar_reflectors,
+            no_fog_flags,
             backdrop_draws,
             world_offset,
         ) = if let Some(mut bg) = backdrop_snapshot {
@@ -770,12 +850,19 @@ pub fn snapshot_scene_with_draw_distance(
             bg.lighting.append(&mut world_snapshot.lighting);
             bg.draw_normals.append(&mut world_snapshot.draw_normals);
             bg.reflections.append(&mut world_snapshot.reflections);
+            bg.env_maps.append(&mut world_snapshot.env_maps);
+            bg.planar_reflectors
+                .append(&mut world_snapshot.planar_reflectors);
+            bg.no_fog_flags.append(&mut world_snapshot.no_fog_flags);
             (
                 bg.scene,
                 bg.draw_frames,
                 bg.lighting,
                 bg.draw_normals,
                 bg.reflections,
+                bg.env_maps,
+                bg.planar_reflectors,
+                bg.no_fog_flags,
                 (0..bg_count).collect::<Vec<_>>(),
                 bg_count,
             )
@@ -786,6 +873,9 @@ pub fn snapshot_scene_with_draw_distance(
                 world_snapshot.lighting,
                 world_snapshot.draw_normals,
                 world_snapshot.reflections,
+                world_snapshot.env_maps,
+                world_snapshot.planar_reflectors,
+                world_snapshot.no_fog_flags,
                 Vec::new(),
                 0usize,
             )
@@ -819,7 +909,12 @@ pub fn snapshot_scene_with_draw_distance(
             lighting,
             draw_normals,
             reflections,
+            env_maps,
+            planar_reflectors,
+            no_fog_flags,
             detected_water_plane_y,
+            detected_mirror_plane,
+            projectors,
         })
     })();
     if let Some((camera, near, far)) = scaled_camera_range {
@@ -831,6 +926,260 @@ pub fn snapshot_scene_with_draw_distance(
         }
     }
     result
+}
+
+/// Resident-mesh counterpart of [`snapshot_scene_with_draw_distance`], reusing the
+/// exact same camera range scaling, canonical visibility traversal, mirror selection,
+/// and 3-pass partitioning (`backdrop`, `main`, `near`) while sharing `InspectionImages`
+/// and `bone_palette` across passes so resident cache hits perform zero CPU vertex work.
+pub fn snapshot_resident_scene_with_draw_distance(
+    arena: &mut ModelArena,
+    scene: SceneKey,
+    viewport: SceneViewport,
+    target: [u32; 2],
+    render_number: u32,
+    draw_distance_multiplier: f32,
+    is_resident: &mut impl FnMut(crate::car_inspection::StaticMeshKey) -> bool,
+) -> Result<crate::car_inspection::ResidentSceneSnapshot, String> {
+    let quality = if draw_distance_multiplier.is_finite() && draw_distance_multiplier > 0.0 {
+        draw_distance_multiplier.clamp(0.5, 2.0)
+    } else {
+        1.0
+    };
+    let scaled_camera_range = if (quality - 1.0).abs() > f32::EPSILON {
+        if let Some(camera) = arena
+            .scene_active_camera(scene)
+            .map_err(|e| e.to_string())?
+        {
+            let fields = arena.camera(camera).map_err(|e| e.to_string())?;
+            if let (Some(near), Some(far)) = (fields.scalar(0x144), fields.scalar(0x148)) {
+                let scaled_far = (far * quality).max(near + 0.02);
+                if near >= 0.001
+                    && far > near + 0.01
+                    && scaled_far.is_finite()
+                    && (scaled_far - far).abs() > f32::EPSILON
+                {
+                    arena
+                        .camera_set_range(camera, near, scaled_far)
+                        .map_err(|e| e.to_string())?;
+                    Some((camera, near, far))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let result = (|| -> Result<crate::car_inspection::ResidentSceneSnapshot, String> {
+        let visible = arena
+            .process_scene_visibility(
+                scene,
+                crate::scene_visibility::SceneVisibilityOptions {
+                    viewport: target,
+                    render_number,
+                    use_occlusion: true,
+                },
+            )
+            .map_err(|e| format!("Canonical visibility: {e:?}"))?;
+        let view = active_lod_view(arena, scene, quality)?;
+        let camera = arena
+            .scene_active_camera(scene)
+            .map_err(|e| e.to_string())?
+            .ok_or("Canonical Scene has no active camera")?;
+        let primary = arena.scene(scene).map_err(|e| e.to_string())?.sectors[0];
+        let draw_backdrop = arena
+            .sector(primary)
+            .map_err(|e| e.to_string())?
+            .sector_flags
+            & crate::scene_visibility::VISIBLE
+            != 0;
+        let backdrop = if draw_backdrop {
+            visible.backdrop.as_slice()
+        } else {
+            &[]
+        };
+        let backdrop_view = crate::inspection_lod::InspectionLodView {
+            camera_pc: [0.0; 3],
+            rs_lod_quality: view.rs_lod_quality,
+        };
+
+        let presentation = arena.presentation_lighting.get_mut();
+        presentation.prune();
+        let previous_images = std::mem::take(&mut presentation.color_images);
+        let mut current_images = crate::car_inspection::InspectionImages::default();
+        let mut atlas_textures = std::collections::BTreeMap::new();
+        let mut bone_palette = Vec::new();
+        let mut bytes = 0usize;
+
+        let main_set: std::collections::HashSet<u32> = visible.main.iter().map(|f| f.0).collect();
+        let near_set: std::collections::HashSet<u32> = visible.near.iter().map(|f| f.0).collect();
+        let mirror_frames: Vec<_> = arena
+            .scene_mirrors(scene)
+            .map_err(|e| e.to_string())?
+            .iter()
+            .copied()
+            .filter(|&f| {
+                !main_set.contains(&f.0)
+                    && !near_set.contains(&f.0)
+                    && arena.graph.frame_is_on(f).unwrap_or(false)
+                    && match arena.get_sector(f).ok().flatten() {
+                        Some(sector) => arena
+                            .sector(sector)
+                            .is_ok_and(|s| s.sector_flags & crate::scene_visibility::VISIBLE != 0),
+                        None => draw_backdrop,
+                    }
+            })
+            .collect();
+        let mirror_set: std::collections::HashSet<u32> =
+            mirror_frames.iter().map(|f| f.0).collect();
+        let world_frames: Vec<_> = visible
+            .main
+            .iter()
+            .chain(&visible.near)
+            .chain(&mirror_frames)
+            .copied()
+            .collect();
+
+        let (backdrop_capture, mut world_capture) = {
+            let mut shared = crate::car_inspection::ResidentSnapshotShared {
+                previous_images: &previous_images,
+                current_images: &mut current_images,
+                atlas_textures: &mut atlas_textures,
+                bone_palette: &mut bone_palette,
+                bytes: &mut bytes,
+            };
+            let bg = if backdrop.is_empty() {
+                None
+            } else {
+                Some(crate::car_inspection::snapshot_resident_frames_into(
+                    arena,
+                    backdrop,
+                    false,
+                    Some(backdrop_view),
+                    Some(camera),
+                    &mut *is_resident,
+                    &mut shared,
+                )?)
+            };
+            let world = crate::car_inspection::snapshot_resident_frames_into(
+                arena,
+                &world_frames,
+                false,
+                Some(view),
+                Some(camera),
+                &mut *is_resident,
+                &mut shared,
+            )?;
+            (bg, world)
+        };
+        arena.presentation_lighting.get_mut().color_images = current_images;
+
+        let detected_water_plane_y = world_capture.detected_water_plane_y;
+        let detected_mirror_plane = world_capture.detected_mirror_plane.or_else(|| {
+            backdrop_capture
+                .as_ref()
+                .and_then(|bg| bg.detected_mirror_plane)
+        });
+        let projectors = world_capture.projectors;
+        let world_bounds_gpu = world_capture
+            .world_bounds_gpu
+            .or_else(|| backdrop_capture.as_ref().and_then(|bg| bg.world_bounds_gpu));
+
+        let (draws, draw_frames, backdrop_draws, world_offset) =
+            if let Some(mut bg) = backdrop_capture {
+                let bg_count = bg.draw_frames.len();
+                bg.draws.append(&mut world_capture.draws);
+                bg.draw_frames.append(&mut world_capture.draw_frames);
+                (
+                    bg.draws,
+                    bg.draw_frames,
+                    (0..bg_count).collect::<Vec<_>>(),
+                    bg_count,
+                )
+            } else {
+                (
+                    world_capture.draws,
+                    world_capture.draw_frames,
+                    Vec::new(),
+                    0usize,
+                )
+            };
+
+        let mut main_draws = Vec::with_capacity(visible.main.len() + mirror_frames.len());
+        let mut mirror_draws = Vec::with_capacity(mirror_frames.len());
+        let mut near_draws = Vec::with_capacity(visible.near.len());
+        for (i, f) in draw_frames[world_offset..].iter().enumerate() {
+            let draw_index = world_offset + i;
+            if main_set.contains(&f.0) {
+                main_draws.push(draw_index);
+            }
+            if !mirror_set.is_empty() && mirror_set.contains(&f.0) {
+                mirror_draws.push(draw_index);
+            }
+            if near_set.contains(&f.0) {
+                near_draws.push(draw_index);
+            }
+        }
+        main_draws.extend(mirror_draws);
+        let pass_draws = ScenePassDraws {
+            backdrop: backdrop_draws,
+            main: main_draws,
+            near: near_draws,
+        };
+        let (_, frame) = camera_frame(arena, scene, viewport, pass_draws)?;
+        Ok(crate::car_inspection::ResidentSceneSnapshot {
+            viewport: frame.viewport,
+            initial_cull: frame.initial_cull,
+            draws,
+            bone_palette,
+            backdrop: frame.backdrop,
+            main: frame.main,
+            near: frame.near,
+            world_bounds_gpu,
+            detected_water_plane_y,
+            detected_mirror_plane,
+            projectors,
+            draw_frames,
+        })
+    })();
+    if let Some((camera, near, far)) = scaled_camera_range {
+        let restore = arena
+            .camera_set_range(camera, near, far)
+            .map_err(|e| e.to_string());
+        if result.is_ok() {
+            restore?;
+        }
+    }
+    result
+}
+
+impl crate::car_inspection::ResidentSceneSnapshot {
+    /// Capture a full 3-pass GPU-resident scene snapshot from a canonical Scene
+    /// with draw-distance scaling and shared cross-pass image/bone caches.
+    pub fn capture_scene_with_draw_distance(
+        arena: &mut ModelArena,
+        scene: SceneKey,
+        viewport: SceneViewport,
+        target: [u32; 2],
+        render_number: u32,
+        draw_distance_multiplier: f32,
+        is_resident: &mut impl FnMut(crate::car_inspection::StaticMeshKey) -> bool,
+    ) -> Result<Self, String> {
+        snapshot_resident_scene_with_draw_distance(
+            arena,
+            scene,
+            viewport,
+            target,
+            render_number,
+            draw_distance_multiplier,
+            is_resident,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -864,6 +1213,9 @@ mod cleanup_tests {
             lighting: Vec::new(),
             draw_normals: Vec::new(),
             reflections: Vec::new(),
+            env_maps: Vec::new(),
+            planar_reflectors: Vec::new(),
+            no_fog_flags: Vec::new(),
             cleanup_failure: None,
         };
         state

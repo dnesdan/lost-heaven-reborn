@@ -860,11 +860,267 @@ pub fn decode_ogg_bytes_to_stereo_pcm(
     }
 }
 
+struct PcmWavHeader<'a> {
+    channels: u16,
+    sample_rate: u32,
+    bits_per_sample: u16,
+    data: &'a [u8],
+}
+
+impl PcmWavHeader<'_> {
+    fn frames(&self) -> usize {
+        let align = usize::from(self.channels) * usize::from(self.bits_per_sample / 8);
+        self.data.len().checked_div(align).unwrap_or(0)
+    }
+}
+
+fn parse_pcm_wav_header(wav_bytes: &[u8]) -> Result<PcmWavHeader<'_>, String> {
+    let invalid = || "invalid or unsupported PCM WAV".to_string();
+    if wav_bytes.get(..4) != Some(b"RIFF") || wav_bytes.get(8..12) != Some(b"WAVE") {
+        return Err(invalid());
+    }
+    let riff_size =
+        u32::from_le_bytes([wav_bytes[4], wav_bytes[5], wav_bytes[6], wav_bytes[7]]) as usize;
+    let end = riff_size.checked_add(8).ok_or_else(invalid)?;
+    if end > wav_bytes.len() || end < 12 {
+        return Err(invalid());
+    }
+    let mut format = None;
+    let mut payload = None;
+    let mut offset = 12usize;
+    while offset < end {
+        let start = offset.checked_add(8).ok_or_else(invalid)?;
+        let header = wav_bytes.get(offset..start).ok_or_else(invalid)?;
+        let length = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+        let stop = start.checked_add(length).ok_or_else(invalid)?;
+        let chunk = wav_bytes
+            .get(start..stop)
+            .filter(|_| stop <= end)
+            .ok_or_else(invalid)?;
+        match &header[..4] {
+            b"fmt " if format.is_none() && length >= 16 => {
+                let u16_at = |i: usize| u16::from_le_bytes([chunk[i], chunk[i + 1]]);
+                let u32_at = |i: usize| {
+                    u32::from_le_bytes([chunk[i], chunk[i + 1], chunk[i + 2], chunk[i + 3]])
+                };
+                format = Some((
+                    u16_at(0),
+                    u16_at(2),
+                    u32_at(4),
+                    u32_at(8),
+                    u16_at(12),
+                    u16_at(14),
+                ));
+            }
+            b"data" if payload.is_none() => {
+                payload = Some(chunk);
+            }
+            _ => {}
+        }
+        offset = if stop == end {
+            end
+        } else {
+            stop.checked_add(length & 1).ok_or_else(invalid)?
+        };
+    }
+    if offset != end {
+        return Err(invalid());
+    }
+    let (encoding, channels, sample_rate, byte_rate, block_align, bits_per_sample) =
+        format.ok_or_else(invalid)?;
+    let data = payload.ok_or_else(invalid)?;
+    if encoding != 1
+        || !(channels == 1 || channels == 2)
+        || !(bits_per_sample == 8 || bits_per_sample == 16)
+        || !(1..=384_000).contains(&sample_rate)
+        || block_align != channels * (bits_per_sample / 8)
+        || byte_rate != sample_rate * u32::from(block_align)
+        || data.is_empty()
+        || !data.len().is_multiple_of(usize::from(block_align))
+    {
+        return Err(invalid());
+    }
+    Ok(PcmWavHeader {
+        channels,
+        sample_rate,
+        bits_per_sample,
+        data,
+    })
+}
+
+fn decode_pcm_wav_frames_as_stereo_f32(
+    data: &[u8],
+    start_frame: usize,
+    frame_count: usize,
+    channels: usize,
+    bits_per_sample: u16,
+) -> Vec<f32> {
+    let bytes_per_sample = usize::from(bits_per_sample / 8);
+    let align = channels.saturating_mul(bytes_per_sample);
+    if align == 0 || frame_count == 0 {
+        return Vec::new();
+    }
+    let byte_start = start_frame.saturating_mul(align);
+    let byte_end = byte_start
+        .saturating_add(frame_count.saturating_mul(align))
+        .min(data.len());
+    if byte_start >= byte_end {
+        return Vec::new();
+    }
+    let slice = &data[byte_start..byte_end];
+    let mut stereo = Vec::with_capacity(frame_count.saturating_mul(2));
+    match (bits_per_sample, channels) {
+        (16, 1) => {
+            for &sample in slice.as_chunks::<2>().0 {
+                let s = i16_sample_to_f32(i16::from_le_bytes(sample));
+                stereo.push(s);
+                stereo.push(s);
+            }
+        }
+        (16, 2) => {
+            for &frame in slice.as_chunks::<4>().0 {
+                stereo.push(i16_sample_to_f32(i16::from_le_bytes([frame[0], frame[1]])));
+                stereo.push(i16_sample_to_f32(i16::from_le_bytes([frame[2], frame[3]])));
+            }
+        }
+        (8, 1) => {
+            for &b in slice {
+                let s = ((f32::from(b) - 128.0) / 128.0).clamp(-1.0, 1.0);
+                stereo.push(s);
+                stereo.push(s);
+            }
+        }
+        (8, 2) => {
+            for &pair in slice.as_chunks::<2>().0 {
+                stereo.push(((f32::from(pair[0]) - 128.0) / 128.0).clamp(-1.0, 1.0));
+                stereo.push(((f32::from(pair[1]) - 128.0) / 128.0).clamp(-1.0, 1.0));
+            }
+        }
+        _ => {}
+    }
+    stereo
+}
+
+fn decode_wav_pcm_window_pure_rust(
+    wav_bytes: &[u8],
+    max_seconds: f32,
+    first_frame: u64,
+) -> Result<Vec<f32>, String> {
+    if wav_bytes.is_empty() {
+        return Err("cannot decode empty WAV audio buffer".to_string());
+    }
+    let header = parse_pcm_wav_header(wav_bytes)?;
+    let channels = usize::from(header.channels);
+    let sample_rate = header.sample_rate;
+    let bits_per_sample = header.bits_per_sample;
+    let data = header.data;
+    let src_frames = header.frames();
+    if src_frames == 0 || sample_rate == 0 {
+        return Err("WAV contains 0 PCM frames".to_string());
+    }
+
+    let clamped_seconds = clamp_music_seconds(max_seconds);
+    let max_out_frames = (clamped_seconds * MUSIC_SAMPLE_RATE as f32).ceil() as usize;
+    if max_out_frames == 0 {
+        return Ok(Vec::new());
+    }
+
+    if first_frame == 0 {
+        let take_src = if sample_rate == MUSIC_SAMPLE_RATE {
+            src_frames.min(max_out_frames)
+        } else {
+            let needed = ((max_out_frames as f64) * f64::from(sample_rate)
+                / f64::from(MUSIC_SAMPLE_RATE))
+            .ceil() as usize;
+            src_frames.min(needed.saturating_add(2))
+        };
+        let stereo_src =
+            decode_pcm_wav_frames_as_stereo_f32(data, 0, take_src, channels, bits_per_sample);
+        return Ok(resample_stereo_pcm(
+            &stereo_src,
+            sample_rate,
+            MUSIC_SAMPLE_RATE,
+            max_out_frames,
+        ));
+    }
+
+    let total_out_frames = if sample_rate == MUSIC_SAMPLE_RATE {
+        src_frames as u64
+    } else {
+        (((src_frames as f64) * f64::from(MUSIC_SAMPLE_RATE) / f64::from(sample_rate)).round()
+            as u64)
+            .max(1)
+    };
+    if first_frame >= total_out_frames {
+        return Ok(Vec::new());
+    }
+    let out_frames = usize::try_from((total_out_frames - first_frame).min(max_out_frames as u64))
+        .unwrap_or(max_out_frames);
+
+    if sample_rate == MUSIC_SAMPLE_RATE {
+        let start_src = usize::try_from(first_frame)
+            .unwrap_or(src_frames)
+            .min(src_frames);
+        let take_src = (src_frames - start_src).min(out_frames);
+        return Ok(decode_pcm_wav_frames_as_stereo_f32(
+            data,
+            start_src,
+            take_src,
+            channels,
+            bits_per_sample,
+        ));
+    }
+
+    let step = f64::from(sample_rate) / f64::from(MUSIC_SAMPLE_RATE);
+    let last_idx = src_frames - 1;
+    let min_src = (((first_frame as f64) * step).floor() as usize).min(last_idx);
+    let end_out = first_frame.saturating_add(out_frames as u64);
+    let max_src = (((end_out.saturating_sub(1) as f64) * step).floor() as usize + 1).min(last_idx);
+    let window_src = decode_pcm_wav_frames_as_stereo_f32(
+        data,
+        min_src,
+        max_src - min_src + 1,
+        channels,
+        bits_per_sample,
+    );
+    let local_last = (window_src.len() / 2).saturating_sub(1);
+    let mut out = Vec::with_capacity(out_frames.saturating_mul(2));
+    for i in first_frame..end_out {
+        let pos = (i as f64) * step;
+        let idx0 = (pos.floor() as usize).min(last_idx);
+        let idx1 = (idx0 + 1).min(last_idx);
+        let frac = (pos - idx0 as f64).clamp(0.0, 1.0) as f32;
+
+        let b0 = idx0.saturating_sub(min_src).min(local_last);
+        let b1 = idx1.saturating_sub(min_src).min(local_last);
+        let l0 = sanitize_pcm_sample(window_src[b0 * 2]);
+        let r0 = sanitize_pcm_sample(window_src[b0 * 2 + 1]);
+        let l1 = sanitize_pcm_sample(window_src[b1 * 2]);
+        let r1 = sanitize_pcm_sample(window_src[b1 * 2 + 1]);
+
+        out.push((l0 + (l1 - l0) * frac).clamp(-1.0, 1.0));
+        out.push((r0 + (r1 - r0) * frac).clamp(-1.0, 1.0));
+    }
+    Ok(out)
+}
+
+/// Pure-Rust PCM WAV decoder powered by zero-allocation RIFF/WAVE header parsing
+/// and [`resample_stereo_pcm`] (zero external `ffmpeg` dependency).
+///
+/// Decodes standard 8-bit/16-bit mono/stereo PCM RIFF/WAVE inputs into interleaved
+/// `44,100` Hz stereo `f32` PCM bounded by `0.1..=MAX_MUSIC_SECONDS`. Non-PCM WAV
+/// codecs (e.g. IMA-ADPCM) return `Err` so callers may fall back to `ffmpeg`.
+pub fn decode_wav_bytes_pure_rust(wav_bytes: &[u8], max_seconds: f32) -> Result<Vec<f32>, String> {
+    decode_wav_pcm_window_pure_rust(wav_bytes, max_seconds, 0)
+}
+
 /// Decode Mafia 1 audio bytes (`"ogg"` or `"wav"`) to interleaved stereo `f32`
 /// PCM at 44,100 Hz, bounded to `0.1..=MAX_MUSIC_SECONDS`.
 ///
 /// `"ogg"` inputs decode via pure-Rust `lewton` first (falling back to `ffmpeg`
-/// only on error). `"wav"` inputs decode via bounded `ffmpeg`.
+/// only on error). `"wav"` inputs decode standard 8-bit/16-bit mono/stereo PCM
+/// natively via pure-Rust WAV header slicing + [`resample_stereo_pcm`],
+/// falling back to `ffmpeg` ONLY for non-PCM codecs (e.g. IMA-ADPCM).
 pub fn decode_audio_bytes_to_stereo_f32(
     audio_bytes: &[u8],
     input_format: &str,
@@ -872,6 +1128,14 @@ pub fn decode_audio_bytes_to_stereo_f32(
 ) -> Result<Vec<f32>, String> {
     if input_format == "ogg" {
         return decode_ogg_bytes_to_stereo_pcm(audio_bytes, max_seconds);
+    }
+    if input_format == "wav" {
+        if audio_bytes.is_empty() {
+            return Err("cannot decode empty WAV audio buffer".to_string());
+        }
+        if let Ok(pcm) = decode_wav_bytes_pure_rust(audio_bytes, max_seconds) {
+            return Ok(pcm);
+        }
     }
     decode_audio_window(audio_bytes, input_format, max_seconds, None)
 }
@@ -894,6 +1158,15 @@ pub(super) fn decode_stream_window(
             first_frame,
             || false,
         ) {
+            return Ok(pcm);
+        }
+    } else if format == "wav" {
+        if audio_bytes.is_empty() {
+            return Err("cannot decode empty WAV audio buffer".to_string());
+        }
+        if let Ok(pcm) =
+            decode_wav_pcm_window_pure_rust(audio_bytes, MAX_MUSIC_SECONDS, first_frame)
+        {
             return Ok(pcm);
         }
     }
@@ -1051,6 +1324,10 @@ pub fn decode_ogg_to_stereo_f32(ogg_bytes: &[u8], max_seconds: f32) -> Result<Ve
 
 /// Read a WAV asset at `path` from `installation` and decode it to interleaved
 /// stereo `f32` PCM at 44,100 Hz (bounded by `max_seconds`).
+///
+/// Standard 8-bit/16-bit mono/stereo PCM WAVs decode natively in pure Rust via
+/// [`decode_wav_bytes_pure_rust`]; non-PCM codecs (e.g. IMA-ADPCM) fall back
+/// to `ffmpeg`.
 pub fn load_wav_as_stereo_f32(
     installation: &lhr_assets::Installation,
     path: &str,
@@ -2249,5 +2526,202 @@ mod tests {
         }
         assert!(!loader.is_loading());
         assert!(loader.worker.is_none());
+    }
+
+    fn build_synthetic_wav(
+        format_tag: u16,
+        channels: u16,
+        sample_rate: u32,
+        bits_per_sample: u16,
+        data: &[u8],
+    ) -> Vec<u8> {
+        let block_align = channels * (bits_per_sample / 8).max(1);
+        let byte_rate = sample_rate * u32::from(block_align);
+        let data_len = data.len() as u32;
+        let pad = data.len() & 1;
+        let riff_size = 4 + (8 + 16) + (8 + data_len + pad as u32);
+        let mut wav = Vec::with_capacity(8 + riff_size as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&riff_size.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&format_tag.to_le_bytes());
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&byte_rate.to_le_bytes());
+        wav.extend_from_slice(&block_align.to_le_bytes());
+        wav.extend_from_slice(&bits_per_sample.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.extend_from_slice(data);
+        if pad == 1 {
+            wav.push(0);
+        }
+        wav
+    }
+
+    #[test]
+    fn pure_rust_wav_decodes_16bit_stereo_and_8bit_mono_without_ffmpeg() {
+        // 1. 16-bit stereo PCM WAV @ 44,100 Hz (4 stereo frames).
+        let stereo_samples = [0.0_f32, 0.5, -0.5, 0.25, 0.75, -0.75, -0.25, 0.5];
+        let stereo16_wav = encode_stereo_wav_i16(&stereo_samples, MUSIC_SAMPLE_RATE).unwrap();
+
+        let pure_stereo = decode_wav_bytes_pure_rust(&stereo16_wav, 5.0).unwrap();
+        let top_stereo = decode_audio_bytes_to_stereo_f32(&stereo16_wav, "wav", 5.0).unwrap();
+        assert_eq!(top_stereo, pure_stereo);
+        assert_eq!(pure_stereo.len(), stereo_samples.len());
+        for (idx, (&got, &expected)) in pure_stereo.iter().zip(&stereo_samples).enumerate() {
+            assert!(
+                (got - expected).abs() < 1e-3,
+                "stereo16 sample {idx}: got {got}, expected {expected}"
+            );
+        }
+
+        // 2. 8-bit mono PCM WAV @ 22,050 Hz (4 mono frames -> 8 stereo frames @ 44,100 Hz).
+        // 128 => 0.0, 192 => +0.5, 64 => -0.5, 192 => +0.5.
+        let mono8_data = [128_u8, 192, 64, 192];
+        let mono8_wav = build_synthetic_wav(1, 1, 22_050, 8, &mono8_data);
+
+        let pure_mono = decode_wav_bytes_pure_rust(&mono8_wav, 5.0).unwrap();
+        let top_mono = decode_audio_bytes_to_stereo_f32(&mono8_wav, "wav", 5.0).unwrap();
+        assert_eq!(top_mono, pure_mono);
+        // 4 frames @ 22,050 Hz -> 8 stereo frames @ 44,100 Hz = 16 f32 samples via linear resample.
+        assert_eq!(pure_mono.len(), 16);
+        // Frame 0 (src 0.0): 0.0; Frame 1 (src 0.5): midpoint(0.0, 0.5) = 0.25;
+        // Frame 2 (src 1.0): 0.5; Frame 3 (src 1.5): midpoint(0.5, -0.5) = 0.0.
+        assert!((pure_mono[0] - 0.0).abs() < 1e-6);
+        assert!((pure_mono[1] - 0.0).abs() < 1e-6);
+        assert!((pure_mono[2] - 0.25).abs() < 1e-6);
+        assert!((pure_mono[3] - 0.25).abs() < 1e-6);
+        assert!((pure_mono[4] - 0.5).abs() < 1e-6);
+        assert!((pure_mono[5] - 0.5).abs() < 1e-6);
+        assert!((pure_mono[6] - 0.0).abs() < 1e-6);
+        assert!((pure_mono[7] - 0.0).abs() < 1e-6);
+        for &pair in pure_mono.as_chunks::<2>().0 {
+            assert!((pair[0] - pair[1]).abs() < 1e-6, "mono must duplicate L/R");
+        }
+
+        // 3. load_wav_as_stereo_f32 loads both synthetic WAVs from an Installation natively.
+        let base = std::env::temp_dir().join(format!(
+            "lhr-mafia-music-pure-wav-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let sounds_dir = base.join("Sounds");
+        std::fs::create_dir_all(&sounds_dir).unwrap();
+        std::fs::write(sounds_dir.join("stereo16.wav"), &stereo16_wav).unwrap();
+        std::fs::write(sounds_dir.join("mono8.wav"), &mono8_wav).unwrap();
+
+        let installation = lhr_assets::Installation::open(&base).unwrap();
+        let loaded_stereo =
+            load_wav_as_stereo_f32(&installation, "sounds/stereo16.wav", 5.0).unwrap();
+        assert_eq!(loaded_stereo, pure_stereo);
+        let loaded_mono = load_wav_as_stereo_f32(&installation, "sounds/mono8.wav", 5.0).unwrap();
+        assert_eq!(loaded_mono, pure_mono);
+
+        // 4. Incremental stream window on PCM WAV matches exact slice and handles past-EOF.
+        let windowed = decode_stream_window(&mono8_wav, "wav", 2).unwrap();
+        assert_eq!(windowed, pure_mono[4..]);
+        assert!(decode_stream_window(&mono8_wav, "wav", 100)
+            .unwrap()
+            .is_empty());
+
+        // 5. Non-PCM WAV (IMA-ADPCM format tag 0x0011) is rejected by pure-Rust path so callers
+        //    fall back to ffmpeg only for non-PCM codecs.
+        let ima_adpcm_wav = build_synthetic_wav(0x0011, 1, 22_050, 4, &[0u8; 32]);
+        assert!(decode_wav_bytes_pure_rust(&ima_adpcm_wav, 5.0).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windowed_pure_rust_wav_decode_matches_full_decode_across_rates_and_odd_chunks() {
+        // 1. 44,100 Hz 16-bit stereo WAV spanning multiple 0.1s (4,410-frame) windows.
+        let total_frames_44k = 6_000usize;
+        let mut stereo_44k_samples = Vec::with_capacity(total_frames_44k * 2);
+        for i in 0..total_frames_44k {
+            let phase = (i as f32) / (total_frames_44k as f32);
+            stereo_44k_samples.push((phase * 1.6 - 0.8).clamp(-1.0, 1.0));
+            stereo_44k_samples.push((0.8 - phase * 1.6).clamp(-1.0, 1.0));
+        }
+        let wav_44k = encode_stereo_wav_i16(&stereo_44k_samples, MUSIC_SAMPLE_RATE).unwrap();
+        let full_44k = decode_wav_bytes_pure_rust(&wav_44k, 5.0).unwrap();
+        assert_eq!(full_44k.len(), total_frames_44k * 2);
+
+        let win0_44k = decode_wav_pcm_window_pure_rust(&wav_44k, 0.1, 0).unwrap();
+        let win1_44k = decode_wav_pcm_window_pure_rust(&wav_44k, 0.1, 4_410).unwrap();
+        assert_eq!(win0_44k.len(), 4_410 * 2);
+        assert_eq!(win1_44k.len(), (total_frames_44k - 4_410) * 2);
+        let mut stitched_44k = win0_44k;
+        stitched_44k.extend_from_slice(&win1_44k);
+        assert_eq!(stitched_44k, full_44k);
+
+        // 2. 22,050 Hz 8-bit mono WAV with ODD data length (3,001 bytes) and riff_size omitting
+        //    the optional trailing pad byte.
+        let mono_data: Vec<u8> = (0..3_001usize).map(|i| ((i * 7) % 256) as u8).collect();
+        let data_len = mono_data.len() as u32;
+        let riff_size_no_pad = 4 + (8 + 16) + (8 + data_len);
+        let mut odd_wav = Vec::with_capacity(8 + riff_size_no_pad as usize);
+        odd_wav.extend_from_slice(b"RIFF");
+        odd_wav.extend_from_slice(&riff_size_no_pad.to_le_bytes());
+        odd_wav.extend_from_slice(b"WAVE");
+        odd_wav.extend_from_slice(b"fmt ");
+        odd_wav.extend_from_slice(&16u32.to_le_bytes());
+        odd_wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        odd_wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        odd_wav.extend_from_slice(&22_050u32.to_le_bytes());
+        odd_wav.extend_from_slice(&22_050u32.to_le_bytes());
+        odd_wav.extend_from_slice(&1u16.to_le_bytes());
+        odd_wav.extend_from_slice(&8u16.to_le_bytes());
+        odd_wav.extend_from_slice(b"data");
+        odd_wav.extend_from_slice(&data_len.to_le_bytes());
+        odd_wav.extend_from_slice(&mono_data);
+
+        let parsed = parse_pcm_wav_header(&odd_wav).expect("odd final chunk without pad parses");
+        assert_eq!(parsed.channels, 1);
+        assert_eq!(parsed.sample_rate, 22_050);
+        assert_eq!(parsed.bits_per_sample, 8);
+        assert_eq!(parsed.data.len(), 3_001);
+
+        let full_22k = decode_wav_bytes_pure_rust(&odd_wav, 5.0).unwrap();
+        assert_eq!(full_22k.len(), 3_001 * 2 * 2); // 6,002 stereo frames @ 44.1 kHz
+        let win0_22k = decode_wav_pcm_window_pure_rust(&odd_wav, 0.1, 0).unwrap();
+        let win1_22k = decode_wav_pcm_window_pure_rust(&odd_wav, 0.1, 4_410).unwrap();
+        assert_eq!(win0_22k.len(), 4_410 * 2);
+        assert_eq!(win1_22k.len(), (6_002 - 4_410) * 2);
+        let mut stitched_22k = win0_22k;
+        stitched_22k.extend_from_slice(&win1_22k);
+        assert_eq!(stitched_22k.len(), full_22k.len());
+        for (idx, (&got, &expected)) in stitched_22k.iter().zip(&full_22k).enumerate() {
+            assert!(
+                (got - expected).abs() <= 1e-6,
+                "22kHz windowed sample {idx} mismatch: got {got}, expected {expected}"
+            );
+        }
+
+        // 3. 48,000 Hz 16-bit stereo WAV: windowed decode at non-zero first_frame matches full decode.
+        let mut stereo_48k = Vec::with_capacity(480 * 2);
+        for i in 0..480 {
+            let t = i as f32 / 48_000.0;
+            let s = (t * std::f32::consts::TAU * 440.0).sin() * 0.7;
+            stereo_48k.push(s);
+            stereo_48k.push(-s);
+        }
+        let wav_48k = encode_stereo_wav_i16(&stereo_48k, 48_000).unwrap();
+        let full_48k = decode_wav_bytes_pure_rust(&wav_48k, 5.0).unwrap();
+        let start_frame = 120u64;
+        let win_48k = decode_stream_window(&wav_48k, "wav", start_frame).unwrap();
+        let expected_slice = &full_48k[(start_frame as usize) * 2..];
+        assert_eq!(win_48k.len(), expected_slice.len());
+        for (idx, (&got, &expected)) in win_48k.iter().zip(expected_slice).enumerate() {
+            assert!(
+                (got - expected).abs() <= 1e-6,
+                "48kHz windowed sample {idx} mismatch: got {got}, expected {expected}"
+            );
+        }
+        assert!(decode_stream_window(&wav_48k, "wav", 10_000)
+            .unwrap()
+            .is_empty());
     }
 }

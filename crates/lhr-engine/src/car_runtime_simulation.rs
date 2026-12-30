@@ -36,6 +36,100 @@ fn failure(error: impl std::fmt::Debug) -> String {
     format!("{error:?}")
 }
 
+/// Structured error type for vehicle runtime simulation composition and backend queries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CarSimError {
+    InvalidVehicleHandle {
+        handle: u32,
+    },
+    InvalidFrameHandle {
+        frame: u32,
+        context: &'static str,
+    },
+    MemoryAccess {
+        address: u32,
+        op: &'static str,
+    },
+    CollisionQuery {
+        stage: &'static str,
+        detail: String,
+    },
+    ContactMaterial {
+        primitive: u32,
+        detail: String,
+    },
+    DamageDispatch {
+        object: u32,
+        slot: u32,
+        detail: String,
+    },
+    NonFiniteValue {
+        field: &'static str,
+    },
+    Backend {
+        detail: String,
+    },
+}
+
+impl std::fmt::Display for CarSimError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidVehicleHandle { handle } => {
+                write!(f, "invalid vehicle handle {handle:#x}")
+            }
+            Self::InvalidFrameHandle { frame, context } => {
+                write!(f, "{context}: invalid frame handle {frame:#x}")
+            }
+            Self::MemoryAccess { address, op } => {
+                write!(f, "simulation memory {op} failed at {address:#x}")
+            }
+            Self::CollisionQuery { stage, detail } => {
+                if stage.is_empty() {
+                    f.write_str(detail)
+                } else {
+                    write!(f, "{stage}: {detail}")
+                }
+            }
+            Self::ContactMaterial { primitive, detail } => {
+                if detail.is_empty() {
+                    write!(
+                        f,
+                        "contact material lookup failed for primitive {primitive}"
+                    )
+                } else {
+                    write!(f, "{detail} (primitive {primitive})")
+                }
+            }
+            Self::DamageDispatch {
+                object,
+                slot,
+                detail,
+            } => {
+                if detail.is_empty() {
+                    write!(
+                        f,
+                        "damage dispatch failed for object {object:#x} slot {slot}"
+                    )
+                } else {
+                    write!(f, "{detail} (object {object:#x}, slot {slot})")
+                }
+            }
+            Self::NonFiniteValue { field } => {
+                write!(f, "non-finite simulation value in {field}")
+            }
+            Self::Backend { detail } => f.write_str(detail),
+        }
+    }
+}
+
+impl std::error::Error for CarSimError {}
+
+impl From<CarSimError> for String {
+    fn from(error: CarSimError) -> Self {
+        error.to_string()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct SimulationState {
     pub glass_pending: Vec<crate::break_plain_glass::GlassPendingResource>,
@@ -87,28 +181,56 @@ impl SimulationState {
     }
     /// Original process-exit callbacks run in reverse registration order. A
     /// failed cleanup retains its prefix and cannot be replayed.
-    pub(crate) fn cleanup<B: VehicleInitBackend>(&mut self, b: &mut B) -> Result<(), String>
+    pub(crate) fn cleanup_typed<B: VehicleInitBackend>(
+        &mut self,
+        b: &mut B,
+    ) -> Result<(), CarSimError>
     where
         B::Error: std::fmt::Debug,
     {
         if self.cleanup_started {
-            return Err("Simulation exit callbacks already started".into());
+            return Err(CarSimError::Backend {
+                detail: "Simulation exit callbacks already started".into(),
+            });
         }
         self.cleanup_started = true;
         while let Some(&entry) = self.destructors.last() {
             let header = match entry {
                 0x4ea9c0 => 0x63d9ec,
                 0x4ea9e0 => 0x63d9fc,
-                _ => return Err(format!("Unknown simulation exit callback {entry:#x}")),
+                _ => {
+                    return Err(CarSimError::Backend {
+                        detail: format!("Unknown simulation exit callback {entry:#x}"),
+                    });
+                }
             };
-            let allocation = b.read_word(header + 4).map_err(failure)?;
-            b.free(allocation).map_err(failure)?;
+            let allocation = b
+                .read_word(header + 4)
+                .map_err(|_| CarSimError::MemoryAccess {
+                    address: header + 4,
+                    op: "read_word",
+                })?;
+            b.free(allocation).map_err(|_| CarSimError::MemoryAccess {
+                address: allocation,
+                op: "free",
+            })?;
             for offset in [4, 8, 12] {
-                b.write_word(header + offset, 0).map_err(failure)?;
+                b.write_word(header + offset, 0)
+                    .map_err(|_| CarSimError::MemoryAccess {
+                        address: header + offset,
+                        op: "write_word",
+                    })?;
             }
             self.destructors.pop();
         }
         Ok(())
+    }
+
+    pub(crate) fn cleanup<B: VehicleInitBackend>(&mut self, b: &mut B) -> Result<(), String>
+    where
+        B::Error: std::fmt::Debug,
+    {
+        self.cleanup_typed(b).map_err(String::from)
     }
 }
 /// Unrecovered external game effects remain typed, ordered host calls. The
@@ -149,21 +271,50 @@ where
         self.scene2_models = models;
         self
     }
-    pub(crate) fn start_engine(&mut self) -> Result<bool, String> {
-        let vehicle = self.memory.vehicle_address();
+    fn require_vehicle_handle(&self) -> Result<u32, CarSimError> {
+        let handle = self.memory.vehicle_address();
+        if handle == 0 {
+            return Err(CarSimError::InvalidVehicleHandle { handle });
+        }
+        Ok(handle)
+    }
+    fn frame_key_typed(
+        &self,
+        frame: u32,
+        context: &'static str,
+    ) -> Result<crate::frame_transform::FrameKey, CarSimError> {
+        self.frames
+            .frame_key(frame)
+            .map_err(|_| CarSimError::InvalidFrameHandle { frame, context })
+    }
+    pub(crate) fn start_engine_typed(&mut self) -> Result<bool, CarSimError> {
+        let vehicle = self.require_vehicle_handle()?;
         crate::vehicle_engine_state::vehicle_set_engine_on(self, vehicle, true, true)
+            .map_err(|detail| CarSimError::Backend { detail })
+    }
+    pub(crate) fn start_engine(&mut self) -> Result<bool, String> {
+        self.start_engine_typed().map_err(String::from)
+    }
+    pub(crate) fn set_gear_typed(&mut self, gear: i32) -> Result<(), CarSimError> {
+        let vehicle = self.require_vehicle_handle()?;
+        self.tick_set_gear(vehicle, gear)
+            .map_err(|detail| CarSimError::Backend { detail })
     }
     pub(crate) fn set_gear(&mut self, gear: i32) -> Result<(), String> {
-        let vehicle = self.memory.vehicle_address();
-        self.tick_set_gear(vehicle, gear)
+        self.set_gear_typed(gear).map_err(String::from)
+    }
+    pub(crate) fn tick_typed(&mut self, milliseconds: u32) -> Result<(), CarSimError> {
+        self.state.contact_queries.clear();
+        let vehicle = self.require_vehicle_handle()?;
+        vehicle_tick(self, vehicle, milliseconds).map_err(|error| CarSimError::Backend {
+            detail: failure(error),
+        })
     }
     pub(crate) fn tick(&mut self, milliseconds: u32) -> Result<(), String> {
-        self.state.contact_queries.clear();
-        let vehicle = self.memory.vehicle_address();
-        vehicle_tick(self, vehicle, milliseconds).map_err(failure)
+        self.tick_typed(milliseconds).map_err(String::from)
     }
-    pub(crate) fn update(&mut self, milliseconds: u32) -> Result<(), String> {
-        let vehicle = self.memory.vehicle_address();
+    pub(crate) fn update_typed(&mut self, milliseconds: u32) -> Result<(), CarSimError> {
+        let vehicle = self.require_vehicle_handle()?;
         update_vehicle(
             self,
             vehicle,
@@ -171,55 +322,154 @@ where
             VehicleUpdateGlobals::SUPPLIED_PC,
         )
         .map(|_| ())
-        .map_err(failure)
+        .map_err(|error| CarSimError::Backend {
+            detail: failure(error),
+        })
     }
-    fn volume(&mut self) -> Result<f32, String> {
-        self.read_word(0x634b00).map(f32::from_bits)
+    pub(crate) fn update(&mut self, milliseconds: u32) -> Result<(), String> {
+        self.update_typed(milliseconds).map_err(String::from)
     }
-    fn steering(&mut self, dt: f32) -> Result<(), String> {
+    fn volume(&mut self) -> Result<f32, CarSimError> {
+        self.read_word(0x634b00)
+            .map(f32::from_bits)
+            .map_err(|_| CarSimError::MemoryAccess {
+                address: 0x634b00,
+                op: "read_word",
+            })
+    }
+    fn steering(&mut self, dt: f32) -> Result<(), CarSimError> {
         VehicleWheelPoseState::from_bytes(self.memory.vehicle_bytes_mut())
             .update_steering_wheels(dt, self.frames)
-            .map_err(failure)
+            .map_err(|error| CarSimError::Backend {
+                detail: failure(error),
+            })
     }
-    fn motor_rot(&mut self, dt: f32, force: f32) -> Result<(), String> {
-        let mut direction = self.read_byte(0x634cd4)?;
+    fn motor_rot(&mut self, dt: f32, force: f32) -> Result<(), CarSimError> {
+        let mut direction = self
+            .read_byte(0x634cd4)
+            .map_err(|_| CarSimError::MemoryAccess {
+                address: 0x634cd4,
+                op: "read_byte",
+            })?;
         let mut globals = VehicleGearSoundGlobals {
-            random_seed: self.read_word(0x63a200)?,
-            volume_bits: self.read_word(0x634b00)?,
+            random_seed: self
+                .read_word(0x63a200)
+                .map_err(|_| CarSimError::MemoryAccess {
+                    address: 0x63a200,
+                    op: "read_word",
+                })?,
+            volume_bits: self
+                .read_word(0x634b00)
+                .map_err(|_| CarSimError::MemoryAccess {
+                    address: 0x634b00,
+                    op: "read_word",
+                })?,
         };
         let result = VehicleDrivetrainState::from_bytes_mut(self.memory.vehicle_bytes_mut())
             .motor_rot_with_gear_sound(dt, force, &mut direction, &mut globals, &mut self.audio)
-            .map_err(failure);
-        self.write_byte(0x634cd4, direction)?;
-        self.write_word(0x63a200, globals.random_seed)?;
+            .map_err(|error| CarSimError::Backend {
+                detail: failure(error),
+            });
+        self.write_byte(0x634cd4, direction)
+            .map_err(|_| CarSimError::MemoryAccess {
+                address: 0x634cd4,
+                op: "write_byte",
+            })?;
+        self.write_word(0x63a200, globals.random_seed)
+            .map_err(|_| CarSimError::MemoryAccess {
+                address: 0x63a200,
+                op: "write_word",
+            })?;
         result
     }
+    fn vector_typed(&mut self, a: u32) -> Result<[f32; 3], CarSimError> {
+        let x = self.read_word(a).map_err(|_| CarSimError::MemoryAccess {
+            address: a,
+            op: "read_word",
+        })?;
+        let y = self
+            .read_word(a + 4)
+            .map_err(|_| CarSimError::MemoryAccess {
+                address: a + 4,
+                op: "read_word",
+            })?;
+        let z = self
+            .read_word(a + 8)
+            .map_err(|_| CarSimError::MemoryAccess {
+                address: a + 8,
+                op: "read_word",
+            })?;
+        Ok([f32::from_bits(x), f32::from_bits(y), f32::from_bits(z)])
+    }
     fn vector(&mut self, a: u32) -> Result<[f32; 3], String> {
-        Ok([
-            f32::from_bits(self.read_word(a)?),
-            f32::from_bits(self.read_word(a + 4)?),
-            f32::from_bits(self.read_word(a + 8)?),
-        ])
+        self.vector_typed(a).map_err(String::from)
     }
-    fn update_world(&mut self, frame: u32) -> Result<(), String> {
-        self.frames.bodycol_update_world(frame).map_err(failure)
+    fn update_world(&mut self, frame: u32) -> Result<(), CarSimError> {
+        self.frames
+            .bodycol_update_world(frame)
+            .map_err(|_| CarSimError::InvalidFrameHandle {
+                frame,
+                context: "bodycol_update_world",
+            })
     }
-    fn clear_order(&mut self, header: u32) -> Result<(), String> {
-        let begin = self.read_word(header + 4)?;
+    fn clear_order(&mut self, header: u32) -> Result<(), CarSimError> {
+        let begin = self
+            .read_word(header + 4)
+            .map_err(|_| CarSimError::MemoryAccess {
+                address: header + 4,
+                op: "read_word",
+            })?;
         self.write_word(header + 8, begin)
+            .map_err(|_| CarSimError::MemoryAccess {
+                address: header + 8,
+                op: "write_word",
+            })
     }
 
-    fn damage(&mut self, v: u32, strength: f32) -> Result<(), String> {
+    fn damage(&mut self, v: u32, strength: f32) -> Result<(), CarSimError> {
         use crate::vehicle_dynamics_prepare as math;
-        let add = |a, b| math::add::<String>(a, b).map_err(failure);
-        let sub = |a, b| math::sub::<String>(a, b).map_err(failure);
-        let mul = |a, b| math::mul::<String>(a, b).map_err(failure);
-        let div = |a, b| math::div::<String>(a, b).map_err(failure);
-        let get = |s: &mut Self, o: u32| {
-            math::number::<String>(f32::from_bits(s.read_word(v + o)?)).map_err(failure)
+        let add = |a, b| {
+            math::add::<()>(a, b).map_err(|_| CarSimError::NonFiniteValue {
+                field: "damage.arithmetic",
+            })
         };
-        math::number::<String>(strength).map_err(failure)?;
-        if get(self, 0x1c4)? < strength && self.read_word(v + 0xf8)? & 4 == 0 {
+        let sub = |a, b| {
+            math::sub::<()>(a, b).map_err(|_| CarSimError::NonFiniteValue {
+                field: "damage.arithmetic",
+            })
+        };
+        let mul = |a, b| {
+            math::mul::<()>(a, b).map_err(|_| CarSimError::NonFiniteValue {
+                field: "damage.arithmetic",
+            })
+        };
+        let div = |a, b| {
+            math::div::<()>(a, b).map_err(|_| CarSimError::NonFiniteValue {
+                field: "damage.arithmetic",
+            })
+        };
+        let get = |s: &mut Self, o: u32| -> Result<f32, CarSimError> {
+            let word = s.read_word(v + o).map_err(|_| CarSimError::MemoryAccess {
+                address: v + o,
+                op: "read_word",
+            })?;
+            math::number::<()>(f32::from_bits(word)).map_err(|_| CarSimError::NonFiniteValue {
+                field: "damage.field",
+            })
+        };
+        math::number::<()>(strength).map_err(|_| CarSimError::NonFiniteValue {
+            field: "damage.strength",
+        })?;
+        if get(self, 0x1c4)? < strength
+            && self
+                .read_word(v + 0xf8)
+                .map_err(|_| CarSimError::MemoryAccess {
+                    address: v + 0xf8,
+                    op: "read_word",
+                })?
+                & 4
+                == 0
+        {
             let loss = mul(
                 div(
                     sub(strength, mul(mul(get(self, 0x1bc)?, 0.01)?, strength)?)?,
@@ -228,12 +478,30 @@ where
                 get(self, 0x1b8)?,
             )?;
             let health = sub(get(self, 0x1b4)?, loss)?;
-            self.write_word(v + 0x1b4, health.to_bits())?;
+            self.write_word(v + 0x1b4, health.to_bits()).map_err(|_| {
+                CarSimError::MemoryAccess {
+                    address: v + 0x1b4,
+                    op: "write_word",
+                }
+            })?;
             if health < 0. {
-                self.write_word(v + 0x1b4, 0)?;
+                self.write_word(v + 0x1b4, 0)
+                    .map_err(|_| CarSimError::MemoryAccess {
+                        address: v + 0x1b4,
+                        op: "write_word",
+                    })?;
             }
-            let flags = self.read_word(v + 0xf8)?;
-            self.write_word(v + 0xf8, flags | 4)?;
+            let flags = self
+                .read_word(v + 0xf8)
+                .map_err(|_| CarSimError::MemoryAccess {
+                    address: v + 0xf8,
+                    op: "read_word",
+                })?;
+            self.write_word(v + 0xf8, flags | 4)
+                .map_err(|_| CarSimError::MemoryAccess {
+                    address: v + 0xf8,
+                    op: "write_word",
+                })?;
             let scale = add(
                 mul(
                     sub(1., get(self, 0x1ac)?)?,
@@ -241,12 +509,29 @@ where
                 )?,
                 get(self, 0x1ac)?,
             )?;
-            self.write_word(v + 0x1b0, scale.to_bits())?;
+            self.write_word(v + 0x1b0, scale.to_bits())
+                .map_err(|_| CarSimError::MemoryAccess {
+                    address: v + 0x1b0,
+                    op: "write_word",
+                })?;
         }
         if get(self, 0x1b4)? <= 0. {
-            self.write_byte(v + 0x5f0, 1)?;
+            self.write_byte(v + 0x5f0, 1)
+                .map_err(|_| CarSimError::MemoryAccess {
+                    address: v + 0x5f0,
+                    op: "write_byte",
+                })?;
         }
-        if get(self, 0x1fc)? < strength && self.read_word(v + 0xf8)? & 8 == 0 {
+        if get(self, 0x1fc)? < strength
+            && self
+                .read_word(v + 0xf8)
+                .map_err(|_| CarSimError::MemoryAccess {
+                    address: v + 0xf8,
+                    op: "read_word",
+                })?
+                & 8
+                == 0
+        {
             let loss = mul(
                 div(
                     sub(strength, mul(mul(get(self, 0x1f4)?, 0.01)?, strength)?)?,
@@ -255,49 +540,88 @@ where
                 get(self, 0x1f0)?,
             )?;
             let health = sub(get(self, 0x1ec)?, loss)?;
-            self.write_word(v + 0x1ec, health.to_bits())?;
+            self.write_word(v + 0x1ec, health.to_bits()).map_err(|_| {
+                CarSimError::MemoryAccess {
+                    address: v + 0x1ec,
+                    op: "write_word",
+                }
+            })?;
             if health < 0. {
-                self.write_word(v + 0x1ec, 0)?;
+                self.write_word(v + 0x1ec, 0)
+                    .map_err(|_| CarSimError::MemoryAccess {
+                        address: v + 0x1ec,
+                        op: "write_word",
+                    })?;
             }
-            let flags = self.read_word(v + 0xf8)?;
-            self.write_word(v + 0xf8, flags | 8)?;
+            let flags = self
+                .read_word(v + 0xf8)
+                .map_err(|_| CarSimError::MemoryAccess {
+                    address: v + 0xf8,
+                    op: "read_word",
+                })?;
+            self.write_word(v + 0xf8, flags | 8)
+                .map_err(|_| CarSimError::MemoryAccess {
+                    address: v + 0xf8,
+                    op: "write_word",
+                })?;
         }
         Ok(())
     }
-    fn wheel_skid(&mut self, v: u32, index: u32, emit: bool) -> Result<(), String> {
+    fn wheel_skid(&mut self, v: u32, index: u32, emit: bool) -> Result<(), CarSimError> {
         if emit {
-            crate::vehicle_runtime_effects::vehicle_wheel_skid(self, v, index).map_err(failure)
+            crate::vehicle_runtime_effects::vehicle_wheel_skid(self, v, index).map_err(|error| {
+                CarSimError::Backend {
+                    detail: failure(error),
+                }
+            })
         } else {
-            crate::vehicle_runtime_effects::vehicle_end_skid_addressable(self, v, index)
-                .map_err(failure)
+            crate::vehicle_runtime_effects::vehicle_end_skid_addressable(self, v, index).map_err(
+                |error| CarSimError::Backend {
+                    detail: failure(error),
+                },
+            )
         }
     }
     fn frame_effect(
         &mut self,
         e: crate::vehicle_runtime_effects::FrameEffect,
-    ) -> Result<(), String> {
+    ) -> Result<(), CarSimError> {
         use crate::vehicle_runtime_effects::FrameEffect;
         match e {
             FrameEffect::SetOn { frame, enabled } => self
                 .frames
                 .set_axis_frame_on(frame, u32::from(enabled))
-                .map_err(failure),
+                .map_err(|_| CarSimError::InvalidFrameHandle {
+                    frame,
+                    context: "FrameEffect::SetOn",
+                }),
             FrameEffect::Update { frame } => {
-                let key = self.frames.frame_key(frame).map_err(failure)?;
-                self.frames.arena_mut().graph.update(key).map_err(failure)
+                let key = self.frame_key_typed(frame, "FrameEffect::Update")?;
+                self.frames
+                    .arena_mut()
+                    .graph
+                    .update(key)
+                    .map_err(|error| CarSimError::Backend {
+                        detail: failure(error),
+                    })
             }
             FrameEffect::Scale { frame, scale } => {
-                let key = self.frames.frame_key(frame).map_err(failure)?;
+                let key = self.frame_key_typed(frame, "FrameEffect::Scale")?;
                 self.frames
                     .arena_mut()
                     .graph
                     .assign_scale(key, scale)
-                    .map_err(failure)
+                    .map_err(|error| CarSimError::Backend {
+                        detail: failure(error),
+                    })
             }
             FrameEffect::SetDir { frame, direction } => self
                 .frames
                 .set_axis_frame_direction(frame, direction.map(f32::to_bits))
-                .map_err(failure),
+                .map_err(|_| CarSimError::InvalidFrameHandle {
+                    frame,
+                    context: "FrameEffect::SetDir",
+                }),
             FrameEffect::MatrixDir3 {
                 frame,
                 direction,
@@ -305,9 +629,258 @@ where
             } => self
                 .frames
                 .set_axis_matrix_direction(frame, direction.map(f32::to_bits), up.map(f32::to_bits))
-                .map_err(failure),
-            other => Err(format!("Vehicle mesh effect {other:?}")),
+                .map_err(|_| CarSimError::InvalidFrameHandle {
+                    frame,
+                    context: "FrameEffect::MatrixDir3",
+                }),
+            other => Err(CarSimError::Backend {
+                detail: format!("Vehicle mesh effect {other:?}"),
+            }),
         }
+    }
+    fn contact_primitive_properties_typed(&mut self, p: u32) -> Result<u32, CarSimError> {
+        if let Some(source) = self.world.collision().primitive(p) {
+            Ok(source.properties)
+        } else {
+            self.read_word(p)
+                .map_err(|detail| CarSimError::ContactMaterial {
+                    primitive: p,
+                    detail,
+                })
+        }
+    }
+    fn contact_primitive_material_typed(&mut self, p: u32) -> Result<u8, CarSimError> {
+        if let Some(source) = self.world.collision().primitive(p) {
+            Ok(source.material())
+        } else {
+            self.read_byte(p.wrapping_add(3))
+                .map_err(|detail| CarSimError::ContactMaterial {
+                    primitive: p,
+                    detail,
+                })
+        }
+    }
+    fn contact_test_line_v_typed(
+        &mut self,
+        r: CollisionLineRequest,
+        o: &mut CollisionLineOutputs,
+    ) -> Result<Option<VehicleContactHit>, CarSimError> {
+        let (mut query, min_y) = crate::collision_query::prepare_line_query(&r).map_err(|e| {
+            CarSimError::CollisionQuery {
+                stage: "prepare_line_query",
+                detail: failure(e),
+            }
+        })?;
+        crate::dynamic_collision_queries::line_in_dynamics(
+            self,
+            0x647f48,
+            r.selector as u32,
+            &mut query,
+        )
+        .map_err(|e| CarSimError::CollisionQuery {
+            stage: "line_in_dynamics",
+            detail: failure(e),
+        })?;
+        let hit = crate::collision_query::test_line_v_grid_continue(
+            self.world.collision(),
+            &r,
+            o,
+            &mut self.state.traversal,
+            query,
+            min_y,
+        )
+        .map_err(|e| CarSimError::CollisionQuery {
+            stage: "test_line_v_grid_continue",
+            detail: failure(e),
+        })?;
+        if self.state.contact_queries.len() < 64 {
+            self.state
+                .contact_queries
+                .push((r, *o, hit.map(|h| h.primitive)));
+        }
+        Ok(hit.map(|h| VehicleContactHit {
+            primitive: h.primitive,
+        }))
+    }
+    fn contact_filter_typed(&mut self, f: u32, c: u32, p: u32, w: u32) -> Result<u32, CarSimError> {
+        if f != 0x426d90 {
+            return Err(CarSimError::ContactMaterial {
+                primitive: p,
+                detail: format!("Wheel contact callback {f:#x} context {c:#x}"),
+            });
+        }
+        crate::vehicle_car_contacts::car_wheel_contact_filter(self, c, p, w).map_err(|e| {
+            CarSimError::ContactMaterial {
+                primitive: p,
+                detail: failure(e),
+            }
+        })
+    }
+    fn contact_frame_direction_typed(&mut self, f: u32) -> Result<[f32; 3], CarSimError> {
+        use crate::vehicle_dynamics_prepare as math;
+        let add = |a, b| {
+            math::add::<()>(a, b).map_err(|_| CarSimError::NonFiniteValue {
+                field: "contact_frame_direction",
+            })
+        };
+        let mul = |a, b| {
+            math::mul::<()>(a, b).map_err(|_| CarSimError::NonFiniteValue {
+                field: "contact_frame_direction",
+            })
+        };
+        let div = |a, b| {
+            math::div::<()>(a, b).map_err(|_| CarSimError::NonFiniteValue {
+                field: "contact_frame_direction",
+            })
+        };
+        let sub = |a, b| {
+            math::sub::<()>(a, b).map_err(|_| CarSimError::NonFiniteValue {
+                field: "contact_frame_direction",
+            })
+        };
+        if self
+            .read_word(f + 0xac)
+            .map_err(|_| CarSimError::MemoryAccess {
+                address: f + 0xac,
+                op: "read_word",
+            })?
+            & 0x20
+            == 0
+        {
+            self.update_world(f)?;
+        }
+        let mut v = self.vector_typed(f + 0x30)?;
+        let squared = add(add(mul(v[0], v[0])?, mul(v[2], v[2])?)?, mul(v[1], v[1])?)?;
+        if f64::from(sub(squared, 1.)?.abs()) >= f64::from(1e-8_f32) {
+            if squared >= 1e-8_f32 {
+                let root = squared.sqrt();
+                crate::native_precision::record_sqrt(squared, root);
+                let reciprocal = div(1., root)?;
+                for x in &mut v {
+                    *x = mul(*x, reciprocal)?;
+                }
+            } else {
+                let axis = if v[0] != 0. {
+                    0
+                } else if v[2] != 0. {
+                    2
+                } else {
+                    1
+                };
+                v[axis] = if v[axis] < 0. { -1. } else { 1. };
+            }
+        }
+        Ok(v)
+    }
+    fn body_collision_volume_typed(
+        &mut self,
+        q: VehicleBodyVolumeSweep,
+    ) -> Result<bool, CarSimError> {
+        let bounds = [
+            self.vector_typed(q.volume)?,
+            self.vector_typed(q.volume + 12)?,
+        ];
+        let p = crate::collision_swept_box::BoxParam::new(
+            &crate::collision_swept_box::BoxSweepRequest {
+                bounds,
+                first_matrix: q.previous,
+                second_matrix: q.current,
+                vectors: [q.displacement, q.auxiliary, q.up],
+                dynamic_mask: q.mask,
+                static_mask: q.flags,
+            },
+        )
+        .map_err(|e| CarSimError::CollisionQuery {
+            stage: "box_param",
+            detail: failure(e),
+        })?;
+        if p.dynamic_mask != u32::MAX
+            && crate::dynamic_collision_queries::box_query::box_in_dynamics(self, 0x647f48, &p)
+                .map_err(|e| CarSimError::CollisionQuery {
+                    stage: "box_in_dynamics",
+                    detail: failure(e),
+                })?
+        {
+            return Ok(true);
+        }
+        crate::collision_swept_box::test_d_box_static(self.world.collision(), &p).map_err(|e| {
+            CarSimError::CollisionQuery {
+                stage: "test_d_box_static",
+                detail: failure(e),
+            }
+        })
+    }
+    fn damage_virtual_typed(
+        &mut self,
+        object: u32,
+        slot: u32,
+        args: &[u32],
+    ) -> Result<u32, CarSimError> {
+        if args.len() > 4 {
+            return Err(CarSimError::DamageDispatch {
+                object,
+                slot,
+                detail: "Damage mesh virtual argument range".into(),
+            });
+        }
+        let mut arguments = [0; 4];
+        arguments[..args.len()].copy_from_slice(args);
+        self.frames
+            .vehicle_resource_effect(
+                self.memory.reborrow(),
+                VehicleResourceEffect::MeshVirtual {
+                    object,
+                    slot,
+                    arguments,
+                    count: args.len() as u8,
+                },
+            )
+            .map_err(|e| CarSimError::DamageDispatch {
+                object,
+                slot,
+                detail: failure(e),
+            })
+    }
+    fn damage_lamp_switch_typed(
+        &mut self,
+        v: u32,
+        index: u32,
+        side: u32,
+    ) -> Result<(), CarSimError> {
+        // Original C_Vehicle breakage dispatch (GAME 0x4d6580): the exact
+        // record lookup, state-flag writes and virtual-intent selection
+        // run here; the frame virtuals stage into the session queue for
+        // the future component owner instead of aborting the tick.
+        let calls = crate::vehicle_damage::vehicle_breakage_dispatch(self, v, index, side)
+            .map_err(|e| CarSimError::DamageDispatch {
+                object: v,
+                slot: index,
+                detail: failure(e),
+            })?;
+        self.state
+            .lamp_breaks
+            .push(crate::vehicle_damage::LampBreakRequest {
+                vehicle: v,
+                index,
+                side,
+                calls,
+            });
+        Ok(())
+    }
+    fn body_static_descriptor_owner_typed(&mut self, p: u32) -> Result<u32, CarSimError> {
+        if self.world.collision().primitive(p).is_some() {
+            return Err(CarSimError::ContactMaterial {
+                primitive: p,
+                detail: format!("Dynamic actor owner for static-world descriptor {p}"),
+            });
+        }
+        // Dynamic descriptors are canonical records created by the original
+        // car/physical-object initializers; +44 is their actual actor owner.
+        self.read_word(p.wrapping_add(0x44))
+            .map_err(|_| CarSimError::MemoryAccess {
+                address: p.wrapping_add(0x44),
+                op: "read_word",
+            })
     }
 }
 impl<B> VehicleInitBackend for CarRuntimeSimulationBackend<'_, '_, B>
@@ -367,7 +940,9 @@ where
 {
     fn tick_effect(&mut self, v: u32, e: VehicleTickEffect) -> Result<(), String> {
         match e {
-            VehicleTickEffect::SteeringWheels { seconds } => self.steering(seconds),
+            VehicleTickEffect::SteeringWheels { seconds } => {
+                self.steering(seconds).map_err(String::from)
+            }
             VehicleTickEffect::EngineSound { enabled } => {
                 let audio = self.audio.clone();
                 let volume = self.volume()?;
@@ -413,7 +988,7 @@ where
             .map_err(failure)
     }
     fn tick_motor_rot(&mut self, _v: u32, dt: f32, f: f32) -> Result<(), String> {
-        self.motor_rot(dt, f)
+        self.motor_rot(dt, f).map_err(String::from)
     }
     fn tick_engine(&mut self, v: u32, dt: f32, a: f32, b: f32) -> Result<(), String> {
         vehicle_dynamics::vehicle_engine(self, v, dt, a, b)
@@ -462,7 +1037,7 @@ where
     B::Error: std::fmt::Debug,
 {
     fn move_update_world_matrix(&mut self, f: u32) -> Result<(), String> {
-        self.update_world(f)
+        self.update_world(f).map_err(String::from)
     }
     fn move_angle_to(&mut self, a: [f32; 3], b: [f32; 3]) -> Result<f32, String> {
         native_transform::try_vector_angle_to(a, b).map_err(failure)
@@ -476,7 +1051,7 @@ where
         .map_err(failure)
     }
     fn move_update_steering_wheels(&mut self, _v: u32, dt: f32) -> Result<(), String> {
-        self.steering(dt)
+        self.steering(dt).map_err(String::from)
     }
     fn move_wheels_collision(
         &mut self,
@@ -492,7 +1067,7 @@ where
         }
     }
     fn move_motor_rot(&mut self, _v: u32, dt: f32, f: f32) -> Result<(), String> {
-        self.motor_rot(dt, f)
+        self.motor_rot(dt, f).map_err(String::from)
     }
 }
 impl<B> VehicleContactsBackend for CarRuntimeSimulationBackend<'_, '_, B>
@@ -501,92 +1076,30 @@ where
     B::Error: std::fmt::Debug,
 {
     fn contact_primitive_properties(&mut self, p: u32) -> Result<u32, String> {
-        if let Some(source) = self.world.collision().primitive(p) {
-            Ok(source.properties)
-        } else {
-            self.read_word(p)
-        }
+        self.contact_primitive_properties_typed(p)
+            .map_err(String::from)
     }
     fn contact_primitive_material(&mut self, p: u32) -> Result<u8, String> {
-        if let Some(source) = self.world.collision().primitive(p) {
-            Ok(source.material())
-        } else {
-            self.read_byte(p.wrapping_add(3))
-        }
+        self.contact_primitive_material_typed(p)
+            .map_err(String::from)
     }
     fn contact_test_line_v(
         &mut self,
         r: CollisionLineRequest,
         o: &mut CollisionLineOutputs,
     ) -> Result<Option<VehicleContactHit>, String> {
-        let (mut query, min_y) = crate::collision_query::prepare_line_query(&r).map_err(failure)?;
-        crate::dynamic_collision_queries::line_in_dynamics(
-            self,
-            0x647f48,
-            r.selector as u32,
-            &mut query,
-        )
-        .map_err(failure)?;
-        let hit = crate::collision_query::test_line_v_grid_continue(
-            self.world.collision(),
-            &r,
-            o,
-            &mut self.state.traversal,
-            query,
-            min_y,
-        )
-        .map_err(failure)?;
-        if self.state.contact_queries.len() < 64 {
-            self.state
-                .contact_queries
-                .push((r, *o, hit.map(|h| h.primitive)));
-        }
-        Ok(hit.map(|h| VehicleContactHit {
-            primitive: h.primitive,
-        }))
+        self.contact_test_line_v_typed(r, o).map_err(String::from)
     }
 
     fn contact_filter(&mut self, f: u32, c: u32, p: u32, w: u32) -> Result<u32, String> {
-        if f != 0x426d90 {
-            return Err(format!("Wheel contact callback {f:#x} context {c:#x}"));
-        }
-        crate::vehicle_car_contacts::car_wheel_contact_filter(self, c, p, w).map_err(failure)
+        self.contact_filter_typed(f, c, p, w).map_err(String::from)
     }
 
     fn contact_update_frame_world(&mut self, f: u32) -> Result<(), String> {
-        self.update_world(f)
+        self.update_world(f).map_err(String::from)
     }
     fn contact_frame_direction(&mut self, f: u32) -> Result<[f32; 3], String> {
-        use crate::vehicle_dynamics_prepare as math;
-        let add = |a, b| math::add::<String>(a, b).map_err(failure);
-        let mul = |a, b| math::mul::<String>(a, b).map_err(failure);
-        let div = |a, b| math::div::<String>(a, b).map_err(failure);
-        let sub = |a, b| math::sub::<String>(a, b).map_err(failure);
-        if self.read_word(f + 0xac)? & 0x20 == 0 {
-            self.update_world(f)?;
-        }
-        let mut v = self.vector(f + 0x30)?;
-        let squared = add(add(mul(v[0], v[0])?, mul(v[2], v[2])?)?, mul(v[1], v[1])?)?;
-        if f64::from(sub(squared, 1.)?.abs()) >= f64::from(1e-8_f32) {
-            if squared >= 1e-8_f32 {
-                let root = squared.sqrt();
-                crate::native_precision::record_sqrt(squared, root);
-                let reciprocal = div(1., root)?;
-                for x in &mut v {
-                    *x = mul(*x, reciprocal)?;
-                }
-            } else {
-                let axis = if v[0] != 0. {
-                    0
-                } else if v[2] != 0. {
-                    2
-                } else {
-                    1
-                };
-                v[axis] = if v[axis] < 0. { -1. } else { 1. };
-            }
-        }
-        Ok(v)
+        self.contact_frame_direction_typed(f).map_err(String::from)
     }
     fn contact_effect(&mut self, v: u32, e: VehicleContactEffect<'_>) -> Result<(), String> {
         match e {
@@ -630,7 +1143,9 @@ where
                 )
                 .map_err(failure)
             }
-            VehicleContactEffect::ImpactSound { magnitude } => self.damage(v, magnitude),
+            VehicleContactEffect::ImpactSound { magnitude } => {
+                self.damage(v, magnitude).map_err(String::from)
+            }
             VehicleContactEffect::ImpactDamage => {
                 let audio = self.audio.clone();
                 let volume = self.volume()?;
@@ -669,7 +1184,7 @@ where
         Ok(())
     }
     fn body_collision_clear_order(&mut self) -> Result<(), String> {
-        self.clear_order(0x63d9fc)
+        self.clear_order(0x63d9fc).map_err(String::from)
     }
     fn body_collision_insert(
         &mut self,
@@ -684,7 +1199,7 @@ where
         .map_err(failure)
     }
     fn body_collision_update_world(&mut self, f: u32) -> Result<(), String> {
-        self.update_world(f)
+        self.update_world(f).map_err(String::from)
     }
     fn body_collision_filter(&mut self, f: VehicleBodyCollisionFilter) -> Result<(), String> {
         crate::vehicle_dynamics_body_collision::set_body_collision_filter(self, f)
@@ -694,25 +1209,7 @@ where
             .map(|hit| hit.is_some())
     }
     fn body_collision_volume(&mut self, q: VehicleBodyVolumeSweep) -> Result<bool, String> {
-        let bounds = [self.vector(q.volume)?, self.vector(q.volume + 12)?];
-        let p = crate::collision_swept_box::BoxParam::new(
-            &crate::collision_swept_box::BoxSweepRequest {
-                bounds,
-                first_matrix: q.previous,
-                second_matrix: q.current,
-                vectors: [q.displacement, q.auxiliary, q.up],
-                dynamic_mask: q.mask,
-                static_mask: q.flags,
-            },
-        )
-        .map_err(failure)?;
-        if p.dynamic_mask != u32::MAX
-            && crate::dynamic_collision_queries::box_query::box_in_dynamics(self, 0x647f48, &p)
-                .map_err(failure)?
-        {
-            return Ok(true);
-        }
-        crate::collision_swept_box::test_d_box_static(self.world.collision(), &p).map_err(failure)
+        self.body_collision_volume_typed(q).map_err(String::from)
     }
 }
 impl<B> VehicleBodyCollisionResponseBackend for CarRuntimeSimulationBackend<'_, '_, B>
@@ -721,7 +1218,7 @@ where
     B::Error: std::fmt::Debug,
 {
     fn body_collision_clear_fine_order(&mut self) -> Result<(), String> {
-        self.clear_order(0x63d9ec)
+        self.clear_order(0x63d9ec).map_err(String::from)
     }
     fn body_collision_fine_sphere(
         &mut self,
@@ -763,25 +1260,11 @@ where
     B::Error: std::fmt::Debug,
 {
     fn damage_virtual(&mut self, object: u32, slot: u32, args: &[u32]) -> Result<u32, String> {
-        if args.len() > 4 {
-            return Err("Damage mesh virtual argument range".into());
-        }
-        let mut arguments = [0; 4];
-        arguments[..args.len()].copy_from_slice(args);
-        self.frames
-            .vehicle_resource_effect(
-                self.memory.reborrow(),
-                VehicleResourceEffect::MeshVirtual {
-                    object,
-                    slot,
-                    arguments,
-                    count: args.len() as u8,
-                },
-            )
-            .map_err(failure)
+        self.damage_virtual_typed(object, slot, args)
+            .map_err(String::from)
     }
     fn damage_update_world(&mut self, frame: u32) -> Result<(), String> {
-        self.update_world(frame)
+        self.update_world(frame).map_err(String::from)
     }
     fn damage_rand(&mut self) -> Result<i32, String> {
         self.vehicle_update_rand()
@@ -848,21 +1331,8 @@ where
         Ok(())
     }
     fn damage_lamp_switch(&mut self, v: u32, index: u32, side: u32) -> Result<(), String> {
-        // Original C_Vehicle breakage dispatch (GAME 0x4d6580): the exact
-        // record lookup, state-flag writes and virtual-intent selection
-        // run here; the frame virtuals stage into the session queue for
-        // the future component owner instead of aborting the tick.
-        let calls = crate::vehicle_damage::vehicle_breakage_dispatch(self, v, index, side)
-            .map_err(failure)?;
-        self.state
-            .lamp_breaks
-            .push(crate::vehicle_damage::LampBreakRequest {
-                vehicle: v,
-                index,
-                side,
-                calls,
-            });
-        Ok(())
+        self.damage_lamp_switch_typed(v, index, side)
+            .map_err(String::from)
     }
 }
 impl<B> crate::vehicle_damage::VehicleDamageBackend for CarRuntimeSimulationBackend<'_, '_, B>
@@ -904,7 +1374,7 @@ where
         &mut self,
         e: crate::vehicle_runtime_effects::FrameEffect,
     ) -> Result<(), String> {
-        self.frame_effect(e)
+        self.frame_effect(e).map_err(String::from)
     }
     fn skid_primitive_properties(&mut self, p: u32) -> Result<u32, String> {
         self.contact_primitive_properties(p)
@@ -1114,14 +1584,8 @@ where
         self.contact_primitive_properties(p)
     }
     fn body_static_descriptor_owner(&mut self, p: u32) -> Result<u32, String> {
-        if self.world.collision().primitive(p).is_some() {
-            return Err(format!(
-                "Dynamic actor owner for static-world descriptor {p}"
-            ));
-        }
-        // Dynamic descriptors are canonical records created by the original
-        // car/physical-object initializers; +44 is their actual actor owner.
-        self.read_word(p.wrapping_add(0x44))
+        self.body_static_descriptor_owner_typed(p)
+            .map_err(String::from)
     }
     fn body_dynamic_flags(
         &mut self,
@@ -1301,7 +1765,9 @@ where
                 )
                 .map_err(failure)
             }
-            VehicleBodyStaticEffect::AdditionalDamage { strength } => self.damage(v, strength),
+            VehicleBodyStaticEffect::AdditionalDamage { strength } => {
+                self.damage(v, strength).map_err(String::from)
+            }
         }
     }
     fn body_static_damage_timer(
@@ -1322,23 +1788,25 @@ where
     fn vehicle_update_effect(&mut self, v: u32, e: VehicleUpdateEffect) -> Result<(), String> {
         match e {
             VehicleUpdateEffect::ModelUpdate { frame } => {
-                let key = self.frames.frame_key(frame).map_err(failure)?;
+                let key = self.frame_key_typed(frame, "ModelUpdate")?;
                 self.frames.arena_mut().graph.update(key).map_err(failure)
             }
             VehicleUpdateEffect::ScenePosition { frame, position } => {
-                let p = self.vector(position)?;
+                let p = self.vector_typed(position)?;
                 let scene_address = self.read_word(0x63d9d4)?;
                 let scene = crate::scene_ownership::SceneKey(
-                    self.frames.frame_key(scene_address).map_err(failure)?,
+                    self.frame_key_typed(scene_address, "ScenePosition.scene")?,
                 );
-                let key = self.frames.frame_key(frame).map_err(failure)?;
+                let key = self.frame_key_typed(frame, "ScenePosition.frame")?;
                 self.frames
                     .arena_mut()
                     .set_frame_sector_pos(scene, key, p)
                     .map(|_| ())
                     .map_err(failure)
             }
-            VehicleUpdateEffect::WheelSkid { index, emit } => self.wheel_skid(v, index, emit),
+            VehicleUpdateEffect::WheelSkid { index, emit } => {
+                self.wheel_skid(v, index, emit).map_err(String::from)
+            }
             VehicleUpdateEffect::DynamicUpdate { object } => {
                 crate::dynamic_collision_manager::dyn_update(self, 0x647f48, object)
                     .map_err(failure)
@@ -1349,10 +1817,10 @@ where
                 direction,
                 angle,
             } => {
-                let direction = self.vector(direction)?;
+                let direction = self.vector_typed(direction)?;
                 let rotation =
                     SQuat::try_make_frame_direction(direction, angle).map_err(failure)?;
-                let key = self.frames.frame_key(frame).map_err(failure)?;
+                let key = self.frame_key_typed(frame, "SteeringVisual")?;
                 let state = self
                     .frames
                     .arena_mut()
@@ -1365,13 +1833,13 @@ where
             }
             VehicleUpdateEffect::Windows { seconds } => {
                 crate::vehicle_runtime_effects::vehicle_windows(self, v, seconds, |b, e| {
-                    b.frame_effect(e)
+                    b.frame_effect(e).map_err(String::from)
                 })
                 .map_err(failure)
             }
             VehicleUpdateEffect::Strips { seconds } => {
                 crate::vehicle_runtime_effects::vehicle_strips(self, v, seconds, |b, e| {
-                    b.frame_effect(e)
+                    b.frame_effect(e).map_err(String::from)
                 })
                 .map_err(failure)
             }
@@ -1408,7 +1876,9 @@ where
                 .game_vehicle_dependency(self.memory.reborrow(), v, 0x4d6840, [0, 0])
                 .map(|_| ())
                 .map_err(failure),
-            VehicleUpdateEffect::SteeringWheels { seconds } => self.steering(seconds),
+            VehicleUpdateEffect::SteeringWheels { seconds } => {
+                self.steering(seconds).map_err(String::from)
+            }
             VehicleUpdateEffect::RotationWheels { seconds } => {
                 VehicleWheelPoseState::from_bytes(self.memory.vehicle_bytes_mut())
                     .update_rotation_wheels(seconds, self.frames)
@@ -1449,10 +1919,10 @@ where
         }
     }
     fn vehicle_scene_sample(&mut self, p: u32) -> Result<f32, String> {
-        let position = self.vector(p)?;
+        let position = self.vector_typed(p)?;
         let scene_address = self.read_word(0x63d9d4)?;
         let scene = crate::scene_ownership::SceneKey(
-            self.frames.frame_key(scene_address).map_err(failure)?,
+            self.frame_key_typed(scene_address, "vehicle_scene_sample")?,
         );
         crate::scene_lightness::scene_lightness(self.frames.arena_mut(), scene, position)
             .map_err(failure)
@@ -1541,6 +2011,103 @@ mod tests {
         assert_eq!(memory.read_word(0x63da00).unwrap(), coarse);
         assert_eq!(state.destructors, vec![0x4ea9e0, 0x4ea9c0]);
         assert!(state.cleanup(&mut memory).is_err());
+    }
+
+    #[test]
+    fn car_sim_error_variants_display_and_typed_cleanup_errors() {
+        let variants = [
+            (
+                CarSimError::InvalidVehicleHandle { handle: 0x0 },
+                "invalid vehicle handle 0x0",
+            ),
+            (
+                CarSimError::InvalidFrameHandle {
+                    frame: 0x42,
+                    context: "FrameEffect::Update",
+                },
+                "FrameEffect::Update: invalid frame handle 0x42",
+            ),
+            (
+                CarSimError::MemoryAccess {
+                    address: 0x63d9f0,
+                    op: "read_word",
+                },
+                "simulation memory read_word failed at 0x63d9f0",
+            ),
+            (
+                CarSimError::CollisionQuery {
+                    stage: "prepare_line_query",
+                    detail: "invalid ray".into(),
+                },
+                "prepare_line_query: invalid ray",
+            ),
+            (
+                CarSimError::ContactMaterial {
+                    primitive: 7,
+                    detail: "Wheel contact callback 0x1 context 0x2".into(),
+                },
+                "Wheel contact callback 0x1 context 0x2 (primitive 7)",
+            ),
+            (
+                CarSimError::DamageDispatch {
+                    object: 0x1000,
+                    slot: 3,
+                    detail: "Damage mesh virtual argument range".into(),
+                },
+                "Damage mesh virtual argument range (object 0x1000, slot 3)",
+            ),
+            (
+                CarSimError::NonFiniteValue {
+                    field: "damage.strength",
+                },
+                "non-finite simulation value in damage.strength",
+            ),
+            (
+                CarSimError::Backend {
+                    detail: "Simulation exit callbacks already started".into(),
+                },
+                "Simulation exit callbacks already started",
+            ),
+        ];
+        for (err, expected) in variants {
+            assert_eq!(err.to_string(), expected);
+            assert_eq!(String::from(err.clone()), expected);
+            let as_std: &dyn std::error::Error = &err;
+            assert_eq!(as_std.to_string(), expected);
+        }
+
+        let mut memory = VehicleFrameMemory::default();
+        let mut state = SimulationState {
+            destructors: vec![0xdeadbeef],
+            ..SimulationState::default()
+        };
+        assert_eq!(
+            state.cleanup_typed(&mut memory),
+            Err(CarSimError::Backend {
+                detail: "Unknown simulation exit callback 0xdeadbeef".into(),
+            })
+        );
+        assert_eq!(
+            state.cleanup_typed(&mut memory),
+            Err(CarSimError::Backend {
+                detail: "Simulation exit callbacks already started".into(),
+            })
+        );
+
+        let mut mem_fail = VehicleFrameMemory::default();
+        mem_fail.map_bytes(0x63d9ec, &[0; 32]).unwrap();
+        mem_fail.write_word(0x63d9f0, 0x12345678).unwrap();
+        let mut state_mem = SimulationState {
+            destructors: vec![0x4ea9c0],
+            ..SimulationState::default()
+        };
+        assert_eq!(
+            state_mem.cleanup_typed(&mut mem_fail),
+            Err(CarSimError::MemoryAccess {
+                address: 0x12345678,
+                op: "free",
+            })
+        );
     }
 }
 

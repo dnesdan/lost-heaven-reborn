@@ -131,6 +131,7 @@ pub(super) fn resolve_planar_reflection_config(
             plane_y,
             ripple_strength: 0.012,
             scale_divisor: 2,
+            ..PlanarReflectionConfig::default()
         }
     } else if is_planar_reflection_mission(mission) {
         PlanarReflectionConfig {
@@ -138,6 +139,7 @@ pub(super) fn resolve_planar_reflection_config(
             plane_y: -4.8,
             ripple_strength: 0.012,
             scale_divisor: 2,
+            ..PlanarReflectionConfig::default()
         }
     } else {
         PlanarReflectionConfig::default()
@@ -284,10 +286,15 @@ pub(super) struct OptionsMenuKeyResult {
     pub(super) changed_or_closed: bool,
 }
 
+fn is_token_bound_to_any_action(bindings: &KeyBindings, token: &str) -> bool {
+    BindableAction::ALL
+        .iter()
+        .any(|&action| bindings.matches_token(action, token))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_options_menu_key(
-    options_menu_open: &mut bool,
-    options_selected_index: &mut usize,
+    options_state: &mut shared_bridge::OptionsModalState,
     options: &mut GameOptions,
     input: &mut InteractiveInputTracker,
     code: KeyCode,
@@ -296,8 +303,14 @@ pub(super) fn handle_options_menu_key(
     is_synthetic: bool,
 ) -> OptionsMenuKeyResult {
     if state == ElementState::Released {
-        if *options_menu_open {
-            let _ = input.on_key(code, state, repeat, is_synthetic);
+        if options_state.open {
+            let _ = input.on_key_with_bindings(
+                code,
+                state,
+                repeat,
+                is_synthetic,
+                &options.key_bindings,
+            );
             return OptionsMenuKeyResult {
                 consumed: true,
                 changed_or_closed: false,
@@ -307,37 +320,36 @@ pub(super) fn handle_options_menu_key(
     }
     if is_synthetic {
         return OptionsMenuKeyResult {
-            consumed: *options_menu_open,
+            consumed: options_state.open,
             changed_or_closed: false,
         };
     }
-    if code == KeyCode::KeyO && !repeat {
-        if *options_menu_open {
-            *options_menu_open = false;
+    if code == KeyCode::KeyO
+        && !repeat
+        && !options_state.controls_open
+        && options_state.awaiting_rebind.is_none()
+        && options_state.pending_conflict.is_none()
+    {
+        if options_state.open {
+            options_state.close();
             return OptionsMenuKeyResult {
                 consumed: true,
                 changed_or_closed: true,
             };
         }
-        *options_menu_open = true;
-        *options_selected_index = 0;
-        input.on_focus_lost();
-        return OptionsMenuKeyResult {
-            consumed: true,
-            changed_or_closed: false,
-        };
+        if !is_token_bound_to_any_action(&options.key_bindings, "KeyO") {
+            options_state.open_root();
+            input.on_focus_lost();
+            return OptionsMenuKeyResult {
+                consumed: true,
+                changed_or_closed: false,
+            };
+        }
     }
-    if !*options_menu_open {
+    if !options_state.open {
         return OptionsMenuKeyResult::default();
     }
-    match shared_bridge::handle_open_options_menu_key(
-        options_menu_open,
-        options_selected_index,
-        options,
-        code,
-        false,
-        repeat,
-    ) {
+    match shared_bridge::handle_options_modal_key(options_state, options, code, repeat) {
         shared_bridge::OptionsMenuKeyOutcome::RefreshOverlay { save } => OptionsMenuKeyResult {
             consumed: true,
             changed_or_closed: save,
@@ -349,9 +361,10 @@ pub(super) fn handle_options_menu_key(
     }
 }
 
-pub(super) fn handle_full_map_key(
+pub(super) fn handle_full_map_key_with_bindings(
     full_map_open: &mut bool,
     pause_menu_open: bool,
+    bindings: &KeyBindings,
     code: KeyCode,
     state: ElementState,
     repeat: bool,
@@ -362,6 +375,12 @@ pub(super) fn handle_full_map_key(
     }
     match code {
         KeyCode::Tab | KeyCode::KeyM => {
+            if !*full_map_open {
+                let token = if code == KeyCode::Tab { "Tab" } else { "KeyM" };
+                if is_token_bound_to_any_action(bindings, token) {
+                    return false;
+                }
+            }
             *full_map_open = !*full_map_open;
             true
         }
@@ -371,6 +390,26 @@ pub(super) fn handle_full_map_key(
         }
         _ => false,
     }
+}
+
+#[cfg(test)]
+pub(super) fn handle_full_map_key(
+    full_map_open: &mut bool,
+    pause_menu_open: bool,
+    code: KeyCode,
+    state: ElementState,
+    repeat: bool,
+    is_synthetic: bool,
+) -> bool {
+    handle_full_map_key_with_bindings(
+        full_map_open,
+        pause_menu_open,
+        &KeyBindings::default(),
+        code,
+        state,
+        repeat,
+        is_synthetic,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -519,7 +558,7 @@ impl LiveGameplaySessionController {
         repeat: bool,
         is_synthetic: bool,
     ) -> bool {
-        if !self.session.campaign_failed() || self.pause_menu_open || self.options_menu_open {
+        if !self.session.campaign_failed() || self.pause_menu_open || self.options_state.open {
             return false;
         }
         if let Some(action) = failure_key(&mut self.session, code, state, repeat, is_synthetic) {
@@ -558,10 +597,9 @@ impl LiveGameplaySessionController {
         repeat: bool,
         is_synthetic: bool,
     ) -> bool {
-        let was_options_open = self.options_menu_open;
+        let was_options_open = self.options_state.open;
         let options_result = handle_options_menu_key(
-            &mut self.options_menu_open,
-            &mut self.options_selected_index,
+            &mut self.options_state,
             &mut self.options,
             &mut self.input,
             code,
@@ -572,7 +610,7 @@ impl LiveGameplaySessionController {
         if !options_result.consumed {
             return false;
         }
-        if !was_options_open && self.options_menu_open {
+        if !was_options_open && self.options_state.open {
             let tick_state = self.session.gameplay_tick_state_mut();
             tick_state.salieri_garage.close();
             tick_state.yellow_pete_gunshop.close();
@@ -580,7 +618,7 @@ impl LiveGameplaySessionController {
         if options_result.changed_or_closed {
             self.apply_and_save_options();
         }
-        if was_options_open && !self.options_menu_open && !self.pause_menu_open {
+        if was_options_open && !self.options_state.open && !self.pause_menu_open {
             self.reset_redraw_clock();
         }
         true
@@ -633,7 +671,7 @@ impl LiveGameplaySessionController {
         is_synthetic: bool,
     ) -> bool {
         let championship_modal_open = self.session.gameplay_tick_state().championship_modal_open();
-        if self.pause_menu_open || self.options_menu_open || championship_modal_open {
+        if self.pause_menu_open || self.options_state.open || championship_modal_open {
             return false;
         }
         if self.handle_city_service_hotkey(code, state, repeat, is_synthetic) {
@@ -926,9 +964,10 @@ impl LiveGameplaySessionController {
             self.full_map_open = false;
             return false;
         }
-        handle_full_map_key(
+        handle_full_map_key_with_bindings(
             &mut self.full_map_open,
             self.pause_menu_open,
+            &self.options.key_bindings,
             code,
             state,
             repeat,
@@ -948,7 +987,7 @@ impl LiveGameplaySessionController {
             && !repeat
             && !is_synthetic
             && !self.pause_menu_open
-            && !self.options_menu_open
+            && !self.options_state.open
             && !self.full_map_open
             && self
                 .session
@@ -1069,12 +1108,11 @@ impl LiveGameplaySessionController {
             }
             PauseMenuCommand::OpenOptions => {
                 self.save_slot_picker = None;
-                self.options_menu_open = true;
-                self.options_selected_index = 0;
+                self.options_state.open_root();
                 self.input.on_focus_lost();
             }
         }
-        if was_paused && !self.pause_menu_open && !self.options_menu_open {
+        if was_paused && !self.pause_menu_open && !self.options_state.open {
             self.save_slot_picker = None;
             self.reset_redraw_clock();
         }
@@ -1089,7 +1127,7 @@ impl LiveGameplaySessionController {
         is_synthetic: bool,
     ) -> bool {
         let open = self.session.gameplay_tick_state().championship_modal_open();
-        if !open || self.pause_menu_open || self.options_menu_open {
+        if !open || self.pause_menu_open || self.options_state.open {
             return false;
         }
         if state != ElementState::Pressed || repeat || is_synthetic {
@@ -1136,7 +1174,7 @@ impl LiveGameplaySessionController {
             && !repeat
             && !is_synthetic
             && !self.pause_menu_open
-            && !self.options_menu_open
+            && !self.options_state.open
             && self.session.requires_scene_retry()
         {
             self.full_map_open = false;
@@ -1145,7 +1183,7 @@ impl LiveGameplaySessionController {
         }
         if handle_next_chapter_enter_key(
             self.session.manual_campaign_transition_target(),
-            self.options_menu_open,
+            self.options_state.open,
             self.full_map_open,
             self.pause_menu_open,
             &mut self.pending_pause_action,
@@ -1163,5 +1201,124 @@ impl LiveGameplaySessionController {
             is_synthetic,
             &self.options.key_bindings,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_o_routes_to_gameplay_when_bound_to_interact_and_opens_options_under_defaults() {
+        let mut options_state = shared_bridge::OptionsModalState::default();
+        let mut options = GameOptions::default();
+        let mut input = InteractiveInputTracker::default();
+
+        // Under default bindings, KeyO opens the Options menu.
+        let default_res = handle_options_menu_key(
+            &mut options_state,
+            &mut options,
+            &mut input,
+            KeyCode::KeyO,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert!(default_res.consumed);
+        assert!(options_state.open);
+
+        options_state.close();
+
+        // When Interact is bound to KeyO, pressing KeyO in live gameplay must NOT open Options.
+        assert!(options
+            .key_bindings
+            .rebind(BindableAction::Interact, "KeyO"));
+        let rebound_res = handle_options_menu_key(
+            &mut options_state,
+            &mut options,
+            &mut input,
+            KeyCode::KeyO,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert!(!rebound_res.consumed);
+        assert!(!options_state.open);
+
+        // Forwarding the unconsumed KeyO to gameplay input triggers Interact.
+        let _ = input.on_key_with_bindings(
+            KeyCode::KeyO,
+            ElementState::Pressed,
+            false,
+            false,
+            &options.key_bindings,
+        );
+        let tick_input = input.take_tick_input_with_options(&options);
+        assert!(tick_input.enter_exit_car_pressed);
+    }
+
+    #[test]
+    fn key_m_and_tab_skip_full_map_shortcut_when_bound_to_gameplay_action() {
+        let mut full_map_open = false;
+        let mut bindings = KeyBindings::default();
+
+        // Default bindings allow both KeyM and Tab to toggle the map.
+        assert!(handle_full_map_key_with_bindings(
+            &mut full_map_open,
+            false,
+            &bindings,
+            KeyCode::KeyM,
+            ElementState::Pressed,
+            false,
+            false,
+        ));
+        assert!(full_map_open);
+        assert!(handle_full_map_key_with_bindings(
+            &mut full_map_open,
+            false,
+            &bindings,
+            KeyCode::Tab,
+            ElementState::Pressed,
+            false,
+            false,
+        ));
+        assert!(!full_map_open);
+
+        // Rebinding Interact to KeyM stops KeyM from hijacking gameplay while Tab still opens map.
+        assert!(bindings.rebind(BindableAction::Interact, "KeyM"));
+        assert!(!handle_full_map_key_with_bindings(
+            &mut full_map_open,
+            false,
+            &bindings,
+            KeyCode::KeyM,
+            ElementState::Pressed,
+            false,
+            false,
+        ));
+        assert!(!full_map_open);
+        assert!(handle_full_map_key_with_bindings(
+            &mut full_map_open,
+            false,
+            &bindings,
+            KeyCode::Tab,
+            ElementState::Pressed,
+            false,
+            false,
+        ));
+        assert!(full_map_open);
+        full_map_open = false;
+
+        // Rebinding Reload to Tab stops Tab from opening the map as well.
+        assert!(bindings.rebind(BindableAction::Reload, "Tab"));
+        assert!(!handle_full_map_key_with_bindings(
+            &mut full_map_open,
+            false,
+            &bindings,
+            KeyCode::Tab,
+            ElementState::Pressed,
+            false,
+            false,
+        ));
+        assert!(!full_map_open);
     }
 }

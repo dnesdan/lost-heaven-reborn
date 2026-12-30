@@ -836,6 +836,80 @@ impl MissionLoadSession {
             self.gameplay_tick.vehicle_drive.current_y = flush_pc24(cur_pos[1]);
         }
 
+        // Evaluate ported `C_Vehicle` 4-wheel raycast suspension (`vehicle_contacts`)
+        // and native drivetrain (`vehicle_controls` + `vehicle_drivetrain`) before
+        // stepping 6-DOF integration, falling back cleanly when unavailable.
+        let pre_vel_xz = self
+            .gameplay_tick
+            .vehicle_drive
+            .world_velocity_xz(self.gameplay_tick.player_yaw);
+        let pre_vel_3d = [
+            pre_vel_xz[0],
+            self.gameplay_tick.vehicle_drive.vertical_vel_mps,
+            pre_vel_xz[1],
+        ];
+        let pre_ang_vel = [
+            self.gameplay_tick.vehicle_drive.body_pitch_vel,
+            self.gameplay_tick.vehicle_drive.yaw_vel_rps,
+            self.gameplay_tick.vehicle_drive.body_roll_vel,
+        ];
+        let pre_speed_mps = self.gameplay_tick.vehicle_drive.speed_mps;
+        let rain_intensity = self.gameplay_tick.weather_particles.rain_intensity;
+        let engine_stalled = self.gameplay_tick.player_vehicle_disabled() || championship_hold_grid;
+
+        let (native_contacts, native_drivetrain) = if let Some(loader) = self.loader.as_mut() {
+            if let Ok((car, services)) = loader.content.actors.world.car_and_services_mut(car_actor)
+            {
+                let contacts = crate::session_vehicle_native_sim::step_native_wheel_contacts(
+                    car,
+                    services,
+                    &mut self.arena,
+                    Some(self.installation.as_ref()),
+                    &self.collision,
+                    car_frame,
+                    pre_vel_3d,
+                    pre_ang_vel,
+                    pre_speed_mps,
+                    rain_intensity,
+                    dt_sec,
+                );
+                let drivetrain = crate::session_vehicle_native_sim::step_native_drivetrain(
+                    car,
+                    services,
+                    &mut self.arena,
+                    Some(self.installation.as_ref()),
+                    crate::session_vehicle_native_sim::NativeDrivetrainInput {
+                        throttle,
+                        brake: brake_or_rev,
+                        handbrake,
+                        steer: steer_input,
+                        manual_transmission: input.manual_transmission,
+                        manual_shift_delta: input.manual_shift_delta,
+                        fuel_empty,
+                        engine_stalled,
+                        speed_mps: pre_speed_mps,
+                        dt_s: dt_sec,
+                    },
+                );
+                (contacts, drivetrain)
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
+        let effective_slope_sin = native_contacts
+            .as_ref()
+            .filter(|c| c.grounded_wheels >= 2 && c.pitch_rad.is_finite())
+            .map_or(slope_sin, |c| c.pitch_rad.sin().clamp(-0.65, 0.65));
+        let effective_surface_grip = native_contacts
+            .as_ref()
+            .filter(|c| {
+                c.grounded_wheels > 0 && c.weighted_grip.is_finite() && c.weighted_grip > 0.0
+            })
+            .map_or(surface_grip, |c| c.weighted_grip);
+
         let drive = step_vehicle_drive_6dof(
             &mut self.gameplay_tick.vehicle_drive,
             &params,
@@ -849,12 +923,13 @@ impl MissionLoadSession {
                 fuel_empty,
             },
             VehicleDrive6DofInput {
-                slope_sin,
-                surface_grip,
+                slope_sin: effective_slope_sin,
+                surface_grip: effective_surface_grip,
                 ground_y: ground_y_opt,
                 external_vel_impulse_xz: [0.0, 0.0],
                 external_yaw_impulse: 0.0,
                 heading_yaw_rad: self.gameplay_tick.player_yaw,
+                native_drivetrain,
             },
             dt_sec,
         );
@@ -1024,7 +1099,27 @@ impl MissionLoadSession {
             center_y,
             next_z - fwd_z * CAR_SLOPE_HALF_SPAN_M,
         ]);
-        let slope_dy = ((front_y - rear_y) / (CAR_SLOPE_HALF_SPAN_M * 2.0)).clamp(-0.45, 0.45);
+        let (slope_dy, native_plane_roll) = if let Some(ref contacts) = native_contacts {
+            if contacts.grounded_wheels >= 2
+                && contacts.pitch_rad.is_finite()
+                && contacts.roll_rad.is_finite()
+            {
+                (
+                    contacts.pitch_rad.tan().clamp(-0.45, 0.45),
+                    contacts.roll_rad.clamp(-0.30, 0.30),
+                )
+            } else {
+                (
+                    ((front_y - rear_y) / (CAR_SLOPE_HALF_SPAN_M * 2.0)).clamp(-0.45, 0.45),
+                    0.0,
+                )
+            }
+        } else {
+            (
+                ((front_y - rear_y) / (CAR_SLOPE_HALF_SPAN_M * 2.0)).clamp(-0.45, 0.45),
+                0.0,
+            )
+        };
         let droop_pitch = if any_punctured {
             (rear_flats as f32 - front_flats as f32).clamp(-1.0, 1.0) * 0.035
         } else {
@@ -1039,7 +1134,7 @@ impl MissionLoadSession {
             self.gameplay_tick.player_yaw,
             slope_dy,
             drive.body_pitch_rad + droop_pitch,
-            drive.body_roll_rad + droop_roll,
+            drive.body_roll_rad + droop_roll + native_plane_roll,
         );
         let total_roll = flush_pc24((body_roll + drive.rollover_angle_rad).clamp(-PI, PI));
         let next_pos = [next_x, center_y, next_z];
@@ -1093,6 +1188,45 @@ impl MissionLoadSession {
             drive.body_pitch_rad,
             drive.body_roll_rad,
         );
+        // Apply per-wheel raycast suspension compression offset on `WHL0/WHR0/WHL1/WHR1`
+        // directly from `WheelRest` (preserving `WheelRest` & `PUNCTURED_WHEEL_TUCK_Y_M`).
+        if let Some(ref contacts) = native_contacts {
+            for &wheel_frame in wheels.front.iter().chain(&wheels.rear) {
+                let slot = classify_wheel_slot_for_frame(&self.arena, wheel_frame, None);
+                let sample = contacts
+                    .wheels
+                    .iter()
+                    .find(|w| w.frame_key == Some(wheel_frame))
+                    .or_else(|| {
+                        let s = slot?;
+                        contacts.wheels.iter().find(|w| {
+                            let is_front = w.local_pos[2] >= 0.0;
+                            let is_right = w.local_pos[0] >= 0.0;
+                            let mapped = match (is_front, is_right) {
+                                (true, false) => 0,
+                                (true, true) => 1,
+                                (false, false) => 2,
+                                (false, true) => 3,
+                            };
+                            mapped == s
+                        })
+                    });
+                let Some(sample) = sample else {
+                    continue;
+                };
+                if sample.dropped_out || !sample.compression_m.is_finite() {
+                    continue;
+                }
+                let Some(mut local) = self.resting_wheel_position(wheel_frame) else {
+                    continue;
+                };
+                if slot.is_some_and(|s| pw[s]) {
+                    local[1] += PUNCTURED_WHEEL_TUCK_Y_M;
+                }
+                local[1] = flush_pc24(local[1] + sample.compression_m.clamp(-0.19, 0.19));
+                let _ = self.arena.set_frame_position(wheel_frame, local);
+            }
+        }
         let mut sparked_slots = [false; 4];
         let emit_rim_sparks = speed.abs() > PUNCTURED_WHEEL_SPARK_MIN_SPEED_MPS;
         if !wheels.front.is_empty() {
@@ -1167,6 +1301,35 @@ impl MissionLoadSession {
                         flush_pc24(center_y + 0.04),
                         flush_pc24(next_z + right_z * lat + fwd_z * lon),
                     ]);
+                }
+            }
+        }
+
+        // Forward heavy native wheel bottom-out impacts captured by
+        // `SessionVehicleContactsBackend` into the crash & deformation pipeline.
+        if let Some(ref contacts) = native_contacts {
+            if !self.gameplay_tick.player_vehicle_disabled() && !contacts.impacts.is_empty() {
+                let mut heavy_mag = 0.0_f32;
+                for impact in &contacts.impacts {
+                    match *impact {
+                        crate::session_vehicle_native_sim::NativeWheelImpactEvent::BottomOutDamage {
+                            magnitude,
+                            ..
+                        }
+                        | crate::session_vehicle_native_sim::NativeWheelImpactEvent::ImpactSound {
+                            magnitude,
+                        } if magnitude.is_finite() && magnitude > 4.5 => {
+                            heavy_mag = heavy_mag.max(magnitude);
+                        }
+                        crate::session_vehicle_native_sim::NativeWheelImpactEvent::ImpactDamage => {
+                            heavy_mag = heavy_mag.max(6.5);
+                        }
+                        _ => {}
+                    }
+                }
+                if heavy_mag > 0.0 {
+                    let drop = heavy_mag.clamp(4.0, 14.0);
+                    self.handle_car_crash_m42(car_frame, drop, None);
                 }
             }
         }
