@@ -517,7 +517,7 @@ fn original_color(input: Output, normal: vec3<f32>, mat: MaterialParameters) -> 
  return color;
 }
 
-fn apply_reflection(world: vec3<f32>, normal: vec3<f32>, base_rgb: vec3<f32>, frag_pos: vec2<f32>, mat: MaterialParameters) -> vec3<f32> {
+fn apply_reflection(world: vec3<f32>, normal: vec3<f32>, base_rgb: vec3<f32>, base_alpha: f32, frag_pos: vec2<f32>, mat: MaterialParameters) -> vec3<f32> {
  let strength = mat.reflection.w;
  if strength <= 0.001 { return base_rgb; }
  if lab.controls.x != 0.0 && lab.controls.w >= 2.0 { return base_rgb; }
@@ -555,41 +555,57 @@ fn apply_reflection(world: vec3<f32>, normal: vec3<f32>, base_rgb: vec3<f32>, fr
  if planar_weight <= 0.001 && mat.env_params.x > 0.5 {
    let env_mode = u32(round(max(mat.env_params.y, 0.0)));
    let env_blend = u32(round(max(mat.env_params.z, 0.0)));
-   let env_scale = select(mat.env_params.w, 1.0, abs(mat.env_params.w) < 1e-5);
+   let env_scale = select(mat.env_params.w, 2.8284271, abs(mat.env_params.w) < 1e-5);
    let env_ofs = mat.flags.zw;
    var env_uv = vec2<f32>(0.5, 0.5);
    if env_mode == 0u {
-     // ENVMODE_REFLECT_Z
-     env_uv = vec2<f32>(r.x * 0.5 + 0.5, 0.5 - r.y * 0.5) * env_scale + env_ofs;
+     // ENVMODE_REFLECT_Z (LS3DF.dll 0x10067d20 parabolic sphere-map)
+     let denom_sq = 1.0 + r.z;
+     if denom_sq >= 1e-6 {
+       let inv = 1.0 / (sqrt(denom_sq) * env_scale);
+       env_uv = vec2<f32>(r.x * inv + 0.5 + env_ofs.x, -r.y * inv + 0.5 + env_ofs.y);
+     } else {
+       env_uv = vec2<f32>(0.5 + env_ofs.x, 0.5 + env_ofs.y);
+     }
    } else if env_mode == 1u {
-     // ENVMODE_REFLECT_Y
-     env_uv = vec2<f32>(r.x * 0.5 + 0.5, r.z * 0.5 + 0.5) * env_scale + env_ofs;
+     // ENVMODE_REFLECT_Y (LS3DF.dll 0x10067d20 parabolic sphere-map)
+     let denom_sq = 1.0 + r.y;
+     if denom_sq >= 1e-6 {
+       let inv = 1.0 / (sqrt(denom_sq) * env_scale);
+       env_uv = vec2<f32>(r.x * inv + 0.5 + env_ofs.x, r.z * inv + 0.5 + env_ofs.y);
+     } else {
+       env_uv = vec2<f32>(0.5 + env_ofs.x, 0.5 + env_ofs.y);
+     }
    } else if env_mode == 2u {
-     // ENVMODE_PROJECT_Y
-     env_uv = vec2<f32>(world.x, world.z) * env_scale + env_ofs;
+     // ENVMODE_PROJECT_Y (RS_ENVMAP_SCALE * env_scale * sqrt(2)/4)
+     let k = env_scale * 0.3535534;
+     env_uv = vec2<f32>(world.x * k, world.z * k);
    } else if env_mode == 3u {
      // ENVMODE_PROJECT_X
-     env_uv = vec2<f32>(world.z, -world.y) * env_scale + env_ofs;
+     let k = env_scale * 0.3535534;
+     env_uv = vec2<f32>(world.y * k, world.z * k);
    } else {
      // ENVMODE_PROJECT_Z (4u)
-     env_uv = vec2<f32>(world.x, -world.y) * env_scale + env_ofs;
+     let k = env_scale * 0.3535534;
+     env_uv = vec2<f32>(world.x * k, world.y * k);
    }
    let env_sample = textureSampleLevel(env_texture, env_sampler, env_uv, 0.0);
-   let env_tex_rgb = env_sample.rgb * mat.reflection.rgb;
+   let scene_light = clamp(lab.sun_direction_ambient.w * 0.85 + lab.sun_color_intensity.w * 0.55, 0.22, 1.0);
+   let env_tex_rgb = env_sample.rgb * mat.reflection.rgb * scene_light;
    let factor = clamp(strength, 0.0, 1.0);
    var out_rgb = base_rgb;
    if env_blend == 2u {
-     // ENVBLEND_ALPHA
-     out_rgb = mix(base_rgb, env_tex_rgb, clamp(env_sample.a * factor, 0.0, 1.0));
+     // ENVBLEND_ALPHA (D3DTOP_BLENDCURRENTALPHA: Stage-0 diffuse alpha)
+     out_rgb = mix(base_rgb, env_tex_rgb, clamp(base_alpha, 0.0, 1.0));
    } else if env_blend == 3u {
-     // ENVBLEND_MODULATE
-     out_rgb = mix(base_rgb, base_rgb * env_tex_rgb, factor);
+     // ENVBLEND_MODULATE (D3DTOP_MODULATE)
+     out_rgb = base_rgb * env_tex_rgb;
    } else if env_blend == 4u {
-     // ENVBLEND_MODULATE2X
-     out_rgb = mix(base_rgb, clamp(base_rgb * env_tex_rgb * 2.0, vec3<f32>(0.0), vec3<f32>(1.0)), factor);
+     // ENVBLEND_MODULATE2X (D3DTOP_MODULATE2X)
+     out_rgb = clamp(base_rgb * env_tex_rgb * 2.0, vec3<f32>(0.0), vec3<f32>(1.0));
    } else if env_blend == 5u {
-     // ENVBLEND_ADD
-     out_rgb = base_rgb + env_tex_rgb * factor;
+     // ENVBLEND_ADD (D3DTOP_ADD)
+     out_rgb = base_rgb + env_tex_rgb;
    } else {
      // ENVBLEND_FACTOR (1u default)
      out_rgb = mix(base_rgb, env_tex_rgb, factor);
@@ -667,9 +683,9 @@ fn shade_original(input: Output) -> vec4<f32> {
    surface_rgb *= sample_sun_shadow(input.world, shadow_scale);
  }
  surface_rgb = apply_projectors(input.world, normal, surface_rgb);
- let color = lab_color(input, vec4<f32>(surface_rgb, base.a), normal, mat.flags.x > 0.5);
- let lit = apply_dynamic_lights(input.world, normal, color.rgb);
- return vec4<f32>(apply_reflection(input.world, normal, lit, input.position.xy, mat), color.a);
+ surface_rgb = apply_dynamic_lights(input.world, normal, surface_rgb);
+ surface_rgb = apply_reflection(input.world, normal, surface_rgb, base.a, input.position.xy, mat);
+ return lab_color(input, vec4<f32>(surface_rgb, base.a), normal, mat.flags.x > 0.5);
 }
 
 @fragment fn fragment_original(input: Output) -> @location(0) vec4<f32> {

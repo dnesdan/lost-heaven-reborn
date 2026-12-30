@@ -76,12 +76,12 @@ pub(super) fn draw_health_card(
         let w = canvas.width as f32;
         let h = canvas.height as f32;
         let margin = (16.0 * sc).max(2.0);
-        let plate_w = (204.0 * sc).min((w * 0.46).max(12.0));
-        let plate_h = (42.0 * sc).min((h * 0.20).max(10.0));
+        let plate_w = (196.0 * sc).min((w * 0.44).max(12.0));
+        let plate_h = (32.0 * sc).min((h * 0.16).max(10.0));
         let px = layout.card_x.clamp(0.0, (w - plate_w).max(0.0));
         let py = (h - margin - plate_h).max(0.0);
 
-        // Subtle drop shadow + dark translucent backing for clean contrast over bright scenes.
+        // Subtle drop shadow + dark recessed empty-bar track behind missing health.
         canvas.fill_rect(
             px + 2.0 * sc,
             py + 2.0 * sc,
@@ -89,53 +89,78 @@ pub(super) fn draw_health_card(
             plate_h,
             [0, 0, 0, 125],
         );
-        canvas.fill_rect(px, py, plate_w, plate_h, [14, 11, 9, 172]);
+        canvas.fill_rect(px, py, plate_w, plate_h, [16, 10, 9, 205]);
+        canvas.stroke_rect(
+            px,
+            py,
+            plate_w,
+            plate_h,
+            (1.0 * sc).max(0.75),
+            COL_BRASS_SHADOW,
+        );
 
+        // Render Tommy's portrait at full width and clip the single baked red health bar
+        // inside `1int.tga` proportionally to `frac` (no second stacked red bar).
         let health_src = int_hud_health_src_rect(int_hud);
+        let frac = health_fraction(telemetry.health, telemetry.max_health);
+        const PORTRAIT_FRAC: f32 = 0.27;
+        let portrait_src_w = ((health_src[2] as f32) * PORTRAIT_FRAC)
+            .round()
+            .clamp(1.0, health_src[2].max(1) as f32) as u32;
+        let portrait_dst_w = (plate_w * PORTRAIT_FRAC).round().max(1.0).min(plate_w);
+        let plate_h_i = plate_h.round().max(1.0) as i32;
+
         blit_texture_region(
             canvas.rgba,
             canvas.width as u32,
             canvas.height as u32,
             int_hud,
-            health_src,
+            [health_src[0], health_src[1], portrait_src_w, health_src[3]],
             [
                 px.round() as i32,
                 py.round() as i32,
-                plate_w.round().max(1.0) as i32,
-                plate_h.round().max(1.0) as i32,
+                portrait_dst_w as i32,
+                plate_h_i,
             ],
             true,
             0.96,
         );
 
-        // Red health fill bar positioned to the right of Tommy's portrait and left of the digits.
-        let frac = health_fraction(telemetry.health, telemetry.max_health);
-        let bar_x = px + plate_w * 0.30;
-        let bar_y = py + plate_h * 0.66;
-        let bar_w = (plate_w * 0.44).max(4.0);
-        let bar_h = (plate_h * 0.22).max(2.5);
-        canvas.fill_rect(bar_x, bar_y, bar_w, bar_h, [18, 8, 8, 215]);
-        canvas.stroke_rect(
-            bar_x - 1.0,
-            bar_y - 1.0,
-            bar_w + 2.0,
-            bar_h + 2.0,
-            1.0,
-            COL_BRASS_SHADOW,
-        );
-        if frac > 0.0 {
-            let fill_w = (bar_w * frac).max(1.0);
-            canvas.fill_rect(bar_x, bar_y, fill_w, bar_h, COL_CRIMSON_BRIGHT);
-            let hi_h = (2.0 * sc).max(1.0).min(bar_h * 0.35);
-            canvas.fill_rect(bar_x, bar_y, fill_w, hi_h, [255, 190, 170, 90]);
+        let bar_src_w = health_src[2].saturating_sub(portrait_src_w);
+        let bar_dst_w = (plate_w - portrait_dst_w).max(0.0);
+        if frac > 0.0 && bar_src_w > 0 && bar_dst_w >= 1.0 {
+            let fill_src_w = ((bar_src_w as f32) * frac)
+                .round()
+                .clamp(1.0, bar_src_w as f32) as u32;
+            let fill_dst_w = (bar_dst_w * frac).round().max(1.0);
+            blit_texture_region(
+                canvas.rgba,
+                canvas.width as u32,
+                canvas.height as u32,
+                int_hud,
+                [
+                    health_src[0] + portrait_src_w,
+                    health_src[1],
+                    fill_src_w,
+                    health_src[3],
+                ],
+                [
+                    (px + portrait_dst_w).round() as i32,
+                    py.round() as i32,
+                    fill_dst_w as i32,
+                    plate_h_i,
+                ],
+                true,
+                0.96,
+            );
         }
 
         // Authentic `maps/1numbers.tga` health digits right-aligned on the plate
         // (`G_IndicatorsClass::_PridejWingLives`: 11x16 texels per digit, ITC_ALPHA).
         let health_val = telemetry.health.clamp(0, telemetry.max_health.max(0)) as u32;
         if let Some(numbers_tex) = assets.and_then(|a| a.numbers.as_ref()) {
-            let digit_w = (14.0 * sc).max(3.0).min(plate_w * 0.14);
-            let digit_h = (22.0 * sc).max(4.0).min(plate_h * 0.62);
+            let digit_w = (12.0 * sc).max(3.0).min(plate_w * 0.13);
+            let digit_h = (19.0 * sc).max(4.0).min(plate_h * 0.64);
             let mut cursor_x = px + plate_w - (6.0 * sc).max(2.0) - digit_w;
             let digit_y = py + (plate_h - digit_h) * 0.5;
             let mut rem = health_val;
@@ -179,7 +204,7 @@ pub(super) fn draw_health_card(
             }
         } else if sc >= 0.55 {
             let font = hud_font(assets);
-            let line_h = (15.0 * sc).clamp(10.0, 48.0);
+            let line_h = (13.5 * sc).clamp(9.0, 44.0);
             let health_str = format!("{health_val}");
             let hw = measure_hud_text(&health_str, font, line_h, 1);
             let rx = (px + plate_w - hw - 6.0 * sc).max(px + 4.0);
@@ -918,19 +943,19 @@ pub(super) fn draw_weapon_card(
         return;
     };
 
-    // Authentic Mafia 1 ammo/weapon plate (`maps/1int.tga`, `src_rect = [0, 1, 252, 23]`)
-    // right above Tommy's health plate when `1int.tga` is loaded.
+    // Compact Mafia 1 ammo/weapon strip (`maps/1int.tga`, `src_rect = [0, 1, 252, 23]`)
+    // neatly docked above Tommy's health plate when `1int.tga` is loaded.
     if let Some(int_hud) = assets.and_then(|a| a.int_hud.as_ref()) {
         let w = canvas.width as f32;
         let h = canvas.height as f32;
         let margin = (16.0 * sc).max(2.0);
-        let gap = (6.0 * sc).max(2.0);
-        let health_plate_h = (42.0 * sc).min((h * 0.20).max(10.0));
+        let gap = (4.0 * sc).max(2.0);
+        let health_plate_h = (32.0 * sc).min((h * 0.16).max(10.0));
         let health_plate_y = (h - margin - health_plate_h).max(0.0);
         let radar_bottom = layout.radar_cy + layout.radar_outer_r;
 
-        let plate_w = (224.0 * sc).min((w * 0.48).max(14.0));
-        let plate_h = (36.0 * sc).min((h * 0.18).max(10.0));
+        let plate_w = (196.0 * sc).min((w * 0.44).max(14.0));
+        let plate_h = (26.0 * sc).min((h * 0.14).max(10.0));
         let px = layout.card_x.clamp(0.0, (w - plate_w).max(0.0));
         let py = (health_plate_y - gap - plate_h)
             .max(radar_bottom + gap)
@@ -945,7 +970,7 @@ pub(super) fn draw_weapon_card(
             plate_h,
             [0, 0, 0, 125],
         );
-        canvas.fill_rect(px, py, plate_w, plate_h, [18, 13, 10, 188]);
+        canvas.fill_rect(px, py, plate_w, plate_h, [14, 11, 9, 185]);
 
         let ammo_src = int_hud_ammo_src_rect(int_hud);
         blit_texture_region(
@@ -961,7 +986,7 @@ pub(super) fn draw_weapon_card(
                 plate_h.round().max(1.0) as i32,
             ],
             true,
-            0.96,
+            0.86,
         );
 
         if let Some(kind) = geom.throwable {

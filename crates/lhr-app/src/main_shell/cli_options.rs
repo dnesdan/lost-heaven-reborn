@@ -101,7 +101,7 @@ pub(crate) fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Op
         capture: None,
         headless: false,
         frames: 0,
-        linear: false,
+        linear: true,
         textures: "maps".into(),
         synthetic: false,
         lab: false,
@@ -210,6 +210,7 @@ pub(crate) fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Op
             "--capture" => result.capture = Some(args.next().ok_or("Missing capture argument")?.into()),
             "--headless" => result.headless = true,
             "--linear" => result.linear = true,
+            "--nearest" => result.linear = false,
             "--frames" => result.frames = args.next().ok_or("Missing frame count")?.parse().map_err(|_| "Invalid frame count")?,
             "--synthetic" => result.synthetic = true,
             "--lab-scene" => {
@@ -236,7 +237,7 @@ pub(crate) fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Op
             "--steer-steps" => { steer_steps_set = true; result.steer_steps = args.next().ok_or("Missing steering preview step count")?.parse().map_err(|_| "Invalid steering preview step count")?; },
             "--help" => return Err(concat!(
                 "Usage: lhr-engine [--synthetic | --root DIRECTORY [--model RELATIVE_4DS [--animation RELATIVE_5DS] | --mission NAME]] ",
-                "[--car-driving | --car-inspection [--steer VALUE [--steer-steps N]]] [--textures RELATIVE_DIRECTORY] [--headless --capture PNG [--animation-steps N]] [--frames N] [--linear]. ",
+                "[--car-driving | --car-inspection [--steer VALUE [--steer-steps N]]] [--textures RELATIVE_DIRECTORY] [--headless --capture PNG [--animation-steps N]] [--frames N] [--linear | --nearest]. ",
                 "--lab requires --features engine-lab and a native window. It opens scenes/models, environment previews, camera and model tools, presets and actual driving input. F1 panel, F2 pause, F3 16 ms step, F4 reload. --synthetic --lab starts the public gallery; --root may also supply its asset browser. --lab-scene gallery|courtyard|primitives|lights selects a public --synthetic scene, including headless captures. --lab-preset FILE.lhr-lab loads presentation settings for --lab or --headless. --capture omits the Lab overlay. ",
                 "--mission-load-probe --root DIRECTORY --mission NAME [--probe-model-dir DIRECTORY ...] [[--probe-render-capture PNG] [--probe-refuse-loading-present N] | --probe-window-pc24-layout SCALE_X,SCALE_Y,LEFT_MARGIN] runs the shared load-session diagnostic. The window presents the Open and Init loading frames and the reached Init Scene on one swapchain, then stops at the first unowned step; it is not playable. A refused loading-screen present (0-based) exercises the Open stop and its disposal. Optional GPU capture renders the actual retained mission Scene, and does not execute gameplay. Other presentation and playback flags are excluded. ",
                 "--freeride-start-probe --root DIRECTORY [--probe-model-dir DIRECTORY ...] [--freeride-selection CAR,FLAGS,LOCATION,TRAFFIC,PEDESTRIANS,POLICE] [--probe-render-capture PNG | --probe-window-pc24-layout SCALE_X,SCALE_Y,LEFT_MARGIN] diagnoses original Freeride startup. Optional selection is explicit StoreA/StoreB input, not menu execution. Capture draws only the reached Init Scene frame. Window mode explicitly supplies diagnostic layout and PC24 nearest precision for Open/Init loading frames on one swapchain; it is not playable. No implicit selection or filename fallback. ",
@@ -252,7 +253,7 @@ pub(crate) fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Op
                 "Root alone opens the original Czech main menu (Nová hra / Volná jízda / Konec). ",
                 "Menu: arrows, Tab/Shift+Tab, Enter or mouse (1 = Nová hra live MISE01, F/2 or click Volná jízda = live Freeride, Esc/Konec = exit). Inside live gameplay (WASD, Shift/Space, E enter/exit car, H horn, arrows orbit, C camera, F12 screenshot), Esc tears down the session with zero leaks and returns seamlessly to the Czech main menu. ",
                 "Scene inspection: arrows orbit, W/S zoom. --animation alone admits a matched single-root position track. Add --skeletal-animation for sequential skeletal slot0 mode2 playback, or --sample-animation-ms MS for one independent skeletal pose. Original profile, cutscene, mission-script and gameplay execution are not implemented. ",
-                "Sampling is provisional nearest (or --linear), not verified original behavior."
+                "Texture sampling defaults to bilinear filtering (pass --nearest for nearest-neighbor; --linear is accepted for compatibility)."
             ).into()),
             _ => return Err("Unknown command option".into()),
         }
@@ -261,7 +262,7 @@ pub(crate) fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Op
         for option in &provided_options {
             if !matches!(
                 option.as_str(),
-                "--play-video" | "--play-video-capture" | "--root" | "--linear"
+                "--play-video" | "--play-video-capture" | "--root" | "--linear" | "--nearest"
             ) {
                 return Err(format!("{option} is not used by --play-video; omit it"));
             }
@@ -278,7 +279,12 @@ pub(crate) fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Op
         for option in &provided_options {
             if !matches!(
                 option.as_str(),
-                "--play-mission" | "--root" | "--mission" | "--freeride-selection" | "--linear"
+                "--play-mission"
+                    | "--root"
+                    | "--mission"
+                    | "--freeride-selection"
+                    | "--linear"
+                    | "--nearest"
             ) {
                 return Err(format!("{option} is not used by --play-mission; omit it"));
             }
@@ -302,6 +308,7 @@ pub(crate) fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Op
                     | "--gameplay-sequence-dir"
                     | "--gameplay-sequence-stride"
                     | "--linear"
+                    | "--nearest"
             ) {
                 return Err(format!(
                     "{option} is not used by --gameplay-capture; omit it"

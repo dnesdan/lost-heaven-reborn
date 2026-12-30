@@ -6,10 +6,9 @@ use super::bitmap_font::{
     truncate_with_ellipsis, wrap_hud_lines,
 };
 use super::gpu_hud_atlas::{
-    compass_dial_uv, int_hud_ammo_uv, int_hud_car_damage_uv, int_hud_health_uv,
-    layout_fallback_text_glyphs, layout_mafia_font_glyphs, mafia_font_shadow_offset,
-    numbers_digit_uv, police_icon_aspect, police_icon_uv, speedometer_dial_uv, GpuHudAtlasCache,
-    PositionedGlyphQuad,
+    int_hud_ammo_uv, int_hud_car_damage_uv, int_hud_health_uv, layout_fallback_text_glyphs,
+    layout_mafia_font_glyphs, mafia_font_shadow_offset, numbers_digit_uv, police_icon_aspect,
+    police_icon_uv, speedometer_dial_uv, GpuHudAtlasCache, PositionedGlyphQuad,
 };
 use super::objectives;
 use super::race;
@@ -18,20 +17,19 @@ use super::software_widgets::{
     format_gear_badge, format_speed_readout, health_bar_color, health_fraction,
     hud_bitmap_text_scale, lerp_u8, rgba_u8_to_f32, sanitize_finite, sanitize_non_negative,
     sanitize_unit, speed_dial_norm, world_to_radar_offset, Canvas, HudLayout, COL_BRASS_HIGHLIGHT,
-    COL_BRASS_OUTER, COL_BRASS_SHADOW, COL_CASH_GOLD, COL_CHAPTER_BANNER_BG,
-    COL_CHAPTER_BANNER_INNER, COL_CREAM_MUTED, COL_CRIMSON, COL_CRIMSON_BRIGHT, COL_DIAL_FACE,
-    COL_FUEL_GOLD, COL_HEADLIGHT_IVORY_BORDER, COL_HEADLIGHT_IVORY_GLOW, COL_HEADLIGHT_PILL_BG,
-    COL_IVORY, COL_IVORY_BRIGHT, COL_MISSION_BANNER_BG, COL_MISSION_BANNER_INNER, COL_MODAL_BG,
-    COL_MODAL_SCRIM, COL_PANEL_BG, COL_PANEL_RECESS, COL_PARCHMENT_BG, COL_POLICE_NAVY_BG,
-    COL_POLICE_NAVY_WANTED_BG, COL_POLICE_SIREN_BLUE, COL_POLICE_SIREN_RED, COL_PROMPT_PILL_BG,
-    COL_RADAR_CAR_CYAN, COL_RADAR_CAR_GOLD, COL_RADAR_CROSSHAIR, COL_RADAR_DISC,
-    COL_RADAR_GARAGE_BLUE, COL_RADAR_GAS_STATION_GREEN, COL_RADAR_GUNSHOP_CRIMSON,
-    COL_RADAR_HOSTILE_CRIMSON, COL_RADAR_MEDKIT_EMERALD, COL_RADAR_OBJECTIVE_BORDER,
-    COL_RADAR_OBJECTIVE_GOLD, COL_RADAR_PURSUER_CRIMSON, COL_RADAR_PURSUER_RING, COL_RADAR_RING,
-    COL_RADAR_SERVICE_BORDER, COL_RADAR_TRAFFIC_AMBER, COL_RADAR_TRAM_BORDER,
-    COL_RADAR_TRAM_STEEL_BLUE, COL_RELOAD_AMBER, COL_SHADOW, COL_SUBTITLE_BG, COL_TOAST_MAHOGANY,
-    COL_WEAPON_AMBER_ACCENT, COL_WEAPON_GRENADE_OLIVE, COL_WEAPON_HOLSTER_MUTED,
-    COL_WEAPON_MOLOTOV_ORANGE, COL_WEAPON_PANEL_BG,
+    COL_BRASS_OUTER, COL_BRASS_SHADOW, COL_CHAPTER_BANNER_BG, COL_CHAPTER_BANNER_INNER,
+    COL_CREAM_MUTED, COL_CRIMSON, COL_CRIMSON_BRIGHT, COL_DIAL_FACE, COL_IVORY, COL_IVORY_BRIGHT,
+    COL_MISSION_BANNER_BG, COL_MISSION_BANNER_INNER, COL_MODAL_BG, COL_MODAL_SCRIM, COL_PANEL_BG,
+    COL_PANEL_RECESS, COL_PARCHMENT_BG, COL_POLICE_NAVY_BG, COL_POLICE_NAVY_WANTED_BG,
+    COL_POLICE_SIREN_BLUE, COL_POLICE_SIREN_RED, COL_PROMPT_PILL_BG, COL_RADAR_CAR_CYAN,
+    COL_RADAR_CAR_GOLD, COL_RADAR_CROSSHAIR, COL_RADAR_DISC, COL_RADAR_GARAGE_BLUE,
+    COL_RADAR_GAS_STATION_GREEN, COL_RADAR_GUNSHOP_CRIMSON, COL_RADAR_HOSTILE_CRIMSON,
+    COL_RADAR_MEDKIT_EMERALD, COL_RADAR_OBJECTIVE_BORDER, COL_RADAR_OBJECTIVE_GOLD,
+    COL_RADAR_PURSUER_CRIMSON, COL_RADAR_PURSUER_RING, COL_RADAR_RING, COL_RADAR_SERVICE_BORDER,
+    COL_RADAR_TRAFFIC_AMBER, COL_RADAR_TRAM_BORDER, COL_RADAR_TRAM_STEEL_BLUE, COL_RELOAD_AMBER,
+    COL_SHADOW, COL_SUBTITLE_BG, COL_TOAST_MAHOGANY, COL_WEAPON_AMBER_ACCENT,
+    COL_WEAPON_GRENADE_OLIVE, COL_WEAPON_HOLSTER_MUTED, COL_WEAPON_MOLOTOV_ORANGE,
+    COL_WEAPON_PANEL_BG,
 };
 use super::telemetry::{
     format_championship_lap_ms, ChampionshipHudOverlay, LiveHudTelemetry, PauseMenuOverlay,
@@ -47,8 +45,6 @@ use super::widgets_combat::{police_alert_geometry, weapon_card_geometry, Throwab
 use super::widgets_modals::{
     carcyclopedia_plate_geometry, draw_pause_menu_overlay, modal_menu_geometry,
 };
-use super::widgets_radar::compass_dial_geometry;
-use super::widgets_speedometer::headlights_pill_geometry;
 use crate::mafia_hud_assets::{MafiaBitmapFont, MafiaHudAssets};
 use glam::Vec2;
 use lhr_render::{HudFilterMode, HudSpriteBatch};
@@ -912,45 +908,7 @@ pub fn build_hud_overlay_vertices(
         );
     }
 
-    // 8. Warm-ivory headlights indicator pill beside the driver's speedometer.
-    if let Some(hl_rect) = headlights_pill_geometry(viewport[0], viewport[1], &layout, telemetry) {
-        let hl_bw = (1.2 * layout.scale).max(1.0);
-        push_rect_quad(
-            &mut quads,
-            w,
-            h,
-            hl_rect.x,
-            hl_rect.y,
-            hl_rect.w,
-            hl_rect.h,
-            rgba_u8_to_f32(COL_HEADLIGHT_IVORY_BORDER),
-        );
-        push_rect_quad(
-            &mut quads,
-            w,
-            h,
-            hl_rect.x + hl_bw,
-            hl_rect.y + hl_bw,
-            (hl_rect.w - 2.0 * hl_bw).max(1.0),
-            (hl_rect.h - 2.0 * hl_bw).max(1.0),
-            rgba_u8_to_f32(COL_HEADLIGHT_PILL_BG),
-        );
-        let lamp_s = (4.5 * layout.scale)
-            .max(1.5)
-            .min((hl_rect.h - 2.0 * hl_bw).max(1.0));
-        push_rect_quad(
-            &mut quads,
-            w,
-            h,
-            hl_rect.x + hl_bw + (3.5 * layout.scale).max(1.0),
-            hl_rect.y + (hl_rect.h - lamp_s) * 0.5,
-            lamp_s,
-            lamp_s,
-            rgba_u8_to_f32(COL_HEADLIGHT_IVORY_GLOW),
-        );
-    }
-
-    // 9. Top-center 1930s crimson/gold mission banner (when mission_banner is non-empty).
+    // 8. Top-center 1930s crimson/gold mission banner (when mission_banner is non-empty).
     if let Some(banner) = mission_banner_geometry(viewport[0], viewport[1], &layout, telemetry) {
         let bn_bw = (1.8 * layout.scale).max(1.0);
         push_rect_quad(
@@ -1415,12 +1373,9 @@ pub fn build_gpu_hud_sprite_batch(
         emit_gpu_radar_widget(&mut batch, &layout, telemetry, atlas);
     }
 
-    // 3. Standard gameplay widgets (cash, compass, health, weapon/ammo, crouch, crosshair, car damage).
+    // 3. Standard gameplay widgets (top-right cash, health, weapon/ammo, crouch, crosshair, car damage).
     if championship.is_none() {
         emit_gpu_cash_badge(&mut batch, width, height, &layout, telemetry, assets, atlas);
-        if !telemetry.full_map_open {
-            emit_gpu_compass_dial(&mut batch, width, height, &layout, telemetry, atlas);
-        }
         emit_gpu_health_card(&mut batch, width, height, &layout, telemetry, assets, atlas);
         emit_gpu_weapon_card(&mut batch, width, height, &layout, telemetry, assets, atlas);
         emit_gpu_crouch_stance_badge(&mut batch, width, height, &layout, telemetry, assets, atlas);
@@ -1433,14 +1388,9 @@ pub fn build_gpu_hud_sprite_batch(
         }
     }
 
-    // 4. Driving instruments (speedometer/tachometer, fuel lamp, RPM sub-dial, pills, gauges).
+    // 4. Driving instruments (speedometer/tachometer, fuel needle/lamp, bottom-left RPM sub-dial, (A) badge).
     if telemetry.show_vehicle_instruments() && !in_setup {
         emit_gpu_speedometer_dial(&mut batch, width, height, &layout, telemetry, assets, atlas);
-        emit_gpu_headlights_pill(&mut batch, width, height, &layout, telemetry, assets, atlas);
-        emit_gpu_speed_limiter_pill(&mut batch, width, height, &layout, telemetry, assets, atlas);
-        if !telemetry.full_map_open {
-            emit_gpu_vehicle_gauges(&mut batch, width, height, &layout, telemetry, assets, atlas);
-        }
     }
 
     // 5. Top/bottom session messages, police alert/pursuit, banners, prompts, subtitles, objectives.
@@ -3020,191 +2970,7 @@ fn emit_gpu_radar_widget(
     }
 }
 
-fn emit_gpu_compass_dial(
-    batch: &mut HudSpriteBatch,
-    width: u32,
-    height: u32,
-    layout: &HudLayout,
-    telemetry: &LiveHudTelemetry,
-    atlas: &GpuHudAtlasCache,
-) {
-    let Some(target_xz) = telemetry
-        .traffic_blips
-        .iter()
-        .find(|blip| {
-            blip.kind == RadarBlipKind::Objective
-                && blip.world_xz[0].is_finite()
-                && blip.world_xz[1].is_finite()
-        })
-        .map(|blip| blip.world_xz)
-    else {
-        return;
-    };
-    let Some(geom) = compass_dial_geometry(width, height, layout, telemetry) else {
-        return;
-    };
-
-    let sc = layout.scale;
-    let cx = geom.cx;
-    let cy = geom.cy;
-    let r_out = geom.outer_r;
-    let r_in = geom.inner_r;
-    let yaw = sanitize_finite(telemetry.player_yaw_rad);
-
-    // 1. Authentic `2int*.tga` compass face slice or procedural brass dial.
-    if let Some(dial) = atlas.select_compass_dial(telemetry.is_night_mission) {
-        let uv = compass_dial_uv(dial);
-        gpu_textured_rect(
-            batch,
-            geom.x,
-            geom.y,
-            geom.size,
-            geom.size,
-            uv,
-            [1.0, 1.0, 1.0, 0.96],
-            dial,
-            HudFilterMode::Linear,
-        );
-    } else {
-        gpu_fill_circle(
-            batch,
-            cx + 1.2 * sc,
-            cy + 1.5 * sc,
-            r_out + 1.0 * sc,
-            [0, 0, 0, 118],
-        );
-        let face_col = if telemetry.is_night_mission {
-            [28, 25, 17, 238]
-        } else {
-            [20, 18, 15, 234]
-        };
-        gpu_fill_circle(batch, cx, cy, r_in + 0.5, face_col);
-        gpu_stroke_ring(
-            batch,
-            cx,
-            cy,
-            (r_in * 0.72 - 0.5 * sc).max(0.5),
-            r_in * 0.72 + 0.5 * sc,
-            24,
-            COL_RADAR_RING,
-            NO_CLIP,
-        );
-        for step in 0..8 {
-            let tick_angle = -yaw + (step as f32) * std::f32::consts::FRAC_PI_4;
-            let (tdx, tdy) = dial_dir(tick_angle);
-            let is_cardinal = step % 2 == 0;
-            let t_out = r_in - 1.2 * sc;
-            let t_in = r_in - if is_cardinal { 4.8 * sc } else { 3.0 * sc };
-            let t_col = if step == 0 {
-                COL_CRIMSON_BRIGHT
-            } else if is_cardinal {
-                COL_BRASS_HIGHLIGHT
-            } else {
-                COL_CREAM_MUTED
-            };
-            gpu_tapered_segment(
-                batch,
-                [cx + tdx * t_in, cy + tdy * t_in],
-                [cx + tdx * t_out, cy + tdy * t_out],
-                (0.75 * sc).max(0.4),
-                (0.75 * sc).max(0.4),
-                t_col,
-                NO_CLIP,
-            );
-        }
-        let mid_r = r_in + (r_out - r_in) * 0.40;
-        let hi_r = r_in + (r_out - r_in) * 0.75;
-        gpu_stroke_ring(batch, cx, cy, r_in, mid_r, 24, COL_BRASS_SHADOW, NO_CLIP);
-        gpu_stroke_ring(batch, cx, cy, mid_r, hi_r, 24, COL_BRASS_OUTER, NO_CLIP);
-        gpu_stroke_ring(batch, cx, cy, hi_r, r_out, 24, COL_BRASS_HIGHLIGHT, NO_CLIP);
-    }
-
-    // 2. Rotating North crimson tick & "N" glyph.
-    let (n_dx, n_dy) = dial_dir(-yaw);
-    let n_tick_in = (r_in * 0.74).max(1.0);
-    let n_tick_out = (r_in * 0.98).max(1.5);
-    gpu_tapered_segment(
-        batch,
-        [cx + n_dx * n_tick_in, cy + n_dy * n_tick_in],
-        [cx + n_dx * n_tick_out, cy + n_dy * n_tick_out],
-        (1.05 * sc).max(0.45),
-        (1.05 * sc).max(0.45),
-        COL_CRIMSON_BRIGHT,
-        NO_CLIP,
-    );
-
-    // 3. Rotating crimson/gold objective needle via `push_colored_corners`.
-    let dx = target_xz[0] - sanitize_finite(telemetry.player_pos[0]);
-    let dz = target_xz[1] - sanitize_finite(telemetry.player_pos[2]);
-    let rel_bearing = if dx * dx + dz * dz > 1e-6 {
-        dx.atan2(dz) - yaw
-    } else {
-        0.0
-    };
-    let (dir_x, dir_y) = dial_dir(rel_bearing);
-    let tip_len = (r_in * 0.84).max(3.0);
-    let tail_len = (r_in * 0.56).max(2.0);
-    let tip = [cx + dir_x * tip_len, cy + dir_y * tip_len];
-    let tail = [cx - dir_x * tail_len, cy - dir_y * tail_len];
-    let hub_r = (2.3 * sc).max(0.8);
-    let tip_r = (0.65 * sc).max(0.35);
-    let tail_r = (0.9 * sc).max(0.4);
-
-    gpu_tapered_segment(
-        batch,
-        [tail[0] + 1.0 * sc, tail[1] + 1.2 * sc],
-        [tip[0] + 1.0 * sc, tip[1] + 1.2 * sc],
-        hub_r,
-        tip_r + 0.2,
-        [0, 0, 0, 140],
-        NO_CLIP,
-    );
-    gpu_tapered_segment(
-        batch,
-        [cx, cy],
-        tail,
-        hub_r * 0.85,
-        tail_r,
-        COL_BRASS_HIGHLIGHT,
-        NO_CLIP,
-    );
-    let needle_crimson = if telemetry.is_night_mission {
-        [244, 52, 40, 255]
-    } else {
-        [224, 34, 26, 255]
-    };
-    gpu_tapered_segment(batch, [cx, cy], tip, hub_r, tip_r, needle_crimson, NO_CLIP);
-    gpu_tapered_segment(
-        batch,
-        [cx + dir_x * (hub_r * 0.5), cy + dir_y * (hub_r * 0.5)],
-        [cx + dir_x * (tip_len * 0.70), cy + dir_y * (tip_len * 0.70)],
-        (0.8 * sc).max(0.35),
-        (0.4 * sc).max(0.25),
-        COL_RADAR_OBJECTIVE_GOLD,
-        NO_CLIP,
-    );
-    let cap_r = (2.9 * sc).max(1.0);
-    gpu_fill_circle(batch, cx, cy, cap_r, COL_BRASS_SHADOW);
-    gpu_fill_circle(batch, cx, cy, cap_r * 0.65, COL_BRASS_HIGHLIGHT);
-
-    if sc >= 0.75 {
-        let n_pos_r = (r_in * 0.58).max(2.0);
-        emit_gpu_text(
-            batch,
-            (cx + n_dx * n_pos_r - 2.5).round(),
-            (cy + n_dy * n_pos_r - 3.5).round(),
-            "N",
-            GpuTextFont::Hud,
-            None,
-            atlas,
-            7.0,
-            1,
-            COL_IVORY_BRIGHT,
-            true,
-        );
-    }
-}
-
+/// Retail Mafia 1 top-right borderless white USD cash display with dark drop-shadow.
 fn emit_gpu_cash_badge(
     batch: &mut HudSpriteBatch,
     width: u32,
@@ -3220,68 +2986,36 @@ fn emit_gpu_cash_badge(
     let w = width as f32;
     let h = height as f32;
     let sc = layout.scale;
+    if sc < 0.45 {
+        return;
+    }
     let label = format!("${}", cash.max(0));
     let font = active_hud_font(assets, atlas).map(|(f, _)| f);
-    let line_h = (12.0 * sc).clamp(8.5, 14.0);
-    let text_w = measure_hud_text(&label, font, line_h, 1);
+    let line_h = (18.0 * sc).clamp(11.0, 54.0);
+    let fallback_scale = (sc * 1.5).round().clamp(1.0, 4.0) as i32;
+    let text_w = measure_hud_text(&label, font, line_h, fallback_scale);
+    let glyph_h = if font.is_some() {
+        line_h
+    } else {
+        (7 * fallback_scale) as f32
+    };
+    let margin = (16.0 * sc).max(2.0);
+    let tx = (w - layout.safe_x - margin - text_w).clamp(0.0, (w - text_w).max(0.0));
+    let ty = margin.clamp(0.0, (h - glyph_h).max(0.0));
 
-    let pad_x = (10.0 * sc).max(2.0);
-    let badge_w = (text_w + 2.0 * pad_x)
-        .max(76.0 * sc)
-        .min((w * 0.40).max(12.0))
-        .max(8.0);
-    let badge_h = (22.0 * sc).min((h * 0.14).max(6.0)).max(5.0);
-    let gap = (7.0 * sc).max(2.0);
-    let max_x = (w - badge_w).max(0.0);
-    let min_x = (2.0 * sc).min(max_x);
-    let x = (layout.radar_cx - badge_w * 0.5).clamp(min_x, max_x);
-    let y = (layout.radar_cy + layout.radar_outer_r + gap).clamp(0.0, (h - badge_h).max(0.0));
-
-    gpu_fill_rect(
+    emit_gpu_text(
         batch,
-        x + 1.5 * sc,
-        y + 1.5 * sc,
-        badge_w,
-        badge_h,
-        [0, 0, 0, 128],
+        tx,
+        ty,
+        &label,
+        GpuTextFont::Hud,
+        assets,
+        atlas,
+        line_h,
+        fallback_scale,
+        [255, 255, 255, 255],
+        true,
     );
-    gpu_fill_rect(batch, x, y, badge_w, badge_h, [16, 12, 9, 232]);
-    let border_t = (1.4 * sc).max(1.0);
-    gpu_stroke_rect(batch, x, y, badge_w, badge_h, border_t, COL_BRASS_OUTER);
-    if badge_w > 12.0 && badge_h > 10.0 {
-        let inset = border_t + (1.0 * sc).max(0.8);
-        gpu_stroke_rect(
-            batch,
-            x + inset,
-            y + inset,
-            (badge_w - 2.0 * inset).max(1.0),
-            (badge_h - 2.0 * inset).max(1.0),
-            (0.8 * sc).max(0.5),
-            COL_BRASS_SHADOW,
-        );
-    }
-
-    if sc >= 0.55 {
-        let tx = x + (badge_w - text_w) * 0.5;
-        let ty = if font.is_some() {
-            y + (badge_h - line_h) * 0.5
-        } else {
-            y + (badge_h - 7.0) * 0.5
-        };
-        emit_gpu_text(
-            batch,
-            tx,
-            ty,
-            &label,
-            GpuTextFont::Hud,
-            assets,
-            atlas,
-            line_h,
-            1,
-            COL_CASH_GOLD,
-            true,
-        );
-    }
 }
 
 // ----------------------------------------------------------------------------
@@ -3304,8 +3038,8 @@ fn emit_gpu_health_card(
         let w = width as f32;
         let h = height as f32;
         let margin = (16.0 * sc).max(2.0);
-        let plate_w = (204.0 * sc).min((w * 0.46).max(12.0));
-        let plate_h = (42.0 * sc).min((h * 0.20).max(10.0));
+        let plate_w = (196.0 * sc).min((w * 0.44).max(12.0));
+        let plate_h = (32.0 * sc).min((h * 0.16).max(10.0));
         let px = layout.card_x.clamp(0.0, (w - plate_w).max(0.0));
         let py = (h - margin - plate_h).max(0.0);
 
@@ -3317,46 +3051,55 @@ fn emit_gpu_health_card(
             plate_h,
             [0, 0, 0, 125],
         );
-        gpu_fill_rect(batch, px, py, plate_w, plate_h, [14, 11, 9, 172]);
-
-        let health_uv = int_hud_health_uv(int_hud);
-        gpu_textured_rect(
+        gpu_fill_rect(batch, px, py, plate_w, plate_h, [16, 10, 9, 205]);
+        gpu_stroke_rect(
             batch,
             px,
             py,
             plate_w,
             plate_h,
-            health_uv,
+            (1.0 * sc).max(0.75),
+            COL_BRASS_SHADOW,
+        );
+
+        // Render Tommy's portrait at full width and clip the single baked red health bar
+        // inside `1int.tga` proportionally to `frac` (no second stacked red bar).
+        let [u0, v0, u1, v1] = int_hud_health_uv(int_hud);
+        const PORTRAIT_FRAC: f32 = 0.27;
+        let portrait_w = (plate_w * PORTRAIT_FRAC).max(1.0).min(plate_w);
+        let u_split = u0 + (u1 - u0) * PORTRAIT_FRAC;
+        gpu_textured_rect(
+            batch,
+            px,
+            py,
+            portrait_w,
+            plate_h,
+            [u0, v0, u_split, v1],
             [1.0, 1.0, 1.0, 0.96],
             int_hud,
             HudFilterMode::Linear,
         );
-
-        let bar_x = px + plate_w * 0.30;
-        let bar_y = py + plate_h * 0.66;
-        let bar_w = (plate_w * 0.44).max(4.0);
-        let bar_h = (plate_h * 0.22).max(2.5);
-        gpu_fill_rect(batch, bar_x, bar_y, bar_w, bar_h, [18, 8, 8, 215]);
-        gpu_stroke_rect(
-            batch,
-            bar_x - 1.0,
-            bar_y - 1.0,
-            bar_w + 2.0,
-            bar_h + 2.0,
-            1.0,
-            COL_BRASS_SHADOW,
-        );
-        if frac > 0.0 {
+        let bar_w = (plate_w - portrait_w).max(0.0);
+        if frac > 0.0 && bar_w >= 1.0 {
             let fill_w = (bar_w * frac).max(1.0);
-            gpu_fill_rect(batch, bar_x, bar_y, fill_w, bar_h, COL_CRIMSON_BRIGHT);
-            let hi_h = (2.0 * sc).max(1.0).min(bar_h * 0.35);
-            gpu_fill_rect(batch, bar_x, bar_y, fill_w, hi_h, [255, 190, 170, 90]);
+            let u_fill = u_split + (u1 - u_split) * frac;
+            gpu_textured_rect(
+                batch,
+                px + portrait_w,
+                py,
+                fill_w,
+                plate_h,
+                [u_split, v0, u_fill, v1],
+                [1.0, 1.0, 1.0, 0.96],
+                int_hud,
+                HudFilterMode::Linear,
+            );
         }
 
         let health_val = telemetry.health.clamp(0, telemetry.max_health.max(0)) as u32;
         if let Some(numbers_tex) = atlas.numbers.as_ref() {
-            let digit_w = (14.0 * sc).max(3.0).min(plate_w * 0.14);
-            let digit_h = (22.0 * sc).max(4.0).min(plate_h * 0.62);
+            let digit_w = (12.0 * sc).max(3.0).min(plate_w * 0.13);
+            let digit_h = (19.0 * sc).max(4.0).min(plate_h * 0.64);
             let mut cursor_x = px + plate_w - (6.0 * sc).max(2.0) - digit_w;
             let digit_y = py + (plate_h - digit_h) * 0.5;
             let mut rem = health_val;
@@ -3386,7 +3129,7 @@ fn emit_gpu_health_card(
             }
         } else if sc >= 0.55 {
             let font = active_hud_font(assets, atlas).map(|(f, _)| f);
-            let line_h = (15.0 * sc).clamp(10.0, 48.0);
+            let line_h = (13.5 * sc).clamp(9.0, 44.0);
             let health_str = format!("{health_val}");
             let hw = measure_hud_text(&health_str, font, line_h, 1);
             let rx = (px + plate_w - hw - 6.0 * sc).max(px + 4.0);
@@ -3619,13 +3362,13 @@ fn emit_gpu_weapon_card(
         let w = width as f32;
         let h = height as f32;
         let margin = (16.0 * sc).max(2.0);
-        let gap = (6.0 * sc).max(2.0);
-        let health_plate_h = (42.0 * sc).min((h * 0.20).max(10.0));
+        let gap = (4.0 * sc).max(2.0);
+        let health_plate_h = (32.0 * sc).min((h * 0.16).max(10.0));
         let health_plate_y = (h - margin - health_plate_h).max(0.0);
         let radar_bottom = layout.radar_cy + layout.radar_outer_r;
 
-        let plate_w = (224.0 * sc).min((w * 0.48).max(14.0));
-        let plate_h = (36.0 * sc).min((h * 0.18).max(10.0));
+        let plate_w = (196.0 * sc).min((w * 0.44).max(14.0));
+        let plate_h = (26.0 * sc).min((h * 0.14).max(10.0));
         let px = layout.card_x.clamp(0.0, (w - plate_w).max(0.0));
         let py = (health_plate_y - gap - plate_h)
             .max(radar_bottom + gap)
@@ -3640,7 +3383,7 @@ fn emit_gpu_weapon_card(
             plate_h,
             [0, 0, 0, 125],
         );
-        gpu_fill_rect(batch, px, py, plate_w, plate_h, [18, 13, 10, 188]);
+        gpu_fill_rect(batch, px, py, plate_w, plate_h, [14, 11, 9, 185]);
 
         let ammo_uv = int_hud_ammo_uv(int_hud);
         gpu_textured_rect(
@@ -3650,7 +3393,7 @@ fn emit_gpu_weapon_card(
             plate_w,
             plate_h,
             ammo_uv,
-            [1.0, 1.0, 1.0, 0.96],
+            [1.0, 1.0, 1.0, 0.86],
             int_hud,
             HudFilterMode::Linear,
         );
@@ -4268,27 +4011,60 @@ fn emit_gpu_car_damage_bar(
 }
 
 // ----------------------------------------------------------------------------
-// Speedometer / Tachometer, Fuel lamp, RPM sub-dial, Headlights & Limiter pills, AUTO/PALIVO
+// Speedometer / Tachometer, Fuel needle/lamp, bottom-left RPM sub-dial, (A) badge
 // ----------------------------------------------------------------------------
 
-fn car_condition_color_gpu(norm: f32) -> [u8; 4] {
-    let t = sanitize_unit(norm);
-    if t >= 0.5 {
-        let k = (t - 0.5) * 2.0;
-        [
-            lerp_u8(234, 74, k),
-            lerp_u8(176, 198, k),
-            lerp_u8(46, 86, k),
-            250,
-        ]
-    } else {
-        let k = t * 2.0;
-        [
-            lerp_u8(216, 234, k),
-            lerp_u8(38, 176, k),
-            lerp_u8(34, 46, k),
-            250,
-        ]
+fn emit_gpu_transmission_badge(
+    batch: &mut HudSpriteBatch,
+    vw: f32,
+    vh: f32,
+    sc: f32,
+    speedo_cx: f32,
+    speedo_cy: f32,
+    speedo_r_out: f32,
+    assets: Option<&MafiaHudAssets>,
+    atlas: &GpuHudAtlasCache,
+) {
+    let r_out = (12.0 * sc).max(3.5);
+    let bezel = (1.6 * sc).max(0.7);
+    let r_in = (r_out - bezel).max(1.5);
+    let bx = (speedo_cx + speedo_r_out * 0.78).clamp(r_out, (vw - r_out).max(r_out));
+    let by = (speedo_cy + speedo_r_out * 0.78).clamp(r_out, (vh - r_out).max(r_out));
+
+    gpu_fill_circle(
+        batch,
+        bx + 1.2 * sc,
+        by + 1.4 * sc,
+        r_out + 0.8 * sc,
+        [0, 0, 0, 128],
+    );
+    gpu_fill_circle(batch, bx, by, r_in + 0.4, [20, 17, 14, 236]);
+    gpu_stroke_ring(batch, bx, by, r_in, r_out, 20, COL_BRASS_OUTER, NO_CLIP);
+
+    if sc >= 0.55 {
+        let font = active_hud_font(assets, atlas).map(|(f, _)| f);
+        let label = "(A)";
+        let line_h = (10.5 * sc).clamp(7.5, 32.0);
+        let tw = measure_hud_text(label, font, line_h, 1);
+        let tx = bx - tw * 0.5;
+        let ty = if font.is_some() {
+            by - line_h * 0.5
+        } else {
+            by - 3.5
+        };
+        emit_gpu_text(
+            batch,
+            tx,
+            ty,
+            label,
+            GpuTextFont::Hud,
+            assets,
+            atlas,
+            line_h,
+            1,
+            COL_BRASS_HIGHLIGHT,
+            true,
+        );
     }
 }
 
@@ -4416,16 +4192,16 @@ fn emit_gpu_speedometer_dial(
             COL_BRASS_HIGHLIGHT,
         );
 
-        // 4. Analog RPM sub-dial above-left of the main dial.
+        // 4. Analog RPM sub-dial docked at bottom-left of the main speedometer dial.
         let rpm_r_out = (26.0 * sc).max(4.0);
         let rpm_bezel = (2.8 * sc).max(0.8);
         let rpm_r_in = (rpm_r_out - rpm_bezel).max(2.0);
-        let rpm_cx = cx - r_out * 0.44;
-        let rpm_cy = cy - r_out - rpm_r_out - 6.0 * sc;
+        let rpm_cx = cx - r_out - rpm_r_out * 0.62;
+        let rpm_cy = cy + r_out - rpm_r_out;
         if rpm_cx - rpm_r_out >= 0.0
             && rpm_cx + rpm_r_out <= vw
             && rpm_cy - rpm_r_out >= 0.0
-            && rpm_cy + rpm_r_out <= cy - r_out
+            && rpm_cy + rpm_r_out <= vh
         {
             let rpm_norm = sanitize_unit(telemetry.car_rpm_norm);
             let rpm_face_col = if telemetry.is_night_mission {
@@ -4565,34 +4341,7 @@ fn emit_gpu_speedometer_dial(
             }
         }
 
-        // 6. KM/H / MPH pill backing (grouped with solid run before textures/text).
-        let pill_w = (84.0 * sc).min((vw * 0.26).max(12.0)).max(8.0);
-        let pill_h = (20.0 * sc).min((vh * 0.14).max(6.0)).max(4.0);
-        let gap = (8.0 * sc).max(2.0);
-        let pill_x = (cx - r_out - gap - pill_w).clamp(0.0, (vw - pill_w).max(0.0));
-        let pill_y = (cy + 16.0 * sc).clamp(0.0, (vh - pill_h).max(0.0));
-        if sc >= 0.55 {
-            gpu_fill_rect(
-                batch,
-                pill_x + 1.5 * sc,
-                pill_y + 1.5 * sc,
-                pill_w,
-                pill_h,
-                [0, 0, 0, 120],
-            );
-            gpu_fill_rect(batch, pill_x, pill_y, pill_w, pill_h, COL_PANEL_BG);
-            gpu_stroke_rect(
-                batch,
-                pill_x,
-                pill_y,
-                pill_w,
-                pill_h,
-                (1.3 * sc).max(1.0),
-                COL_BRASS_OUTER,
-            );
-        }
-
-        // 7. Low-fuel warning lamp (`2intbenal.tga`) when `car_fuel < 0.20`.
+        // 6. Low-fuel warning lamp (`2intbenal.tga`) when `car_fuel < 0.20`.
         if fuel_norm < 0.20 {
             let warn_size = (16.0 * unit).max(4.0);
             let warn_x = (dx0 + 57.0 * unit).clamp(0.0, (vw - warn_size).max(0.0));
@@ -4625,6 +4374,9 @@ fn emit_gpu_speedometer_dial(
                 gpu_fill_circle(batch, lcx, lcy, lr * 0.45, [255, 198, 130, a_core]);
             }
         }
+
+        // 7. Retail `(A)` transmission badge at bottom-right of the speedometer.
+        emit_gpu_transmission_badge(batch, vw, vh, sc, cx, cy, r_out, assets, atlas);
 
         // 8. Speedometer typography (coalesced into a single font run!).
         if sc >= 0.55 {
@@ -4679,29 +4431,6 @@ fn emit_gpu_speedometer_dial(
                 gear_h,
                 px,
                 gear_col,
-                true,
-            );
-
-            let speed_str = format_speed_readout(telemetry.speed_kmh, telemetry.speedometer_mph);
-            let line_h = (11.5 * sc).max(8.5);
-            let sw = measure_hud_text(&speed_str, font, line_h, px);
-            let sx = pill_x + (pill_w - sw) * 0.5;
-            let sy = if font.is_some() {
-                pill_y + (pill_h - line_h) * 0.5
-            } else {
-                pill_y + (pill_h - (7 * px) as f32) * 0.5
-            };
-            emit_gpu_text(
-                batch,
-                sx,
-                sy,
-                &speed_str,
-                GpuTextFont::Hud,
-                assets,
-                atlas,
-                line_h,
-                px,
-                COL_IVORY_BRIGHT,
                 true,
             );
         }
@@ -4918,287 +4647,8 @@ fn emit_gpu_speedometer_dial(
             true,
         );
     }
-}
 
-fn emit_gpu_headlights_pill(
-    batch: &mut HudSpriteBatch,
-    width: u32,
-    height: u32,
-    layout: &HudLayout,
-    telemetry: &LiveHudTelemetry,
-    assets: Option<&MafiaHudAssets>,
-    atlas: &GpuHudAtlasCache,
-) {
-    let Some(geom) = headlights_pill_geometry(width, height, layout, telemetry) else {
-        return;
-    };
-    let sc = layout.scale;
-
-    gpu_fill_rect(
-        batch,
-        geom.x + 1.5 * sc,
-        geom.y + 1.5 * sc,
-        geom.w,
-        geom.h,
-        [0, 0, 0, 115],
-    );
-    gpu_fill_rect(batch, geom.x, geom.y, geom.w, geom.h, COL_HEADLIGHT_PILL_BG);
-    let border_t = (1.2 * sc).max(1.0);
-    gpu_stroke_rect(
-        batch,
-        geom.x,
-        geom.y,
-        geom.w,
-        geom.h,
-        border_t,
-        COL_HEADLIGHT_IVORY_BORDER,
-    );
-
-    let bulb_r = (3.0 * sc).max(1.2).min((geom.h * 0.28).max(1.0));
-    let bulb_cx = geom.x + border_t + (6.5 * sc).max(2.0);
-    let bulb_cy = geom.y + geom.h * 0.5;
-    gpu_fill_circle(
-        batch,
-        bulb_cx,
-        bulb_cy,
-        bulb_r + 1.0 * sc,
-        [252, 245, 214, 72],
-    );
-    gpu_fill_circle(batch, bulb_cx, bulb_cy, bulb_r, COL_HEADLIGHT_IVORY_GLOW);
-
-    if sc >= 0.55 {
-        let ray_x = (bulb_cx - bulb_r - 3.5 * sc).max(geom.x + border_t + 1.0);
-        let ray_w = (2.5 * sc).max(1.0);
-        let ray_h = (1.0 * sc).max(1.0);
-        for dy_off in [-2.5_f32, 0.0, 2.5] {
-            gpu_fill_rect(
-                batch,
-                ray_x,
-                bulb_cy + dy_off * sc - ray_h * 0.5,
-                ray_w,
-                ray_h,
-                COL_HEADLIGHT_IVORY_GLOW,
-            );
-        }
-
-        let font = active_hud_font(assets, atlas).map(|(f, _)| f);
-        let line_h = (11.5 * sc).max(8.5);
-        let label = if font.is_some() { "SVĚTLA" } else { "SVETLA" };
-        let tx = bulb_cx + bulb_r + (5.0 * sc).max(2.0);
-        let ty = if font.is_some() {
-            geom.y + (geom.h - line_h) * 0.5
-        } else {
-            geom.y + (geom.h - 7.0) * 0.5
-        };
-        emit_gpu_text(
-            batch,
-            tx,
-            ty,
-            label,
-            GpuTextFont::Hud,
-            assets,
-            atlas,
-            line_h,
-            1,
-            COL_HEADLIGHT_IVORY_GLOW,
-            true,
-        );
-    }
-}
-
-fn emit_gpu_speed_limiter_pill(
-    batch: &mut HudSpriteBatch,
-    width: u32,
-    height: u32,
-    layout: &HudLayout,
-    telemetry: &LiveHudTelemetry,
-    assets: Option<&MafiaHudAssets>,
-    atlas: &GpuHudAtlasCache,
-) {
-    if !telemetry.show_vehicle_instruments() || !telemetry.speed_limiter_on {
-        return;
-    }
-    let w = width as f32;
-    let h = height as f32;
-    let sc = layout.scale;
-    let pill_w = (96.0 * sc).min((w * 0.28).max(12.0)).max(8.0);
-    let pill_h = (20.0 * sc).min((h * 0.14).max(6.0)).max(4.0);
-    let gap = (8.0 * sc).max(2.0);
-    let x =
-        (layout.speedo_cx - layout.speedo_outer_r - gap - pill_w).clamp(0.0, (w - pill_w).max(0.0));
-    let y = (layout.speedo_cy - 10.0 * sc).clamp(0.0, (h - pill_h).max(0.0));
-
-    let border_col = [238, 174, 52, 245];
-    let bg_col = [36, 24, 10, 230];
-    let text_col = [252, 206, 92, 255];
-
-    gpu_fill_rect(
-        batch,
-        x + 1.5 * sc,
-        y + 1.5 * sc,
-        pill_w,
-        pill_h,
-        [0, 0, 0, 120],
-    );
-    gpu_fill_rect(batch, x, y, pill_w, pill_h, bg_col);
-    let border_t = (1.3 * sc).max(1.0);
-    gpu_stroke_rect(batch, x, y, pill_w, pill_h, border_t, border_col);
-
-    let dot_r = (2.8 * sc).max(1.1).min((pill_h * 0.26).max(1.0));
-    let dot_cx = x + border_t + (6.0 * sc).max(2.0);
-    let dot_cy = y + pill_h * 0.5;
-    gpu_fill_circle(batch, dot_cx, dot_cy, dot_r + 1.0 * sc, [246, 178, 48, 80]);
-    gpu_fill_circle(batch, dot_cx, dot_cy, dot_r, border_col);
-
-    if sc >= 0.55 {
-        let font = active_hud_font(assets, atlas).map(|(f, _)| f);
-        let line_h = (11.5 * sc).max(8.5);
-        let label = if telemetry.speedometer_mph {
-            "OMEZOVAČ 40"
-        } else {
-            "OMEZOVAČ 60"
-        };
-        let tx = dot_cx + dot_r + (5.0 * sc).max(2.0);
-        let ty = if font.is_some() {
-            y + (pill_h - line_h) * 0.5
-        } else {
-            y + (pill_h - 7.0) * 0.5
-        };
-        emit_gpu_text(
-            batch,
-            tx,
-            ty,
-            label,
-            GpuTextFont::Hud,
-            assets,
-            atlas,
-            line_h,
-            1,
-            text_col,
-            true,
-        );
-    }
-}
-
-fn emit_gpu_vehicle_gauges(
-    batch: &mut HudSpriteBatch,
-    width: u32,
-    height: u32,
-    layout: &HudLayout,
-    telemetry: &LiveHudTelemetry,
-    assets: Option<&MafiaHudAssets>,
-    atlas: &GpuHudAtlasCache,
-) {
-    if !telemetry.show_vehicle_instruments() || telemetry.full_map_open {
-        return;
-    }
-    let w = width as f32;
-    let h = height as f32;
-    let sc = layout.scale;
-    let gap = (8.0 * sc).max(2.0);
-    let panel_w = (114.0 * sc).min((w * 0.30).max(12.0)).max(8.0);
-    let panel_h = (28.0 * sc).min((h * 0.16).max(8.0)).max(6.0);
-    let x = (layout.speedo_cx - layout.speedo_outer_r - gap - panel_w)
-        .clamp(0.0, (w - panel_w).max(0.0));
-    let y = (layout.speedo_cy + 39.0 * sc).clamp(0.0, (h - panel_h).max(0.0));
-
-    gpu_fill_rect(
-        batch,
-        x + 1.5 * sc,
-        y + 1.5 * sc,
-        panel_w,
-        panel_h,
-        [0, 0, 0, 120],
-    );
-    gpu_fill_rect(batch, x, y, panel_w, panel_h, COL_PANEL_BG);
-    gpu_stroke_rect(
-        batch,
-        x,
-        y,
-        panel_w,
-        panel_h,
-        (1.3 * sc).max(1.0),
-        COL_BRASS_OUTER,
-    );
-
-    let pad_x = (5.0 * sc).max(1.5);
-    let pad_y = (4.0 * sc).max(1.0);
-    let row_gap = (3.5 * sc).max(1.0);
-    let inner_h = (panel_h - 2.0 * pad_y - row_gap).max(2.0);
-    let row_h = (inner_h * 0.5).max(1.5);
-
-    let label_w = if sc >= 0.55 {
-        (40.0 * sc).min(panel_w * 0.42)
-    } else {
-        0.0
-    };
-    let bar_x = x + pad_x + label_w;
-    let bar_w = (x + panel_w - pad_x - bar_x).max(2.0);
-
-    let health_norm = (sanitize_finite(telemetry.car_health) / 100.0).clamp(0.0, 1.0);
-    let fuel_norm = sanitize_unit(telemetry.car_fuel);
-    let rows = [
-        ("AUTO", health_norm, car_condition_color_gpu(health_norm)),
-        ("PALIVO", fuel_norm, COL_FUEL_GOLD),
-    ];
-
-    // Emit bar rectangles first so they coalesce cleanly with panel quads.
-    for (idx, &(_, frac, fill_col)) in rows.iter().enumerate() {
-        let ry = y + pad_y + (idx as f32) * (row_h + row_gap);
-        gpu_fill_rect(batch, bar_x, ry, bar_w, row_h, COL_PANEL_RECESS);
-        gpu_stroke_rect(
-            batch,
-            bar_x,
-            ry,
-            bar_w,
-            row_h,
-            (0.9 * sc).max(0.6),
-            COL_BRASS_SHADOW,
-        );
-        let inset = (1.0 * sc).max(0.5);
-        let fill_max_w = (bar_w - 2.0 * inset).max(0.0);
-        let fill_h = (row_h - 2.0 * inset).max(1.0);
-        let fill_w = fill_max_w * frac;
-        if fill_w > 0.25 {
-            gpu_fill_rect(batch, bar_x + inset, ry + inset, fill_w, fill_h, fill_col);
-            if fill_h >= 3.0 {
-                gpu_fill_rect(
-                    batch,
-                    bar_x + inset,
-                    ry + inset,
-                    fill_w,
-                    (1.2 * sc).max(1.0),
-                    [255, 248, 224, 70],
-                );
-            }
-        }
-    }
-
-    if sc >= 0.55 {
-        let font = active_hud_font(assets, atlas).map(|(f, _)| f);
-        let line_h = (9.5 * sc).max(7.5);
-        for (idx, &(label, _, _)) in rows.iter().enumerate() {
-            let ry = y + pad_y + (idx as f32) * (row_h + row_gap);
-            let ty = if font.is_some() {
-                ry + (row_h - line_h) * 0.5
-            } else {
-                ry + (row_h - 7.0) * 0.5
-            };
-            emit_gpu_text(
-                batch,
-                x + pad_x,
-                ty,
-                label,
-                GpuTextFont::Hud,
-                assets,
-                atlas,
-                line_h,
-                1,
-                COL_CREAM_MUTED,
-                true,
-            );
-        }
-    }
+    emit_gpu_transmission_badge(batch, vw, vh, sc, cx, cy, r_out, assets, atlas);
 }
 
 // ----------------------------------------------------------------------------

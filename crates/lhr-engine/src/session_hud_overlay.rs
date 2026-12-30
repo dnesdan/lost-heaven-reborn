@@ -97,8 +97,4 @@ use widgets_combat::{
 #[cfg(test)]
 use widgets_modals::{carcyclopedia_plate_geometry, modal_menu_geometry, MAX_VISIBLE_MODAL_ITEMS};
 #[cfg(test)]
-use widgets_radar::compass_dial_geometry;
-#[cfg(test)]
-use widgets_speedometer::{
-    draw_car_damage_bar, draw_speedometer_dial, headlights_pill_geometry, select_speedometer_dial,
-};
+use widgets_speedometer::{draw_car_damage_bar, draw_speedometer_dial, select_speedometer_dial};

@@ -4,11 +4,9 @@
 use super::bitmap_font::{hud_font, measure_hud_text, text_width_px};
 use super::software_widgets::{
     dial_angle_for_norm, dial_dir, displayed_speed, format_gear_badge, format_speed_readout,
-    lerp_u8, sanitize_finite, sanitize_non_negative, sanitize_unit, speed_dial_norm, Canvas,
-    HudLayout, COL_BRASS_HIGHLIGHT, COL_BRASS_OUTER, COL_BRASS_SHADOW, COL_CASH_GOLD,
-    COL_CREAM_MUTED, COL_CRIMSON_BRIGHT, COL_DIAL_FACE, COL_FUEL_GOLD, COL_HEADLIGHT_IVORY_BORDER,
-    COL_HEADLIGHT_IVORY_GLOW, COL_HEADLIGHT_PILL_BG, COL_IVORY, COL_IVORY_BRIGHT, COL_PANEL_BG,
-    COL_PANEL_RECESS,
+    sanitize_non_negative, sanitize_unit, speed_dial_norm, Canvas, HudLayout, COL_BRASS_HIGHLIGHT,
+    COL_BRASS_OUTER, COL_BRASS_SHADOW, COL_CREAM_MUTED, COL_CRIMSON_BRIGHT, COL_DIAL_FACE,
+    COL_IVORY, COL_IVORY_BRIGHT, COL_PANEL_RECESS,
 };
 use super::telemetry::LiveHudTelemetry;
 use crate::mafia_hud_assets::{blit_texture_region, MafiaHudAssets};
@@ -233,17 +231,17 @@ pub(super) fn draw_speedometer_dial(
             }
         }
 
-        // Analog RPM tachometer sub-dial cleanly docked above-left of the main speedometer
-        // (`TACHOMETER_DEF_REVS`: 200°..520° sweep, zero overlap with left pills or main dial).
+        // Analog RPM tachometer sub-dial cleanly docked at bottom-left of the main speedometer
+        // (`TACHOMETER_DEF_REVS`: 200°..520° sweep, matching stock retail Mafia layout).
         let rpm_r_out = (26.0 * sc).max(4.0);
         let rpm_bezel = (2.8 * sc).max(0.8);
         let rpm_r_in = (rpm_r_out - rpm_bezel).max(2.0);
-        let rpm_cx = cx - r_out * 0.44;
-        let rpm_cy = cy - r_out - rpm_r_out - 6.0 * sc;
+        let rpm_cx = cx - r_out - rpm_r_out * 0.62;
+        let rpm_cy = cy + r_out - rpm_r_out;
         if rpm_cx - rpm_r_out >= 0.0
             && rpm_cx + rpm_r_out <= vw
             && rpm_cy - rpm_r_out >= 0.0
-            && rpm_cy + rpm_r_out <= cy - r_out
+            && rpm_cy + rpm_r_out <= vh
         {
             let rpm_norm = sanitize_unit(telemetry.car_rpm_norm);
             let rpm_face_col = if telemetry.is_night_mission {
@@ -390,6 +388,9 @@ pub(super) fn draw_speedometer_dial(
             }
         }
 
+        // Retail `(A)` transmission badge at bottom-right of the speedometer dial.
+        draw_transmission_badge(canvas, layout, cx, cy, r_out, assets);
+
         if sc >= 0.55 {
             let font = hud_font(assets);
             // Draw only the compact gear letter (`1`, `2`, `3`, `R`, `N`) cleanly inside
@@ -410,41 +411,6 @@ pub(super) fn draw_speedometer_dial(
                 COL_BRASS_HIGHLIGHT
             };
             canvas.draw_hud_text(gx, gy, gear_str, font, gear_h, px, gear_col, true);
-
-            // Sleek Czech `KM/H` or `MPH` readout pill cleanly to the left of the dial (no overlap).
-            let pill_w = (84.0 * sc).min((vw * 0.26).max(12.0)).max(8.0);
-            let pill_h = (20.0 * sc).min((vh * 0.14).max(6.0)).max(4.0);
-            let gap = (8.0 * sc).max(2.0);
-            let pill_x = (cx - r_out - gap - pill_w).clamp(0.0, (vw - pill_w).max(0.0));
-            let py = (cy + 16.0 * sc).clamp(0.0, (vh - pill_h).max(0.0));
-
-            canvas.fill_rect(
-                pill_x + 1.5 * sc,
-                py + 1.5 * sc,
-                pill_w,
-                pill_h,
-                [0, 0, 0, 120],
-            );
-            canvas.fill_rect(pill_x, py, pill_w, pill_h, COL_PANEL_BG);
-            canvas.stroke_rect(
-                pill_x,
-                py,
-                pill_w,
-                pill_h,
-                (1.3 * sc).max(1.0),
-                COL_BRASS_OUTER,
-            );
-
-            let speed_str = format_speed_readout(telemetry.speed_kmh, telemetry.speedometer_mph);
-            let line_h = (11.5 * sc).max(8.5);
-            let sw = measure_hud_text(&speed_str, font, line_h, px);
-            let sx = pill_x + (pill_w - sw) * 0.5;
-            let sy = if font.is_some() {
-                py + (pill_h - line_h) * 0.5
-            } else {
-                py + (pill_h - (7 * px) as f32) * 0.5
-            };
-            canvas.draw_hud_text(sx, sy, &speed_str, font, line_h, px, COL_IVORY_BRIGHT, true);
         }
         return;
     }
@@ -628,202 +594,69 @@ pub(super) fn draw_speedometer_dial(
     let cap_r = (5.0 * sc).max(1.6);
     canvas.fill_circle_aa(cx, cy, cap_r, COL_BRASS_SHADOW);
     canvas.fill_circle_aa(cx, cy, cap_r * 0.72, COL_BRASS_HIGHLIGHT);
+
+    // Retail `(A)` transmission badge at bottom-right of the speedometer dial.
+    draw_transmission_badge(canvas, layout, cx, cy, r_out, assets);
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct HeadlightsPillGeometry {
-    pub(super) x: f32,
-    pub(super) y: f32,
-    pub(super) w: f32,
-    pub(super) h: f32,
-}
-
-pub(super) fn headlights_pill_geometry(
-    width: u32,
-    height: u32,
+/// Retail Mafia 1 `(A)` transmission indicator badge docked at bottom-right of the speedometer.
+fn draw_transmission_badge(
+    canvas: &mut Canvas<'_>,
     layout: &HudLayout,
-    telemetry: &LiveHudTelemetry,
-) -> Option<HeadlightsPillGeometry> {
-    if !telemetry.show_vehicle_instruments()
-        || !telemetry.headlights_on
-        || width == 0
-        || height == 0
-    {
-        return None;
-    }
-
-    let w = width as f32;
-    let h = height as f32;
+    speedo_cx: f32,
+    speedo_cy: f32,
+    speedo_r_out: f32,
+    assets: Option<&MafiaHudAssets>,
+) {
+    let vw = canvas.width as f32;
+    let vh = canvas.height as f32;
     let sc = layout.scale;
-    let pill_w = (64.0 * sc).min((w * 0.24).max(10.0)).max(6.0);
-    let pill_h = (20.0 * sc).min((h * 0.14).max(6.0)).max(4.0);
-    let gap = (8.0 * sc).max(2.0);
-    let x =
-        (layout.speedo_cx - layout.speedo_outer_r - gap - pill_w).clamp(0.0, (w - pill_w).max(0.0));
-    let y = (layout.speedo_cy - layout.speedo_outer_r * 0.55).clamp(0.0, (h - pill_h).max(0.0));
+    let r_out = (12.0 * sc).max(3.5);
+    let bezel = (1.6 * sc).max(0.7);
+    let r_in = (r_out - bezel).max(1.5);
+    let bx = (speedo_cx + speedo_r_out * 0.78).clamp(r_out, (vw - r_out).max(r_out));
+    let by = (speedo_cy + speedo_r_out * 0.78).clamp(r_out, (vh - r_out).max(r_out));
 
-    Some(HeadlightsPillGeometry {
-        x,
-        y,
-        w: pill_w,
-        h: pill_h,
-    })
+    canvas.fill_circle_aa(
+        bx + 1.2 * sc,
+        by + 1.4 * sc,
+        r_out + 0.8 * sc,
+        [0, 0, 0, 128],
+    );
+    canvas.fill_circle_aa(bx, by, r_in + 0.4, [20, 17, 14, 236]);
+    canvas.stroke_ring_aa(bx, by, r_in, r_out, COL_BRASS_OUTER);
+
+    if sc >= 0.55 {
+        let font = hud_font(assets);
+        let label = "(A)";
+        let line_h = (10.5 * sc).clamp(7.5, 32.0);
+        let tw = measure_hud_text(label, font, line_h, 1);
+        let tx = bx - tw * 0.5;
+        let ty = if font.is_some() {
+            by - line_h * 0.5
+        } else {
+            by - 3.5
+        };
+        canvas.draw_hud_text(tx, ty, label, font, line_h, 1, COL_BRASS_HIGHLIGHT, true);
+    }
 }
 
 pub(super) fn draw_headlights_pill(
-    canvas: &mut Canvas<'_>,
-    layout: &HudLayout,
-    telemetry: &LiveHudTelemetry,
-    assets: Option<&MafiaHudAssets>,
+    _canvas: &mut Canvas<'_>,
+    _layout: &HudLayout,
+    _telemetry: &LiveHudTelemetry,
+    _assets: Option<&MafiaHudAssets>,
 ) {
-    let Some(geom) =
-        headlights_pill_geometry(canvas.width as u32, canvas.height as u32, layout, telemetry)
-    else {
-        return;
-    };
-    let sc = layout.scale;
-
-    // Soft drop shadow + warm dark-charcoal pill backing.
-    canvas.fill_rect(
-        geom.x + 1.5 * sc,
-        geom.y + 1.5 * sc,
-        geom.w,
-        geom.h,
-        [0, 0, 0, 115],
-    );
-    canvas.fill_rect(geom.x, geom.y, geom.w, geom.h, COL_HEADLIGHT_PILL_BG);
-
-    // Subtle warm-ivory hairline border.
-    let border_t = (1.2 * sc).max(1.0);
-    canvas.stroke_rect(
-        geom.x,
-        geom.y,
-        geom.w,
-        geom.h,
-        border_t,
-        COL_HEADLIGHT_IVORY_BORDER,
-    );
-
-    // Glowing warm-ivory headlamp icon + light beams on the left side of the pill.
-    let bulb_r = (3.0 * sc).max(1.2).min((geom.h * 0.28).max(1.0));
-    let bulb_cx = geom.x + border_t + (6.5 * sc).max(2.0);
-    let bulb_cy = geom.y + geom.h * 0.5;
-    canvas.fill_circle_aa(bulb_cx, bulb_cy, bulb_r + 1.0 * sc, [252, 245, 214, 72]);
-    canvas.fill_circle_aa(bulb_cx, bulb_cy, bulb_r, COL_HEADLIGHT_IVORY_GLOW);
-    if sc >= 0.55 {
-        // Three subtle headlamp beam dashes to the left of the bulb.
-        let ray_x = (bulb_cx - bulb_r - 3.5 * sc).max(geom.x + border_t + 1.0);
-        let ray_w = (2.5 * sc).max(1.0);
-        let ray_h = (1.0 * sc).max(1.0);
-        for dy_off in [-2.5_f32, 0.0, 2.5] {
-            canvas.fill_rect(
-                ray_x,
-                bulb_cy + dy_off * sc - ray_h * 0.5,
-                ray_w,
-                ray_h,
-                COL_HEADLIGHT_IVORY_GLOW,
-            );
-        }
-
-        let font = hud_font(assets);
-        let line_h = (11.5 * sc).max(8.5);
-        let label = if font.is_some() { "SVĚTLA" } else { "SVETLA" };
-        let tx = bulb_cx + bulb_r + (5.0 * sc).max(2.0);
-        let ty = if font.is_some() {
-            geom.y + (geom.h - line_h) * 0.5
-        } else {
-            geom.y + (geom.h - 7.0) * 0.5
-        };
-        canvas.draw_hud_text(
-            tx,
-            ty,
-            label,
-            font,
-            line_h,
-            1,
-            COL_HEADLIGHT_IVORY_GLOW,
-            true,
-        );
-    }
+    // Retail Mafia 1 omits invented non-retail `[SVĚTLA]` boxes to the left of the speedometer.
 }
 
 pub(super) fn draw_speed_limiter_pill(
-    canvas: &mut Canvas<'_>,
-    layout: &HudLayout,
-    telemetry: &LiveHudTelemetry,
-    assets: Option<&MafiaHudAssets>,
+    _canvas: &mut Canvas<'_>,
+    _layout: &HudLayout,
+    _telemetry: &LiveHudTelemetry,
+    _assets: Option<&MafiaHudAssets>,
 ) {
-    if !telemetry.show_vehicle_instruments()
-        || !telemetry.speed_limiter_on
-        || canvas.width <= 0
-        || canvas.height <= 0
-    {
-        return;
-    }
-    let w = canvas.width as f32;
-    let h = canvas.height as f32;
-    let sc = layout.scale;
-    let pill_w = (96.0 * sc).min((w * 0.28).max(12.0)).max(8.0);
-    let pill_h = (20.0 * sc).min((h * 0.14).max(6.0)).max(4.0);
-    let gap = (8.0 * sc).max(2.0);
-    let x =
-        (layout.speedo_cx - layout.speedo_outer_r - gap - pill_w).clamp(0.0, (w - pill_w).max(0.0));
-    let y = (layout.speedo_cy - 10.0 * sc).clamp(0.0, (h - pill_h).max(0.0));
-
-    let border_col = [238, 174, 52, 245];
-    let bg_col = [36, 24, 10, 230];
-    let text_col = [252, 206, 92, 255];
-
-    canvas.fill_rect(x + 1.5 * sc, y + 1.5 * sc, pill_w, pill_h, [0, 0, 0, 120]);
-    canvas.fill_rect(x, y, pill_w, pill_h, bg_col);
-    let border_t = (1.3 * sc).max(1.0);
-    canvas.stroke_rect(x, y, pill_w, pill_h, border_t, border_col);
-
-    // Amber indicator lamp dot on left side of the speed limiter badge.
-    let dot_r = (2.8 * sc).max(1.1).min((pill_h * 0.26).max(1.0));
-    let dot_cx = x + border_t + (6.0 * sc).max(2.0);
-    let dot_cy = y + pill_h * 0.5;
-    canvas.fill_circle_aa(dot_cx, dot_cy, dot_r + 1.0 * sc, [246, 178, 48, 80]);
-    canvas.fill_circle_aa(dot_cx, dot_cy, dot_r, border_col);
-
-    if sc >= 0.55 {
-        let font = hud_font(assets);
-        let line_h = (11.5 * sc).max(8.5);
-        let label = if telemetry.speedometer_mph {
-            "OMEZOVAČ 40"
-        } else {
-            "OMEZOVAČ 60"
-        };
-        let tx = dot_cx + dot_r + (5.0 * sc).max(2.0);
-        let ty = if font.is_some() {
-            y + (pill_h - line_h) * 0.5
-        } else {
-            y + (pill_h - 7.0) * 0.5
-        };
-        canvas.draw_hud_text(tx, ty, label, font, line_h, 1, text_col, true);
-    }
-}
-
-/// Green -> warm amber -> crimson color ramp for normalized vehicle condition `0.0..=1.0`.
-fn car_condition_color(norm: f32) -> [u8; 4] {
-    let t = sanitize_unit(norm);
-    if t >= 0.5 {
-        let k = (t - 0.5) * 2.0;
-        [
-            lerp_u8(234, 74, k),
-            lerp_u8(176, 198, k),
-            lerp_u8(46, 86, k),
-            250,
-        ]
-    } else {
-        let k = t * 2.0;
-        [
-            lerp_u8(216, 234, k),
-            lerp_u8(38, 176, k),
-            lerp_u8(34, 46, k),
-            250,
-        ]
-    }
+    // Retail Mafia 1 shows speed limiter state via the amber diamond `60`/`40` lamp on the dial.
 }
 
 /// Host rasterization of the two INDF_CAR_DAMAGE strips in
@@ -891,104 +724,17 @@ pub(super) fn draw_car_damage_bar(
     }
 }
 
-/// Compact 1930s dark-brass bordered Vehicle Condition (`AUTO`) & Fuel (`PALIVO`)
-/// bars neatly stacked to the left of the speedometer dial (below the KM/H badge).
 pub(super) fn draw_vehicle_gauges(
-    canvas: &mut Canvas<'_>,
-    layout: &HudLayout,
-    telemetry: &LiveHudTelemetry,
-    assets: Option<&MafiaHudAssets>,
+    _canvas: &mut Canvas<'_>,
+    _layout: &HudLayout,
+    _telemetry: &LiveHudTelemetry,
+    _assets: Option<&MafiaHudAssets>,
 ) {
-    if !telemetry.show_vehicle_instruments()
-        || telemetry.full_map_open
-        || canvas.width <= 0
-        || canvas.height <= 0
-    {
-        return;
-    }
-    let w = canvas.width as f32;
-    let h = canvas.height as f32;
-    let sc = layout.scale;
-    let gap = (8.0 * sc).max(2.0);
-    let panel_w = (114.0 * sc).min((w * 0.30).max(12.0)).max(8.0);
-    let panel_h = (28.0 * sc).min((h * 0.16).max(8.0)).max(6.0);
-    let x = (layout.speedo_cx - layout.speedo_outer_r - gap - panel_w)
-        .clamp(0.0, (w - panel_w).max(0.0));
-    let y = (layout.speedo_cy + 39.0 * sc).clamp(0.0, (h - panel_h).max(0.0));
-
-    // Soft drop shadow + dark vintage panel backing + brass border.
-    canvas.fill_rect(x + 1.5 * sc, y + 1.5 * sc, panel_w, panel_h, [0, 0, 0, 120]);
-    canvas.fill_rect(x, y, panel_w, panel_h, COL_PANEL_BG);
-    let border_t = (1.3 * sc).max(1.0);
-    canvas.stroke_rect(x, y, panel_w, panel_h, border_t, COL_BRASS_OUTER);
-
-    let pad_x = (5.0 * sc).max(1.5);
-    let pad_y = (4.0 * sc).max(1.0);
-    let row_gap = (3.5 * sc).max(1.0);
-    let inner_h = (panel_h - 2.0 * pad_y - row_gap).max(2.0);
-    let row_h = (inner_h * 0.5).max(1.5);
-
-    let label_w = if sc >= 0.55 {
-        (40.0 * sc).min(panel_w * 0.42)
-    } else {
-        0.0
-    };
-    let bar_x = x + pad_x + label_w;
-    let bar_w = (x + panel_w - pad_x - bar_x).max(2.0);
-
-    let health_norm = (sanitize_finite(telemetry.car_health) / 100.0).clamp(0.0, 1.0);
-    let fuel_norm = sanitize_unit(telemetry.car_fuel);
-    let rows = [
-        ("AUTO", health_norm, car_condition_color(health_norm)),
-        ("PALIVO", fuel_norm, COL_FUEL_GOLD),
-    ];
-
-    let font = hud_font(assets);
-    let line_h = (9.5 * sc).max(7.5);
-
-    for (idx, (label, frac, fill_col)) in rows.iter().enumerate() {
-        let ry = y + pad_y + (idx as f32) * (row_h + row_gap);
-        if sc >= 0.55 {
-            let ty = if font.is_some() {
-                ry + (row_h - line_h) * 0.5
-            } else {
-                ry + (row_h - 7.0) * 0.5
-            };
-            canvas.draw_hud_text(x + pad_x, ty, label, font, line_h, 1, COL_CREAM_MUTED, true);
-        }
-
-        // Recessed bar track + brass hairline frame.
-        canvas.fill_rect(bar_x, ry, bar_w, row_h, COL_PANEL_RECESS);
-        canvas.stroke_rect(
-            bar_x,
-            ry,
-            bar_w,
-            row_h,
-            (0.9 * sc).max(0.6),
-            COL_BRASS_SHADOW,
-        );
-
-        let inset = (1.0 * sc).max(0.5);
-        let fill_max_w = (bar_w - 2.0 * inset).max(0.0);
-        let fill_h = (row_h - 2.0 * inset).max(1.0);
-        let fill_w = fill_max_w * (*frac);
-        if fill_w > 0.25 {
-            canvas.fill_rect(bar_x + inset, ry + inset, fill_w, fill_h, *fill_col);
-            // Subtle warm top sheen for authentic 1930s enamel finish.
-            if fill_h >= 3.0 {
-                canvas.fill_rect(
-                    bar_x + inset,
-                    ry + inset,
-                    fill_w,
-                    (1.2 * sc).max(1.0),
-                    [255, 248, 224, 70],
-                );
-            }
-        }
-    }
+    // Fuel is integrated directly into the speedometer dial (analog fuel needle + low-fuel lamp);
+    // retail Mafia 1 does not draw a separate `[AUTO / PALIVO]` box to the left of the dial.
 }
 
-/// Antique-gold 1930s USD cash counter badge neatly below the top-left radar.
+/// Retail Mafia 1 top-right borderless white USD cash display with dark drop-shadow.
 pub(super) fn draw_cash_badge(
     canvas: &mut Canvas<'_>,
     layout: &HudLayout,
@@ -1004,46 +750,31 @@ pub(super) fn draw_cash_badge(
     let w = canvas.width as f32;
     let h = canvas.height as f32;
     let sc = layout.scale;
+    if sc < 0.45 {
+        return;
+    }
     let label = format!("${}", cash.max(0));
     let font = hud_font(assets);
-    let line_h = (12.0 * sc).clamp(8.5, 14.0);
-    let text_w = measure_hud_text(&label, font, line_h, 1);
+    let line_h = (18.0 * sc).clamp(11.0, 54.0);
+    let fallback_scale = (sc * 1.5).round().clamp(1.0, 4.0) as i32;
+    let text_w = measure_hud_text(&label, font, line_h, fallback_scale);
+    let glyph_h = if font.is_some() {
+        line_h
+    } else {
+        (7 * fallback_scale) as f32
+    };
+    let margin = (16.0 * sc).max(2.0);
+    let tx = (w - layout.safe_x - margin - text_w).clamp(0.0, (w - text_w).max(0.0));
+    let ty = margin.clamp(0.0, (h - glyph_h).max(0.0));
 
-    let pad_x = (10.0 * sc).max(2.0);
-    let badge_w = (text_w + 2.0 * pad_x)
-        .max(76.0 * sc)
-        .min((w * 0.40).max(12.0))
-        .max(8.0);
-    let badge_h = (22.0 * sc).min((h * 0.14).max(6.0)).max(5.0);
-    let gap = (7.0 * sc).max(2.0);
-    let max_x = (w - badge_w).max(0.0);
-    let min_x = (2.0 * sc).min(max_x);
-    let x = (layout.radar_cx - badge_w * 0.5).clamp(min_x, max_x);
-    let y = (layout.radar_cy + layout.radar_outer_r + gap).clamp(0.0, (h - badge_h).max(0.0));
-
-    canvas.fill_rect(x + 1.5 * sc, y + 1.5 * sc, badge_w, badge_h, [0, 0, 0, 128]);
-    canvas.fill_rect(x, y, badge_w, badge_h, [16, 12, 9, 232]);
-    let border_t = (1.4 * sc).max(1.0);
-    canvas.stroke_rect(x, y, badge_w, badge_h, border_t, COL_BRASS_OUTER);
-    if badge_w > 12.0 && badge_h > 10.0 {
-        let inset = border_t + (1.0 * sc).max(0.8);
-        canvas.stroke_rect(
-            x + inset,
-            y + inset,
-            (badge_w - 2.0 * inset).max(1.0),
-            (badge_h - 2.0 * inset).max(1.0),
-            (0.8 * sc).max(0.5),
-            COL_BRASS_SHADOW,
-        );
-    }
-
-    if sc >= 0.55 {
-        let tx = x + (badge_w - text_w) * 0.5;
-        let ty = if font.is_some() {
-            y + (badge_h - line_h) * 0.5
-        } else {
-            y + (badge_h - 7.0) * 0.5
-        };
-        canvas.draw_hud_text(tx, ty, &label, font, line_h, 1, COL_CASH_GOLD, true);
-    }
+    canvas.draw_hud_text(
+        tx,
+        ty,
+        &label,
+        font,
+        line_h,
+        fallback_scale,
+        [255, 255, 255, 255],
+        true,
+    );
 }

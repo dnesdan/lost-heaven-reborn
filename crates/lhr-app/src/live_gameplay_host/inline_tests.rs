@@ -54,7 +54,7 @@ fn scripted_action_generates_expected_inputs() {
     let showcase_t5 = ScriptedAction::CityShowcase.input_for_tick(5, false);
     assert!(showcase_t5.enter_exit_car_pressed);
     let showcase_t6 = ScriptedAction::CityShowcase.input_for_tick(6, true);
-    assert!(showcase_t6.toggle_headlights);
+    assert!(!showcase_t6.toggle_headlights);
     let showcase_drive = ScriptedAction::CityShowcase.input_for_tick(50, true);
     assert_eq!(showcase_drive.forward, 1.0);
     assert!(!showcase_drive.toggle_headlights);

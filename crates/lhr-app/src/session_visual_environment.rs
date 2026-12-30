@@ -170,16 +170,19 @@ fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     ]
 }
 
-/// Heuristic fallback for mission time-of-day used ONLY when a scene leaves
-/// both fog and ambient lights absent or zeroed.
+/// Returns `true` for night missions (names containing `"night"` or `"noc"`,
+/// or night story chapters `mise01`, `mise04`, `mise07`, `mise10`, `mise12`,
+/// `mise15`, `mise16`, `mise18` including suffixed variants such as
+/// `"mise04-mesto"`, `"mise07-sara"`, `"mise10-letiste"`).
 pub fn is_night_mission(mission_name: &str) -> bool {
     let lower = mission_name.trim().to_ascii_lowercase();
     lower.contains("night")
         || lower.contains("noc")
-        || matches!(
-            lower.as_str(),
-            "mise01" | "mise04" | "mise07" | "mise10" | "mise12" | "mise15" | "mise16" | "mise18"
-        )
+        || [
+            "mise01", "mise04", "mise07", "mise10", "mise12", "mise15", "mise16", "mise18",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
 }
 
 /// Convert a PC/source-space camera position `[x, y, z]` into GPU presentation
@@ -1316,6 +1319,35 @@ mod tests {
             assert!((env_1x.fog_density - base_density).abs() < 1e-6);
             assert!((env_2x.fog_density - base_density * 0.5).abs() < 1e-6);
             assert!((env_half.fog_density - base_density * 2.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn is_night_mission_matches_night_variants_and_suffixed_story_chapters() {
+        for night in [
+            "MISE01",
+            "mise04-mesto",
+            "mise07-sara",
+            "mise10-letiste",
+            "mise12-parkoviste",
+            "mise15-pristav",
+            "mise16-pristav",
+            "mise18-vezeni",
+            "freeridenoc",
+            "freekrajinanoc",
+            "city_night",
+        ] {
+            assert!(is_night_mission(night), "expected night mission: {night}");
+        }
+        for day in [
+            "freeride",
+            "freekrajina",
+            "freeitaly",
+            "mise02-mesto",
+            "mise06-autodrom",
+            "mise20-galery",
+        ] {
+            assert!(!is_night_mission(day), "expected daytime mission: {day}");
         }
     }
 }

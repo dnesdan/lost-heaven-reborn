@@ -27,7 +27,9 @@ impl Pc24PrecisionState {
         }
         impl Drop for Scope<'_> {
             fn drop(&mut self) {
-                self.owner.raised = ACTIVE.with(|active| active.replace(self.previous)).unwrap();
+                if let Some(raised) = ACTIVE.with(|active| active.replace(self.previous)) {
+                    self.owner.raised = raised;
+                }
             }
         }
         let previous = ACTIVE.with(|active| active.replace(Some(self.raised)));
@@ -54,8 +56,9 @@ impl Pc24PrecisionState {
         }
         impl<T> Drop for Scope<'_, T> {
             fn drop(&mut self) {
-                (self.state)(self.owner).raised =
-                    ACTIVE.with(|active| active.replace(self.previous)).unwrap();
+                if let Some(raised) = ACTIVE.with(|active| active.replace(self.previous)) {
+                    (self.state)(self.owner).raised = raised;
+                }
             }
         }
         let raised = state(owner).raised;

@@ -388,23 +388,13 @@ pub(super) const COL_WEAPON_AMBER_ACCENT: [u8; 4] = [206, 144, 52, 235];
 
 pub(super) const COL_WEAPON_HOLSTER_MUTED: [u8; 4] = [210, 172, 114, 240];
 
-pub(super) const COL_HEADLIGHT_PILL_BG: [u8; 4] = [28, 25, 19, 226];
-
-pub(super) const COL_HEADLIGHT_IVORY_BORDER: [u8; 4] = [238, 226, 190, 245];
-
-pub(super) const COL_HEADLIGHT_IVORY_GLOW: [u8; 4] = [252, 245, 214, 255];
-
 pub(super) const COL_SUBTITLE_BG: [u8; 4] = [16, 13, 11, 218];
 
 pub(super) const COL_DIAL_FACE: [u8; 4] = [14, 12, 11, 232];
 
 pub(super) const COL_SHADOW: [u8; 4] = [0, 0, 0, 165];
 
-pub(super) const COL_CASH_GOLD: [u8; 4] = [248, 212, 92, 255];
-
 pub(super) const COL_RELOAD_AMBER: [u8; 4] = [248, 186, 62, 255];
-
-pub(super) const COL_FUEL_GOLD: [u8; 4] = [238, 178, 54, 250];
 
 pub(super) const COL_TOAST_MAHOGANY: [u8; 4] = [42, 16, 14, 222];
 

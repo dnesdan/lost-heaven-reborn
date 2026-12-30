@@ -54,6 +54,7 @@ pub use freeride_start::{
     FreerideAttempt, FreerideError, FreerideFailure, FreerideOperations, FreeridePresentation,
     FreerideRequest, FreerideResult, FreerideRunError, FreerideScope, FreerideSetupError,
     FreerideSetupProgress, FreerideSetupStep, FreerideStep, FREERIDE_MISSION,
+    is_freeride_mission,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

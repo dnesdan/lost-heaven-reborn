@@ -20,9 +20,8 @@ use lhr_engine::{
     host_message_pump::HostMessagePumpMode,
     mafia_hud_assets::MafiaHudAssets,
     mise01_mission::Mise01MissionState,
-    mission_load_session::{
-        GameplayInputState, MissionLoadSession, MissionOwnedCounts, FREERIDE_MISSION,
-    },
+    mission_load_session::is_freeride_mission,
+    mission_load_session::{GameplayInputState, MissionLoadSession, MissionOwnedCounts},
     save_profile::{self, GameSaveProfile, SAVE_PROFILE_VERSION},
     scene_render::SceneSnapshotSequence,
     session_hud_overlay::{
@@ -181,14 +180,13 @@ impl ScriptedAction {
             }
             Self::CityShowcase => {
                 // Ticks 1..=10 (0-based 0..=9): briefly draw Colt 1911 (`1`),
-                // holster (`Q`), board nearby car (`E`) if not yet in car, and
-                // toggle headlights ON (`L`) when daytime.
+                // holster (`Q`), and board nearby car (`E`) if not yet in car.
                 if tick_index < 10 {
                     return GameplayInputState {
                         select_weapon_slot: (tick_index == 0).then_some(1),
                         toggle_holster: tick_index == 3,
                         enter_exit_car_pressed: !in_car && (tick_index == 5 || tick_index == 8),
-                        toggle_headlights: tick_index == 6,
+                        toggle_headlights: false,
                         ..GameplayInputState::default()
                     };
                 }
@@ -528,7 +526,7 @@ impl ScriptedCaptureConfig {
             audio_out_path: None,
             extra_captures: Vec::new(),
             viewport: DEFAULT_CAPTURE_VIEWPORT,
-            linear_filtering: false,
+            linear_filtering: true,
         }
     }
 
@@ -1131,7 +1129,7 @@ fn execute_scripted_capture_with_renderer(
     let mut summary = TickSummary {
         player_pos: boot_info.initial_player_pos,
         in_car: session.gameplay_tick_state().in_car.is_some()
-            || config.mission.eq_ignore_ascii_case(FREERIDE_MISSION),
+            || is_freeride_mission(&config.mission),
         ..TickSummary::default()
     };
 
@@ -1167,7 +1165,7 @@ fn execute_scripted_capture_with_renderer(
             }
             summary.tick_count = u64::from(completed_tick);
         } else {
-            let mut input = if config.script == ScriptedAction::Mise01Playthrough {
+            let input = if config.script == ScriptedAction::Mise01Playthrough {
                 let state = session.gameplay_tick_state();
                 if !state.mise01.active {
                     return Err("mise01-playthrough requires MISE01".into());
@@ -1193,13 +1191,6 @@ fn execute_scripted_capture_with_renderer(
             } else {
                 config.script.input_for_tick(tick_idx, summary.in_car)
             };
-            if config.script == ScriptedAction::CityShowcase
-                && input.toggle_headlights
-                && session.headlights_active()
-            {
-                // Keep headlights ON during city-showcase even in night missions.
-                input.toggle_headlights = false;
-            }
             let report = session
                 .tick_gameplay(FIXED_TICK_MS, &input)
                 .map_err(|error| {

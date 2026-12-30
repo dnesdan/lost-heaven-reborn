@@ -15,13 +15,13 @@ use std::ops::{Add, Neg, Sub};
 
 pub const ACTOR_NONE: u32 = 0;
 pub const ACTOR_PLAYER: u32 = 2;
+pub const ACTOR_HUMAN: u32 = 3;
 pub const ACTOR_CAR: u32 = 4;
 pub const ACTOR_DOOR: u32 = 6;
 pub const ACTOR_RAILWAY: u32 = 8;
 pub const ACTOR_TRAFFIC_CAR: u32 = 12;
-pub const ACTOR_HUMAN: u32 = 18;
+pub const ACTOR_DON_OCAS: u32 = 19;
 pub const ACTOR_ENTITY: u32 = 27;
-pub const ACTOR_DON_OCAS: u32 = 30;
 
 // Human action states (C_human::action_state)
 pub const HUMAN_ACTION_STAND: u32 = 1;

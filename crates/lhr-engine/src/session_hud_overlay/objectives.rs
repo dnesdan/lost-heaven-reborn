@@ -118,6 +118,9 @@ fn card_top(
     let gap = 8.0 * sc;
     let available = (x - gap) * 2.0 - width as f32;
     let mut y = margin;
+    if hud.cash_usd.is_some() {
+        y += 26.0 * sc;
+    }
     let mut bottom = top_center_status_bottom(width, height, layout, hud).unwrap_or_default();
     let police_width = hud.police_prompt.as_deref().map_or(0.0, |text| {
         measure_hud_text(text, font, 12.5 * sc, 1) + 40.0 * sc

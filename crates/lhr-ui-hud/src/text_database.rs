@@ -64,6 +64,7 @@ pub struct TextDatabase {
     data: Option<Vec<u8>>,
     num_texts: u32,
     texts: Vec<TextEntry>,
+    decoded: Vec<String>,
 }
 
 impl TextDatabase {
@@ -74,6 +75,7 @@ impl TextDatabase {
             data: None,
             num_texts: 0,
             texts: Vec::new(),
+            decoded: Vec::new(),
         }
     }
 
@@ -83,6 +85,7 @@ impl TextDatabase {
         self.data = None;
         self.num_texts = 0;
         self.texts.clear();
+        self.decoded.clear();
     }
 
     /// Parse an already-read `textdb_<language>.def` image: count dword at
@@ -107,6 +110,7 @@ impl TextDatabase {
             return false;
         }
         let mut texts = Vec::with_capacity(num as usize);
+        let mut decoded = Vec::with_capacity(num as usize);
         for i in 0..num {
             let base = TEXT_DEF_HEADER_LEN + (i as usize) * TEXT_DEF_ENTRY_LEN;
             let id = u32::from_le_bytes([
@@ -128,15 +132,23 @@ impl TextDatabase {
             // The format stores NUL-terminated texts; a truncation that cuts
             // a text body (or its terminator) is rejected instead of reading
             // a silently unterminated tail.
-            if !bytes[offset as usize..].contains(&0) {
+            let tail = &bytes[offset as usize..];
+            let Some(nul_pos) = tail.iter().position(|&b| b == 0) else {
                 self.reset();
                 return false;
-            }
+            };
+            let raw = &tail[..nul_pos];
+            let text = match std::str::from_utf8(raw) {
+                Ok(s) => s.to_string(),
+                Err(_) => lhr_assets::decode_windows1250(raw).unwrap_or_default(),
+            };
             texts.push(TextEntry { id, offset });
+            decoded.push(text);
         }
         self.data = Some(bytes.to_vec());
         self.num_texts = num;
         self.texts = texts;
+        self.decoded = decoded;
         true
     }
 
@@ -230,21 +242,9 @@ impl TextDatabase {
         }
     }
 
-    /// NUL-terminated text at a table position; undecodable bytes read as
-    /// empty, matching the ASCII fixture domain.
+    /// NUL-terminated text at a table position (UTF-8 or Windows-1250 Czech).
     fn text_at(&self, index: usize) -> &str {
-        let offset = self
-            .texts
-            .get(index)
-            .map(|entry| entry.offset as usize)
-            .unwrap_or(usize::MAX);
-        let bytes = self
-            .data
-            .as_ref()
-            .and_then(|data| data.get(offset..))
-            .unwrap_or(&[]);
-        let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-        std::str::from_utf8(&bytes[..len]).unwrap_or("")
+        self.decoded.get(index).map(String::as_str).unwrap_or("")
     }
 }
 

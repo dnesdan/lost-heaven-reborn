@@ -15,6 +15,17 @@ use crate::script_scheduler::ActorReferenceId;
 
 pub const FREERIDE_MISSION: &str = "freeride";
 
+/// Returns `true` for all five retail Freeride map variants (`freeride`,
+/// `freeridenoc`, `freekrajina`, `freekrajinanoc`, `freeitaly`), which all
+/// spawn Tommy and `TomyhoAuto` via `FreerideSetup` / `FreerideSetupAfter`.
+pub fn is_freeride_mission(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "freeride" | "freeridenoc" | "freekrajina" | "freekrajinanoc" | "freeitaly"
+    )
+}
+
 /// Host presentation over the same live scene at common Init's reached render.
 /// A refused scene or loading-screen presentation stops the one-shot attempt.
 /// This view owns no gameplay state and never substitutes for Setup or Init.
@@ -392,9 +403,14 @@ impl MissionLoadSession {
         if self.freeride_setup.entered {
             return Err(FreerideSetupError::AlreadyEntered);
         }
+        let opened_is_freeride = self
+            .open_mission_name
+            .as_deref()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .is_some_and(is_freeride_mission);
         if self.phase != MissionLoadPhase::PrefixComplete
             || !self.open_mission_opened
-            || self.open_mission_name.as_deref() != Some(FREERIDE_MISSION.as_bytes())
+            || !opened_is_freeride
             || self.failure.is_some()
             || self.game_init_reset_entered
             || self.loader.is_none()
@@ -781,6 +797,7 @@ impl MissionLoadSession {
     {
         attempt.run(&mut SessionFreeride {
             session: self,
+            mission: FREERIDE_MISSION,
             request,
             screen,
             renderer,
@@ -804,8 +821,37 @@ impl MissionLoadSession {
         R: crate::scene_projection::SceneRenderBackend
             + crate::load_scene_callback::LoadingScreenDevice,
     {
+        self.start_freeride_mission_presented(
+            FREERIDE_MISSION,
+            attempt,
+            request,
+            screen,
+            renderer,
+            presentation,
+        )
+    }
+
+    /// Compose the native Freeride startup for any of the five retail Freeride
+    /// variants (`freeride`, `freeridenoc`, `freekrajina`, `freekrajinanoc`,
+    /// `freeitaly`).
+    pub fn start_freeride_mission_presented<S, R>(
+        &mut self,
+        mission: &str,
+        attempt: &mut FreerideAttempt,
+        request: FreerideRequest<'_>,
+        screen: &mut S,
+        renderer: &mut R,
+        presentation: FreeridePresentation<'_>,
+    ) -> Result<FreerideResult, FreerideRunError<FreerideError>>
+    where
+        S: DriverSceneScreen,
+        S::Error: std::fmt::Debug,
+        R: crate::scene_projection::SceneRenderBackend
+            + crate::load_scene_callback::LoadingScreenDevice,
+    {
         attempt.run(&mut SessionFreeride {
             session: self,
+            mission,
             request,
             screen,
             renderer,
@@ -816,6 +862,7 @@ impl MissionLoadSession {
 
 struct SessionFreeride<'a, 'presentation, S, R> {
     session: &'a mut MissionLoadSession,
+    mission: &'a str,
     request: FreerideRequest<'a>,
     screen: &'a mut S,
     renderer: &'a mut R,
@@ -835,7 +882,7 @@ where
             FreerideStep::ClosePrevious => self.session.close_before_new_mission(),
             FreerideStep::LoadCollision => self
                 .session
-                .load_collision_for_new_mission(FREERIDE_MISSION),
+                .load_collision_for_new_mission(self.mission),
             FreerideStep::ResetMissionNumbers => {
                 self.session.reset_mission_numbers_for_new_mission()
             }
@@ -857,7 +904,7 @@ where
         self.session
             .open_source_in_order(
                 attempt,
-                FREERIDE_MISSION,
+                self.mission,
                 true,
                 self.request.model_directories,
                 self.request.projection,

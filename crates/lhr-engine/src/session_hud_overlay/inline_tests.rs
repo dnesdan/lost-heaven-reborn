@@ -174,7 +174,6 @@ fn passenger_keeps_seated_hud_without_driver_instruments() {
     let frame = build_hud_overlay_texture(w, h, &hud);
     assert_eq!(count_nonzero_alpha(&frame.rgba, w, 400, 300, w, h), 0);
     assert_eq!(count_nonzero_alpha(&frame.rgba, w, 370, 270, 430, 330), 0);
-    assert!(headlights_pill_geometry(w, h, &HudLayout::for_viewport(w, h), &hud).is_none());
     assert!(passenger.len() < driver.len());
     hud.in_car = false;
     hud.passenger = false;
@@ -996,41 +995,26 @@ fn headlights_pill_renders_beside_speedometer_only_when_in_car_and_on() {
     let mut car_on = car_off.clone();
     car_on.headlights_on = true;
 
-    let mut foot_on = sample_telemetry(false);
-    foot_on.headlights_on = true;
-
-    assert!(headlights_pill_geometry(w, h, &layout, &car_off).is_none());
-    assert!(headlights_pill_geometry(w, h, &layout, &foot_on).is_none());
-    let pill = headlights_pill_geometry(w, h, &layout, &car_on)
-        .expect("headlights pill expected when in_car && headlights_on");
-
-    // Positioned right beside (to the left of) the speedometer dial.
-    assert!(
-        pill.x + pill.w < layout.speedo_cx - layout.speedo_outer_r,
-        "headlights pill must sit neatly to the left of the speedometer dial"
-    );
-
     let mut rgba_off = vec![0u8; (w as usize) * (h as usize) * 4];
     let mut rgba_on = vec![0u8; (w as usize) * (h as usize) * 4];
-    let mut rgba_foot = vec![0u8; (w as usize) * (h as usize) * 4];
     composite_hud_rgba8(&mut rgba_off, w, h, &car_off);
     composite_hud_rgba8(&mut rgba_on, w, h, &car_on);
-    composite_hud_rgba8(&mut rgba_foot, w, h, &foot_on);
 
-    let px0 = pill.x.floor() as u32;
-    let py0 = pill.y.floor() as u32;
-    let px1 = (pill.x + pill.w).ceil() as u32;
-    let py1 = (pill.y + pill.h).ceil() as u32;
-    assert_eq!(count_nonzero_alpha(&rgba_off, w, px0, py0, px1, py1), 0);
-    assert_eq!(count_nonzero_alpha(&rgba_foot, w, px0, py0, px1, py1), 0);
-    assert!(
-        count_nonzero_alpha(&rgba_on, w, px0, py0, px1, py1) > 800,
-        "headlights pill must render visibly beside speedometer"
+    // Retail Mafia 1 omits the invented `[SVĚTLA]` pill to the left of the speedometer.
+    let px0 = (layout.speedo_cx - layout.speedo_outer_r - 72.0).floor() as u32;
+    let px1 = (layout.speedo_cx - layout.speedo_outer_r - 8.0).ceil() as u32;
+    let py0 = (layout.speedo_cy - layout.speedo_outer_r * 0.55).floor() as u32;
+    let py1 = py0 + 20;
+    assert_eq!(
+        count_nonzero_alpha(&rgba_on, w, px0, py0, px1, py1),
+        0,
+        "no invented [SVĚTLA] pill should render beside speedometer"
     );
+    assert_eq!(rgba_off, rgba_on);
 
     let quads_off = build_hud_overlay_vertices(&car_off, [w, h]);
     let quads_on = build_hud_overlay_vertices(&car_on, [w, h]);
-    assert_eq!(quads_on.len(), quads_off.len() + 3);
+    assert_eq!(quads_on.len(), quads_off.len());
 }
 
 #[test]
@@ -1531,7 +1515,7 @@ fn composite_hud_with_assets_renders_1int_health_weapon_plates_and_1numbers_digi
     let (w, h) = (1280u32, 720u32);
     let mut assets = synthetic_hud_assets();
     // Realistic 256x256 `1int.tga`: distinct warm bronze in ammo plate [0,1,252,23]
-    // and distinct olive-gold in Tommy's health plate [0,73,204,23].
+    // and Tommy's portrait + baked crimson health bar in [0,73,204,23].
     let mut int_rgba = vec![0u8; 256 * 256 * 4];
     for y in 1..24 {
         for x in 0..252 {
@@ -1542,7 +1526,12 @@ fn composite_hud_with_assets_renders_1int_health_weapon_plates_and_1numbers_digi
     for y in 73..96 {
         for x in 0..204 {
             let idx = (y * 256 + x) * 4;
-            int_rgba[idx..idx + 4].copy_from_slice(&[132, 168, 86, 255]);
+            let px = if x < 55 {
+                [132, 168, 86, 255]
+            } else {
+                [212, 38, 32, 255]
+            };
+            int_rgba[idx..idx + 4].copy_from_slice(&px);
         }
     }
     assets.int_hud = Some(lhr_assets::Texture {
@@ -1567,55 +1556,65 @@ fn composite_hud_with_assets_renders_1int_health_weapon_plates_and_1numbers_digi
         rgba: num_rgba,
     });
 
-    let mut hud = sample_telemetry(false);
-    hud.health = 100;
-    hud.weapon_label = Some("COLT 1911".to_string());
-    hud.weapon_ammo = Some((7, 21));
-    hud.weapon_holstered = false;
+    let mut hud_full = sample_telemetry(false);
+    hud_full.health = 100;
+    hud_full.weapon_label = Some("COLT 1911".to_string());
+    hud_full.weapon_ammo = Some((7, 21));
+    hud_full.weapon_holstered = false;
+
+    let mut hud_half = hud_full.clone();
+    hud_half.health = 50;
 
     let mut rgba_fallback = vec![0u8; (w as usize) * (h as usize) * 4];
-    let mut rgba_assets = vec![0u8; (w as usize) * (h as usize) * 4];
-    composite_hud_rgba8(&mut rgba_fallback, w, h, &hud);
-    composite_hud_rgba8_with_assets(&mut rgba_assets, w, h, &hud, Some(&assets));
+    let mut rgba_full = vec![0u8; (w as usize) * (h as usize) * 4];
+    let mut rgba_half = vec![0u8; (w as usize) * (h as usize) * 4];
+    composite_hud_rgba8(&mut rgba_fallback, w, h, &hud_full);
+    composite_hud_rgba8_with_assets(&mut rgba_full, w, h, &hud_full, Some(&assets));
+    composite_hud_rgba8_with_assets(&mut rgba_half, w, h, &hud_half, Some(&assets));
 
-    assert_ne!(rgba_fallback, rgba_assets);
+    assert_ne!(rgba_fallback, rgba_full);
+    assert_ne!(rgba_full, rgba_half);
 
-    // Bottom-left region must contain pixels from `1int.tga` health plate, red health fill,
-    // `1numbers.tga` ivory digits, and `1int.tga` ammo/weapon plate above it.
-    let mut red_bar_pixels = 0usize;
-    let mut ivory_digit_pixels = 0usize;
-    let mut ammo_plate_pixels = 0usize;
-    for py in (h - 120)..(h - 12) {
-        for px in 16..240 {
-            let idx = ((py as usize) * (w as usize) + (px as usize)) * 4;
-            let [r, g, b, a] = [
-                rgba_assets[idx],
-                rgba_assets[idx + 1],
-                rgba_assets[idx + 2],
-                rgba_assets[idx + 3],
-            ];
-            if a > 200 && r >= 200 && g <= 70 && b <= 70 {
-                red_bar_pixels += 1;
-            }
-            if a > 200 && r >= 235 && g >= 225 && b >= 190 {
-                ivory_digit_pixels += 1;
-            }
-            if py < h - 60 && a > 200 && r >= 165 && g >= 115 && b <= 90 {
-                ammo_plate_pixels += 1;
+    // Count crimson health bar pixels, ivory digits, and bronze ammo plate pixels.
+    let count_health_cluster = |buf: &[u8]| -> (usize, usize, usize) {
+        let mut red_bar_pixels = 0usize;
+        let mut ivory_digit_pixels = 0usize;
+        let mut ammo_plate_pixels = 0usize;
+        for py in (h - 100)..(h - 12) {
+            for px in 16..220 {
+                let idx = ((py as usize) * (w as usize) + (px as usize)) * 4;
+                let [r, g, b, a] = [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]];
+                if py >= h - 50 && a > 200 && r >= 180 && g <= 65 && b <= 65 {
+                    red_bar_pixels += 1;
+                }
+                if a > 200 && r >= 235 && g >= 225 && b >= 190 {
+                    ivory_digit_pixels += 1;
+                }
+                if py < h - 50 && a > 200 && r >= 150 && g >= 100 && b <= 85 {
+                    ammo_plate_pixels += 1;
+                }
             }
         }
-    }
+        (red_bar_pixels, ivory_digit_pixels, ammo_plate_pixels)
+    };
+
+    let (red_full, ivory_full, ammo_full) = count_health_cluster(&rgba_full);
+    let (red_half, _, _) = count_health_cluster(&rgba_half);
     assert!(
-        red_bar_pixels >= 120,
-        "expected red health fill bar inside 1int.tga plate, got {red_bar_pixels}"
+        red_full >= 1_500,
+        "expected single proportional crimson health bar inside 1int.tga plate, got {red_full}"
     );
     assert!(
-        ivory_digit_pixels >= 80,
-        "expected bright 1numbers.tga digit pixels, got {ivory_digit_pixels}"
+        red_half < red_full * 2 / 3 && red_half >= 400,
+        "half health must clip the single health bar proportionally (full={red_full}, half={red_half})"
     );
     assert!(
-        ammo_plate_pixels >= 300,
-        "expected 1int.tga ammo/weapon plate pixels above health plate, got {ammo_plate_pixels}"
+        ivory_full >= 60,
+        "expected bright 1numbers.tga digit pixels, got {ivory_full}"
+    );
+    assert!(
+        ammo_full >= 300,
+        "expected compact 1int.tga ammo/weapon strip above health plate, got {ammo_full}"
     );
 }
 
@@ -1703,68 +1702,47 @@ fn full_screen_city_map_overlay_renders_at_hd_and_handles_tiny_viewports_without
 fn milestone26_vehicle_condition_and_fuel_bars_render_left_of_speedometer() {
     let (w, h) = (1280u32, 720u32);
     let layout = HudLayout::for_viewport(w, h);
+    let assets = synthetic_hud_assets();
 
-    let mut healthy = sample_telemetry(true);
-    healthy.car_health = 100.0;
-    healthy.car_fuel = 0.85;
+    let mut driving = sample_telemetry(true);
+    driving.car_health = 100.0;
+    driving.car_fuel = 0.85;
+    driving.car_rpm_norm = 0.65;
 
-    let mut damaged = healthy.clone();
-    damaged.car_health = 15.0;
-    damaged.car_fuel = 0.25;
+    let mut rgba_fallback = vec![0u8; (w as usize) * (h as usize) * 4];
+    let mut rgba_assets = vec![0u8; (w as usize) * (h as usize) * 4];
+    composite_hud_rgba8(&mut rgba_fallback, w, h, &driving);
+    composite_hud_rgba8_with_assets(&mut rgba_assets, w, h, &driving, Some(&assets));
 
-    let mut rgba_healthy = vec![0u8; (w as usize) * (h as usize) * 4];
-    let mut rgba_damaged = vec![0u8; (w as usize) * (h as usize) * 4];
-    composite_hud_rgba8(&mut rgba_healthy, w, h, &healthy);
-    composite_hud_rgba8(&mut rgba_damaged, w, h, &damaged);
-
-    assert_ne!(rgba_healthy, rgba_damaged);
-
-    // Gauge panel sits left of speedometer dial and below KM/H badge.
-    let gx0 = (layout.speedo_cx - layout.speedo_outer_r - 8.0 - 114.0).floor() as u32;
-    let gx1 = (layout.speedo_cx - layout.speedo_outer_r - 8.0).ceil() as u32;
+    // Invented `[AUTO / PALIVO]` box far left of the speedometer must stay absent.
+    let gx0 = (layout.speedo_cx - layout.speedo_outer_r - 122.0).floor() as u32;
+    let gx1 = (layout.speedo_cx - layout.speedo_outer_r - 55.0).ceil() as u32;
     let gy0 = (layout.speedo_cy + 39.0).floor() as u32;
     let gy1 = (layout.speedo_cy + 67.0).ceil() as u32;
+    assert_eq!(
+        count_nonzero_alpha(&rgba_fallback, w, gx0, gy0, gx1, gy1),
+        0,
+        "invented [AUTO / PALIVO] box must not render left of speedometer"
+    );
 
-    let mut green_px = 0usize;
-    let mut gold_fuel_px = 0usize;
-    let mut crimson_damaged_px = 0usize;
-    for py in gy0..gy1 {
-        for px in gx0..gx1 {
-            let idx = ((py as usize) * (w as usize) + (px as usize)) * 4;
-            let [r, g, b, a] = [
-                rgba_healthy[idx],
-                rgba_healthy[idx + 1],
-                rgba_healthy[idx + 2],
-                rgba_healthy[idx + 3],
-            ];
-            if a > 200 && g >= 165 && r <= 120 && b <= 120 {
-                green_px += 1;
-            }
-            if a > 200 && r >= 210 && g >= 150 && b <= 90 {
-                gold_fuel_px += 1;
-            }
-            let [dr, dg, db, da] = [
-                rgba_damaged[idx],
-                rgba_damaged[idx + 1],
-                rgba_damaged[idx + 2],
-                rgba_damaged[idx + 3],
-            ];
-            if da > 200 && dr >= 195 && dg <= 100 && db <= 65 {
-                crimson_damaged_px += 1;
-            }
-        }
-    }
+    // Retail bottom-left RPM tachometer sub-dial renders cleanly with assets.
+    let rpm_cx = layout.speedo_cx - layout.speedo_outer_r - 26.0 * 0.62;
+    let rpm_cy = layout.speedo_cy + layout.speedo_outer_r - 26.0;
+    let rx0 = (rpm_cx - 26.0).floor() as u32;
+    let ry0 = (rpm_cy - 26.0).floor() as u32;
+    let rx1 = (rpm_cx + 26.0).ceil() as u32;
+    let ry1 = (rpm_cy + 26.0).ceil() as u32;
     assert!(
-        green_px >= 100,
-        "expected green car_health fill at 100%, got {green_px}"
+        count_nonzero_alpha(&rgba_assets, w, rx0, ry0, rx1, ry1) >= 1_500,
+        "bottom-left RPM tachometer sub-dial should render beside speedometer"
     );
+
+    // Retail bottom-right `(A)` transmission badge renders cleanly on both paths.
+    let ax = (layout.speedo_cx + layout.speedo_outer_r * 0.78).round() as u32;
+    let ay = (layout.speedo_cy + layout.speedo_outer_r * 0.78).round() as u32;
     assert!(
-        gold_fuel_px >= 80,
-        "expected warm amber-gold car_fuel fill at 85%, got {gold_fuel_px}"
-    );
-    assert!(
-        crimson_damaged_px >= 10,
-        "expected crimson car_health fill at 15%, got {crimson_damaged_px}"
+        count_nonzero_alpha(&rgba_assets, w, ax - 12, ay - 12, ax + 12, ay + 12) >= 250,
+        "bottom-right (A) transmission badge should render on speedometer"
     );
 }
 
@@ -1782,33 +1760,40 @@ fn milestone26_cash_badge_renders_antique_gold_below_radar() {
     composite_hud_rgba8(&mut rgba_base, w, h, &base);
     composite_hud_rgba8(&mut rgba_cash, w, h, &with_cash);
 
-    let y0 = (layout.radar_cy + layout.radar_outer_r + 4.0).floor() as u32;
-    let y1 = y0 + 30;
-    let x0 = (layout.radar_cx - 50.0).max(0.0).floor() as u32;
-    let x1 = (layout.radar_cx + 50.0).ceil() as u32;
-
-    assert_eq!(count_nonzero_alpha(&rgba_base, w, x0, y0, x1, y1), 0);
-    assert!(
-        count_nonzero_alpha(&rgba_cash, w, x0, y0, x1, y1) >= 1200,
-        "expected cash badge below top-left radar"
+    // Area below the top-left radar must remain clear (no boxed cash under radar).
+    let rad_y0 = (layout.radar_cy + layout.radar_outer_r + 4.0).floor() as u32;
+    let rad_y1 = rad_y0 + 30;
+    let rad_x0 = (layout.radar_cx - 50.0).max(0.0).floor() as u32;
+    let rad_x1 = (layout.radar_cx + 50.0).ceil() as u32;
+    assert_eq!(
+        count_nonzero_alpha(&rgba_cash, w, rad_x0, rad_y0, rad_x1, rad_y1),
+        0,
+        "cash must not render boxed under top-left radar"
     );
 
-    let mut gold_text_px = 0usize;
-    for py in y0..y1 {
-        for px in x0..x1 {
+    // Top-right corner must render borderless white '$500' text with drop shadow.
+    let tr_x0 = w - 120;
+    let tr_x1 = w - 8;
+    let tr_y0 = 10;
+    let tr_y1 = 48;
+    assert_eq!(count_nonzero_alpha(&rgba_base, w, tr_x0, tr_y0, tr_x1, tr_y1), 0);
+
+    let mut white_text_px = 0usize;
+    for py in tr_y0..tr_y1 {
+        for px in tr_x0..tr_x1 {
             let idx = ((py as usize) * (w as usize) + (px as usize)) * 4;
             if rgba_cash[idx + 3] > 220
-                && rgba_cash[idx] >= 235
-                && rgba_cash[idx + 1] >= 195
-                && rgba_cash[idx + 2] <= 115
+                && rgba_cash[idx] >= 240
+                && rgba_cash[idx + 1] >= 240
+                && rgba_cash[idx + 2] >= 240
             {
-                gold_text_px += 1;
+                white_text_px += 1;
             }
         }
     }
     assert!(
-        gold_text_px >= 25,
-        "expected antique-gold '$500' glyph pixels, got {gold_text_px}"
+        white_text_px >= 60,
+        "expected crisp borderless white '$500' glyph pixels in top-right corner, got {white_text_px}"
     );
 }
 
@@ -4967,144 +4952,37 @@ fn cutscene_textured_overlay_renders_translucent_and_opaque_and_updates_fingerpr
 fn m62b_compass_dial_renders_2int_slice_and_rotates_needle_with_player_yaw() {
     let (w, h) = (1280u32, 720u32);
     let layout = HudLayout::for_viewport(w, h);
+    let assets = synthetic_hud_assets();
 
-    // 1. Without an active objective blip, compass geometry is None and the box stays empty.
-    let mut base = sample_telemetry(false);
-    base.traffic_blips.clear();
-    base.cash_usd = None;
-    assert!(compass_dial_geometry(w, h, &layout, &base).is_none());
-
-    // 2. Activate a due-North objective waypoint (`dx = 0, dz = +200`).
-    let mut with_obj = base.clone();
+    let mut with_obj = sample_telemetry(false);
+    with_obj.traffic_blips.clear();
+    with_obj.cash_usd = None;
     with_obj.player_pos = [0.0, 0.0, 0.0];
     with_obj.player_yaw_rad = 0.0;
     with_obj.traffic_blips.push(RadarBlip {
         world_xz: [0.0, 200.0],
         kind: RadarBlipKind::Objective,
     });
-    let geom = compass_dial_geometry(w, h, &layout, &with_obj)
-        .expect("compass dial geometry should be active when objective is set");
-    assert!((geom.size - 50.0).abs() < 1e-4);
-    assert!(
-        geom.y >= layout.radar_cy + layout.radar_outer_r + 6.0,
-        "compass dial must sit cleanly below top-left radar without overlap"
+
+    // Retail Mafia 1 does not stack a duplicate 50x50 compass dial underneath the radar.
+    let x0 = (layout.radar_cx - 30.0).max(0.0).floor() as u32;
+    let x1 = (layout.radar_cx + 30.0).ceil() as u32;
+    let y0 = (layout.radar_cy + layout.radar_outer_r + 6.0).floor() as u32;
+    let y1 = y0 + 56;
+
+    let mut rgba_fallback = vec![0u8; (w as usize) * (h as usize) * 4];
+    let mut rgba_assets = vec![0u8; (w as usize) * (h as usize) * 4];
+    composite_hud_rgba8(&mut rgba_fallback, w, h, &with_obj);
+    composite_hud_rgba8_with_assets(&mut rgba_assets, w, h, &with_obj, Some(&assets));
+
+    assert_eq!(
+        count_nonzero_alpha(&rgba_fallback, w, x0, y0, x1, y1),
+        0,
+        "no duplicate 50x50 compass dial should render below top-left radar"
     );
-
-    let x0 = geom.x.floor() as u32;
-    let y0 = geom.y.floor() as u32;
-    let x1 = (geom.x + geom.size).ceil() as u32;
-    let y1 = (geom.y + geom.size).ceil() as u32;
-
-    let mut rgba_none = vec![0u8; (w as usize) * (h as usize) * 4];
-    let mut rgba_north = vec![0u8; (w as usize) * (h as usize) * 4];
-    composite_hud_rgba8(&mut rgba_none, w, h, &base);
-    composite_hud_rgba8(&mut rgba_north, w, h, &with_obj);
-    assert_eq!(count_nonzero_alpha(&rgba_none, w, x0, y0, x1, y1), 0);
-    let dial_px = count_nonzero_alpha(&rgba_north, w, x0, y0, x1, y1);
-    assert!(
-        dial_px >= 1200,
-        "expected rich compass dial pixels inside 50x50 box, got {dial_px}"
-    );
-
-    // 3. Rotating player_yaw_rad rotates the crimson needle cleanly across quadrants:
-    //    yaw = 0 (facing North)     -> objective North is UP    (12 o'clock)
-    //    yaw = +PI/2 (facing East)  -> objective North is LEFT  (9 o'clock)
-    //    yaw = -PI/2 (facing West)  -> objective North is RIGHT (3 o'clock)
-    let mut yaw_east = with_obj.clone();
-    yaw_east.player_yaw_rad = FRAC_PI_2;
-    let mut yaw_west = with_obj.clone();
-    yaw_west.player_yaw_rad = -FRAC_PI_2;
-    let mut rgba_east = vec![0u8; (w as usize) * (h as usize) * 4];
-    let mut rgba_west = vec![0u8; (w as usize) * (h as usize) * 4];
-    composite_hud_rgba8(&mut rgba_east, w, h, &yaw_east);
-    composite_hud_rgba8(&mut rgba_west, w, h, &yaw_west);
-    assert_ne!(rgba_north, rgba_east);
-    assert_ne!(rgba_east, rgba_west);
-
-    let count_crimson_in = |buf: &[u8], rx0: u32, ry0: u32, rx1: u32, ry1: u32| -> usize {
-        let mut hits = 0usize;
-        for py in ry0..ry1 {
-            for px in rx0..rx1 {
-                let idx = ((py as usize) * (w as usize) + (px as usize)) * 4;
-                if buf[idx + 3] > 200 && buf[idx] >= 200 && buf[idx + 1] <= 80 && buf[idx + 2] <= 65
-                {
-                    hits += 1;
-                }
-            }
-        }
-        hits
-    };
-    let cx = geom.cx.round() as u32;
-    let cy = geom.cy.round() as u32;
-    // North needle -> crimson along upper vertical ray (`cy - 18 .. cy - 5`).
-    assert!(
-        count_crimson_in(&rgba_north, cx - 3, cy - 19, cx + 4, cy - 5) >= 8,
-        "expected crimson compass needle pointing UP at yaw=0"
-    );
-    // Facing East -> North objective is LEFT (`cx - 19 .. cx - 5`).
-    assert!(
-        count_crimson_in(&rgba_east, cx - 19, cy - 3, cx - 5, cy + 4) >= 8,
-        "expected crimson compass needle pointing LEFT at yaw=+PI/2"
-    );
-    // Facing West -> North objective is RIGHT (`cx + 5 .. cx + 19`).
-    assert!(
-        count_crimson_in(&rgba_west, cx + 5, cy - 3, cx + 19, cy + 4) >= 8,
-        "expected crimson compass needle pointing RIGHT at yaw=-PI/2"
-    );
-
-    // 4. Asset-backed `2int.tga` slices strictly `[187..255, 172..241]` with zero bleed.
-    let mut atlas_day = lhr_assets::Texture {
-        width: 256,
-        height: 256,
-        rgba: [20, 240, 30, 255].repeat(256 * 256),
-    };
-    for py in 172..241 {
-        for px in 187..255 {
-            let i = (py * 256 + px) * 4;
-            atlas_day.rgba[i..i + 4].copy_from_slice(&[188, 152, 92, 255]);
-        }
-    }
-    let mut atlas_night = atlas_day.clone();
-    for py in 172..241 {
-        for px in 187..255 {
-            let i = (py * 256 + px) * 4;
-            atlas_night.rgba[i..i + 4].copy_from_slice(&[52, 118, 86, 255]);
-        }
-    }
-    let assets = MafiaHudAssets {
-        tachometer_day: Some(atlas_day),
-        tachometer_night: Some(atlas_night),
-        ..Default::default()
-    };
-    let mut rgba_day_asset = vec![0u8; (w as usize) * (h as usize) * 4];
-    let mut rgba_night_asset = vec![0u8; (w as usize) * (h as usize) * 4];
-    let mut night_obj = with_obj.clone();
-    night_obj.is_night_mission = true;
-    composite_hud_rgba8_with_assets(&mut rgba_day_asset, w, h, &with_obj, Some(&assets));
-    composite_hud_rgba8_with_assets(&mut rgba_night_asset, w, h, &night_obj, Some(&assets));
-    assert_ne!(rgba_day_asset, rgba_night_asset);
-    // Verify zero bright-green sentinel bleed inside compass box.
-    for py in y0..y1 {
-        for px in x0..x1 {
-            let idx = ((py as usize) * (w as usize) + (px as usize)) * 4;
-            assert!(
-                !(rgba_day_asset[idx + 3] > 100
-                    && rgba_day_asset[idx + 1] > 210
-                    && rgba_day_asset[idx] < 60),
-                "2int.tga compass slice bled outside [187..255, 172..241] at ({px},{py})"
-            );
-        }
-    }
-
-    // 5. With `$cash` badge active, compass shifts cleanly below cash with zero overlap.
-    let mut with_cash = with_obj.clone();
-    with_cash.cash_usd = Some(500);
-    let geom_cash = compass_dial_geometry(w, h, &layout, &with_cash)
-        .expect("compass dial should remain active alongside cash badge");
-    let cash_bottom = layout.radar_cy + layout.radar_outer_r + 7.0 + 22.0;
-    assert!(
-        geom_cash.y >= cash_bottom + 6.0,
-        "compass y={} must sit cleanly below cash badge bottom={cash_bottom}",
-        geom_cash.y
+    assert_eq!(
+        count_nonzero_alpha(&rgba_assets, w, x0, y0, x1, y1),
+        0,
+        "no duplicate 50x50 compass dial should render below top-left radar with assets"
     );
 }

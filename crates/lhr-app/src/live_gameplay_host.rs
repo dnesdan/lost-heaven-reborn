@@ -119,10 +119,11 @@ use lhr_engine::{
         MenuCarcyclopediaView, MenuLoadGameView, MenuPauseView, RetailMenuCatalog,
     },
     mise01_mission::Mise01Phase,
+    mission_load_session::is_freeride_mission,
     mission_load_session::{
         FreerideAttempt, FreeridePresentation, FreerideRequest, FreerideResult, FreerideRunError,
         FreerideStep, GameTickReport, GameplayInputState, MissionDestination, MissionLoadSession,
-        MissionOwnedCounts, MissionTransition, FREERIDE_MISSION,
+        MissionOwnedCounts, MissionTransition,
     },
     mission_new_game_order::{NewMissionAttempt, NewMissionRequest, NewMissionResult},
     model_loading::{ModelArena, ModelError},
@@ -221,15 +222,11 @@ pub fn is_menu_or_cutscene_mission(mission: &str) -> bool {
         || lower.starts_with("fmv")
 }
 
-/// Returns `true` for night missions (`mise01`, `freeridenoc`, `freekrajinanoc`,
-/// or any mission name containing `"noc"`, case-insensitive) that should render
-/// the illuminated night speedometer (`2intnoc.tga`).
+/// Returns `true` for night missions (delegating to
+/// [`session_visual_environment::is_night_mission`]) that should render the
+/// illuminated night speedometer (`2intnoc.tga`).
 pub fn is_night_mission(mission: &str) -> bool {
-    let lower = mission.trim().to_ascii_lowercase();
-    lower == "mise01"
-        || lower == "freeridenoc"
-        || lower == "freekrajinanoc"
-        || lower.contains("noc")
+    self::session_visual_environment::is_night_mission(mission)
 }
 
 /// Resolved authored or interior-framed scene camera pose in PC source space
@@ -831,7 +828,7 @@ impl InteractiveGameplayConfig {
             freeride_selection: None,
             viewport: DEFAULT_WINDOW_VIEWPORT,
             screenshot_dir: PathBuf::from("."),
-            linear_filtering: false,
+            linear_filtering: true,
             active_profile_number,
             active_profile_name,
             championship_mode: false,
@@ -1902,7 +1899,7 @@ fn boot_mission_session_inner(
     session
         .read_car_database_for_startup()
         .map_err(|error| format!("Car database intake failed: {error}"))?;
-    let is_freeride = mission.eq_ignore_ascii_case(FREERIDE_MISSION);
+    let is_freeride = is_freeride_mission(mission);
     if is_freeride {
         let sel = freeride_selection.unwrap_or_else(default_freeride_selection);
         session
@@ -1958,7 +1955,8 @@ fn boot_mission_session_inner(
             projection: DEFAULT_PROJECTION,
         };
         let mut present = |_frame: PresentedFrame<'_>| Ok(());
-        let start_result = session.start_freeride_presented(
+        let start_result = session.start_freeride_mission_presented(
+            mission,
             &mut attempt,
             request,
             &mut screen,
@@ -2504,7 +2502,7 @@ impl LiveGameplaySessionController {
                     bundle.boot_info.initial_player_pos,
                     bundle.session.gameplay_tick_state().player_yaw,
                     bundle.session.gameplay_tick_state().in_car.is_some()
-                        || config.mission.eq_ignore_ascii_case(FREERIDE_MISSION),
+                        || is_freeride_mission(&config.mission),
                 )
             };
         let summary = TickSummary {
@@ -4026,9 +4024,8 @@ impl InteractiveGameplayApp {
         let old = self.controller.as_ref().ok_or("no mission to replace")?;
         self.config.incoming_change = None;
         self.config.championship_mode = snapshot.restores_championship();
-        self.config.freeride_selection = mission_name
-            .eq_ignore_ascii_case(FREERIDE_MISSION)
-            .then(default_freeride_selection);
+        self.config.freeride_selection =
+            is_freeride_mission(&mission_name).then(default_freeride_selection);
         self.config.mission = mission_name;
         self.config.pending_binary_save = Some(snapshot);
         let gpu = old.renderer.render_device();
@@ -4066,9 +4063,8 @@ impl InteractiveGameplayApp {
             self.config.incoming_change = Some(old.campaign_arrival()?);
             self.config.pending_binary_save = None;
             self.config.championship_mode = false;
-            self.config.freeride_selection = scene
-                .eq_ignore_ascii_case(FREERIDE_MISSION)
-                .then(default_freeride_selection);
+            self.config.freeride_selection =
+                is_freeride_mission(&scene).then(default_freeride_selection);
             self.config.mission = scene;
         } else {
             self.config.incoming_change = old.initial_mission_change();
