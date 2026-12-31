@@ -495,6 +495,59 @@ fn compare_resident_draw_order(
     compare_material_draw_order(draws[a].material, a, draws[b].material, b, matrix)
 }
 
+fn sort_resident_draw_order(draws: &[DrawInstance], vp: Mat4, is_backdrop: bool) -> Vec<usize> {
+    let mut ordered: Vec<usize> = (0..draws.len()).collect();
+    if is_backdrop {
+        let distance = |index: usize| match draws[index].material {
+            RenderMaterial::Original(m) => Vec3::from_array(m.sort_center).length_squared(),
+            RenderMaterial::Legacy => 0.0,
+            RenderMaterial::OriginalNull { sort_center, .. } => {
+                Vec3::from_array(sort_center).length_squared()
+            }
+        };
+        ordered.sort_by(|&a, &b| {
+            distance(b)
+                .total_cmp(&distance(a))
+                .then_with(|| compare_resident_draw_order(draws, a, b, vp))
+        });
+    } else {
+        ordered.sort_by(|&a, &b| compare_resident_draw_order(draws, a, b, vp));
+    }
+    ordered
+}
+
+struct PreparedResidentFrame {
+    run_planar_reflection: bool,
+    base_offsets: [u32; 3],
+}
+
+struct ResidentRenderContext<'a> {
+    passes: &'a ScenePassResources,
+    skinned_pipelines: &'a HashMap<(PipelineKey, bool), wgpu::RenderPipeline>,
+    base_offsets: [u32; 3],
+    target_size: [u32; 2],
+}
+
+struct ResidentShadowMap {
+    view: wgpu::TextureView,
+    generation: u64,
+    sun_view_proj: Mat4,
+}
+
+struct ResidentPlanarReflection {
+    view: wgpu::TextureView,
+    generation: u64,
+}
+
+struct ResidentDrawPassParams<'a> {
+    draws: &'a [DrawInstance],
+    ordered: &'a [usize],
+    base_offset: u32,
+    depth_enabled: bool,
+    flip_cull: bool,
+    skip_strong_reflective: bool,
+}
+
 impl Renderer {
     pub(crate) fn get_or_upload_resident_texture(
         &self,
@@ -1182,16 +1235,12 @@ impl Renderer {
         });
     }
 
-    /// Encode a 3-pass GPU-resident scene frame (with optional sun shadows, planar reflections,
-    /// world FX, and precipitation) into an existing [`wgpu::CommandEncoder`].
-    pub fn render_resident_scene_frame_to_encoder(
+    fn prepare_resident_scene_frame(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
         width: u32,
         height: u32,
         frame: &ResidentSceneFrame,
-    ) -> Result<(), String> {
+    ) -> Result<PreparedResidentFrame, String> {
         let [left, top, right, bottom] = frame.viewport;
         if left >= right || top >= bottom || right > width || bottom > height {
             return Err("Scene viewport cannot be represented by the GPU target".into());
@@ -1271,469 +1320,477 @@ impl Renderer {
         let backdrop_base = 0u32;
         let main_base = frame.backdrop.draws.len() as u32;
         let near_base = (frame.backdrop.draws.len() + frame.main.draws.len()) as u32;
+        Ok(PreparedResidentFrame {
+            run_planar_reflection,
+            base_offsets: [backdrop_base, main_base, near_base],
+        })
+    }
 
-        let resident_passes = self.resident_passes.borrow();
-        let skinned_pipelines = self.original_skinned_pipelines.borrow();
-
-        // 1. Directional sun shadow pass (opaque + cutout + skinned).
-        let shadow_map_for_main = if self.shadow_map.enabled && !frame.main.draws.is_empty() {
-            let sun_proj = self.sun_view_projection(scene_frame::camera_forward_from_vp(
-                frame.main.view_projection,
-            ));
-            let (shadow_view, shadow_gen) = self.shadow_map_view(self.shadow_map.resolution);
-            self.queue.write_buffer(
-                &resident_passes.shadow_camera_buffer,
-                0,
-                bytemuck::cast_slice(&sun_proj.view_proj.to_cols_array()),
-            );
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("Resident sun directional shadow pass"),
-                    color_attachments: &[],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &shadow_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
+    fn render_resident_shadow_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        ctx: &ResidentRenderContext<'_>,
+        main_pass: &ResidentScenePass,
+    ) -> Option<ResidentShadowMap> {
+        if !self.shadow_map.enabled || main_pass.draws.is_empty() {
+            return None;
+        }
+        let sun_proj = self.sun_view_projection(scene_frame::camera_forward_from_vp(
+            main_pass.view_projection,
+        ));
+        let (shadow_view, shadow_gen) = self.shadow_map_view(self.shadow_map.resolution);
+        self.queue.write_buffer(
+            &ctx.passes.shadow_camera_buffer,
+            0,
+            bytemuck::cast_slice(&sun_proj.view_proj.to_cols_array()),
+        );
+        let main_base = ctx.base_offsets[1];
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Resident sun directional shadow pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &shadow_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
                     }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-                let mut active_kind: Option<ResidentShadowKind> = None;
-                let mut active_tex_ptr: Option<usize> = None;
-                let mut bound_default_mat = false;
-                let mut active_mesh: Option<(ResidentMeshId, bool)> = None;
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            let mut active_kind: Option<ResidentShadowKind> = None;
+            let mut active_tex_ptr: Option<usize> = None;
+            let mut bound_default_mat = false;
+            let mut active_mesh: Option<(ResidentMeshId, bool)> = None;
 
-                for (local_idx, draw) in frame.main.draws.iter().enumerate() {
-                    let is_skinned = draw.bone_count > 0;
-                    let cast_kind = match draw.material {
-                        RenderMaterial::Legacy | RenderMaterial::OriginalNull { .. } => {
+            for (local_idx, draw) in main_pass.draws.iter().enumerate() {
+                let is_skinned = draw.bone_count > 0;
+                let cast_kind = match draw.material {
+                    RenderMaterial::Legacy | RenderMaterial::OriginalNull { .. } => {
+                        if is_skinned {
+                            Some(ResidentShadowKind::OpaqueSkinned)
+                        } else {
+                            Some(ResidentShadowKind::Opaque)
+                        }
+                    }
+                    RenderMaterial::Original(m) => match m.alpha {
+                        AlphaMode::Opaque if matches!(m.queue, MaterialQueue::Opaque) => {
                             if is_skinned {
                                 Some(ResidentShadowKind::OpaqueSkinned)
                             } else {
                                 Some(ResidentShadowKind::Opaque)
                             }
                         }
-                        RenderMaterial::Original(m) => match m.alpha {
-                            AlphaMode::Opaque if matches!(m.queue, MaterialQueue::Opaque) => {
-                                if is_skinned {
-                                    Some(ResidentShadowKind::OpaqueSkinned)
-                                } else {
-                                    Some(ResidentShadowKind::Opaque)
-                                }
+                        AlphaMode::ColorKey => {
+                            if is_skinned {
+                                Some(ResidentShadowKind::CutoutSkinned)
+                            } else {
+                                Some(ResidentShadowKind::Cutout)
                             }
-                            AlphaMode::ColorKey => {
-                                if is_skinned {
-                                    Some(ResidentShadowKind::CutoutSkinned)
-                                } else {
-                                    Some(ResidentShadowKind::Cutout)
-                                }
-                            }
-                            _ => None,
-                        },
-                    };
-                    let Some(cast_kind) = cast_kind else {
-                        continue;
-                    };
-                    let Some(slot) = self
-                        .resident_meshes
-                        .get(draw.mesh.0 as usize)
-                        .and_then(|s| s.as_ref())
-                    else {
-                        continue;
-                    };
-                    let world_sphere = draw.world_bounding_sphere.unwrap_or_else(|| {
-                        transform_bounding_sphere(slot.local_bounding_sphere, draw.model)
-                    });
-                    if !sun_proj.intersects_sphere(world_sphere) {
-                        continue;
+                        }
+                        _ => None,
+                    },
+                };
+                let Some(cast_kind) = cast_kind else {
+                    continue;
+                };
+                let Some(slot) = self
+                    .resident_meshes
+                    .get(draw.mesh.0 as usize)
+                    .and_then(|s| s.as_ref())
+                else {
+                    continue;
+                };
+                let world_sphere = draw.world_bounding_sphere.unwrap_or_else(|| {
+                    transform_bounding_sphere(slot.local_bounding_sphere, draw.model)
+                });
+                if !sun_proj.intersects_sphere(world_sphere) {
+                    continue;
+                }
+                if active_kind != Some(cast_kind) {
+                    let was_cutout = matches!(
+                        active_kind,
+                        Some(ResidentShadowKind::Cutout | ResidentShadowKind::CutoutSkinned)
+                    );
+                    match cast_kind {
+                        ResidentShadowKind::Opaque => pass.set_pipeline(&self.shadow_pipeline),
+                        ResidentShadowKind::OpaqueSkinned => {
+                            pass.set_pipeline(&self.shadow_skinned_pipeline)
+                        }
+                        ResidentShadowKind::Cutout => {
+                            pass.set_pipeline(&self.shadow_cutout_pipeline)
+                        }
+                        ResidentShadowKind::CutoutSkinned => {
+                            pass.set_pipeline(&self.shadow_cutout_skinned_pipeline)
+                        }
                     }
-                    if active_kind != Some(cast_kind) {
-                        let was_cutout = matches!(
-                            active_kind,
-                            Some(ResidentShadowKind::Cutout | ResidentShadowKind::CutoutSkinned)
-                        );
-                        match cast_kind {
-                            ResidentShadowKind::Opaque => pass.set_pipeline(&self.shadow_pipeline),
-                            ResidentShadowKind::OpaqueSkinned => {
-                                pass.set_pipeline(&self.shadow_skinned_pipeline)
-                            }
-                            ResidentShadowKind::Cutout => {
-                                pass.set_pipeline(&self.shadow_cutout_pipeline)
-                            }
-                            ResidentShadowKind::CutoutSkinned => {
-                                pass.set_pipeline(&self.shadow_cutout_skinned_pipeline)
-                            }
-                        }
-                        if active_kind.is_none() {
-                            pass.set_bind_group(0, &resident_passes.shadow_camera_group, &[]);
-                        }
-                        let is_cutout = matches!(
-                            cast_kind,
-                            ResidentShadowKind::Cutout | ResidentShadowKind::CutoutSkinned
-                        );
-                        if is_cutout && !was_cutout {
-                            active_tex_ptr = None;
-                            bound_default_mat = false;
-                        }
-                        active_kind = Some(cast_kind);
+                    if active_kind.is_none() {
+                        pass.set_bind_group(0, &ctx.passes.shadow_camera_group, &[]);
                     }
-                    if matches!(
+                    let is_cutout = matches!(
                         cast_kind,
                         ResidentShadowKind::Cutout | ResidentShadowKind::CutoutSkinned
-                    ) {
-                        let tex_ptr = Arc::as_ptr(&slot.material) as usize;
-                        if active_tex_ptr != Some(tex_ptr) {
-                            pass.set_bind_group(1, &slot.material.group, &[]);
-                            active_tex_ptr = Some(tex_ptr);
-                        }
-                        if !bound_default_mat {
-                            pass.set_bind_group(2, &self.default_material_group, &[]);
-                            bound_default_mat = true;
-                        }
+                    );
+                    if is_cutout && !was_cutout {
+                        active_tex_ptr = None;
+                        bound_default_mat = false;
                     }
-                    let mesh_key = (draw.mesh, is_skinned);
-                    if active_mesh != Some(mesh_key) {
-                        pass.set_vertex_buffer(0, slot.vertex.slice(..));
-                        if is_skinned {
-                            let Some(skin_buf) = slot.skin_vertex.as_ref() else {
-                                continue;
-                            };
-                            pass.set_vertex_buffer(1, skin_buf.slice(..));
-                        }
-                        pass.set_index_buffer(slot.index.slice(..), wgpu::IndexFormat::Uint32);
-                        active_mesh = Some(mesh_key);
-                    }
-                    let inst_idx = main_base + local_idx as u32;
-                    pass.draw_indexed(0..slot.index_count, 0, inst_idx..(inst_idx + 1));
+                    active_kind = Some(cast_kind);
                 }
-            }
-            Some((shadow_view, shadow_gen, sun_proj.view_proj))
-        } else {
-            None
-        };
-
-        // Helper closure to record sorted resident draws into a color render pass with redundancy skipping.
-        let record_resident_draws =
-            |pass: &mut wgpu::RenderPass<'_>,
-             draws: &[DrawInstance],
-             base_offset: u32,
-             ordered: &[usize],
-             depth_enabled: bool,
-             flip_cull: bool,
-             skip_strong_reflective: bool,
-             cull_state: &mut Option<FrontFace>| {
-                let mut active_pipeline: Option<ResidentPipelineState> = None;
-                let mut active_tex_ptr: Option<usize> = None;
-                let mut active_mat_group_ptr: Option<usize> = None;
-                let mut active_lighting_ptr: Option<usize> = None;
-                // Mesh binding mode: 0 = Legacy (slot 0), 1 = Original (slots 0..=2), 2 = Skinned (slots 0..=3)
-                let mut active_mesh: Option<(ResidentMeshId, u8)> = None;
-
-                for &local_idx in ordered {
-                    let draw = &draws[local_idx];
-                    if flip_cull {
-                        if let RenderMaterial::Original(m) = draw.material {
-                            *cull_state = (!m.two_sided).then_some(m.front_face);
-                        }
-                        if skip_strong_reflective && draw.is_planar_reflector {
-                            continue;
-                        }
-                    } else if let RenderMaterial::Original(m) = draw.material {
-                        *cull_state = (!m.two_sided).then_some(m.front_face);
-                    }
-
-                    let Some(slot) = self
-                        .resident_meshes
-                        .get(draw.mesh.0 as usize)
-                        .and_then(|s| s.as_ref())
-                    else {
-                        continue;
-                    };
-                    let is_skinned = draw.bone_count > 0;
-
-                    let desired_pipeline = match draw.material {
-                        RenderMaterial::Legacy => ResidentPipelineState::Legacy {
-                            depth: depth_enabled,
-                        },
-                        RenderMaterial::OriginalNull { visual_z_bias, .. } => {
-                            let mut front = cull_state.unwrap_or(FrontFace::CounterClockwise);
-                            if flip_cull {
-                                front = scene_frame::flip_front_face(front);
-                            }
-                            ResidentPipelineState::Original {
-                                key: PipelineKey {
-                                    alpha: AlphaMode::Opaque,
-                                    two_sided: cull_state.is_none(),
-                                    front_face: front,
-                                    visual_z_bias,
-                                },
-                                depth: depth_enabled,
-                                skinned: is_skinned,
-                            }
-                        }
-                        RenderMaterial::Original(m) => {
-                            let mut key: PipelineKey = m.into();
-                            if flip_cull {
-                                key.front_face = scene_frame::flip_front_face(key.front_face);
-                            }
-                            ResidentPipelineState::Original {
-                                key,
-                                depth: depth_enabled,
-                                skinned: is_skinned,
-                            }
-                        }
-                    };
-
-                    if active_pipeline != Some(desired_pipeline) {
-                        let was_original = matches!(
-                            active_pipeline,
-                            Some(ResidentPipelineState::Original { .. })
-                        );
-                        match desired_pipeline {
-                            ResidentPipelineState::Legacy { depth } => {
-                                pass.set_pipeline(if depth {
-                                    &self.pipeline
-                                } else {
-                                    &self.backdrop_pipeline
-                                });
-                            }
-                            ResidentPipelineState::Original {
-                                key,
-                                depth,
-                                skinned,
-                            } => {
-                                if skinned {
-                                    pass.set_pipeline(&skinned_pipelines[&(key, depth)]);
-                                } else {
-                                    pass.set_pipeline(&self.original_pipelines[&(key, depth)]);
-                                }
-                                if !was_original {
-                                    active_mat_group_ptr = None;
-                                    active_lighting_ptr = None;
-                                }
-                            }
-                        }
-                        active_pipeline = Some(desired_pipeline);
-                    }
-
+                if matches!(
+                    cast_kind,
+                    ResidentShadowKind::Cutout | ResidentShadowKind::CutoutSkinned
+                ) {
                     let tex_ptr = Arc::as_ptr(&slot.material) as usize;
                     if active_tex_ptr != Some(tex_ptr) {
                         pass.set_bind_group(1, &slot.material.group, &[]);
                         active_tex_ptr = Some(tex_ptr);
                     }
-
-                    let mesh_mode = match desired_pipeline {
-                        ResidentPipelineState::Legacy { .. } => 0u8,
-                        ResidentPipelineState::Original { skinned, .. } => {
-                            let mat_group = slot
-                                .env_material_group
-                                .as_ref()
-                                .unwrap_or(&self.default_material_group);
-                            let mat_ptr = std::ptr::from_ref(mat_group) as usize;
-                            if active_mat_group_ptr != Some(mat_ptr) {
-                                pass.set_bind_group(2, mat_group, &[]);
-                                active_mat_group_ptr = Some(mat_ptr);
-                            }
-                            let lm_ptr = Arc::as_ptr(&slot.lighting_material) as usize;
-                            if active_lighting_ptr != Some(lm_ptr) {
-                                pass.set_bind_group(3, &slot.lighting_material.group, &[]);
-                                active_lighting_ptr = Some(lm_ptr);
-                            }
-                            if skinned {
-                                2u8
-                            } else {
-                                1u8
-                            }
-                        }
-                    };
-
-                    if active_mesh != Some((draw.mesh, mesh_mode)) {
-                        pass.set_vertex_buffer(0, slot.vertex.slice(..));
-                        if mesh_mode >= 1 {
-                            pass.set_vertex_buffer(1, slot.lighting_vertex.slice(..));
-                            pass.set_vertex_buffer(2, slot.normal_vertex.slice(..));
-                        }
-                        if mesh_mode >= 2 {
-                            let Some(skin_buf) = slot.skin_vertex.as_ref() else {
-                                continue;
-                            };
-                            pass.set_vertex_buffer(3, skin_buf.slice(..));
-                        }
-                        pass.set_index_buffer(slot.index.slice(..), wgpu::IndexFormat::Uint32);
-                        active_mesh = Some((draw.mesh, mesh_mode));
+                    if !bound_default_mat {
+                        pass.set_bind_group(2, &self.default_material_group, &[]);
+                        bound_default_mat = true;
                     }
+                }
+                let mesh_key = (draw.mesh, is_skinned);
+                if active_mesh != Some(mesh_key) {
+                    pass.set_vertex_buffer(0, slot.vertex.slice(..));
+                    if is_skinned {
+                        let Some(skin_buf) = slot.skin_vertex.as_ref() else {
+                            continue;
+                        };
+                        pass.set_vertex_buffer(1, skin_buf.slice(..));
+                    }
+                    pass.set_index_buffer(slot.index.slice(..), wgpu::IndexFormat::Uint32);
+                    active_mesh = Some(mesh_key);
+                }
+                let inst_idx = main_base + local_idx as u32;
+                pass.draw_indexed(0..slot.index_count, 0, inst_idx..(inst_idx + 1));
+            }
+        }
+        Some(ResidentShadowMap {
+            view: shadow_view,
+            generation: shadow_gen,
+            sun_view_proj: sun_proj.view_proj,
+        })
+    }
 
-                    let inst_idx = base_offset + local_idx as u32;
-                    pass.draw_indexed(0..slot.index_count, 0, inst_idx..(inst_idx + 1));
+    fn record_resident_draws(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        skinned_pipelines: &HashMap<(PipelineKey, bool), wgpu::RenderPipeline>,
+        params: ResidentDrawPassParams<'_>,
+        cull_state: &mut Option<FrontFace>,
+    ) {
+        let mut active_pipeline: Option<ResidentPipelineState> = None;
+        let mut active_tex_ptr: Option<usize> = None;
+        let mut active_mat_group_ptr: Option<usize> = None;
+        let mut active_lighting_ptr: Option<usize> = None;
+        // Mesh binding mode: 0 = Legacy (slot 0), 1 = Original (slots 0..=2), 2 = Skinned (slots 0..=3)
+        let mut active_mesh: Option<(ResidentMeshId, u8)> = None;
+
+        for &local_idx in params.ordered {
+            let draw = &params.draws[local_idx];
+            if params.flip_cull {
+                if let RenderMaterial::Original(m) = draw.material {
+                    *cull_state = (!m.two_sided).then_some(m.front_face);
+                }
+                if params.skip_strong_reflective && draw.is_planar_reflector {
+                    continue;
+                }
+            } else if let RenderMaterial::Original(m) = draw.material {
+                *cull_state = (!m.two_sided).then_some(m.front_face);
+            }
+
+            let Some(slot) = self
+                .resident_meshes
+                .get(draw.mesh.0 as usize)
+                .and_then(|s| s.as_ref())
+            else {
+                continue;
+            };
+            let is_skinned = draw.bone_count > 0;
+
+            let desired_pipeline = match draw.material {
+                RenderMaterial::Legacy => ResidentPipelineState::Legacy {
+                    depth: params.depth_enabled,
+                },
+                RenderMaterial::OriginalNull { visual_z_bias, .. } => {
+                    let mut front = cull_state.unwrap_or(FrontFace::CounterClockwise);
+                    if params.flip_cull {
+                        front = scene_frame::flip_front_face(front);
+                    }
+                    ResidentPipelineState::Original {
+                        key: PipelineKey {
+                            alpha: AlphaMode::Opaque,
+                            two_sided: cull_state.is_none(),
+                            front_face: front,
+                            visual_z_bias,
+                        },
+                        depth: params.depth_enabled,
+                        skinned: is_skinned,
+                    }
+                }
+                RenderMaterial::Original(m) => {
+                    let mut key: PipelineKey = m.into();
+                    if params.flip_cull {
+                        key.front_face = scene_frame::flip_front_face(key.front_face);
+                    }
+                    ResidentPipelineState::Original {
+                        key,
+                        depth: params.depth_enabled,
+                        skinned: is_skinned,
+                    }
                 }
             };
 
-        // 2. Planar reflection pass (optional).
-        let planar_view_for_main = if run_planar_reflection {
-            let divisor = self.planar_reflection.scale_divisor.max(1);
-            let refl_w = (width / divisor).max(1);
-            let refl_h = (height / divisor).max(1);
-            let (refl_color, refl_msaa, refl_depth, planar_gen) =
-                self.planar_reflection_target(refl_w, refl_h);
-
-            let (plane_n, plane_d) = self.planar_reflection.resolved_plane();
-            let (mirror_mat, backdrop_mirror, refl_eye_vec, oriented_plane) =
-                scene_frame::householder_reflection_matrices(
-                    plane_n,
-                    plane_d,
-                    Vec3::from_array(self.lab_eye),
+            if active_pipeline != Some(desired_pipeline) {
+                let was_original = matches!(
+                    active_pipeline,
+                    Some(ResidentPipelineState::Original { .. })
                 );
-            let refl_eye = refl_eye_vec.to_array();
-            let r_left = (left * refl_w / width).min(refl_w.saturating_sub(1));
-            let r_top = (top * refl_h / height).min(refl_h.saturating_sub(1));
-            let r_right = (right * refl_w / width).clamp(r_left + 1, refl_w);
-            let r_bottom = (bottom * refl_h / height).clamp(r_top + 1, refl_h);
-
-            let refl_passes = [
-                (
-                    frame.backdrop.view_projection * backdrop_mirror,
-                    &frame.backdrop.draws,
-                    backdrop_base,
-                    false,
-                    &resident_passes.planar_backdrop,
-                ),
-                (
-                    frame.main.view_projection * mirror_mat,
-                    &frame.main.draws,
-                    main_base,
-                    true,
-                    &resident_passes.planar_main,
-                ),
-            ];
-            let mut refl_cull = frame.initial_cull;
-            for (pass_idx, (vp, draws, base_offset, is_main, slot)) in
-                refl_passes.into_iter().enumerate()
-            {
-                self.queue.write_buffer(
-                    &slot.camera_buffer,
-                    0,
-                    bytemuck::cast_slice(&vp.to_cols_array()),
-                );
-                let mut refl_lab =
-                    self.lab_uniform(refl_w, refl_h, is_main, false, Some(refl_eye), false);
-                refl_lab.planar_plane = oriented_plane;
-                if is_main {
-                    refl_lab.planar_reflection[3] = 1.0;
-                }
-                self.queue
-                    .write_buffer(&slot.lab_buffer, 0, bytemuck::bytes_of(&refl_lab));
-                let (color_view, resolve_target) = match &refl_msaa {
-                    Some(msaa) => (
-                        msaa,
-                        if pass_idx == 1 {
-                            Some(&refl_color)
+                match desired_pipeline {
+                    ResidentPipelineState::Legacy { depth } => {
+                        pass.set_pipeline(if depth {
+                            &self.pipeline
                         } else {
-                            None
-                        },
-                    ),
-                    None => (&refl_color, None),
-                };
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some(if is_main {
-                        "Resident planar reflection main"
-                    } else {
-                        "Resident planar reflection backdrop"
-                    }),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: color_view,
-                        resolve_target,
-                        ops: wgpu::Operations {
-                            load: if pass_idx == 0 {
-                                wgpu::LoadOp::Clear(self.lab_clear_color(true))
-                            } else {
-                                wgpu::LoadOp::Load
-                            },
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &refl_depth,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
-                            store: wgpu::StoreOp::Discard,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-                pass.set_viewport(
-                    r_left as f32,
-                    r_top as f32,
-                    (r_right - r_left) as f32,
-                    (r_bottom - r_top) as f32,
-                    0.0,
-                    1.0,
-                );
-                pass.set_scissor_rect(r_left, r_top, r_right - r_left, r_bottom - r_top);
-                pass.set_bind_group(0, &slot.bind_group, &[]);
-                if !draws.is_empty() {
-                    let mut ordered: Vec<usize> = (0..draws.len()).collect();
-                    if is_main {
-                        ordered.sort_by(|&a, &b| compare_resident_draw_order(draws, a, b, vp));
-                    } else {
-                        let distance = |index: usize| match draws[index].material {
-                            RenderMaterial::Original(m) => {
-                                Vec3::from_array(m.sort_center).length_squared()
-                            }
-                            RenderMaterial::Legacy => 0.0,
-                            RenderMaterial::OriginalNull { sort_center, .. } => {
-                                Vec3::from_array(sort_center).length_squared()
-                            }
-                        };
-                        ordered.sort_by(|&a, &b| {
-                            distance(b)
-                                .total_cmp(&distance(a))
-                                .then_with(|| compare_resident_draw_order(draws, a, b, vp))
+                            &self.backdrop_pipeline
                         });
                     }
-                    record_resident_draws(
-                        &mut pass,
-                        draws,
-                        base_offset,
-                        &ordered,
-                        is_main,
-                        true,
-                        is_main,
-                        &mut refl_cull,
-                    );
+                    ResidentPipelineState::Original {
+                        key,
+                        depth,
+                        skinned,
+                    } => {
+                        if skinned {
+                            pass.set_pipeline(&skinned_pipelines[&(key, depth)]);
+                        } else {
+                            pass.set_pipeline(&self.original_pipelines[&(key, depth)]);
+                        }
+                        if !was_original {
+                            active_mat_group_ptr = None;
+                            active_lighting_ptr = None;
+                        }
+                    }
                 }
+                active_pipeline = Some(desired_pipeline);
             }
-            Some((refl_color, planar_gen))
-        } else {
-            None
-        };
 
-        // 3. Update persistent uniform buffers for backdrop, main, near.
+            let tex_ptr = Arc::as_ptr(&slot.material) as usize;
+            if active_tex_ptr != Some(tex_ptr) {
+                pass.set_bind_group(1, &slot.material.group, &[]);
+                active_tex_ptr = Some(tex_ptr);
+            }
+
+            let mesh_mode = match desired_pipeline {
+                ResidentPipelineState::Legacy { .. } => 0u8,
+                ResidentPipelineState::Original { skinned, .. } => {
+                    let mat_group = slot
+                        .env_material_group
+                        .as_ref()
+                        .unwrap_or(&self.default_material_group);
+                    let mat_ptr = std::ptr::from_ref(mat_group) as usize;
+                    if active_mat_group_ptr != Some(mat_ptr) {
+                        pass.set_bind_group(2, mat_group, &[]);
+                        active_mat_group_ptr = Some(mat_ptr);
+                    }
+                    let lm_ptr = Arc::as_ptr(&slot.lighting_material) as usize;
+                    if active_lighting_ptr != Some(lm_ptr) {
+                        pass.set_bind_group(3, &slot.lighting_material.group, &[]);
+                        active_lighting_ptr = Some(lm_ptr);
+                    }
+                    if skinned {
+                        2u8
+                    } else {
+                        1u8
+                    }
+                }
+            };
+
+            if active_mesh != Some((draw.mesh, mesh_mode)) {
+                pass.set_vertex_buffer(0, slot.vertex.slice(..));
+                if mesh_mode >= 1 {
+                    pass.set_vertex_buffer(1, slot.lighting_vertex.slice(..));
+                    pass.set_vertex_buffer(2, slot.normal_vertex.slice(..));
+                }
+                if mesh_mode >= 2 {
+                    let Some(skin_buf) = slot.skin_vertex.as_ref() else {
+                        continue;
+                    };
+                    pass.set_vertex_buffer(3, skin_buf.slice(..));
+                }
+                pass.set_index_buffer(slot.index.slice(..), wgpu::IndexFormat::Uint32);
+                active_mesh = Some((draw.mesh, mesh_mode));
+            }
+
+            let inst_idx = params.base_offset + local_idx as u32;
+            pass.draw_indexed(0..slot.index_count, 0, inst_idx..(inst_idx + 1));
+        }
+    }
+
+    fn render_resident_planar_reflection_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        ctx: &ResidentRenderContext<'_>,
+        frame: &ResidentSceneFrame,
+    ) -> ResidentPlanarReflection {
+        let [width, height] = ctx.target_size;
+        let [left, top, right, bottom] = frame.viewport;
+        let divisor = self.planar_reflection.scale_divisor.max(1);
+        let refl_w = (width / divisor).max(1);
+        let refl_h = (height / divisor).max(1);
+        let (refl_color, refl_msaa, refl_depth, planar_gen) =
+            self.planar_reflection_target(refl_w, refl_h);
+
+        let (plane_n, plane_d) = self.planar_reflection.resolved_plane();
+        let (mirror_mat, backdrop_mirror, refl_eye_vec, oriented_plane) =
+            scene_frame::householder_reflection_matrices(
+                plane_n,
+                plane_d,
+                Vec3::from_array(self.lab_eye),
+            );
+        let refl_eye = refl_eye_vec.to_array();
+        let r_left = (left * refl_w / width).min(refl_w.saturating_sub(1));
+        let r_top = (top * refl_h / height).min(refl_h.saturating_sub(1));
+        let r_right = (right * refl_w / width).clamp(r_left + 1, refl_w);
+        let r_bottom = (bottom * refl_h / height).clamp(r_top + 1, refl_h);
+
+        let refl_passes = [
+            (
+                frame.backdrop.view_projection * backdrop_mirror,
+                &frame.backdrop.draws,
+                ctx.base_offsets[0],
+                false,
+                &ctx.passes.planar_backdrop,
+            ),
+            (
+                frame.main.view_projection * mirror_mat,
+                &frame.main.draws,
+                ctx.base_offsets[1],
+                true,
+                &ctx.passes.planar_main,
+            ),
+        ];
+        let mut refl_cull = frame.initial_cull;
+        for (pass_idx, (vp, draws, base_offset, is_main, slot)) in
+            refl_passes.into_iter().enumerate()
+        {
+            self.queue.write_buffer(
+                &slot.camera_buffer,
+                0,
+                bytemuck::cast_slice(&vp.to_cols_array()),
+            );
+            let mut refl_lab =
+                self.lab_uniform(refl_w, refl_h, is_main, false, Some(refl_eye), false);
+            refl_lab.planar_plane = oriented_plane;
+            if is_main {
+                refl_lab.planar_reflection[3] = 1.0;
+            }
+            self.queue
+                .write_buffer(&slot.lab_buffer, 0, bytemuck::bytes_of(&refl_lab));
+            let (color_view, resolve_target) = match &refl_msaa {
+                Some(msaa) => (
+                    msaa,
+                    if pass_idx == 1 {
+                        Some(&refl_color)
+                    } else {
+                        None
+                    },
+                ),
+                None => (&refl_color, None),
+            };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(if is_main {
+                    "Resident planar reflection main"
+                } else {
+                    "Resident planar reflection backdrop"
+                }),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: color_view,
+                    resolve_target,
+                    ops: wgpu::Operations {
+                        load: if pass_idx == 0 {
+                            wgpu::LoadOp::Clear(self.lab_clear_color(true))
+                        } else {
+                            wgpu::LoadOp::Load
+                        },
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &refl_depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_viewport(
+                r_left as f32,
+                r_top as f32,
+                (r_right - r_left) as f32,
+                (r_bottom - r_top) as f32,
+                0.0,
+                1.0,
+            );
+            pass.set_scissor_rect(r_left, r_top, r_right - r_left, r_bottom - r_top);
+            pass.set_bind_group(0, &slot.bind_group, &[]);
+            if !draws.is_empty() {
+                let ordered = sort_resident_draw_order(draws, vp, !is_main);
+                self.record_resident_draws(
+                    &mut pass,
+                    ctx.skinned_pipelines,
+                    ResidentDrawPassParams {
+                        draws,
+                        ordered: &ordered,
+                        base_offset,
+                        depth_enabled: is_main,
+                        flip_cull: true,
+                        skip_strong_reflective: is_main,
+                    },
+                    &mut refl_cull,
+                );
+            }
+        }
+        ResidentPlanarReflection {
+            view: refl_color,
+            generation: planar_gen,
+        }
+    }
+
+    fn update_resident_scene_uniforms(
+        &self,
+        ctx: &ResidentRenderContext<'_>,
+        frame: &ResidentSceneFrame,
+        planar: Option<&ResidentPlanarReflection>,
+        shadow: Option<&ResidentShadowMap>,
+    ) -> wgpu::BindGroup {
+        let [width, height] = ctx.target_size;
         self.queue.write_buffer(
-            &resident_passes.backdrop.camera_buffer,
+            &ctx.passes.backdrop.camera_buffer,
             0,
             bytemuck::cast_slice(&frame.backdrop.view_projection.to_cols_array()),
         );
         let backdrop_lab = self.lab_uniform(width, height, false, false, None, false);
         self.queue.write_buffer(
-            &resident_passes.backdrop.lab_buffer,
+            &ctx.passes.backdrop.lab_buffer,
             0,
             bytemuck::bytes_of(&backdrop_lab),
         );
 
-        let use_planar = planar_view_for_main.is_some();
+        let use_planar = planar.is_some();
         self.queue.write_buffer(
-            &resident_passes.main_camera_buffer,
+            &ctx.passes.main_camera_buffer,
             0,
             bytemuck::cast_slice(&frame.main.view_projection.to_cols_array()),
         );
         let mut main_lab = self.lab_uniform(width, height, true, false, None, use_planar);
-        if let Some((_, _, sun_vp)) = shadow_map_for_main {
-            main_lab.sun_view_proj = sun_vp.to_cols_array_2d();
+        if let Some(shadow_map) = shadow {
+            main_lab.sun_view_proj = shadow_map.sun_view_proj.to_cols_array_2d();
             main_lab.shadow_params = [
                 1.0,
                 self.shadow_map.strength,
@@ -1742,7 +1799,7 @@ impl Renderer {
             ];
         }
         self.queue.write_buffer(
-            &resident_passes.main_lab_buffer,
+            &ctx.passes.main_lab_buffer,
             0,
             bytemuck::bytes_of(&main_lab),
         );
@@ -1751,33 +1808,45 @@ impl Renderer {
             let inst_buf = self.resident_instances_buffer.borrow();
             let bone_buf = self.resident_bones_buffer.borrow();
             self.build_main_pass_bind_group(
-                &resident_passes,
+                ctx.passes,
                 "Resident Scene main pass camera",
                 &inst_buf,
                 &bone_buf,
-                planar_view_for_main.as_ref().map(|(v, gen)| (v, *gen)),
-                shadow_map_for_main.as_ref().map(|(v, gen, _)| (v, *gen)),
+                planar.map(|p| (&p.view, p.generation)),
+                shadow.map(|s| (&s.view, s.generation)),
             )
         };
 
         self.queue.write_buffer(
-            &resident_passes.near.camera_buffer,
+            &ctx.passes.near.camera_buffer,
             0,
             bytemuck::cast_slice(&frame.near.view_projection.to_cols_array()),
         );
         let near_lab = self.lab_uniform(width, height, true, false, None, false);
         self.queue.write_buffer(
-            &resident_passes.near.lab_buffer,
+            &ctx.passes.near.lab_buffer,
             0,
             bytemuck::bytes_of(&near_lab),
         );
 
+        main_bind_group
+    }
+
+    fn render_resident_scene_layers(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        ctx: &ResidentRenderContext<'_>,
+        frame: &ResidentSceneFrame,
+        main_bind_group: &wgpu::BindGroup,
+    ) {
+        let [width, height] = ctx.target_size;
+        let [left, top, right, bottom] = frame.viewport;
         let cameras = [
-            &resident_passes.backdrop.bind_group,
-            &main_bind_group,
-            &resident_passes.near.bind_group,
+            &ctx.passes.backdrop.bind_group,
+            main_bind_group,
+            &ctx.passes.near.bind_group,
         ];
-        let base_offsets = [backdrop_base, main_base, near_base];
         let depth = self.depth_view(width, height);
         let msaa_color = self.msaa_color_view(width, height);
         let mut current_cull = frame.initial_cull;
@@ -1832,35 +1901,19 @@ impl Renderer {
             pass.set_scissor_rect(left, top, right - left, bottom - top);
             pass.set_bind_group(0, cameras[number], &[]);
             if !layer.draws.is_empty() {
-                let mut ordered: Vec<usize> = (0..layer.draws.len()).collect();
-                if number == 0 {
-                    let distance = |index: usize| match layer.draws[index].material {
-                        RenderMaterial::Original(m) => {
-                            Vec3::from_array(m.sort_center).length_squared()
-                        }
-                        RenderMaterial::Legacy => 0.0,
-                        RenderMaterial::OriginalNull { sort_center, .. } => {
-                            Vec3::from_array(sort_center).length_squared()
-                        }
-                    };
-                    ordered.sort_by(|&a, &b| {
-                        distance(b).total_cmp(&distance(a)).then_with(|| {
-                            compare_resident_draw_order(&layer.draws, a, b, layer.view_projection)
-                        })
-                    });
-                } else {
-                    ordered.sort_by(|&a, &b| {
-                        compare_resident_draw_order(&layer.draws, a, b, layer.view_projection)
-                    });
-                }
-                record_resident_draws(
+                let ordered =
+                    sort_resident_draw_order(&layer.draws, layer.view_projection, number == 0);
+                self.record_resident_draws(
                     &mut pass,
-                    &layer.draws,
-                    base_offsets[number],
-                    &ordered,
-                    number != 0,
-                    false,
-                    false,
+                    ctx.skinned_pipelines,
+                    ResidentDrawPassParams {
+                        draws: &layer.draws,
+                        ordered: &ordered,
+                        base_offset: ctx.base_offsets[number],
+                        depth_enabled: number != 0,
+                        flip_cull: false,
+                        skip_strong_reflective: false,
+                    },
                     &mut current_cull,
                 );
             }
@@ -1868,7 +1921,47 @@ impl Renderer {
                 self.world_fx.draw(&mut pass, cameras[1]);
             }
         }
-        self.render_lab_precipitation(encoder, view, cameras[1], frame.viewport);
+    }
+
+    /// Encode a 3-pass GPU-resident scene frame (with optional sun shadows, planar reflections,
+    /// world FX, and precipitation) into an existing [`wgpu::CommandEncoder`].
+    pub fn render_resident_scene_frame_to_encoder(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        frame: &ResidentSceneFrame,
+    ) -> Result<(), String> {
+        let prepared = self.prepare_resident_scene_frame(width, height, frame)?;
+        let resident_passes = self.resident_passes.borrow();
+        let skinned_pipelines = self.original_skinned_pipelines.borrow();
+        let ctx = ResidentRenderContext {
+            passes: &resident_passes,
+            skinned_pipelines: &skinned_pipelines,
+            base_offsets: prepared.base_offsets,
+            target_size: [width, height],
+        };
+
+        // 1. Directional sun shadow pass (opaque + cutout + skinned).
+        let shadow_map_for_main = self.render_resident_shadow_pass(encoder, &ctx, &frame.main);
+
+        // 2. Planar reflection pass (optional).
+        let planar_view_for_main = prepared
+            .run_planar_reflection
+            .then(|| self.render_resident_planar_reflection_pass(encoder, &ctx, frame));
+
+        // 3. Update persistent uniform buffers for backdrop, main, near and resolve main bind group.
+        let main_bind_group = self.update_resident_scene_uniforms(
+            &ctx,
+            frame,
+            planar_view_for_main.as_ref(),
+            shadow_map_for_main.as_ref(),
+        );
+
+        // 4. Main 3-layer scene passes (backdrop, main + world FX, near) and precipitation.
+        self.render_resident_scene_layers(encoder, view, &ctx, frame, &main_bind_group);
+        self.render_lab_precipitation(encoder, view, &main_bind_group, frame.viewport);
         Ok(())
     }
 

@@ -176,8 +176,7 @@ pub fn read_road_lane_spec(
     for sub in 0..ROAD_SUBLANES {
         let sub_off = base + ROAD_LANES_SUBLANE_BASE + sub * ROAD_SUBLANE_STRIDE;
         lane_types[sub] = node.bytes[sub_off + 2];
-        lane_widths[sub] =
-            f32::from_le_bytes(node.bytes[sub_off + 4..sub_off + 8].try_into().unwrap());
+        lane_widths[sub] = read_f32(&node.bytes, sub_off + 4);
     }
     Some(RoadLaneSpec {
         priority,
@@ -208,25 +207,13 @@ fn road_node_speed(roads: &RoadNetwork, index: u16) -> f32 {
         roads
             .links
             .get(usize::from(index & 0x7fff))
-            .map(|link| {
-                f32::from_le_bytes(
-                    link.bytes[ROAD_LINK_SNAP_OFFSET..ROAD_LINK_SNAP_OFFSET + 4]
-                        .try_into()
-                        .unwrap(),
-                )
-            })
+            .map(|link| read_f32(&link.bytes, ROAD_LINK_SNAP_OFFSET))
             .unwrap_or(0.0)
     } else {
         roads
             .nodes
             .get(usize::from(index))
-            .map(|node| {
-                f32::from_le_bytes(
-                    node.bytes[ROAD_NODE_SNAP_OFFSET..ROAD_NODE_SNAP_OFFSET + 4]
-                        .try_into()
-                        .unwrap(),
-                )
-            })
+            .map(|node| read_f32(&node.bytes, ROAD_NODE_SNAP_OFFSET))
             .unwrap_or(0.0)
     }
 }
@@ -292,14 +279,14 @@ impl SledovackaCarNode {
         let mut pos = [[0.0f32; 3]; 4];
         for (i, slot) in pos.iter_mut().enumerate() {
             let base = i * 12;
-            slot[0] = f32::from_le_bytes(bytes[base..base + 4].try_into().unwrap());
-            slot[1] = f32::from_le_bytes(bytes[base + 4..base + 8].try_into().unwrap());
-            slot[2] = f32::from_le_bytes(bytes[base + 8..base + 12].try_into().unwrap());
+            slot[0] = read_f32(bytes, base);
+            slot[1] = read_f32(bytes, base + 4);
+            slot[2] = read_f32(bytes, base + 8);
         }
         let mut distance = [0.0f32; 4];
         for (i, slot) in distance.iter_mut().enumerate() {
             let base = 0x30 + i * 4;
-            *slot = f32::from_le_bytes(bytes[base..base + 4].try_into().unwrap());
+            *slot = read_f32(bytes, base);
         }
         let mut lane = [0u8; 4];
         lane.copy_from_slice(&bytes[0x40..0x44]);
@@ -310,15 +297,15 @@ impl SledovackaCarNode {
             cur_lane: bytes[0x44],
             num_lanes: bytes[0x45],
             num_type2: bytes[0x46],
-            speed: f32::from_le_bytes(bytes[0x48..0x4c].try_into().unwrap()),
-            reach_radius: f32::from_le_bytes(bytes[0x4c..0x50].try_into().unwrap()),
-            turn_radius: f32::from_le_bytes(bytes[0x50..0x54].try_into().unwrap()),
+            speed: read_f32(bytes, 0x48),
+            reach_radius: read_f32(bytes, 0x4c),
+            turn_radius: read_f32(bytes, 0x50),
             priority: bytes[0x54] != 0,
-            straight_count_word: u32::from_le_bytes(bytes[0x58..0x5c].try_into().unwrap()),
-            turn_count_word: u32::from_le_bytes(bytes[0x5c..0x60].try_into().unwrap()),
-            road_node: u16::from_le_bytes(bytes[0x60..0x62].try_into().unwrap()),
-            lanes_word: u32::from_le_bytes(bytes[0x64..0x68].try_into().unwrap()),
-            semaphore_word: u32::from_le_bytes(bytes[0x68..0x6c].try_into().unwrap()),
+            straight_count_word: read_u32(bytes, 0x58),
+            turn_count_word: read_u32(bytes, 0x5c),
+            road_node: read_u16(bytes, 0x60),
+            lanes_word: read_u32(bytes, 0x64),
+            semaphore_word: read_u32(bytes, 0x68),
             fixed: bytes[0x6c] != 0,
             lanes_ref: None,
             semaphore: None,
@@ -2041,9 +2028,9 @@ impl SledovackaState {
         for (i, &count) in node_counts.iter().enumerate() {
             for _ in 0..count {
                 let slice: &[u8; SLEDOVACKA_CAR_NODE_SIZE] = data
-                    [cursor..cursor + SLEDOVACKA_CAR_NODE_SIZE]
+                    .get(cursor..cursor + SLEDOVACKA_CAR_NODE_SIZE)?
                     .try_into()
-                    .unwrap();
+                    .ok()?;
                 self.elements[i]
                     .driver
                     .path
@@ -2084,16 +2071,24 @@ fn write_f32(buf: &mut [u8], offset: usize, value: f32) {
     buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 fn read_u16(buf: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes(buf[offset..offset + 2].try_into().unwrap())
+    buf.get(offset..offset + 2)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map_or(0, u16::from_le_bytes)
 }
 fn read_u32(buf: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap())
+    buf.get(offset..offset + 4)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map_or(0, u32::from_le_bytes)
 }
 fn read_i32(buf: &[u8], offset: usize) -> i32 {
-    i32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap())
+    buf.get(offset..offset + 4)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map_or(0, i32::from_le_bytes)
 }
 fn read_f32(buf: &[u8], offset: usize) -> f32 {
-    f32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap())
+    buf.get(offset..offset + 4)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map_or(0.0, f32::from_le_bytes)
 }
 
 #[cfg(test)]

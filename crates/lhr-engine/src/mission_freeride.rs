@@ -437,12 +437,10 @@ impl MissionLoadSession {
             (FreerideSetupStep::CreateCar, SetupActorKind::Car),
         ] {
             self.freeride_setup.reached.push(step);
-            let result = self
-                .loader
-                .as_mut()
-                .unwrap()
-                .content
-                .create_setup_actor(kind);
+            let loader = self.loader.as_mut().ok_or_else(|| {
+                FreerideSetupError::Admission("mission loader unavailable".into())
+            })?;
+            let result = loader.content.create_setup_actor(kind);
             let identity = match &result {
                 Ok(identity) => *identity,
                 Err(error) => error.actor,
@@ -455,6 +453,14 @@ impl MissionLoadSession {
                 .map_err(|error| FreerideSetupError::Actor { step, error })?
                 .ok_or(FreerideSetupError::NullActor(step))?;
         }
+        let player_actor = self
+            .freeride_setup
+            .player
+            .ok_or(FreerideSetupError::NullActor(FreerideSetupStep::CreatePlayer))?;
+        let car_actor = self
+            .freeride_setup
+            .car
+            .ok_or(FreerideSetupError::NullActor(FreerideSetupStep::CreateCar))?;
         for (create, rename, name, player) in [
             (
                 FreerideSetupStep::CreatePlayerModel,
@@ -505,6 +511,18 @@ impl MissionLoadSession {
                     error: format!("{error:?}"),
                 })?;
         }
+        let player_creator = self.freeride_setup.player_model.ok_or_else(|| {
+            FreerideSetupError::Model {
+                step: FreerideSetupStep::CreatePlayerModel,
+                error: "player model unavailable".into(),
+            }
+        })?;
+        let car_creator = self.freeride_setup.car_model.ok_or_else(|| {
+            FreerideSetupError::Model {
+                step: FreerideSetupStep::CreateCarModel,
+                error: "car model unavailable".into(),
+            }
+        })?;
         self.freeride_setup
             .reached
             .push(FreerideSetupStep::ResolveCarModel);
@@ -522,7 +540,10 @@ impl MissionLoadSession {
         {
             return Err(FreerideSetupError::CarModelNotWritten);
         }
-        let length = name.iter().position(|byte| *byte == 0).unwrap();
+        let length = name
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(name.len());
         self.freeride_setup.resolved_car_model = Some(name[..length].to_vec());
         self.freeride_setup
             .reached
@@ -532,19 +553,19 @@ impl MissionLoadSession {
             .open_static_model(
                 &mut self.arena,
                 &self.installation,
-                self.freeride_setup.car_model.unwrap().model,
+                car_creator.model,
                 &name[..length],
                 &mut self.cache_memory,
             )
             .map_err(|error| FreerideSetupError::CarModelCache(format!("{error:?}")))?;
         self.freeride_setup.car_cache_result = Some(result);
-        self.freeride_setup.start_marker =
-            Some(format!("emeth_{}", self.freeride.location as i32).into_bytes());
+        let start_marker = format!("emeth_{}", self.freeride.location as i32).into_bytes();
+        self.freeride_setup.start_marker = Some(start_marker.clone());
         self.freeride_setup
             .reached
             .push(FreerideSetupStep::LocateStartFrame);
         let mut start_frame = self.find_freeride_start_frame(
-            self.freeride_setup.start_marker.as_deref().unwrap(),
+            &start_marker,
             FreerideSetupStep::LocateStartFrame,
         )?;
         if start_frame.is_none() {
@@ -562,13 +583,13 @@ impl MissionLoadSession {
         if let Some(start_frame) = start_frame {
             for (model, position_step, direction_step, link_step) in [
                 (
-                    self.freeride_setup.car_model.unwrap().model,
+                    car_creator.model,
                     FreerideSetupStep::SetCarPosition,
                     FreerideSetupStep::SetCarDirection,
                     FreerideSetupStep::LinkCar,
                 ),
                 (
-                    self.freeride_setup.player_model.unwrap().model,
+                    player_creator.model,
                     FreerideSetupStep::SetPlayerPosition,
                     FreerideSetupStep::SetPlayerDirection,
                     FreerideSetupStep::LinkPlayer,
@@ -602,14 +623,8 @@ impl MissionLoadSession {
             }
         }
         for (model, step) in [
-            (
-                self.freeride_setup.car_model.unwrap().model,
-                FreerideSetupStep::UpdateCarModel,
-            ),
-            (
-                self.freeride_setup.player_model.unwrap().model,
-                FreerideSetupStep::UpdatePlayerModel,
-            ),
+            (car_creator.model, FreerideSetupStep::UpdateCarModel),
+            (player_creator.model, FreerideSetupStep::UpdatePlayerModel),
         ] {
             self.freeride_setup.reached.push(step);
             self.arena
@@ -617,14 +632,8 @@ impl MissionLoadSession {
                 .map_err(|error| Self::freeride_model_error(step, error))?;
         }
         for (model, step) in [
-            (
-                self.freeride_setup.car_model.unwrap().model,
-                FreerideSetupStep::AddCarFrame,
-            ),
-            (
-                self.freeride_setup.player_model.unwrap().model,
-                FreerideSetupStep::AddPlayerFrame,
-            ),
+            (car_creator.model, FreerideSetupStep::AddCarFrame),
+            (player_creator.model, FreerideSetupStep::AddPlayerFrame),
         ] {
             self.freeride_setup.reached.push(step);
             let scene = self.freeride_scene(step)?;
@@ -643,7 +652,12 @@ impl MissionLoadSession {
             ),
         ] {
             self.freeride_setup.reached.push(step);
-            let creator = creator.as_mut().unwrap();
+            let Some(creator) = creator.as_mut() else {
+                return Err(FreerideSetupError::Model {
+                    step,
+                    error: "model creator unavailable".into(),
+                });
+            };
             self.arena
                 .release(creator.model.root())
                 .map_err(|error| Self::freeride_model_error(step, error))?;
@@ -655,11 +669,11 @@ impl MissionLoadSession {
         let result = self
             .loader
             .as_mut()
-            .unwrap()
+            .ok_or_else(|| FreerideSetupError::Admission("mission loader unavailable".into()))?
             .content
             .init_setup_actor(
-                self.freeride_setup.car.unwrap(),
-                self.freeride_setup.car_model.unwrap().reference,
+                car_actor,
+                car_creator.reference,
                 &mut self.arena,
                 &self.installation,
             )
@@ -682,7 +696,7 @@ impl MissionLoadSession {
             .open_static_model(
                 &mut self.arena,
                 &self.installation,
-                self.freeride_setup.player_model.unwrap().model,
+                player_creator.model,
                 b"Tommy.i3d",
                 &mut self.cache_memory,
             )
@@ -694,11 +708,11 @@ impl MissionLoadSession {
         let result = self
             .loader
             .as_mut()
-            .unwrap()
+            .ok_or_else(|| FreerideSetupError::Admission("mission loader unavailable".into()))?
             .content
             .init_setup_actor(
-                self.freeride_setup.player.unwrap(),
-                self.freeride_setup.player_model.unwrap().reference,
+                player_actor,
+                player_creator.reference,
                 &mut self.arena,
                 &self.installation,
             )
@@ -708,19 +722,13 @@ impl MissionLoadSession {
             })?;
         self.freeride_setup.player_init_result = Some(result);
         for (actor, step) in [
-            (
-                self.freeride_setup.car.unwrap(),
-                FreerideSetupStep::AddCarActor,
-            ),
-            (
-                self.freeride_setup.player.unwrap(),
-                FreerideSetupStep::AddPlayerActor,
-            ),
+            (car_actor, FreerideSetupStep::AddCarActor),
+            (player_actor, FreerideSetupStep::AddPlayerActor),
         ] {
             self.freeride_setup.reached.push(step);
             self.loader
                 .as_mut()
-                .unwrap()
+                .ok_or_else(|| FreerideSetupError::Admission("mission loader unavailable".into()))?
                 .content
                 .add_setup_actor(actor)
                 .map_err(|error| FreerideSetupError::ActorOperation { step, error })?;

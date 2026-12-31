@@ -938,6 +938,12 @@ impl DynamicCollisionResolver for SessionHumanCollisionResolver<'_> {
     }
 }
 
+struct HumanGameInitPrefix {
+    actor_frame_ref: FrameReferenceId,
+    actor_frame: FrameKey,
+    base_frame_key: Option<FrameKey>,
+}
+
 impl MissionLoadSession {
     /// GAME `0x574bd0` (RVA `0x174bd0`) `C_human::GameInit` over this session's
     /// live owners (`ActorWorld`, `ModelArena`, `DriverSceneOwner`,
@@ -949,25 +955,112 @@ impl MissionLoadSession {
         actor: ActorReferenceId,
         is_player: bool,
     ) -> Result<HumanGameInitSessionReport, String> {
-        {
-            let world = &self
-                .loader
-                .as_ref()
-                .ok_or("C_human::GameInit: no loaded mission actors")?
-                .content
-                .actors
-                .world;
-            let human = world
-                .human(actor)
-                .map_err(|error| format!("C_human::GameInit: {error:?}"))?;
-            if human.runtime.game_init_entered {
-                return Err("C_human::GameInit: already initialized".into());
-            }
-            world.base_game_init_admission(&self.arena, actor)?;
-        }
+        self.human_game_init_admit(actor)?;
 
         // 1. Contiguous prefix (`C_actor::GameInit`, "base" lookup, scene detach,
         // DebustizeFrame, NoShadowFrame, motion/gameplay resets, 3x CreatePose/SetPose).
+        let prefix = self.human_game_init_prefix(scene, actor)?;
+        let actor_frame = prefix.actor_frame;
+
+        // 2. Dynamic collision spheres (`CreateDynColls`, `0x575ca0`).
+        let dyn_colls_inserted = self.human_init_dyn_colls(actor, &prefix)?;
+
+        // 3. Five sound frames (`step_sound`, `weapon_sound`, `reload_sound`, `pump_sound`, `voice`).
+        self.human_init_sounds(scene, actor, actor_frame, is_player)?;
+
+        // 4. `C_ShotSkeleton::Init(frame)` (`0x5d6f80`).
+        let skeleton_bones_found = self.human_init_shot_skeleton(actor, actor_frame)?;
+
+        // 5. Optional `"notify"` child callback (`LS3D_CALLBACK_NOTE`).
+        self.human_init_notify_callback(actor, actor_frame)?;
+
+        // 6. Combat/stance scalars & `AddFrameForShadow`.
+        let shadow_added = self.human_init_scalars_and_shadow(scene, actor, actor_frame)?;
+
+        // 7. Weapon models (`weapon_model`, `weapon_model2`) & hand target frames.
+        let weapon_models_created =
+            self.human_init_weapon_models_and_hands(scene, actor, actor_frame)?;
+
+        // 8. Fire-action reset, inventory reset, `ChangeWeaponModel`.
+        self.human_init_inventory_and_weapon_model(scene, actor, actor_frame, is_player)?;
+
+        // 9. `PoseValidate(true)` (`0x57a5f0`).
+        {
+            let mut pose_backend = SessionHumanPoseValidateBackend {
+                arena: &mut self.arena,
+            };
+            let _ = pose_validate(Some(actor_frame), true, &mut pose_backend)?;
+        }
+
+        // 10. Ground probe (`TestLineV` excluding own dynamic collisions).
+        self.human_init_ground_probe(actor)?;
+
+        // 11. Lightness registration (`LightnessAdd(this, base_frame, 0, [0, 1, 0])`).
+        let lightness_added = if let Some(base_key) = prefix.base_frame_key {
+            lightness_add_live(
+                &mut self.game_lists,
+                Some(actor),
+                Some(base_key),
+                0,
+                [0.0, 1.0, 0.0],
+                &self.arena,
+            )
+        } else {
+            false
+        };
+
+        // 12. Cutscene / `.tck` tail defaults.
+        {
+            let human = self
+                .loader
+                .as_mut()
+                .ok_or("C_human::GameInit: no loaded mission actors")?
+                .content
+                .actors
+                .world
+                .human_mut(actor)
+                .map_err(|error| format!("C_human::GameInit tail: {error:?}"))?;
+            human.runtime.cutscene_channel_0 = true;
+            human.runtime.cutscene_blending = false;
+            human.runtime.cutscene_blend = 1.0;
+            human.runtime.tck_time = 0;
+            human.runtime.tck_on = false;
+        }
+
+        Ok(HumanGameInitSessionReport {
+            actor,
+            is_player,
+            dyn_colls_inserted,
+            weapon_models_created,
+            shadow_added,
+            lightness_added,
+            skeleton_bones_found,
+        })
+    }
+
+    fn human_game_init_admit(&self, actor: ActorReferenceId) -> Result<(), String> {
+        let world = &self
+            .loader
+            .as_ref()
+            .ok_or("C_human::GameInit: no loaded mission actors")?
+            .content
+            .actors
+            .world;
+        let human = world
+            .human(actor)
+            .map_err(|error| format!("C_human::GameInit: {error:?}"))?;
+        if human.runtime.game_init_entered {
+            return Err("C_human::GameInit: already initialized".into());
+        }
+        world.base_game_init_admission(&self.arena, actor)?;
+        Ok(())
+    }
+
+    fn human_game_init_prefix(
+        &mut self,
+        scene: SceneKey,
+        actor: ActorReferenceId,
+    ) -> Result<HumanGameInitPrefix, String> {
         let (scene_detached, base_frame_key, poses) = {
             let world = &mut self
                 .loader
@@ -1020,65 +1113,77 @@ impl MissionLoadSession {
             (scene_detached, base_frame_key, poses)
         };
 
-        let (actor_frame_ref, actor_frame) = {
-            let world = &mut self
-                .loader
-                .as_mut()
-                .ok_or("C_human::GameInit: no loaded mission actors")?
-                .content
-                .actors
-                .world;
-            let frame_ref = world
-                .state(actor)
-                .map_err(|error| format!("C_human::GameInit state: {error:?}"))?
-                .frame
-                .ok_or("C_human::GameInit: missing actor frame")?;
-            let human = world
-                .human_mut(actor)
-                .map_err(|error| format!("C_human::GameInit human_mut: {error:?}"))?;
-            human.runtime.game_init_entered = true;
-            human.runtime.scene_detached = scene_detached;
-            human.runtime.base_frame_key = base_frame_key;
-            human.runtime.poses = poses;
-            (frame_ref, FrameKey(frame_ref.identity()))
-        };
+        let world = &mut self
+            .loader
+            .as_mut()
+            .ok_or("C_human::GameInit: no loaded mission actors")?
+            .content
+            .actors
+            .world;
+        let actor_frame_ref = world
+            .state(actor)
+            .map_err(|error| format!("C_human::GameInit state: {error:?}"))?
+            .frame
+            .ok_or("C_human::GameInit: missing actor frame")?;
+        let human = world
+            .human_mut(actor)
+            .map_err(|error| format!("C_human::GameInit human_mut: {error:?}"))?;
+        human.runtime.game_init_entered = true;
+        human.runtime.scene_detached = scene_detached;
+        human.runtime.base_frame_key = base_frame_key;
+        human.runtime.poses = poses;
+        Ok(HumanGameInitPrefix {
+            actor_frame_ref,
+            actor_frame: FrameKey(actor_frame_ref.identity()),
+            base_frame_key,
+        })
+    }
 
-        // 2. Dynamic collision spheres (`CreateDynColls`, `0x575ca0`).
-        let dyn_colls_inserted = {
-            let world = &mut self
-                .loader
-                .as_mut()
-                .ok_or("C_human::GameInit: no loaded mission actors")?
-                .content
-                .actors
-                .world;
-            let human = world
-                .human_mut(actor)
-                .map_err(|error| format!("C_human::GameInit CreateDynColls: {error:?}"))?;
-            let arena = &mut self.arena;
-            let active = create_dyn_colls(
-                human,
-                actor,
-                actor_frame,
-                Some(actor_frame_ref),
-                base_frame_key,
-                &mut self.collision,
-                |key| arena.frame_world_position(key).unwrap_or([0.0; 3]),
-            )
+    fn human_init_dyn_colls(
+        &mut self,
+        actor: ActorReferenceId,
+        prefix: &HumanGameInitPrefix,
+    ) -> Result<usize, String> {
+        let world = &mut self
+            .loader
+            .as_mut()
+            .ok_or("C_human::GameInit: no loaded mission actors")?
+            .content
+            .actors
+            .world;
+        let human = world
+            .human_mut(actor)
             .map_err(|error| format!("C_human::GameInit CreateDynColls: {error:?}"))?;
-            if active {
-                human
-                    .runtime
-                    .coll_objects
-                    .iter()
-                    .filter(|slot| slot.as_ref().is_some_and(|obj| obj.in_cell()))
-                    .count()
-            } else {
-                0
-            }
-        };
+        let arena = &mut self.arena;
+        let active = create_dyn_colls(
+            human,
+            actor,
+            prefix.actor_frame,
+            Some(prefix.actor_frame_ref),
+            prefix.base_frame_key,
+            &mut self.collision,
+            |key| arena.frame_world_position(key).unwrap_or([0.0; 3]),
+        )
+        .map_err(|error| format!("C_human::GameInit CreateDynColls: {error:?}"))?;
+        if active {
+            Ok(human
+                .runtime
+                .coll_objects
+                .iter()
+                .filter(|slot| slot.as_ref().is_some_and(|obj| obj.in_cell()))
+                .count())
+        } else {
+            Ok(0)
+        }
+    }
 
-        // 3. Five sound frames (`step_sound`, `weapon_sound`, `reload_sound`, `pump_sound`, `voice`).
+    fn human_init_sounds(
+        &mut self,
+        scene: SceneKey,
+        actor: ActorReferenceId,
+        actor_frame: FrameKey,
+        is_player: bool,
+    ) -> Result<(), String> {
         let is_selected_player = is_player || self.game_inline.get_player() == Some(actor);
         let step_y = if is_selected_player { 1.5 } else { 0.1 };
         let step_sound = self.human_create_sound(scene, actor_frame, [0.0, step_y, 0.0], false)?;
@@ -1140,33 +1245,42 @@ impl MissionLoadSession {
             .map_err(|error| format!("C_human::GameInit voice: {error:?}"))?
             .runtime
             .voice = Some(voice);
+        Ok(())
+    }
 
-        // 4. `C_ShotSkeleton::Init(frame)` (`0x5d6f80`).
-        let skeleton_bones_found = {
-            let arena = &self.arena;
-            let human = self
-                .loader
-                .as_mut()
-                .ok_or("C_human::GameInit: no loaded mission actors")?
-                .content
-                .actors
-                .world
-                .human_mut(actor)
-                .map_err(|error| format!("C_human::GameInit shot_skeleton: {error:?}"))?;
-            human.runtime.shot_skeleton.init(|joint_name| {
-                find_child_frame(
-                    arena,
-                    actor_frame,
-                    Some(joint_name.as_bytes()),
-                    ENUMF_ALL,
-                    MAX_LOOKUP_VISITS,
-                )
-                .ok()
-                .flatten()
-            })
-        };
+    fn human_init_shot_skeleton(
+        &mut self,
+        actor: ActorReferenceId,
+        actor_frame: FrameKey,
+    ) -> Result<usize, String> {
+        let arena = &self.arena;
+        let human = self
+            .loader
+            .as_mut()
+            .ok_or("C_human::GameInit: no loaded mission actors")?
+            .content
+            .actors
+            .world
+            .human_mut(actor)
+            .map_err(|error| format!("C_human::GameInit shot_skeleton: {error:?}"))?;
+        Ok(human.runtime.shot_skeleton.init(|joint_name| {
+            find_child_frame(
+                arena,
+                actor_frame,
+                Some(joint_name.as_bytes()),
+                ENUMF_ALL,
+                MAX_LOOKUP_VISITS,
+            )
+            .ok()
+            .flatten()
+        }))
+    }
 
-        // 5. Optional `"notify"` child callback (`LS3D_CALLBACK_NOTE`).
+    fn human_init_notify_callback(
+        &mut self,
+        actor: ActorReferenceId,
+        actor_frame: FrameKey,
+    ) -> Result<(), String> {
         let notify = find_child_frame(
             &self.arena,
             actor_frame,
@@ -1194,8 +1308,15 @@ impl MissionLoadSession {
                 .runtime
                 .notify_frame = Some(notify_key);
         }
+        Ok(())
+    }
 
-        // 6. Combat/stance scalars & `AddFrameForShadow`.
+    fn human_init_scalars_and_shadow(
+        &mut self,
+        scene: SceneKey,
+        actor: ActorReferenceId,
+        actor_frame: FrameKey,
+    ) -> Result<bool, String> {
         {
             let human = self
                 .loader
@@ -1249,8 +1370,15 @@ impl MissionLoadSession {
                 .runtime
                 .shadow_frame = Some(shadow_key);
         }
+        Ok(shadow_added)
+    }
 
-        // 7. Weapon models (`weapon_model`, `weapon_model2`) & hand target frames.
+    fn human_init_weapon_models_and_hands(
+        &mut self,
+        scene: SceneKey,
+        actor: ActorReferenceId,
+        actor_frame: FrameKey,
+    ) -> Result<usize, String> {
         let mut weapon_models_created = 0usize;
         let weapon_model = self
             .driver
@@ -1405,8 +1533,16 @@ impl MissionLoadSession {
                 format!("C_human::GameInit right_hand_target Update: {error:?}")
             })?;
         }
+        Ok(weapon_models_created)
+    }
 
-        // 8. Fire-action reset, inventory reset, `ChangeWeaponModel`.
+    fn human_init_inventory_and_weapon_model(
+        &mut self,
+        scene: SceneKey,
+        actor: ActorReferenceId,
+        actor_frame: FrameKey,
+        is_player: bool,
+    ) -> Result<(), String> {
         let (is_entity, car_is_car, using_car_is_car, has_player_owner) = {
             let world = &mut self
                 .loader
@@ -1439,17 +1575,135 @@ impl MissionLoadSession {
             )
         };
 
-        {
-            let ctx = ChangeWeaponModelContext {
-                is_player,
-                is_entity,
+        let ctx = ChangeWeaponModelContext {
+            is_player,
+            is_entity,
+            car_is_car,
+            using_car_is_car,
+            seat_is_left: false,
+            is_night_mission: self.game_inline.night_mission(),
+            ff_human_effects: false,
+            num_game_items: self.definition_tables.item_count(),
+        };
+        let world = &mut self
+            .loader
+            .as_mut()
+            .ok_or("C_human::GameInit: no loaded mission actors")?
+            .content
+            .actors
+            .world;
+        if has_player_owner {
+            let (human, player) = world
+                .human_and_player_mut(actor)
+                .map_err(|error| format!("C_human::GameInit human+player: {error:?}"))?;
+            let mut backend = SessionChangeWeaponModelBackend {
+                arena: &mut self.arena,
+                driver: &mut self.driver,
+                resources: &self.resources,
+                scene,
+                caches: &mut self.caches,
+                cache_memory: &mut self.cache_memory,
+                installation: &self.installation,
+                sound_table: &mut self.sound_table,
+                definition_tables: &self.definition_tables,
+                game_lists: &mut self.game_lists,
+                game_inline: &self.game_inline,
+                indicators: self.indicators.as_mut(),
+                player: Some(player),
+                actor_frame,
+                carrying_box: human.carrying_box(),
+                carrying_dead_body: human.carrying_dead_body(),
                 car_is_car,
+                seat: human.seat(),
                 using_car_is_car,
-                seat_is_left: false,
-                is_night_mission: self.game_inline.night_mission(),
-                ff_human_effects: false,
-                num_game_items: self.definition_tables.item_count(),
             };
+            backend.change(actor, human, ctx)?;
+        } else {
+            let human = world
+                .human_mut(actor)
+                .map_err(|error| format!("C_human::GameInit human: {error:?}"))?;
+            let mut backend = SessionChangeWeaponModelBackend {
+                arena: &mut self.arena,
+                driver: &mut self.driver,
+                resources: &self.resources,
+                scene,
+                caches: &mut self.caches,
+                cache_memory: &mut self.cache_memory,
+                installation: &self.installation,
+                sound_table: &mut self.sound_table,
+                definition_tables: &self.definition_tables,
+                game_lists: &mut self.game_lists,
+                game_inline: &self.game_inline,
+                indicators: self.indicators.as_mut(),
+                player: None,
+                actor_frame,
+                carrying_box: human.carrying_box(),
+                carrying_dead_body: human.carrying_dead_body(),
+                car_is_car,
+                seat: human.seat(),
+                using_car_is_car,
+            };
+            backend.change(actor, human, ctx)?;
+        }
+        Ok(())
+    }
+
+    fn human_init_ground_probe(&mut self, actor: ActorReferenceId) -> Result<(), String> {
+        let (pos, own_keys, own_count) = {
+            let world = &self
+                .loader
+                .as_ref()
+                .ok_or("C_human::GameInit: no loaded mission actors")?
+                .content
+                .actors
+                .world;
+            let pos = world
+                .state(actor)
+                .map_err(|error| format!("C_human::GameInit ground pos: {error:?}"))?
+                .pos();
+            let human = world
+                .human(actor)
+                .map_err(|error| format!("C_human::GameInit ground human: {error:?}"))?;
+            let mut keys = [DynamicCollisionKey::Actor { actor, slot: 0 }; 2];
+            let mut count = 0usize;
+            for coll in human.runtime.coll_objects.iter().flatten() {
+                keys[count] = coll.key();
+                count += 1;
+            }
+            (pos, keys, count)
+        };
+        self.collision
+            .dyn_set_next_coll_owner_mult(Some(&own_keys[..own_count]), 0);
+        let request = CollisionLineRequest {
+            origin: [pos[0], add(pos[1], 1.0), pos[2]],
+            delta: [0.0, -5.0, 0.0],
+            selector: DYNCOLLF_UPPER as i32,
+            reject_mask: 0,
+        };
+        let mut outputs = CollisionLineOutputs {
+            point: Some([0.0; 3]),
+            normal: None,
+        };
+        let mut traversal = CollisionTraversalState::default();
+        let hit = {
+            let world = &self
+                .loader
+                .as_ref()
+                .ok_or("C_human::GameInit: no loaded mission actors")?
+                .content
+                .actors
+                .world;
+            let mut resolver = SessionHumanCollisionResolver {
+                world,
+                arena: &mut self.arena,
+            };
+            self.collision
+                .test_line_v(&request, &mut outputs, &mut traversal, &mut resolver)
+        };
+        self.collision.dyn_set_next_coll_owner(None, 0);
+        let hit = hit.map_err(|error| format!("C_human::GameInit TestLineV: {error:?}"))?;
+        if let Some(hit) = hit {
+            let mat = self.collision.hit_material(hit);
             let world = &mut self
                 .loader
                 .as_mut()
@@ -1457,188 +1711,19 @@ impl MissionLoadSession {
                 .content
                 .actors
                 .world;
-            if has_player_owner {
-                let (human, player) = world
-                    .human_and_player_mut(actor)
-                    .map_err(|error| format!("C_human::GameInit human+player: {error:?}"))?;
-                let mut backend = SessionChangeWeaponModelBackend {
-                    arena: &mut self.arena,
-                    driver: &mut self.driver,
-                    resources: &self.resources,
-                    scene,
-                    caches: &mut self.caches,
-                    cache_memory: &mut self.cache_memory,
-                    installation: &self.installation,
-                    sound_table: &mut self.sound_table,
-                    definition_tables: &self.definition_tables,
-                    game_lists: &mut self.game_lists,
-                    game_inline: &self.game_inline,
-                    indicators: self.indicators.as_mut(),
-                    player: Some(player),
-                    actor_frame,
-                    carrying_box: human.carrying_box(),
-                    carrying_dead_body: human.carrying_dead_body(),
-                    car_is_car,
-                    seat: human.seat(),
-                    using_car_is_car,
-                };
-                backend.change(actor, human, ctx)?;
-            } else {
-                let human = world
-                    .human_mut(actor)
-                    .map_err(|error| format!("C_human::GameInit human: {error:?}"))?;
-                let mut backend = SessionChangeWeaponModelBackend {
-                    arena: &mut self.arena,
-                    driver: &mut self.driver,
-                    resources: &self.resources,
-                    scene,
-                    caches: &mut self.caches,
-                    cache_memory: &mut self.cache_memory,
-                    installation: &self.installation,
-                    sound_table: &mut self.sound_table,
-                    definition_tables: &self.definition_tables,
-                    game_lists: &mut self.game_lists,
-                    game_inline: &self.game_inline,
-                    indicators: self.indicators.as_mut(),
-                    player: None,
-                    actor_frame,
-                    carrying_box: human.carrying_box(),
-                    carrying_dead_body: human.carrying_dead_body(),
-                    car_is_car,
-                    seat: human.seat(),
-                    using_car_is_car,
-                };
-                backend.change(actor, human, ctx)?;
-            }
-        }
-
-        // 9. `PoseValidate(true)` (`0x57a5f0`).
-        {
-            let mut pose_backend = SessionHumanPoseValidateBackend {
-                arena: &mut self.arena,
-            };
-            let _ = pose_validate(Some(actor_frame), true, &mut pose_backend)?;
-        }
-
-        // 10. Ground probe (`TestLineV` excluding own dynamic collisions).
-        {
-            let (pos, own_keys, own_count) = {
-                let world = &self
-                    .loader
-                    .as_ref()
-                    .ok_or("C_human::GameInit: no loaded mission actors")?
-                    .content
-                    .actors
-                    .world;
-                let pos = world
-                    .state(actor)
-                    .map_err(|error| format!("C_human::GameInit ground pos: {error:?}"))?
-                    .pos();
-                let human = world
-                    .human(actor)
-                    .map_err(|error| format!("C_human::GameInit ground human: {error:?}"))?;
-                let mut keys = [DynamicCollisionKey::Actor { actor, slot: 0 }; 2];
-                let mut count = 0usize;
-                for coll in human.runtime.coll_objects.iter().flatten() {
-                    keys[count] = coll.key();
-                    count += 1;
-                }
-                (pos, keys, count)
-            };
-            self.collision
-                .dyn_set_next_coll_owner_mult(Some(&own_keys[..own_count]), 0);
-            let request = CollisionLineRequest {
-                origin: [pos[0], add(pos[1], 1.0), pos[2]],
-                delta: [0.0, -5.0, 0.0],
-                selector: DYNCOLLF_UPPER as i32,
-                reject_mask: 0,
-            };
-            let mut outputs = CollisionLineOutputs {
-                point: Some([0.0; 3]),
-                normal: None,
-            };
-            let mut traversal = CollisionTraversalState::default();
-            let hit = {
-                let world = &self
-                    .loader
-                    .as_ref()
-                    .ok_or("C_human::GameInit: no loaded mission actors")?
-                    .content
-                    .actors
-                    .world;
-                let mut resolver = SessionHumanCollisionResolver {
-                    world,
-                    arena: &mut self.arena,
-                };
-                self.collision
-                    .test_line_v(&request, &mut outputs, &mut traversal, &mut resolver)
-            };
-            self.collision.dyn_set_next_coll_owner(None, 0);
-            let hit = hit.map_err(|error| format!("C_human::GameInit TestLineV: {error:?}"))?;
-            if let Some(hit) = hit {
-                let mat = self.collision.hit_material(hit);
-                let world = &mut self
-                    .loader
-                    .as_mut()
-                    .ok_or("C_human::GameInit: no loaded mission actors")?
-                    .content
-                    .actors
-                    .world;
-                if let Some(ground) = outputs.point {
-                    world
-                        .state_mut_inner(actor)
-                        .map_err(|error| format!("C_human::GameInit write ground pos: {error:?}"))?
-                        .set_pos(ground);
-                }
+            if let Some(ground) = outputs.point {
                 world
-                    .human_mut(actor)
-                    .map_err(|error| format!("C_human::GameInit write ground mat: {error:?}"))?
-                    .runtime
-                    .ground_material = mat;
+                    .state_mut_inner(actor)
+                    .map_err(|error| format!("C_human::GameInit write ground pos: {error:?}"))?
+                    .set_pos(ground);
             }
-        }
-
-        // 11. Lightness registration (`LightnessAdd(this, base_frame, 0, [0, 1, 0])`).
-        let lightness_added = if let Some(base_key) = base_frame_key {
-            lightness_add_live(
-                &mut self.game_lists,
-                Some(actor),
-                Some(base_key),
-                0,
-                [0.0, 1.0, 0.0],
-                &self.arena,
-            )
-        } else {
-            false
-        };
-
-        // 12. Cutscene / `.tck` tail defaults.
-        {
-            let human = self
-                .loader
-                .as_mut()
-                .ok_or("C_human::GameInit: no loaded mission actors")?
-                .content
-                .actors
-                .world
+            world
                 .human_mut(actor)
-                .map_err(|error| format!("C_human::GameInit tail: {error:?}"))?;
-            human.runtime.cutscene_channel_0 = true;
-            human.runtime.cutscene_blending = false;
-            human.runtime.cutscene_blend = 1.0;
-            human.runtime.tck_time = 0;
-            human.runtime.tck_on = false;
+                .map_err(|error| format!("C_human::GameInit write ground mat: {error:?}"))?
+                .runtime
+                .ground_material = mat;
         }
-
-        Ok(HumanGameInitSessionReport {
-            actor,
-            is_player,
-            dyn_colls_inserted,
-            weapon_models_created,
-            shadow_added,
-            lightness_added,
-            skeleton_bones_found,
-        })
+        Ok(())
     }
 
     /// GAME `0x5757c0` (RVA `0x1757c0`) `C_human::GameDone` over this session's

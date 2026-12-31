@@ -517,9 +517,12 @@ impl PumperState {
         let hit = collision.test_line_v(&request, &mut outputs, &mut traversal, resolver);
         collision.dyn_set_next_coll_owner(None, 0);
         if hit?.is_some() {
-            let point = outputs.point.expect("point output requested");
-            *actor_pos = point;
-            Ok(Some(point))
+            if let Some(point) = outputs.point {
+                *actor_pos = point;
+                Ok(Some(point))
+            } else {
+                Ok(None)
+            }
         } else {
             Ok(None)
         }
@@ -746,7 +749,7 @@ impl PumperState {
             return false;
         }
         let act_state = buf[0x01];
-        let number = i32::from_le_bytes(buf[0x02..0x06].try_into().unwrap());
+        let number = read_i32_le(buf, 0x02);
         let alive = buf[0x06] != 0;
         let dead = buf[0x07] != 0;
         let frame_on = buf[0x08] != 0;
@@ -763,14 +766,14 @@ impl PumperState {
         if s[0x00] != PUMPER_SAVEGAME_VERSION {
             return false;
         }
-        self.unknown_cc = f32::from_le_bytes(s[0x04..0x08].try_into().unwrap());
-        self.state = i32::from_le_bytes(s[0x08..0x0c].try_into().unwrap()) as u32;
+        self.unknown_cc = read_f32_le(s, 0x04);
+        self.state = read_i32_le(s, 0x08) as u32;
         base.pos = read_vec3_le(&s[0x0c..0x18]);
         base.dir = read_vec3_le(&s[0x18..0x24]);
-        self.next_anim = u32::from_le_bytes(s[0x24..0x28].try_into().unwrap());
+        self.next_anim = read_u32_le(s, 0x24);
         self.anim_once = s[0x28] != 0;
         self.anim_use_track = s[0x29] != 0;
-        let anim_time = f32::from_le_bytes(s[0x2c..0x30].try_into().unwrap());
+        let anim_time = read_f32_le(s, 0x2c);
         if self.anim != self.next_anim {
             backend.set_anim_on_load(
                 self.next_anim,
@@ -780,7 +783,7 @@ impl PumperState {
             );
             self.anim = self.next_anim;
         }
-        let model_anim_time = i32::from_le_bytes(s[0x30..0x34].try_into().unwrap());
+        let model_anim_time = read_i32_le(s, 0x30);
         if let Some(hadice) = self.hadice {
             backend.set_model_anim_time(hadice, 0, model_anim_time);
         }
@@ -788,23 +791,23 @@ impl PumperState {
         let decode_node = |raw: i32| -> Option<u32> {
             (raw >= 0 && (raw as u32) < num_nodes).then_some(raw as u32)
         };
-        let raw_node = i32::from_le_bytes(s[0x34..0x38].try_into().unwrap());
-        let raw_last_node = i32::from_le_bytes(s[0x38..0x3c].try_into().unwrap());
-        let raw_unknown_214 = i32::from_le_bytes(s[0x3c..0x40].try_into().unwrap());
+        let raw_node = read_i32_le(s, 0x34);
+        let raw_last_node = read_i32_le(s, 0x38);
+        let raw_unknown_214 = read_i32_le(s, 0x3c);
         self.node = decode_node(raw_node);
         self.last_node = decode_node(raw_last_node);
         self.unknown_214 = decode_node(raw_unknown_214);
-        let raw_car = i32::from_le_bytes(s[0x40..0x44].try_into().unwrap());
+        let raw_car = read_i32_le(s, 0x40);
         self.car = if raw_car != -1 {
             backend.actor_from_guid(raw_car)
         } else {
             None
         };
         // pump_time at 0x44 is intentionally saved but not loaded (C_pumper.h:125).
-        self.fuel_rate = f32::from_le_bytes(s[0x48..0x4c].try_into().unwrap());
+        self.fuel_rate = read_f32_le(s, 0x48);
         self.pumping = s[0x4c] != 0;
-        let timer_period = u32::from_le_bytes(s[0x50..0x54].try_into().unwrap());
-        let timer_time = u32::from_le_bytes(s[0x54..0x58].try_into().unwrap());
+        let timer_period = read_u32_le(s, 0x50);
+        let timer_time = read_u32_le(s, 0x54);
         self.wait_timer.reset(timer_period);
         self.wait_timer.tick(timer_time);
         self.repeats = s[0x58];
@@ -947,11 +950,29 @@ fn write_vec3_le(dst: &mut [u8], v: [f32; 3]) {
     dst[8..12].copy_from_slice(&v[2].to_le_bytes());
 }
 
+fn read_i32_le(src: &[u8], offset: usize) -> i32 {
+    src.get(offset..offset + 4)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map_or(0, i32::from_le_bytes)
+}
+
+fn read_u32_le(src: &[u8], offset: usize) -> u32 {
+    src.get(offset..offset + 4)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map_or(0, u32::from_le_bytes)
+}
+
+fn read_f32_le(src: &[u8], offset: usize) -> f32 {
+    src.get(offset..offset + 4)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map_or(0.0, f32::from_le_bytes)
+}
+
 fn read_vec3_le(src: &[u8]) -> [f32; 3] {
     [
-        f32::from_le_bytes(src[0..4].try_into().unwrap()),
-        f32::from_le_bytes(src[4..8].try_into().unwrap()),
-        f32::from_le_bytes(src[8..12].try_into().unwrap()),
+        read_f32_le(src, 0),
+        read_f32_le(src, 4),
+        read_f32_le(src, 8),
     ]
 }
 

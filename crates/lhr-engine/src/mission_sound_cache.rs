@@ -96,6 +96,9 @@ impl MissionCaches {
     ) -> Result<(), MissionCacheError<B::Error>> {
         let slot = MissionCacheKind::Sound.slot();
         let count = self.caches[slot].items.len();
+        if index >= count {
+            return Err(MissionCacheError::Interrupted);
+        }
         for at in index..count - 1 {
             let source = self.caches[slot].items[at + 1].name;
             let destination = self.caches[slot].items[at].name;
@@ -105,7 +108,9 @@ impl MissionCaches {
                 return Err(MissionCacheError::Strings(error));
             }
         }
-        let tail = self.caches[slot].items.last().unwrap().name;
+        let Some(tail) = self.caches[slot].items.last().map(|item| item.name) else {
+            return Err(MissionCacheError::Interrupted);
+        };
         if let Err(error) = self.strings.destruct_string(tail, backend) {
             self.caches[slot].interrupted = true;
             return Err(MissionCacheError::Strings(error));
@@ -169,7 +174,9 @@ impl MissionCaches {
             .iter()
             .rposition(|item| item.sound() == Some(target.frame()))
         {
-            self.sound_open.as_mut().unwrap().phase = SoundCachePhase::RemoveDestination;
+            if let Some(progress) = self.sound_open.as_mut() {
+                progress.phase = SoundCachePhase::RemoveDestination;
+            }
             // The cache removes its own destination item without Release.
             self.erase_sound_item(index, backend)?;
         }
@@ -222,7 +229,10 @@ impl MissionCaches {
                     .sound()
                     .ok_or(MissionCacheError::Interrupted)?;
                 let source = arena.sound_key(frame)?;
-                let progress = self.sound_open.as_mut().unwrap();
+                let progress = self
+                    .sound_open
+                    .as_mut()
+                    .ok_or(MissionCacheError::Interrupted)?;
                 progress.phase = SoundCachePhase::DuplicateHit;
                 progress.cached_source = Some(source);
                 return Ok(None);
@@ -231,7 +241,10 @@ impl MissionCaches {
         self.next_sound_directory()
     }
     fn next_sound_directory<E>(&mut self) -> Result<Option<Vec<u8>>, SoundCacheOpenError<E>> {
-        let progress = self.sound_open.as_mut().expect("sound Open entered");
+        let progress = self
+            .sound_open
+            .as_mut()
+            .ok_or(MissionCacheError::Interrupted)?;
         progress.phase = SoundCachePhase::Directory;
         let dirs = &self.caches[MissionCacheKind::Sound.slot()].dirs;
         let Some(&key) = dirs.get(progress.directory) else {
@@ -285,11 +298,22 @@ impl MissionCaches {
         let audio = arena.host_sound_backend()?.audio.clone();
         let mut path = self.begin_sound_open(arena, target, name, backend)?;
         let target_id = arena.sound(target)?.audio_id().clone();
-        if self.sound_open.as_ref().unwrap().phase == SoundCachePhase::DuplicateHit {
-            let source = self.sound_open.as_ref().unwrap().cached_source.unwrap();
+        if self
+            .sound_open
+            .as_ref()
+            .is_some_and(|progress| progress.phase == SoundCachePhase::DuplicateHit)
+        {
+            let source = self
+                .sound_open
+                .as_ref()
+                .and_then(|progress| progress.cached_source)
+                .ok_or(MissionCacheError::Interrupted)?;
             let source_id = arena.sound(source)?.audio_id().clone();
             let _open_result = audio.reopen_cached_sound(&target_id, &source_id, installation)?;
-            let progress = self.sound_open.as_mut().unwrap();
+            let progress = self
+                .sound_open
+                .as_mut()
+                .ok_or(MissionCacheError::Interrupted)?;
             progress.sound_open_result = Some(0);
             progress.phase = SoundCachePhase::Complete;
             return Ok(0);
@@ -324,7 +348,11 @@ impl MissionCaches {
             // mafia-re 2a0d9f5 game/I3D_cache.h:242-259 and
             // ls3df/ISound/IS_source.cpp:63-67. Even a blank name reaches
             // each directory. It cannot be passed to host file I/O.
-            let request = &self.sound_open.as_ref().unwrap().name;
+            let request = &self
+                .sound_open
+                .as_ref()
+                .ok_or(MissionCacheError::Interrupted)?
+                .name;
             let source = if blank_sound_filename(request, path_str) {
                 audio.open_blank_sound_source(&target_id, path_str, 0x10)?
             } else {
@@ -343,19 +371,31 @@ impl MissionCaches {
             self.caches[slot]
                 .pending_names
                 .retain(|&key| key != temporary);
-            self.sound_open.as_mut().unwrap().sound_open_result = Some(result);
-            if result < 0 {
-                if [0x8000_0002u32 as i32, 0x8000_000au32 as i32].contains(&result) {
-                    self.sound_open.as_mut().unwrap().phase = SoundCachePhase::Complete;
-                    return Ok(result);
+            {
+                let progress = self
+                    .sound_open
+                    .as_mut()
+                    .ok_or(MissionCacheError::Interrupted)?;
+                progress.sound_open_result = Some(result);
+                if result < 0 {
+                    if [0x8000_0002u32 as i32, 0x8000_000au32 as i32].contains(&result) {
+                        progress.phase = SoundCachePhase::Complete;
+                        return Ok(result);
+                    }
+                    progress.directory += 1;
+                } else {
+                    progress.phase = SoundCachePhase::InsertEntry;
                 }
-                self.sound_open.as_mut().unwrap().directory += 1;
+            }
+            if result < 0 {
                 path = self.next_sound_directory()?;
                 continue;
             }
-            self.sound_open.as_mut().unwrap().phase = SoundCachePhase::InsertEntry;
-            let limit = u32::from_le_bytes(self.caches[slot].header[0x24..0x28].try_into().unwrap())
-                as usize;
+            let limit = self.caches[slot]
+                .header
+                .get(0x24..0x28)
+                .and_then(|bytes| bytes.try_into().ok())
+                .map_or(0, u32::from_le_bytes) as usize;
             if self.caches[slot].items.len() >= limit {
                 let mut evict = None;
                 for (index, item) in self.caches[slot].items.iter().enumerate() {
@@ -366,13 +406,19 @@ impl MissionCaches {
                     }
                 }
                 if let Some(index) = evict {
-                    let frame = self.caches[slot].items[index].sound().unwrap();
+                    let frame = self.caches[slot].items[index]
+                        .sound()
+                        .ok_or(MissionCacheError::Interrupted)?;
                     arena.release(frame)?;
                     self.erase_sound_item(index, backend)?;
                 }
             }
             self.append_empty_sound_item(backend)?;
-            let item_name = self.caches[slot].items.last().unwrap().name;
+            let item_name = self.caches[slot]
+                .items
+                .last()
+                .ok_or(MissionCacheError::Interrupted)?
+                .name;
             self.strings
                 .assign(item_name, Some(name), backend)
                 .map_err(MissionCacheError::Strings)?;
@@ -381,23 +427,31 @@ impl MissionCaches {
             let cached = match arena.create_owned_sound_frame() {
                 Ok(cached) => cached,
                 Err(failure) => {
-                    self.sound_open.as_mut().unwrap().cached_source = failure.frame;
+                    if let Some(progress) = self.sound_open.as_mut() {
+                        progress.cached_source = failure.frame;
+                    }
                     return Err(SoundCacheOpenError::Model(failure.error));
                 }
             };
-            self.sound_open.as_mut().unwrap().cached_source = Some(cached);
+            if let Some(progress) = self.sound_open.as_mut() {
+                progress.cached_source = Some(cached);
+            }
             let cached_id = arena.sound(cached)?.audio_id().clone();
             let _copy_open = audio.reopen_cached_sound(&cached_id, &target_id, installation)?;
-            self.caches[slot].items.last_mut().unwrap().resource =
-                Some(CacheResource::Sound(cached.frame()));
-            self.sound_open.as_mut().unwrap().phase = SoundCachePhase::Complete;
+            self.caches[slot]
+                .items
+                .last_mut()
+                .ok_or(MissionCacheError::Interrupted)?
+                .resource = Some(CacheResource::Sound(cached.frame()));
+            if let Some(progress) = self.sound_open.as_mut() {
+                progress.phase = SoundCachePhase::Complete;
+            }
             return Ok(result);
         }
         Ok(self
             .sound_open
             .as_ref()
-            .unwrap()
-            .sound_open_result
+            .and_then(|progress| progress.sound_open_result)
             .unwrap_or(0x8000_0001u32 as i32))
     }
     /// Native vector growth copies each live name owner, appends a null

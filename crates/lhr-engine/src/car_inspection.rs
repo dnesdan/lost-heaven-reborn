@@ -363,6 +363,182 @@ pub fn snapshot_selected_frames_with_view_and_camera(
 ) -> Result<CarInspectionScene, String> {
     snapshot_arena_tree_inner(arena, frames, false, Some(view), Some(camera))
 }
+struct PreparedVisualFrame {
+    frame: FrameKey,
+    object: crate::i3d_object::ObjectResourceKey,
+    world: crate::native_transform::SMatrix,
+    center: [f32; 3],
+    lod_index: u32,
+    fade: f32,
+    no_dynamic_lm: bool,
+    null_colors: Option<Vec<[f32; 4]>>,
+    billboard_colors: Option<Vec<[f32; 4]>>,
+}
+
+enum PreparedVisualOutcome {
+    Prepared(PreparedVisualFrame),
+    Culled,
+    Missing,
+}
+
+struct CollectedSnapshotFrames {
+    frames: Vec<PreparedVisualFrame>,
+    mirror_frames: Vec<FrameKey>,
+    projector_frames: Vec<FrameKey>,
+    visited_frames: usize,
+    lod_culled_meshes: usize,
+}
+
+impl CollectedSnapshotFrames {
+    fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+            && self.mirror_frames.is_empty()
+            && self.projector_frames.is_empty()
+    }
+}
+
+struct GroupMaterialAccess {
+    material_key: Option<crate::visual_resources::MaterialKey>,
+    env_material_key: Option<crate::visual_resources::MaterialKey>,
+}
+
+struct ExtractedFrameMesh {
+    material_accesses: Vec<GroupMaterialAccess>,
+    billboard: bool,
+    lit: bool,
+    vertex_count: usize,
+    object_vertex_alpha: Option<f32>,
+    managed_colors: Option<Vec<[f32; 4]>>,
+    managed_uv2: Option<Vec<[f32; 2]>>,
+    mesh_vertices: Option<Vec<Vertex>>,
+    mesh_normals: Option<Vec<[f32; 3]>>,
+}
+
+struct GroupMaterializeContext {
+    group_number: usize,
+    is_last_group: bool,
+    visual_z_bias: bool,
+    no_fog: bool,
+    frame_is_water: bool,
+    material_key: Option<crate::visual_resources::MaterialKey>,
+    env_material_key: Option<crate::visual_resources::MaterialKey>,
+}
+
+struct GroupLightingInput<'a> {
+    group_number: usize,
+    is_last_group: bool,
+    has_texture: bool,
+    vertex_len: usize,
+    index_bytes_len: usize,
+    material: Option<&'a crate::visual_resources::I3dMaterial>,
+    saved: Option<&'a crate::i3d_object::saved_lightmaps::SavedLitLod>,
+}
+
+struct GroupReflection {
+    is_water_surface: bool,
+    env_map: Option<lhr_render::MeshEnvMap>,
+    reflection: (f32, [f32; 3]),
+}
+
+struct SnapshotAccumulator<'a> {
+    previous_images: &'a InspectionImages,
+    textures: InspectionImages,
+    atlas_textures: BTreeMap<(usize, u64), Arc<Texture>>,
+    bytes: usize,
+    meshes: Vec<Mesh>,
+    draw_frames: Vec<FrameKey>,
+    lighting: Vec<Option<lhr_render::MeshLighting>>,
+    draw_normals: Vec<Option<Vec<[f32; 3]>>>,
+    reflections: Vec<(f32, [f32; 3])>,
+    env_maps: Vec<Option<lhr_render::MeshEnvMap>>,
+    planar_reflectors: Vec<bool>,
+    no_fog_flags: Vec<bool>,
+    water_plane_ys: Vec<f32>,
+    mirror_planes: Vec<DetectedMirrorPlane>,
+    projectors: Vec<ExtractedProjector>,
+    omitted_material_effects: usize,
+    unsupported_alpha_masks: usize,
+}
+
+impl<'a> SnapshotAccumulator<'a> {
+    fn new(previous_images: &'a InspectionImages) -> Self {
+        Self {
+            previous_images,
+            textures: InspectionImages::default(),
+            atlas_textures: BTreeMap::new(),
+            bytes: 0,
+            meshes: Vec::new(),
+            draw_frames: Vec::new(),
+            lighting: Vec::new(),
+            draw_normals: Vec::new(),
+            reflections: Vec::new(),
+            env_maps: Vec::new(),
+            planar_reflectors: Vec::new(),
+            no_fog_flags: Vec::new(),
+            water_plane_ys: Vec::new(),
+            mirror_planes: Vec::new(),
+            projectors: Vec::new(),
+            omitted_material_effects: 0,
+            unsupported_alpha_masks: 0,
+        }
+    }
+
+    fn empty_scene(visited_frames: usize, lod_culled_meshes: usize) -> CarInspectionScene {
+        CarInspectionScene {
+            scene: Scene { meshes: Vec::new() },
+            draw_frames: Vec::new(),
+            lighting: Vec::new(),
+            draw_normals: Vec::new(),
+            reflections: Vec::new(),
+            env_maps: Vec::new(),
+            planar_reflectors: Vec::new(),
+            no_fog_flags: Vec::new(),
+            detected_water_plane_y: None,
+            detected_mirror_plane: None,
+            projectors: Vec::new(),
+            visited_frames,
+            visible_meshes: 0,
+            omitted_material_effects: 0,
+            unsupported_alpha_masks: 0,
+            budgeted_bytes: 0,
+            lod_culled_meshes,
+        }
+    }
+
+    fn into_scene(
+        mut self,
+        view: Option<crate::inspection_lod::InspectionLodView>,
+        visited_frames: usize,
+        visible_meshes: usize,
+        lod_culled_meshes: usize,
+    ) -> (CarInspectionScene, InspectionImages) {
+        let detected_water_plane_y = median_water_plane_y(&mut self.water_plane_ys);
+        let detected_mirror_plane = select_best_mirror_plane(&self.mirror_planes, view);
+        let scene = CarInspectionScene {
+            scene: Scene {
+                meshes: self.meshes,
+            },
+            draw_frames: self.draw_frames,
+            lighting: self.lighting,
+            draw_normals: self.draw_normals,
+            reflections: self.reflections,
+            env_maps: self.env_maps,
+            planar_reflectors: self.planar_reflectors,
+            no_fog_flags: self.no_fog_flags,
+            detected_water_plane_y,
+            detected_mirror_plane,
+            projectors: self.projectors,
+            visited_frames,
+            visible_meshes,
+            omitted_material_effects: self.omitted_material_effects,
+            unsupported_alpha_masks: self.unsupported_alpha_masks,
+            budgeted_bytes: self.bytes,
+            lod_culled_meshes,
+        };
+        (scene, self.textures)
+    }
+}
+
 fn snapshot_arena_tree_inner(
     arena: &mut ModelArena,
     roots: &[FrameKey],
@@ -373,6 +549,50 @@ fn snapshot_arena_tree_inner(
     let presentation = arena.presentation_lighting.get_mut();
     presentation.prune();
     let previous_images = std::mem::take(&mut presentation.color_images);
+
+    let collected = collect_snapshot_frames(arena, roots, recursive, view, camera)?;
+    if collected.is_empty() {
+        return Ok(SnapshotAccumulator::empty_scene(
+            collected.visited_frames,
+            collected.lod_culled_meshes,
+        ));
+    }
+
+    let mut acc = SnapshotAccumulator::new(&previous_images);
+    for prepared in &collected.frames {
+        materialize_visual_frame(arena, prepared, &mut acc)?;
+    }
+    let materialized_mirrors =
+        materialize_mirror_frames(arena, &collected.mirror_frames, &mut acc)?;
+    for &frame in &collected.projector_frames {
+        if let Some(extracted) = extract_scene_projector(
+            arena,
+            frame,
+            acc.previous_images,
+            &mut acc.textures,
+            &mut acc.bytes,
+        )? {
+            acc.projectors.push(extracted);
+        }
+    }
+
+    let (scene, textures) = acc.into_scene(
+        view,
+        collected.visited_frames,
+        collected.frames.len() + materialized_mirrors,
+        collected.lod_culled_meshes,
+    );
+    arena.presentation_lighting.get_mut().color_images = textures;
+    Ok(scene)
+}
+
+fn collect_snapshot_frames(
+    arena: &mut ModelArena,
+    roots: &[FrameKey],
+    recursive: bool,
+    view: Option<crate::inspection_lod::InspectionLodView>,
+    camera: Option<crate::frame_camera::CameraKey>,
+) -> Result<CollectedSnapshotFrames, String> {
     let mut lod_culled_meshes = 0;
     let mut pending: Vec<_> = roots.iter().copied().rev().collect();
     let mut seen = BTreeSet::new();
@@ -401,175 +621,11 @@ fn snapshot_arena_tree_inner(
             pending.push(key);
         }
         if matches!(state.kind, FrameKind::Mesh | FrameKind::Singlemesh) {
-            if view.is_some()
-                && (state.flags & 0x400 != 0 || state.visual_flags & (0x10 | 0x10000) != 0)
-            {
-                return Err("Camera LOD callback/texture-driven/proxy domain unavailable".into());
+            match prepare_visual_frame(arena, frame, state, view, camera)? {
+                PreparedVisualOutcome::Prepared(prepared) => frames.push(prepared),
+                PreparedVisualOutcome::Culled => lod_culled_meshes += 1,
+                PreparedVisualOutcome::Missing => {}
             }
-            let object = arena
-                .frame_object_resources(frame)
-                .map_err(|e| e.to_string())?
-                .ok_or("Car mesh has no owned CPU resources")?;
-            let visual_type = arena
-                .loaded_visual_resources()
-                .ok_or("Car CPU resource owner unavailable")?
-                .objects()
-                .object(object)
-                .map_err(|e| format!("Live visual class frame {frame:?}: {e:?}"))?
-                .visual_type();
-            let billboard = visual_type == crate::i3d_object::ObjectVisualType::Billboard;
-            // VISF_WORLD_SPACE (0x40, SetSpace(true)) vertices are already in
-            // world space. Only the plain and lit objects' m_AddFGroups
-            // (LS3DF 0x10038020, 0x10027880) are admitted: both draw with
-            // GetRenderMatrix (0x1002ad00, identity for 0x40) and light with
-            // the inline GetInvMatrix (identity for 0x40, e.g. 0x10038759).
-            // Billboard, morph and skinned world-space arms differ natively.
-            if state.visual_flags & 0x40 != 0
-                && !matches!(
-                    visual_type,
-                    crate::i3d_object::ObjectVisualType::Plain
-                        | crate::i3d_object::ObjectVisualType::LitUnconstructed
-                )
-            {
-                return Err(format!(
-                    "World-space {visual_type:?} presentation unavailable frame {frame:?}"
-                ));
-            }
-            // Ordinary presentation reads GetRenderMatrix here: identity for a
-            // world-space visual, without a frame-matrix read. Billboard
-            // bounds/LOD may return early; its render matrix is read only at
-            // ProductBillMatrix after a drawable LOD is prepared.
-            let ordinary_world = if billboard {
-                None
-            } else {
-                Some(
-                    arena
-                        .visual_render_matrix(frame)
-                        .map_err(|e| e.to_string())?,
-                )
-            };
-            let bound = arena.hr_bound_volume_w(frame).map_err(|e| e.to_string())?;
-            let center = [bound.center[0], bound.center[1], -bound.center[2]];
-            let (lod_index, fade) = if let Some(view) = view {
-                let own = arena
-                    .visual_world_bounds(frame)
-                    .map_err(|e| e.to_string())?;
-                let distance_squared = view.distance_squared(own.center)?;
-                let world_scale = arena.state(frame).map_err(|e| e.to_string())?.world_scale;
-                let resources = arena
-                    .loaded_visual_resources_mut()
-                    .ok_or("LOD CPU resource owner absent")?;
-                let selected = if billboard {
-                    resources.select_billboard_render_lod(
-                        object,
-                        distance_squared,
-                        view.rs_lod_quality,
-                        world_scale,
-                        state.flags,
-                        state.visual_flags,
-                    )
-                } else {
-                    resources.select_render_lod(
-                        object,
-                        distance_squared,
-                        view.rs_lod_quality,
-                        world_scale,
-                        state.flags,
-                        state.visual_flags,
-                    )
-                }
-                .map_err(|e| format!("Live visual LOD frame {frame:?}: {e:?}"))?;
-                match selected {
-                    crate::loaded_visual_resources::RenderLodSelection::Selected {
-                        index,
-                        fade,
-                    } => (index, fade),
-                    crate::loaded_visual_resources::RenderLodSelection::Culled { .. } => {
-                        lod_culled_meshes += 1;
-                        continue;
-                    }
-                    crate::loaded_visual_resources::RenderLodSelection::Missing { .. } => continue,
-                }
-            } else {
-                (0, 1.)
-            };
-            if state.kind == FrameKind::Singlemesh {
-                arena
-                    .prepare_owned_selected_singlemesh_lod(frame, lod_index)
-                    .map_err(|e| format!("Selected singlemesh pose frame {frame:?}: {e:?}"))?;
-            }
-            arena
-                .prepare_owned_selected_morph_lod(frame, lod_index)
-                .map_err(|e| format!("Selected morph geometry frame {frame:?}: {e:?}"))?;
-            arena
-                .loaded_visual_resources_mut()
-                .ok_or("Saved lighting resource owner unavailable")?
-                .prepare_saved_lit_storage(object, lod_index)
-                .map_err(|e| {
-                    format!(
-                        "Selected saved lighting preparation frame {frame:?} LOD{lod_index}: {e:?}"
-                    )
-                })?;
-            // Source UVs in this admitted static subset are already installed
-            // in the selected LOD. ProductBillMatrix uses the current Camera
-            // after LOD/storage preparation and before any lighting or vertex
-            // transform; the canonical world matrix remains owned by the frame.
-            let matrix = if billboard {
-                let camera = camera.ok_or("Billboard requires active Scene camera")?;
-                arena
-                    .billboard_render_matrix(frame, camera)
-                    .map_err(|e| format!("Billboard render matrix frame {frame:?}: {e:?}"))?
-            } else {
-                ordinary_world.ok_or("Ordinary visual world matrix absent")?
-            };
-            let (no_dynamic_lm, null_colors, billboard_colors) = if billboard {
-                // The selected source vertex records already own static UVs.
-                // Borrow only their local position/normal words, then release
-                // that borrow before PrepareLights reads live Scene light owners.
-                let (positions, normals) = {
-                    let resources = arena
-                        .loaded_visual_resources()
-                        .ok_or("Billboard selected resource owner unavailable")?;
-                    let view = resources
-                        .inspection_mesh_at_lod(object, lod_index, CAR_INSPECTION_MAX_DRAWS)
-                        .map_err(|e| format!("Billboard selected geometry: {e:?}"))?
-                        .ok_or("Billboard selected LOD has no geometry")?;
-                    let mut positions = Vec::new();
-                    let mut normals = Vec::new();
-                    for vertex in view.vertex_bytes.chunks_exact(view.vertex_stride) {
-                        positions.push([word(vertex, 0)?, word(vertex, 4)?, word(vertex, 8)?]);
-                        normals.push([word(vertex, 12)?, word(vertex, 16)?, word(vertex, 20)?]);
-                    }
-                    if positions.len() != view.vertex_count as usize {
-                        return Err("Billboard selected vertex extent unavailable".into());
-                    }
-                    (positions, normals)
-                };
-                let sector = containing_lighting_sector(arena, frame)?
-                    .ok_or("Billboard lighting sector unavailable")?;
-                let colors = crate::null_material_lighting::billboard_vertex_lighting(
-                    arena, frame, sector, matrix, &positions, &normals, fade,
-                )
-                .map_err(|e| format!("Billboard draw-matrix lighting: {e}"))?;
-                (true, None, Some(colors))
-            } else {
-                (
-                    no_dynamic_lm_lights(arena, frame)?,
-                    prepare_null_colors(arena, frame, object, lod_index, fade)?,
-                    None,
-                )
-            };
-            frames.push((
-                frame,
-                object,
-                matrix,
-                center,
-                lod_index,
-                fade,
-                no_dynamic_lm,
-                null_colors,
-                billboard_colors,
-            ));
         } else if state.kind == FrameKind::Projector {
             projector_frames.push(frame);
         } else if arena
@@ -581,44 +637,153 @@ fn snapshot_arena_tree_inner(
             mirror_frames.push(frame);
         }
     }
-    if frames.is_empty() && mirror_frames.is_empty() && projector_frames.is_empty() {
-        return Ok(CarInspectionScene {
-            scene: Scene { meshes: Vec::new() },
-            draw_frames: Vec::new(),
-            lighting: Vec::new(),
-            draw_normals: Vec::new(),
-            reflections: Vec::new(),
-            env_maps: Vec::new(),
-            planar_reflectors: Vec::new(),
-            no_fog_flags: Vec::new(),
-            detected_water_plane_y: None,
-            detected_mirror_plane: None,
-            projectors: Vec::new(),
-            visited_frames: seen.len(),
-            visible_meshes: 0,
-            omitted_material_effects: 0,
-            unsupported_alpha_masks: 0,
-            budgeted_bytes: 0,
-            lod_culled_meshes,
-        });
+    Ok(CollectedSnapshotFrames {
+        frames,
+        mirror_frames,
+        projector_frames,
+        visited_frames: seen.len(),
+        lod_culled_meshes,
+    })
+}
+
+fn prepare_visual_frame(
+    arena: &mut ModelArena,
+    frame: FrameKey,
+    state: crate::frame_transform::I3dFrameState,
+    view: Option<crate::inspection_lod::InspectionLodView>,
+    camera: Option<crate::frame_camera::CameraKey>,
+) -> Result<PreparedVisualOutcome, String> {
+    if view.is_some()
+        && (state.flags & 0x400 != 0 || state.visual_flags & (0x10 | 0x10000) != 0)
+    {
+        return Err("Camera LOD callback/texture-driven/proxy domain unavailable".into());
     }
-    let mut bytes = 0usize;
-    let mut meshes = Vec::new();
-    let mut draw_frames = Vec::new();
-    let mut lighting = Vec::new();
-    let mut draw_normals = Vec::new();
-    let mut reflections = Vec::new();
-    let mut env_maps = Vec::new();
-    let mut planar_reflectors = Vec::new();
-    let mut no_fog_flags = Vec::new();
-    let mut water_plane_ys = Vec::new();
-    let mut mirror_planes = Vec::new();
-    let mut projectors = Vec::new();
-    let mut atlas_textures = BTreeMap::<(usize, u64), Arc<Texture>>::new();
-    let mut textures = InspectionImages::default();
-    let mut omitted = 0usize;
-    let mut unsupported_alpha_masks = 0usize;
-    for (
+    let object = arena
+        .frame_object_resources(frame)
+        .map_err(|e| e.to_string())?
+        .ok_or("Car mesh has no owned CPU resources")?;
+    let visual_type = arena
+        .loaded_visual_resources()
+        .ok_or("Car CPU resource owner unavailable")?
+        .objects()
+        .object(object)
+        .map_err(|e| format!("Live visual class frame {frame:?}: {e:?}"))?
+        .visual_type();
+    let billboard = visual_type == crate::i3d_object::ObjectVisualType::Billboard;
+    // VISF_WORLD_SPACE (0x40, SetSpace(true)) vertices are already in
+    // world space. Only the plain and lit objects' m_AddFGroups
+    // (LS3DF 0x10038020, 0x10027880) are admitted: both draw with
+    // GetRenderMatrix (0x1002ad00, identity for 0x40) and light with
+    // the inline GetInvMatrix (identity for 0x40, e.g. 0x10038759).
+    // Billboard, morph and skinned world-space arms differ natively.
+    if state.visual_flags & 0x40 != 0
+        && !matches!(
+            visual_type,
+            crate::i3d_object::ObjectVisualType::Plain
+                | crate::i3d_object::ObjectVisualType::LitUnconstructed
+        )
+    {
+        return Err(format!(
+            "World-space {visual_type:?} presentation unavailable frame {frame:?}"
+        ));
+    }
+    // Ordinary presentation reads GetRenderMatrix here: identity for a
+    // world-space visual, without a frame-matrix read. Billboard
+    // bounds/LOD may return early; its render matrix is read only at
+    // ProductBillMatrix after a drawable LOD is prepared.
+    let ordinary_world = if billboard {
+        None
+    } else {
+        Some(
+            arena
+                .visual_render_matrix(frame)
+                .map_err(|e| e.to_string())?,
+        )
+    };
+    let bound = arena.hr_bound_volume_w(frame).map_err(|e| e.to_string())?;
+    let center = [bound.center[0], bound.center[1], -bound.center[2]];
+    let (lod_index, fade) = if let Some(view) = view {
+        let own = arena
+            .visual_world_bounds(frame)
+            .map_err(|e| e.to_string())?;
+        let distance_squared = view.distance_squared(own.center)?;
+        let world_scale = arena.state(frame).map_err(|e| e.to_string())?.world_scale;
+        let resources = arena
+            .loaded_visual_resources_mut()
+            .ok_or("LOD CPU resource owner absent")?;
+        let selected = if billboard {
+            resources.select_billboard_render_lod(
+                object,
+                distance_squared,
+                view.rs_lod_quality,
+                world_scale,
+                state.flags,
+                state.visual_flags,
+            )
+        } else {
+            resources.select_render_lod(
+                object,
+                distance_squared,
+                view.rs_lod_quality,
+                world_scale,
+                state.flags,
+                state.visual_flags,
+            )
+        }
+        .map_err(|e| format!("Live visual LOD frame {frame:?}: {e:?}"))?;
+        match selected {
+            crate::loaded_visual_resources::RenderLodSelection::Selected { index, fade } => {
+                (index, fade)
+            }
+            crate::loaded_visual_resources::RenderLodSelection::Culled { .. } => {
+                return Ok(PreparedVisualOutcome::Culled);
+            }
+            crate::loaded_visual_resources::RenderLodSelection::Missing { .. } => {
+                return Ok(PreparedVisualOutcome::Missing);
+            }
+        }
+    } else {
+        (0, 1.)
+    };
+    if state.kind == FrameKind::Singlemesh {
+        arena
+            .prepare_owned_selected_singlemesh_lod(frame, lod_index)
+            .map_err(|e| format!("Selected singlemesh pose frame {frame:?}: {e:?}"))?;
+    }
+    arena
+        .prepare_owned_selected_morph_lod(frame, lod_index)
+        .map_err(|e| format!("Selected morph geometry frame {frame:?}: {e:?}"))?;
+    arena
+        .loaded_visual_resources_mut()
+        .ok_or("Saved lighting resource owner unavailable")?
+        .prepare_saved_lit_storage(object, lod_index)
+        .map_err(|e| {
+            format!("Selected saved lighting preparation frame {frame:?} LOD{lod_index}: {e:?}")
+        })?;
+    // Source UVs in this admitted static subset are already installed
+    // in the selected LOD. ProductBillMatrix uses the current Camera
+    // after LOD/storage preparation and before any lighting or vertex
+    // transform; the canonical world matrix remains owned by the frame.
+    let world = if billboard {
+        let camera = camera.ok_or("Billboard requires active Scene camera")?;
+        arena
+            .billboard_render_matrix(frame, camera)
+            .map_err(|e| format!("Billboard render matrix frame {frame:?}: {e:?}"))?
+    } else {
+        ordinary_world.ok_or("Ordinary visual world matrix absent")?
+    };
+    let (no_dynamic_lm, null_colors, billboard_colors) = if billboard {
+        let colors =
+            compute_billboard_vertex_colors(arena, frame, object, lod_index, world, fade)?;
+        (true, None, Some(colors))
+    } else {
+        (
+            no_dynamic_lm_lights(arena, frame)?,
+            prepare_null_colors(arena, frame, object, lod_index, fade)?,
+            None,
+        )
+    };
+    Ok(PreparedVisualOutcome::Prepared(PreparedVisualFrame {
         frame,
         object,
         world,
@@ -628,643 +793,797 @@ fn snapshot_arena_tree_inner(
         no_dynamic_lm,
         null_colors,
         billboard_colors,
-    ) in &frames
-    {
-        // Render's per-group state uses the current live visual, even
-        // when the face-group material is null.
-        let visual_flags = arena.state(*frame).map_err(|e| e.to_string())?.visual_flags;
-        let visual_z_bias = visual_flags & 0x100 != 0;
-        let no_fog = visual_flags & crate::frame_mirror::VISF_NO_FOG != 0;
-        let frame_is_water = arena
-            .frame_name_or_empty(*frame)
-            .ok()
-            .is_some_and(is_water_name_bytes);
-        let (
-            material_accesses,
-            billboard,
-            lit,
-            vertex_count,
-            object_vertex_alpha,
-            mut managed_colors,
-            mut managed_uv2,
-            mut mesh_vertices,
-            mut mesh_normals,
-        ) = {
-            let permissive = arena.permissive_original_data();
-            let resources = arena
-                .loaded_visual_resources()
-                .ok_or("Car CPU resource owner unavailable")?;
-            let view = match resources.inspection_mesh_at_lod_for_group(
-                *object,
-                *lod_index,
-                CAR_INSPECTION_MAX_DRAWS - meshes.len(),
-                usize::MAX,
-            ) {
-                Ok(Some(view)) => view,
-                Ok(None) => continue,
-                Err(crate::loaded_visual_resources::LoadedVisualError::Backend(
-                    "inspection UV-only or unknown vertex layout",
-                )) if permissive => continue,
-                Err(e) => {
-                    return Err(format!(
-                        "Canonical CPU geometry frame {frame:?} LOD{lod_index}: {e:?}"
-                    ));
-                }
-            };
-            let material_accesses = view
-                .groups
-                .iter()
-                .map(|group| {
-                    let base = group
-                        .material_key
-                        .filter(|_| group.material.is_some_and(|m| m.flags & 0x40000 != 0));
-                    let env = group.material_key.filter(|_| {
-                        group.material.is_some_and(|m| {
-                            m.flags & 0x0400_0000 != 0
-                                && m.animation.as_ref().is_some_and(|anim| {
-                                    anim.env_textures.len() >= 2
-                                        && anim.env_textures.iter().any(Option::is_some)
-                                })
+    }))
+}
+
+fn compute_billboard_vertex_colors(
+    arena: &mut ModelArena,
+    frame: FrameKey,
+    object: crate::i3d_object::ObjectResourceKey,
+    lod_index: u32,
+    matrix: crate::native_transform::SMatrix,
+    fade: f32,
+) -> Result<Vec<[f32; 4]>, String> {
+    // The selected source vertex records already own static UVs.
+    // Borrow only their local position/normal words, then release
+    // that borrow before PrepareLights reads live Scene light owners.
+    let (positions, normals) = {
+        let resources = arena
+            .loaded_visual_resources()
+            .ok_or("Billboard selected resource owner unavailable")?;
+        let view = resources
+            .inspection_mesh_at_lod(object, lod_index, CAR_INSPECTION_MAX_DRAWS)
+            .map_err(|e| format!("Billboard selected geometry: {e:?}"))?
+            .ok_or("Billboard selected LOD has no geometry")?;
+        let mut positions = Vec::new();
+        let mut normals = Vec::new();
+        for vertex in view.vertex_bytes.chunks_exact(view.vertex_stride) {
+            positions.push([word(vertex, 0)?, word(vertex, 4)?, word(vertex, 8)?]);
+            normals.push([word(vertex, 12)?, word(vertex, 16)?, word(vertex, 20)?]);
+        }
+        if positions.len() != view.vertex_count as usize {
+            return Err("Billboard selected vertex extent unavailable".into());
+        }
+        (positions, normals)
+    };
+    let sector =
+        containing_lighting_sector(arena, frame)?.ok_or("Billboard lighting sector unavailable")?;
+    crate::null_material_lighting::billboard_vertex_lighting(
+        arena, frame, sector, matrix, &positions, &normals, fade,
+    )
+    .map_err(|e| format!("Billboard draw-matrix lighting: {e}"))
+}
+
+fn extract_frame_mesh_data(
+    arena: &ModelArena,
+    prepared: &PreparedVisualFrame,
+    remaining_draws: usize,
+) -> Result<Option<ExtractedFrameMesh>, String> {
+    let frame = prepared.frame;
+    let object = prepared.object;
+    let lod_index = prepared.lod_index;
+    let permissive = arena.permissive_original_data();
+    let resources = arena
+        .loaded_visual_resources()
+        .ok_or("Car CPU resource owner unavailable")?;
+    let view = match resources.inspection_mesh_at_lod_for_group(
+        object,
+        lod_index,
+        remaining_draws,
+        usize::MAX,
+    ) {
+        Ok(Some(view)) => view,
+        Ok(None) => return Ok(None),
+        Err(crate::loaded_visual_resources::LoadedVisualError::Backend(
+            "inspection UV-only or unknown vertex layout",
+        )) if permissive => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "Canonical CPU geometry frame {frame:?} LOD{lod_index}: {e:?}"
+            ));
+        }
+    };
+    let material_accesses = view
+        .groups
+        .iter()
+        .map(|group| {
+            let material_key = group
+                .material_key
+                .filter(|_| group.material.is_some_and(|m| m.flags & 0x40000 != 0));
+            let env_material_key = group.material_key.filter(|_| {
+                group.material.is_some_and(|m| {
+                    m.flags & 0x0400_0000 != 0
+                        && m.animation.as_ref().is_some_and(|anim| {
+                            anim.env_textures.len() >= 2
+                                && anim.env_textures.iter().any(Option::is_some)
                         })
-                    });
-                    (base, env)
                 })
-                .collect::<Vec<_>>();
-            if material_accesses.is_empty() {
-                continue;
-            }
-            let billboard = view.visual_type == crate::i3d_object::ObjectVisualType::Billboard;
-            let lit = view.visual_type == crate::i3d_object::ObjectVisualType::LitUnconstructed;
-            let vertex_count = view.vertex_count as usize;
-            let pose = if matches!(
-                view.visual_type,
-                crate::i3d_object::ObjectVisualType::Singlemesh
-                    | crate::i3d_object::ObjectVisualType::Singlemorph
-            ) {
-                let pose = arena
-                    .owned_singlemesh_selected_vertices(*frame, *lod_index)
-                    .map_err(|e| format!("Selected singlemesh pose frame {frame:?}: {e:?}"))?;
-                if pose.len() != vertex_count {
-                    return Err(format!(
-                        "Selected singlemesh pose/geometry extent frame {frame:?}"
-                    ));
-                }
-                Some(pose)
-            } else {
-                None
-            };
-            let morph_positions = if view.visual_type == crate::i3d_object::ObjectVisualType::Morph
-            {
-                let positions = resources
-                    .morph_render_positions(*object, *lod_index)
-                    .map_err(|e| {
-                        format!("Selected morph render positions frame {frame:?}: {e:?}")
-                    })?;
-                if positions.len() != vertex_count {
-                    return Err("Selected morph render position extent unavailable".into());
-                }
-                Some(positions)
-            } else {
-                None
-            };
-            let managed_colors = view
-                .color_byte_offset
-                .map(|offset| {
-                    view.vertex_bytes
-                        .chunks_exact(view.vertex_stride)
-                        .map(|v| {
-                            let raw = v
-                                .get(offset..offset + 4)
-                                .ok_or("Incomplete managed diffuse")?;
-                            let c = u32::from_le_bytes(raw.try_into().unwrap());
-                            Ok([
-                                ((c >> 16) & 255) as f32 / 255.,
-                                ((c >> 8) & 255) as f32 / 255.,
-                                (c & 255) as f32 / 255.,
-                                ((c >> 24) & 255) as f32 / 255.,
-                            ])
-                        })
-                        .collect::<Result<Vec<_>, String>>()
-                })
-                .transpose()?;
-            let managed_uv2 = view
-                .lightmap_uv_byte_offset
-                .map(|offset| {
-                    view.vertex_bytes
-                        .chunks_exact(view.vertex_stride)
-                        .map(|v| Ok([word(v, offset)?, word(v, offset + 4)?]))
-                        .collect::<Result<Vec<_>, String>>()
-                })
-                .transpose()?;
-            let object_vertex_alpha = if !billboard && !lit {
-                Some(crate::presentation_material::packed_object_vertex_alpha(
-                    view.groups.first().and_then(|group| group.material),
-                    *fade,
-                )?)
-            } else {
-                None
-            };
-            if !view.uv_offset.into_iter().all(f32::is_finite) {
-                return Err("Car material or UV offset is nonfinite".into());
-            }
-            let has_source_normals = pose.is_some()
-                || (!lit
-                    && view.color_byte_offset.is_none()
-                    && view.lightmap_uv_byte_offset.is_none()
-                    && view.vertex_stride >= 32
-                    && view.uv_byte_offset >= 24);
-            let normal_matrix = has_source_normals.then(|| compute_world_normal_matrix(world));
-            let mut vertices = Vec::new();
-            vertices
-                .try_reserve_exact(vertex_count)
-                .map_err(|_| "Car vertex allocation unavailable")?;
-            let mut normals = if has_source_normals {
-                let mut n = Vec::new();
-                n.try_reserve_exact(vertex_count)
-                    .map_err(|_| "Car vertex normal allocation unavailable")?;
-                Some(n)
-            } else {
-                None
-            };
-            for (index, vertex) in view
-                .vertex_bytes
-                .chunks_exact(view.vertex_stride)
-                .enumerate()
-            {
-                let point = if let Some(positions) = &morph_positions {
-                    positions
-                        .position(index)
-                        .map_err(|e| format!("Morph draw position: {e:?}"))?
-                } else if let Some(pose) = pose {
-                    let point = pose[index].position;
-                    if !point.into_iter().all(f32::is_finite) {
-                        return Err("Nonfinite live singlemesh pose".into());
-                    }
-                    point
-                } else {
-                    [word(vertex, 0)?, word(vertex, 4)?, word(vertex, 8)?]
-                };
-                let [x, y, z] = world
-                    .try_transform_point(point)
-                    .map_err(|_| "Car world transform outside verified arithmetic domain")?;
-                let uv = [
-                    word(vertex, view.uv_byte_offset)? + view.uv_offset[0],
-                    word(vertex, view.uv_byte_offset + 4)? + view.uv_offset[1],
-                ];
-                if !uv.into_iter().all(f32::is_finite) {
-                    return Err("Car UV transform overflow".into());
-                }
-                vertices.push(Vertex {
-                    position: [x, y, -z],
-                    uv,
-                });
-                if let (Some(normals_out), Some(nmat)) = (normals.as_mut(), normal_matrix.as_ref())
-                {
-                    let local_normal = if let Some(pose) = pose {
-                        pose[index].normal
-                    } else {
-                        match (
-                            read_normal_word(vertex, 12),
-                            read_normal_word(vertex, 16),
-                            read_normal_word(vertex, 20),
-                        ) {
-                            (Some(nx), Some(ny), Some(nz)) => [nx, ny, nz],
-                            _ => [0.0, 1.0, 0.0],
-                        }
-                    };
-                    normals_out.push(transform_normal_to_gpu(nmat, local_normal));
-                }
-            }
-            (
-                material_accesses,
-                billboard,
-                lit,
-                vertex_count,
-                object_vertex_alpha,
-                managed_colors,
-                managed_uv2,
-                Some(vertices),
-                normals,
-            )
-        };
-        let group_count = material_accesses.len();
-        for (group_number, (material_key, env_material_key)) in
-            material_accesses.into_iter().enumerate()
-        {
-            let is_last_group = group_number + 1 == group_count;
-            if let Some(key) = material_key {
-                arena.access_material_texture(key).map_err(|e| {
-                    format!("Live material GetTexture frame {frame:?} group {group_number}: {e:?}")
-                })?;
-            }
-            if let Some(key) = env_material_key {
-                let resources = arena
-                    .loaded_visual_resources
-                    .as_mut()
-                    .ok_or("Car CPU resource owner unavailable")?;
-                resources
-                    .access_material_env_texture(key, &mut arena.light_random)
-                    .map_err(|e| {
-                        format!(
-                            "Live material GetEnvTexture frame {frame:?} group {group_number}: {e:?}"
-                        )
-                    })?;
-            }
-            let resources = arena
-                .loaded_visual_resources()
-                .ok_or("Car CPU resource owner unavailable")?;
-            let view = resources
-                .inspection_mesh_at_lod_for_group(
-                    *object,
-                    *lod_index,
-                    CAR_INSPECTION_MAX_DRAWS,
-                    group_number,
-                )
-                .map_err(|e| format!("Live material geometry frame {frame:?}: {e:?}"))?
-                .ok_or("Live selected geometry disappeared")?;
-            let saved = resources
-                .saved_lit_lod(*object, *lod_index)
-                .map_err(|e| format!("Saved lighting view: {e:?}"))?;
-            let group = &view.groups[group_number];
-            if meshes.len() >= CAR_INSPECTION_MAX_DRAWS {
-                return Err("Car inspection exceeds its draw budget".into());
-            }
-            let index_count = group.index_bytes.len() / 2;
-            charge(
-                &mut bytes,
-                vertex_count
-                    .checked_mul(std::mem::size_of::<Vertex>())
-                    .and_then(|n| index_count.checked_mul(4).and_then(|i| n.checked_add(i)))
-                    .ok_or("Car geometry size overflow")?,
-            )?;
-            let material = group.material;
-            let flags = material.map_or(0, |m| m.flags);
-            let has_texture = flags & 0x40000 != 0 && group.texture.is_some();
-            let pixels = group
-                .texture_identity
-                .filter(|_| has_texture)
-                .map(|key| resources.inspection_texture_pixels(key))
-                .transpose()
-                .map_err(|e| format!("Live material geometry frame {frame:?}: {e:?}"))?;
-            let image = textures.select(
-                &previous_images,
-                pixels,
-                flags,
-                lit,
-                has_texture && group.inspection_rgba8_color_key,
-            )?;
-            let mut policy = if let Some(material) = material {
-                if saved.is_some() {
-                    constructed_lit_material(material, has_texture, *center)?
-                } else if lit {
-                    crate::presentation_material::unconstructed_lit_material(
-                        material,
-                        has_texture,
-                        *center,
-                        source_ccw_cull_front_face(SourceIndexOrder::Retained),
-                    )?
-                } else {
-                    crate::presentation_material::live_material_with_fade(
-                        material,
-                        has_texture,
-                        *center,
-                        source_ccw_cull_front_face(SourceIndexOrder::Retained),
-                        *fade,
-                    )?
-                }
-            } else {
-                let color = if saved.is_some() {
-                    [1.; 4]
-                } else if lit {
-                    [0., 1., 1., 1.]
-                } else if billboard {
-                    [
-                        1.,
-                        1.,
-                        1.,
-                        billboard_colors
-                            .as_ref()
-                            .and_then(|colors| colors.first())
-                            .ok_or("Billboard first vertex lighting unavailable")?[3],
-                    ]
-                } else {
-                    [
-                        1.,
-                        1.,
-                        1.,
-                        null_colors
-                            .as_ref()
-                            .and_then(|c| c.first())
-                            .ok_or("Null material lighting unavailable")?[3],
-                    ]
-                };
-                lhr_render::RenderMaterial::OriginalNull {
-                    color,
-                    sort_center: *center,
-                    visual_z_bias: false,
-                }
-            };
-            match &mut policy {
-                lhr_render::RenderMaterial::Original(material) => {
-                    material.visual_z_bias = visual_z_bias
-                }
-                lhr_render::RenderMaterial::OriginalNull {
-                    visual_z_bias: value,
-                    ..
-                } => *value = visual_z_bias,
-                lhr_render::RenderMaterial::Legacy => unreachable!(),
-            }
-            if let Some(alpha) = object_vertex_alpha {
-                match &mut policy {
-                    lhr_render::RenderMaterial::Original(material) => material.color[3] = alpha,
-                    lhr_render::RenderMaterial::OriginalNull { color, .. } => color[3] = alpha,
-                    lhr_render::RenderMaterial::Legacy => unreachable!(),
-                }
-            }
-            if billboard {
-                // VertexColors supplies native first-material RGB. The shader
-                // reads alpha from the material policy, not the sidecar, so
-                // carry the helper's packed TempAlpha byte into that policy.
-                // Preserve the float-based queue, but apply Billboard's own
-                // per-face-group alpha blend rule. PrepareLights uses the
-                // first group's material for vertex colors, whereas this
-                // decision reads the material of the current draw group.
-                if let lhr_render::RenderMaterial::Original(render) = &mut policy {
-                    render.color[..3].fill(1.);
-                    render.color[3] = billboard_colors
-                        .as_ref()
-                        .and_then(|colors| colors.first())
-                        .ok_or("Billboard first vertex lighting unavailable")?[3];
-                    if let Some(source) = material {
-                        if source.flags & 0x80000000 == 0
-                            && matches!(
-                                render.alpha,
-                                lhr_render::AlphaMode::Blend | lhr_render::AlphaMode::Additive
-                            )
-                        {
-                            let emissive = source.emissive.iter().any(|v| v.to_bits() != 0);
-                            let diffuse = source.diffuse.iter().all(|v| v.to_bits() != 0);
-                            render.alpha = if emissive && diffuse {
-                                lhr_render::AlphaMode::Additive
-                            } else {
-                                lhr_render::AlphaMode::Blend
-                            };
-                        }
-                    }
-                }
-            }
-            if image.omitted_mask() {
-                unsupported_alpha_masks += 1;
-            }
-            if !lit
-                && (image.omitted_mask()
-                    || (material.is_some_and(|m| m.env_texture.is_some())
-                        && group.env_texture_identity.is_none())
-                    || (!billboard && material.is_some_and(|m| m.emissive != [0.; 3]))
-                    || (flags & (0x80000 | 0x01000000) != 0
-                        && group.env_texture_identity.is_none()))
-            {
-                omitted += 1;
-            }
-            if material.is_some_and(|m| !m.diffuse.into_iter().all(f32::is_finite)) {
-                return Err("Car material or UV offset is nonfinite".into());
-            }
-            let texture = image.admit(&mut bytes)?;
-            let vertices = if is_last_group {
-                mesh_vertices
-                    .take()
-                    .ok_or("Car vertex storage already consumed")?
-            } else {
-                mesh_vertices
-                    .as_ref()
-                    .ok_or("Car vertex storage unavailable")?
-                    .clone()
-            };
-            let normals = if is_last_group {
-                mesh_normals.take()
-            } else {
-                mesh_normals.clone()
-            };
-            let mut indices = Vec::new();
-            indices
-                .try_reserve_exact(index_count)
-                .map_err(|_| "Car index allocation unavailable")?;
-            for index in group.index_bytes.as_chunks::<2>().0 {
-                let index = u16::from_le_bytes(*index) as u32;
-                if index >= view.vertex_count {
-                    return Err("Car index exceeds live vertex storage".into());
-                }
-                indices.push(index);
-            }
-            let saved_lighting = if billboard {
-                let colors = billboard_colors
-                    .as_ref()
-                    .ok_or("Billboard draw-matrix colors unavailable")?;
-                if colors.len() != vertices.len() {
-                    return Err("Billboard vertex lighting extent unavailable".into());
-                }
-                charge(
-                    &mut bytes,
-                    vertices
-                        .len()
-                        .checked_mul(24)
-                        .ok_or("Billboard vertex lighting extent overflow")?,
-                )?;
-                Some(lhr_render::MeshLighting {
-                    uv2: vec![[0.; 2]; vertices.len()],
-                    colors: colors.clone(),
-                    atlas: None,
-                    mode: lhr_render::LightingMode::VertexColors { modulate_2x: true },
-                })
-            } else {
-                match saved {
-                    None if material.is_none() && !lit => {
-                        let colors = null_colors
-                            .as_ref()
-                            .ok_or("Null material vertex colors unavailable")?;
-                        if colors.len() != vertices.len() {
-                            return Err("Null material vertex color extent unavailable".into());
-                        }
-                        charge(
-                            &mut bytes,
-                            vertices
-                                .len()
-                                .checked_mul(24)
-                                .ok_or("Null vertex lighting extent overflow")?,
-                        )?;
-                        Some(lhr_render::MeshLighting {
-                            uv2: vec![[0.; 2]; vertices.len()],
-                            colors: colors.clone(),
-                            atlas: None,
-                            mode: lhr_render::LightingMode::VertexColors { modulate_2x: true },
-                        })
-                    }
-                    None => None,
-                    Some(crate::i3d_object::saved_lightmaps::SavedLitLod::Lightmap(lod)) => {
-                        if !arena.permissive_original_data()
-                            && (!no_dynamic_lm || material.is_some_and(|m| m.emissive != [0.; 3]))
-                        {
-                            return Err(
-                                "Saved lightmap dynamic light/emissive evaluation is unavailable"
-                                    .into(),
-                            );
-                        }
-                        let faces = lod
-                            .face_rectangles
-                            .get(group_number)
-                            .ok_or("Saved lightmap face-group ownership unavailable")?
-                            .len();
-                        if group.index_bytes.len()
-                            != faces
-                                .checked_mul(6)
-                                .ok_or("Saved lightmap index extent overflow")?
-                            || lod.vertices.len() != vertices.len()
-                        {
-                            return Err("Saved lightmap managed extent unavailable".into());
-                        }
-                        charge(
-                            &mut bytes,
-                            vertices
-                                .len()
-                                .checked_mul(24)
-                                .ok_or("Saved lighting extent overflow")?,
-                        )?;
-                        let atlas = lod
-                            .atlas
-                            .read()
-                            .map_err(|_| "Saved lightmap atlas lock poisoned")?;
-                        let key = (Arc::as_ptr(&lod.atlas) as usize, atlas.revision);
-                        let texture = if let Some(texture) = atlas_textures.get(&key) {
-                            texture.clone()
-                        } else {
-                            charge(&mut bytes, atlas.rgba.len())?;
-                            let texture = arena
-                                .presentation_lighting
-                                .borrow_mut()
-                                .atlas_image(&lod.atlas, &atlas)?;
-                            atlas_textures.insert(key, texture.clone());
-                            texture
-                        };
-                        Some(lhr_render::MeshLighting {
-                            uv2: if is_last_group {
-                                managed_uv2.take().ok_or("Managed atlas UV unavailable")?
-                            } else {
-                                managed_uv2
-                                    .as_ref()
-                                    .ok_or("Managed atlas UV unavailable")?
-                                    .clone()
-                            },
-                            colors: if is_last_group {
-                                managed_colors
-                                    .take()
-                                    .ok_or("Managed lightmap diffuse unavailable")?
-                            } else {
-                                managed_colors
-                                    .as_ref()
-                                    .ok_or("Managed lightmap diffuse unavailable")?
-                                    .clone()
-                            },
-                            atlas: Some(texture),
-                            mode: lhr_render::LightingMode::LightMap {
-                                base_texture: has_texture,
-                                modulate_2x: true,
-                            },
-                        })
-                    }
-                    Some(crate::i3d_object::saved_lightmaps::SavedLitLod::VertexColors {
-                        colors,
-                        ..
-                    }) => {
-                        if colors.len() != vertices.len() {
-                            return Err("Saved vertex color extent unavailable".into());
-                        }
-                        charge(
-                            &mut bytes,
-                            vertices
-                                .len()
-                                .checked_mul(24)
-                                .ok_or("Saved vertex color sidecar extent overflow")?,
-                        )?;
-                        Some(lhr_render::MeshLighting {
-                            uv2: vec![[0.; 2]; vertices.len()],
-                            colors: if is_last_group {
-                                managed_colors
-                                    .take()
-                                    .ok_or("Managed saved vertex diffuse unavailable")?
-                            } else {
-                                managed_colors
-                                    .as_ref()
-                                    .ok_or("Managed saved vertex diffuse unavailable")?
-                                    .clone()
-                            },
-                            atlas: None,
-                            mode: lhr_render::LightingMode::VertexColors { modulate_2x: true },
-                        })
-                    }
-                }
-            };
-            let is_water_surface = frame_is_water
-                || resources
-                    .source_materials(*object)
-                    .ok()
-                    .and_then(|mats| {
-                        mats.get(group_number)
-                            .or_else(|| (mats.len() == 1).then(|| &mats[0]))
-                    })
-                    .is_some_and(|m| is_water_name_bytes(m.texture.as_bytes()));
-            let env_pixels = group
-                .env_texture_identity
-                .filter(|_| !is_water_surface)
-                .map(|key| resources.inspection_texture_pixels(key))
-                .transpose()
-                .map_err(|e| format!("Live material env geometry frame {frame:?}: {e:?}"))?;
-            let env_map = match (material, env_pixels) {
-                (Some(m), Some(ep)) => {
-                    let env_tex = textures
-                        .select(&previous_images, Some(ep), 0, false, false)?
-                        .admit(&mut bytes)?;
-                    Some(build_mesh_env_map(m, env_tex))
-                }
-                _ => None,
-            };
-            let reflection = if is_water_surface {
-                collect_horizontal_water_ys(&vertices, &indices, &mut water_plane_ys);
-                (0.72, [0.78, 0.88, 0.94])
-            } else if let Some(ref env) = env_map {
-                (env.alpha, [1.0, 1.0, 1.0])
-            } else {
-                match material {
-                    Some(m)
-                        if m.env_texture.is_some() || (m.flags & (0x80000 | 0x01000000)) != 0 =>
-                    {
-                        let strength = if m.env_alpha.is_finite() {
-                            m.env_alpha.clamp(0.18, 0.72)
-                        } else {
-                            0.35
-                        };
-                        (strength, [1.0, 1.0, 1.0])
-                    }
-                    _ => (0.0, [1.0, 1.0, 1.0]),
-                }
-            };
-            lighting.push(saved_lighting);
-            draw_normals.push(normals);
-            reflections.push(reflection);
-            env_maps.push(env_map);
-            planar_reflectors.push(is_water_surface);
-            no_fog_flags.push(no_fog);
-            draw_frames.push(*frame);
-            meshes.push(Mesh {
-                material: policy,
-                vertices,
-                indices,
-                texture: Some(texture),
             });
+            GroupMaterialAccess {
+                material_key,
+                env_material_key,
+            }
+        })
+        .collect::<Vec<_>>();
+    if material_accesses.is_empty() {
+        return Ok(None);
+    }
+    let billboard = view.visual_type == crate::i3d_object::ObjectVisualType::Billboard;
+    let lit = view.visual_type == crate::i3d_object::ObjectVisualType::LitUnconstructed;
+    let vertex_count = view.vertex_count as usize;
+    let pose = if matches!(
+        view.visual_type,
+        crate::i3d_object::ObjectVisualType::Singlemesh
+            | crate::i3d_object::ObjectVisualType::Singlemorph
+    ) {
+        let pose = arena
+            .owned_singlemesh_selected_vertices(frame, lod_index)
+            .map_err(|e| format!("Selected singlemesh pose frame {frame:?}: {e:?}"))?;
+        if pose.len() != vertex_count {
+            return Err(format!(
+                "Selected singlemesh pose/geometry extent frame {frame:?}"
+            ));
+        }
+        Some(pose)
+    } else {
+        None
+    };
+    let morph_positions = if view.visual_type == crate::i3d_object::ObjectVisualType::Morph {
+        let positions = resources
+            .morph_render_positions(object, lod_index)
+            .map_err(|e| format!("Selected morph render positions frame {frame:?}: {e:?}"))?;
+        if positions.len() != vertex_count {
+            return Err("Selected morph render position extent unavailable".into());
+        }
+        Some(positions)
+    } else {
+        None
+    };
+    let managed_colors = view
+        .color_byte_offset
+        .map(|offset| {
+            view.vertex_bytes
+                .chunks_exact(view.vertex_stride)
+                .map(|v| {
+                    let raw = v
+                        .get(offset..offset + 4)
+                        .ok_or("Incomplete managed diffuse")?;
+                    let c = u32::from_le_bytes(raw.try_into().unwrap());
+                    Ok([
+                        ((c >> 16) & 255) as f32 / 255.,
+                        ((c >> 8) & 255) as f32 / 255.,
+                        (c & 255) as f32 / 255.,
+                        ((c >> 24) & 255) as f32 / 255.,
+                    ])
+                })
+                .collect::<Result<Vec<_>, String>>()
+        })
+        .transpose()?;
+    let managed_uv2 = view
+        .lightmap_uv_byte_offset
+        .map(|offset| {
+            view.vertex_bytes
+                .chunks_exact(view.vertex_stride)
+                .map(|v| Ok([word(v, offset)?, word(v, offset + 4)?]))
+                .collect::<Result<Vec<_>, String>>()
+        })
+        .transpose()?;
+    let object_vertex_alpha = if !billboard && !lit {
+        Some(crate::presentation_material::packed_object_vertex_alpha(
+            view.groups.first().and_then(|group| group.material),
+            prepared.fade,
+        )?)
+    } else {
+        None
+    };
+    if !view.uv_offset.into_iter().all(f32::is_finite) {
+        return Err("Car material or UV offset is nonfinite".into());
+    }
+    let has_source_normals = pose.is_some()
+        || (!lit
+            && view.color_byte_offset.is_none()
+            && view.lightmap_uv_byte_offset.is_none()
+            && view.vertex_stride >= 32
+            && view.uv_byte_offset >= 24);
+    let normal_matrix = has_source_normals.then(|| compute_world_normal_matrix(&prepared.world));
+    let mut vertices = Vec::new();
+    vertices
+        .try_reserve_exact(vertex_count)
+        .map_err(|_| "Car vertex allocation unavailable")?;
+    let mut normals = if has_source_normals {
+        let mut n = Vec::new();
+        n.try_reserve_exact(vertex_count)
+            .map_err(|_| "Car vertex normal allocation unavailable")?;
+        Some(n)
+    } else {
+        None
+    };
+    for (index, vertex) in view
+        .vertex_bytes
+        .chunks_exact(view.vertex_stride)
+        .enumerate()
+    {
+        let point = if let Some(positions) = &morph_positions {
+            positions
+                .position(index)
+                .map_err(|e| format!("Morph draw position: {e:?}"))?
+        } else if let Some(pose) = pose {
+            let point = pose[index].position;
+            if !point.into_iter().all(f32::is_finite) {
+                return Err("Nonfinite live singlemesh pose".into());
+            }
+            point
+        } else {
+            [word(vertex, 0)?, word(vertex, 4)?, word(vertex, 8)?]
+        };
+        let [x, y, z] = prepared
+            .world
+            .try_transform_point(point)
+            .map_err(|_| "Car world transform outside verified arithmetic domain")?;
+        let uv = [
+            word(vertex, view.uv_byte_offset)? + view.uv_offset[0],
+            word(vertex, view.uv_byte_offset + 4)? + view.uv_offset[1],
+        ];
+        if !uv.into_iter().all(f32::is_finite) {
+            return Err("Car UV transform overflow".into());
+        }
+        vertices.push(Vertex {
+            position: [x, y, -z],
+            uv,
+        });
+        if let (Some(normals_out), Some(nmat)) = (normals.as_mut(), normal_matrix.as_ref()) {
+            let local_normal = if let Some(pose) = pose {
+                pose[index].normal
+            } else {
+                match (
+                    read_normal_word(vertex, 12),
+                    read_normal_word(vertex, 16),
+                    read_normal_word(vertex, 20),
+                ) {
+                    (Some(nx), Some(ny), Some(nz)) => [nx, ny, nz],
+                    _ => [0.0, 1.0, 0.0],
+                }
+            };
+            normals_out.push(transform_normal_to_gpu(nmat, local_normal));
         }
     }
+    Ok(Some(ExtractedFrameMesh {
+        material_accesses,
+        billboard,
+        lit,
+        vertex_count,
+        object_vertex_alpha,
+        managed_colors,
+        managed_uv2,
+        mesh_vertices: Some(vertices),
+        mesh_normals: normals,
+    }))
+}
+
+fn materialize_visual_frame(
+    arena: &mut ModelArena,
+    prepared: &PreparedVisualFrame,
+    acc: &mut SnapshotAccumulator<'_>,
+) -> Result<(), String> {
+    // Render's per-group state uses the current live visual, even
+    // when the face-group material is null.
+    let visual_flags = arena
+        .state(prepared.frame)
+        .map_err(|e| e.to_string())?
+        .visual_flags;
+    let visual_z_bias = visual_flags & 0x100 != 0;
+    let no_fog = visual_flags & crate::frame_mirror::VISF_NO_FOG != 0;
+    let frame_is_water = arena
+        .frame_name_or_empty(prepared.frame)
+        .ok()
+        .is_some_and(is_water_name_bytes);
+    let Some(mut extracted) =
+        extract_frame_mesh_data(arena, prepared, CAR_INSPECTION_MAX_DRAWS - acc.meshes.len())?
+    else {
+        return Ok(());
+    };
+    let material_accesses = std::mem::take(&mut extracted.material_accesses);
+    let group_count = material_accesses.len();
+    for (group_number, access) in material_accesses.into_iter().enumerate() {
+        let group_ctx = GroupMaterializeContext {
+            group_number,
+            is_last_group: group_number + 1 == group_count,
+            visual_z_bias,
+            no_fog,
+            frame_is_water,
+            material_key: access.material_key,
+            env_material_key: access.env_material_key,
+        };
+        materialize_visual_group(arena, prepared, &mut extracted, group_ctx, acc)?;
+    }
+    Ok(())
+}
+
+fn materialize_visual_group(
+    arena: &mut ModelArena,
+    prepared: &PreparedVisualFrame,
+    extracted: &mut ExtractedFrameMesh,
+    group_ctx: GroupMaterializeContext,
+    acc: &mut SnapshotAccumulator<'_>,
+) -> Result<(), String> {
+    let frame = prepared.frame;
+    let group_number = group_ctx.group_number;
+    if let Some(key) = group_ctx.material_key {
+        arena.access_material_texture(key).map_err(|e| {
+            format!("Live material GetTexture frame {frame:?} group {group_number}: {e:?}")
+        })?;
+    }
+    if let Some(key) = group_ctx.env_material_key {
+        let resources = arena
+            .loaded_visual_resources
+            .as_mut()
+            .ok_or("Car CPU resource owner unavailable")?;
+        resources
+            .access_material_env_texture(key, &mut arena.light_random)
+            .map_err(|e| {
+                format!(
+                    "Live material GetEnvTexture frame {frame:?} group {group_number}: {e:?}"
+                )
+            })?;
+    }
+    let resources = arena
+        .loaded_visual_resources()
+        .ok_or("Car CPU resource owner unavailable")?;
+    let view = resources
+        .inspection_mesh_at_lod_for_group(
+            prepared.object,
+            prepared.lod_index,
+            CAR_INSPECTION_MAX_DRAWS,
+            group_number,
+        )
+        .map_err(|e| format!("Live material geometry frame {frame:?}: {e:?}"))?
+        .ok_or("Live selected geometry disappeared")?;
+    let saved = resources
+        .saved_lit_lod(prepared.object, prepared.lod_index)
+        .map_err(|e| format!("Saved lighting view: {e:?}"))?;
+    let group = &view.groups[group_number];
+    if acc.meshes.len() >= CAR_INSPECTION_MAX_DRAWS {
+        return Err("Car inspection exceeds its draw budget".into());
+    }
+    let index_count = group.index_bytes.len() / 2;
+    charge(
+        &mut acc.bytes,
+        extracted
+            .vertex_count
+            .checked_mul(std::mem::size_of::<Vertex>())
+            .and_then(|n| index_count.checked_mul(4).and_then(|i| n.checked_add(i)))
+            .ok_or("Car geometry size overflow")?,
+    )?;
+    let material = group.material;
+    let flags = material.map_or(0, |m| m.flags);
+    let has_texture = flags & 0x40000 != 0 && group.texture.is_some();
+    let pixels = group
+        .texture_identity
+        .filter(|_| has_texture)
+        .map(|key| resources.inspection_texture_pixels(key))
+        .transpose()
+        .map_err(|e| format!("Live material geometry frame {frame:?}: {e:?}"))?;
+    let image = acc.textures.select(
+        acc.previous_images,
+        pixels,
+        flags,
+        extracted.lit,
+        has_texture && group.inspection_rgba8_color_key,
+    )?;
+    let policy = resolve_group_material_policy(
+        material,
+        has_texture,
+        saved.is_some(),
+        extracted,
+        prepared,
+        group_ctx.visual_z_bias,
+    )?;
+    if image.omitted_mask() {
+        acc.unsupported_alpha_masks += 1;
+    }
+    if !extracted.lit
+        && (image.omitted_mask()
+            || (material.is_some_and(|m| m.env_texture.is_some())
+                && group.env_texture_identity.is_none())
+            || (!extracted.billboard && material.is_some_and(|m| m.emissive != [0.; 3]))
+            || (flags & (0x80000 | 0x01000000) != 0 && group.env_texture_identity.is_none()))
+    {
+        acc.omitted_material_effects += 1;
+    }
+    if material.is_some_and(|m| !m.diffuse.into_iter().all(f32::is_finite)) {
+        return Err("Car material or UV offset is nonfinite".into());
+    }
+    let texture = image.admit(&mut acc.bytes)?;
+    let vertices = if group_ctx.is_last_group {
+        extracted
+            .mesh_vertices
+            .take()
+            .ok_or("Car vertex storage already consumed")?
+    } else {
+        extracted
+            .mesh_vertices
+            .as_ref()
+            .ok_or("Car vertex storage unavailable")?
+            .clone()
+    };
+    let normals = if group_ctx.is_last_group {
+        extracted.mesh_normals.take()
+    } else {
+        extracted.mesh_normals.clone()
+    };
+    let mut indices = Vec::new();
+    indices
+        .try_reserve_exact(index_count)
+        .map_err(|_| "Car index allocation unavailable")?;
+    for index in group.index_bytes.as_chunks::<2>().0 {
+        let index = u16::from_le_bytes(*index) as u32;
+        if index >= view.vertex_count {
+            return Err("Car index exceeds live vertex storage".into());
+        }
+        indices.push(index);
+    }
+    let saved_lighting = resolve_group_lighting(
+        arena,
+        prepared,
+        extracted,
+        GroupLightingInput {
+            group_number,
+            is_last_group: group_ctx.is_last_group,
+            has_texture,
+            vertex_len: vertices.len(),
+            index_bytes_len: group.index_bytes.len(),
+            material,
+            saved,
+        },
+        acc,
+    )?;
+    let group_reflection = resolve_group_env_and_reflection(
+        resources,
+        prepared,
+        group,
+        &group_ctx,
+        &vertices,
+        &indices,
+        acc,
+    )?;
+    acc.lighting.push(saved_lighting);
+    acc.draw_normals.push(normals);
+    acc.reflections.push(group_reflection.reflection);
+    acc.env_maps.push(group_reflection.env_map);
+    acc.planar_reflectors
+        .push(group_reflection.is_water_surface);
+    acc.no_fog_flags.push(group_ctx.no_fog);
+    acc.draw_frames.push(frame);
+    acc.meshes.push(Mesh {
+        material: policy,
+        vertices,
+        indices,
+        texture: Some(texture),
+    });
+    Ok(())
+}
+
+fn resolve_group_material_policy(
+    material: Option<&crate::visual_resources::I3dMaterial>,
+    has_texture: bool,
+    saved_present: bool,
+    extracted: &ExtractedFrameMesh,
+    prepared: &PreparedVisualFrame,
+    visual_z_bias: bool,
+) -> Result<lhr_render::RenderMaterial, String> {
+    let mut policy = if let Some(material) = material {
+        if saved_present {
+            constructed_lit_material(material, has_texture, prepared.center)?
+        } else if extracted.lit {
+            crate::presentation_material::unconstructed_lit_material(
+                material,
+                has_texture,
+                prepared.center,
+                source_ccw_cull_front_face(SourceIndexOrder::Retained),
+            )?
+        } else {
+            crate::presentation_material::live_material_with_fade(
+                material,
+                has_texture,
+                prepared.center,
+                source_ccw_cull_front_face(SourceIndexOrder::Retained),
+                prepared.fade,
+            )?
+        }
+    } else {
+        let color = if saved_present {
+            [1.; 4]
+        } else if extracted.lit {
+            [0., 1., 1., 1.]
+        } else if extracted.billboard {
+            [
+                1.,
+                1.,
+                1.,
+                prepared
+                    .billboard_colors
+                    .as_ref()
+                    .and_then(|colors| colors.first())
+                    .ok_or("Billboard first vertex lighting unavailable")?[3],
+            ]
+        } else {
+            [
+                1.,
+                1.,
+                1.,
+                prepared
+                    .null_colors
+                    .as_ref()
+                    .and_then(|c| c.first())
+                    .ok_or("Null material lighting unavailable")?[3],
+            ]
+        };
+        lhr_render::RenderMaterial::OriginalNull {
+            color,
+            sort_center: prepared.center,
+            visual_z_bias: false,
+        }
+    };
+    match &mut policy {
+        lhr_render::RenderMaterial::Original(material) => material.visual_z_bias = visual_z_bias,
+        lhr_render::RenderMaterial::OriginalNull {
+            visual_z_bias: value,
+            ..
+        } => *value = visual_z_bias,
+        lhr_render::RenderMaterial::Legacy => unreachable!(),
+    }
+    if let Some(alpha) = extracted.object_vertex_alpha {
+        match &mut policy {
+            lhr_render::RenderMaterial::Original(material) => material.color[3] = alpha,
+            lhr_render::RenderMaterial::OriginalNull { color, .. } => color[3] = alpha,
+            lhr_render::RenderMaterial::Legacy => unreachable!(),
+        }
+    }
+    if extracted.billboard {
+        // VertexColors supplies native first-material RGB. The shader
+        // reads alpha from the material policy, not the sidecar, so
+        // carry the helper's packed TempAlpha byte into that policy.
+        // Preserve the float-based queue, but apply Billboard's own
+        // per-face-group alpha blend rule. PrepareLights uses the
+        // first group's material for vertex colors, whereas this
+        // decision reads the material of the current draw group.
+        if let lhr_render::RenderMaterial::Original(render) = &mut policy {
+            render.color[..3].fill(1.);
+            render.color[3] = prepared
+                .billboard_colors
+                .as_ref()
+                .and_then(|colors| colors.first())
+                .ok_or("Billboard first vertex lighting unavailable")?[3];
+            if let Some(source) = material {
+                if source.flags & 0x80000000 == 0
+                    && matches!(
+                        render.alpha,
+                        lhr_render::AlphaMode::Blend | lhr_render::AlphaMode::Additive
+                    )
+                {
+                    let emissive = source.emissive.iter().any(|v| v.to_bits() != 0);
+                    let diffuse = source.diffuse.iter().all(|v| v.to_bits() != 0);
+                    render.alpha = if emissive && diffuse {
+                        lhr_render::AlphaMode::Additive
+                    } else {
+                        lhr_render::AlphaMode::Blend
+                    };
+                }
+            }
+        }
+    }
+    Ok(policy)
+}
+
+fn resolve_group_lighting(
+    arena: &ModelArena,
+    prepared: &PreparedVisualFrame,
+    extracted: &mut ExtractedFrameMesh,
+    input: GroupLightingInput<'_>,
+    acc: &mut SnapshotAccumulator<'_>,
+) -> Result<Option<lhr_render::MeshLighting>, String> {
+    if extracted.billboard {
+        let colors = prepared
+            .billboard_colors
+            .as_ref()
+            .ok_or("Billboard draw-matrix colors unavailable")?;
+        if colors.len() != input.vertex_len {
+            return Err("Billboard vertex lighting extent unavailable".into());
+        }
+        charge(
+            &mut acc.bytes,
+            input
+                .vertex_len
+                .checked_mul(24)
+                .ok_or("Billboard vertex lighting extent overflow")?,
+        )?;
+        return Ok(Some(lhr_render::MeshLighting {
+            uv2: vec![[0.; 2]; input.vertex_len],
+            colors: colors.clone(),
+            atlas: None,
+            mode: lhr_render::LightingMode::VertexColors { modulate_2x: true },
+        }));
+    }
+    match input.saved {
+        None if input.material.is_none() && !extracted.lit => {
+            let colors = prepared
+                .null_colors
+                .as_ref()
+                .ok_or("Null material vertex colors unavailable")?;
+            if colors.len() != input.vertex_len {
+                return Err("Null material vertex color extent unavailable".into());
+            }
+            charge(
+                &mut acc.bytes,
+                input
+                    .vertex_len
+                    .checked_mul(24)
+                    .ok_or("Null vertex lighting extent overflow")?,
+            )?;
+            Ok(Some(lhr_render::MeshLighting {
+                uv2: vec![[0.; 2]; input.vertex_len],
+                colors: colors.clone(),
+                atlas: None,
+                mode: lhr_render::LightingMode::VertexColors { modulate_2x: true },
+            }))
+        }
+        None => Ok(None),
+        Some(crate::i3d_object::saved_lightmaps::SavedLitLod::Lightmap(lod)) => {
+            if !arena.permissive_original_data()
+                && (!prepared.no_dynamic_lm
+                    || input.material.is_some_and(|m| m.emissive != [0.; 3]))
+            {
+                return Err(
+                    "Saved lightmap dynamic light/emissive evaluation is unavailable".into(),
+                );
+            }
+            let faces = lod
+                .face_rectangles
+                .get(input.group_number)
+                .ok_or("Saved lightmap face-group ownership unavailable")?
+                .len();
+            if input.index_bytes_len
+                != faces
+                    .checked_mul(6)
+                    .ok_or("Saved lightmap index extent overflow")?
+                || lod.vertices.len() != input.vertex_len
+            {
+                return Err("Saved lightmap managed extent unavailable".into());
+            }
+            charge(
+                &mut acc.bytes,
+                input
+                    .vertex_len
+                    .checked_mul(24)
+                    .ok_or("Saved lighting extent overflow")?,
+            )?;
+            let atlas = lod
+                .atlas
+                .read()
+                .map_err(|_| "Saved lightmap atlas lock poisoned")?;
+            let key = (Arc::as_ptr(&lod.atlas) as usize, atlas.revision);
+            let texture = if let Some(texture) = acc.atlas_textures.get(&key) {
+                texture.clone()
+            } else {
+                charge(&mut acc.bytes, atlas.rgba.len())?;
+                let texture = arena
+                    .presentation_lighting
+                    .borrow_mut()
+                    .atlas_image(&lod.atlas, &atlas)?;
+                acc.atlas_textures.insert(key, texture.clone());
+                texture
+            };
+            Ok(Some(lhr_render::MeshLighting {
+                uv2: if input.is_last_group {
+                    extracted
+                        .managed_uv2
+                        .take()
+                        .ok_or("Managed atlas UV unavailable")?
+                } else {
+                    extracted
+                        .managed_uv2
+                        .as_ref()
+                        .ok_or("Managed atlas UV unavailable")?
+                        .clone()
+                },
+                colors: if input.is_last_group {
+                    extracted
+                        .managed_colors
+                        .take()
+                        .ok_or("Managed lightmap diffuse unavailable")?
+                } else {
+                    extracted
+                        .managed_colors
+                        .as_ref()
+                        .ok_or("Managed lightmap diffuse unavailable")?
+                        .clone()
+                },
+                atlas: Some(texture),
+                mode: lhr_render::LightingMode::LightMap {
+                    base_texture: input.has_texture,
+                    modulate_2x: true,
+                },
+            }))
+        }
+        Some(crate::i3d_object::saved_lightmaps::SavedLitLod::VertexColors { colors, .. }) => {
+            if colors.len() != input.vertex_len {
+                return Err("Saved vertex color extent unavailable".into());
+            }
+            charge(
+                &mut acc.bytes,
+                input
+                    .vertex_len
+                    .checked_mul(24)
+                    .ok_or("Saved vertex color sidecar extent overflow")?,
+            )?;
+            Ok(Some(lhr_render::MeshLighting {
+                uv2: vec![[0.; 2]; input.vertex_len],
+                colors: if input.is_last_group {
+                    extracted
+                        .managed_colors
+                        .take()
+                        .ok_or("Managed saved vertex diffuse unavailable")?
+                } else {
+                    extracted
+                        .managed_colors
+                        .as_ref()
+                        .ok_or("Managed saved vertex diffuse unavailable")?
+                        .clone()
+                },
+                atlas: None,
+                mode: lhr_render::LightingMode::VertexColors { modulate_2x: true },
+            }))
+        }
+    }
+}
+
+fn resolve_group_env_and_reflection(
+    resources: &crate::loaded_visual_resources::LoadedVisualResources,
+    prepared: &PreparedVisualFrame,
+    group: &crate::loaded_visual_resources::CpuInspectionGroup<'_>,
+    group_ctx: &GroupMaterializeContext,
+    vertices: &[Vertex],
+    indices: &[u32],
+    acc: &mut SnapshotAccumulator<'_>,
+) -> Result<GroupReflection, String> {
+    let is_water_surface = group_ctx.frame_is_water
+        || resources
+            .source_materials(prepared.object)
+            .ok()
+            .and_then(|mats| {
+                mats.get(group_ctx.group_number)
+                    .or_else(|| (mats.len() == 1).then(|| &mats[0]))
+            })
+            .is_some_and(|m| is_water_name_bytes(m.texture.as_bytes()));
+    let env_pixels = group
+        .env_texture_identity
+        .filter(|_| !is_water_surface)
+        .map(|key| resources.inspection_texture_pixels(key))
+        .transpose()
+        .map_err(|e| format!("Live material env geometry frame {:?}: {e:?}", prepared.frame))?;
+    let env_map = match (group.material, env_pixels) {
+        (Some(m), Some(ep)) => {
+            let env_tex = acc
+                .textures
+                .select(acc.previous_images, Some(ep), 0, false, false)?
+                .admit(&mut acc.bytes)?;
+            Some(build_mesh_env_map(m, env_tex))
+        }
+        _ => None,
+    };
+    let reflection = if is_water_surface {
+        collect_horizontal_water_ys(vertices, indices, &mut acc.water_plane_ys);
+        (0.72, [0.78, 0.88, 0.94])
+    } else if let Some(ref env) = env_map {
+        (env.alpha, [1.0, 1.0, 1.0])
+    } else {
+        match group.material {
+            Some(m) if m.env_texture.is_some() || (m.flags & (0x80000 | 0x01000000)) != 0 => {
+                let strength = if m.env_alpha.is_finite() {
+                    m.env_alpha.clamp(0.18, 0.72)
+                } else {
+                    0.35
+                };
+                (strength, [1.0, 1.0, 1.0])
+            }
+            _ => (0.0, [1.0, 1.0, 1.0]),
+        }
+    };
+    Ok(GroupReflection {
+        is_water_surface,
+        env_map,
+        reflection,
+    })
+}
+
+fn materialize_mirror_frames(
+    arena: &mut ModelArena,
+    mirror_frames: &[FrameKey],
+    acc: &mut SnapshotAccumulator<'_>,
+) -> Result<usize, String> {
     let mut materialized_mirrors = 0usize;
-    for frame in mirror_frames {
-        if meshes.len() >= CAR_INSPECTION_MAX_DRAWS {
+    for &frame in mirror_frames {
+        if acc.meshes.len() >= CAR_INSPECTION_MAX_DRAWS {
             break;
         }
         let Some(mirror) = arena
@@ -1329,7 +1648,7 @@ fn snapshot_arena_tree_inner(
             continue;
         }
         let mirror_normal = compute_mirror_plane_normal_gpu(&positions_gpu, &mirror.faces);
-        mirror_planes.push(build_detected_mirror_plane(
+        acc.mirror_planes.push(build_detected_mirror_plane(
             mirror_normal,
             center,
             mirror.range,
@@ -1349,7 +1668,7 @@ fn snapshot_arena_tree_inner(
             .checked_mul(std::mem::size_of::<Vertex>())
             .and_then(|n| indices.len().checked_mul(4).and_then(|i| n.checked_add(i)))
             .ok_or("Mirror geometry size overflow")?;
-        charge(&mut bytes, geom_bytes)?;
+        charge(&mut acc.bytes, geom_bytes)?;
         let sanitized_rgb = sanitize_mirror_rgb(mirror.color);
         let base_rgb = [
             sanitized_rgb[0].min(1.0) * 0.28,
@@ -1357,9 +1676,10 @@ fn snapshot_arena_tree_inner(
             sanitized_rgb[2].min(1.0) * 0.34,
             1.0,
         ];
-        let texture = textures
-            .select(&previous_images, None, 0, false, false)?
-            .admit(&mut bytes)?;
+        let texture = acc
+            .textures
+            .select(acc.previous_images, None, 0, false, false)?
+            .admit(&mut acc.bytes)?;
         let policy = lhr_render::RenderMaterial::Original(lhr_render::OriginalMaterial {
             color: base_rgb,
             alpha: lhr_render::AlphaMode::Opaque,
@@ -1371,14 +1691,14 @@ fn snapshot_arena_tree_inner(
             visual_z_bias: false,
             sort_center: center,
         });
-        lighting.push(None);
-        draw_normals.push(Some(vec![mirror_normal; vertices.len()]));
-        reflections.push((0.88, sanitized_rgb));
-        env_maps.push(None);
-        planar_reflectors.push(true);
-        no_fog_flags.push(no_fog);
-        draw_frames.push(frame);
-        meshes.push(Mesh {
+        acc.lighting.push(None);
+        acc.draw_normals.push(Some(vec![mirror_normal; vertices.len()]));
+        acc.reflections.push((0.88, sanitized_rgb));
+        acc.env_maps.push(None);
+        acc.planar_reflectors.push(true);
+        acc.no_fog_flags.push(no_fog);
+        acc.draw_frames.push(frame);
+        acc.meshes.push(Mesh {
             material: policy,
             vertices,
             indices,
@@ -1386,33 +1706,7 @@ fn snapshot_arena_tree_inner(
         });
         materialized_mirrors += 1;
     }
-    for frame in projector_frames {
-        if let Some(extracted) =
-            extract_scene_projector(arena, frame, &previous_images, &mut textures, &mut bytes)?
-        {
-            projectors.push(extracted);
-        }
-    }
-    arena.presentation_lighting.get_mut().color_images = textures;
-    Ok(CarInspectionScene {
-        scene: Scene { meshes },
-        draw_frames,
-        lighting,
-        draw_normals,
-        reflections,
-        env_maps,
-        planar_reflectors,
-        no_fog_flags,
-        detected_water_plane_y: median_water_plane_y(&mut water_plane_ys),
-        detected_mirror_plane: select_best_mirror_plane(&mirror_planes, view),
-        projectors,
-        visited_frames: seen.len(),
-        visible_meshes: frames.len() + materialized_mirrors,
-        omitted_material_effects: omitted,
-        unsupported_alpha_masks,
-        budgeted_bytes: bytes,
-        lod_culled_meshes,
-    })
+    Ok(materialized_mirrors)
 }
 
 fn build_mesh_env_map(
