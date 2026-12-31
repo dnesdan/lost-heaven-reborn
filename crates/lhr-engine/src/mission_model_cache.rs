@@ -147,7 +147,11 @@ impl MissionCaches {
             });
         }
         // The unpublished object word remains distinct from native NULL.
-        let key = self.caches[slot].items.last().unwrap().name;
+        let key = self.caches[slot]
+            .items
+            .last()
+            .ok_or(MissionCacheError::Interrupted)?
+            .name;
         let begin = self.header_word(slot, 8);
         let count = self.caches[slot].items.len() as u32;
         put(&mut self.caches[slot].header, 12, begin + count * 8);
@@ -171,7 +175,11 @@ impl MissionCaches {
                 return Err(MissionCacheError::Strings(error));
             }
         }
-        let tail = self.caches[slot].items.last().unwrap().name;
+        let tail = self.caches[slot]
+            .items
+            .last()
+            .ok_or(MissionCacheError::Interrupted)?
+            .name;
         if let Err(error) = self.strings.destruct_string(tail, backend) {
             self.caches[slot].interrupted = true;
             return Err(MissionCacheError::Strings(error));
@@ -245,7 +253,9 @@ impl MissionCaches {
             .iter()
             .rposition(|item| item.model() == Some(target))
         {
-            self.model_open.as_mut().unwrap().phase = ModelCachePhase::RemoveDestination;
+            if let Some(progress) = self.model_open.as_mut() {
+                progress.phase = ModelCachePhase::RemoveDestination;
+            }
             // Original removes this slot WITHOUT releasing its model reference.
             self.erase_model_item(index, backend)?;
         }
@@ -299,7 +309,10 @@ impl MissionCaches {
                 let source = self.caches[slot].items[index]
                     .model()
                     .ok_or(MissionCacheError::Interrupted)?;
-                let progress = self.model_open.as_mut().unwrap();
+                let progress = self
+                    .model_open
+                    .as_mut()
+                    .ok_or(MissionCacheError::Interrupted)?;
                 progress.phase = ModelCachePhase::DuplicateHit;
                 progress.cached_source = Some(source);
                 return Ok(None);
@@ -308,7 +321,10 @@ impl MissionCaches {
         self.next_model_directory()
     }
     fn next_model_directory<E>(&mut self) -> Result<Option<Vec<u8>>, ModelCacheOpenError<E>> {
-        let progress = self.model_open.as_mut().expect("model Open entered");
+        let progress = self
+            .model_open
+            .as_mut()
+            .ok_or(MissionCacheError::Interrupted)?;
         progress.phase = ModelCachePhase::Directory;
         let dirs = &self.caches[MissionCacheKind::Model.slot()].dirs;
         let Some(&key) = dirs.get(progress.directory) else {
@@ -565,12 +581,23 @@ impl MissionCaches {
         backend: &mut B,
     ) -> Result<i32, ModelCacheOpenError<B::Error>> {
         let mut path = self.begin_model_open(arena, target, name, backend)?;
-        if self.model_open.as_ref().unwrap().phase == ModelCachePhase::DuplicateHit {
-            let source = self.model_open.as_ref().unwrap().cached_source.unwrap();
+        if self
+            .model_open
+            .as_ref()
+            .is_some_and(|progress| progress.phase == ModelCachePhase::DuplicateHit)
+        {
+            let source = self
+                .model_open
+                .as_ref()
+                .and_then(|progress| progress.cached_source)
+                .ok_or(MissionCacheError::Interrupted)?;
             arena
                 .duplicate_pristine_cache_model(target, source)
                 .map_err(ModelCacheOpenError::Model)?;
-            let progress = self.model_open.as_mut().unwrap();
+            let progress = self
+                .model_open
+                .as_mut()
+                .ok_or(MissionCacheError::Interrupted)?;
             progress.model_open_result = Some(0);
             progress.phase = ModelCachePhase::Complete;
             return Ok(0);
@@ -614,18 +641,31 @@ impl MissionCaches {
                 .destruct_string(temporary, backend)
                 .map_err(MissionCacheError::Strings)?;
             self.caches[1].pending_names.retain(|&key| key != temporary);
-            self.model_open.as_mut().unwrap().model_open_result = Some(result);
+            self.model_open
+                .as_mut()
+                .ok_or(MissionCacheError::Interrupted)?
+                .model_open_result = Some(result);
             if result < 0 {
                 if [0x80000002u32 as i32, 0x8000000au32 as i32].contains(&result) {
                     return Ok(result);
                 }
-                self.model_open.as_mut().unwrap().directory += 1;
+                self.model_open
+                    .as_mut()
+                    .ok_or(MissionCacheError::Interrupted)?
+                    .directory += 1;
                 path = self.next_model_directory()?;
                 continue;
             }
-            self.model_open.as_mut().unwrap().phase = ModelCachePhase::InsertEntry;
-            let limit =
-                u32::from_le_bytes(self.caches[1].header[0x24..0x28].try_into().unwrap()) as usize;
+            self.model_open
+                .as_mut()
+                .ok_or(MissionCacheError::Interrupted)?
+                .phase = ModelCachePhase::InsertEntry;
+            let limit_bytes: [u8; 4] = self.caches[1]
+                .header
+                .get(0x24..0x28)
+                .and_then(|slice| slice.try_into().ok())
+                .ok_or(MissionCacheError::Interrupted)?;
+            let limit = u32::from_le_bytes(limit_bytes) as usize;
             if self.caches[1].items.len() >= limit {
                 let mut evict = None;
                 for (i, item) in self.caches[1].items.iter().enumerate() {
@@ -641,7 +681,9 @@ impl MissionCaches {
                     }
                 }
                 if let Some(index) = evict {
-                    let model = self.caches[1].items[index].model().unwrap();
+                    let model = self.caches[1].items[index]
+                        .model()
+                        .ok_or(MissionCacheError::Interrupted)?;
                     if let Err(error) = arena.release(model.root()) {
                         self.caches[1].interrupted = true;
                         return Err(ModelCacheOpenError::Model(error));
@@ -655,19 +697,28 @@ impl MissionCaches {
                 .assign(key, Some(name), backend)
                 .map_err(MissionCacheError::Strings)?;
             let cached = arena.create_model().map_err(ModelCacheOpenError::Model)?;
-            self.model_open.as_mut().unwrap().cached_source = Some(cached);
+            self.model_open
+                .as_mut()
+                .ok_or(MissionCacheError::Interrupted)?
+                .cached_source = Some(cached);
             arena
                 .duplicate_pristine_cache_model(cached, target)
                 .map_err(ModelCacheOpenError::Model)?;
-            self.caches[1].items.last_mut().unwrap().resource = Some(CacheResource::Model(cached));
-            self.model_open.as_mut().unwrap().phase = ModelCachePhase::Complete;
+            self.caches[1]
+                .items
+                .last_mut()
+                .ok_or(MissionCacheError::Interrupted)?
+                .resource = Some(CacheResource::Model(cached));
+            self.model_open
+                .as_mut()
+                .ok_or(MissionCacheError::Interrupted)?
+                .phase = ModelCachePhase::Complete;
             return Ok(0);
         }
         Ok(self
             .model_open
             .as_ref()
-            .unwrap()
-            .model_open_result
+            .and_then(|progress| progress.model_open_result)
             .unwrap_or(0x80000001u32 as i32))
     }
 }

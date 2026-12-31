@@ -1412,17 +1412,108 @@ impl MissionLoadSession {
         }
         let pending = std::mem::take(&mut state.pending_m62);
 
-        // 1. `AIRPLANE_START` / `START2`: activate airplane actor, sync real
-        //    `AirplaneActorState` (`CT_ACTORDATA`) and snapshot initial frame.
-        for plane in pending.airplane_starts {
+        // 1. Airplanes (`AIRPLANE_START` / `START2` / `AIRPLANESHOWDAMAGE`) & wagons.
+        self.apply_pending_airplane_and_wagon_effects(
+            &mut state.m62,
+            pending.airplane_starts,
+            pending.airplane_show_damages,
+            pending.wagon_events,
+        );
+
+        // 2-3. Railway boarding / disembarking (`ENEMY_USE_RAILWAY` / `ENEMY_EXIT_RAILWAY`).
+        for (entity, radius_sq) in pending.railway_boards {
+            self.apply_entity_use_railway(&mut state.m62, entity, radius_sq);
+        }
+        for entity in pending.railway_exits {
+            self.apply_entity_exit_railway(&mut state.m62, entity);
+        }
+
+        // 4-6. Crate / box orders (`ENEMY_BOX_GOTO` / `TAKE` / `PUT`).
+        for (entity, group_id, stop_dist) in pending.box_gotos {
+            self.apply_entity_box_goto(&mut state.m62, entity, group_id, stop_dist);
+        }
+        for (entity, group_id) in pending.box_takes {
+            self.apply_entity_box_take(&mut state.m62, entity, group_id);
+        }
+        for (entity, group_id, already_counted_car) in pending.box_puts {
+            self.apply_entity_box_put(&mut state.m62, entity, group_id, already_counted_car);
+        }
+
+        // 7-11. Vehicle doors, special colliders, attached models, truck cargo, and bridges.
+        for (car, seat, pct) in pending.car_door_opens {
+            self.apply_car_door_open(&mut state.m62, car, seat, pct);
+        }
+        for (car, enable) in pending.car_spec_colls {
+            self.apply_car_spec_coll(car, enable);
+        }
+        for model_frame in pending.models_to_car {
+            self.apply_set_model_to_car(&mut state.m62, model_frame);
+        }
+        for (human, truck, enter) in pending.truck_mounts {
+            self.apply_human_enter_to_truck(&mut state.m62, human, truck, enter);
+        }
+        for (bridge_actor, shut_down) in pending.bridge_shutdowns {
+            let _ = self.bridge_shut_down_in_session(bridge_actor, shut_down);
+        }
+
+        // 12. `ACTOR_DELETE`: hide frame, disable colliders, and deactivate duplicate actors.
+        for actor in pending.actor_deletes {
+            self.apply_actor_delete(&mut state.m62, actor);
+        }
+
+        // 13. `M7_ZASTAVZKURVENEPOLISE`: retire any deployed roadblocks as well.
+        if pending.stop_motorized_police {
+            self.release_police_roadblocks();
+            self.gameplay_tick.police.reset();
+        }
+
+        // 14. Deferred `RemoteRegisterWrite` entries.
+        self.apply_pending_remote_register_writes(pending.remote_register_writes);
+
+        // 15. `HUMAN_LOOKTOFRAME` (`83`).
+        for (actor, target_spec) in pending.human_look_frames {
+            self.apply_human_look_to_frame(state, actor, target_spec);
+        }
+
+        // 16. `CAR_SETPROJECTOR` (`199`).
+        self.apply_pending_car_projectors(&mut state.m62, pending.car_projectors);
+
+        // 17. `HUMAN_THROWGRENADE` (`345`).
+        for (actor, clamped_angle_deg, speed) in pending.human_throws {
+            self.apply_human_throw_grenade(actor, clamped_angle_deg, speed);
+        }
+
+        // 18-19. `NPC_SHUTUP` (`379`) & `HUMAN_SHUTUP` (`383`).
+        if let Some(valid_scream) = pending.npc_valid_scream {
+            self.traffic_flags_mut().set_valid_scream(valid_scream);
+        }
+        self.apply_pending_human_shut_ups(pending.human_shut_ups);
+
+        // 20-23. Entity look jobs, group deletions, corner fight weights, and physics impulses.
+        self.apply_pending_entity_look_jobs(state, pending.entity_look_jobs);
+        self.apply_pending_entity_group_deletions(state, pending.group_deletions);
+        self.apply_pending_entity_ignore_corners(pending.ignore_corners);
+        self.apply_pending_ph_obj_impulses(pending.ph_obj_impulses);
+    }
+
+    fn apply_pending_airplane_and_wagon_effects(
+        &mut self,
+        m62: &mut M62SetpieceState,
+        airplane_starts: Vec<ActorReferenceId>,
+        airplane_show_damages: Vec<(ActorReferenceId, bool)>,
+        wagon_events: Vec<(ActorReferenceId, Option<ActorReferenceId>, i32)>,
+    ) {
+        // `AIRPLANE_START` / `START2`: activate airplane actor, sync real
+        // `AirplaneActorState` (`CT_ACTORDATA`) and snapshot initial frame.
+        for plane in airplane_starts {
             if let Some(frame) = self.resolve_live_actor_frame(plane) {
-                save_m62_frame_once(&mut self.arena, &mut state.m62.saved_frames, frame);
+                save_m62_frame_once(&mut self.arena, &mut m62.saved_frames, frame);
                 let _ = self.arena.set_frame_on(frame, 1);
             }
             if let Some(loader) = self.loader.as_mut() {
                 let world = &mut loader.content.actors.world;
                 if let Ok(derived) = world.airplane_mut(plane) {
-                    if let Some(entry) = state.m62.airplanes.get_mut(&plane.identity()) {
+                    if let Some(entry) = m62.airplanes.get_mut(&plane.identity()) {
                         if derived.acceleration.is_finite() && derived.acceleration > 0.0 {
                             entry.acceleration = derived.acceleration;
                         }
@@ -1458,7 +1549,7 @@ impl MissionLoadSession {
             }
         }
 
-        for (plane, show) in pending.airplane_show_damages {
+        for (plane, show) in airplane_show_damages {
             if let Some(loader) = self.loader.as_mut() {
                 if let Ok(derived) = loader.content.actors.world.airplane_mut(plane) {
                     derived.show_damage = show;
@@ -1466,7 +1557,7 @@ impl MissionLoadSession {
             }
         }
 
-        for (wagon, event_target, event_id) in pending.wagon_events {
+        for (wagon, event_target, event_id) in wagon_events {
             if let Some(loader) = self.loader.as_mut() {
                 if let Ok(derived) = loader.content.actors.world.wagon_mut(wagon) {
                     derived.event_program = event_target;
@@ -1474,319 +1565,293 @@ impl MissionLoadSession {
                 }
             }
         }
+    }
 
-        // 2. `ENEMY_USE_RAILWAY`: board entity NPC onto nearest active `C_railway` tram within `radius_sq`.
-        for (entity, radius_sq) in pending.railway_boards {
-            self.apply_entity_use_railway(&mut state.m62, entity, radius_sq);
-        }
+    fn apply_entity_box_goto(
+        &mut self,
+        m62: &mut M62SetpieceState,
+        entity: ActorReferenceId,
+        group_id: i32,
+        stop_dist: f32,
+    ) {
+        let target_frame = self.find_nearest_box_frame_for_group(entity, group_id);
+        m62.box_orders.insert(
+            entity.identity(),
+            EntityBoxGotoOrder {
+                entity,
+                group_id,
+                target_frame,
+                stop_dist,
+            },
+        );
+    }
 
-        // 3. `ENEMY_EXIT_RAILWAY`: disembark entity NPC from its `C_railway` tram.
-        for entity in pending.railway_exits {
-            self.apply_entity_exit_railway(&mut state.m62, entity);
-        }
-
-        // 4. `ENEMY_BOX_GOTO`: resolve nearest placed crate frame matching `group_id`.
-        for (entity, group_id, stop_dist) in pending.box_gotos {
-            let target_frame = self.find_nearest_box_frame_for_group(entity, group_id);
-            state.m62.box_orders.insert(
-                entity.identity(),
-                EntityBoxGotoOrder {
-                    entity,
-                    group_id,
-                    target_frame,
-                    stop_dist,
-                },
-            );
-        }
-
-        // 5. `ENEMY_BOX_TAKE`: bind crate pickup onto entity human (`carried_box` + `box_index`).
-        for (entity, group_id) in pending.box_takes {
-            self.apply_entity_box_take(&mut state.m62, entity, group_id);
-        }
-
-        // 6. `ENEMY_BOX_PUT`: release carried crate onto nearest truck/car & increment `car_box_counts`.
-        for (entity, group_id, already_counted_car) in pending.box_puts {
-            self.apply_entity_box_put(&mut state.m62, entity, group_id, already_counted_car);
-        }
-
-        // 7. `CAR_SETDOOROPEN`: validate `0 <= seat < car.num_seats()`, call `open_door`
-        //    with script flag `true` (`C_program.cpp:5351`), and rotate only a matched door frame.
-        for (car, seat, pct) in pending.car_door_opens {
-            let valid_seat = if let Some(loader) = self.loader.as_mut() {
-                if let Ok(car_state) = loader.content.actors.world.car_mut(car) {
-                    if seat < 0 || (seat as usize) >= car_state.num_seats() {
-                        false
-                    } else {
-                        let _ = car_state.open_door(seat, pct, true);
-                        true
-                    }
-                } else {
+    fn apply_car_door_open(
+        &mut self,
+        m62: &mut M62SetpieceState,
+        car: ActorReferenceId,
+        seat: i32,
+        pct: f32,
+    ) {
+        // Validate `0 <= seat < car.num_seats()`, call `open_door` with script flag
+        // `true` (`C_program.cpp:5351`), and rotate only a matched door frame.
+        let valid_seat = if let Some(loader) = self.loader.as_mut() {
+            if let Ok(car_state) = loader.content.actors.world.car_mut(car) {
+                if seat < 0 || (seat as usize) >= car_state.num_seats() {
                     false
+                } else {
+                    let _ = car_state.open_door(seat, pct, true);
+                    true
                 }
             } else {
                 false
-            };
-            if !valid_seat {
-                continue;
             }
-            state.m62.car_door_open.insert((car.identity(), seat), pct);
-            if let Some(car_root) = self.resolve_live_actor_frame(car) {
-                if let Some(door_frame) =
-                    find_vehicle_door_frame_for_seat(&self.arena, car_root, seat)
+        } else {
+            false
+        };
+        if !valid_seat {
+            return;
+        }
+        m62.car_door_open.insert((car.identity(), seat), pct);
+        if let Some(car_root) = self.resolve_live_actor_frame(car) {
+            if let Some(door_frame) =
+                find_vehicle_door_frame_for_seat(&self.arena, car_root, seat)
+            {
+                save_m62_frame_once(&mut self.arena, &mut m62.saved_frames, door_frame);
+                let orig_rot = m62
+                    .saved_frames
+                    .iter()
+                    .find(|s| s.frame == door_frame)
+                    .map(|s| s.orig_rot)
+                    .unwrap_or(SQuat {
+                        wxyz: [1.0, 0.0, 0.0, 0.0],
+                    });
+                let axis = if seat % 2 != 0 {
+                    [0.0, -1.0, 0.0]
+                } else {
+                    [0.0, 1.0, 0.0]
+                };
+                let angle_rad = pct * 1.15_f32;
+                if let Ok(turn) = SQuat::try_make_axis_angle_reduced(axis, angle_rad) {
+                    let _ = self
+                        .arena
+                        .graph
+                        .assign_rotation(door_frame, orig_rot.compose(turn));
+                    let _ = self.arena.update_frame(door_frame);
+                }
+            }
+        }
+    }
+
+    fn apply_car_spec_coll(&mut self, car: ActorReferenceId, enable: bool) {
+        if let Some(loader) = self.loader.as_mut() {
+            if let Ok(car_state) = loader.content.actors.world.car_mut(car) {
+                car_state.set_special_dynamic_colls(enable);
+            }
+        }
+    }
+
+    fn apply_actor_delete(&mut self, m62: &mut M62SetpieceState, actor: ActorReferenceId) {
+        // Refuse player/un-duplicated handles, hide frame, disable matching
+        // dynamic/static colliders (saving state for zero-leak teardown), and
+        // deactivate actor.
+        let is_player = self.game_inline.get_player() == Some(actor)
+            || self.loader.as_ref().is_some_and(|loader| {
+                loader.content.actors.world.actor_type_word(actor) == Ok(ACTOR_PLAYER)
+            });
+        let is_distinct_duplicate = m62
+            .duplicated_actors
+            .iter()
+            .any(|&(src, dst, _)| dst == actor && src != dst);
+        if is_player || !is_distinct_duplicate {
+            m62.deleted_actors.remove(&actor.identity());
+            return;
+        }
+        let frame_subtree = if let Some(frame) = self.resolve_live_actor_frame(actor) {
+            save_m62_frame_once(&mut self.arena, &mut m62.saved_frames, frame);
+            let _ = self.arena.set_frame_on(frame, 0);
+            collect_m62_frame_subtree(&self.arena, frame)
+        } else {
+            BTreeSet::new()
+        };
+        if !frame_subtree.is_empty() {
+            if let Some(level) = self.collision.level_mut() {
+                for (idx, volume) in level.volumes.iter_mut().enumerate() {
+                    if volume.frame.is_some_and(|f| frame_subtree.contains(&f.0)) {
+                        if !m62
+                            .saved_deleted_coll_volumes
+                            .iter()
+                            .any(|&(i, _)| i == idx)
+                        {
+                            m62.saved_deleted_coll_volumes
+                                .push((idx, volume.properties));
+                        }
+                        volume.properties |= COLLHF_DISABLED;
+                    }
+                }
+            }
+        }
+        self.disable_deleted_actor_colliders(m62, actor, &frame_subtree);
+        m62.airplanes.remove(&actor.identity());
+        m62.wagons.remove(&actor.identity());
+        m62.railway_riders.remove(&actor.identity());
+        m62.truck_riders.remove(&actor.identity());
+        m62.box_orders.remove(&actor.identity());
+    }
+
+    fn disable_deleted_actor_colliders(
+        &mut self,
+        m62: &mut M62SetpieceState,
+        actor: ActorReferenceId,
+        frame_subtree: &BTreeSet<u32>,
+    ) {
+        let Some(loader) = self.loader.as_mut() else {
+            return;
+        };
+        let world = &mut loader.content.actors.world;
+        let player_ref = self.game_inline.get_player();
+        let mut collider_targets = vec![actor];
+        if !frame_subtree.is_empty() {
+            for candidate in world.owned_actor_references() {
+                if candidate == actor || Some(candidate) == player_ref {
+                    continue;
+                }
+                if world
+                    .state(candidate)
+                    .ok()
+                    .and_then(|s| s.frame_id())
+                    .is_some_and(|f| frame_subtree.contains(&f.identity()))
                 {
-                    save_m62_frame_once(&mut self.arena, &mut state.m62.saved_frames, door_frame);
-                    let orig_rot = state
-                        .m62
-                        .saved_frames
+                    collider_targets.push(candidate);
+                }
+            }
+            for (&box_key, placed) in &mut world.placed_boxes {
+                if placed
+                    .coll
+                    .frame
+                    .is_some_and(|f| frame_subtree.contains(&f.identity()))
+                {
+                    let orig_on = placed.on;
+                    let orig_flags = placed.coll.flags;
+                    let was_in_cell = placed.coll.in_cell();
+                    if !m62
+                        .saved_deleted_placed_boxes
                         .iter()
-                        .find(|s| s.frame == door_frame)
-                        .map(|s| s.orig_rot)
-                        .unwrap_or(SQuat {
-                            wxyz: [1.0, 0.0, 0.0, 0.0],
-                        });
-                    let axis = if seat % 2 != 0 {
-                        [0.0, -1.0, 0.0]
-                    } else {
-                        [0.0, 1.0, 0.0]
-                    };
-                    let angle_rad = pct * 1.15_f32;
-                    if let Ok(turn) = SQuat::try_make_axis_angle_reduced(axis, angle_rad) {
-                        let _ = self
-                            .arena
-                            .graph
-                            .assign_rotation(door_frame, orig_rot.compose(turn));
-                        let _ = self.arena.update_frame(door_frame);
+                        .any(|&(k, ..)| k == box_key)
+                    {
+                        m62.saved_deleted_placed_boxes.push((
+                            box_key,
+                            orig_on,
+                            orig_flags,
+                            was_in_cell,
+                        ));
+                    }
+                    placed.on = false;
+                    placed.coll.flags |= COLLHF_DISABLED;
+                    if was_in_cell {
+                        let _ = self.collision.dyn_erase(&mut placed.coll);
                     }
                 }
             }
         }
-
-        // 8. `CAR_SETSPECCOLL`: toggle `special_dynamic_colls` on live `CarActorState`.
-        for (car, enable) in pending.car_spec_colls {
-            if let Some(loader) = self.loader.as_mut() {
-                if let Ok(car_state) = loader.content.actors.world.car_mut(car) {
-                    car_state.set_special_dynamic_colls(enable);
-                }
-            }
-        }
-
-        // 9. `SETMODELTOCAR`: track/bind model frame onto target car.
-        for model_frame in pending.models_to_car {
-            self.apply_set_model_to_car(&mut state.m62, model_frame);
-        }
-
-        // 10. `HUMAN_ENTERTOTRUCK`: mount/dismount human into truck cargo bed.
-        for (human, truck, enter) in pending.truck_mounts {
-            self.apply_human_enter_to_truck(&mut state.m62, human, truck, enter);
-        }
-
-        // 11. `BRIDGE_SHUTDOWN`: shut down / freeze `C_bridge` actor cleanly.
-        for (bridge_actor, shut_down) in pending.bridge_shutdowns {
-            let _ = self.bridge_shut_down_in_session(bridge_actor, shut_down);
-        }
-
-        // 12. `ACTOR_DELETE`: refuse player/un-duplicated handles, hide frame, disable
-        //     matching dynamic/static colliders (saving state for zero-leak teardown),
-        //     and deactivate actor.
-        for actor in pending.actor_deletes {
-            let is_player = self.game_inline.get_player() == Some(actor)
-                || self.loader.as_ref().is_some_and(|loader| {
-                    loader.content.actors.world.actor_type_word(actor) == Ok(ACTOR_PLAYER)
-                });
-            let is_distinct_duplicate = state
-                .m62
-                .duplicated_actors
-                .iter()
-                .any(|&(src, dst, _)| dst == actor && src != dst);
-            if is_player || !is_distinct_duplicate {
-                state.m62.deleted_actors.remove(&actor.identity());
+        for target_actor in collider_targets {
+            let Ok(base) = world.state(target_actor) else {
                 continue;
-            }
-            let frame_subtree = if let Some(frame) = self.resolve_live_actor_frame(actor) {
-                save_m62_frame_once(&mut self.arena, &mut state.m62.saved_frames, frame);
-                let _ = self.arena.set_frame_on(frame, 0);
-                collect_m62_frame_subtree(&self.arena, frame)
-            } else {
-                BTreeSet::new()
             };
-            if !frame_subtree.is_empty() {
-                if let Some(level) = self.collision.level_mut() {
-                    for (idx, volume) in level.volumes.iter_mut().enumerate() {
-                        if volume.frame.is_some_and(|f| frame_subtree.contains(&f.0)) {
-                            if !state
-                                .m62
-                                .saved_deleted_coll_volumes
-                                .iter()
-                                .any(|&(i, _)| i == idx)
-                            {
-                                state
-                                    .m62
-                                    .saved_deleted_coll_volumes
-                                    .push((idx, volume.properties));
-                            }
-                            volume.properties |= COLLHF_DISABLED;
-                        }
-                    }
-                }
-            }
-            if let Some(loader) = self.loader.as_mut() {
-                let world = &mut loader.content.actors.world;
-                let player_ref = self.game_inline.get_player();
-                let mut collider_targets = vec![actor];
-                if !frame_subtree.is_empty() {
-                    for candidate in world.owned_actor_references() {
-                        if candidate == actor || Some(candidate) == player_ref {
-                            continue;
-                        }
-                        if world
-                            .state(candidate)
-                            .ok()
-                            .and_then(|s| s.frame_id())
-                            .is_some_and(|f| frame_subtree.contains(&f.identity()))
-                        {
-                            collider_targets.push(candidate);
-                        }
-                    }
-                    for (&box_key, placed) in &mut world.placed_boxes {
-                        if placed
-                            .coll
-                            .frame
-                            .is_some_and(|f| frame_subtree.contains(&f.identity()))
-                        {
-                            let orig_on = placed.on;
-                            let orig_flags = placed.coll.flags;
-                            let was_in_cell = placed.coll.in_cell();
-                            if !state
-                                .m62
-                                .saved_deleted_placed_boxes
-                                .iter()
-                                .any(|&(k, ..)| k == box_key)
-                            {
-                                state.m62.saved_deleted_placed_boxes.push((
-                                    box_key,
-                                    orig_on,
-                                    orig_flags,
-                                    was_in_cell,
-                                ));
-                            }
-                            placed.on = false;
-                            placed.coll.flags |= COLLHF_DISABLED;
+            match base.vtable {
+                ActorVtable::Car | ActorVtable::CarEx => {
+                    if let Ok(car) = world.car_mut(target_actor) {
+                        let orig_on = (car.dynamic_colls_on(), car.dynamic_colls_unknown());
+                        car.set_dynamic_colls_on(false, false);
+                        let handles = car.session_handles_mut();
+                        let mut saved_objs = Vec::new();
+                        for object in &mut handles.dyn_coll_objects {
+                            let key = object.key();
+                            let orig_flags = object.flags;
+                            let was_in_cell = object.in_cell();
+                            let was_in_handles = handles.dyn_colls.contains(&key);
+                            saved_objs.push((key, orig_flags, was_in_cell, was_in_handles));
+                            object.flags |= COLLHF_DISABLED;
                             if was_in_cell {
-                                let _ = self.collision.dyn_erase(&mut placed.coll);
+                                let _ = self.collision.dyn_erase(object);
+                                handles.dyn_colls.retain(|k| *k != key);
                             }
                         }
-                    }
-                }
-                for target_actor in collider_targets {
-                    let Ok(base) = world.state(target_actor) else {
-                        continue;
-                    };
-                    match base.vtable {
-                        ActorVtable::Car | ActorVtable::CarEx => {
-                            if let Ok(car) = world.car_mut(target_actor) {
-                                let orig_on = (car.dynamic_colls_on(), car.dynamic_colls_unknown());
-                                car.set_dynamic_colls_on(false, false);
-                                let handles = car.session_handles_mut();
-                                let mut saved_objs = Vec::new();
-                                for object in &mut handles.dyn_coll_objects {
-                                    let key = object.key();
-                                    let orig_flags = object.flags;
-                                    let was_in_cell = object.in_cell();
-                                    let was_in_handles = handles.dyn_colls.contains(&key);
-                                    saved_objs.push((key, orig_flags, was_in_cell, was_in_handles));
-                                    object.flags |= COLLHF_DISABLED;
-                                    if was_in_cell {
-                                        let _ = self.collision.dyn_erase(object);
-                                        handles.dyn_colls.retain(|k| *k != key);
-                                    }
-                                }
-                                if !state
-                                    .m62
-                                    .saved_deleted_actor_colliders
-                                    .iter()
-                                    .any(|s| s.actor == target_actor)
-                                {
-                                    state.m62.saved_deleted_actor_colliders.push(
-                                        SavedDeletedActorColliders {
-                                            actor: target_actor,
-                                            car_dyn_colls_on: Some(orig_on),
-                                            human_colls_active: None,
-                                            objects: saved_objs,
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                        ActorVtable::Human | ActorVtable::Entity => {
-                            if let Ok(human) = world.human_mut(target_actor) {
-                                let orig_active = human.runtime.colls_active;
-                                human.runtime.colls_active = false;
-                                let mut saved_objs = Vec::new();
-                                for object in human.runtime.coll_objects.iter_mut().flatten() {
-                                    let key = object.key();
-                                    let orig_flags = object.flags;
-                                    let was_in_cell = object.in_cell();
-                                    saved_objs.push((key, orig_flags, was_in_cell, false));
-                                    object.flags |= COLLHF_DISABLED;
-                                    if was_in_cell {
-                                        let _ = self.collision.dyn_erase(object);
-                                    }
-                                }
-                                if !state
-                                    .m62
-                                    .saved_deleted_actor_colliders
-                                    .iter()
-                                    .any(|s| s.actor == target_actor)
-                                {
-                                    state.m62.saved_deleted_actor_colliders.push(
-                                        SavedDeletedActorColliders {
-                                            actor: target_actor,
-                                            car_dyn_colls_on: None,
-                                            human_colls_active: Some(orig_active),
-                                            objects: saved_objs,
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                        ActorVtable::Door => {
-                            let _ = world.release_door_game_init(
-                                &mut self.collision,
-                                &mut self.using_object,
-                                target_actor,
+                        if !m62
+                            .saved_deleted_actor_colliders
+                            .iter()
+                            .any(|s| s.actor == target_actor)
+                        {
+                            m62.saved_deleted_actor_colliders.push(
+                                SavedDeletedActorColliders {
+                                    actor: target_actor,
+                                    car_dyn_colls_on: Some(orig_on),
+                                    human_colls_active: None,
+                                    objects: saved_objs,
+                                },
                             );
                         }
-                        ActorVtable::Detector => {
-                            let _ =
-                                world.detector_erase_colls(target_actor, Some(&mut self.collision));
-                        }
-                        _ => {}
                     }
                 }
-                let _ = world.set_actor_dead(actor, true);
-                let _ = world.set_actor_act_state(
-                    actor,
-                    ACTSTATE_NONE,
-                    Some(self.game_inline.act_state_changed_mut()),
-                );
+                ActorVtable::Human | ActorVtable::Entity => {
+                    if let Ok(human) = world.human_mut(target_actor) {
+                        let orig_active = human.runtime.colls_active;
+                        human.runtime.colls_active = false;
+                        let mut saved_objs = Vec::new();
+                        for object in human.runtime.coll_objects.iter_mut().flatten() {
+                            let key = object.key();
+                            let orig_flags = object.flags;
+                            let was_in_cell = object.in_cell();
+                            saved_objs.push((key, orig_flags, was_in_cell, false));
+                            object.flags |= COLLHF_DISABLED;
+                            if was_in_cell {
+                                let _ = self.collision.dyn_erase(object);
+                            }
+                        }
+                        if !m62
+                            .saved_deleted_actor_colliders
+                            .iter()
+                            .any(|s| s.actor == target_actor)
+                        {
+                            m62.saved_deleted_actor_colliders.push(
+                                SavedDeletedActorColliders {
+                                    actor: target_actor,
+                                    car_dyn_colls_on: None,
+                                    human_colls_active: Some(orig_active),
+                                    objects: saved_objs,
+                                },
+                            );
+                        }
+                    }
+                }
+                ActorVtable::Door => {
+                    let _ = world.release_door_game_init(
+                        &mut self.collision,
+                        &mut self.using_object,
+                        target_actor,
+                    );
+                }
+                ActorVtable::Detector => {
+                    let _ = world.detector_erase_colls(target_actor, Some(&mut self.collision));
+                }
+                _ => {}
             }
-            state.m62.airplanes.remove(&actor.identity());
-            state.m62.wagons.remove(&actor.identity());
-            state.m62.railway_riders.remove(&actor.identity());
-            state.m62.truck_riders.remove(&actor.identity());
-            state.m62.box_orders.remove(&actor.identity());
         }
+        let _ = world.set_actor_dead(actor, true);
+        let _ = world.set_actor_act_state(
+            actor,
+            ACTSTATE_NONE,
+            Some(self.game_inline.act_state_changed_mut()),
+        );
+    }
 
-        // 13. `M7_ZASTAVZKURVENEPOLISE`: retire any deployed roadblocks as well.
-        if pending.stop_motorized_police {
-            self.release_police_roadblocks();
-            self.gameplay_tick.police.reset();
-        }
-
-        // 14. Deferred `RemoteRegisterWrite` entries (e.g. when target was leased during dispatch).
+    fn apply_pending_remote_register_writes(
+        &mut self,
+        writes: Vec<(ActorReferenceId, i32, RemoteRegisterValue)>,
+    ) {
         if let Some(loader) = self.loader.as_mut() {
             let world = &mut loader.content.actors.world;
-            for (target, remote_reg, value) in pending.remote_register_writes {
+            for (target, remote_reg, value) in writes {
                 let Ok(base) = world.state(target) else {
                     continue;
                 };
@@ -1800,113 +1865,121 @@ impl MissionLoadSession {
                 });
             }
         }
+    }
 
-        // 15. `HUMAN_LOOKTOFRAME` (`83`): persistent `set_look_frame`, pose
-        //     aim (`PoseSetPoseNormal(frame.world_pos)` with NO `+1.7` Y offset),
-        //     or clear (`pose_null_rotate`).
-        for (actor, target_spec) in pending.human_look_frames {
-            match target_spec {
-                Some((frame_ref, persistent_look_frame)) => {
-                    record_entity_look_target(
-                        &mut state.entity_look_targets,
-                        actor,
-                        Some(ScriptLookTarget::Frame(frame_ref)),
-                    );
-                    let target_pos = live_frame_key(&self.arena, frame_ref)
+    fn apply_human_look_to_frame(
+        &mut self,
+        state: &mut MissionScriptTickState,
+        actor: ActorReferenceId,
+        target_spec: Option<(FrameReferenceId, bool)>,
+    ) {
+        // Persistent `set_look_frame`, pose aim (`PoseSetPoseNormal(frame.world_pos)`
+        // with NO `+1.7` Y offset), or clear (`pose_null_rotate`).
+        match target_spec {
+            Some((frame_ref, persistent_look_frame)) => {
+                record_entity_look_target(
+                    &mut state.entity_look_targets,
+                    actor,
+                    Some(ScriptLookTarget::Frame(frame_ref)),
+                );
+                let target_pos = live_frame_key(&self.arena, frame_ref)
+                    .ok()
+                    .and_then(|k| self.arena.frame_world_position(k).ok())
+                    .filter(|p| p.iter().all(|v| v.is_finite()));
+                let actor_frame = self.resolve_live_actor_frame(actor);
+                let pose_ctx = actor_frame.map(|af| {
+                    let neck_pos = find_child_frame_named(&self.arena, af, b"Neck")
+                        .and_then(|nk| self.arena.frame_world_position(nk).ok())
+                        .filter(|p| p.iter().all(|v| v.is_finite()))
+                        .or_else(|| {
+                            self.arena
+                                .frame_world_position(af)
+                                .ok()
+                                .filter(|p| p.iter().all(|v| v.is_finite()))
+                                .map(|p| [p[0], p[1] + 1.55, p[2]])
+                        });
+                    let fdir = self
+                        .arena
+                        .frame_world_direction(af)
                         .ok()
-                        .and_then(|k| self.arena.frame_world_position(k).ok())
-                        .filter(|p| p.iter().all(|v| v.is_finite()));
-                    let actor_frame = self.resolve_live_actor_frame(actor);
-                    let pose_ctx = actor_frame.map(|af| {
-                        let neck_pos = find_child_frame_named(&self.arena, af, b"Neck")
-                            .and_then(|nk| self.arena.frame_world_position(nk).ok())
-                            .filter(|p| p.iter().all(|v| v.is_finite()))
-                            .or_else(|| {
-                                self.arena
-                                    .frame_world_position(af)
-                                    .ok()
-                                    .filter(|p| p.iter().all(|v| v.is_finite()))
-                                    .map(|p| [p[0], p[1] + 1.55, p[2]])
-                            });
-                        let fdir = self
-                            .arena
-                            .frame_world_direction(af)
-                            .ok()
-                            .filter(|d| d.iter().all(|v| v.is_finite()))
-                            .unwrap_or([0.0, 0.0, 1.0]);
-                        let wmat = self
-                            .arena
-                            .world_matrix(af)
-                            .map(|m| {
+                        .filter(|d| d.iter().all(|v| v.is_finite()))
+                        .unwrap_or([0.0, 0.0, 1.0]);
+                    let wmat = self
+                        .arena
+                        .world_matrix(af)
+                        .map(|m| {
+                            [
+                                [m.elements[0], m.elements[1], m.elements[2], m.elements[3]],
+                                [m.elements[4], m.elements[5], m.elements[6], m.elements[7]],
+                                [m.elements[8], m.elements[9], m.elements[10], m.elements[11]],
                                 [
-                                    [m.elements[0], m.elements[1], m.elements[2], m.elements[3]],
-                                    [m.elements[4], m.elements[5], m.elements[6], m.elements[7]],
-                                    [m.elements[8], m.elements[9], m.elements[10], m.elements[11]],
-                                    [
-                                        m.elements[12],
-                                        m.elements[13],
-                                        m.elements[14],
-                                        m.elements[15],
-                                    ],
-                                ]
-                            })
-                            .unwrap_or([
-                                [1.0, 0.0, 0.0, 0.0],
-                                [0.0, 1.0, 0.0, 0.0],
-                                [0.0, 0.0, 1.0, 0.0],
-                                [0.0, 0.0, 0.0, 1.0],
-                            ]);
-                        (neck_pos, fdir, wmat)
-                    });
-                    if let Some(loader) = self.loader.as_mut() {
-                        let world = &mut loader.content.actors.world;
-                        let car_is_car = world
-                            .human(actor)
-                            .ok()
-                            .and_then(|h| h.car())
-                            .is_some_and(|c| world.actor_type_word(c) == Ok(ACTOR_CAR));
-                        if let Ok(human) = world.human_mut(actor) {
-                            if persistent_look_frame {
-                                human.set_look_frame(Some(frame_ref));
-                            } else if let Some(pos) = target_pos {
-                                let applied =
-                                    if let Some((neck_world_pos, frame_world_dir, frame_matrix)) =
-                                        pose_ctx
-                                    {
-                                        let ctx = HumanPoseTargetContext {
-                                            car_is_car,
-                                            neck_world_pos,
-                                            frame_world_dir,
-                                            frame_matrix,
-                                        };
-                                        human.pose_set_pose_normal(pos, &ctx)
-                                    } else {
-                                        false
+                                    m.elements[12],
+                                    m.elements[13],
+                                    m.elements[14],
+                                    m.elements[15],
+                                ],
+                            ]
+                        })
+                        .unwrap_or([
+                            [1.0, 0.0, 0.0, 0.0],
+                            [0.0, 1.0, 0.0, 0.0],
+                            [0.0, 0.0, 1.0, 0.0],
+                            [0.0, 0.0, 0.0, 1.0],
+                        ]);
+                    (neck_pos, fdir, wmat)
+                });
+                if let Some(loader) = self.loader.as_mut() {
+                    let world = &mut loader.content.actors.world;
+                    let car_is_car = world
+                        .human(actor)
+                        .ok()
+                        .and_then(|h| h.car())
+                        .is_some_and(|c| world.actor_type_word(c) == Ok(ACTOR_CAR));
+                    if let Ok(human) = world.human_mut(actor) {
+                        if persistent_look_frame {
+                            human.set_look_frame(Some(frame_ref));
+                        } else if let Some(pos) = target_pos {
+                            let applied =
+                                if let Some((neck_world_pos, frame_world_dir, frame_matrix)) =
+                                    pose_ctx
+                                {
+                                    let ctx = HumanPoseTargetContext {
+                                        car_is_car,
+                                        neck_world_pos,
+                                        frame_world_dir,
+                                        frame_matrix,
                                     };
-                                if !applied {
-                                    // Preserve exact world_pos (with NO +1.7 Y offset)
-                                    // even on synthetic/headless frames without a neck bone.
-                                    human.runtime.pose_pos = pos;
-                                    human.runtime.pose_moving = true;
-                                }
+                                    human.pose_set_pose_normal(pos, &ctx)
+                                } else {
+                                    false
+                                };
+                            if !applied {
+                                // Preserve exact world_pos (with NO +1.7 Y offset)
+                                // even on synthetic/headless frames without a neck bone.
+                                human.runtime.pose_pos = pos;
+                                human.runtime.pose_moving = true;
                             }
                         }
                     }
                 }
-                None => {
-                    record_entity_look_target(&mut state.entity_look_targets, actor, None);
-                    if let Some(loader) = self.loader.as_mut() {
-                        if let Ok(human) = loader.content.actors.world.human_mut(actor) {
-                            human.pose_null_rotate();
-                        }
+            }
+            None => {
+                record_entity_look_target(&mut state.entity_look_targets, actor, None);
+                if let Some(loader) = self.loader.as_mut() {
+                    if let Ok(human) = loader.content.actors.world.human_mut(actor) {
+                        human.pose_null_rotate();
                     }
                 }
             }
         }
+    }
 
-        // 16. `CAR_SETPROJECTOR` (`199`): verify `ActorVtable::Car | CarEx`
-        //     and store headlight projector scale cleanly.
-        for (car, size) in pending.car_projectors {
+    fn apply_pending_car_projectors(
+        &mut self,
+        m62: &mut M62SetpieceState,
+        projectors: Vec<(ActorReferenceId, [f32; 3])>,
+    ) {
+        for (car, size) in projectors {
             if !size.iter().all(|v| v.is_finite()) {
                 continue;
             }
@@ -1918,88 +1991,88 @@ impl MissionLoadSession {
                 {
                     if let Ok(car_state) = world.car_mut(car) {
                         car_state.set_projector_size(size);
-                        state.m62.car_projectors.insert(car.identity(), size);
+                        m62.car_projectors.insert(car.identity(), size);
                     }
                 }
             }
         }
+    }
 
-        // 17. `HUMAN_THROWGRENADE` (`345`): rotate actor's horizontal world_dir
-        //     around `(dir.z, 0, -dir.x)` by `clamped_angle_deg`, scale by `speed`,
-        //     update `human.runtime.throw_dir` / `throw_swung = false`, and spawn
-        //     a live throwable projectile.
-        for (actor, clamped_angle_deg, speed) in pending.human_throws {
-            let actor_frame = self.resolve_live_actor_frame(actor);
-            let frame_pos = actor_frame
-                .and_then(|f| self.arena.frame_world_position(f).ok())
-                .filter(|p| p.iter().all(|v| v.is_finite()));
-            let frame_dir = actor_frame
-                .and_then(|f| self.arena.frame_world_direction(f).ok())
-                .filter(|d| d.iter().all(|v| v.is_finite()));
-            let throw_info = if let Some(loader) = self.loader.as_mut() {
-                let world = &mut loader.content.actors.world;
-                if let Ok(human) = world.human_mut(actor) {
-                    let raw_dir = frame_dir.unwrap_or_else(|| human.dir());
-                    let horiz_len = raw_dir[0].hypot(raw_dir[2]);
-                    let (hx, hz) = if horiz_len.is_finite() && horiz_len > 1e-6 {
-                        (raw_dir[0] / horiz_len, raw_dir[2] / horiz_len)
-                    } else {
-                        (0.0, 1.0)
-                    };
-                    // Rotating horizontal unit vector `h = (hx, 0, hz)` around
-                    // right axis `(hz, 0, -hx)` by `angle_rad` yields
-                    // `(hx * cos, sin, hz * cos)`.
-                    let rad = if clamped_angle_deg.is_finite() {
-                        clamped_angle_deg.to_radians()
-                    } else {
-                        0.0
-                    };
-                    let (sin_a, cos_a) = rad.sin_cos();
-                    let safe_speed = if speed.is_finite() { speed } else { 0.0 };
-                    let throw_vel = [
-                        hx * cos_a * safe_speed,
-                        sin_a * safe_speed,
-                        hz * cos_a * safe_speed,
-                    ];
-                    human.runtime.throw_dir = throw_vel;
-                    human.runtime.throw_swung = false;
-                    let origin = frame_pos
-                        .or_else(|| {
-                            human
-                                .runtime
-                                .pos
-                                .iter()
-                                .all(|v| v.is_finite())
-                                .then_some(human.runtime.pos)
-                        })
-                        .unwrap_or([0.0; 3]);
-                    let kind = if human.inventory().right_hand().id == GAMEITEM_MOLOTOV {
-                        ThrowableKind::Molotov
-                    } else {
-                        ThrowableKind::FragGrenade
-                    };
-                    Some(([origin[0], origin[1] + 1.5, origin[2]], throw_vel, kind))
+    fn apply_human_throw_grenade(
+        &mut self,
+        actor: ActorReferenceId,
+        clamped_angle_deg: f32,
+        speed: f32,
+    ) {
+        // Rotate actor's horizontal world_dir around `(dir.z, 0, -dir.x)` by
+        // `clamped_angle_deg`, scale by `speed`, update `human.runtime.throw_dir` /
+        // `throw_swung = false`, and spawn a live throwable projectile.
+        let actor_frame = self.resolve_live_actor_frame(actor);
+        let frame_pos = actor_frame
+            .and_then(|f| self.arena.frame_world_position(f).ok())
+            .filter(|p| p.iter().all(|v| v.is_finite()));
+        let frame_dir = actor_frame
+            .and_then(|f| self.arena.frame_world_direction(f).ok())
+            .filter(|d| d.iter().all(|v| v.is_finite()));
+        let throw_info = if let Some(loader) = self.loader.as_mut() {
+            let world = &mut loader.content.actors.world;
+            if let Ok(human) = world.human_mut(actor) {
+                let raw_dir = frame_dir.unwrap_or_else(|| human.dir());
+                let horiz_len = raw_dir[0].hypot(raw_dir[2]);
+                let (hx, hz) = if horiz_len.is_finite() && horiz_len > 1e-6 {
+                    (raw_dir[0] / horiz_len, raw_dir[2] / horiz_len)
                 } else {
-                    None
-                }
+                    (0.0, 1.0)
+                };
+                // Rotating horizontal unit vector `h = (hx, 0, hz)` around
+                // right axis `(hz, 0, -hx)` by `angle_rad` yields
+                // `(hx * cos, sin, hz * cos)`.
+                let rad = if clamped_angle_deg.is_finite() {
+                    clamped_angle_deg.to_radians()
+                } else {
+                    0.0
+                };
+                let (sin_a, cos_a) = rad.sin_cos();
+                let safe_speed = if speed.is_finite() { speed } else { 0.0 };
+                let throw_vel = [
+                    hx * cos_a * safe_speed,
+                    sin_a * safe_speed,
+                    hz * cos_a * safe_speed,
+                ];
+                human.runtime.throw_dir = throw_vel;
+                human.runtime.throw_swung = false;
+                let origin = frame_pos
+                    .or_else(|| {
+                        human
+                            .runtime
+                            .pos
+                            .iter()
+                            .all(|v| v.is_finite())
+                            .then_some(human.runtime.pos)
+                    })
+                    .unwrap_or([0.0; 3]);
+                let kind = if human.inventory().right_hand().id == GAMEITEM_MOLOTOV {
+                    ThrowableKind::Molotov
+                } else {
+                    ThrowableKind::FragGrenade
+                };
+                Some(([origin[0], origin[1] + 1.5, origin[2]], throw_vel, kind))
             } else {
                 None
-            };
-            if let Some((origin, throw_vel, kind)) = throw_info {
-                let _ = self
-                    .gameplay_tick
-                    .grenade_explosions
-                    .throw_projectile_with_velocity(kind, origin, throw_vel);
             }
+        } else {
+            None
+        };
+        if let Some((origin, throw_vel, kind)) = throw_info {
+            let _ = self
+                .gameplay_tick
+                .grenade_explosions
+                .throw_projectile_with_velocity(kind, origin, throw_vel);
         }
+    }
 
-        // 18. `NPC_SHUTUP` (`379`): update session `TrafficGameFlags::valid_scream`.
-        if let Some(valid_scream) = pending.npc_valid_scream {
-            self.traffic_flags_mut().set_valid_scream(valid_scream);
-        }
-
-        // 19. `HUMAN_SHUTUP` (`383`): toggle `C_human::SetShutUp` for `Player | Entity`.
-        for (actor, shut_up) in pending.human_shut_ups {
+    fn apply_pending_human_shut_ups(&mut self, shut_ups: Vec<(ActorReferenceId, bool)>) {
+        for (actor, shut_up) in shut_ups {
             if let Some(loader) = self.loader.as_mut() {
                 let world = &mut loader.content.actors.world;
                 if world
@@ -2012,10 +2085,16 @@ impl MissionLoadSession {
                 }
             }
         }
+    }
 
-        // 20. `ENEMY_ACTION_SIDELOOK` (`0x1017`) / `BACKLOOK` (`0x1018`):
-        //     orient gaze and track timed job setting `ESCRIPTF_JOB_DONE2` on expiry.
-        for (owner, target_actor, duration_ms, back_look) in pending.entity_look_jobs {
+    fn apply_pending_entity_look_jobs(
+        &mut self,
+        state: &mut MissionScriptTickState,
+        jobs: Vec<(ActorReferenceId, Option<ActorReferenceId>, u32, bool)>,
+    ) {
+        // `ENEMY_ACTION_SIDELOOK` (`0x1017`) / `BACKLOOK` (`0x1018`):
+        // orient gaze and track timed job setting `ESCRIPTF_JOB_DONE2` on expiry.
+        for (owner, target_actor, duration_ms, back_look) in jobs {
             if let Some(target) = target_actor {
                 record_entity_look_target(
                     &mut state.entity_look_targets,
@@ -2041,10 +2120,16 @@ impl MissionLoadSession {
                 );
             }
         }
+    }
 
-        // 21. `ENTITY_GROUP_DEL` (`0x102c`): remove member from `ai_groups_state` /
-        //     `ai_groups` and clear `entity.game_init_state_mut().group_id` if matching.
-        for (member, group_id) in pending.group_deletions {
+    fn apply_pending_entity_group_deletions(
+        &mut self,
+        state: &mut MissionScriptTickState,
+        deletions: Vec<(ActorReferenceId, u32)>,
+    ) {
+        // `ENTITY_GROUP_DEL` (`0x102c`): remove member from `ai_groups_state` /
+        // `ai_groups` and clear `entity.game_init_state_mut().group_id` if matching.
+        for (member, group_id) in deletions {
             let is_entity = self.loader.as_ref().is_some_and(|l| {
                 l.content
                     .actors
@@ -2069,9 +2154,11 @@ impl MissionLoadSession {
                 }
             }
         }
+    }
 
-        // 22. `ENEMY_NAROHYSEVYSER` (`0x1038`): zero `FIGHTMODE_CORNER` weights.
-        for owner in pending.ignore_corners {
+    fn apply_pending_entity_ignore_corners(&mut self, owners: Vec<ActorReferenceId>) {
+        // `ENEMY_NAROHYSEVYSER` (`0x1038`): zero `FIGHTMODE_CORNER` weights.
+        for owner in owners {
             if let Some(loader) = self.loader.as_mut() {
                 let world = &mut loader.content.actors.world;
                 if world
@@ -2085,10 +2172,15 @@ impl MissionLoadSession {
                 }
             }
         }
+    }
 
-        // 23. `PHOBJ_IMPULS` (`349`): verify `ActorVtable::BoxNew`, apply impulse
-        //     via `add_box_impulse(point, impulse)` and wake to `ACTSTATE_ACTIVE`.
-        for (actor, point_bits, impulse_bits) in pending.ph_obj_impulses {
+    fn apply_pending_ph_obj_impulses(
+        &mut self,
+        impulses: Vec<(ActorReferenceId, [u32; 3], [u32; 3])>,
+    ) {
+        // `PHOBJ_IMPULS` (`349`): verify `ActorVtable::BoxNew`, apply impulse
+        // via `add_box_impulse(point, impulse)` and wake to `ACTSTATE_ACTIVE`.
+        for (actor, point_bits, impulse_bits) in impulses {
             let point = point_bits.map(f32::from_bits);
             let impulse = impulse_bits.map(f32::from_bits);
             if !point.iter().all(|v| v.is_finite()) || !impulse.iter().all(|v| v.is_finite()) {

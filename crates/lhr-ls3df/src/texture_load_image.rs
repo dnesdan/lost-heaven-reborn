@@ -135,20 +135,21 @@ pub fn load_image(
             .ok_or(LoadImageError::ReadFailed)?;
         mem = mem.get(BITMAPINFO_LEN..).unwrap_or(&[]);
         (
-            u32::from_le_bytes(info[4..8].try_into().unwrap()),
-            u32::from_le_bytes(info[8..12].try_into().unwrap()),
+            u32::from_le_bytes([info[4], info[5], info[6], info[7]]),
+            u32::from_le_bytes([info[8], info[9], info[10], info[11]]),
             u16::from_le_bytes([info[14], info[15]]),
-            u32::from_le_bytes(info[32..36].try_into().unwrap()),
+            u32::from_le_bytes([info[32], info[33], info[34], info[35]]),
             false,
         )
-    } else if file_bytes.is_some() || live.is_none() {
-        parse_file_header(kind, &mut file)?
-    } else {
+    } else if let (false, Some((h, be))) = (file_bytes.is_some(), live.as_mut()) {
         // Live backend path: exact-size reads in native order. The backend
         // time fills the caller's out-param (native dtaGetTime into `time`).
-        let (h, be) = live.as_mut().map(|(h, be)| (*h, &mut **be)).unwrap();
+        let h = *h;
+        let be = &mut **be;
         live_time = be.get_time(h);
         read_file_header(kind, h, be)?
+    } else {
+        parse_file_header(kind, &mut file)?
     };
     // Backend time shadows the caller-supplied default (native out-param).
     let file_time = live_time.or(file_time);
@@ -200,11 +201,10 @@ pub fn load_image(
             let take = mem.get(..need).ok_or(LoadImageError::ReadFailed)?;
             palette[..need].copy_from_slice(take);
             mem = mem.get(need..).unwrap_or(&[]);
-        } else if file_bytes.is_some() || live.is_none() {
-            fill_palette_bytes(kind, &mut palette, clr, &mut file)?;
+        } else if let (false, Some((h, be))) = (file_bytes.is_some(), live.as_mut()) {
+            fill_palette_live(kind, &mut palette, clr, *h, &mut **be)?;
         } else {
-            let (h, be) = live.as_mut().map(|(h, be)| (*h, &mut **be)).unwrap();
-            fill_palette_live(kind, &mut palette, clr, h, be)?;
+            fill_palette_bytes(kind, &mut palette, clr, &mut file)?;
         }
     }
     let palette = if clr != 0 { Some(palette) } else { None };
@@ -219,16 +219,16 @@ pub fn load_image(
     if from_memory {
         let take = mem.get(..size).ok_or(LoadImageError::ReadFailed)?;
         bits.copy_from_slice(take);
-    } else if file_bytes.is_some() || live.is_none() {
-        let take = file.get(..size).ok_or(LoadImageError::ReadFailed)?;
-        bits.copy_from_slice(take);
-    } else {
-        let (h, be) = live.as_mut().map(|(h, be)| (*h, &mut **be)).unwrap();
+    } else if let (false, Some((h, be))) = (file_bytes.is_some(), live.as_mut()) {
+        let h = *h;
         if be.read(h, &mut bits) != Some(size as u32) {
             be.close(h);
             return Err(LoadImageError::ReadFailed);
         }
         be.close(h);
+    } else {
+        let take = file.get(..size).ok_or(LoadImageError::ReadFailed)?;
+        bits.copy_from_slice(take);
     }
     // Vertical flip (triple REP MOVS row swap, h/2 pairs).
     if flip {
@@ -319,15 +319,15 @@ fn parse_file_header(
                 .get(..BITMAPINFO_LEN)
                 .ok_or(LoadImageError::ReadFailed)?;
             *file = file.get(BITMAPINFO_LEN..).unwrap_or(&[]);
-            let compression = u32::from_le_bytes(info[16..20].try_into().unwrap());
+            let compression = u32::from_le_bytes([info[16], info[17], info[18], info[19]]);
             if compression != 0 {
                 return Err(LoadImageError::UnsupportedCompression);
             }
             Ok((
-                u32::from_le_bytes(info[4..8].try_into().unwrap()),
-                u32::from_le_bytes(info[8..12].try_into().unwrap()),
+                u32::from_le_bytes([info[4], info[5], info[6], info[7]]),
+                u32::from_le_bytes([info[8], info[9], info[10], info[11]]),
                 u16::from_le_bytes([info[14], info[15]]),
-                u32::from_le_bytes(info[32..36].try_into().unwrap()),
+                u32::from_le_bytes([info[32], info[33], info[34], info[35]]),
                 false,
             ))
         }
@@ -396,15 +396,15 @@ fn read_file_header(
             if be.read(handle, &mut info) != Some(40) {
                 return Err(fail(be));
             }
-            if u32::from_le_bytes(info[16..20].try_into().unwrap()) != 0 {
+            if u32::from_le_bytes([info[16], info[17], info[18], info[19]]) != 0 {
                 be.close(handle);
                 return Err(LoadImageError::UnsupportedCompression);
             }
             Ok((
-                u32::from_le_bytes(info[4..8].try_into().unwrap()),
-                u32::from_le_bytes(info[8..12].try_into().unwrap()),
+                u32::from_le_bytes([info[4], info[5], info[6], info[7]]),
+                u32::from_le_bytes([info[8], info[9], info[10], info[11]]),
                 u16::from_le_bytes([info[14], info[15]]),
-                u32::from_le_bytes(info[32..36].try_into().unwrap()),
+                u32::from_le_bytes([info[32], info[33], info[34], info[35]]),
                 false,
             ))
         }

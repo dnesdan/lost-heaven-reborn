@@ -2089,17 +2089,21 @@ impl ModelArena {
         &mut self,
     ) -> Result<&mut crate::loaded_visual_resources::LoadedVisualResources, ModelError> {
         if self.loaded_visual_resources.is_none() {
-            self.loaded_visual_resources = Some(
+            let owner = self.loaded_visual_resources.insert(
                 crate::loaded_visual_resources::LoadedVisualResources::new()
                     .map_err(ModelError::LoadedVisual)?,
             );
-            self.loaded_visual_resources
-                .as_mut()
-                .unwrap()
+            owner
                 .set_material_driver_time(self.material_driver_time)
                 .map_err(ModelError::LoadedVisual)?;
         }
-        Ok(self.loaded_visual_resources.as_mut().unwrap())
+        self.loaded_visual_resources
+            .as_mut()
+            .ok_or(ModelError::LoadedVisual(
+                crate::loaded_visual_resources::LoadedVisualError::Backend(
+                    "visual resource owner unavailable",
+                ),
+            ))
     }
     /// The live plain-object resource identity attached to this frame.
     pub fn frame_object_resources(
@@ -2221,29 +2225,20 @@ impl ModelArena {
             return Err(ModelError::CloseIncomplete(model));
         }
         let table = crate::loaded_visual_resources::ModelMaterialTableKey::for_model(model);
-        if self.loaded_visual_resources.is_none() {
-            self.loaded_visual_resources = Some(
-                crate::loaded_visual_resources::LoadedVisualResources::new()
-                    .map_err(ModelError::LoadedVisual)?,
-            );
-            self.loaded_visual_resources
-                .as_mut()
-                .unwrap()
-                .set_material_driver_time(self.material_driver_time)
-                .map_err(ModelError::LoadedVisual)?;
-        }
-        self.loaded_visual_resources
-            .as_mut()
-            .unwrap()
+        self.visual_resource_owner_mut()?
             .begin_material_table(table)
             .map_err(ModelError::LoadedVisual)?;
         let result = self.load_plain_visual_resources_inner(model, installation);
-        let released = self
-            .loaded_visual_resources
-            .as_mut()
-            .unwrap()
-            .finish_material_table(table)
-            .map_err(ModelError::LoadedVisual);
+        let released = match self.loaded_visual_resources.as_mut() {
+            Some(owner) => owner
+                .finish_material_table(table)
+                .map_err(ModelError::LoadedVisual),
+            None => Err(ModelError::LoadedVisual(
+                crate::loaded_visual_resources::LoadedVisualError::Backend(
+                    "visual resource owner unavailable",
+                ),
+            )),
+        };
         match (result, released) {
             (Err(error), _) => Err(error),
             (Ok(()), Err(error)) => Err(error),
@@ -2259,23 +2254,7 @@ impl ModelArena {
         if self.models[mi].closing {
             return Err(ModelError::CloseIncomplete(model));
         }
-        if self.loaded_visual_resources.is_none() {
-            self.loaded_visual_resources = Some(
-                crate::loaded_visual_resources::LoadedVisualResources::new()
-                    .map_err(ModelError::LoadedVisual)?,
-            );
-            self.loaded_visual_resources
-                .as_mut()
-                .unwrap()
-                .set_material_driver_time(self.material_driver_time)
-                .map_err(ModelError::LoadedVisual)?;
-        }
-        if self
-            .loaded_visual_resources
-            .as_ref()
-            .unwrap()
-            .has_incomplete_admission()
-        {
+        if self.visual_resource_owner_mut()?.has_incomplete_admission() {
             return Err(ModelError::LoadedVisual(
                 crate::loaded_visual_resources::LoadedVisualError::IncompleteAdmission,
             ));
@@ -2304,39 +2283,30 @@ impl ModelArena {
                     .lensflare_materials
                     .get_or_insert_with(Vec::new);
                 for glow in &record.glows[start..] {
-                    if self.frames[fi]
+                    let materials = self.frames[fi]
                         .lensflare_materials
-                        .as_mut()
-                        .unwrap()
-                        .try_reserve(1)
-                        .is_err()
-                    {
-                        self.loaded_visual_resources
-                            .as_mut()
-                            .unwrap()
-                            .mark_incomplete_admission();
+                        .get_or_insert_with(Vec::new);
+                    if materials.try_reserve(1).is_err() {
+                        if let Some(owner) = self.loaded_visual_resources.as_mut() {
+                            owner.mark_incomplete_admission();
+                        }
                         return Err(ModelError::AllocationOverflow);
                     }
                     let admitted = self
-                        .loaded_visual_resources
-                        .as_mut()
-                        .unwrap()
+                        .visual_resource_owner_mut()?
                         .admit_lensflare_glow_material(&source, glow.material, installation);
                     let material = match admitted {
                         Ok(material) => material,
                         Err(error) => {
-                            self.loaded_visual_resources
-                                .as_mut()
-                                .unwrap()
-                                .mark_incomplete_admission();
+                            if let Some(owner) = self.loaded_visual_resources.as_mut() {
+                                owner.mark_incomplete_admission();
+                            }
                             return Err(ModelError::LoadedVisual(error));
                         }
                     };
-                    self.frames[fi]
-                        .lensflare_materials
-                        .as_mut()
-                        .unwrap()
-                        .push(material);
+                    if let Some(materials) = self.frames[fi].lensflare_materials.as_mut() {
+                        materials.push(material);
+                    }
                 }
                 continue;
             }
@@ -2395,7 +2365,7 @@ impl ModelArena {
             };
             self.frames[fi].visual_admission_attempted = true;
             let admission = {
-                let owner = self.loaded_visual_resources.as_mut().unwrap();
+                let owner = self.visual_resource_owner_mut()?;
                 if let Some(original) = instance_object {
                     if source.frames[source_index].visual == Some(5) {
                         owner.load_morph_mesh_instance(original)
@@ -2426,8 +2396,7 @@ impl ModelArena {
                     if let Some(partial) = self
                         .loaded_visual_resources
                         .as_mut()
-                        .unwrap()
-                        .take_interrupted_object()
+                        .and_then(|owner| owner.take_interrupted_object())
                     {
                         self.frames[fi].object_resources = Some(partial);
                     }
@@ -2469,7 +2438,7 @@ impl ModelArena {
                 let bounds = self
                     .loaded_visual_resources
                     .as_ref()
-                    .unwrap()
+                    .ok_or(ModelError::VisualBoundsUnavailable(key))?
                     .object_bounds(object)
                     .map_err(ModelError::LoadedVisual)?;
                 // SetMesh368e0 copies the mesh bound volume unless flag0x40 locks it.
@@ -2530,10 +2499,9 @@ impl ModelArena {
                 Ok(())
             })();
             if post_load.is_err() {
-                self.loaded_visual_resources
-                    .as_mut()
-                    .unwrap()
-                    .mark_incomplete_admission();
+                if let Some(owner) = self.loaded_visual_resources.as_mut() {
+                    owner.mark_incomplete_admission();
+                }
             }
             post_load?;
         }
@@ -4586,11 +4554,12 @@ impl ModelArena {
                 .as_ref()
                 .ok_or(ModelError::VisualBoundsUnavailable(key))?
                 .glows;
-            while self.frames[i].lensflare_release_cursor
-                < self.frames[i].lensflare_materials.as_ref().unwrap().len()
+            while let Some(&material) = self.frames[i]
+                .lensflare_materials
+                .as_ref()
+                .and_then(|materials| materials.get(self.frames[i].lensflare_release_cursor))
             {
                 let slot = self.frames[i].lensflare_release_cursor;
-                let material = self.frames[i].lensflare_materials.as_ref().unwrap()[slot];
                 self.loaded_visual_resources
                     .as_mut()
                     .ok_or(ModelError::VisualBoundsUnavailable(key))?
@@ -5029,7 +4998,8 @@ fn original_static_geometry_path(filename: &[u8]) -> Result<String, ModelError> 
             "native path rewrite exceeds filename buffer",
         ));
     }
-    let mut path = String::from_utf8(prefix[..dot].to_vec()).unwrap();
+    let mut path = String::from_utf8(prefix[..dot].to_vec())
+        .map_err(|_| ModelError::OriginalModelOpenUnavailable("non-ASCII source path"))?;
     path.push_str(".4ds");
     Ok(path)
 }

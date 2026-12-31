@@ -76,7 +76,7 @@ pub fn parse_raw_text_db(b: &[u8]) -> Result<RawTextDb> {
     if b.len() < 8 {
         return err("TextDB header truncated");
     }
-    let count = u32::from_le_bytes(b[0..4].try_into().unwrap()) as usize;
+    let count = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
     let table_end = 8usize
         .checked_add(
             count
@@ -87,13 +87,13 @@ pub fn parse_raw_text_db(b: &[u8]) -> Result<RawTextDb> {
     if count > MAX_ENTRIES || table_end > b.len() {
         return err("TextDB index outside file");
     }
-    let unknown = u32::from_le_bytes(b[4..8].try_into().unwrap());
+    let unknown = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
     let mut entries = Vec::with_capacity(count);
     let mut total_text_bytes = 0usize;
     for i in 0..count {
         let at = 8 + i * 8;
-        let id = u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
-        let offset = u32::from_le_bytes(b[at + 4..at + 8].try_into().unwrap()) as usize;
+        let id = u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+        let offset = u32::from_le_bytes([b[at + 4], b[at + 5], b[at + 6], b[at + 7]]) as usize;
         if offset < table_end || offset >= b.len() {
             return err("TextDB string offset outside heap");
         }
@@ -152,7 +152,8 @@ pub fn parse_font_metrics(b: &[u8]) -> Result<FontMetrics> {
     }
     let mut raw_header = [0; 28];
     raw_header.copy_from_slice(&b[..28]);
-    let read_float = |p: usize| f32::from_bits(u32::from_le_bytes(b[p..p + 4].try_into().unwrap()));
+    let read_float =
+        |p: usize| f32::from_bits(u32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]));
     let height_scale = read_float(8);
     let width_scale = read_float(12);
     let uv_height = read_float(16);
@@ -230,7 +231,7 @@ pub fn parse_language_font_map(b: &[u8]) -> Result<LanguageFontMap> {
     let mut glyph_map = [0u16; 256];
     for (i, glyph) in glyph_map.iter_mut().enumerate() {
         let p = 56 + i * 2;
-        *glyph = u16::from_le_bytes(b[p..p + 2].try_into().unwrap());
+        *glyph = u16::from_le_bytes([b[p], b[p + 1]]);
     }
     Ok(LanguageFontMap {
         raw_header,
@@ -302,7 +303,9 @@ impl MenuDefinition {
         let Some(letters) = Self::language_letters(language_code) else {
             return Some(vec![fallback]);
         };
-        let language = std::str::from_utf8(&letters).unwrap();
+        let Ok(language) = std::str::from_utf8(&letters) else {
+            return Some(vec![fallback]);
+        };
         Some(vec![format!("tables/menu/{name}_{language}.mnu"), fallback])
     }
 }
@@ -342,9 +345,9 @@ pub fn parse_menu_definition(b: &[u8]) -> Result<MenuDefinition> {
     if b.len() < 16 || &b[..4] != b"Menu" {
         return err("invalid menu definition signature");
     }
-    let version = u32::from_le_bytes(b[4..8].try_into().unwrap());
-    let count = u32::from_le_bytes(b[8..12].try_into().unwrap()) as usize;
-    let reserved = u32::from_le_bytes(b[12..16].try_into().unwrap());
+    let version = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+    let count = u32::from_le_bytes([b[8], b[9], b[10], b[11]]) as usize;
+    let reserved = u32::from_le_bytes([b[12], b[13], b[14], b[15]]);
     if count > MAX_MENU_ITEMS {
         return err("menu item quota exceeded");
     }
@@ -361,21 +364,21 @@ pub fn parse_menu_definition(b: &[u8]) -> Result<MenuDefinition> {
     let mut items = Vec::with_capacity(count);
     for i in 0..count {
         let at = 16 + i * 32;
-        let id = u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
-        let kind: [u8; 4] = b[at + 4..at + 8].try_into().unwrap();
+        let id = u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+        let kind = [b[at + 4], b[at + 5], b[at + 6], b[at + 7]];
         if !kind.iter().all(|v| (0x20..=0x7e).contains(v)) {
             return err("menu widget tag is not printable ASCII");
         }
         let mut rect = [0f32; 4];
         for (n, value) in rect.iter_mut().enumerate() {
             let p = at + 8 + n * 4;
-            *value = f32::from_bits(u32::from_le_bytes(b[p..p + 4].try_into().unwrap()));
+            *value = f32::from_bits(u32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]));
             if !value.is_finite() {
                 return err("menu rectangle contains nonfinite value");
             }
         }
-        let text_id = u32::from_le_bytes(b[at + 24..at + 28].try_into().unwrap());
-        let style = u32::from_le_bytes(b[at + 28..at + 32].try_into().unwrap());
+        let text_id = u32::from_le_bytes([b[at + 24], b[at + 25], b[at + 26], b[at + 27]]);
+        let style = u32::from_le_bytes([b[at + 28], b[at + 29], b[at + 30], b[at + 31]]);
         items.push(MenuItem {
             id,
             kind,

@@ -153,11 +153,7 @@ impl Default for OccluderStorage {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self {
-            identity: NEXT
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                    value.checked_add(1)
-                })
-                .expect("occluder storage identity exhausted"),
+            identity: NEXT.fetch_add(1, Ordering::Relaxed),
             buffers: Vec::new(),
             allocation_calls: 0,
             fail_on_call: None,
@@ -323,9 +319,13 @@ impl OccluderFrame {
             .position(|&v| v == offset)
     }
     fn set_buffer(&mut self, offset: usize, key: Option<OccluderBufferKey>) {
-        let i = Self::buffer_index(offset).unwrap();
+        let Some(i) = Self::buffer_index(offset) else {
+            return;
+        };
         self.buffers[i] = key;
-        self.words[offset / 4] = key.is_none().then_some(0);
+        if let Some(word) = self.words.get_mut(offset / 4) {
+            *word = key.is_none().then_some(0);
+        }
     }
     pub(crate) fn put(&mut self, offset: usize, value: u32) {
         self.words[offset / 4] = Some(value);
@@ -743,7 +743,9 @@ impl ModelArena {
             return Ok(0x80000002);
         }
         self.occluders[index].put(0x140, vertex_count);
-        let destination = self.occluders[index].buffer(0x148).unwrap();
+        let destination = self.occluders[index]
+            .buffer(0x148)
+            .ok_or(OccluderError::BufferUnavailable)?;
         for vertex in 0..vertex_count {
             let source_offset = vertex.wrapping_mul(stride) as usize;
             let bytes = vertices
@@ -762,15 +764,19 @@ impl ModelArena {
         let bytes = faces
             .get(..size)
             .ok_or(OccluderError::CopySpanUnavailable)?;
-        self.occluder_storage
-            .write(self.occluders[index].buffer(0x150).unwrap(), 0, bytes)?;
+        let face_buffer = self.occluders[index]
+            .buffer(0x150)
+            .ok_or(OccluderError::BufferUnavailable)?;
+        self.occluder_storage.write(face_buffer, 0, bytes)?;
         self.occluder_build_adjacency(key)
     }
     /// Native internal Build(), RVA0x3ad90, including the original XSBTree
     /// duplicate-key circular insertion (0x3caf0), allocation and free order.
     pub fn occluder_build_adjacency(&mut self, key: OccluderKey) -> Result<u32, ModelError> {
         let index = self.occluder_index(key)?;
-        let count = self.occluders[index].word(0x144).unwrap();
+        let count = self.occluders[index]
+            .word(0x144)
+            .ok_or(OccluderError::GeometryUnavailable)?;
         let tree_capacity = (count as u16).wrapping_mul(3) as usize;
         let tree = self.occluder_storage.allocate(tree_capacity * 20)?;
         for (offset, size) in [
@@ -823,18 +829,26 @@ impl ModelArena {
         for node in &nodes {
             let neighbor = nodes[node.next];
             let offset = usize::from(node.face) * 3 + usize::from(node.side);
+            let adj_faces = self.occluders[index]
+                .buffer(0x15c)
+                .ok_or(OccluderError::BufferUnavailable)?;
             self.occluder_storage.write(
-                self.occluders[index].buffer(0x15c).unwrap(),
+                adj_faces,
                 offset * 2,
                 &neighbor.face.to_le_bytes(),
             )?;
+            let adj_sides = self.occluders[index]
+                .buffer(0x160)
+                .ok_or(OccluderError::BufferUnavailable)?;
             self.occluder_storage.write(
-                self.occluders[index].buffer(0x160).unwrap(),
+                adj_sides,
                 offset,
                 &[neighbor.side as u8],
             )?;
         }
-        let flags = self.occluders[index].buffer(0x168).unwrap();
+        let flags = self.occluders[index]
+            .buffer(0x168)
+            .ok_or(OccluderError::BufferUnavailable)?;
         for face in 0..count {
             self.occluder_storage
                 .write(flags, face as usize * 2, &[0, 0])?;
@@ -1087,7 +1101,10 @@ impl ModelArena {
             self.occluders[index].put(0x5e4, 0);
         }
         self.occluder_set_scene_ring(key, None)?;
-        if f32::from_bits(self.occluders[index].word(0x5d8).unwrap()) == 0. {
+        if self.occluders[index]
+            .word(0x5d8)
+            .is_some_and(|bits| f32::from_bits(bits) == 0.)
+        {
             self.occluder_diagnostic(key, OccluderDiagnosticKind::DestructedWithoutBuild)?;
         }
         // The CPU diagnostic request is explicit; original console I/O remains
@@ -1153,14 +1170,15 @@ fn vector(bytes: &[u8], index: usize) -> Result<[f32; 3], OccluderError> {
     let offset = index
         .checked_mul(12)
         .ok_or(OccluderError::CopySpanUnavailable)?;
-    let raw = bytes
+    let raw: [u8; 12] = bytes
         .get(offset..offset + 12)
+        .and_then(|slice| slice.try_into().ok())
         .ok_or(OccluderError::CopySpanUnavailable)?;
-    Ok(std::array::from_fn(|i| {
-        f32::from_bits(u32::from_le_bytes(
-            raw[i * 4..i * 4 + 4].try_into().unwrap(),
-        ))
-    }))
+    Ok([
+        f32::from_bits(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])),
+        f32::from_bits(u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]])),
+        f32::from_bits(u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]])),
+    ])
 }
 fn vector_bytes(values: [f32; 3]) -> [u8; 12] {
     let mut out = [0; 12];
@@ -1230,7 +1248,7 @@ fn update_occluder_v_inner(
     frame: &mut OccluderFrame,
     storage: &mut OccluderStorage,
 ) -> Result<(), OccluderError> {
-    let nv = frame.word(0x140).unwrap();
+    let nv = frame.word(0x140).ok_or(OccluderError::GeometryUnavailable)?;
     if nv == 0 {
         return Ok(());
     }
@@ -1260,7 +1278,7 @@ fn update_occluder_v_inner(
         }
         storage.write(world, index * 12, &vector_bytes(transformed))?;
     }
-    let nf = frame.word(0x144).unwrap();
+    let nf = frame.word(0x144).ok_or(OccluderError::GeometryUnavailable)?;
     for face in 0..nf as usize {
         let faces = frame
             .buffer(0x150)
@@ -1372,12 +1390,16 @@ impl ModelArena {
             *image_error = 0x80000002;
             return Ok(());
         }
-        let v = self.occluders[index].buffer(0x148).unwrap();
+        let v = self.occluders[index]
+            .buffer(0x148)
+            .ok_or(OccluderError::BufferUnavailable)?;
         for (i, vertex) in vertices.iter().enumerate() {
             self.occluder_storage
                 .write(v, i * 12, &vector_bytes(*vertex))?;
         }
-        let f = self.occluders[index].buffer(0x150).unwrap();
+        let f = self.occluders[index]
+            .buffer(0x150)
+            .ok_or(OccluderError::BufferUnavailable)?;
         for (i, face) in faces.iter().enumerate() {
             for (j, value) in face.iter().enumerate() {
                 self.occluder_storage

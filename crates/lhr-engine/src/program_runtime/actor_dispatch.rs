@@ -83,97 +83,26 @@ impl<B: RuntimeBackend> Process<'_, B> {
         advance: &mut Advance,
     ) -> Result<(), RuntimeError> {
         match opcode {
-            174 => {
-                // GETENEMYAISTATE (mafia-re C_program.cpp:5698-5712):
-                // writes normalized `C_entity::GetAIState()` into `float_regs[p[1]]`.
-                let [actor_reg, float_reg] = self.pair_ints(state)?;
-                if actor_reg >= 0
-                    && (*self.actor_count as i32) > actor_reg
-                    && float_reg >= 0
-                    && (*self.float_count as i32) > float_reg
-                {
-                    if let Some(actor) = self.actor_register(actor_reg) {
-                        if let Some(ai_state) = self
-                            .backend
-                            .lookup_world()
-                            .map_err(RuntimeError::Lookup)?
-                            .entity_ai_state(actor)
-                            .map_err(RuntimeError::Lookup)?
-                        {
-                            if let Some(bank) = self.floats.as_mut() {
-                                if let Some(slot) = bank.get_mut(float_reg as usize) {
-                                    *slot = ai_state as f32;
-                                }
-                            }
-                        }
-                    }
-                }
+            102 | 103 => self.dispatch_human_property_op(state, opcode),
+            26 | 174 | 222 | 391 => self.dispatch_human_state_and_queries(state, opcode),
+            82 | 128 | 131 | 132 | 224 | 352 => {
+                self.dispatch_human_speech_model_and_life(state, opcode)
             }
-            26 => {
-                // Original CMD_ACT_SETSTATE: the script's actor without a
-                // register, else the register's actor. Unresolved actors
-                // advance without effect; host defects propagate.
-                let (register, act) = self.act_state_payload(state)?;
-                // Out-of-range and negative registers keep the script's
-                // owner; an in-range empty slot resolves to no actor (the
-                // native overwrite with NULL), never back to the owner.
-                let actor = if register < 0 {
-                    *self.owner
-                } else if let Some(slots) = self.actors.as_deref() {
-                    if (register as usize) < slots.len() {
-                        match &slots[register as usize] {
-                            RuntimeReferenceSlot::Reference(actor) => Some(*actor),
-                            _ => None,
-                        }
-                    } else {
-                        *self.owner
-                    }
-                } else {
-                    *self.owner
-                };
-                if let Some(actor) = actor {
-                    // Upstream-assigned ACT_STATE_* decodes to ACTSTATE_2/0/1,
-                    // not identity.
-                    let native = match act {
-                        ActState::None => 2,
-                        ActState::Active => 0,
-                        ActState::Inactive => 1,
-                    };
-                    self.backend
-                        .set_actor_act_state(actor, native)
-                        .map_err(RuntimeError::Lookup)?;
-                }
+            101 | 105 | 143 | 170 | 338 => self.dispatch_human_car_ops(state, opcode, advance),
+            57 | 116 => self.dispatch_human_spatial_ops(state, opcode),
+            112 | 115 | 117 | 151 | 152 | 211 | 215 | 216 | 339 | 340 | 342 => {
+                self.dispatch_human_stack_and_events(state, opcode)
             }
-            132 => {
-                // HUMAN_TALK (mafia-re C_program.cpp:5230-5252):
-                // p[0] = actor_reg, p[1] = speech_id, p[2] = kind.
-                let values = self
-                    .instructions
-                    .active()
-                    .get(state.program_counter as usize)
-                    .and_then(|instruction| instruction.parameter.as_ref())
-                    .and_then(InstructionParameter::human_talk_parameter)
-                    .map(HumanTalkParameter::values)
-                    .ok_or(RuntimeError::Domain(
-                        "current human_talk parameter unavailable",
-                    ))?;
-                let actor_reg = values[0].unwrap_or(-1);
-                let speech_id = values[1].unwrap_or(0) as u32;
-                let kind = values[2].unwrap_or(0);
-                let actor = if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
-                    self.actor_register(actor_reg)
-                } else {
-                    None
-                };
-                self.effect(
-                    state,
-                    RuntimeEffect::HumanTalk {
-                        actor,
-                        speech_id,
-                        kind,
-                    },
-                )?;
-            }
+            _ => Err(RuntimeError::UnsupportedCommand(opcode)),
+        }
+    }
+
+    fn dispatch_human_property_op(
+        &mut self,
+        state: &mut ResetState,
+        opcode: u32,
+    ) -> Result<(), RuntimeError> {
+        match opcode {
             103 => {
                 // HUMAN_GETPROPERTY (mafia-re c894500
                 // game/mission/C_program.cpp:4438-4454): a bad actor
@@ -275,14 +204,276 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     }
                 }
             }
-            211 => {
-                // GETACTIVEPLAYER (C_program.cpp:5830-5837):
-                // actor_regs[reg] = act_mission->GetGame()->GetPlayer().
-                let reg = self.value_at(state)?;
-                if reg >= 0 && (*self.actor_count as i32) > reg {
-                    self.effect(state, RuntimeEffect::GetActivePlayer(reg as usize))?;
+            _ => return Err(RuntimeError::UnsupportedCommand(opcode)),
+        }
+        Ok(())
+    }
+
+    fn dispatch_human_state_and_queries(
+        &mut self,
+        state: &mut ResetState,
+        opcode: u32,
+    ) -> Result<(), RuntimeError> {
+        match opcode {
+            174 => {
+                // GETENEMYAISTATE (mafia-re C_program.cpp:5698-5712):
+                // writes normalized `C_entity::GetAIState()` into `float_regs[p[1]]`.
+                let [actor_reg, float_reg] = self.pair_ints(state)?;
+                if actor_reg >= 0
+                    && (*self.actor_count as i32) > actor_reg
+                    && float_reg >= 0
+                    && (*self.float_count as i32) > float_reg
+                {
+                    if let Some(actor) = self.actor_register(actor_reg) {
+                        if let Some(ai_state) = self
+                            .backend
+                            .lookup_world()
+                            .map_err(RuntimeError::Lookup)?
+                            .entity_ai_state(actor)
+                            .map_err(RuntimeError::Lookup)?
+                        {
+                            if let Some(bank) = self.floats.as_mut() {
+                                if let Some(slot) = bank.get_mut(float_reg as usize) {
+                                    *slot = ai_state as f32;
+                                }
+                            }
+                        }
+                    }
                 }
             }
+            26 => {
+                // Original CMD_ACT_SETSTATE: the script's actor without a
+                // register, else the register's actor. Unresolved actors
+                // advance without effect; host defects propagate.
+                let (register, act) = self.act_state_payload(state)?;
+                // Out-of-range and negative registers keep the script's
+                // owner; an in-range empty slot resolves to no actor (the
+                // native overwrite with NULL), never back to the owner.
+                let actor = if register < 0 {
+                    *self.owner
+                } else if let Some(slots) = self.actors.as_deref() {
+                    if (register as usize) < slots.len() {
+                        match &slots[register as usize] {
+                            RuntimeReferenceSlot::Reference(actor) => Some(*actor),
+                            _ => None,
+                        }
+                    } else {
+                        *self.owner
+                    }
+                } else {
+                    *self.owner
+                };
+                if let Some(actor) = actor {
+                    // Upstream-assigned ACT_STATE_* decodes to ACTSTATE_2/0/1,
+                    // not identity.
+                    let native = match act {
+                        ActState::None => 2,
+                        ActState::Active => 0,
+                        ActState::Inactive => 1,
+                    };
+                    self.backend
+                        .set_actor_act_state(actor, native)
+                        .map_err(RuntimeError::Lookup)?;
+                }
+            }
+            222 => {
+                // HUMAN_HAVEBOX (mafia-re game/mission/C_program.cpp:1040-1052, 6335-6359):
+                // p[0] = human actor reg, p[1] = has_box float reg, p[2] = box_index float reg (-1 if omitted).
+                let words = self.current_remaining_words(state)?;
+                let [Some(actor_reg), Some(has_box_reg), Some(box_idx_reg)] = words[..] else {
+                    return Err(RuntimeError::Domain(
+                        "HUMAN_HAVEBOX requires three decoded slots",
+                    ));
+                };
+                if actor_reg >= 0
+                    && (*self.actor_count as i32) > actor_reg
+                    && has_box_reg >= 0
+                    && (*self.float_count as i32) > has_box_reg
+                {
+                    if let Some(actor) = self.actor_register(actor_reg) {
+                        if let Some(carried) = self.backend.script_human_have_box(actor)? {
+                            let flt_count = *self.float_count as i32;
+                            let bank = self.floats.as_deref_mut().ok_or(RuntimeError::Domain(
+                                "HUMAN_HAVEBOX float bank unavailable",
+                            ))?;
+                            let slot =
+                                bank.get_mut(has_box_reg as usize)
+                                    .ok_or(RuntimeError::Domain(
+                                        "HUMAN_HAVEBOX float register unavailable",
+                                    ))?;
+                            *slot = if carried.is_some() { 1.0 } else { 0.0 };
+                            if box_idx_reg >= 0 && box_idx_reg < flt_count {
+                                let idx_slot = bank.get_mut(box_idx_reg as usize).ok_or(
+                                    RuntimeError::Domain(
+                                        "HUMAN_HAVEBOX index register unavailable",
+                                    ),
+                                )?;
+                                *idx_slot = carried.map_or(-1.0, |idx| idx as f32);
+                            }
+                        }
+                    }
+                }
+            }
+            391 => {
+                // HUMAN_GETACTANIMID (mafia-re game/mission/C_program.cpp:8580-8593):
+                // p[0] = human actor reg, p[1] = float reg.
+                let [actor_reg, float_reg] = self.pair_ints(state)?;
+                if actor_reg >= 0
+                    && (*self.actor_count as i32) > actor_reg
+                    && float_reg >= 0
+                    && (*self.float_count as i32) > float_reg
+                {
+                    if let Some(actor) = self.actor_register(actor_reg) {
+                        if let Some(anim_id) = self.backend.script_human_act_anim_id(actor)? {
+                            let slot = self
+                                .floats
+                                .as_deref_mut()
+                                .and_then(|bank| bank.get_mut(float_reg as usize))
+                                .ok_or(RuntimeError::Domain(
+                                    "HUMAN_GETACTANIMID float bank unavailable",
+                                ))?;
+                            *slot = anim_id as f32;
+                        }
+                    }
+                }
+            }
+            _ => return Err(RuntimeError::UnsupportedCommand(opcode)),
+        }
+        Ok(())
+    }
+
+    fn dispatch_human_speech_model_and_life(
+        &mut self,
+        state: &mut ResetState,
+        opcode: u32,
+    ) -> Result<(), RuntimeError> {
+        match opcode {
+            132 => {
+                // HUMAN_TALK (mafia-re C_program.cpp:5230-5252):
+                // p[0] = actor_reg, p[1] = speech_id, p[2] = kind.
+                let values = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(InstructionParameter::human_talk_parameter)
+                    .map(HumanTalkParameter::values)
+                    .ok_or(RuntimeError::Domain(
+                        "current human_talk parameter unavailable",
+                    ))?;
+                let actor_reg = values[0].unwrap_or(-1);
+                let speech_id = values[1].unwrap_or(0) as u32;
+                let kind = values[2].unwrap_or(0);
+                let actor = if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
+                    self.actor_register(actor_reg)
+                } else {
+                    None
+                };
+                self.effect(
+                    state,
+                    RuntimeEffect::HumanTalk {
+                        actor,
+                        speech_id,
+                        kind,
+                    },
+                )?;
+            }
+            82 => {
+                // HUMAN_LOOKTOACTOR (mafia-re C_program.cpp:4197):
+                // p[0] = actor_reg, p[1] = optional target_actor_reg (default -1),
+                // p[2] = optional flags (default 0).
+                let values = self.current_remaining_words(state)?;
+                let actor_reg = values.first().copied().flatten().unwrap_or(-1);
+                let target_reg = values.get(1).copied().flatten().unwrap_or(-1);
+                if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
+                    if let Some(actor) = self.actor_register(actor_reg) {
+                        let target = if target_reg >= 0 && (*self.actor_count as i32) > target_reg {
+                            self.actor_register(target_reg)
+                        } else {
+                            None
+                        };
+                        self.effect(state, RuntimeEffect::HumanLookToActor { actor, target })?;
+                    }
+                }
+            }
+            352 => {
+                // HUMAN_CANDIE (mafia-re C_program.cpp:7470):
+                // scalar int flag toggling whether the program's owner human can die.
+                let value = self.value_at(state)?;
+                self.effect(
+                    state,
+                    RuntimeEffect::HumanCanDie {
+                        actor: *self.owner,
+                        can_die: value != 0,
+                    },
+                )?;
+            }
+            128 => {
+                // HUMAN_CHANGEMODEL (mafia-re game/mission/C_program.cpp:5164-5172):
+                // S_name_params: actor register + quoted model filename.
+                let Some(&ExtendedParameter::HumanChangeModel {
+                    register,
+                    name: full_name,
+                    name_len: full_len,
+                }) = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(InstructionParameter::extended_parameter)
+                else {
+                    return Err(RuntimeError::Domain(
+                        "current human_changemodel parameter unavailable",
+                    ));
+                };
+                if register >= 0 && (*self.actor_count as i32) > register {
+                    if let Some(actor) = self.actor_register(register) {
+                        let mut name = [0u8; 48];
+                        let copy_len = (full_len as usize).min(name.len());
+                        name[..copy_len].copy_from_slice(&full_name[..copy_len]);
+                        self.effect(
+                            state,
+                            RuntimeEffect::HumanChangeModel {
+                                actor,
+                                name,
+                                name_len: copy_len as u8,
+                            },
+                        )?;
+                    }
+                }
+            }
+            131 => {
+                // HUMAN_DEATH (mafia-re game/mission/C_program.cpp:5187-5195):
+                // scalar actor reg -> DeathActorAdd(actor).
+                let reg = self.value_at(state)?;
+                if reg >= 0 && (*self.actor_count as i32) > reg {
+                    if let Some(actor) = self.actor_register(reg) {
+                        self.effect(state, RuntimeEffect::HumanDeath { actor })?;
+                    }
+                }
+            }
+            224 => {
+                // HUMAN_STOPTALK (mafia-re game/mission/C_program.cpp:6374-6384):
+                // scalar human actor reg -> DeathHumanTalk(human).
+                let reg = self.value_at(state)?;
+                if reg >= 0 && (*self.actor_count as i32) > reg {
+                    if let Some(actor) = self.actor_register(reg) {
+                        self.effect(state, RuntimeEffect::HumanStopTalk { actor })?;
+                    }
+                }
+            }
+            _ => return Err(RuntimeError::UnsupportedCommand(opcode)),
+        }
+        Ok(())
+    }
+
+    fn dispatch_human_car_ops(
+        &mut self,
+        state: &mut ResetState,
+        opcode: u32,
+        advance: &mut Advance,
+    ) -> Result<(), RuntimeError> {
+        match opcode {
             101 => {
                 // COMPAREOWNERWITHEX (mafia-re fe7e746
                 // game/mission/C_program.cpp:4418-4437): compares human's live
@@ -333,36 +524,162 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     }
                 }
             }
-            82 => {
-                // HUMAN_LOOKTOACTOR (mafia-re C_program.cpp:4197):
-                // p[0] = actor_reg, p[1] = optional target_actor_reg (default -1),
-                // p[2] = optional flags (default 0).
-                let values = self.current_remaining_words(state)?;
-                let actor_reg = values.first().copied().flatten().unwrap_or(-1);
-                let target_reg = values.get(1).copied().flatten().unwrap_or(-1);
-                if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
-                    if let Some(actor) = self.actor_register(actor_reg) {
-                        let target = if target_reg >= 0 && (*self.actor_count as i32) > target_reg {
-                            self.actor_register(target_reg)
-                        } else {
-                            None
-                        };
-                        self.effect(state, RuntimeEffect::HumanLookToActor { actor, target })?;
+            105 => {
+                // Original CMD_HUMAN_GETOWNER (mafia-re 113b5b6
+                // game/mission/C_program.cpp:4325-4339, dispatching
+                // C_program::Process GAME 0x46d3b0; C_human::GetCar GAME
+                // 0x47b7b0): with out-of-range registers or a missing source
+                // actor breaks leaving the destination untouched, like the
+                // native register guards. A resolved non-human advances
+                // without dest write (native type gate). A human writes its
+                // live car latch (null becomes empty). The three-conjunct
+                // nulling gate (GetCar()->GetType() == ACTOR_CAR plus
+                // action_state != HUMAN_ACTION_CAR 9 per C_human.h:145 with
+                // seat > -1) needs enter-car AI and stays DEFERRED: the car
+                // latch is an untyped ActorReferenceId, so the type conjunct
+                // is deferred with the seat/action writers. Only a refusing
+                // world stops dispatch.
+                let pair = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(|parameter| parameter.pair_parameter())
+                    .map(|parameter| parameter.values())
+                    .ok_or(RuntimeError::Domain(
+                        "current getowner parameter unavailable",
+                    ))?;
+                let (src, dst) = (
+                    pair[0].ok_or(RuntimeError::Domain("current getowner source unavailable"))?,
+                    pair[1].ok_or(RuntimeError::Domain(
+                        "current getowner destination unavailable",
+                    ))?,
+                );
+                if src < 0
+                    || dst < 0
+                    || (*self.actor_count as i32) <= src
+                    || (*self.actor_count as i32) <= dst
+                {
+                    // Native register guards break first.
+                } else if let Some(actor) = self.actor_register(src) {
+                    let car = self
+                        .backend
+                        .lookup_world()
+                        .map_err(RuntimeError::Lookup)?
+                        .human_car(actor)
+                        .map_err(RuntimeError::Lookup)?;
+                    if let Some(car) = car {
+                        let actors = self.actors.as_mut().ok_or(RuntimeError::Domain(
+                            "actor bank unavailable for admitted count",
+                        ))?;
+                        let slot = actors.get_mut(dst as usize).ok_or(RuntimeError::Domain(
+                            "actor destination outside admitted bank",
+                        ))?;
+                        *slot = car
+                            .map_or(RuntimeReferenceSlot::Empty, RuntimeReferenceSlot::Reference);
                     }
                 }
             }
-            352 => {
-                // HUMAN_CANDIE (mafia-re C_program.cpp:7470):
-                // scalar int flag toggling whether the program's owner human can die.
-                let value = self.value_at(state)?;
-                self.effect(
-                    state,
-                    RuntimeEffect::HumanCanDie {
-                        actor: *self.owner,
-                        can_die: value != 0,
-                    },
-                )?;
+            143 => {
+                // mafia-re 2a0d9f5 game/mission/C_program.cpp:5374-5380.
+                // ISCARUSABLE stores 1.0 or 0.0. A missing register or
+                // resolved non-car leaves the destination unchanged.
+                let pair = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(|parameter| parameter.pair_parameter())
+                    .map(|parameter| parameter.values())
+                    .ok_or(RuntimeError::Domain(
+                        "current iscarusable parameter unavailable",
+                    ))?;
+                let (areg, freg) = (
+                    pair[0].ok_or(RuntimeError::Domain(
+                        "current iscarusable actor unavailable",
+                    ))?,
+                    pair[1].ok_or(RuntimeError::Domain(
+                        "current iscarusable float register unavailable",
+                    ))?,
+                );
+                if areg < 0
+                    || freg < 0
+                    || (*self.actor_count as i32) <= areg
+                    || (*self.float_count as i32) <= freg
+                {
+                } else if let Some(actor) = self.actor_register(areg) {
+                    let usable = self
+                        .backend
+                        .lookup_world()
+                        .map_err(RuntimeError::Lookup)?
+                        .is_car_usable(actor)
+                        .map_err(RuntimeError::Lookup)?;
+                    if let Some(usable) = usable {
+                        let bank = self.floats.as_mut().ok_or(RuntimeError::Domain(
+                            "float bank unavailable for admitted count",
+                        ))?;
+                        let slot = bank.get_mut(freg as usize).ok_or(RuntimeError::Domain(
+                            "float destination outside admitted bank",
+                        ))?;
+                        *slot = if usable { 1.0 } else { 0.0 };
+                    }
+                }
             }
+            170 => {
+                // HUMAN_FROMCAR (mafia-re game/mission/C_program.cpp:5647-5670):
+                // p[0] = human actor reg, p[1] = destination exit frame reg.
+                let [actor_reg, frame_reg] = self.pair_ints(state)?;
+                if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
+                    if let Some(human) = self.actor_register(actor_reg) {
+                        if let Some(frame) = self.frame_operand("HUMAN_FROMCAR", frame_reg)? {
+                            self.effect(state, RuntimeEffect::HumanFromCar { human, frame })?;
+                        }
+                    }
+                }
+            }
+            338 => {
+                // HUMAN_ENTERTOTRUCK (mafia-re game/mission/C_program.cpp:7859-7878):
+                // p[0] = human actor reg, p[1] = truck actor reg, p[2] = enter flag.
+                let words = self.current_remaining_words(state)?;
+                let [Some(human_reg), Some(truck_reg), Some(enter)] = words[..] else {
+                    return Err(RuntimeError::Domain(
+                        "HUMAN_ENTERTOTRUCK requires three parameters",
+                    ));
+                };
+                let act_count = *self.actor_count as i32;
+                if human_reg >= 0
+                    && human_reg < act_count
+                    && truck_reg >= 0
+                    && truck_reg < act_count
+                {
+                    if let (Some(human), Some(truck)) = (
+                        self.actor_register(human_reg),
+                        self.actor_register(truck_reg),
+                    ) {
+                        self.effect(
+                            state,
+                            RuntimeEffect::SetpieceOp {
+                                op: SetpieceOpKind::HumanEnterToTruck,
+                                target: SetpieceTarget::ActorPair(human, truck),
+                                arg0: i32::from(enter != 0),
+                                arg1: 0,
+                                arg2_bits: 0,
+                            },
+                        )?;
+                    }
+                }
+            }
+            _ => return Err(RuntimeError::UnsupportedCommand(opcode)),
+        }
+        Ok(())
+    }
+
+    fn dispatch_human_spatial_ops(
+        &mut self,
+        state: &mut ResetState,
+        opcode: u32,
+    ) -> Result<(), RuntimeError> {
+        match opcode {
             57 => {
                 // Original CMD_GETACTORSDIST (mafia-re 113b5b6
                 // game/mission/C_program.cpp:3631-3650, dispatching
@@ -473,105 +790,50 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     // Bad or missing actor registers leave the stored 0.0.
                 }
             }
-            105 => {
-                // Original CMD_HUMAN_GETOWNER (mafia-re 113b5b6
-                // game/mission/C_program.cpp:4325-4339, dispatching
-                // C_program::Process GAME 0x46d3b0; C_human::GetCar GAME
-                // 0x47b7b0): with out-of-range registers or a missing source
-                // actor breaks leaving the destination untouched, like the
-                // native register guards. A resolved non-human advances
-                // without dest write (native type gate). A human writes its
-                // live car latch (null becomes empty). The three-conjunct
-                // nulling gate (GetCar()->GetType() == ACTOR_CAR plus
-                // action_state != HUMAN_ACTION_CAR 9 per C_human.h:145 with
-                // seat > -1) needs enter-car AI and stays DEFERRED: the car
-                // latch is an untyped ActorReferenceId, so the type conjunct
-                // is deferred with the seat/action writers. Only a refusing
-                // world stops dispatch.
-                let pair = self
-                    .instructions
-                    .active()
-                    .get(state.program_counter as usize)
-                    .and_then(|instruction| instruction.parameter.as_ref())
-                    .and_then(|parameter| parameter.pair_parameter())
-                    .map(|parameter| parameter.values())
-                    .ok_or(RuntimeError::Domain(
-                        "current getowner parameter unavailable",
-                    ))?;
-                let (src, dst) = (
-                    pair[0].ok_or(RuntimeError::Domain("current getowner source unavailable"))?,
-                    pair[1].ok_or(RuntimeError::Domain(
-                        "current getowner destination unavailable",
-                    ))?,
-                );
-                if src < 0
-                    || dst < 0
-                    || (*self.actor_count as i32) <= src
-                    || (*self.actor_count as i32) <= dst
-                {
-                    // Native register guards break first.
-                } else if let Some(actor) = self.actor_register(src) {
-                    let car = self
-                        .backend
-                        .lookup_world()
-                        .map_err(RuntimeError::Lookup)?
-                        .human_car(actor)
-                        .map_err(RuntimeError::Lookup)?;
-                    if let Some(car) = car {
-                        let actors = self.actors.as_mut().ok_or(RuntimeError::Domain(
-                            "actor bank unavailable for admitted count",
-                        ))?;
-                        let slot = actors.get_mut(dst as usize).ok_or(RuntimeError::Domain(
-                            "actor destination outside admitted bank",
-                        ))?;
-                        *slot = car
+            116 => {
+                // FINDNEARACTOR (mafia-re game/mission/C_program.cpp:4895-4924):
+                // p[0] = source actor reg, p[1] = dest actor reg, p[2] = ACTOR_* type code.
+                let words = self.current_remaining_words(state)?;
+                let [Some(src_reg), Some(dst_reg), Some(actor_type)] = words[..] else {
+                    return Err(RuntimeError::Domain(
+                        "FINDNEARACTOR requires three parameters",
+                    ));
+                };
+                let act_count = *self.actor_count as i32;
+                if src_reg >= 0 && src_reg < act_count && dst_reg >= 0 && dst_reg < act_count {
+                    if let Some(source) = self.actor_register(src_reg) {
+                        let found =
+                            self.backend
+                                .script_find_near_actor(source, actor_type, *self.owner)?;
+                        let slot = self
+                            .actors
+                            .as_deref_mut()
+                            .and_then(|bank| bank.get_mut(dst_reg as usize))
+                            .ok_or(RuntimeError::Domain(
+                                "FINDNEARACTOR destination actor bank unavailable",
+                            ))?;
+                        *slot = found
                             .map_or(RuntimeReferenceSlot::Empty, RuntimeReferenceSlot::Reference);
                     }
                 }
             }
-            143 => {
-                // mafia-re 2a0d9f5 game/mission/C_program.cpp:5374-5380.
-                // ISCARUSABLE stores 1.0 or 0.0. A missing register or
-                // resolved non-car leaves the destination unchanged.
-                let pair = self
-                    .instructions
-                    .active()
-                    .get(state.program_counter as usize)
-                    .and_then(|instruction| instruction.parameter.as_ref())
-                    .and_then(|parameter| parameter.pair_parameter())
-                    .map(|parameter| parameter.values())
-                    .ok_or(RuntimeError::Domain(
-                        "current iscarusable parameter unavailable",
-                    ))?;
-                let (areg, freg) = (
-                    pair[0].ok_or(RuntimeError::Domain(
-                        "current iscarusable actor unavailable",
-                    ))?,
-                    pair[1].ok_or(RuntimeError::Domain(
-                        "current iscarusable float register unavailable",
-                    ))?,
-                );
-                if areg < 0
-                    || freg < 0
-                    || (*self.actor_count as i32) <= areg
-                    || (*self.float_count as i32) <= freg
-                {
-                } else if let Some(actor) = self.actor_register(areg) {
-                    let usable = self
-                        .backend
-                        .lookup_world()
-                        .map_err(RuntimeError::Lookup)?
-                        .is_car_usable(actor)
-                        .map_err(RuntimeError::Lookup)?;
-                    if let Some(usable) = usable {
-                        let bank = self.floats.as_mut().ok_or(RuntimeError::Domain(
-                            "float bank unavailable for admitted count",
-                        ))?;
-                        let slot = bank.get_mut(freg as usize).ok_or(RuntimeError::Domain(
-                            "float destination outside admitted bank",
-                        ))?;
-                        *slot = if usable { 1.0 } else { 0.0 };
-                    }
+            _ => return Err(RuntimeError::UnsupportedCommand(opcode)),
+        }
+        Ok(())
+    }
+
+    fn dispatch_human_stack_and_events(
+        &mut self,
+        state: &mut ResetState,
+        opcode: u32,
+    ) -> Result<(), RuntimeError> {
+        match opcode {
+            211 => {
+                // GETACTIVEPLAYER (C_program.cpp:5830-5837):
+                // actor_regs[reg] = act_mission->GetGame()->GetPlayer().
+                let reg = self.value_at(state)?;
+                if reg >= 0 && (*self.actor_count as i32) > reg {
+                    self.effect(state, RuntimeEffect::GetActivePlayer(reg as usize))?;
                 }
             }
             151 | 152 | 215 | 216 => {
@@ -640,169 +902,6 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     Some(_) => {}
                 }
             }
-            116 => {
-                // FINDNEARACTOR (mafia-re game/mission/C_program.cpp:4895-4924):
-                // p[0] = source actor reg, p[1] = dest actor reg, p[2] = ACTOR_* type code.
-                let words = self.current_remaining_words(state)?;
-                let [Some(src_reg), Some(dst_reg), Some(actor_type)] = words[..] else {
-                    return Err(RuntimeError::Domain(
-                        "FINDNEARACTOR requires three parameters",
-                    ));
-                };
-                let act_count = *self.actor_count as i32;
-                if src_reg >= 0 && src_reg < act_count && dst_reg >= 0 && dst_reg < act_count {
-                    if let Some(source) = self.actor_register(src_reg) {
-                        let found =
-                            self.backend
-                                .script_find_near_actor(source, actor_type, *self.owner)?;
-                        let slot = self
-                            .actors
-                            .as_deref_mut()
-                            .and_then(|bank| bank.get_mut(dst_reg as usize))
-                            .ok_or(RuntimeError::Domain(
-                                "FINDNEARACTOR destination actor bank unavailable",
-                            ))?;
-                        *slot = found
-                            .map_or(RuntimeReferenceSlot::Empty, RuntimeReferenceSlot::Reference);
-                    }
-                }
-            }
-            128 => {
-                // HUMAN_CHANGEMODEL (mafia-re game/mission/C_program.cpp:5164-5172):
-                // S_name_params: actor register + quoted model filename.
-                let Some(&ExtendedParameter::HumanChangeModel {
-                    register,
-                    name: full_name,
-                    name_len: full_len,
-                }) = self
-                    .instructions
-                    .active()
-                    .get(state.program_counter as usize)
-                    .and_then(|instruction| instruction.parameter.as_ref())
-                    .and_then(InstructionParameter::extended_parameter)
-                else {
-                    return Err(RuntimeError::Domain(
-                        "current human_changemodel parameter unavailable",
-                    ));
-                };
-                if register >= 0 && (*self.actor_count as i32) > register {
-                    if let Some(actor) = self.actor_register(register) {
-                        let mut name = [0u8; 48];
-                        let copy_len = (full_len as usize).min(name.len());
-                        name[..copy_len].copy_from_slice(&full_name[..copy_len]);
-                        self.effect(
-                            state,
-                            RuntimeEffect::HumanChangeModel {
-                                actor,
-                                name,
-                                name_len: copy_len as u8,
-                            },
-                        )?;
-                    }
-                }
-            }
-            131 => {
-                // HUMAN_DEATH (mafia-re game/mission/C_program.cpp:5187-5195):
-                // scalar actor reg -> DeathActorAdd(actor).
-                let reg = self.value_at(state)?;
-                if reg >= 0 && (*self.actor_count as i32) > reg {
-                    if let Some(actor) = self.actor_register(reg) {
-                        self.effect(state, RuntimeEffect::HumanDeath { actor })?;
-                    }
-                }
-            }
-            170 => {
-                // HUMAN_FROMCAR (mafia-re game/mission/C_program.cpp:5647-5670):
-                // p[0] = human actor reg, p[1] = destination exit frame reg.
-                let [actor_reg, frame_reg] = self.pair_ints(state)?;
-                if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
-                    if let Some(human) = self.actor_register(actor_reg) {
-                        if let Some(frame) = self.frame_operand("HUMAN_FROMCAR", frame_reg)? {
-                            self.effect(state, RuntimeEffect::HumanFromCar { human, frame })?;
-                        }
-                    }
-                }
-            }
-            224 => {
-                // HUMAN_STOPTALK (mafia-re game/mission/C_program.cpp:6374-6384):
-                // scalar human actor reg -> DeathHumanTalk(human).
-                let reg = self.value_at(state)?;
-                if reg >= 0 && (*self.actor_count as i32) > reg {
-                    if let Some(actor) = self.actor_register(reg) {
-                        self.effect(state, RuntimeEffect::HumanStopTalk { actor })?;
-                    }
-                }
-            }
-            222 => {
-                // HUMAN_HAVEBOX (mafia-re game/mission/C_program.cpp:1040-1052, 6335-6359):
-                // p[0] = human actor reg, p[1] = has_box float reg, p[2] = box_index float reg (-1 if omitted).
-                let words = self.current_remaining_words(state)?;
-                let [Some(actor_reg), Some(has_box_reg), Some(box_idx_reg)] = words[..] else {
-                    return Err(RuntimeError::Domain(
-                        "HUMAN_HAVEBOX requires three decoded slots",
-                    ));
-                };
-                if actor_reg >= 0
-                    && (*self.actor_count as i32) > actor_reg
-                    && has_box_reg >= 0
-                    && (*self.float_count as i32) > has_box_reg
-                {
-                    if let Some(actor) = self.actor_register(actor_reg) {
-                        if let Some(carried) = self.backend.script_human_have_box(actor)? {
-                            let flt_count = *self.float_count as i32;
-                            let bank = self.floats.as_deref_mut().ok_or(RuntimeError::Domain(
-                                "HUMAN_HAVEBOX float bank unavailable",
-                            ))?;
-                            let slot =
-                                bank.get_mut(has_box_reg as usize)
-                                    .ok_or(RuntimeError::Domain(
-                                        "HUMAN_HAVEBOX float register unavailable",
-                                    ))?;
-                            *slot = if carried.is_some() { 1.0 } else { 0.0 };
-                            if box_idx_reg >= 0 && box_idx_reg < flt_count {
-                                let idx_slot = bank.get_mut(box_idx_reg as usize).ok_or(
-                                    RuntimeError::Domain(
-                                        "HUMAN_HAVEBOX index register unavailable",
-                                    ),
-                                )?;
-                                *idx_slot = carried.map_or(-1.0, |idx| idx as f32);
-                            }
-                        }
-                    }
-                }
-            }
-            338 => {
-                // HUMAN_ENTERTOTRUCK (mafia-re game/mission/C_program.cpp:7859-7878):
-                // p[0] = human actor reg, p[1] = truck actor reg, p[2] = enter flag.
-                let words = self.current_remaining_words(state)?;
-                let [Some(human_reg), Some(truck_reg), Some(enter)] = words[..] else {
-                    return Err(RuntimeError::Domain(
-                        "HUMAN_ENTERTOTRUCK requires three parameters",
-                    ));
-                };
-                let act_count = *self.actor_count as i32;
-                if human_reg >= 0
-                    && human_reg < act_count
-                    && truck_reg >= 0
-                    && truck_reg < act_count
-                {
-                    if let (Some(human), Some(truck)) = (
-                        self.actor_register(human_reg),
-                        self.actor_register(truck_reg),
-                    ) {
-                        self.effect(
-                            state,
-                            RuntimeEffect::SetpieceOp {
-                                op: SetpieceOpKind::HumanEnterToTruck,
-                                target: SetpieceTarget::ActorPair(human, truck),
-                                arg0: i32::from(enter != 0),
-                                arg1: 0,
-                                arg2_bits: 0,
-                            },
-                        )?;
-                    }
-                }
-            }
             342 => {
                 // SETNPCKILLEVENT (mafia-re game/mission/C_program.cpp:1214-1231, 7903-7915):
                 // S_event_params: actor_reg, event_id, quoted NPC name pattern.
@@ -836,35 +935,55 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     }
                 }
             }
-            391 => {
-                // HUMAN_GETACTANIMID (mafia-re game/mission/C_program.cpp:8580-8593):
-                // p[0] = human actor reg, p[1] = float reg.
-                let [actor_reg, float_reg] = self.pair_ints(state)?;
-                if actor_reg >= 0
-                    && (*self.actor_count as i32) > actor_reg
-                    && float_reg >= 0
-                    && (*self.float_count as i32) > float_reg
-                {
-                    if let Some(actor) = self.actor_register(actor_reg) {
-                        if let Some(anim_id) = self.backend.script_human_act_anim_id(actor)? {
-                            let slot = self
-                                .floats
-                                .as_deref_mut()
-                                .and_then(|bank| bank.get_mut(float_reg as usize))
-                                .ok_or(RuntimeError::Domain(
-                                    "HUMAN_GETACTANIMID float bank unavailable",
-                                ))?;
-                            *slot = anim_id as f32;
-                        }
-                    }
-                }
-            }
             _ => return Err(RuntimeError::UnsupportedCommand(opcode)),
         }
         Ok(())
     }
 
     fn dispatch_actor_vehicle_and_frame(
+        &mut self,
+        state: &mut ResetState,
+        opcode: u32,
+        advance: &mut Advance,
+    ) -> Result<(), RuntimeError> {
+        match opcode {
+            14 | 16 | 17 | 124 | 125 | 173 | 206 | 233 | 249 | 250 | 256 | 299 => {
+                self.dispatch_frame_and_model_ops(state, opcode, advance)
+            }
+            58
+            | 106
+            | 107
+            | 140
+            | 169
+            | 193..=199
+            | 214
+            | 238
+            | 303
+            | 304
+            | 315
+            | 330
+            | 331
+            | 337
+            | 343
+            | 348
+            | 363
+            | 376
+            | 381
+            | 387
+            | 392 => self.vehicle_command(state, opcode),
+            147 | 148 | 149 | 150 | 191 | 235 => {
+                self.dispatch_car_physics_and_damage_ops(state, opcode)
+            }
+            141 | 162 | 203 | 390 => self.dispatch_car_doors_and_env_ops(state, opcode),
+            54 | 55 | 145 | 160 | 161 | 341 => self.dispatch_airplane_and_wagon_ops(state, opcode),
+            39 | 204 | 219 | 220 | 360 => {
+                self.dispatch_door_and_actor_lifecycle_ops(state, opcode)
+            }
+            _ => Err(RuntimeError::UnsupportedCommand(opcode)),
+        }
+    }
+
+    fn dispatch_frame_and_model_ops(
         &mut self,
         state: &mut ResetState,
         opcode: u32,
@@ -885,20 +1004,6 @@ impl<B: RuntimeBackend> Process<'_, B> {
                         .lookup_world()
                         .and_then(|world| world.link_frame_to(child, parent))
                         .map_err(RuntimeError::Lookup)?;
-                }
-            }
-            39 => {
-                // DOOR_LOCK (mafia-re C_program.cpp:3618-3625):
-                // mutates `DoorState::locked` on target `ACTOR_DOOR`.
-                let [actor_reg, locked] = self.pair_ints(state)?;
-                if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
-                    if let Some(actor) = self.actor_register(actor_reg) {
-                        self.backend
-                            .lookup_world()
-                            .map_err(RuntimeError::Lookup)?
-                            .set_door_locked(actor, locked != 0)
-                            .map_err(RuntimeError::Lookup)?;
-                    }
                 }
             }
             125 => {
@@ -939,30 +1044,6 @@ impl<B: RuntimeBackend> Process<'_, B> {
                             Some(id) => RuntimeReferenceSlot::Reference(id),
                             None => RuntimeReferenceSlot::Empty,
                         };
-                    }
-                }
-            }
-            360 => {
-                // DOOR_GETSTATE (mafia-re 2a0d9f5 game/mission/C_program.cpp:8137-8146).
-                let [actor_reg, float_reg] = self.pair_ints(state)?;
-                if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
-                    if let Some(actor) = self.actor_register(actor_reg) {
-                        if let Some(door_state) = self.backend.script_door_state(actor)? {
-                            if float_reg >= 0 && (*self.float_count as i32) > float_reg {
-                                let slot = self
-                                    .floats
-                                    .as_deref_mut()
-                                    .and_then(|bank| bank.get_mut(float_reg as usize))
-                                    .ok_or(RuntimeError::Domain(
-                                        "door state float register unavailable",
-                                    ))?;
-                                *slot = door_state as f32;
-                                crate::native_precision::record_binary32_store(
-                                    door_state as f64,
-                                    *slot,
-                                );
-                            }
-                        }
                     }
                 }
             }
@@ -1012,29 +1093,91 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     )?;
                 }
             }
-            58
-            | 106
-            | 107
-            | 140
-            | 169
-            | 193..=199
-            | 214
-            | 238
-            | 303
-            | 304
-            | 315
-            | 330
-            | 331
-            | 337
-            | 343
-            | 348
-            | 363
-            | 376
-            | 381
-            | 387
-            | 392 => {
-                self.vehicle_command(state, opcode)?;
+            206 => {
+                // DESTROY_PHYSICALOBJECT (mafia-re game/mission/C_program.cpp:7480-7497):
+                // scalar frame reg identifying temporary ACTOR_PUBLIC_PHYSICS to remove.
+                let reg = self.value_at(state)?;
+                if let Some(frame) = self.frame_operand("DESTROY_PHYSICALOBJECT", reg)? {
+                    self.effect(state, RuntimeEffect::DestroyPhysicalObject { frame })?;
+                }
             }
+            249 | 256 => {
+                // FRM_GETPOS (249, C_program.cpp:6674-6689) and
+                // FRM_GETWORLDPOS (256, C_program.cpp:7324-7334):
+                // p[0] = frame reg, p[1] = start of 3 consecutive float regs [x, y, z].
+                let [frame_reg, float_reg] = self.pair_ints(state)?;
+                let op_name = if opcode == 249 {
+                    "FRM_GETPOS"
+                } else {
+                    "FRM_GETWORLDPOS"
+                };
+                if let Some(frame) = self.frame_operand(op_name, frame_reg)? {
+                    if float_reg >= 0
+                        && float_reg
+                            .checked_add(2)
+                            .is_some_and(|last| last < *self.float_count as i32)
+                    {
+                        let pos = if opcode == 249 {
+                            self.backend.script_frame_local_pos(frame)?
+                        } else {
+                            self.backend.script_frame_world_pos(frame)?
+                        };
+                        let idx = float_reg as usize;
+                        let dst = self
+                            .floats
+                            .as_deref_mut()
+                            .and_then(|bank| bank.get_mut(idx..idx + 3))
+                            .ok_or(RuntimeError::Domain(
+                                "frame position float bank unavailable",
+                            ))?;
+                        dst.copy_from_slice(&pos);
+                    }
+                }
+            }
+            16 => {
+                // FRM_ISON (mafia-re game/mission/C_program.cpp:8602-8612):
+                // p[0] = frame reg, p[1] = float reg (null frame leaves dst untouched).
+                let [frame_reg, float_reg] = self.pair_ints(state)?;
+                if let Some(frame) = self.frame_operand("FRM_ISON", frame_reg)? {
+                    if float_reg >= 0 && (*self.float_count as i32) > float_reg {
+                        let on = self.backend.script_frame_is_on(frame)?;
+                        let slot = self
+                            .floats
+                            .as_deref_mut()
+                            .and_then(|bank| bank.get_mut(float_reg as usize))
+                            .ok_or(RuntimeError::Domain("FRM_ISON float bank unavailable"))?;
+                        *slot = if on { 1.0 } else { 0.0 };
+                    }
+                }
+            }
+            173 => {
+                // SETMODELTOCAR (mafia-re game/mission/C_program.cpp:5679-5697):
+                // scalar frame reg identifying a FRAME_MODEL parented to a car model.
+                let reg = self.value_at(state)?;
+                if let Some(frame) = self.frame_operand("SETMODELTOCAR", reg)? {
+                    self.effect(
+                        state,
+                        RuntimeEffect::SetpieceOp {
+                            op: SetpieceOpKind::SetModelToCar,
+                            target: SetpieceTarget::Frame(frame),
+                            arg0: 0,
+                            arg1: 0,
+                            arg2_bits: 0,
+                        },
+                    )?;
+                }
+            }
+            _ => return Err(RuntimeError::UnsupportedCommand(opcode)),
+        }
+        Ok(())
+    }
+
+    fn dispatch_car_physics_and_damage_ops(
+        &mut self,
+        state: &mut ResetState,
+        opcode: u32,
+    ) -> Result<(), RuntimeError> {
+        match opcode {
             147 => {
                 // Original CMD_CAR_GETSPEED (mafia-re 113b5b6
                 // game/mission/C_program.cpp:4994-5000, dispatching
@@ -1081,16 +1224,6 @@ impl<B: RuntimeBackend> Process<'_, B> {
                         ))?;
                         *slot = speed * 3.6;
                     }
-                }
-            }
-            204 => {
-                let register = self.value_at(state)?;
-                if let Some(actor) = self.actor_register(register) {
-                    self.backend
-                        .lookup_world()
-                        .map_err(RuntimeError::Lookup)?
-                        .force_human_fall(actor)
-                        .map_err(RuntimeError::Lookup)?;
                 }
             }
             149 => {
@@ -1187,69 +1320,139 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     }
                 }
             }
-            206 => {
-                // DESTROY_PHYSICALOBJECT (mafia-re game/mission/C_program.cpp:7480-7497):
-                // scalar frame reg identifying temporary ACTOR_PUBLIC_PHYSICS to remove.
-                let reg = self.value_at(state)?;
-                if let Some(frame) = self.frame_operand("DESTROY_PHYSICALOBJECT", reg)? {
-                    self.effect(state, RuntimeEffect::DestroyPhysicalObject { frame })?;
-                }
-            }
             235 => {
                 // CARDAMAGEVISIBLE (mafia-re game/mission/C_program.cpp:6542-6556):
                 // scalar flag toggling player car damage HUD visibility.
                 let on = self.value_at(state)?;
                 self.effect(state, RuntimeEffect::CarDamageVisible(on != 0))?;
             }
-            249 | 256 => {
-                // FRM_GETPOS (249, C_program.cpp:6674-6689) and
-                // FRM_GETWORLDPOS (256, C_program.cpp:7324-7334):
-                // p[0] = frame reg, p[1] = start of 3 consecutive float regs [x, y, z].
-                let [frame_reg, float_reg] = self.pair_ints(state)?;
-                let op_name = if opcode == 249 {
-                    "FRM_GETPOS"
-                } else {
-                    "FRM_GETWORLDPOS"
+            _ => return Err(RuntimeError::UnsupportedCommand(opcode)),
+        }
+        Ok(())
+    }
+
+    fn dispatch_car_doors_and_env_ops(
+        &mut self,
+        state: &mut ResetState,
+        opcode: u32,
+    ) -> Result<(), RuntimeError> {
+        match opcode {
+            141 => {
+                // CAR_SETDOOROPEN (mafia-re game/mission/C_program.cpp:1463-1472, 5337-5355):
+                // value1 = car actor reg, value2 = seat index (>= 0),
+                // value = open percentage (* 0.01f, clamped to [0.0, 1.0]).
+                let Some(&ExtendedParameter::IntIntFloat {
+                    value1: actor_reg,
+                    value2: seat,
+                    value: open_pct,
+                }) = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(InstructionParameter::extended_parameter)
+                else {
+                    return Err(RuntimeError::Domain(
+                        "current car_setdooropen parameter unavailable",
+                    ));
                 };
-                if let Some(frame) = self.frame_operand(op_name, frame_reg)? {
-                    if float_reg >= 0
-                        && float_reg
-                            .checked_add(2)
-                            .is_some_and(|last| last < *self.float_count as i32)
-                    {
-                        let pos = if opcode == 249 {
-                            self.backend.script_frame_local_pos(frame)?
-                        } else {
-                            self.backend.script_frame_world_pos(frame)?
-                        };
-                        let idx = float_reg as usize;
-                        let dst = self
-                            .floats
-                            .as_deref_mut()
-                            .and_then(|bank| bank.get_mut(idx..idx + 3))
-                            .ok_or(RuntimeError::Domain(
-                                "frame position float bank unavailable",
-                            ))?;
-                        dst.copy_from_slice(&pos);
+                if seat >= 0 && actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
+                    if let Some(car) = self.actor_register(actor_reg) {
+                        let open = (open_pct * 0.01f32).clamp(0.0, 1.0);
+                        self.effect(
+                            state,
+                            RuntimeEffect::SetpieceOp {
+                                op: SetpieceOpKind::CarSetDoorOpen,
+                                target: SetpieceTarget::Actor(car),
+                                arg0: seat,
+                                arg1: 0,
+                                arg2_bits: open.to_bits(),
+                            },
+                        )?;
                     }
                 }
             }
-            16 => {
-                // FRM_ISON (mafia-re game/mission/C_program.cpp:8602-8612):
-                // p[0] = frame reg, p[1] = float reg (null frame leaves dst untouched).
-                let [frame_reg, float_reg] = self.pair_ints(state)?;
-                if let Some(frame) = self.frame_operand("FRM_ISON", frame_reg)? {
-                    if float_reg >= 0 && (*self.float_count as i32) > float_reg {
-                        let on = self.backend.script_frame_is_on(frame)?;
-                        let slot = self
-                            .floats
-                            .as_deref_mut()
-                            .and_then(|bank| bank.get_mut(float_reg as usize))
-                            .ok_or(RuntimeError::Domain("FRM_ISON float bank unavailable"))?;
-                        *slot = if on { 1.0 } else { 0.0 };
+            162 => {
+                // CAR_SETSPECCOLL (mafia-re game/mission/C_program.cpp:5565-5590):
+                // p[0] = car actor reg, p[1] = enable flag.
+                let [actor_reg, enable] = self.pair_ints(state)?;
+                if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
+                    if let Some(car) = self.actor_register(actor_reg) {
+                        self.effect(
+                            state,
+                            RuntimeEffect::SetpieceOp {
+                                op: SetpieceOpKind::CarSetSpecColl,
+                                target: SetpieceTarget::Actor(car),
+                                arg0: i32::from(enable != 0),
+                                arg1: 0,
+                                arg2_bits: 0,
+                            },
+                        )?;
                     }
                 }
             }
+            203 => {
+                // CAR_INWATER (mafia-re game/mission/C_program.cpp:6010-6018):
+                // p[0] = car actor reg, p[1] = float reg.
+                let [actor_reg, float_reg] = self.pair_ints(state)?;
+                if actor_reg >= 0
+                    && (*self.actor_count as i32) > actor_reg
+                    && float_reg >= 0
+                    && (*self.float_count as i32) > float_reg
+                {
+                    if let Some(car) = self.actor_register(actor_reg) {
+                        if let Some(in_water) = self.backend.script_car_in_water(car)? {
+                            let slot = self
+                                .floats
+                                .as_deref_mut()
+                                .and_then(|bank| bank.get_mut(float_reg as usize))
+                                .ok_or(RuntimeError::Domain(
+                                    "CAR_INWATER float bank unavailable",
+                                ))?;
+                            *slot = if in_water { 1.0 } else { 0.0 };
+                        }
+                    }
+                }
+            }
+            390 => {
+                // POCZKURVENYCHBEDENCAR (mafia-re game/mission/C_program.cpp:8552-8564):
+                // p[0] = car actor reg, p[1] = float reg, p[2] = box group id.
+                let words = self.current_remaining_words(state)?;
+                let [Some(car_reg), Some(float_reg), Some(group_id)] = words[..] else {
+                    return Err(RuntimeError::Domain(
+                        "POCZKURVENYCHBEDENCAR requires three parameters",
+                    ));
+                };
+                if float_reg >= 0
+                    && (*self.float_count as i32) > float_reg
+                    && car_reg >= 0
+                    && (*self.actor_count as i32) > car_reg
+                {
+                    if let Some(car) = self.actor_register(car_reg) {
+                        if let Some(count) = self.backend.script_car_box_count(car, group_id)? {
+                            let slot = self
+                                .floats
+                                .as_deref_mut()
+                                .and_then(|bank| bank.get_mut(float_reg as usize))
+                                .ok_or(RuntimeError::Domain(
+                                    "POCZKURVENYCHBEDENCAR float bank unavailable",
+                                ))?;
+                            *slot = count as f32;
+                        }
+                    }
+                }
+            }
+            _ => return Err(RuntimeError::UnsupportedCommand(opcode)),
+        }
+        Ok(())
+    }
+
+    fn dispatch_airplane_and_wagon_ops(
+        &mut self,
+        state: &mut ResetState,
+        opcode: u32,
+    ) -> Result<(), RuntimeError> {
+        match opcode {
             54 => {
                 // AIRPLANE_START (mafia-re game/mission/C_program.cpp:1463-1472, 3860-3872):
                 // value1 = actor reg, value2 = mode, value = speed in km/h (converted to m/s).
@@ -1297,41 +1500,6 @@ impl<B: RuntimeBackend> Process<'_, B> {
                                 arg0: 0,
                                 arg1: 0,
                                 arg2_bits: 0,
-                            },
-                        )?;
-                    }
-                }
-            }
-            141 => {
-                // CAR_SETDOOROPEN (mafia-re game/mission/C_program.cpp:1463-1472, 5337-5355):
-                // value1 = car actor reg, value2 = seat index (>= 0),
-                // value = open percentage (* 0.01f, clamped to [0.0, 1.0]).
-                let Some(&ExtendedParameter::IntIntFloat {
-                    value1: actor_reg,
-                    value2: seat,
-                    value: open_pct,
-                }) = self
-                    .instructions
-                    .active()
-                    .get(state.program_counter as usize)
-                    .and_then(|instruction| instruction.parameter.as_ref())
-                    .and_then(InstructionParameter::extended_parameter)
-                else {
-                    return Err(RuntimeError::Domain(
-                        "current car_setdooropen parameter unavailable",
-                    ));
-                };
-                if seat >= 0 && actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
-                    if let Some(car) = self.actor_register(actor_reg) {
-                        let open = (open_pct * 0.01f32).clamp(0.0, 1.0);
-                        self.effect(
-                            state,
-                            RuntimeEffect::SetpieceOp {
-                                op: SetpieceOpKind::CarSetDoorOpen,
-                                target: SetpieceTarget::Actor(car),
-                                arg0: seat,
-                                arg1: 0,
-                                arg2_bits: open.to_bits(),
                             },
                         )?;
                     }
@@ -1406,18 +1574,18 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     }
                 }
             }
-            162 => {
-                // CAR_SETSPECCOLL (mafia-re game/mission/C_program.cpp:5565-5590):
-                // p[0] = car actor reg, p[1] = enable flag.
-                let [actor_reg, enable] = self.pair_ints(state)?;
+            341 => {
+                // AIRPLANESHOWDAMAGE (mafia-re game/mission/C_program.cpp:7895-7902):
+                // p[0] = airplane actor reg, p[1] = show flag.
+                let [actor_reg, show] = self.pair_ints(state)?;
                 if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
-                    if let Some(car) = self.actor_register(actor_reg) {
+                    if let Some(plane) = self.actor_register(actor_reg) {
                         self.effect(
                             state,
                             RuntimeEffect::SetpieceOp {
-                                op: SetpieceOpKind::CarSetSpecColl,
-                                target: SetpieceTarget::Actor(car),
-                                arg0: i32::from(enable != 0),
+                                op: SetpieceOpKind::AirplaneShowDamage,
+                                target: SetpieceTarget::Actor(plane),
+                                arg0: i32::from(show != 0),
                                 arg1: 0,
                                 arg2_bits: 0,
                             },
@@ -1425,44 +1593,63 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     }
                 }
             }
-            173 => {
-                // SETMODELTOCAR (mafia-re game/mission/C_program.cpp:5679-5697):
-                // scalar frame reg identifying a FRAME_MODEL parented to a car model.
-                let reg = self.value_at(state)?;
-                if let Some(frame) = self.frame_operand("SETMODELTOCAR", reg)? {
-                    self.effect(
-                        state,
-                        RuntimeEffect::SetpieceOp {
-                            op: SetpieceOpKind::SetModelToCar,
-                            target: SetpieceTarget::Frame(frame),
-                            arg0: 0,
-                            arg1: 0,
-                            arg2_bits: 0,
-                        },
-                    )?;
+            _ => return Err(RuntimeError::UnsupportedCommand(opcode)),
+        }
+        Ok(())
+    }
+
+    fn dispatch_door_and_actor_lifecycle_ops(
+        &mut self,
+        state: &mut ResetState,
+        opcode: u32,
+    ) -> Result<(), RuntimeError> {
+        match opcode {
+            39 => {
+                // DOOR_LOCK (mafia-re C_program.cpp:3618-3625):
+                // mutates `DoorState::locked` on target `ACTOR_DOOR`.
+                let [actor_reg, locked] = self.pair_ints(state)?;
+                if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
+                    if let Some(actor) = self.actor_register(actor_reg) {
+                        self.backend
+                            .lookup_world()
+                            .map_err(RuntimeError::Lookup)?
+                            .set_door_locked(actor, locked != 0)
+                            .map_err(RuntimeError::Lookup)?;
+                    }
                 }
             }
-            203 => {
-                // CAR_INWATER (mafia-re game/mission/C_program.cpp:6010-6018):
-                // p[0] = car actor reg, p[1] = float reg.
+            360 => {
+                // DOOR_GETSTATE (mafia-re 2a0d9f5 game/mission/C_program.cpp:8137-8146).
                 let [actor_reg, float_reg] = self.pair_ints(state)?;
-                if actor_reg >= 0
-                    && (*self.actor_count as i32) > actor_reg
-                    && float_reg >= 0
-                    && (*self.float_count as i32) > float_reg
-                {
-                    if let Some(car) = self.actor_register(actor_reg) {
-                        if let Some(in_water) = self.backend.script_car_in_water(car)? {
-                            let slot = self
-                                .floats
-                                .as_deref_mut()
-                                .and_then(|bank| bank.get_mut(float_reg as usize))
-                                .ok_or(RuntimeError::Domain(
-                                    "CAR_INWATER float bank unavailable",
-                                ))?;
-                            *slot = if in_water { 1.0 } else { 0.0 };
+                if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
+                    if let Some(actor) = self.actor_register(actor_reg) {
+                        if let Some(door_state) = self.backend.script_door_state(actor)? {
+                            if float_reg >= 0 && (*self.float_count as i32) > float_reg {
+                                let slot = self
+                                    .floats
+                                    .as_deref_mut()
+                                    .and_then(|bank| bank.get_mut(float_reg as usize))
+                                    .ok_or(RuntimeError::Domain(
+                                        "door state float register unavailable",
+                                    ))?;
+                                *slot = door_state as f32;
+                                crate::native_precision::record_binary32_store(
+                                    door_state as f64,
+                                    *slot,
+                                );
+                            }
                         }
                     }
+                }
+            }
+            204 => {
+                let register = self.value_at(state)?;
+                if let Some(actor) = self.actor_register(register) {
+                    self.backend
+                        .lookup_world()
+                        .map_err(RuntimeError::Lookup)?
+                        .force_human_fall(actor)
+                        .map_err(RuntimeError::Lookup)?;
                 }
             }
             219 => {
@@ -1520,53 +1707,6 @@ impl<B: RuntimeBackend> Process<'_, B> {
                                 arg2_bits: 0,
                             },
                         )?;
-                    }
-                }
-            }
-            341 => {
-                // AIRPLANESHOWDAMAGE (mafia-re game/mission/C_program.cpp:7895-7902):
-                // p[0] = airplane actor reg, p[1] = show flag.
-                let [actor_reg, show] = self.pair_ints(state)?;
-                if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
-                    if let Some(plane) = self.actor_register(actor_reg) {
-                        self.effect(
-                            state,
-                            RuntimeEffect::SetpieceOp {
-                                op: SetpieceOpKind::AirplaneShowDamage,
-                                target: SetpieceTarget::Actor(plane),
-                                arg0: i32::from(show != 0),
-                                arg1: 0,
-                                arg2_bits: 0,
-                            },
-                        )?;
-                    }
-                }
-            }
-            390 => {
-                // POCZKURVENYCHBEDENCAR (mafia-re game/mission/C_program.cpp:8552-8564):
-                // p[0] = car actor reg, p[1] = float reg, p[2] = box group id.
-                let words = self.current_remaining_words(state)?;
-                let [Some(car_reg), Some(float_reg), Some(group_id)] = words[..] else {
-                    return Err(RuntimeError::Domain(
-                        "POCZKURVENYCHBEDENCAR requires three parameters",
-                    ));
-                };
-                if float_reg >= 0
-                    && (*self.float_count as i32) > float_reg
-                    && car_reg >= 0
-                    && (*self.actor_count as i32) > car_reg
-                {
-                    if let Some(car) = self.actor_register(car_reg) {
-                        if let Some(count) = self.backend.script_car_box_count(car, group_id)? {
-                            let slot = self
-                                .floats
-                                .as_deref_mut()
-                                .and_then(|bank| bank.get_mut(float_reg as usize))
-                                .ok_or(RuntimeError::Domain(
-                                    "POCZKURVENYCHBEDENCAR float bank unavailable",
-                                ))?;
-                            *slot = count as f32;
-                        }
                     }
                 }
             }

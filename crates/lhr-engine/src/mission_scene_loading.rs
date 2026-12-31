@@ -1300,7 +1300,9 @@ impl MissionSceneLoader {
                 .release(camera.frame())
                 .map_err(|e| self.error(0x5415ef, format!("{e:?}")))?;
         }
-        let camera = self.camera.unwrap();
+        let Some(camera) = self.camera else {
+            return Err(self.error(0x5415f5, "missing active scene camera"));
+        };
         arena
             .camera_set_orthographic(camera, false)
             .map_err(|e| self.error(0x5415f5, format!("{e:?}")))?;
@@ -1344,9 +1346,12 @@ impl MissionSceneLoader {
                 }
                 0xafff => {
                     let bytes = input.read(8).map_err(|e| (0x544cc3, e))?;
+                    let [a0, a1, a2, a3, b0, b1, b2, b3]: [u8; 8] = bytes
+                        .try_into()
+                        .map_err(|_| (0x544cc3, "short 0xafff payload".to_string()))?;
                     self.mission_words = [
-                        Some(u32::from_le_bytes(bytes[..4].try_into().unwrap())),
-                        Some(u32::from_le_bytes(bytes[4..].try_into().unwrap())),
+                        Some(u32::from_le_bytes([a0, a1, a2, a3])),
+                        Some(u32::from_le_bytes([b0, b1, b2, b3])),
                     ];
                 }
                 0x3200 => {
@@ -1356,7 +1361,9 @@ impl MissionSceneLoader {
                         .map_err(|e| (0x54481d, format!("{e:?}")))?;
                 }
                 0x3010..=0x3013 => {
-                    let camera = self.camera.unwrap();
+                    let camera = self
+                        .camera
+                        .ok_or_else(|| (0x54187c, "missing active scene camera".into()))?;
                     match chunk.kind {
                         0x3012 => arena
                             .camera_set_orthographic(camera, true)
@@ -1384,8 +1391,11 @@ impl MissionSceneLoader {
                 }
                 0x3211 => {
                     let data = input.read(8).map_err(|e| (0x544715, e))?;
-                    let near = f32::from_bits(u32::from_le_bytes(data[..4].try_into().unwrap()));
-                    let far = f32::from_bits(u32::from_le_bytes(data[4..].try_into().unwrap()));
+                    let [n0, n1, n2, n3, f0, f1, f2, f3]: [u8; 8] = data
+                        .try_into()
+                        .map_err(|_| (0x544715, "short 0x3211 backdrop range".to_string()))?;
+                    let near = f32::from_bits(u32::from_le_bytes([n0, n1, n2, n3]));
+                    let far = f32::from_bits(u32::from_le_bytes([f0, f1, f2, f3]));
                     let far = if far < 3000. { 3000. } else { far };
                     arena
                         .scene_set_backdrop_range(self.scene, near, far)
@@ -1720,9 +1730,14 @@ impl MissionSceneLoader {
                                 e,
                             )
                         })?;
-                        let words = std::array::from_fn(|n| {
-                            u32::from_le_bytes(raw[n * 4..n * 4 + 4].try_into().unwrap())
-                        });
+                        let raw: [u8; 12] = raw
+                            .try_into()
+                            .map_err(|_| (0x541e52, "short object vector payload".to_string()))?;
+                        let words = [
+                            u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+                            u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+                            u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+                        ];
                         input.close_current().map_err(|e| (0x404ce0, e))?;
                         match field.kind {
                             0x20 => {
@@ -1739,9 +1754,15 @@ impl MissionSceneLoader {
                     }
                     0x22 => {
                         let raw = input.read(16).map_err(|e| (0x541ef7, e))?;
-                        let words = std::array::from_fn(|n| {
-                            u32::from_le_bytes(raw[n * 4..n * 4 + 4].try_into().unwrap())
-                        });
+                        let raw: [u8; 16] = raw
+                            .try_into()
+                            .map_err(|_| (0x541ef7, "short object rotation payload".to_string()))?;
+                        let words = [
+                            u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+                            u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+                            u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+                            u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
+                        ];
                         input.close_current().map_err(|e| (0x541f00, e))?;
                         self.object_fields.rotation = Some(words);
                         self.object_fields.flags |= 2;
@@ -1906,7 +1927,7 @@ impl MissionSceneLoader {
                         .graph
                         .world_matrix(key)
                         .map_err(|e| (0x544683, format!("{e:?}")))?;
-                    let position = world.elements[12..15].try_into().unwrap();
+                    let position = [world.elements[12], world.elements[13], world.elements[14]];
                     let _native_hresult = arena
                         .set_frame_sector_pos(self.scene, key, position)
                         .map_err(|e| (0x544683, format!("{e:?}")))?;
@@ -2010,9 +2031,12 @@ impl MissionSceneLoader {
                 }
                 0x4064 => {
                     let raw = input.read(8).map_err(|e| (0x5432c4, e))?;
+                    let raw: [u8; 8] = raw
+                        .try_into()
+                        .map_err(|_| (0x5432c4, "short sound cone payload".to_string()))?;
                     let args = [
-                        u32::from_le_bytes(raw[0..4].try_into().unwrap()),
-                        u32::from_le_bytes(raw[4..8].try_into().unwrap()),
+                        u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+                        u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
                     ];
                     input.close_current().map_err(|e| (0x404ce0, e))?;
                     audio
@@ -2022,10 +2046,13 @@ impl MissionSceneLoader {
                 }
                 0x4065 => {
                     let raw = input.read(12).map_err(|e| (0x543111, e))?;
+                    let raw: [u8; 12] = raw
+                        .try_into()
+                        .map_err(|_| (0x543111, "short sound range payload".to_string()))?;
                     let args = [
-                        u32::from_le_bytes(raw[0..4].try_into().unwrap()),
-                        u32::from_le_bytes(raw[4..8].try_into().unwrap()),
-                        u32::from_le_bytes(raw[8..12].try_into().unwrap()),
+                        u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+                        u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+                        u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
                         1.0f32.to_bits(),
                     ];
                     input.close_current().map_err(|e| (0x404ce0, e))?;
@@ -2036,9 +2063,15 @@ impl MissionSceneLoader {
                 }
                 0x4068 => {
                     let raw = input.read(16).map_err(|e| (0x5435ac, e))?;
-                    let args: [u32; 4] = std::array::from_fn(|i| {
-                        u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap())
-                    });
+                    let raw: [u8; 16] = raw
+                        .try_into()
+                        .map_err(|_| (0x5435ac, "short sound extended range payload".to_string()))?;
+                    let args = [
+                        u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+                        u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+                        u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+                        u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
+                    ];
                     input.close_current().map_err(|e| (0x404ce0, e))?;
                     audio
                         .set_sound_range(&audio_id, args.map(f32::from_bits))
@@ -2196,10 +2229,18 @@ impl MissionSceneLoader {
         // Game5439bc reads+closes even when there is no frame or its type is
         // not DUMMY. Only the later Game546d10 helper writes the derived box.
         let raw = input.read(24).map_err(|e| (0x5439d6, e))?;
+        let raw: [u8; 24] = raw
+            .try_into()
+            .map_err(|_| (0x5439d6, "short dummy bound box payload".to_string()))?;
         let bounds = std::array::from_fn(|row| {
             std::array::from_fn(|axis| {
                 let at = (row * 3 + axis) * 4;
-                f32::from_bits(u32::from_le_bytes(raw[at..at + 4].try_into().unwrap()))
+                f32::from_bits(u32::from_le_bytes([
+                    raw[at],
+                    raw[at + 1],
+                    raw[at + 2],
+                    raw[at + 3],
+                ]))
             })
         });
         input.close_current().map_err(|e| (0x5439df, e))?;
@@ -2527,7 +2568,9 @@ impl MissionSceneLoader {
         arena
             .duplicate_owned_object_visual(new, key)
             .map_err(|e| (0x543a5c, format!("{e:?}")))?;
-        self.pending_visual_replacement.as_mut().unwrap().entry = 0x543a76;
+        if let Some(pending) = self.pending_visual_replacement.as_mut() {
+            pending.entry = 0x543a76;
+        }
         let parent = arena
             .links(key)
             .map_err(|e| (0x543a69, format!("{e:?}")))?
@@ -2535,7 +2578,9 @@ impl MissionSceneLoader {
         arena
             .link_frame(new, parent, 0)
             .map_err(|e| (0x543a76, format!("{e:?}")))?;
-        self.pending_visual_replacement.as_mut().unwrap().entry = 0x543a94;
+        if let Some(pending) = self.pending_visual_replacement.as_mut() {
+            pending.entry = 0x543a94;
+        }
         while let Some(child) = arena
             .links(key)
             .map_err(|e| (0x543a7b, format!("{e:?}")))?
@@ -2545,15 +2590,21 @@ impl MissionSceneLoader {
                 .link_frame(child, Some(new), 0)
                 .map_err(|e| (0x543a94, format!("{e:?}")))?;
         }
-        self.pending_visual_replacement.as_mut().unwrap().entry = 0x543aa6;
+        if let Some(pending) = self.pending_visual_replacement.as_mut() {
+            pending.entry = 0x543aa6;
+        }
         arena
             .update_frame(new)
             .map_err(|e| (0x543aa6, format!("{e:?}")))?;
-        self.pending_visual_replacement.as_mut().unwrap().entry = 0x543ab1;
+        if let Some(pending) = self.pending_visual_replacement.as_mut() {
+            pending.entry = 0x543ab1;
+        }
         arena
             .link_frame(key, None, 0)
             .map_err(|e| (0x543ab1, format!("{e:?}")))?;
-        self.pending_visual_replacement.as_mut().unwrap().entry = 0x543adc;
+        if let Some(pending) = self.pending_visual_replacement.as_mut() {
+            pending.entry = 0x543adc;
+        }
         let name = arena.frame(key).map_err(|e| (0x543ab6, format!("{e:?}")))?;
         let name = if name.name_is_null {
             Vec::new()
@@ -2590,27 +2641,37 @@ impl MissionSceneLoader {
                 .parent;
         }
         if let Some(model) = owner {
-            self.pending_visual_replacement.as_mut().unwrap().entry = 0x543b16;
+            if let Some(pending) = self.pending_visual_replacement.as_mut() {
+                pending.entry = 0x543b16;
+            }
             arena
                 .delete_frame(model, key)
                 .map_err(|e| (0x543b16, format!("{e:?}")))?;
-            self.pending_visual_replacement.as_mut().unwrap().entry = 0x543b1d;
+            if let Some(pending) = self.pending_visual_replacement.as_mut() {
+                pending.entry = 0x543b1d;
+            }
             arena
                 .add_frame(model, new)
                 .map_err(|e| (0x543b1d, format!("{e:?}")))?;
         } else {
-            self.pending_visual_replacement.as_mut().unwrap().entry = 0x543b2d;
+            if let Some(pending) = self.pending_visual_replacement.as_mut() {
+                pending.entry = 0x543b2d;
+            }
             arena
                 .scene_delete_frame(self.scene, key)
                 .map_err(|e| (0x543b2d, format!("{e:?}")))?;
-            self.pending_visual_replacement.as_mut().unwrap().entry = 0x543b37;
+            if let Some(pending) = self.pending_visual_replacement.as_mut() {
+                pending.entry = 0x543b37;
+            }
             arena
                 .scene_add_frame(self.scene, new)
                 .map_err(|e| (0x543b37, format!("{e:?}")))?;
         }
         self.current_frame = Some(reference);
         self.object_fields.flags |= 0x400;
-        self.pending_visual_replacement.as_mut().unwrap().entry = 0x543b4e;
+        if let Some(pending) = self.pending_visual_replacement.as_mut() {
+            pending.entry = 0x543b4e;
+        }
         arena
             .release(new)
             .map_err(|e| (0x543b4e, format!("{e:?}")))?;
@@ -2749,7 +2810,11 @@ impl MissionSceneLoader {
             ));
         };
         let model = crate::model_loading::ModelKey(key);
-        let requested = &self.pending_model_open.as_ref().unwrap().cache_name;
+        let requested = &self
+            .pending_model_open
+            .as_ref()
+            .ok_or_else(|| (0x54220a, "missing pending model open request".into()))?
+            .cache_name;
         let result = open(arena, model.root(), requested, ResourceOpenKind::Model)
             .map_err(|e| (0x54220a, e))?;
         if result >= 0 {
@@ -2850,10 +2915,16 @@ impl MissionSceneLoader {
                 }
                 0x26 => {
                     let bytes = input.read(12).map_err(|e| (0x5426b9, e))?;
+                    let bytes: [u8; 12] = bytes
+                        .try_into()
+                        .map_err(|_| (0x5426b9, "short light diffuse payload".to_string()))?;
                     let color = std::array::from_fn(|n| {
-                        f32::from_bits(u32::from_le_bytes(
-                            bytes[n * 4..n * 4 + 4].try_into().unwrap(),
-                        ))
+                        f32::from_bits(u32::from_le_bytes([
+                            bytes[n * 4],
+                            bytes[n * 4 + 1],
+                            bytes[n * 4 + 2],
+                            bytes[n * 4 + 3],
+                        ]))
                     });
                     input.close_current().map_err(|e| (0x5426c2, e))?;
                     arena
@@ -2873,10 +2944,23 @@ impl MissionSceneLoader {
                             e,
                         )
                     })?;
+                    let bytes: [u8; 8] = bytes.try_into().map_err(|_| {
+                        (
+                            if field.kind == 0x4043 {
+                                0x54276a
+                            } else {
+                                0x542aa5
+                            },
+                            "short light cone/range payload".to_string(),
+                        )
+                    })?;
                     let mut values: [f32; 2] = std::array::from_fn(|n| {
-                        f32::from_bits(u32::from_le_bytes(
-                            bytes[n * 4..n * 4 + 4].try_into().unwrap(),
-                        ))
+                        f32::from_bits(u32::from_le_bytes([
+                            bytes[n * 4],
+                            bytes[n * 4 + 1],
+                            bytes[n * 4 + 2],
+                            bytes[n * 4 + 3],
+                        ]))
                     });
                     input.close_current().map_err(|e| (0x404ce0, e))?;
                     if field.kind == 0x4043 {
@@ -2983,9 +3067,14 @@ impl MissionSceneLoader {
             let data = if matches!(field.kind, 20 | 21) {
                 {
                     let data = input.read(12).map_err(|e| (0x54443b, e))?;
-                    SectorSoundInput::Pan(std::array::from_fn(|i| {
-                        u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap())
-                    }))
+                    let data: [u8; 12] = data
+                        .try_into()
+                        .map_err(|_| (0x54443b, "short sector sound pan payload".to_string()))?;
+                    SectorSoundInput::Pan([
+                        u32::from_le_bytes([data[0], data[1], data[2], data[3]]),
+                        u32::from_le_bytes([data[4], data[5], data[6], data[7]]),
+                        u32::from_le_bytes([data[8], data[9], data[10], data[11]]),
+                    ])
                 }
             } else {
                 SectorSoundInput::Scalar(input.read_u32().map_err(|e| (0x5444a7, e))?)

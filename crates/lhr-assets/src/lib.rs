@@ -359,10 +359,12 @@ impl<'a> Reader<'a> {
         Ok(self.take(1)?[0])
     }
     fn u16(&mut self) -> Result<u16> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+        let bytes = self.take(2)?;
+        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
     }
     fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        let bytes = self.take(4)?;
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
     fn f(&mut self) -> Result<f32> {
         let v = f32::from_bits(self.u32()?);
@@ -381,7 +383,8 @@ impl<'a> Reader<'a> {
     fn raw_vec<const N: usize>(&mut self) -> Result<[f32; N]> {
         let bytes = self.take(N * 4)?;
         Ok(std::array::from_fn(|i| {
-            f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
+            let p = i * 4;
+            f32::from_le_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]])
         }))
     }
     fn string(&mut self) -> Result<String> {
@@ -390,7 +393,7 @@ impl<'a> Reader<'a> {
         if !b.is_ascii() || b.contains(&0) {
             return err("non-ASCII or NUL name unsupported");
         }
-        Ok(String::from_utf8(b.to_vec()).unwrap())
+        String::from_utf8(b.to_vec()).map_err(|_| Error("non-ASCII or NUL name unsupported".into()))
     }
 }
 struct FourDsReader<'a> {
@@ -486,7 +489,10 @@ fn read_sector_suffix(
     let mut portals = Vec::with_capacity(count);
     for _ in 0..count {
         let points = r.u8()? as usize;
-        let prefix = r.take(28)?.try_into().unwrap();
+        let prefix: [u8; 28] = r
+            .take(28)?
+            .try_into()
+            .map_err(|_| Error("truncated sector portal prefix".into()))?;
         let mut vertices = Vec::with_capacity(points);
         for _ in 0..points {
             vertices.push(r.raw_vec()?);
@@ -979,7 +985,12 @@ fn parse_four_ds_impl(
             dummy_bounds = Some(std::array::from_fn(|row| {
                 std::array::from_fn(|column| {
                     let offset = (row * 3 + column) * 4;
-                    f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+                    f32::from_le_bytes([
+                        bytes[offset],
+                        bytes[offset + 1],
+                        bytes[offset + 2],
+                        bytes[offset + 3],
+                    ])
                 })
             }));
         } else if kind == 10 {
@@ -988,9 +999,10 @@ fn parse_four_ds_impl(
             let bytes = r.take(68)?;
             joint = Some(JointRecord {
                 bone_matrix: std::array::from_fn(|i| {
-                    f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
+                    let p = i * 4;
+                    f32::from_le_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]])
                 }),
-                index: u32::from_le_bytes(bytes[64..68].try_into().unwrap()),
+                index: u32::from_le_bytes([bytes[64], bytes[65], bytes[66], bytes[67]]),
             });
         } else if kind == 2 {
             light = Some(LightRecord {
@@ -1033,7 +1045,13 @@ fn parse_four_ds_impl(
                         .iter()
                         .map(|vertex| {
                             std::array::from_fn(|i| {
-                                f32::from_le_bytes(vertex[i * 4..i * 4 + 4].try_into().unwrap())
+                                let p = i * 4;
+                                f32::from_le_bytes([
+                                    vertex[p],
+                                    vertex[p + 1],
+                                    vertex[p + 2],
+                                    vertex[p + 3],
+                                ])
                             })
                         })
                         .collect(),
@@ -1043,18 +1061,20 @@ fn parse_four_ds_impl(
                         .iter()
                         .map(|face| {
                             std::array::from_fn(|i| {
-                                u16::from_le_bytes(face[i * 2..i * 2 + 2].try_into().unwrap())
+                                let p = i * 2;
+                                u16::from_le_bytes([face[p], face[p + 1]])
                             })
                         })
                         .collect(),
                 });
             } else {
+                let header = sector_header.ok_or_else(|| Error("missing sector header".into()))?;
                 sector = Some(read_sector_suffix(
                     &mut r.r,
                     vertices,
                     faces,
                     geometry_bytes,
-                    sector_header.unwrap(),
+                    header,
                     &mut total_sector_bytes,
                 )?);
             }
@@ -1070,7 +1090,7 @@ fn parse_four_ds_impl(
                     return err("lensflare material reference outside table");
                 }
                 glows.push(LensflareGlowRecord {
-                    position: f32::from_le_bytes(glow[..4].try_into().unwrap()),
+                    position: f32::from_le_bytes([glow[0], glow[1], glow[2], glow[3]]),
                     material: material_id - 1,
                 });
             }
@@ -1121,7 +1141,13 @@ fn parse_four_ds_impl(
                     .iter()
                     .map(|vertex| {
                         std::array::from_fn(|i| {
-                            f32::from_le_bytes(vertex[i * 4..i * 4 + 4].try_into().unwrap())
+                            let p = i * 4;
+                            f32::from_le_bytes([
+                                vertex[p],
+                                vertex[p + 1],
+                                vertex[p + 2],
+                                vertex[p + 3],
+                            ])
                         })
                     })
                     .collect(),
@@ -1131,7 +1157,8 @@ fn parse_four_ds_impl(
                     .iter()
                     .map(|face| {
                         std::array::from_fn(|i| {
-                            u16::from_le_bytes(face[i * 2..i * 2 + 2].try_into().unwrap())
+                            let p = i * 2;
+                            u16::from_le_bytes([face[p], face[p + 1]])
                         })
                     })
                     .collect(),
@@ -1385,7 +1412,7 @@ fn parse_four_ds_impl(
             if allow_billboard {
                 billboards.push(BillboardSource {
                     frame_index: frames.len(),
-                    rot_axis_word: u32::from_le_bytes(raw[..4].try_into().unwrap()),
+                    rot_axis_word: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
                     axis_mode_byte: raw[4],
                 });
             }
@@ -2270,7 +2297,10 @@ pub fn decode_windows1250(bytes: &[u8]) -> Result<String> {
         if byte >= 128 && code == 0 {
             return err("undefined Windows-1250 byte");
         }
-        output.push(char::from_u32(code).unwrap());
+        let Some(ch) = char::from_u32(code) else {
+            return err("undefined Windows-1250 byte");
+        };
+        output.push(ch);
     }
     Ok(output)
 }
