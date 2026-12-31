@@ -37557,6 +37557,1878 @@
       "symbol": "lhr_decomp_parity::vc6_racecam_carc_parity::GmMenuBase::on_key",
       "tier": "contract",
       "evidence": "VC6-matched game/ui/g_menu.h:190 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9220",
+      "va": "0x5d9220",
+      "name": "GM_Component::AfterMove",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmComponent::after_move",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2019 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9260",
+      "va": "0x5d9260",
+      "name": "GM_Component::IsOverActive",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmComponent::is_over_active",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2022 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d92c0",
+      "va": "0x5d92c0",
+      "name": "GM_Component::SetText",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmComponent::set_text",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2025 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d92e0",
+      "va": "0x5d92e0",
+      "name": "GM_Component::GetFloat",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmComponent::get_float",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2028 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d92f0",
+      "va": "0x5d92f0",
+      "name": "GM_Nahrada::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmNahrada::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2031 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9300",
+      "va": "0x5d9300",
+      "name": "GM_Nahrada::GetClientOrigin",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmNahrada::get_client_origin",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2034 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9330",
+      "va": "0x5d9330",
+      "name": "GM_Component::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmComponent::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2037 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9340",
+      "va": "0x5d9340",
+      "name": "GM_Component::GetClientOrigin",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmComponent::get_client_origin",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2040 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9360",
+      "va": "0x5d9360",
+      "name": "GM_Component::GetBool",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmComponent::get_bool",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2043 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9430",
+      "va": "0x5d9430",
+      "name": "GM_UpUp::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmUpUp::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2046 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9440",
+      "va": "0x5d9440",
+      "name": "GM_UpUp::Draw",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmUpUp::draw",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2049 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9530",
+      "va": "0x5d9530",
+      "name": "GM_Window::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmWindow::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2052 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9540",
+      "va": "0x5d9540",
+      "name": "GM_Window::GetClientOrigin",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmWindow::get_client_origin",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2055 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9570",
+      "va": "0x5d9570",
+      "name": "GM_Window::Draw",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmWindow::draw",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2058 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9900",
+      "va": "0x5d9900",
+      "name": "GM_WindowClean::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmWindowClean::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2061 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9910",
+      "va": "0x5d9910",
+      "name": "GM_Grid::CanBeParent",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmWindowClean::can_be_parent",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2065 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9a20",
+      "va": "0x5d9a20",
+      "name": "GM_WindowScroll::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmWindowScroll::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2068 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9a30",
+      "va": "0x5d9a30",
+      "name": "GM_WindowScroll::GetClientOrigin",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmWindowScroll::get_client_origin",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2071 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9a50",
+      "va": "0x5d9a50",
+      "name": "GM_WindowScroll::IsOverActive",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmWindowScroll::is_over_active",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2074 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9ab0",
+      "va": "0x5d9ab0",
+      "name": "GM_WindowScroll::SetFloat",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmWindowScroll::set_float",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2077 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9af0",
+      "va": "0x5d9af0",
+      "name": "GM_WindowScroll::SetRangeFloat",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmWindowScroll::set_range_float",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2080 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9b50",
+      "va": "0x5d9b50",
+      "name": "GM_WindowScroll::GetFloat",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmWindowScroll::get_float",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2083 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9b60",
+      "va": "0x5d9b60",
+      "name": "GM_WindowScroll::GetRangeFloat",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmWindowScroll::get_range_float",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2086 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9b80",
+      "va": "0x5d9b80",
+      "name": "GM_WindowScroll::Draw",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmWindowScroll::draw",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2089 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9e10",
+      "va": "0x5d9e10",
+      "name": "GM_WindowScroll::Mouse",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmWindowScroll::mouse",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2095 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9f00",
+      "va": "0x5d9f00",
+      "name": "GM_WindowScroll::Key",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmWindowScroll::key",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2098 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da080",
+      "va": "0x5da080",
+      "name": "GM_StaticText::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmStaticText::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2104 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da090",
+      "va": "0x5da090",
+      "name": "GM_StaticText::Draw",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmStaticText::draw",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2107 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da1e0",
+      "va": "0x5da1e0",
+      "name": "GM_StaticTextMem::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmStaticTextMem::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2110 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da1f0",
+      "va": "0x5da1f0",
+      "name": "GM_StaticTextMem::SetText",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmStaticTextMem::set_text",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2113 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da220",
+      "va": "0x5da220",
+      "name": "GM_StaticTextMem::Draw",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmStaticTextMem::draw",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2116 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da3a0",
+      "va": "0x5da3a0",
+      "name": "GM_StaticTextNum::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmStaticTextNum::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2119 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da3b0",
+      "va": "0x5da3b0",
+      "name": "GM_StaticTextNum::SetDword",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmStaticTextNum::set_dword",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2122 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da3f0",
+      "va": "0x5da3f0",
+      "name": "GM_StaticTextTime::Draw",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmStaticTextTime::draw",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2125 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da560",
+      "va": "0x5da560",
+      "name": "GM_StaticTextTime::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmStaticTextTime::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2128 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da6c0",
+      "va": "0x5da6c0",
+      "name": "GM_Line::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmLine::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2134 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da6d0",
+      "va": "0x5da6d0",
+      "name": "GM_Line::Draw",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmLine::draw",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2137 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da7e0",
+      "va": "0x5da7e0",
+      "name": "GM_Rectangle::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmRectangle::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2140 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da7f0",
+      "va": "0x5da7f0",
+      "name": "GM_Rectangle::Draw",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmRectangle::draw",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2143 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da930",
+      "va": "0x5da930",
+      "name": "GM_Orezavac::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmOrezavac::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2146 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1daa60",
+      "va": "0x5daa60",
+      "name": "GM_RectangleTexture::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmRectangleTexture::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2152 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1daa70",
+      "va": "0x5daa70",
+      "name": "GM_RectangleTexture::SetString",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmRectangleTexture::set_string",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2155 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1daaa0",
+      "va": "0x5daaa0",
+      "name": "GM_RectangleTexture::Draw",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmRectangleTexture::draw",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2158 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dac60",
+      "va": "0x5dac60",
+      "name": "GM_ProgressBar::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmProgressBar::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2167 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dadb0",
+      "va": "0x5dadb0",
+      "name": "GM_MenuItem::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmMenuItem::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2173 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dadc0",
+      "va": "0x5dadc0",
+      "name": "GM_MenuItem::Draw",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmMenuItem::draw",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2176 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dae60",
+      "va": "0x5dae60",
+      "name": "GM_MenuItem::Mouse",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmMenuItem::mouse",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2179 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1daf50",
+      "va": "0x5daf50",
+      "name": "GM_MenuItemMem::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmMenuItemMem::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2182 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1daf60",
+      "va": "0x5daf60",
+      "name": "GM_Button::Key",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmMenuItem::key",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2186 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1db0a0",
+      "va": "0x5db0a0",
+      "name": "GM_MenuItemNum::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmMenuItemNum::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2189 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1db0b0",
+      "va": "0x5db0b0",
+      "name": "GM_MenuItemNum::SetRangeDword",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmMenuItemNum::set_range_dword",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2192 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1db0f0",
+      "va": "0x5db0f0",
+      "name": "GM_MenuItemNum::SetDword",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_a_parity::GmMenuItemNum::set_dword",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2195 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1db370",
+      "va": "0x5db370",
+      "name": "GM_MenuItemNum::Key",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmMenuItemNum::key",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2204 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1db510",
+      "va": "0x5db510",
+      "name": "GM_RaceRoundItem::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmRaceRoundItem::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2207 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1db520",
+      "va": "0x5db520",
+      "name": "GM_RaceRoundItem::SetBool",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmRaceRoundItem::set_bool",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2210 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1db7a0",
+      "va": "0x5db7a0",
+      "name": "GM_Button::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmButton::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2216 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1db7b0",
+      "va": "0x5db7b0",
+      "name": "GM_Button::Draw",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmButton::draw",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2219 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1db960",
+      "va": "0x5db960",
+      "name": "GM_ButtonClean::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmButtonClean::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2222 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dba40",
+      "va": "0x5dba40",
+      "name": "GM_Slider::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmSlider::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2225 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dba50",
+      "va": "0x5dba50",
+      "name": "GM_Slider::SetFloat",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmSlider::set_float",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2228 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dba60",
+      "va": "0x5dba60",
+      "name": "GM_Slider::GetFloat",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmSlider::get_float",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2231 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dba70",
+      "va": "0x5dba70",
+      "name": "GM_Slider::Draw",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmSlider::draw",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2234 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dbc90",
+      "va": "0x5dbc90",
+      "name": "GM_Slider::Mouse",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmSlider::mouse",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2237 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dbda0",
+      "va": "0x5dbda0",
+      "name": "GM_Slider::Key",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmSlider::key",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2240 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dbf10",
+      "va": "0x5dbf10",
+      "name": "GM_SliderInteger::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmSliderInteger::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2243 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dbf20",
+      "va": "0x5dbf20",
+      "name": "GM_SliderInteger::SetDword",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmSliderInteger::set_dword",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2246 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dbf30",
+      "va": "0x5dbf30",
+      "name": "GM_SliderInteger::Draw",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmSliderInteger::draw",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2249 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dc170",
+      "va": "0x5dc170",
+      "name": "GM_SliderInteger::Mouse",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmSliderInteger::mouse",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2252 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dc290",
+      "va": "0x5dc290",
+      "name": "GM_SliderInteger::Key",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmSliderInteger::key",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2255 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dc450",
+      "va": "0x5dc450",
+      "name": "GM_NetPlayer::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmNetPlayer::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2258 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dc460",
+      "va": "0x5dc460",
+      "name": "GM_NetPlayer::SetPointer",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmNetPlayer::set_pointer",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2261 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dc470",
+      "va": "0x5dc470",
+      "name": "GM_NetPlayer::GetPointer",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmNetPlayer::get_pointer",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2264 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dc480",
+      "va": "0x5dc480",
+      "name": "GM_NetPlayer::Draw",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmNetPlayer::draw",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2267 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dc700",
+      "va": "0x5dc700",
+      "name": "GM_ButtonClean::Mouse",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmButtonClean::mouse",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2270 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dc850",
+      "va": "0x5dc850",
+      "name": "GM_TextEdit::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmTextEdit::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2273 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dc8a0",
+      "va": "0x5dc8a0",
+      "name": "GM_TextEdit::GetText",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmTextEdit::get_text",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2279 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dc8b0",
+      "va": "0x5dc8b0",
+      "name": "GM_TextEdit::SetDword",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmTextEdit::set_dword",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2282 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dc8f0",
+      "va": "0x5dc8f0",
+      "name": "GM_TextEdit::Key",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmTextEdit::key",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2285 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dc950",
+      "va": "0x5dc950",
+      "name": "GM_TextEdit::Draw",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmTextEdit::draw",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2288 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dcae0",
+      "va": "0x5dcae0",
+      "name": "GM_CheckBox::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmCheckBox::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2291 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dcaf0",
+      "va": "0x5dcaf0",
+      "name": "GM_CheckBox::Draw",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmCheckBox::draw",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2294 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dccc0",
+      "va": "0x5dccc0",
+      "name": "GM_CheckBox::SetBool",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmCheckBox::set_bool",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2297 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dccd0",
+      "va": "0x5dccd0",
+      "name": "GM_CheckBox::GetBool",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmCheckBox::get_bool",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2300 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dcce0",
+      "va": "0x5dcce0",
+      "name": "GM_CheckBox::Key",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmCheckBox::key",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2303 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dcd10",
+      "va": "0x5dcd10",
+      "name": "GM_CheckBox::Mouse",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmCheckBox::mouse",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2306 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dce20",
+      "va": "0x5dce20",
+      "name": "GM_ButtonSelect::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmButtonSelect::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2309 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dce30",
+      "va": "0x5dce30",
+      "name": "GM_SliderInteger::SetRangeDword",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmSliderInteger::set_range_dword",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2312 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dce50",
+      "va": "0x5dce50",
+      "name": "GM_ButtonSelect::Mouse",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmButtonSelect::mouse",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2315 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dce90",
+      "va": "0x5dce90",
+      "name": "GM_ButtonSelect::Key",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmButtonSelect::key",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2318 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dcfc0",
+      "va": "0x5dcfc0",
+      "name": "GM_ButtonSelectBool::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmButtonSelectBool::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2321 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dcfd0",
+      "va": "0x5dcfd0",
+      "name": "GM_ButtonSelectBool::SetRangeDword",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmButtonSelectBool::set_range_dword",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2324 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dd000",
+      "va": "0x5dd000",
+      "name": "GM_ButtonSelectBool::SetBool",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmButtonSelectBool::set_bool",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2327 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dd030",
+      "va": "0x5dd030",
+      "name": "GM_ButtonSelectBool::GetBool",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmButtonSelectBool::get_bool",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2330 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dd040",
+      "va": "0x5dd040",
+      "name": "GM_ButtonSelectBool::Draw",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmButtonSelectBool::draw",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2334 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dd0d0",
+      "va": "0x5dd0d0",
+      "name": "GM_ButtonSelectBool::Mouse",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmButtonSelectBool::mouse",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2337 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dd120",
+      "va": "0x5dd120",
+      "name": "GM_ButtonSelectBool::Key",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmButtonSelectBool::key",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2340 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dd290",
+      "va": "0x5dd290",
+      "name": "GM_EditNum::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmEditNum::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2343 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dd2a0",
+      "va": "0x5dd2a0",
+      "name": "GM_EditNum::SetRangeDword",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmEditNum::set_range_dword",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2346 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dd2e0",
+      "va": "0x5dd2e0",
+      "name": "GM_EditNum::SetDword",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmEditNum::set_dword",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2349 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dd320",
+      "va": "0x5dd320",
+      "name": "GM_EditNum::Draw",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmEditNum::draw",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2352 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dd4d0",
+      "va": "0x5dd4d0",
+      "name": "GM_EditNum::Key",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmEditNum::key",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2358 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1df350",
+      "va": "0x5df350",
+      "name": "GM_ListCars::SetPointer",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmListCars::set_pointer",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2362 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1df370",
+      "va": "0x5df370",
+      "name": "GM_ListCars::GetDword",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps_b_parity::GmListCars::get_dword",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps.h:2366 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dda80",
+      "va": "0x5dda80",
+      "name": "GM_Vidc::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmVidc::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:952 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dda90",
+      "va": "0x5dda90",
+      "name": "GM_Vidc::ForceUpdate",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmVidc::force_update",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:955 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1ddcb0",
+      "va": "0x5ddcb0",
+      "name": "GM_Vidc::Mouse",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmVidc::mouse",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:961 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1ddd40",
+      "va": "0x5ddd40",
+      "name": "GM_WaitForVid::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmWaitForVid::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:964 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1ddd50",
+      "va": "0x5ddd50",
+      "name": "GM_WaitForVid::OnCloseChild",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmWaitForVid::on_close_child",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:967 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1ddd90",
+      "va": "0x5ddd90",
+      "name": "GM_WaitForVid::OnClose",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmWaitForVid::on_close",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:973 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1de090",
+      "va": "0x5de090",
+      "name": "GM_SetControlToVid::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmSetControlToVid::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:980 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1de0d0",
+      "va": "0x5de0d0",
+      "name": "GM_SetControlToVid::OnKey",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmSetControlToVid::on_key",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:986 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1de0f0",
+      "va": "0x5de0f0",
+      "name": "GM_SetControlToVid::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmSetControlToVid::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:989 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1de210",
+      "va": "0x5de210",
+      "name": "GM_Vidc::Key",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmVidc::key",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:992 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1de610",
+      "va": "0x5de610",
+      "name": "GM_ComboBox::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmComboBox::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:996 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1de620",
+      "va": "0x5de620",
+      "name": "GM_ComboBox::SetPointer",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmComboBox::set_pointer",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:999 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1de650",
+      "va": "0x5de650",
+      "name": "GM_ComboBox::SetDword",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmComboBox::set_dword",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:1002 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1de690",
+      "va": "0x5de690",
+      "name": "GM_ComboBox::GetDword",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmComboBox::get_dword",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:1005 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1de6a0",
+      "va": "0x5de6a0",
+      "name": "GM_ComboBox::GetText",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmComboBox::get_text",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:1008 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1de6b0",
+      "va": "0x5de6b0",
+      "name": "GM_ComboBox::Draw",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmComboBox::draw",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:1011 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1de880",
+      "va": "0x5de880",
+      "name": "GM_ComboBox::Mouse",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmComboBox::mouse",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:1014 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1de930",
+      "va": "0x5de930",
+      "name": "GM_ComboMenu::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmComboMenu::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:1017 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1de940",
+      "va": "0x5de940",
+      "name": "GM_ComboMenu::OnCreate",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmComboMenu::on_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:1020 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1deaa0",
+      "va": "0x5deaa0",
+      "name": "GM_ComboMenu::OnClose",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmComboMenu::on_close",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:1023 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1deac0",
+      "va": "0x5deac0",
+      "name": "GM_ComboMenu::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmComboMenu::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:1026 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1deb30",
+      "va": "0x5deb30",
+      "name": "GM_ComboBox::Key",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmComboBox::key",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:1029 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1decb0",
+      "va": "0x5decb0",
+      "name": "GM_ComboWindow::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmComboWindow::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:1032 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dee10",
+      "va": "0x5dee10",
+      "name": "GM_ListBox::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmListBox::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:1038 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dee20",
+      "va": "0x5dee20",
+      "name": "GM_ListBox::SetPointer",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmListBox::set_pointer",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:1041 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1deeb0",
+      "va": "0x5deeb0",
+      "name": "GM_ListBox::GetPointer",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmListBox::get_pointer",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:1045 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1deec0",
+      "va": "0x5deec0",
+      "name": "GM_ListBox::Draw",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmListBox::draw",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:1048 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1df1c0",
+      "va": "0x5df1c0",
+      "name": "GM_ListBox::Key",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmListBox::key",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:1054 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1df340",
+      "va": "0x5df340",
+      "name": "GM_ListCars::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmListCars::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:1057 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1df360",
+      "va": "0x5df360",
+      "name": "GM_ListCars::SetDword",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmListCars::set_dword",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:1060 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1df380",
+      "va": "0x5df380",
+      "name": "GM_ListCars::Tick",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmListCars::tick",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:1063 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1df410",
+      "va": "0x5df410",
+      "name": "GM_ListCars::Draw",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmListCars::draw",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:1066 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1df760",
+      "va": "0x5df760",
+      "name": "GM_ViewScroll::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmViewScroll::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:1072 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1df770",
+      "va": "0x5df770",
+      "name": "GM_ViewScroll::GetRangeFloat",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmViewScroll::get_range_float",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:1075 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1df790",
+      "va": "0x5df790",
+      "name": "GM_ViewScroll::Mouse",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmViewScroll::mouse",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:1078 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1df8e0",
+      "va": "0x5df8e0",
+      "name": "GM_TextInput::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmTextInput::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:1081 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dfab0",
+      "va": "0x5dfab0",
+      "name": "GM_StaticTextBig::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmStaticTextBig::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:1084 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dfac0",
+      "va": "0x5dfac0",
+      "name": "GM_StaticTextBig::SetText",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmStaticTextBig::set_text",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:1087 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dfb60",
+      "va": "0x5dfb60",
+      "name": "GM_StaticTextBig::SetTextID",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmStaticTextBig::set_text_id",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:1090 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dfc30",
+      "va": "0x5dfc30",
+      "name": "GM_StaticTextBig::Draw",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmStaticTextBig::draw",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_comps2.h:1096 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dff60",
+      "va": "0x5dff60",
+      "name": "GM_Grid::Draw",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmGrid::draw",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_compsm.cpp:48 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e0420",
+      "va": "0x5e0420",
+      "name": "GM_Grid::GetType",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmGrid::get_type",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_compsm.h:111 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e0430",
+      "va": "0x5e0430",
+      "name": "GM_Grid::GetClientOrigin",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmGrid::get_client_origin",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_compsm.h:114 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e0450",
+      "va": "0x5e0450",
+      "name": "GM_Grid::IsOverActive",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmGrid::is_over_active",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_compsm.h:117 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e04b0",
+      "va": "0x5e04b0",
+      "name": "GM_Grid::SetFloat",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmGrid::set_float",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_compsm.h:120 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e04c0",
+      "va": "0x5e04c0",
+      "name": "GM_Grid::Mouse",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmGrid::mouse",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_compsm.h:123 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e0520",
+      "va": "0x5e0520",
+      "name": "GM_Grid::Key",
+      "symbol": "lhr_decomp_parity::vc6_menu_comps2_parity::GmGrid::key",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_compsm.h:126 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e3fd0",
+      "va": "0x5e3fd0",
+      "name": "GM_GarageEndOfMission::OnKey",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmGarageEndOfMission::on_key",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:2339 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e0930",
+      "va": "0x5e0930",
+      "name": "GM_GameMenuExit::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmGameMenuExit::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:618 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e0960",
+      "va": "0x5e0960",
+      "name": "GM_GameMenu::OnKey",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmGameMenu::on_key",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:633 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e0980",
+      "va": "0x5e0980",
+      "name": "GM_GameMenu::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmGameMenu::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:641 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e0ab0",
+      "va": "0x5e0ab0",
+      "name": "GM_GameMenuExit::OnCreate",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmGameMenuExit::on_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:667 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e0d40",
+      "va": "0x5e0d40",
+      "name": "GM_OptionsAudioVideo::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmOptionsAudioVideo::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:731 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e14a0",
+      "va": "0x5e14a0",
+      "name": "GM_OptionsControls::OnCreate",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmOptionsControls::on_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:875 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e1650",
+      "va": "0x5e1650",
+      "name": "GM_OptionsControls::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmOptionsControls::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:916 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e1a20",
+      "va": "0x5e1a20",
+      "name": "GM_FreeRide::OnCloseChild",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmFreeRide::on_close_child",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:1047 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e1d90",
+      "va": "0x5e1d90",
+      "name": "GM_FreeRideTrack::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmFreeRideTrack::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:1138 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e1da0",
+      "va": "0x5e1da0",
+      "name": "GM_FreeRideStart::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmFreeRideStart::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:1145 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e1dd0",
+      "va": "0x5e1dd0",
+      "name": "GM_FreeRideTrack::OnCreate",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmFreeRideTrack::on_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:1154 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e1e30",
+      "va": "0x5e1e30",
+      "name": "GM_FreeRideTrack::OnChange",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmFreeRideTrack::on_change",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:1171 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e1ec0",
+      "va": "0x5e1ec0",
+      "name": "GM_FreeRideTrack::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmFreeRideTrack::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:1198 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e1f90",
+      "va": "0x5e1f90",
+      "name": "GM_FreeRideStart::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmFreeRideStart::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:1241 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e2010",
+      "va": "0x5e2010",
+      "name": "GM_SimpleMessage::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmSimpleMessage::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:1270 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e2090",
+      "va": "0x5e2090",
+      "name": "GM_SimpleMessage::OnCreate",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmSimpleMessage::on_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:1286 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e21f0",
+      "va": "0x5e21f0",
+      "name": "GM_MessageBox::OnCreate",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmMessageBox::on_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:1349 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e2400",
+      "va": "0x5e2400",
+      "name": "GM_LoadGame::OnCreate",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmLoadGame::on_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:1456 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e2570",
+      "va": "0x5e2570",
+      "name": "GM_LoadGame::OnTick",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmLoadGame::on_tick",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:1490 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e26b0",
+      "va": "0x5e26b0",
+      "name": "GM_LoadGame::OnKey",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmLoadGame::on_key",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:1511 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e2750",
+      "va": "0x5e2750",
+      "name": "GM_LoadGame::OnMouse",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmLoadGame::on_mouse",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:1541 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e2810",
+      "va": "0x5e2810",
+      "name": "GM_LoadGame::OnChange",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmLoadGame::on_change",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:1566 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e2840",
+      "va": "0x5e2840",
+      "name": "GM_LoadGame::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmLoadGame::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:1575 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e2880",
+      "va": "0x5e2880",
+      "name": "GM_GameFailed::OnCreate",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmGameFailed::on_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:1588 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e2ac0",
+      "va": "0x5e2ac0",
+      "name": "GM_Inventory::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmInventory::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:1692 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e2ae0",
+      "va": "0x5e2ae0",
+      "name": "GM_Inventory::OnCreate",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmInventory::on_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:1705 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e2cc0",
+      "va": "0x5e2cc0",
+      "name": "GM_Inventory::OnCloseChild",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmInventory::on_close_child",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:1742 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e2d30",
+      "va": "0x5e2d30",
+      "name": "GM_Inventory::OnKey",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmInventory::on_key",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:1760 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e2e70",
+      "va": "0x5e2e70",
+      "name": "GM_Inventory::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmInventory::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:1807 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e2f20",
+      "va": "0x5e2f20",
+      "name": "GM_ItemPickUp::OnCreate",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmItemPickUp::on_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:1845 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e32c0",
+      "va": "0x5e32c0",
+      "name": "GM_ItemPickUp::OnKey",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmItemPickUp::on_key",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:1933 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e3480",
+      "va": "0x5e3480",
+      "name": "GM_ItemPickUp::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmItemPickUp::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:1985 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e3700",
+      "va": "0x5e3700",
+      "name": "GM_GunShop::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmGunShop::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:2071 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e3cd0",
+      "va": "0x5e3cd0",
+      "name": "GM_LoadProgress::OnKey",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmLoadProgress::on_key",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:2248 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e3da0",
+      "va": "0x5e3da0",
+      "name": "GM_GarageEndOfMission::OnCreate",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmGarageEndOfMission::on_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:2286 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e3fe0",
+      "va": "0x5e3fe0",
+      "name": "GM_GarageEndOfMission::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmGarageEndOfMission::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:2346 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e41b0",
+      "va": "0x5e41b0",
+      "name": "GM_GarageManager::OnCreate",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmGarageManager::on_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:2361 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e4450",
+      "va": "0x5e4450",
+      "name": "GM_GarageManager::OnKey",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmGarageManager::on_key",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:2415 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e4470",
+      "va": "0x5e4470",
+      "name": "GM_GarageManager::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmGarageManager::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:2429 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e4690",
+      "va": "0x5e4690",
+      "name": "GM_GarageSummary::OnCreate",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmGarageSummary::on_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:2463 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e48b0",
+      "va": "0x5e48b0",
+      "name": "GM_GarageSummary::OnKey",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmGarageSummary::on_key",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.cpp:2510 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1beaf0",
+      "va": "0x5beaf0",
+      "name": "GM_GameMenu::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmGameMenu::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.h:105 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x194f90",
+      "va": "0x594f90",
+      "name": "GM_ItemPickUp::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmItemPickUp::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.h:234 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e22d0",
+      "va": "0x5e22d0",
+      "name": "GM_MessageBox::OnKey",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmMessageBox::on_key",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.h:359 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e22f0",
+      "va": "0x5e22f0",
+      "name": "GM_MessageBox::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmMessageBox::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_func.h:362 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e84c0",
+      "va": "0x5e84c0",
+      "name": "GM_ProfileSelect::OnCreate",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmProfileSelect::on_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_start.cpp:16 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e86a0",
+      "va": "0x5e86a0",
+      "name": "GM_ProfileSelect::OnCloseChild",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmProfileSelect::on_close_child",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_start.cpp:65 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e88d0",
+      "va": "0x5e88d0",
+      "name": "GM_ProfileSelect::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmProfileSelect::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_start.cpp:111 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e8a40",
+      "va": "0x5e8a40",
+      "name": "GM_ProfileCreate::OnCreate",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmProfileCreate::on_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_start.cpp:139 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e8a80",
+      "va": "0x5e8a80",
+      "name": "GM_ProfileCreate::OnClose",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmProfileCreate::on_close",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_start.cpp:150 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e8aa0",
+      "va": "0x5e8aa0",
+      "name": "GM_ProfileCreate::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmProfileCreate::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_start.cpp:159 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e8b10",
+      "va": "0x5e8b10",
+      "name": "GM_ProfileDelete::OnCreate",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmProfileDelete::on_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_start.cpp:182 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e8c00",
+      "va": "0x5e8c00",
+      "name": "GM_ProfileDelete::OnCloseChild",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmProfileDelete::on_close_child",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_start.cpp:213 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e8c40",
+      "va": "0x5e8c40",
+      "name": "GM_ProfileDelete::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmProfileDelete::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_start.cpp:225 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x205010",
+      "va": "0x605010",
+      "name": "GM_ProfileSelect::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmProfileSelect::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_start.h:70 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e88b0",
+      "va": "0x5e88b0",
+      "name": "GM_ProfileCreate::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmProfileCreate::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_start.h:104 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e88c0",
+      "va": "0x5e88c0",
+      "name": "GM_ProfileDelete::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmProfileDelete::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_start.h:127 + unit test"
     }
   ],
   "vm": {
