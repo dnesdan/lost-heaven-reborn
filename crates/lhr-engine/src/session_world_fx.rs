@@ -1965,24 +1965,30 @@ fn push_frame_emitor_particles(
     );
 }
 
-/// Build the Z-buffered 3D GPU world FX quad batch in RH render space
-/// (`[x, y, -z]`) for explosions, Molotov fire pools, smoke trails, thrown
-/// projectiles, gunfire ballistics, and vehicle engine/exhaust smoke.
-pub fn build_session_world_fx(
+/// Shared per-frame camera, sun, and timing context for world FX emission helpers.
+#[derive(Clone, Copy)]
+struct WorldFxContext {
+    cam: CameraBasisRh,
+    cam_pc: [f32; 3],
+    cam_eye_pc: [f32; 3],
+    flame_up: [f32; 3],
+    sun_dir_pc: [f32; 3],
+    night_shadow_scale: f32,
+    safe_time: f32,
+}
+
+fn push_police_beacon_glows(
+    batch: &mut WorldFxBatch,
     session: &MissionLoadSession,
     summary: &GameplayTickSummary,
-    preview_seconds: f32,
-) -> WorldFxBatch {
-    let mut batch = WorldFxBatch::new();
-    let gs = session.gameplay_tick_state();
-    let safe_time = sanitize_seconds(preview_seconds);
-    let cam = derive_camera_basis_rh(summary);
+    ctx: &WorldFxContext,
+) {
     for_each_police_beacon(session, summary.camera_pos, |pos, [r, g, b]| {
         for (size, alpha) in [(0.23, 1.0), (0.83, 0.64)] {
             batch.push_billboard(
                 pos,
-                cam.right,
-                cam.up,
+                ctx.cam.right,
+                ctx.cam.up,
                 size,
                 size,
                 [r, g, b, alpha],
@@ -1992,13 +1998,14 @@ pub fn build_session_world_fx(
             );
         }
     });
-    // Keep upright fire tongues vertical unless looking nearly straight down.
-    let flame_up = if cam.fwd[1].abs() < 0.85 {
-        [0.0, 1.0, 0.0]
-    } else {
-        cam.up
-    };
+}
 
+fn push_explosion_fireballs(
+    batch: &mut WorldFxBatch,
+    session: &MissionLoadSession,
+    ctx: &WorldFxContext,
+) {
+    let gs = session.gameplay_tick_state();
     // 1. Active `NewExplosion` fireballs, layered flame tongues, and outer smoke shockwave.
     for exp in &gs.grenade_explosions.explosions {
         let alpha = exp.fireball_alpha();
@@ -2020,8 +2027,8 @@ pub fn build_session_world_fx(
         let smoke_alpha = (alpha * 0.62 * (0.35 + 0.65 * progress)).clamp(0.0, 0.75);
         batch.push_billboard(
             [center_rh[0], center_rh[1] + smoke_r * 0.42, center_rh[2]],
-            cam.right,
-            cam.up,
+            ctx.cam.right,
+            ctx.cam.up,
             smoke_r,
             smoke_r,
             [0.16, 0.14, 0.13, smoke_alpha],
@@ -2039,14 +2046,14 @@ pub fn build_session_world_fx(
         ];
         batch.push_billboard(
             [center_rh[0], center_rh[1] + core_r * 0.35, center_rh[2]],
-            cam.right,
-            cam.up,
+            ctx.cam.right,
+            ctx.cam.up,
             core_r,
             core_r,
             core_color,
             WorldFxKind::Glow,
             WorldFxBlend::Additive,
-            safe_time * 6.0,
+            ctx.safe_time * 6.0,
         );
 
         // 3 layered flickering orange-red flame tongues around blast center.
@@ -2056,7 +2063,7 @@ pub fn build_session_world_fx(
             let off = core_r * 0.36;
             let half_w = (core_r * (0.52 + 0.10 * (fi * 1.1).sin())).clamp(0.35, 6.0);
             let half_h =
-                (core_r * (0.78 + 0.14 * (fi * 1.7 + safe_time * 9.0).sin())).clamp(0.45, 7.5);
+                (core_r * (0.78 + 0.14 * (fi * 1.7 + ctx.safe_time * 9.0).sin())).clamp(0.45, 7.5);
             let tongue_pos = [
                 center_rh[0] + ang.cos() * off,
                 center_rh[1] + half_h * 0.72,
@@ -2064,8 +2071,8 @@ pub fn build_session_world_fx(
             ];
             batch.push_billboard(
                 tongue_pos,
-                cam.right,
-                flame_up,
+                ctx.cam.right,
+                ctx.flame_up,
                 half_w,
                 half_h,
                 [
@@ -2076,11 +2083,18 @@ pub fn build_session_world_fx(
                 ],
                 WorldFxKind::Flame,
                 WorldFxBlend::Additive,
-                safe_time * 8.0 + fi * 2.1,
+                ctx.safe_time * 8.0 + fi * 2.1,
             );
         }
     }
+}
 
+fn push_fire_zones_and_engine_fires(
+    batch: &mut WorldFxBatch,
+    session: &MissionLoadSession,
+    ctx: &WorldFxContext,
+) {
+    let gs = session.gameplay_tick_state();
     // 2. Share the flame renderer without creating a gameplay Molotov pool
     // beneath the engine or applying continuous damage to the escaping driver.
     let engines = gs
@@ -2105,13 +2119,13 @@ pub fn build_session_world_fx(
             1.5
         };
         let center_rh = reflect_z(pos);
-        let flicker_phase = sanitize_finite(phase) + safe_time * 7.5;
+        let flicker_phase = sanitize_finite(phase) + ctx.safe_time * 7.5;
 
         // Ground radial fire glow.
         batch.push_billboard(
             [center_rh[0], center_rh[1] + 0.22, center_rh[2]],
-            cam.right,
-            cam.up,
+            ctx.cam.right,
+            ctx.cam.up,
             (radius * 0.95).clamp(0.45, 3.5),
             (radius * 0.55).clamp(0.30, 1.8),
             [1.0, 0.48, 0.12, (0.55 * intensity).clamp(0.0, 0.85)],
@@ -2143,8 +2157,8 @@ pub fn build_session_world_fx(
                     center_rh[1] + half_h * 0.92,
                     center_rh[2] + oz,
                 ],
-                cam.right,
-                flame_up,
+                ctx.cam.right,
+                ctx.flame_up,
                 half_w,
                 half_h,
                 [
@@ -2163,8 +2177,9 @@ pub fn build_session_world_fx(
         if !small {
             for k in 0..2 {
                 let fk = k as f32;
-                let rise = (safe_time * 0.55 + sanitize_finite(phase) * 0.17 + fk * 0.5).fract();
-                let sway = (safe_time * 1.5 + fk * 2.3).sin() * 0.25 * rise;
+                let rise =
+                    (ctx.safe_time * 0.55 + sanitize_finite(phase) * 0.17 + fk * 0.5).fract();
+                let sway = (ctx.safe_time * 1.5 + fk * 2.3).sin() * 0.25 * rise;
                 let smoke_r = 0.55 + rise * 0.65;
                 let smoke_a = (0.42 * intensity * (1.0 - rise * 0.75)).clamp(0.0, 0.55);
                 batch.push_billboard(
@@ -2173,19 +2188,26 @@ pub fn build_session_world_fx(
                         center_rh[1] + 0.95 + rise * 2.4,
                         center_rh[2],
                     ],
-                    cam.right,
-                    cam.up,
+                    ctx.cam.right,
+                    ctx.cam.up,
                     smoke_r,
                     smoke_r,
                     [0.14, 0.13, 0.12, smoke_a],
                     WorldFxKind::Smoke,
                     WorldFxBlend::Alpha,
-                    safe_time * 1.4 + fk * 3.1,
+                    ctx.safe_time * 1.4 + fk * 3.1,
                 );
             }
         }
     }
+}
 
+fn push_explosion_smoke_and_projectiles(
+    batch: &mut WorldFxBatch,
+    session: &MissionLoadSession,
+    ctx: &WorldFxContext,
+) {
+    let gs = session.gameplay_tick_state();
     // 3. Rising `ExplosionSmokeTrail` puffs.
     for st in &gs.grenade_explosions.smoke_trails {
         let alpha = st.alpha();
@@ -2201,8 +2223,8 @@ pub fn build_session_world_fx(
         let pos_rh = reflect_z(st.pos);
         batch.push_billboard(
             pos_rh,
-            cam.right,
-            cam.up,
+            ctx.cam.right,
+            ctx.cam.up,
             half_size,
             half_size,
             [0.22, 0.21, 0.20, (alpha * 0.65).clamp(0.0, 0.75)],
@@ -2219,7 +2241,7 @@ pub fn build_session_world_fx(
         }
         let pos_rh = reflect_z(proj.pos);
         let spin = sanitize_finite(proj.spin_angle_rad);
-        let (rot_r, rot_u) = rotated_billboard_axes(cam.right, cam.up, spin);
+        let (rot_r, rot_u) = rotated_billboard_axes(ctx.cam.right, ctx.cam.up, spin);
         match proj.kind {
             ThrowableKind::Molotov => {
                 // Amber glass Molotov bottle silhouette.
@@ -2237,14 +2259,14 @@ pub fn build_session_world_fx(
                 // Flickering burning rag wick flame above the bottle.
                 batch.push_billboard(
                     [pos_rh[0], pos_rh[1] + 0.20, pos_rh[2]],
-                    cam.right,
-                    flame_up,
+                    ctx.cam.right,
+                    ctx.flame_up,
                     0.11,
                     0.20,
                     [1.0, 0.68, 0.16, 0.95],
                     WorldFxKind::Flame,
                     WorldFxBlend::Additive,
-                    safe_time * 12.0 + spin,
+                    ctx.safe_time * 12.0 + spin,
                 );
             }
             ThrowableKind::FragGrenade => {
@@ -2263,7 +2285,15 @@ pub fn build_session_world_fx(
             }
         }
     }
+}
 
+fn push_ballistics_fx(
+    batch: &mut WorldFxBatch,
+    session: &MissionLoadSession,
+    summary: &GameplayTickSummary,
+    ctx: &WorldFxContext,
+) {
+    let gs = session.gameplay_tick_state();
     // 5. Gunfire `BallisticsFxState` (3D muzzle star, 3D tracer beams, casings, impact sparks).
     let bfx = &gs.ballistics_fx;
     let star_alpha = bfx.muzzle_star_alpha();
@@ -2275,11 +2305,11 @@ pub fn build_session_world_fx(
             1.0
         };
         let half_size = 0.22 * scale * (0.65 + 0.35 * star_alpha);
-        let phase = safe_time * 19.0 + bfx.muzzle_star_ms as f32 * 0.17;
+        let phase = ctx.safe_time * 19.0 + bfx.muzzle_star_ms as f32 * 0.17;
         batch.push_billboard(
             muzzle_rh,
-            cam.right,
-            cam.up,
+            ctx.cam.right,
+            ctx.cam.up,
             half_size,
             half_size,
             [1.0, 0.80, 0.36, (star_alpha * 0.95).clamp(0.0, 1.0)],
@@ -2289,8 +2319,8 @@ pub fn build_session_world_fx(
         );
         batch.push_billboard(
             muzzle_rh,
-            cam.right,
-            cam.up,
+            ctx.cam.right,
+            ctx.cam.up,
             half_size * 0.72,
             half_size * 0.72,
             [1.0, 0.90, 0.55, (star_alpha * 0.62).clamp(0.0, 1.0)],
@@ -2321,7 +2351,7 @@ pub fn build_session_world_fx(
         batch.push_beam(
             reflect_z(ws),
             reflect_z(we),
-            cam.eye,
+            ctx.cam.eye,
             half_width,
             color,
             WorldFxBlend::Additive,
@@ -2349,7 +2379,7 @@ pub fn build_session_world_fx(
             })
             .unwrap_or(2.0);
         let spin = (casing.age_ms as f32 * 0.001) * (14.0 + vel_speed * 3.0) + wp[0] * 3.1;
-        let (rot_r, rot_u) = rotated_billboard_axes(cam.right, cam.up, spin);
+        let (rot_r, rot_u) = rotated_billboard_axes(ctx.cam.right, ctx.cam.up, spin);
         let (color, half_w, half_h) = if casing.is_shotgun_hull {
             ([0.78, 0.14, 0.12, alpha], 0.018, 0.042)
         } else {
@@ -2382,8 +2412,8 @@ pub fn build_session_world_fx(
         let half_size = 0.06 + 0.05 * alpha;
         batch.push_billboard(
             reflect_z(wp),
-            cam.right,
-            cam.up,
+            ctx.cam.right,
+            ctx.cam.up,
             half_size,
             half_size,
             [1.0, 0.78, 0.28, (alpha * 0.95).clamp(0.0, 1.0)],
@@ -2392,94 +2422,102 @@ pub fn build_session_world_fx(
             0.0,
         );
     }
+}
 
+fn push_vehicle_smoke_fx(
+    batch: &mut WorldFxBatch,
+    session: &MissionLoadSession,
+    summary: &GameplayTickSummary,
+    ctx: &WorldFxContext,
+) {
+    let gs = session.gameplay_tick_state();
     // 6. Vehicle engine-damage smoke & exhaust smoke when driving.
-    if gs.in_car.is_some() && !gs.player_vehicle_disabled() {
-        let car_pos = sanitize_vec3(summary.player_pos);
-        let (fwd_pc, right_pc) = horizontal_basis_pc(summary.player_yaw);
+    if gs.in_car.is_none() || gs.player_vehicle_disabled() {
+        return;
+    }
+    let car_pos = sanitize_vec3(summary.player_pos);
+    let (fwd_pc, right_pc) = horizontal_basis_pc(summary.player_yaw);
 
-        let eng_alpha = sanitize_finite(gs.engine_smoke_alpha).clamp(0.0, 1.0);
-        if eng_alpha > 0.02 {
-            let hood_pc = [
-                car_pos[0] + fwd_pc[0] * 1.7,
-                car_pos[1] + 1.0,
-                car_pos[2] + fwd_pc[2] * 1.7,
-            ];
-            for k in 0..3 {
-                let fk = k as f32;
-                let cycle = (safe_time * 0.85 + fk / 3.0).fract();
-                let drift_lat = (safe_time * 2.1 + fk * 2.0).sin() * 0.18;
-                let puff_pc = add_scaled(
-                    add_scaled(hood_pc, fwd_pc, -cycle * 0.55),
-                    right_pc,
-                    drift_lat,
-                );
-                let puff_pc = [puff_pc[0], puff_pc[1] + cycle * 1.65, puff_pc[2]];
-                let r = 0.28 + cycle * 0.58;
-                let a = (eng_alpha * 0.65 * (1.0 - cycle * 0.85)).clamp(0.0, 0.75);
-                batch.push_billboard(
-                    reflect_z(puff_pc),
-                    cam.right,
-                    cam.up,
-                    r,
-                    r,
-                    [0.12, 0.12, 0.13, a],
-                    WorldFxKind::Smoke,
-                    WorldFxBlend::Alpha,
-                    safe_time * 1.2 + fk * 2.1,
-                );
-            }
-        }
-
-        let exh_alpha = sanitize_finite(gs.weather_particles.exhaust_smoke_alpha).clamp(0.0, 1.0);
-        if exh_alpha > 0.02 {
-            let pipe_pc = [
-                car_pos[0] - fwd_pc[0] * 2.1,
-                car_pos[1] + 0.35,
-                car_pos[2] - fwd_pc[2] * 2.1,
-            ];
-            for k in 0..2 {
-                let fk = k as f32;
-                let cycle = (safe_time * 1.25 + fk * 0.5).fract();
-                let puff_pc = add_scaled(pipe_pc, fwd_pc, -cycle * 0.85);
-                let puff_pc = [puff_pc[0], puff_pc[1] + cycle * 0.55, puff_pc[2]];
-                let r = 0.16 + cycle * 0.32;
-                let a = (exh_alpha * 0.38 * (1.0 - cycle * 0.85)).clamp(0.0, 0.45);
-                batch.push_billboard(
-                    reflect_z(puff_pc),
-                    cam.right,
-                    cam.up,
-                    r,
-                    r,
-                    [0.66, 0.67, 0.69, a],
-                    WorldFxKind::Smoke,
-                    WorldFxBlend::Alpha,
-                    safe_time * 1.8 + fk * 3.1,
-                );
-            }
+    let eng_alpha = sanitize_finite(gs.engine_smoke_alpha).clamp(0.0, 1.0);
+    if eng_alpha > 0.02 {
+        let hood_pc = [
+            car_pos[0] + fwd_pc[0] * 1.7,
+            car_pos[1] + 1.0,
+            car_pos[2] + fwd_pc[2] * 1.7,
+        ];
+        for k in 0..3 {
+            let fk = k as f32;
+            let cycle = (ctx.safe_time * 0.85 + fk / 3.0).fract();
+            let drift_lat = (ctx.safe_time * 2.1 + fk * 2.0).sin() * 0.18;
+            let puff_pc = add_scaled(
+                add_scaled(hood_pc, fwd_pc, -cycle * 0.55),
+                right_pc,
+                drift_lat,
+            );
+            let puff_pc = [puff_pc[0], puff_pc[1] + cycle * 1.65, puff_pc[2]];
+            let r = 0.28 + cycle * 0.58;
+            let a = (eng_alpha * 0.65 * (1.0 - cycle * 0.85)).clamp(0.0, 0.75);
+            batch.push_billboard(
+                reflect_z(puff_pc),
+                ctx.cam.right,
+                ctx.cam.up,
+                r,
+                r,
+                [0.12, 0.12, 0.13, a],
+                WorldFxKind::Smoke,
+                WorldFxBlend::Alpha,
+                ctx.safe_time * 1.2 + fk * 2.1,
+            );
         }
     }
 
-    // 7. 3D projected ground contact shadows (`WorldFxKind::Shadow`).
-    let sun_dir_pc = extract_sun_direction_pc(session);
-    let night_shadow_scale = if session.game_state().night_mission() {
-        0.58_f32
-    } else {
-        1.0_f32
-    };
-    let cam_pc = sanitize_vec3(summary.camera_pos);
+    let exh_alpha = sanitize_finite(gs.weather_particles.exhaust_smoke_alpha).clamp(0.0, 1.0);
+    if exh_alpha > 0.02 {
+        let pipe_pc = [
+            car_pos[0] - fwd_pc[0] * 2.1,
+            car_pos[1] + 0.35,
+            car_pos[2] - fwd_pc[2] * 2.1,
+        ];
+        for k in 0..2 {
+            let fk = k as f32;
+            let cycle = (ctx.safe_time * 1.25 + fk * 0.5).fract();
+            let puff_pc = add_scaled(pipe_pc, fwd_pc, -cycle * 0.85);
+            let puff_pc = [puff_pc[0], puff_pc[1] + cycle * 0.55, puff_pc[2]];
+            let r = 0.16 + cycle * 0.32;
+            let a = (exh_alpha * 0.38 * (1.0 - cycle * 0.85)).clamp(0.0, 0.45);
+            batch.push_billboard(
+                reflect_z(puff_pc),
+                ctx.cam.right,
+                ctx.cam.up,
+                r,
+                r,
+                [0.66, 0.67, 0.69, a],
+                WorldFxKind::Smoke,
+                WorldFxBlend::Alpha,
+                ctx.safe_time * 1.8 + fk * 3.1,
+            );
+        }
+    }
+}
 
+fn push_vehicle_shadows(
+    batch: &mut WorldFxBatch,
+    session: &MissionLoadSession,
+    summary: &GameplayTickSummary,
+    ctx: &WorldFxContext,
+) {
+    let gs = session.gameplay_tick_state();
     // 7a. Player car shadow (`phase = 1.0`, rounded-rect `1.08 x 2.38 m` aligned to car yaw + sun offset).
     if gs.in_car.is_some() {
         let car_pos = sanitize_vec3(summary.player_pos);
         let (fwd_pc, right_pc) = horizontal_basis_pc(summary.player_yaw);
-        let sun_off = sun_shadow_offset_xz(sun_dir_pc, 0.45);
+        let sun_off = sun_shadow_offset_xz(ctx.sun_dir_pc, 0.45);
         let center_pc = [
             car_pos[0] + sun_off[0],
             car_pos[1] + SHADOW_GROUND_LIFT_M,
             car_pos[2] + sun_off[1],
         ];
-        let alpha = (0.64 * night_shadow_scale).clamp(0.0, 0.85);
+        let alpha = (0.64 * ctx.night_shadow_scale).clamp(0.0, 0.85);
         batch.push_ground_quad(
             reflect_z(center_pc),
             reflect_z(right_pc),
@@ -2495,7 +2533,7 @@ pub fn build_session_world_fx(
 
     // 7b. Active traffic car shadows within `85 m` (`phase = 1.0`, aligned to `car.dir`).
     let max_traffic_sq = MAX_TRAFFIC_SHADOW_DIST_M * MAX_TRAFFIC_SHADOW_DIST_M;
-    let car_sun_off = sun_shadow_offset_xz(sun_dir_pc, 0.45);
+    let car_sun_off = sun_shadow_offset_xz(ctx.sun_dir_pc, 0.45);
     for car in session
         .visible_traffic_cars()
         .iter()
@@ -2505,12 +2543,12 @@ pub fn build_session_world_fx(
         if !is_finite_vec3(car.pos) {
             continue;
         }
-        let d_sq = dist_sq_3d(car.pos, cam_pc);
+        let d_sq = dist_sq_3d(car.pos, ctx.cam_pc);
         if !d_sq.is_finite() || d_sq > max_traffic_sq {
             continue;
         }
         let fade = shadow_distance_fade(d_sq, MAX_TRAFFIC_SHADOW_DIST_M);
-        let alpha = (0.60 * night_shadow_scale * fade).clamp(0.0, 0.85);
+        let alpha = (0.60 * ctx.night_shadow_scale * fade).clamp(0.0, 0.85);
         if alpha <= 0.01 {
             continue;
         }
@@ -2532,90 +2570,105 @@ pub fn build_session_world_fx(
             1.0,
         );
     }
+}
 
+fn push_railway_tram_shadows(
+    batch: &mut WorldFxBatch,
+    session: &MissionLoadSession,
+    ctx: &WorldFxContext,
+) {
     // 7c. Active railway tram shadows (`ActorVtable::Railway` within `95 m`, `1.35 x 5.2 m`).
-    if let Some(loader) = session.loader() {
-        let world = &loader.content.actors.world;
-        let arena = session.arena();
-        let lookup = ModelFrameLookup::borrow(arena, true);
-        let max_tram_sq = MAX_TRAM_SHADOW_DIST_M * MAX_TRAM_SHADOW_DIST_M;
-        let tram_sun_off = sun_shadow_offset_xz(sun_dir_pc, 0.55);
-        let mut seen_railways = std::collections::HashSet::new();
-        for source in [ActorSource::Primary, ActorSource::Static] {
-            for slot in world.source(source) {
-                let Some(actor) = *slot else {
-                    continue;
-                };
-                let Ok(base) = world.state(actor) else {
-                    continue;
-                };
-                if base.vtable != ActorVtable::Railway {
-                    continue;
-                }
-                if !seen_railways.insert(actor) {
-                    continue;
-                }
+    let Some(loader) = session.loader() else {
+        return;
+    };
+    let world = &loader.content.actors.world;
+    let arena = session.arena();
+    let lookup = ModelFrameLookup::borrow(arena, true);
+    let max_tram_sq = MAX_TRAM_SHADOW_DIST_M * MAX_TRAM_SHADOW_DIST_M;
+    let tram_sun_off = sun_shadow_offset_xz(ctx.sun_dir_pc, 0.55);
+    let mut seen_railways = std::collections::HashSet::new();
+    for source in [ActorSource::Primary, ActorSource::Static] {
+        for slot in world.source(source) {
+            let Some(actor) = *slot else {
+                continue;
+            };
+            let Ok(base) = world.state(actor) else {
+                continue;
+            };
+            if base.vtable != ActorVtable::Railway {
+                continue;
+            }
+            if !seen_railways.insert(actor) {
+                continue;
+            }
 
-                let mut pos_dir: Option<([f32; 3], [f32; 3])> = None;
-                if let Some(frame_ref) = base.frame_id() {
-                    let key = FrameKey(frame_ref.identity());
-                    if lookup.reference(key).ok() == Some(frame_ref) {
-                        if let Ok(frame_state) = arena.state(key) {
-                            let m = if frm_wmat_valid(frame_state.flags) {
-                                frame_state.world.elements
-                            } else {
-                                frame_state.local.elements
-                            };
-                            let p = [m[12], m[13], m[14]];
-                            let d = [m[8], m[9], m[10]];
-                            if is_finite_vec3(p) && is_finite_vec3(d) {
-                                pos_dir = Some((p, d));
-                            }
+            let mut pos_dir: Option<([f32; 3], [f32; 3])> = None;
+            if let Some(frame_ref) = base.frame_id() {
+                let key = FrameKey(frame_ref.identity());
+                if lookup.reference(key).ok() == Some(frame_ref) {
+                    if let Ok(frame_state) = arena.state(key) {
+                        let m = if frm_wmat_valid(frame_state.flags) {
+                            frame_state.world.elements
+                        } else {
+                            frame_state.local.elements
+                        };
+                        let p = [m[12], m[13], m[14]];
+                        let d = [m[8], m[9], m[10]];
+                        if is_finite_vec3(p) && is_finite_vec3(d) {
+                            pos_dir = Some((p, d));
                         }
                     }
                 }
-                let (tram_pos, tram_dir) = pos_dir
-                    .or_else(|| {
-                        world.railway(actor).ok().and_then(|r| {
-                            let rt = r.runtime()?;
-                            (is_finite_vec3(rt.pos) && is_finite_vec3(rt.node_dir))
-                                .then_some((rt.pos, rt.node_dir))
-                        })
-                    })
-                    .unwrap_or_else(|| (base.pos(), base.dir()));
-                if !is_finite_vec3(tram_pos) {
-                    continue;
-                }
-                let d_sq = dist_sq_3d(tram_pos, cam_pc);
-                if !d_sq.is_finite() || d_sq > max_tram_sq {
-                    continue;
-                }
-                let fade = shadow_distance_fade(d_sq, MAX_TRAM_SHADOW_DIST_M);
-                let alpha = (0.66 * night_shadow_scale * fade).clamp(0.0, 0.85);
-                if alpha <= 0.01 {
-                    continue;
-                }
-                let (fwd_pc, right_pc) = horizontal_basis_from_dir_pc(tram_dir);
-                let center_pc = [
-                    tram_pos[0] + tram_sun_off[0],
-                    tram_pos[1] + SHADOW_GROUND_LIFT_M,
-                    tram_pos[2] + tram_sun_off[1],
-                ];
-                batch.push_ground_quad(
-                    reflect_z(center_pc),
-                    reflect_z(right_pc),
-                    reflect_z(fwd_pc),
-                    1.35,
-                    5.2,
-                    [SHADOW_RGB[0], SHADOW_RGB[1], SHADOW_RGB[2], alpha],
-                    WorldFxKind::Shadow,
-                    WorldFxBlend::Alpha,
-                    1.0,
-                );
             }
+            let (tram_pos, tram_dir) = pos_dir
+                .or_else(|| {
+                    world.railway(actor).ok().and_then(|r| {
+                        let rt = r.runtime()?;
+                        (is_finite_vec3(rt.pos) && is_finite_vec3(rt.node_dir))
+                            .then_some((rt.pos, rt.node_dir))
+                    })
+                })
+                .unwrap_or_else(|| (base.pos(), base.dir()));
+            if !is_finite_vec3(tram_pos) {
+                continue;
+            }
+            let d_sq = dist_sq_3d(tram_pos, ctx.cam_pc);
+            if !d_sq.is_finite() || d_sq > max_tram_sq {
+                continue;
+            }
+            let fade = shadow_distance_fade(d_sq, MAX_TRAM_SHADOW_DIST_M);
+            let alpha = (0.66 * ctx.night_shadow_scale * fade).clamp(0.0, 0.85);
+            if alpha <= 0.01 {
+                continue;
+            }
+            let (fwd_pc, right_pc) = horizontal_basis_from_dir_pc(tram_dir);
+            let center_pc = [
+                tram_pos[0] + tram_sun_off[0],
+                tram_pos[1] + SHADOW_GROUND_LIFT_M,
+                tram_pos[2] + tram_sun_off[1],
+            ];
+            batch.push_ground_quad(
+                reflect_z(center_pc),
+                reflect_z(right_pc),
+                reflect_z(fwd_pc),
+                1.35,
+                5.2,
+                [SHADOW_RGB[0], SHADOW_RGB[1], SHADOW_RGB[2], alpha],
+                WorldFxKind::Shadow,
+                WorldFxBlend::Alpha,
+                1.0,
+            );
         }
     }
+}
 
+fn push_character_shadows(
+    batch: &mut WorldFxBatch,
+    session: &MissionLoadSession,
+    summary: &GameplayTickSummary,
+    ctx: &WorldFxContext,
+) {
+    let gs = session.gameplay_tick_state();
     // 7d. Tommy on foot (`gs.in_car.is_none() && !gs.is_in_tram()`, circular `r = 0.45 m`, shrinking smoothly when airborne).
     if gs.in_car.is_none() && !gs.is_in_tram() {
         let player_pos = sanitize_vec3(summary.player_pos);
@@ -2628,13 +2681,13 @@ pub fn build_session_world_fx(
         let air_scale = (1.0 - height_above * 0.25).clamp(0.45, 1.0);
         let air_alpha = (1.0 - height_above * 0.30).clamp(0.35, 1.0);
         let r = 0.45 * air_scale;
-        let sun_off = sun_shadow_offset_xz(sun_dir_pc, 0.25 + height_above * 0.45);
+        let sun_off = sun_shadow_offset_xz(ctx.sun_dir_pc, 0.25 + height_above * 0.45);
         let center_pc = [
             player_pos[0] + sun_off[0],
             ground_y + SHADOW_GROUND_LIFT_M,
             player_pos[2] + sun_off[1],
         ];
-        let alpha = (0.58 * night_shadow_scale * air_alpha).clamp(0.0, 0.85);
+        let alpha = (0.58 * ctx.night_shadow_scale * air_alpha).clamp(0.0, 0.85);
         batch.push_ground_quad(
             reflect_z(center_pc),
             [1.0, 0.0, 0.0],
@@ -2649,7 +2702,7 @@ pub fn build_session_world_fx(
     }
 
     // 7e. Active pedestrians within `70 m` (`phase = 0.0`, circular `r = 0.42 m`).
-    let ped_sun_off = sun_shadow_offset_xz(sun_dir_pc, 0.22);
+    let ped_sun_off = sun_shadow_offset_xz(ctx.sun_dir_pc, 0.22);
     for ped in gs
         .city_tick
         .pedestrians
@@ -2657,19 +2710,19 @@ pub fn build_session_world_fx(
         .filter(|_| session.city_traffic_visible())
     {
         push_human_shadow_quad(
-            &mut batch,
+            batch,
             ped.pos,
-            cam_pc,
+            ctx.cam_pc,
             MAX_PEDESTRIAN_SHADOW_DIST_M,
             0.42,
             0.54,
             ped_sun_off,
-            night_shadow_scale,
+            ctx.night_shadow_scale,
         );
     }
 
     // 7f. Active 3D hostile NPCs within `80 m` (`phase = 0.0`, circular `r = 0.45 m`).
-    let hostile_sun_off = sun_shadow_offset_xz(sun_dir_pc, 0.25);
+    let hostile_sun_off = sun_shadow_offset_xz(ctx.sun_dir_pc, 0.25);
     let arena = session.arena();
     for hv in &gs.hostile_visuals {
         let pos = arena
@@ -2686,38 +2739,20 @@ pub fn build_session_world_fx(
             .filter(|&p| is_finite_vec3(p))
             .unwrap_or(hv.last_pos);
         push_human_shadow_quad(
-            &mut batch,
+            batch,
             pos,
-            cam_pc,
+            ctx.cam_pc,
             MAX_HOSTILE_SHADOW_DIST_M,
             0.45,
             0.56,
             hostile_sun_off,
-            night_shadow_scale,
+            ctx.night_shadow_scale,
         );
     }
+}
 
-    // 8. 3D tumbling reflective glass shards (`gs.glass_shards()`).
-    for shard in gs.glass_shards() {
-        push_glass_shard_billboard(
-            &mut batch,
-            shard.pos,
-            shard.rot_angle,
-            shard.half_size,
-            shard.age_ms,
-            shard.lifetime_ms,
-            &cam,
-        );
-    }
-
-    // 9. Bright orange rim-grinding sparks (`gs.punctured_wheel_world_positions()`).
-    push_punctured_rim_spark_quads(
-        &mut batch,
-        gs.punctured_wheel_world_positions(),
-        &cam,
-        safe_time,
-    );
-
+fn push_scorch_decals(batch: &mut WorldFxBatch, session: &MissionLoadSession) {
+    let gs = session.gameplay_tick_state();
     // 10. Ground-projected scorch decals (`WorldFxKind::Decal`) under active fire zones & recent explosions.
     for exp in &gs.grenade_explosions.explosions {
         if !is_finite_vec3(exp.pos) {
@@ -2764,32 +2799,36 @@ pub fn build_session_world_fx(
             sanitize_finite(fz.flicker_phase),
         );
     }
+}
 
-    // 10b. Persistent 3D world decals (tire skidmarks, bullet holes, 3D ground blood pools).
-    push_persistent_decals_to_batch(&mut batch, &gs.world_decals);
-
-    // 11. Headlight lensflares (ground headlight beams use real 3D `SceneProjector`s via `build_session_projectors`).
+fn push_raindrop_streaks(
+    batch: &mut WorldFxBatch,
+    session: &MissionLoadSession,
+    ctx: &WorldFxContext,
+) {
+    let gs = session.gameplay_tick_state();
     let collision = session.collision();
-    let cam_eye_pc = reflect_z(cam.eye);
     // 10c. Roof-occluded 3D world-space raindrop streaks (suppressed indoors / under tunnels).
     let rain_alpha = sanitize_finite(gs.weather_particles.rain_intensity).clamp(0.0, 1.0);
-    if gs.rain_effects_enabled && rain_alpha > 0.02 && !is_camera_under_roof(collision, cam_eye_pc)
+    if gs.rain_effects_enabled
+        && rain_alpha > 0.02
+        && !is_camera_under_roof(collision, ctx.cam_eye_pc)
     {
         let drop_count = ((rain_alpha * 14.0).round() as usize).clamp(4, 14);
         for i in 0..drop_count {
             let fi = i as f32;
-            let angle = fi * 2.399_963 + safe_time * 0.25;
+            let angle = fi * 2.399_963 + ctx.safe_time * 0.25;
             let dist = 2.8 + ((fi * 1.73).fract()) * 8.5;
-            let fall = (safe_time * 5.2 + fi * 0.37).fract();
+            let fall = (ctx.safe_time * 5.2 + fi * 0.37).fract();
             let drop_pc = [
-                cam_eye_pc[0] + angle.cos() * dist,
-                cam_eye_pc[1] + 3.8 - fall * 6.8,
-                cam_eye_pc[2] + angle.sin() * dist,
+                ctx.cam_eye_pc[0] + angle.cos() * dist,
+                ctx.cam_eye_pc[1] + 3.8 - fall * 6.8,
+                ctx.cam_eye_pc[2] + angle.sin() * dist,
             ];
             batch.push_billboard(
                 reflect_z(drop_pc),
-                cam.right,
-                flame_up,
+                ctx.cam.right,
+                ctx.flame_up,
                 0.014,
                 0.28,
                 [0.72, 0.80, 0.90, (0.34 * rain_alpha).clamp(0.05, 0.45)],
@@ -2799,6 +2838,17 @@ pub fn build_session_world_fx(
             );
         }
     }
+}
+
+fn push_headlight_lensflares(
+    batch: &mut WorldFxBatch,
+    session: &MissionLoadSession,
+    summary: &GameplayTickSummary,
+    ctx: &WorldFxContext,
+) {
+    let gs = session.gameplay_tick_state();
+    let collision = session.collision();
+    // 11. Headlight lensflares (ground headlight beams use real 3D `SceneProjector`s via `build_session_projectors`).
     if session.headlights_active() {
         let car_pos = sanitize_vec3(summary.player_pos);
         let (fwd_pc, right_pc) = horizontal_basis_pc(summary.player_yaw);
@@ -2809,11 +2859,11 @@ pub fn build_session_world_fx(
                 car_pos[1] + 0.78,
                 car_pos[2] + fwd_pc[2] * 2.15 + right_pc[2] * (0.65 * side_sign),
             ];
-            if !lensflare_has_line_of_sight(collision, cam_eye_pc, lamp_pc, 0.96) {
+            if !lensflare_has_line_of_sight(collision, ctx.cam_eye_pc, lamp_pc, 0.96) {
                 continue;
             }
             let lamp_rh = reflect_z(lamp_pc);
-            let to_cam = Vec3::from_array(cam.eye) - Vec3::from_array(lamp_rh);
+            let to_cam = Vec3::from_array(ctx.cam.eye) - Vec3::from_array(lamp_rh);
             let fwd_rh = Vec3::from_array(reflect_z(fwd_pc));
             let facing = to_cam
                 .try_normalize()
@@ -2822,14 +2872,14 @@ pub fn build_session_world_fx(
             let alpha = (0.28 + 0.52 * facing).clamp(0.0, 0.85);
             batch.push_billboard(
                 lamp_rh,
-                cam.right,
-                cam.up,
+                ctx.cam.right,
+                ctx.cam.up,
                 0.32 + 0.22 * facing,
                 0.32 + 0.22 * facing,
                 [1.0, 0.94, 0.78, alpha],
                 WorldFxKind::Lensflare,
                 WorldFxBlend::Additive,
-                safe_time * 0.4 + side_sign,
+                ctx.safe_time * 0.4 + side_sign,
             );
         }
     }
@@ -2851,7 +2901,7 @@ pub fn build_session_world_fx(
             if !horiz_len_sq.is_finite() || horiz_len_sq < 1e-6 {
                 continue;
             }
-            let d_sq = dist_sq_3d(car.pos, cam_pc);
+            let d_sq = dist_sq_3d(car.pos, ctx.cam_pc);
             if !d_sq.is_finite() || d_sq > max_dist_sq {
                 continue;
             }
@@ -2877,36 +2927,44 @@ pub fn build_session_world_fx(
                     car.pos[2] + fwd_pc[2] * 2.05 + right_pc[2] * (0.60 * side_sign),
                 ];
                 let lamp_rh = reflect_z(lamp_pc);
-                let to_cam = Vec3::from_array(cam.eye) - Vec3::from_array(lamp_rh);
+                let to_cam = Vec3::from_array(ctx.cam.eye) - Vec3::from_array(lamp_rh);
                 let facing = to_cam
                     .try_normalize()
                     .map(|dir| dir.dot(fwd_rh))
                     .unwrap_or(0.0);
                 if facing > 0.15
-                    && lensflare_has_line_of_sight(collision, cam_eye_pc, lamp_pc, 0.96)
+                    && lensflare_has_line_of_sight(collision, ctx.cam_eye_pc, lamp_pc, 0.96)
                 {
                     batch.push_billboard(
                         lamp_rh,
-                        cam.right,
-                        cam.up,
+                        ctx.cam.right,
+                        ctx.cam.up,
                         0.36 * facing,
                         0.36 * facing,
                         [1.0, 0.92, 0.72, (0.72 * facing * fade).clamp(0.0, 0.85)],
                         WorldFxKind::Lensflare,
                         WorldFxBlend::Additive,
-                        safe_time * 0.35 + side_sign,
+                        ctx.safe_time * 0.35 + side_sign,
                     );
                 }
             }
         }
     }
+}
 
+fn push_scene_and_sun_lensflares(
+    batch: &mut WorldFxBatch,
+    session: &MissionLoadSession,
+    ctx: &WorldFxContext,
+) {
+    let arena = session.arena();
+    let collision = session.collision();
     // 12. Scene `FrameKind::Lensflare` billboards & subtle daytime sun corona.
     if let Ok(Some(scene_key)) = session.scene() {
         if let Ok(owned) = arena.scene_owned_frames(scene_key) {
             let max_flare_dist_sq = 180.0_f32 * 180.0_f32;
-            let cam_fwd_v = Vec3::from_array(cam.fwd);
-            let cam_eye_v = Vec3::from_array(cam.eye);
+            let cam_fwd_v = Vec3::from_array(ctx.cam.fwd);
+            let cam_eye_v = Vec3::from_array(ctx.cam.eye);
             for &frame in owned {
                 let Ok(st) = arena.state(frame) else {
                     continue;
@@ -2923,7 +2981,7 @@ pub fn build_session_world_fx(
                 if !is_finite_vec3(pos_pc) {
                     continue;
                 }
-                let d_sq = dist_sq_3d(pos_pc, cam_pc);
+                let d_sq = dist_sq_3d(pos_pc, ctx.cam_pc);
                 if !d_sq.is_finite() || d_sq > max_flare_dist_sq || d_sq < 0.25 {
                     continue;
                 }
@@ -2932,52 +2990,123 @@ pub fn build_session_world_fx(
                 if to_flare.dot(cam_fwd_v) <= 0.1 {
                     continue;
                 }
-                if !lensflare_has_line_of_sight(collision, cam_eye_pc, pos_pc, 0.96) {
+                if !lensflare_has_line_of_sight(collision, ctx.cam_eye_pc, pos_pc, 0.96) {
                     continue;
                 }
                 let fade = shadow_distance_fade(d_sq, 180.0);
                 batch.push_billboard(
                     pos_rh,
-                    cam.right,
-                    cam.up,
+                    ctx.cam.right,
+                    ctx.cam.up,
                     0.85,
                     0.85,
                     [1.0, 0.92, 0.78, (0.65 * fade).clamp(0.0, 0.80)],
                     WorldFxKind::Lensflare,
                     WorldFxBlend::Additive,
-                    safe_time * 0.25 + (frame.0 as f32) * 0.31,
+                    ctx.safe_time * 0.25 + (frame.0 as f32) * 0.31,
                 );
             }
         }
     }
     if !session.game_state().night_mission() {
-        let to_sun_pc = [-sun_dir_pc[0], -sun_dir_pc[1], -sun_dir_pc[2]];
+        let to_sun_pc = [-ctx.sun_dir_pc[0], -ctx.sun_dir_pc[1], -ctx.sun_dir_pc[2]];
         if let Some(to_sun_rh) = Vec3::from_array(reflect_z(to_sun_pc)).try_normalize() {
-            let sun_dot = Vec3::from_array(cam.fwd).dot(to_sun_rh);
+            let sun_dot = Vec3::from_array(ctx.cam.fwd).dot(to_sun_rh);
             if sun_dot > 0.65 {
                 let to_sun_dir_pc = reflect_z(to_sun_rh.to_array());
-                let sun_target_pc = add_scaled(cam_eye_pc, to_sun_dir_pc, 180.0);
-                if lensflare_has_line_of_sight(collision, cam_eye_pc, sun_target_pc, 1.0) {
+                let sun_target_pc = add_scaled(ctx.cam_eye_pc, to_sun_dir_pc, 180.0);
+                if lensflare_has_line_of_sight(collision, ctx.cam_eye_pc, sun_target_pc, 1.0) {
                     let strength = ((sun_dot - 0.65) / 0.35).clamp(0.0, 1.0);
-                    let sun_pos_rh = (Vec3::from_array(cam.eye) + to_sun_rh * 90.0).to_array();
+                    let sun_pos_rh = (Vec3::from_array(ctx.cam.eye) + to_sun_rh * 90.0).to_array();
                     batch.push_billboard(
                         sun_pos_rh,
-                        cam.right,
-                        cam.up,
+                        ctx.cam.right,
+                        ctx.cam.up,
                         9.5,
                         9.5,
                         [1.0, 0.94, 0.78, (strength * 0.55).clamp(0.0, 0.60)],
                         WorldFxKind::Lensflare,
                         WorldFxBlend::Additive,
-                        safe_time * 0.12,
+                        ctx.safe_time * 0.12,
                     );
                 }
             }
         }
     }
+}
 
-    push_script_particles(&mut batch, session, &cam, safe_time);
-    push_frame_emitor_particles(&mut batch, session, &cam, cam_pc, safe_time);
+/// Build the Z-buffered 3D GPU world FX quad batch in RH render space
+/// (`[x, y, -z]`) for explosions, Molotov fire pools, smoke trails, thrown
+/// projectiles, gunfire ballistics, and vehicle engine/exhaust smoke.
+pub fn build_session_world_fx(
+    session: &MissionLoadSession,
+    summary: &GameplayTickSummary,
+    preview_seconds: f32,
+) -> WorldFxBatch {
+    let mut batch = WorldFxBatch::new();
+    let gs = session.gameplay_tick_state();
+    let cam = derive_camera_basis_rh(summary);
+    // Keep upright fire tongues vertical unless looking nearly straight down.
+    let flame_up = if cam.fwd[1].abs() < 0.85 {
+        [0.0, 1.0, 0.0]
+    } else {
+        cam.up
+    };
+    let ctx = WorldFxContext {
+        cam,
+        cam_pc: sanitize_vec3(summary.camera_pos),
+        cam_eye_pc: reflect_z(cam.eye),
+        flame_up,
+        sun_dir_pc: extract_sun_direction_pc(session),
+        night_shadow_scale: if session.game_state().night_mission() {
+            0.58_f32
+        } else {
+            1.0_f32
+        },
+        safe_time: sanitize_seconds(preview_seconds),
+    };
+
+    push_police_beacon_glows(&mut batch, session, summary, &ctx);
+    push_explosion_fireballs(&mut batch, session, &ctx);
+    push_fire_zones_and_engine_fires(&mut batch, session, &ctx);
+    push_explosion_smoke_and_projectiles(&mut batch, session, &ctx);
+    push_ballistics_fx(&mut batch, session, summary, &ctx);
+    push_vehicle_smoke_fx(&mut batch, session, summary, &ctx);
+    push_vehicle_shadows(&mut batch, session, summary, &ctx);
+    push_railway_tram_shadows(&mut batch, session, &ctx);
+    push_character_shadows(&mut batch, session, summary, &ctx);
+
+    // 8. 3D tumbling reflective glass shards (`gs.glass_shards()`).
+    for shard in gs.glass_shards() {
+        push_glass_shard_billboard(
+            &mut batch,
+            shard.pos,
+            shard.rot_angle,
+            shard.half_size,
+            shard.age_ms,
+            shard.lifetime_ms,
+            &ctx.cam,
+        );
+    }
+
+    // 9. Bright orange rim-grinding sparks (`gs.punctured_wheel_world_positions()`).
+    push_punctured_rim_spark_quads(
+        &mut batch,
+        gs.punctured_wheel_world_positions(),
+        &ctx.cam,
+        ctx.safe_time,
+    );
+
+    push_scorch_decals(&mut batch, session);
+
+    // 10b. Persistent 3D world decals (tire skidmarks, bullet holes, 3D ground blood pools).
+    push_persistent_decals_to_batch(&mut batch, &gs.world_decals);
+
+    push_raindrop_streaks(&mut batch, session, &ctx);
+    push_headlight_lensflares(&mut batch, session, summary, &ctx);
+    push_scene_and_sun_lensflares(&mut batch, session, &ctx);
+    push_script_particles(&mut batch, session, &ctx.cam, ctx.safe_time);
+    push_frame_emitor_particles(&mut batch, session, &ctx.cam, ctx.cam_pc, ctx.safe_time);
 
     batch
 }

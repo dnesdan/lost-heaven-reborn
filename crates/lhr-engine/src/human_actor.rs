@@ -11882,12 +11882,12 @@ impl HumanState {
     pub fn hit(
         &mut self,
         hit_type: i32,
-        mut dir: [f32; 3],
+        dir: [f32; 3],
         pos: [f32; 3],
         v3: [f32; 3],
-        mut damage: f32,
+        damage: f32,
         act: Option<ActorReferenceId>,
-        mut part: u32,
+        part: u32,
         backend: &mut dyn HumanHitBackend,
     ) -> bool {
         if !damage.is_finite() {
@@ -11995,6 +11995,68 @@ impl HumanState {
         self.vehicle_action = 0;
         self.using_car = None;
 
+        let mut outcome = self.apply_hit_damage(hit_type, dir, pos, damage, act, part, backend);
+        self.finalize_hit_damage(hit_type, act, &mut outcome, backend);
+
+        if self.no_anim_hit && self.alive {
+            return true;
+        }
+        let now_ms = backend.tick_count();
+        let render_num = backend.render_number();
+        if now_ms.wrapping_sub(self.runtime.last_hit_time) < 200
+            || render_num == self.runtime.last_hit_render
+        {
+            if self.alive {
+                return true;
+            }
+            if outcome.fall {
+                outcome.fall = false;
+                outcome.heavy = true;
+            }
+        }
+        self.runtime.last_hit_time = now_ms;
+        self.runtime.last_hit_render = render_num;
+
+        if self.car.is_none() {
+            if outcome.landing {
+                self.hit_landing(backend);
+            } else if outcome.agony {
+                self.hit_agony(outcome.dir, backend);
+            } else if outcome.fall {
+                self.hit_fall(outcome.dir, backend);
+            } else if outcome.stroke {
+                self.hit_stroke(outcome.dir, outcome.part, backend);
+            } else {
+                self.hit_gun(outcome.dir, outcome.part, outcome.heavy, backend);
+            }
+        } else if let Some(c) = self.car {
+            if (backend.actor_is_car(c) && self.seat == HUMAN_SEAT_NONE)
+                || backend.actor_is_railway(c)
+            {
+                self.hit_gun(outcome.dir, outcome.part, false, backend);
+            }
+        }
+        if hit_type == HIT_CAR && !self.alive && backend.anim_machine_track() == -1 {
+            let (_, length) = backend.anim_machine_active_anim_time();
+            backend.model_set_active_anim_time((length as f32 * 0.8) as u32);
+        }
+        backend.person_anim(0.0, true, false);
+        true
+    }
+
+    /// Applies per-`HIT_*` damage, blood/particle effects, and computes the
+    /// resulting hit reaction flags for [`Self::hit`].
+    #[allow(clippy::too_many_arguments)]
+    fn apply_hit_damage(
+        &mut self,
+        hit_type: i32,
+        mut dir: [f32; 3],
+        pos: [f32; 3],
+        mut damage: f32,
+        act: Option<ActorReferenceId>,
+        mut part: u32,
+        backend: &mut dyn HumanHitBackend,
+    ) -> HitDamageOutcome {
         let sub_prop = |props: &mut HumanProperties, idx: usize, delta: f32| {
             let v = props.float_component(idx) - delta;
             props.set_component_bits(idx, v.to_bits());
@@ -12202,10 +12264,31 @@ impl HumanState {
             }
             _ => {}
         }
+        HitDamageOutcome {
+            dir,
+            damage,
+            part,
+            fall,
+            heavy,
+            stroke,
+            agony,
+            landing,
+        }
+    }
 
+    /// Runs post-damage accounting for [`Self::hit`]: attacker callbacks,
+    /// death/score/weapon-drop, limb energy clamping, force-feedback, and
+    /// wingman HUD life updates.
+    fn finalize_hit_damage(
+        &mut self,
+        hit_type: i32,
+        act: Option<ActorReferenceId>,
+        outcome: &mut HitDamageOutcome,
+        backend: &mut dyn HumanHitBackend,
+    ) {
         if let Some(a) = act {
             if backend.actor_is_entity(a) {
-                backend.actor_cb_hit_info(a, hit_type, damage);
+                backend.actor_cb_hit_info(a, hit_type, outcome.damage);
             }
             if backend.actor_is_entity(a) || backend.actor_is_player(a) {
                 backend.actor_inc_hits(a);
@@ -12250,20 +12333,20 @@ impl HumanState {
                     .set_component_bits(limb, 0.0f32.to_bits());
             }
         }
-        if heavy && part > HIT_PART_LEG_L {
-            fall = true;
+        if outcome.heavy && outcome.part > HIT_PART_LEG_L {
+            outcome.fall = true;
         }
         self.fire_held = false;
 
         if backend.is_player() {
-            let raw_gain = damage * 0.033_333;
+            let raw_gain = outcome.damage * 0.033_333;
             let gain = if raw_gain.is_finite() {
                 raw_gain.clamp(0.2, 1.0)
             } else {
                 1.0
             };
             let look = backend.frame_world_dir();
-            let mut angle = angle_to_2d([dir[0], dir[2]], [-look[0], -look[2]]);
+            let mut angle = angle_to_2d([outcome.dir[0], outcome.dir[2]], [-look[0], -look[2]]);
             if !angle.is_finite() {
                 angle = 0.0;
             } else if angle < 0.0 {
@@ -12286,391 +12369,371 @@ impl HumanState {
             }
             backend.player_set_wingman_lives(self.wingman, lives);
         }
-        if self.no_anim_hit && self.alive {
-            return true;
-        }
-        let now_ms = backend.tick_count();
-        let render_num = backend.render_number();
-        if now_ms.wrapping_sub(self.runtime.last_hit_time) < 200
-            || render_num == self.runtime.last_hit_render
-        {
-            if self.alive {
-                return true;
-            }
-            if fall {
-                fall = false;
-                heavy = true;
-            }
-        }
-        self.runtime.last_hit_time = now_ms;
-        self.runtime.last_hit_render = render_num;
+    }
 
+    /// Inline `C_human::HitGun` + `C_human::HitGunHPT` (`C_human.cpp:4195-4345`).
+    fn hit_gun(
+        &mut self,
+        dir: [f32; 3],
+        part: u32,
+        heavy: bool,
+        backend: &mut dyn HumanHitBackend,
+    ) {
         let pi = std::f32::consts::PI;
-        let run_hit_gun = |human: &mut HumanState,
-                           dir: [f32; 3],
-                           part: u32,
-                           heavy: bool,
-                           backend: &mut dyn HumanHitBackend| {
-            if human.alive {
-                if (ANIM_X_PANIKA_DREP_DOLU..=ANIM_X_PANIKA_LEH_NAHORU).contains(&human.anim_id) {
-                    return;
-                }
-                if backend.is_player()
-                    && !heavy
-                    && part != HIT_PART_LEG_R
-                    && part != HIT_PART_LEG_L
-                    && part != HIT_PART_HEAD
-                {
-                    let angle = vec3_angle_to(dir, human.dir);
-                    let mut id = match human.weapon_kind {
-                        WEAPON_KIND_FISTS => ANIM_ZASAH_HPT_NOGUNF,
-                        WEAPON_KIND_PISTOL => {
-                            if human.aimed {
-                                ANIM_ZASAH_HPT_PISTOL1F
-                            } else {
-                                ANIM_ZASAH_HPT_NOGUNF
-                            }
-                        }
-                        WEAPON_KIND_RIFLE => {
-                            if human.aimed {
-                                ANIM_ZASAH_HPT_PUSKA1F
-                            } else {
-                                ANIM_ZASAH_HPT_PUSKA2F
-                            }
-                        }
-                        WEAPON_KIND_SMG => {
-                            if human.aimed {
-                                ANIM_ZASAH_HPT_SAPIKF
-                            } else {
-                                ANIM_ZASAH_HPT_PUSKA2F
-                            }
-                        }
-                        _ => -1,
-                    };
-                    if id != -1 && angle.is_finite() && angle > pi * 0.5 {
-                        id += 1;
-                    }
-                    if id != -1 {
-                        backend.play_hpt_extended_anim(id);
-                    }
-                    return;
-                }
+        if self.alive {
+            if (ANIM_X_PANIKA_DREP_DOLU..=ANIM_X_PANIKA_LEH_NAHORU).contains(&self.anim_id) {
+                return;
             }
-            human.anim_id = 0;
-            if human.alive {
-                let angle = vec3_angle_to(dir, human.dir);
-                let from_back = angle.is_finite() && angle < pi * 0.5;
-                if heavy {
-                    if human.crouching {
-                        if part == HIT_PART_HEAD {
-                            human.anim_steps[0].anim_id = if from_back {
-                                ANIM_ZASAH_LG_DREP_HLAVA_B
-                            } else {
-                                ANIM_ZASAH_LG_DREP_HLAVA_F
-                            };
-                        }
-                    } else {
-                        match part {
-                            HIT_PART_HAND_R => {
-                                human.anim_steps[0].anim_id = if from_back {
-                                    ANIM_ZASAH_LG_RAMENO_BR
-                                } else {
-                                    ANIM_ZASAH_LG_RAMENO_FR
-                                };
-                            }
-                            HIT_PART_HAND_L => {
-                                human.anim_steps[0].anim_id = if from_back {
-                                    ANIM_ZASAH_LG_RAMENO_BL
-                                } else {
-                                    ANIM_ZASAH_LG_RAMENO_FL
-                                };
-                            }
-                            HIT_PART_LEG_R => human.anim_steps[0].anim_id = ANIM_ZASAH_LG_NOHA_R,
-                            HIT_PART_LEG_L => human.anim_steps[0].anim_id = ANIM_ZASAH_LG_NOHA_L,
-                            HIT_PART_HEAD => {
-                                human.anim_steps[0].anim_id = if from_back {
-                                    ANIM_ZASAH_LG_HLAVA_B
-                                } else {
-                                    ANIM_ZASAH_LG_HLAVA_F
-                                };
-                            }
-                            _ => {}
+            if backend.is_player()
+                && !heavy
+                && part != HIT_PART_LEG_R
+                && part != HIT_PART_LEG_L
+                && part != HIT_PART_HEAD
+            {
+                let angle = vec3_angle_to(dir, self.dir);
+                let mut id = match self.weapon_kind {
+                    WEAPON_KIND_FISTS => ANIM_ZASAH_HPT_NOGUNF,
+                    WEAPON_KIND_PISTOL => {
+                        if self.aimed {
+                            ANIM_ZASAH_HPT_PISTOL1F
+                        } else {
+                            ANIM_ZASAH_HPT_NOGUNF
                         }
                     }
-                } else if human.crouching {
-                    match part {
-                        HIT_PART_HAND_R => {
-                            human.anim_steps[0].anim_id = if from_back {
-                                ANIM_ZASAH_DREP_RAMENO_BR
-                            } else {
-                                ANIM_ZASAH_DREP_RAMENO_FR
-                            };
+                    WEAPON_KIND_RIFLE => {
+                        if self.aimed {
+                            ANIM_ZASAH_HPT_PUSKA1F
+                        } else {
+                            ANIM_ZASAH_HPT_PUSKA2F
                         }
-                        HIT_PART_HAND_L => {
-                            human.anim_steps[0].anim_id = if from_back {
-                                ANIM_ZASAH_DREP_RAMENO_BL
-                            } else {
-                                ANIM_ZASAH_DREP_RAMENO_FL
-                            };
+                    }
+                    WEAPON_KIND_SMG => {
+                        if self.aimed {
+                            ANIM_ZASAH_HPT_SAPIKF
+                        } else {
+                            ANIM_ZASAH_HPT_PUSKA2F
                         }
-                        HIT_PART_LEG_R => human.anim_steps[0].anim_id = ANIM_ZASAH_DREP_NOHA_R,
-                        HIT_PART_LEG_L => human.anim_steps[0].anim_id = ANIM_ZASAH_DREP_NOHA_L,
-                        HIT_PART_BODY => {
-                            human.anim_steps[0].anim_id = if from_back {
-                                ANIM_ZASAH_DREP_ZADA
-                            } else {
-                                ANIM_ZASAH_DREP_BRICHO
-                            };
-                        }
-                        HIT_PART_HEAD => {
-                            human.anim_steps[0].anim_id = if from_back {
-                                ANIM_ZASAH_SM_DREP_HLAVA_B
-                            } else {
-                                ANIM_ZASAH_SM_DREP_HLAVA_F
-                            };
-                        }
-                        _ => {}
+                    }
+                    _ => -1,
+                };
+                if id != -1 && angle.is_finite() && angle > pi * 0.5 {
+                    id += 1;
+                }
+                if id != -1 {
+                    backend.play_hpt_extended_anim(id);
+                }
+                return;
+            }
+        }
+        self.anim_id = 0;
+        if self.alive {
+            let angle = vec3_angle_to(dir, self.dir);
+            let from_back = angle.is_finite() && angle < pi * 0.5;
+            if heavy {
+                if self.crouching {
+                    if part == HIT_PART_HEAD {
+                        self.anim_steps[0].anim_id = if from_back {
+                            ANIM_ZASAH_LG_DREP_HLAVA_B
+                        } else {
+                            ANIM_ZASAH_LG_DREP_HLAVA_F
+                        };
                     }
                 } else {
                     match part {
                         HIT_PART_HAND_R => {
-                            human.anim_steps[0].anim_id = if from_back {
-                                ANIM_ZASAH_SM_RAMENO_BR
+                            self.anim_steps[0].anim_id = if from_back {
+                                ANIM_ZASAH_LG_RAMENO_BR
                             } else {
-                                ANIM_ZASAH_SM_RAMENO_FR
+                                ANIM_ZASAH_LG_RAMENO_FR
                             };
                         }
                         HIT_PART_HAND_L => {
-                            human.anim_steps[0].anim_id = if from_back {
-                                ANIM_ZASAH_SM_RAMENO_BL
+                            self.anim_steps[0].anim_id = if from_back {
+                                ANIM_ZASAH_LG_RAMENO_BL
                             } else {
-                                ANIM_ZASAH_SM_RAMENO_FL
+                                ANIM_ZASAH_LG_RAMENO_FL
                             };
                         }
-                        HIT_PART_LEG_R => human.anim_steps[0].anim_id = ANIM_ZASAH_SM_NOHA_R,
-                        HIT_PART_LEG_L => human.anim_steps[0].anim_id = ANIM_ZASAH_SM_NOHA_L,
-                        HIT_PART_BODY => {
-                            human.anim_steps[0].anim_id = if from_back {
-                                ANIM_ZASAH_SM_ZADA
-                            } else {
-                                ANIM_ZASAH_SM_BRICHO
-                            };
-                        }
+                        HIT_PART_LEG_R => self.anim_steps[0].anim_id = ANIM_ZASAH_LG_NOHA_R,
+                        HIT_PART_LEG_L => self.anim_steps[0].anim_id = ANIM_ZASAH_LG_NOHA_L,
                         HIT_PART_HEAD => {
-                            human.anim_steps[0].anim_id = if from_back {
-                                ANIM_ZASAH_SM_HLAVA_B
+                            self.anim_steps[0].anim_id = if from_back {
+                                ANIM_ZASAH_LG_HLAVA_B
                             } else {
-                                ANIM_ZASAH_SM_HLAVA_F
+                                ANIM_ZASAH_LG_HLAVA_F
                             };
                         }
                         _ => {}
                     }
                 }
-                human.anim_steps[0].wait_ms = -250;
-                if heavy && (part == HIT_PART_LEG_R || part == HIT_PART_LEG_L) {
-                    backend.new_scream(VOICE_HIT_LEG);
-                } else {
-                    let draw = backend.rnd(7);
-                    backend.new_scream(draw.wrapping_add(VOICE_HIT));
+            } else if self.crouching {
+                match part {
+                    HIT_PART_HAND_R => {
+                        self.anim_steps[0].anim_id = if from_back {
+                            ANIM_ZASAH_DREP_RAMENO_BR
+                        } else {
+                            ANIM_ZASAH_DREP_RAMENO_FR
+                        };
+                    }
+                    HIT_PART_HAND_L => {
+                        self.anim_steps[0].anim_id = if from_back {
+                            ANIM_ZASAH_DREP_RAMENO_BL
+                        } else {
+                            ANIM_ZASAH_DREP_RAMENO_FL
+                        };
+                    }
+                    HIT_PART_LEG_R => self.anim_steps[0].anim_id = ANIM_ZASAH_DREP_NOHA_R,
+                    HIT_PART_LEG_L => self.anim_steps[0].anim_id = ANIM_ZASAH_DREP_NOHA_L,
+                    HIT_PART_BODY => {
+                        self.anim_steps[0].anim_id = if from_back {
+                            ANIM_ZASAH_DREP_ZADA
+                        } else {
+                            ANIM_ZASAH_DREP_BRICHO
+                        };
+                    }
+                    HIT_PART_HEAD => {
+                        self.anim_steps[0].anim_id = if from_back {
+                            ANIM_ZASAH_SM_DREP_HLAVA_B
+                        } else {
+                            ANIM_ZASAH_SM_DREP_HLAVA_F
+                        };
+                    }
+                    _ => {}
                 }
             } else {
-                let angle = vec3_angle_to(dir, human.dir);
+                match part {
+                    HIT_PART_HAND_R => {
+                        self.anim_steps[0].anim_id = if from_back {
+                            ANIM_ZASAH_SM_RAMENO_BR
+                        } else {
+                            ANIM_ZASAH_SM_RAMENO_FR
+                        };
+                    }
+                    HIT_PART_HAND_L => {
+                        self.anim_steps[0].anim_id = if from_back {
+                            ANIM_ZASAH_SM_RAMENO_BL
+                        } else {
+                            ANIM_ZASAH_SM_RAMENO_FL
+                        };
+                    }
+                    HIT_PART_LEG_R => self.anim_steps[0].anim_id = ANIM_ZASAH_SM_NOHA_R,
+                    HIT_PART_LEG_L => self.anim_steps[0].anim_id = ANIM_ZASAH_SM_NOHA_L,
+                    HIT_PART_BODY => {
+                        self.anim_steps[0].anim_id = if from_back {
+                            ANIM_ZASAH_SM_ZADA
+                        } else {
+                            ANIM_ZASAH_SM_BRICHO
+                        };
+                    }
+                    HIT_PART_HEAD => {
+                        self.anim_steps[0].anim_id = if from_back {
+                            ANIM_ZASAH_SM_HLAVA_B
+                        } else {
+                            ANIM_ZASAH_SM_HLAVA_F
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            self.anim_steps[0].wait_ms = -250;
+            if heavy && (part == HIT_PART_LEG_R || part == HIT_PART_LEG_L) {
+                backend.new_scream(VOICE_HIT_LEG);
+            } else {
+                let draw = backend.rnd(7);
+                backend.new_scream(draw.wrapping_add(VOICE_HIT));
+            }
+        } else {
+            let angle = vec3_angle_to(dir, self.dir);
+            let close = angle.is_finite() && angle < pi * 0.5;
+            let d2 = backend.rnd(2);
+            let d3 = backend.rnd(3);
+            self.anim_steps[0].anim_id =
+                Self::get_anim_id_for_death(part, self.crouching, close, d2, d3);
+            self.anim_steps[0].wait_ms = 0;
+            let draw = backend.rnd(2);
+            backend.new_scream(draw.wrapping_add(VOICE_DEATH));
+        }
+        self.anim_steps[0].flags = HUMAN_STEPF_ONCE | HUMAN_STEPF_WAIT;
+        self.anim_steps[0].step_type = HUMAN_STEP_ANIM;
+        self.anim_steps[0].stance = false;
+        self.anim_steps[1].step_type = HUMAN_STEP_END;
+        self.action_state = HUMAN_ACTION_STEPS;
+        self.anim_step = 0;
+        backend.call_movement(1);
+    }
+
+    /// Inline `C_human::HitLanding` (`C_human.cpp:4090-4120`).
+    fn hit_landing(&mut self, backend: &mut dyn HumanHitBackend) {
+        self.anim_id = 0;
+        if self.alive {
+            self.next_anim_id = ANIM_DOSKOK;
+            backend.person_anim(0.0, true, false);
+            let (_, length) = backend.anim_machine_active_anim_time();
+            if length > 250 {
+                self.runtime.action_time = (length - 250) as i32;
+                self.runtime.last_velocity = [0.0; 3];
+                self.runtime.velocity_ramp = 0.0;
+                self.action_state = HUMAN_ACTION_WAIT;
+            }
+            let draw = backend.rnd(7);
+            backend.new_scream(draw.wrapping_add(VOICE_HIT));
+        } else {
+            let d2 = backend.rnd(2);
+            let d3 = backend.rnd(3);
+            self.anim_steps[0].anim_id =
+                Self::get_anim_id_for_death(HIT_PART_BODY, self.crouching, true, d2, d3);
+            self.anim_steps[0].wait_ms = 0;
+            self.anim_steps[0].flags = HUMAN_STEPF_ONCE | HUMAN_STEPF_WAIT;
+            self.anim_steps[0].step_type = HUMAN_STEP_ANIM;
+            self.anim_steps[0].stance = false;
+            self.anim_steps[1].step_type = HUMAN_STEP_END;
+            self.action_state = HUMAN_ACTION_STEPS;
+            self.anim_step = 0;
+            backend.call_movement(1);
+            let draw = backend.rnd(2);
+            backend.new_scream(draw.wrapping_add(VOICE_DEATH));
+        }
+    }
+
+    /// Inline `C_human::HitAgony` (`C_human.cpp:4122-4150`).
+    fn hit_agony(&mut self, dir: [f32; 3], backend: &mut dyn HumanHitBackend) {
+        let pi = std::f32::consts::PI;
+        self.runtime.dead = true;
+        self.agony_count = backend.rnd(8).wrapping_add(5) as i32;
+        let angle = vec3_angle_to(dir, self.dir);
+        let from_back = angle.is_finite() && angle < pi * 0.5;
+        self.agony_anim = if self.crouching {
+            if from_back {
+                AGONY_CROUCH_BACK
+            } else {
+                AGONY_CROUCH_BELLY
+            }
+        } else if from_back {
+            AGONY_STAND_BACK
+        } else {
+            AGONY_STAND_BELLY
+        };
+        self.anim_id = self.agony_anim + ANIM_SMRT_STOJ_BRICHO_T_PAD;
+        backend.call_recompile_death_pos();
+        self.anim_id = 0;
+        self.anim_steps[0].anim_id = self.agony_anim + ANIM_SMRT_STOJ_BRICHO_T_PAD;
+        self.anim_steps[0].wait_ms = 0;
+        self.anim_steps[0].flags = HUMAN_STEPF_ONCE | HUMAN_STEPF_WAIT;
+        self.anim_steps[0].step_type = HUMAN_STEP_ANIM;
+        self.anim_steps[0].stance = false;
+        self.anim_steps[1].step_type = HUMAN_STEP_AGONY;
+        self.action_state = HUMAN_ACTION_STEPS;
+        self.anim_step = 0;
+        backend.call_movement(1);
+        let draw = backend.rnd(3);
+        backend.new_scream(draw.wrapping_add(VOICE_AGONY));
+    }
+
+    /// Inline `C_human::HitFall` (`C_human.cpp:4347-4386`).
+    fn hit_fall(&mut self, dir: [f32; 3], backend: &mut dyn HumanHitBackend) {
+        let pi = std::f32::consts::PI;
+        self.anim_id = 0;
+        let d = [dir[0], 0.0, dir[2]];
+        let angle = vec3_angle_to(d, self.dir);
+        if angle.is_finite() && angle < pi * 0.25 {
+            self.dir = d;
+            self.anim_steps[0].step_type = HUMAN_STEP_ANIM;
+            self.anim_steps[0].anim_id = if self.alive {
+                ANIM_SMRT_PAD_DOPREDU_C
+            } else if backend.rnd(2) != 0 {
+                ANIM_SMRT_PAD_DOPREDU_A
+            } else {
+                ANIM_SMRT_PAD_DOPREDU_B
+            };
+            self.anim_steps[0].stance = false;
+            self.anim_steps[0].flags = 0;
+            self.anim_steps[1].step_type = HUMAN_STEP_END;
+        } else {
+            if angle.is_finite() && angle > pi * 0.75 {
+                self.dir = [-d[0], -d[1], -d[2]];
+                self.anim_steps[0].anim_id = ANIM_SMRT_PAD_DOZADU;
+            } else if angle_to_2d([self.dir[0], self.dir[2]], [d[0], d[2]]) > 0.0 {
+                self.anim_steps[0].anim_id = ANIM_SMRT_PAD_VLEVO;
+                self.dir = [d[2], d[1], -d[0]];
+            } else {
+                self.anim_steps[0].anim_id = ANIM_SMRT_PAD_VPRAVO;
+                self.dir = [-d[2], d[1], d[0]];
+            }
+            self.anim_steps[0].step_type = HUMAN_STEP_ANIM;
+            self.anim_steps[0].stance = false;
+            self.anim_steps[0].flags = 0;
+            self.anim_steps[1].step_type = HUMAN_STEP_ANIM;
+            self.anim_steps[1].stance = false;
+            self.anim_steps[1].flags = 0;
+            self.anim_steps[1].anim_id = if self.alive {
+                ANIM_SMRT_PAD_END_VSTAVANI
+            } else if backend.rnd(2) != 0 {
+                ANIM_SMRT_PAD_END_A
+            } else {
+                ANIM_SMRT_PAD_END_B
+            };
+            self.anim_steps[2].step_type = HUMAN_STEP_END;
+        }
+        self.dir = vec3_normalize(self.dir);
+        backend.frame_set_dir_update(self.dir);
+        self.action_state = HUMAN_ACTION_STEPS;
+        self.anim_step = 0;
+        backend.call_movement(1);
+        if self.alive {
+            let draw = backend.rnd(7);
+            backend.new_scream(draw.wrapping_add(VOICE_HIT));
+        } else {
+            let draw = backend.rnd(2);
+            backend.new_scream(draw.wrapping_add(VOICE_DEATH));
+        }
+    }
+
+    /// Inline `C_human::HitStroke` (`C_human.cpp:4152-4193`).
+    fn hit_stroke(&mut self, dir: [f32; 3], part: u32, backend: &mut dyn HumanHitBackend) {
+        let pi = std::f32::consts::PI;
+        if !self.alive
+            || !(ANIM_X_PANIKA_DREP_DOLU..=ANIM_X_PANIKA_LEH_NAHORU).contains(&self.anim_id)
+        {
+            self.anim_id = 0;
+            if self.alive {
+                if part == HIT_PART_HEAD {
+                    let angle = vec3_angle_to(dir, self.dir);
+                    if angle.is_finite() && angle < pi * 0.25 {
+                        self.anim_steps[0].anim_id = ANIM_ZASAH_SM_HLAVA_B;
+                    } else if angle.is_finite() && angle > pi * 0.75 {
+                        self.anim_steps[0].anim_id = ANIM_BOJ_ZASAH_HL_D;
+                    } else if angle_to_2d([self.dir[0], self.dir[2]], [dir[0], dir[2]]) > 0.0 {
+                        self.anim_steps[0].anim_id = ANIM_BOJ_ZASAH_HL_L;
+                    } else {
+                        self.anim_steps[0].anim_id = ANIM_BOJ_ZASAH_HL_R;
+                    }
+                } else if angle_to_2d([self.dir[0], self.dir[2]], [dir[0], dir[2]]) > 0.0 {
+                    self.anim_steps[0].anim_id = ANIM_BOJ_ZASAH_BR_R;
+                } else {
+                    self.anim_steps[0].anim_id = ANIM_BOJ_ZASAH_BR_L;
+                }
+                self.anim_steps[0].wait_ms = -250;
+                let draw = backend.rnd(7);
+                backend.new_scream(draw.wrapping_add(VOICE_HIT));
+            } else {
+                let angle = vec3_angle_to(dir, self.dir);
                 let close = angle.is_finite() && angle < pi * 0.5;
                 let d2 = backend.rnd(2);
                 let d3 = backend.rnd(3);
-                human.anim_steps[0].anim_id =
-                    Self::get_anim_id_for_death(part, human.crouching, close, d2, d3);
-                human.anim_steps[0].wait_ms = 0;
+                self.anim_steps[0].anim_id =
+                    Self::get_anim_id_for_death(part, self.crouching, close, d2, d3);
+                self.anim_steps[0].wait_ms = 0;
                 let draw = backend.rnd(2);
                 backend.new_scream(draw.wrapping_add(VOICE_DEATH));
             }
-            human.anim_steps[0].flags = HUMAN_STEPF_ONCE | HUMAN_STEPF_WAIT;
-            human.anim_steps[0].step_type = HUMAN_STEP_ANIM;
-            human.anim_steps[0].stance = false;
-            human.anim_steps[1].step_type = HUMAN_STEP_END;
-            human.action_state = HUMAN_ACTION_STEPS;
-            human.anim_step = 0;
+            self.anim_steps[0].flags = HUMAN_STEPF_ONCE | HUMAN_STEPF_WAIT;
+            self.anim_steps[0].step_type = HUMAN_STEP_ANIM;
+            self.anim_steps[0].stance = false;
+            self.anim_steps[1].step_type = HUMAN_STEP_END;
+            self.action_state = HUMAN_ACTION_STEPS;
+            self.anim_step = 0;
             backend.call_movement(1);
-        };
-
-        if self.car.is_none() {
-            if landing {
-                self.anim_id = 0;
-                if self.alive {
-                    self.next_anim_id = ANIM_DOSKOK;
-                    backend.person_anim(0.0, true, false);
-                    let (_, length) = backend.anim_machine_active_anim_time();
-                    if length > 250 {
-                        self.runtime.action_time = (length - 250) as i32;
-                        self.runtime.last_velocity = [0.0; 3];
-                        self.runtime.velocity_ramp = 0.0;
-                        self.action_state = HUMAN_ACTION_WAIT;
-                    }
-                    let draw = backend.rnd(7);
-                    backend.new_scream(draw.wrapping_add(VOICE_HIT));
-                } else {
-                    let d2 = backend.rnd(2);
-                    let d3 = backend.rnd(3);
-                    self.anim_steps[0].anim_id =
-                        Self::get_anim_id_for_death(HIT_PART_BODY, self.crouching, true, d2, d3);
-                    self.anim_steps[0].wait_ms = 0;
-                    self.anim_steps[0].flags = HUMAN_STEPF_ONCE | HUMAN_STEPF_WAIT;
-                    self.anim_steps[0].step_type = HUMAN_STEP_ANIM;
-                    self.anim_steps[0].stance = false;
-                    self.anim_steps[1].step_type = HUMAN_STEP_END;
-                    self.action_state = HUMAN_ACTION_STEPS;
-                    self.anim_step = 0;
-                    backend.call_movement(1);
-                    let draw = backend.rnd(2);
-                    backend.new_scream(draw.wrapping_add(VOICE_DEATH));
-                }
-            } else if agony {
-                self.runtime.dead = true;
-                self.agony_count = backend.rnd(8).wrapping_add(5) as i32;
-                let angle = vec3_angle_to(dir, self.dir);
-                let from_back = angle.is_finite() && angle < pi * 0.5;
-                self.agony_anim = if self.crouching {
-                    if from_back {
-                        AGONY_CROUCH_BACK
-                    } else {
-                        AGONY_CROUCH_BELLY
-                    }
-                } else if from_back {
-                    AGONY_STAND_BACK
-                } else {
-                    AGONY_STAND_BELLY
-                };
-                self.anim_id = self.agony_anim + ANIM_SMRT_STOJ_BRICHO_T_PAD;
-                backend.call_recompile_death_pos();
-                self.anim_id = 0;
-                self.anim_steps[0].anim_id = self.agony_anim + ANIM_SMRT_STOJ_BRICHO_T_PAD;
-                self.anim_steps[0].wait_ms = 0;
-                self.anim_steps[0].flags = HUMAN_STEPF_ONCE | HUMAN_STEPF_WAIT;
-                self.anim_steps[0].step_type = HUMAN_STEP_ANIM;
-                self.anim_steps[0].stance = false;
-                self.anim_steps[1].step_type = HUMAN_STEP_AGONY;
-                self.action_state = HUMAN_ACTION_STEPS;
-                self.anim_step = 0;
-                backend.call_movement(1);
-                let draw = backend.rnd(3);
-                backend.new_scream(draw.wrapping_add(VOICE_AGONY));
-            } else if fall {
-                self.anim_id = 0;
-                let d = [dir[0], 0.0, dir[2]];
-                let angle = vec3_angle_to(d, self.dir);
-                if angle.is_finite() && angle < pi * 0.25 {
-                    self.dir = d;
-                    self.anim_steps[0].step_type = HUMAN_STEP_ANIM;
-                    self.anim_steps[0].anim_id = if self.alive {
-                        ANIM_SMRT_PAD_DOPREDU_C
-                    } else if backend.rnd(2) != 0 {
-                        ANIM_SMRT_PAD_DOPREDU_A
-                    } else {
-                        ANIM_SMRT_PAD_DOPREDU_B
-                    };
-                    self.anim_steps[0].stance = false;
-                    self.anim_steps[0].flags = 0;
-                    self.anim_steps[1].step_type = HUMAN_STEP_END;
-                } else {
-                    if angle.is_finite() && angle > pi * 0.75 {
-                        self.dir = [-d[0], -d[1], -d[2]];
-                        self.anim_steps[0].anim_id = ANIM_SMRT_PAD_DOZADU;
-                    } else if angle_to_2d([self.dir[0], self.dir[2]], [d[0], d[2]]) > 0.0 {
-                        self.anim_steps[0].anim_id = ANIM_SMRT_PAD_VLEVO;
-                        self.dir = [d[2], d[1], -d[0]];
-                    } else {
-                        self.anim_steps[0].anim_id = ANIM_SMRT_PAD_VPRAVO;
-                        self.dir = [-d[2], d[1], d[0]];
-                    }
-                    self.anim_steps[0].step_type = HUMAN_STEP_ANIM;
-                    self.anim_steps[0].stance = false;
-                    self.anim_steps[0].flags = 0;
-                    self.anim_steps[1].step_type = HUMAN_STEP_ANIM;
-                    self.anim_steps[1].stance = false;
-                    self.anim_steps[1].flags = 0;
-                    self.anim_steps[1].anim_id = if self.alive {
-                        ANIM_SMRT_PAD_END_VSTAVANI
-                    } else if backend.rnd(2) != 0 {
-                        ANIM_SMRT_PAD_END_A
-                    } else {
-                        ANIM_SMRT_PAD_END_B
-                    };
-                    self.anim_steps[2].step_type = HUMAN_STEP_END;
-                }
-                self.dir = vec3_normalize(self.dir);
-                backend.frame_set_dir_update(self.dir);
-                self.action_state = HUMAN_ACTION_STEPS;
-                self.anim_step = 0;
-                backend.call_movement(1);
-                if self.alive {
-                    let draw = backend.rnd(7);
-                    backend.new_scream(draw.wrapping_add(VOICE_HIT));
-                } else {
-                    let draw = backend.rnd(2);
-                    backend.new_scream(draw.wrapping_add(VOICE_DEATH));
-                }
-            } else if stroke {
-                if !self.alive
-                    || !(ANIM_X_PANIKA_DREP_DOLU..=ANIM_X_PANIKA_LEH_NAHORU).contains(&self.anim_id)
-                {
-                    self.anim_id = 0;
-                    if self.alive {
-                        if part == HIT_PART_HEAD {
-                            let angle = vec3_angle_to(dir, self.dir);
-                            if angle.is_finite() && angle < pi * 0.25 {
-                                self.anim_steps[0].anim_id = ANIM_ZASAH_SM_HLAVA_B;
-                            } else if angle.is_finite() && angle > pi * 0.75 {
-                                self.anim_steps[0].anim_id = ANIM_BOJ_ZASAH_HL_D;
-                            } else if angle_to_2d([self.dir[0], self.dir[2]], [dir[0], dir[2]])
-                                > 0.0
-                            {
-                                self.anim_steps[0].anim_id = ANIM_BOJ_ZASAH_HL_L;
-                            } else {
-                                self.anim_steps[0].anim_id = ANIM_BOJ_ZASAH_HL_R;
-                            }
-                        } else if angle_to_2d([self.dir[0], self.dir[2]], [dir[0], dir[2]]) > 0.0 {
-                            self.anim_steps[0].anim_id = ANIM_BOJ_ZASAH_BR_R;
-                        } else {
-                            self.anim_steps[0].anim_id = ANIM_BOJ_ZASAH_BR_L;
-                        }
-                        self.anim_steps[0].wait_ms = -250;
-                        let draw = backend.rnd(7);
-                        backend.new_scream(draw.wrapping_add(VOICE_HIT));
-                    } else {
-                        let angle = vec3_angle_to(dir, self.dir);
-                        let close = angle.is_finite() && angle < pi * 0.5;
-                        let d2 = backend.rnd(2);
-                        let d3 = backend.rnd(3);
-                        self.anim_steps[0].anim_id =
-                            Self::get_anim_id_for_death(part, self.crouching, close, d2, d3);
-                        self.anim_steps[0].wait_ms = 0;
-                        let draw = backend.rnd(2);
-                        backend.new_scream(draw.wrapping_add(VOICE_DEATH));
-                    }
-                    self.anim_steps[0].flags = HUMAN_STEPF_ONCE | HUMAN_STEPF_WAIT;
-                    self.anim_steps[0].step_type = HUMAN_STEP_ANIM;
-                    self.anim_steps[0].stance = false;
-                    self.anim_steps[1].step_type = HUMAN_STEP_END;
-                    self.action_state = HUMAN_ACTION_STEPS;
-                    self.anim_step = 0;
-                    backend.call_movement(1);
-                }
-            } else {
-                run_hit_gun(self, dir, part, heavy, backend);
-            }
-        } else if let Some(c) = self.car {
-            if (backend.actor_is_car(c) && self.seat == HUMAN_SEAT_NONE)
-                || backend.actor_is_railway(c)
-            {
-                run_hit_gun(self, dir, part, false, backend);
-            }
         }
-        if hit_type == HIT_CAR && !self.alive && backend.anim_machine_track() == -1 {
-            let (_, length) = backend.anim_machine_active_anim_time();
-            backend.model_set_active_anim_time((length as f32 * 0.8) as u32);
-        }
-        backend.person_anim(0.0, true, false);
-        true
     }
 
     /// GAME 0x578290 (RVA 0x178290) `C_human::HitInCar` (`C_human.cpp:4390-4440`):
@@ -12856,6 +12919,18 @@ impl HumanState {
             _ => false,
         }
     }
+}
+
+/// Per-hit damage and reaction flags computed by [`HumanState::apply_hit_damage`].
+struct HitDamageOutcome {
+    dir: [f32; 3],
+    damage: f32,
+    part: u32,
+    fall: bool,
+    heavy: bool,
+    stroke: bool,
+    agony: bool,
+    landing: bool,
 }
 
 /// Small-probe boundary for the value-returning C_human leaves pinned above.

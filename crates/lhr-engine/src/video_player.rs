@@ -1572,14 +1572,13 @@ fn decode_uncompressed_avi_typed(
     bytes: &[u8],
     max_frames: usize,
 ) -> Result<DecodedVideo, VideoDecodeError> {
-    if bytes.len() < 12 {
+    let Some(header) = bytes.first_chunk::<12>() else {
         return Err(VideoDecodeError::ContainerError {
             detail: "not a RIFF AVI file".to_string(),
         });
-    }
-    let header: [u8; 12] = bytes[0..12].try_into().unwrap();
+    };
     if &header[0..4] != b"RIFF" || &header[8..12] != b"AVI " {
-        return Err(classify_non_avi_header(&header, path));
+        return Err(classify_non_avi_header(header, path));
     }
 
     let riff_size = read_u32_le(bytes, 4).unwrap_or(0) as usize;
@@ -1809,7 +1808,9 @@ impl NativeAviStream {
                     })?;
             }
 
-            let &(active_end, pop_next) = self.list_stack.last().unwrap();
+            let Some(&(active_end, pop_next)) = self.list_stack.last() else {
+                continue;
+            };
             if self.current_pos.saturating_add(8) > active_end {
                 self.list_stack.pop();
                 self.current_pos = if let Some(&(parent_end, _)) = self.list_stack.last() {

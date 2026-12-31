@@ -3489,7 +3489,10 @@ fn upload_meshes(
     }
     materials.retain(|_, cached| cached.source.strong_count() != 0);
     for mesh in meshes {
-        let tex = mesh.texture.as_ref().expect("validated texture");
+        let tex = mesh
+            .texture
+            .as_ref()
+            .ok_or("Mesh material has no texture or diffuse color")?;
         let srgb = matches!(mesh.material, RenderMaterial::Legacy);
         let key = (Arc::as_ptr(tex) as usize, srgb);
         let mip_level_count =

@@ -959,16 +959,20 @@ impl Renderer {
             Some(match validated_atlas {
                 Some(src) => (self.get_or_upload_lighting_atlas(src), Arc::downgrade(src)),
                 None => {
-                    let slot = self.resident_meshes[id.0 as usize]
-                        .as_ref()
-                        .expect("validated resident slot");
+                    let slot = self
+                        .resident_meshes
+                        .get(id.0 as usize)
+                        .and_then(|s| s.as_ref())
+                        .ok_or("Resident mesh id is unavailable")?;
                     (Arc::clone(&slot.material), Weak::new())
                 }
             })
         };
-        let slot = self.resident_meshes[id.0 as usize]
-            .as_mut()
-            .expect("validated resident slot");
+        let slot = self
+            .resident_meshes
+            .get_mut(id.0 as usize)
+            .and_then(|s| s.as_mut())
+            .ok_or("Resident mesh id is unavailable")?;
         if vertices_changed {
             for (old, (uv, c)) in slot
                 .lighting_vertices
@@ -1032,18 +1036,22 @@ impl Renderer {
                     },
                 ],
             });
-            let slot = self.resident_meshes[id.0 as usize]
-                .as_mut()
-                .expect("validated resident slot");
+            let slot = self
+                .resident_meshes
+                .get_mut(id.0 as usize)
+                .and_then(|s| s.as_mut())
+                .ok_or("Resident mesh id is unavailable")?;
             slot.env_params = env.packed_env_params();
             slot.env_uv_offset = env.uv_offset;
             slot.env_alpha = env.alpha;
             slot.env_material_group = Some(group);
             slot._env_texture = Some(gpu_env);
         } else {
-            let slot = self.resident_meshes[id.0 as usize]
-                .as_mut()
-                .expect("validated resident slot");
+            let slot = self
+                .resident_meshes
+                .get_mut(id.0 as usize)
+                .and_then(|s| s.as_mut())
+                .ok_or("Resident mesh id is unavailable")?;
             slot.env_params = [0.0; 4];
             slot.env_uv_offset = [0.0; 2];
             slot.env_alpha = 0.0;
@@ -1329,9 +1337,13 @@ impl Renderer {
                     let Some(cast_kind) = cast_kind else {
                         continue;
                     };
-                    let slot = self.resident_meshes[draw.mesh.0 as usize]
-                        .as_ref()
-                        .expect("validated resident slot");
+                    let Some(slot) = self
+                        .resident_meshes
+                        .get(draw.mesh.0 as usize)
+                        .and_then(|s| s.as_ref())
+                    else {
+                        continue;
+                    };
                     let world_sphere = draw.world_bounding_sphere.unwrap_or_else(|| {
                         transform_bounding_sphere(slot.local_bounding_sphere, draw.model)
                     });
@@ -1386,8 +1398,9 @@ impl Renderer {
                     if active_mesh != Some(mesh_key) {
                         pass.set_vertex_buffer(0, slot.vertex.slice(..));
                         if is_skinned {
-                            let skin_buf =
-                                slot.skin_vertex.as_ref().expect("validated skinned mesh");
+                            let Some(skin_buf) = slot.skin_vertex.as_ref() else {
+                                continue;
+                            };
                             pass.set_vertex_buffer(1, skin_buf.slice(..));
                         }
                         pass.set_index_buffer(slot.index.slice(..), wgpu::IndexFormat::Uint32);
@@ -1432,9 +1445,13 @@ impl Renderer {
                         *cull_state = (!m.two_sided).then_some(m.front_face);
                     }
 
-                    let slot = self.resident_meshes[draw.mesh.0 as usize]
-                        .as_ref()
-                        .expect("validated resident slot");
+                    let Some(slot) = self
+                        .resident_meshes
+                        .get(draw.mesh.0 as usize)
+                        .and_then(|s| s.as_ref())
+                    else {
+                        continue;
+                    };
                     let is_skinned = draw.bone_count > 0;
 
                     let desired_pipeline = match draw.material {
@@ -1540,8 +1557,9 @@ impl Renderer {
                             pass.set_vertex_buffer(2, slot.normal_vertex.slice(..));
                         }
                         if mesh_mode >= 2 {
-                            let skin_buf =
-                                slot.skin_vertex.as_ref().expect("validated skinned mesh");
+                            let Some(skin_buf) = slot.skin_vertex.as_ref() else {
+                                continue;
+                            };
                             pass.set_vertex_buffer(3, skin_buf.slice(..));
                         }
                         pass.set_index_buffer(slot.index.slice(..), wgpu::IndexFormat::Uint32);

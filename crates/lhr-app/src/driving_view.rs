@@ -333,7 +333,11 @@ pub fn snapshot_scene(
             .arena_mut()
             .world_matrix(model.root())
             .map_err(|e| e.to_string())?;
-        owner.refresh_scene_city_cache(world.elements[12..15].try_into().unwrap())?;
+        owner.refresh_scene_city_cache([
+            world.elements[12],
+            world.elements[13],
+            world.elements[14],
+        ])?;
     }
     owner.set_scene_viewport([0, 0, viewport[0] as i32, viewport[1] as i32])?;
     control_scene_camera(owner, control, viewport)?;
