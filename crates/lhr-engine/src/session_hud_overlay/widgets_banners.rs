@@ -15,7 +15,7 @@ use super::software_widgets::{
     COL_SUBTITLE_BG, COL_TOAST_MAHOGANY,
 };
 use super::telemetry::LiveHudTelemetry;
-use super::widgets_combat::police_alert_geometry;
+use super::widgets_combat::{mafia_scale_800, police_alert_geometry};
 use crate::mafia_hud_assets::{MafiaBitmapFont, MafiaHudAssets};
 #[derive(Clone, Debug)]
 pub(super) struct SubtitleBarGeometry {
@@ -428,18 +428,172 @@ pub(super) fn objective_card_geometry(
     objectives::card_geometry(width, height, layout, telemetry, font)
 }
 
+/// Borderless Mafia 1 console-style objective text layout rendered above the
+/// bottom-left health/ammo panel when retail Mafia fonts are loaded (`g_indicators.cpp:2862`).
+#[derive(Clone, Debug)]
+pub(super) struct RetailObjectiveLayout {
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) line_h: f32,
+    pub(super) line_step: f32,
+    pub(super) lines: Vec<String>,
+}
+
+pub(super) const COL_RETAIL_OBJECTIVE_IVORY: [u8; 4] = [248, 240, 212, 245];
+
+pub(super) fn retail_objective_layout(
+    width: u32,
+    height: u32,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+    font: &MafiaBitmapFont,
+) -> Option<RetailObjectiveLayout> {
+    if telemetry.championship_hud.is_some()
+        || telemetry.full_map_open
+        || width == 0
+        || height == 0
+        || layout.scale < 0.45
+    {
+        return None;
+    }
+    let raw = telemetry.objective_text.as_deref()?;
+    let mut active = raw
+        .split("\n\n")
+        .map(clean_hud_localized_text)
+        .find(|s| !s.is_empty())?
+        .replace('\n', " ");
+    if let Some(dist) = telemetry
+        .objective_distance_m
+        .filter(|d| d.is_finite() && *d >= 0.0)
+    {
+        active.push_str(&format!(" ({} m)", dist.round() as u32));
+    }
+
+    let w = width as f32;
+    let h = height as f32;
+    let scale_800 = mafia_scale_800(w, h);
+    let line_h = (15.0 * scale_800).clamp(9.0, 48.0);
+    let line_step = (16.5 * scale_800).max(line_h + 1.5);
+    let max_w = (w * 0.46).max(40.0);
+
+    // Word-wrap up to 2 lines using actual retail font glyph widths.
+    let mut lines: Vec<String> = Vec::with_capacity(2);
+    let mut current = String::new();
+    let mut overflowed = false;
+    for word in active.split_whitespace() {
+        let candidate = if current.is_empty() {
+            word.to_string()
+        } else {
+            format!("{current} {word}")
+        };
+        if font.measure_width_px(&candidate, line_h) <= max_w {
+            current = candidate;
+        } else if lines.is_empty() {
+            if !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+                current.push_str(word);
+            } else {
+                current = candidate;
+                lines.push(std::mem::take(&mut current));
+            }
+        } else {
+            overflowed = true;
+            break;
+        }
+    }
+    if !current.is_empty() {
+        if lines.len() < 2 {
+            lines.push(current);
+        } else {
+            overflowed = true;
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    if overflowed
+        || lines
+            .iter()
+            .any(|l| font.measure_width_px(l, line_h) > max_w)
+    {
+        if let Some(last) = lines.last_mut() {
+            while !last.is_empty()
+                && (last.ends_with(' ')
+                    || font.measure_width_px(&format!("{last}..."), line_h) > max_w)
+            {
+                last.pop();
+            }
+            if font.measure_width_px("...", line_h) <= max_w {
+                last.push_str("...");
+            }
+        }
+    }
+
+    let line_block_h = line_h + line_step * (lines.len().saturating_sub(1) as f32);
+    let has_drawn_weapon_label = !telemetry.weapon_holstered
+        && (telemetry
+            .weapon_label
+            .as_deref()
+            .is_some_and(|s| !clean_hud_localized_text(s).is_empty())
+            || telemetry.reloading);
+    let bottom_panel_top = h - if has_drawn_weapon_label { 56.0 } else { 40.0 } * scale_800;
+    let x = layout.safe_x + 9.0 * scale_800;
+    let min_y = layout.radar_cy + layout.radar_outer_r + 8.0 * scale_800;
+    let y = (bottom_panel_top - line_block_h)
+        .max(min_y)
+        .clamp(0.0, (h - line_block_h).max(0.0));
+
+    Some(RetailObjectiveLayout {
+        x,
+        y,
+        line_h,
+        line_step,
+        lines,
+    })
+}
+
 pub(super) fn draw_objective_card(
     canvas: &mut Canvas<'_>,
     layout: &HudLayout,
     telemetry: &LiveHudTelemetry,
     assets: Option<&MafiaHudAssets>,
 ) {
+    // When retail Mafia fonts are loaded, omit the non-original top-right RPG "ÚKOL" box
+    // and render the active objective as borderless Mafia 1 console text above the bottom-left
+    // health/ammo panel (`g_indicators.cpp:2862`).
+    if let Some(font) = hud_font(assets) {
+        let Some(retail) = retail_objective_layout(
+            canvas.width as u32,
+            canvas.height as u32,
+            layout,
+            telemetry,
+            font,
+        ) else {
+            return;
+        };
+        for (idx, line) in retail.lines.iter().enumerate() {
+            let ly = retail.y + (idx as f32) * retail.line_step;
+            font.draw_text_rgba8(
+                canvas.rgba,
+                canvas.width as u32,
+                canvas.height as u32,
+                retail.x,
+                ly,
+                retail.line_h,
+                COL_RETAIL_OBJECTIVE_IVORY,
+                true,
+                line,
+            );
+        }
+        return;
+    }
+
     let Some(geom) = objective_card_geometry(
         canvas.width as u32,
         canvas.height as u32,
         layout,
         telemetry,
-        hud_font(assets),
+        None,
     ) else {
         return;
     };

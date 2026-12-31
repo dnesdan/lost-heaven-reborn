@@ -490,6 +490,10 @@ pub struct GameplayInputState {
     /// Toggle optical sniper scope (`Z`) when carrying a scoped rifle (Mosin-Nagant).
     pub toggle_sniper_scope_pressed: bool,
     pub fire_weapon: bool,
+    /// Continuous trigger hold for full-auto firearms (Thompson 1928) and charged attacks.
+    pub fire_held: bool,
+    /// Continuous aim hold (RMB / LT) tightening over-the-shoulder camera and dispersion.
+    pub aim_held: bool,
     pub reload_weapon: bool,
     /// Press `G` to use a nearby wall Medkit station (`+50 HP`).
     pub use_medkit_pressed: bool,
@@ -1873,6 +1877,8 @@ impl MissionLoadSession {
                 effective_input.jump_pressed = false;
                 effective_input.enter_exit_car_pressed = false;
                 effective_input.fire_weapon = false;
+                effective_input.fire_held = false;
+                effective_input.aim_held = false;
                 effective_input.reload_weapon = false;
                 effective_input.use_medkit_pressed = false;
                 effective_input.cycle_weapon_delta = 0;

@@ -1388,6 +1388,13 @@ impl InteractiveInputTracker {
         let toggle_holster = std::mem::take(&mut self.pending_toggle_holster);
         let toggle_sniper_scope_pressed = std::mem::take(&mut self.pending_toggle_sniper_scope);
         let fire_weapon = std::mem::take(&mut self.pending_fire_weapon);
+        let fire_is_default =
+            bindings.matches_token(BindableAction::Fire, BindableAction::Fire.default_key());
+        let fire_held = self.is_action_held(bindings, BindableAction::Fire)
+            || (fire_is_default
+                && self.held.contains(&KeyCode::KeyF)
+                && !is_code_bound(KeyCode::KeyF));
+        let aim_held = self.is_action_held(bindings, BindableAction::Aim);
         let reload_weapon = std::mem::take(&mut self.pending_reload);
         let use_medkit_pressed = std::mem::take(&mut self.pending_use_medkit);
         let retry_game_over = std::mem::take(&mut self.pending_retry);
@@ -1442,6 +1449,8 @@ impl InteractiveInputTracker {
             toggle_holster,
             toggle_sniper_scope_pressed,
             fire_weapon,
+            fire_held,
+            aim_held,
             reload_weapon,
             use_medkit_pressed,
             retry_game_over,
@@ -2440,10 +2449,7 @@ impl LiveGameplaySessionController {
             bundle.renderer.set_shadow_map(ShadowMapConfig::default());
         }
         let (eff_music, eff_sfx) = options.effective_volume_levels();
-        bundle
-            .audio
-            .bridge
-            .set_volume_levels(eff_music, eff_sfx);
+        bundle.audio.bridge.set_volume_levels(eff_music, eff_sfx);
         {
             let tick_state = bundle.session.gameplay_tick_state_mut();
             tick_state
@@ -3075,9 +3081,7 @@ impl LiveGameplaySessionController {
     fn apply_and_save_options(&mut self) {
         apply_renderer_graphics_options(&mut self.renderer, &self.options, &self.config.mission);
         let (eff_music, eff_sfx) = self.options.effective_volume_levels();
-        self.audio
-            .bridge
-            .set_volume_levels(eff_music, eff_sfx);
+        self.audio.bridge.set_volume_levels(eff_music, eff_sfx);
         {
             let tick_state = self.session.gameplay_tick_state_mut();
             tick_state
@@ -3825,6 +3829,7 @@ impl LiveGameplaySessionController {
             telemetry.cutscene_overlay_texture = cutscene_overlay_texture;
             telemetry.cutscene_overlay_opaque = cutscene_overlay_opaque;
             telemetry.speedometer_mph = self.options.speedometer_mph;
+            telemetry.manual_transmission = self.options.manual_transmission;
             telemetry.full_map_open = self.full_map_open
                 && !self.pause_menu_open
                 && !self.options_state.open

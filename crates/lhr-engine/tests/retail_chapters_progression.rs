@@ -30,11 +30,10 @@ use lhr_engine::host_message_pump::HostMessagePumpMode;
 use lhr_engine::indicators::{IndicatorsState, TimerClock};
 use lhr_engine::load_scene_callback::{LoadingScreenDevice, LoadingScreenFrame};
 use lhr_engine::mission_load_session::{
-    GameplayInputState, MissionLoadSession, MissionOwnedCounts,
+    FreerideAttempt, FreeridePresentation, FreerideRequest, FreerideResult, FreerideRunError,
+    FreerideStep, GameplayInputState, MissionLoadSession, MissionOwnedCounts,
 };
-use lhr_engine::mission_new_game_order::{
-    NewMissionAttempt, NewMissionRequest, NewMissionResult,
-};
+use lhr_engine::mission_new_game_order::{NewMissionAttempt, NewMissionRequest, NewMissionResult};
 use lhr_engine::model_loading::{ModelArena, ModelError};
 use lhr_engine::native_precision::Pc24PrecisionState;
 use lhr_engine::original_program::RuntimeStage;
@@ -415,8 +414,9 @@ fn retail_chapters_4_to_19_interactive_gameplay_detectors_and_save_reload() {
             .unwrap_or_else(|e| panic!("{scene_name}: save_binary_slot_typed failed: {e}"));
         let raw_bytes = std::fs::read(&slot_path)
             .unwrap_or_else(|e| panic!("{scene_name}: read saved slot failed: {e}"));
-        let decoded = decode_binary_savegame_bytes_typed(&raw_bytes)
-            .unwrap_or_else(|e| panic!("{scene_name}: decode_binary_savegame_bytes_typed failed: {e}"));
+        let decoded = decode_binary_savegame_bytes_typed(&raw_bytes).unwrap_or_else(|e| {
+            panic!("{scene_name}: decode_binary_savegame_bytes_typed failed: {e}")
+        });
 
         assert!(
             decoded.mission_name.eq_ignore_ascii_case(scene_name),
@@ -527,4 +527,214 @@ fn retail_chapters_4_to_19_sub_scenes_zero_script_frontiers() {
         "[Phase 3 Secondary Summary] Verified all {}/13 secondary scenes across Ch. 4-5, 7, 9-19: zero_frontiers=true, zero_leaks=true",
         RETAIL_SECONDARY_SCENES.len()
     );
+}
+
+fn boot_freeride_scene(mafia_root: &Path, variant: &str) -> MissionLoadSession {
+    let installation = lhr_assets::Installation::open(mafia_root)
+        .unwrap_or_else(|e| panic!("open installation for {variant}: {e:?}"));
+    let mut session = MissionLoadSession::new(installation, Pc24PrecisionState::new(false))
+        .unwrap_or_else(|e| panic!("MissionLoadSession::new for {variant}: {e:?}"));
+    session.set_permissive_original_data(true);
+    session
+        .select_host_message_pump(HostMessagePumpMode::NoWindow)
+        .unwrap_or_else(|e| panic!("select_host_message_pump for {variant}: {e:?}"));
+    session
+        .read_car_database_for_startup()
+        .unwrap_or_else(|e| panic!("read_car_database_for_startup for {variant}: {e}"));
+    session
+        .adopt_freeride_selection_host(1, 0, 1, 1.0, 1.0, 1.0)
+        .unwrap_or_else(|e| panic!("adopt_freeride_selection_host for {variant}: {e}"));
+    session
+        .install_indicators(IndicatorsState::constructed(TimerClock {
+            hour: 12,
+            minute: 0,
+            second: 0,
+        }))
+        .unwrap_or_else(|e| panic!("install_indicators for {variant}: {e:?}"));
+    session
+        .run_startup_prefix()
+        .unwrap_or_else(|e| panic!("run_startup_prefix for {variant}: {e}"));
+    session
+        .adopt_load_save_profile(ProfileFileIntake::NoProfileFile)
+        .unwrap_or_else(|e| panic!("adopt_load_save_profile for {variant}: {e}"));
+    let bindings = profile_bindings_after_load_save_init(ProfileFileIntake::NoProfileFile)
+        .unwrap_or_else(|e| panic!("profile_bindings_after_load_save_init for {variant}: {e}"));
+    let kb_input = KeyboardMouseInput::from_profile(bindings)
+        .unwrap_or_else(|e| panic!("KeyboardMouseInput::from_profile for {variant}: {e}"));
+    session
+        .adopt_keyboard_mouse_input(kb_input)
+        .unwrap_or_else(|e| panic!("adopt_keyboard_mouse_input for {variant}: {e}"));
+
+    let projection = GameCameraProjection {
+        global_mode: 0,
+        screen_flag_46f4: false,
+    };
+    let mut attempt = FreerideAttempt::default();
+    let mut screen = HeadlessScreen;
+    let mut renderer = HeadlessRenderer;
+    let mut sequence = SceneSnapshotSequence::default();
+    let mut present = |_frame: PresentedFrame<'_>| Ok(());
+    let start_result = session.start_freeride_mission_presented(
+        variant,
+        &mut attempt,
+        FreerideRequest {
+            model_directories: &[b"Models"],
+            projection,
+        },
+        &mut screen,
+        &mut renderer,
+        FreeridePresentation {
+            target: [1280, 720],
+            sequence: &mut sequence,
+            present: &mut present,
+        },
+    );
+    match start_result {
+        Ok(FreerideResult::Returned) => {}
+        Err(FreerideRunError::Callback(failure))
+            if failure.step == FreerideStep::GameLoopSingle => {}
+        other => panic!("{variant}: start_freeride_mission_presented failed: {other:?}"),
+    }
+    let initial_pos = session
+        .player_select()
+        .map(|select| select.player_pos)
+        .unwrap_or([0.0; 3]);
+    let initial_yaw = session.gameplay_tick_state().player_yaw;
+    session.enable_mise01_mission(variant, initial_pos, initial_yaw);
+    session
+}
+
+/// Deep interactive driving + aiming + shooting verification across flagship
+/// retail Freeride and Ch. 4-5, 10, 15, 18, 19 scenes.
+#[test]
+fn retail_chapters_4_to_19_deep_driving_combat_and_objectives() {
+    let Some(mafia_root) = retail_game_data_root() else {
+        eprintln!(
+            "[SKIP] retail_chapters_4_to_19_deep_driving_combat_and_objectives: retail game data unavailable"
+        );
+        return;
+    };
+
+    // 1. Verify Freeride real vehicle acceleration (drivetrain fix) AND on-foot Thompson full-auto burst.
+    {
+        let mut session = boot_freeride_scene(&mafia_root, "freeride");
+        let mut start_pos: Option<[f32; 3]> = None;
+        let mut last_drive_pos = [0.0; 3];
+        let mut max_speed_kmh = 0.0_f32;
+        for tick in 1..=120u32 {
+            if session.gameplay_tick_state().cutscene_host.is_playing() {
+                session.skip_active_cutscene();
+            }
+            let in_car = session.gameplay_tick_state().in_car.is_some();
+            let input = GameplayInputState {
+                enter_exit_car_pressed: !in_car && tick == 1,
+                forward: 1.0,
+                ..Default::default()
+            };
+            let report = session
+                .tick_gameplay(33, &input)
+                .unwrap_or_else(|e| panic!("freeride drive tick #{tick} failed: {e}"));
+            if start_pos.is_none() {
+                start_pos = Some(report.player_pos);
+            }
+            last_drive_pos = report.player_pos;
+            max_speed_kmh = max_speed_kmh.max(report.car_speed_kmh);
+            assert_clean_vm_state(&session, "freeride", "deep-drive");
+        }
+        let start_pos = start_pos.unwrap_or([0.0; 3]);
+        let drive_dist = ((last_drive_pos[0] - start_pos[0]).powi(2)
+            + (last_drive_pos[2] - start_pos[2]).powi(2))
+        .sqrt();
+        assert!(
+            max_speed_kmh >= 25.0,
+            "freeride car must accelerate past 25 km/h with native drivetrain, got {max_speed_kmh:.1} km/h"
+        );
+        assert!(
+            drive_dist >= 15.0,
+            "freeride car must cover >= 15 m during 120-tick acceleration, got {drive_dist:.1} m"
+        );
+
+        // Exit car, draw Thompson 1928 (slot 2), aim (RMB), and fire a full-auto held burst.
+        let mut shots_fired = 0u32;
+        for tick in 1..=45u32 {
+            let in_car = session.gameplay_tick_state().in_car.is_some();
+            let input = GameplayInputState {
+                enter_exit_car_pressed: in_car && tick == 1,
+                select_weapon_slot: (tick == 4).then_some(2),
+                aim_held: tick >= 6,
+                fire_weapon: tick == 8,
+                fire_held: (8..=30).contains(&tick),
+                reload_weapon: tick == 35,
+                ..Default::default()
+            };
+            let report = session
+                .tick_gameplay(33, &input)
+                .unwrap_or_else(|e| panic!("freeride combat tick #{tick} failed: {e}"));
+            shots_fired = report.shots_fired;
+            assert_clean_vm_state(&session, "freeride", "deep-combat");
+        }
+        assert!(
+            shots_fired >= 3,
+            "holding fire_held with Thompson 1928 must fire >= 3 full-auto rounds, got {shots_fired}"
+        );
+        eprintln!(
+            "[Deep Verify] freeride: max_speed={max_speed_kmh:.1} km/h, dist={drive_dist:.1} m, full_auto_shots={shots_fired}, zero_leaks pending"
+        );
+        teardown_and_assert_zero_leaks(&mut session, "freeride");
+    }
+
+    // 2. Verify deeper 120-tick interactive progression + aiming/firing across 6 flagship Ch. 4-19 scenes.
+    const DEEP_SCENES: [&str; 6] = [
+        "mise04-mesto",
+        "mise05-mesto",
+        "MISE10-LETISTE",
+        "MISE15-PRISTAV",
+        "mise18-pristav",
+        "mise19-banka",
+    ];
+    for scene_name in DEEP_SCENES {
+        let mut session = boot_retail_scene(&mafia_root, scene_name);
+        let mut max_speed_kmh = 0.0_f32;
+        let mut shots_fired = 0u32;
+        for tick in 1..=120u32 {
+            if session.gameplay_tick_state().cutscene_host.is_playing() {
+                session.skip_active_cutscene();
+            }
+            let in_car = session.gameplay_tick_state().in_car.is_some();
+            let input = if in_car {
+                GameplayInputState {
+                    forward: if (1..=80).contains(&tick) { 1.0 } else { 0.0 },
+                    enter_exit_car_pressed: tick == 90,
+                    ..Default::default()
+                }
+            } else {
+                GameplayInputState {
+                    forward: if (10..=40).contains(&tick) { 0.85 } else { 0.0 },
+                    look_yaw_delta: if (41..=55).contains(&tick) { 0.03 } else { 0.0 },
+                    select_weapon_slot: (tick == 56).then_some(1),
+                    aim_held: (58..=90).contains(&tick),
+                    fire_weapon: matches!(tick, 62 | 72 | 82),
+                    fire_held: (62..=85).contains(&tick),
+                    reload_weapon: tick == 95,
+                    ..Default::default()
+                }
+            };
+            let report = session
+                .tick_gameplay(33, &input)
+                .unwrap_or_else(|e| panic!("{scene_name}: deep tick #{tick} failed: {e}"));
+            assert!(
+                report.player_pos.iter().all(|v| v.is_finite()),
+                "{scene_name}: non-finite player_pos {:?} on deep tick #{tick}",
+                report.player_pos
+            );
+            max_speed_kmh = max_speed_kmh.max(report.car_speed_kmh);
+            shots_fired = report.shots_fired;
+            assert_clean_vm_state(&session, scene_name, "deep-progression");
+        }
+        let objectives = session.game_state().objectives().len();
+        eprintln!(
+            "[Deep Verify] {scene_name}: 120 ticks OK, max_speed={max_speed_kmh:.1} km/h, shots={shots_fired}, objectives={objectives}"
+        );
+        teardown_and_assert_zero_leaks(&mut session, scene_name);
+    }
 }

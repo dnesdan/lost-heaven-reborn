@@ -1554,28 +1554,41 @@ impl MissionLoadSession {
             (cam_pos, cam_target)
         } else {
             // Mode 0 = normal behind, Mode 1 = far behind.
-            let (dist, height, target_height) = match (in_car, mode) {
-                (true, 1) => (7.8_f32, 2.8_f32, 1.35_f32),
-                (true, _) => (5.8_f32, 2.15_f32, 1.25_f32),
-                (false, 1) => (5.2_f32, 2.2_f32, 1.50_f32),
-                (false, _) => (3.6_f32, 1.85_f32, 1.45_f32),
+            let aim_active = !in_car
+                && self.gameplay_tick.in_tram.is_none()
+                && !self.gameplay_tick.weapons.holstered
+                && self.gameplay_tick.current_input.aim_held;
+            let speed_pullback = if in_car {
+                let kmh = (self.gameplay_tick.car_speed_mps.abs() * 3.6).clamp(0.0, 140.0);
+                (kmh / 120.0).clamp(0.0, 1.0) * 0.85
+            } else {
+                0.0
+            };
+            let (dist, height, target_height, shoulder_right) = match (in_car, mode, aim_active) {
+                (true, 1, _) => (7.8_f32 + speed_pullback, 2.8_f32, 1.35_f32, 0.0_f32),
+                (true, _, _) => (5.8_f32 + speed_pullback, 2.15_f32, 1.25_f32, 0.0_f32),
+                (false, _, true) => (2.45_f32, 1.72_f32, 1.50_f32, 0.42_f32),
+                (false, 1, false) => (5.2_f32, 2.2_f32, 1.50_f32, 0.0_f32),
+                (false, _, false) => (3.6_f32, 1.85_f32, 1.45_f32, 0.0_f32),
             };
             let free_cam_y_adj = if !in_car && self.gameplay_tick.free_camera_anchor_active {
                 flush_pc24(self.gameplay_tick.free_camera_eye_height - FREE_CAM_EYE_HEIGHT_M)
             } else {
                 0.0
             };
+            let right_x = cos_y * shoulder_right;
+            let right_z = -sin_y * shoulder_right;
             let cam_target = [
-                flush_pc24(anchor_pos[0]),
+                flush_pc24(anchor_pos[0] + right_x * 0.65),
                 flush_pc24(anchor_pos[1] + target_height + free_cam_y_adj + crouch_y_offset),
-                flush_pc24(anchor_pos[2]),
+                flush_pc24(anchor_pos[2] + right_z * 0.65),
             ];
             let horiz = dist * cos_p.max(0.25);
             let extra_y = dist * sin_p;
             let mut cam_pos = [
-                flush_pc24(anchor_pos[0] - sin_y * horiz),
+                flush_pc24(anchor_pos[0] - sin_y * horiz + right_x),
                 flush_pc24(anchor_pos[1] + height + free_cam_y_adj + crouch_y_offset + extra_y),
-                flush_pc24(anchor_pos[2] - cos_y * horiz),
+                flush_pc24(anchor_pos[2] - cos_y * horiz + right_z),
             ];
 
             // Pull camera forward if static level geometry blocks the line of sight.

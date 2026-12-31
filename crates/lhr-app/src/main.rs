@@ -63,7 +63,10 @@ use load_game_browser::{
     handle_scene_selector_key, hit_menu_design_rect, load_menu_item_rect,
     LoadGameBrowserKeyOutcome, LoadGameBrowserState, SceneSelectorKeyOutcome,
 };
-use menu_music::{menu_camera_target_for_selection, MenuMusicPlayer};
+use menu_music::{
+    menu_camera_target_for_selection, AuthoredMenuCameraPose, MenuCameraSpring, MenuCameraTargets,
+    MenuMusicPlayer, DEFAULT_MAIN_MENU_CAMERA_FRAMES, RACING_SINGLE_RACE_ID,
+};
 #[cfg(test)]
 use profile_select::{
     delete_native_profile_files, handle_profile_select_key, read_native_profile_sav,
@@ -325,11 +328,11 @@ fn load_with_installation(
                     .map_err(|e| format!("Menu authored camera input: {e}"))?;
                 let metadata = lhr_assets::parse_scene2(&bytes)
                     .map_err(|e| format!("Menu authored camera metadata: {e}"))?;
-                if apply_authored_camera_pose(&metadata, "intro_pos", &mut camera)? {
+                if let Some(frame_name) = apply_default_menu_camera_pose(&metadata, &mut camera)? {
                     canonical.set_inspection_camera_pose(&camera)?;
                     camera = canonical.camera_control()?;
                     println!(
-                        "Canonical 00menu camera: intro_pos (eye={:?}, target={:?})",
+                        "Canonical 00menu camera: {frame_name} (eye={:?}, target={:?})",
                         camera.eye.to_array(),
                         camera.target.to_array()
                     );
@@ -483,13 +486,18 @@ fn load_with_installation(
         if options.model.is_some() {
             Camera::fit(&scene)
         } else {
-            authored_camera(
-                installation,
-                &scene,
-                options.mission.as_deref().unwrap_or("00menu"),
-                "intro_pos",
-                runtime,
-            )
+            let mission_name = options.mission.as_deref().unwrap_or("00menu");
+            if mission_name.eq_ignore_ascii_case("00menu") {
+                authored_camera_candidates(
+                    installation,
+                    &scene,
+                    mission_name,
+                    &DEFAULT_MAIN_MENU_CAMERA_FRAMES,
+                    runtime,
+                )
+            } else {
+                authored_camera(installation, &scene, mission_name, "intro_pos", runtime)
+            }
         }
     })?;
     Ok(LoadedScene {
@@ -680,11 +688,23 @@ fn apply_authored_camera_pose(
     Ok(true)
 }
 
-fn authored_camera(
+fn apply_default_menu_camera_pose(
+    metadata: &lhr_assets::Scene,
+    camera: &mut Camera,
+) -> Result<Option<&'static str>, String> {
+    for &name in &DEFAULT_MAIN_MENU_CAMERA_FRAMES {
+        if apply_authored_camera_pose(metadata, name, camera)? {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
+}
+
+fn authored_camera_candidates(
     installation: &lhr_assets::Installation,
     scene: &Scene,
     mission: &str,
-    name: &str,
+    candidates: &[&str],
     runtime: &mut lhr_engine::runtime::RetainedScene,
 ) -> Result<Camera, String> {
     let mut camera = Camera::fit(scene)?;
@@ -698,14 +718,34 @@ fn authored_camera(
         metadata.actors.len(),
         metadata.scripts.len()
     );
-    if apply_authored_camera_pose(&metadata, name, &mut camera)? {
+    let mut matched = None;
+    for &name in candidates {
+        if apply_authored_camera_pose(&metadata, name, &mut camera)? {
+            matched = Some(name);
+            break;
+        }
+    }
+    if let Some(name) = matched {
         println!("Authored camera: {name}; provisional 50-degree field of view");
     } else {
-        println!("Authored camera {name} unavailable; fitted inspection camera");
+        println!(
+            "Authored camera {:?} unavailable; fitted inspection camera",
+            candidates
+        );
     }
     camera.validate()?;
     runtime.retain_metadata(metadata)?;
     Ok(camera)
+}
+
+fn authored_camera(
+    installation: &lhr_assets::Installation,
+    scene: &Scene,
+    mission: &str,
+    name: &str,
+    runtime: &mut lhr_engine::runtime::RetainedScene,
+) -> Result<Camera, String> {
+    authored_camera_candidates(installation, scene, mission, &[name], runtime)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AppMode {
@@ -717,8 +757,17 @@ enum AppMode {
 thread_local! {
     static CACHED_INSTALLATION: std::cell::RefCell<Option<(PathBuf, Arc<lhr_assets::Installation>)>> =
         const { std::cell::RefCell::new(None) };
+    static MENU_PARCHMENT: std::cell::RefCell<
+        Option<lhr_engine::menu_gpu_widgets::MainMenuParchmentRenderer>,
+    > = const { std::cell::RefCell::new(None) };
     static APP_NEXT_FRAME_AT: std::cell::Cell<Option<std::time::Instant>> =
         const { std::cell::Cell::new(None) };
+}
+
+fn set_menu_parchment(renderer: Option<lhr_engine::menu_gpu_widgets::MainMenuParchmentRenderer>) {
+    MENU_PARCHMENT.with(|slot| {
+        *slot.borrow_mut() = renderer;
+    });
 }
 
 fn cached_installation_for_root(
@@ -744,6 +793,9 @@ fn cached_installation_for_root(
 
 fn clear_cached_installation() {
     CACHED_INSTALLATION.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+    MENU_PARCHMENT.with(|slot| {
         *slot.borrow_mut() = None;
     });
 }
@@ -815,9 +867,19 @@ impl App {
         Ok(Some(cached_installation_for_root(root)?))
     }
 
+    fn render_menu_texture(&self) -> Option<Texture> {
+        let ui = self.ui.as_ref()?;
+        let rendered = MENU_PARCHMENT.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(|parchment| parchment.render(ui.focus_id(), true))
+        });
+        Some(rendered.unwrap_or_else(|| ui.pixels()))
+    }
+
     fn refresh_menu(&self) -> Result<(), String> {
-        if let (Some(ui), Some(renderer)) = (&self.ui, &self.renderer) {
-            renderer.update_texture(self.scene.meshes.len() - 1, &ui.pixels())?;
+        if let (Some(pixels), Some(renderer)) = (self.render_menu_texture(), &self.renderer) {
+            renderer.update_texture(self.scene.meshes.len() - 1, &pixels)?;
         }
         Ok(())
     }
@@ -903,8 +965,8 @@ impl App {
             }
         };
         if mode == AppMode::Menu {
-            let ui = self.ui.as_ref().ok_or("Menu UI absent")?;
-            scene.meshes.push(menu::quad(ui.pixels()));
+            let pixels = self.render_menu_texture().ok_or("Menu UI absent")?;
+            scene.meshes.push(menu::quad(pixels));
         }
         // Stage the scene, target format and lighting before touching active
         // owners. Unsupported source content leaves the current view usable.
@@ -1896,6 +1958,7 @@ fn run() -> Result<(), String> {
     }
     let (
         ui,
+        menu_parchment,
         menu_freeride_rect,
         menu_loadgame_rect,
         menu_options_rect,
@@ -1921,8 +1984,13 @@ fn run() -> Result<(), String> {
                 lhr_engine::main_menu::MAINMENU_ITEM_CHANGE_PROFILE,
             );
             let hud_assets = lhr_engine::mafia_hud_assets::MafiaHudAssets::load(installation);
+            let menu_parchment = lhr_engine::menu_gpu_widgets::MainMenuParchmentRenderer::load(
+                installation,
+                Some(&hud_assets),
+            );
             (
                 Some(ui),
+                menu_parchment,
                 freeride_rect,
                 loadgame_rect,
                 options_rect,
@@ -1931,7 +1999,7 @@ fn run() -> Result<(), String> {
                 Some(hud_assets),
             )
         }
-        _ => (None, None, None, None, None, None, None),
+        _ => (None, None, None, None, None, None, None, None),
     };
     let mode = if ui.is_some() {
         AppMode::Menu
@@ -1939,8 +2007,13 @@ fn run() -> Result<(), String> {
         AppMode::Inspection
     };
     if let Some(ui) = &ui {
-        scene.meshes.push(menu::quad(ui.pixels()));
+        let pixels = match menu_parchment.as_ref() {
+            Some(parchment) => parchment.render(ui.focus_id(), true),
+            None => ui.pixels(),
+        };
+        scene.meshes.push(menu::quad(pixels));
     }
+    set_menu_parchment(menu_parchment);
     println!("Application state: {mode:?}");
     if ui.is_some() {
         println!(

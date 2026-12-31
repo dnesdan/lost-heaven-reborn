@@ -72,10 +72,30 @@ const DAMAGE_FLAG_MOTOR_HIT: u32 = 0x4;
 /// (`speed_limit` `+0x4a4`, `motor_rot` `+0x548`, `current_gear` `+0x55c`,
 /// `wanted_gear` `+0x560`) used for speed-cap sentinel detection and fallback
 /// state persistence.
+const OFF_VEHICLE_POWER_BOOST: usize = 0x44;
+const OFF_VEHICLE_MOTOR_POWER_SCALE: usize = 0x1b0;
 const OFF_VEHICLE_SPEED_LIMIT: usize = 0x4a4;
 const OFF_VEHICLE_MOTOR_ROT: usize = 0x548;
+const OFF_VEHICLE_WHEEL_GRIP_MOMENT: usize = 0x554;
 const OFF_VEHICLE_CURRENT_GEAR: usize = 0x55c;
 const OFF_VEHICLE_WANTED_GEAR: usize = 0x560;
+const OFF_VEHICLE_CLUTCH_MOMENT: usize = 0x5d0;
+const OFF_VEHICLE_CLUTCH_ENGAGE_RATE: usize = 0x5d4;
+const OFF_VEHICLE_CLUTCH_DISENGAGE_RATE: usize = 0x5d8;
+const OFF_VEHICLE_CLUTCH_ENGAGEMENT: usize = 0x5dc;
+const OFF_VEHICLE_CLUTCH_VALUE: usize = 0x5e0;
+const OFF_VEHICLE_CLUTCH_SMOOTHED: usize = 0x5e4;
+const OFF_VEHICLE_GEAR_FLAGS: usize = 0x5e8;
+const OFF_VEHICLE_LOAD_RISE_RATE: usize = 0x644;
+const OFF_VEHICLE_LOAD_FALL_RATE: usize = 0x648;
+const GEARF_SHIFT_MASK: u32 = 0x3;
+const GEARF_CLUTCH_ON: u32 = 0x20;
+
+fn read_vehicle_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let slice = bytes.get(offset..end)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
 
 fn read_vehicle_f32(bytes: &[u8], offset: usize) -> Option<f32> {
     let end = offset.checked_add(4)?;
@@ -978,8 +998,6 @@ pub(crate) fn step_native_drivetrain_bytes(
             .filter(|r| r.is_finite())
             .unwrap_or(min_rot);
         let cur_rot = raw_motor_rot.clamp(min_rot, max_rot);
-        let speed_limit =
-            read_vehicle_f32(vehicle_bytes, OFF_VEHICLE_SPEED_LIMIT).filter(|v| v.is_finite());
         let max_speed = VehicleView::from_bytes(vehicle_bytes)
             .max_speed()
             .filter(|v| v.is_finite() && *v > 0.0);
@@ -1070,8 +1088,131 @@ pub(crate) fn step_native_drivetrain_bytes(
             });
         }
 
+        // Ensure retail `C_Vehicle` clutch & speed-limit parameters match
+        // `C_Vehicle::GameInit` / `Calm` defaults (`C_Vehicle.cpp:690-691,
+        // 1529-1530, 1660-1661, 1905-1908`): if `clutch_smoothed` (`+0x5e4`),
+        // `speed_limit` (`+0x4a4`), or `motor_power_scale` (`+0x1b0`) were left
+        // at 0.0 on a freshly initialized car, `motor_force` returns `-1.0`
+        // (speed-cap sentinel) the instant `speed > 0` or `advance_clutch_shift`
+        // copies 0.0 into `clutch_engagement`, stalling every retail vehicle.
+        if !stalled {
+            let speed_limit_now = read_vehicle_f32(vehicle_bytes, OFF_VEHICLE_SPEED_LIMIT)
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            if speed_limit_now <= 0.0 {
+                write_vehicle_u32(vehicle_bytes, OFF_VEHICLE_SPEED_LIMIT, 1000.0_f32.to_bits());
+            }
+            let power_scale_now = read_vehicle_f32(vehicle_bytes, OFF_VEHICLE_MOTOR_POWER_SCALE)
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            if power_scale_now <= 0.0 {
+                write_vehicle_u32(
+                    vehicle_bytes,
+                    OFF_VEHICLE_MOTOR_POWER_SCALE,
+                    1.0_f32.to_bits(),
+                );
+            }
+            if read_vehicle_f32(vehicle_bytes, OFF_VEHICLE_POWER_BOOST)
+                .is_some_and(|v| v.is_finite() && v <= 0.0)
+            {
+                write_vehicle_u32(vehicle_bytes, OFF_VEHICLE_POWER_BOOST, 1.0_f32.to_bits());
+            }
+            if read_vehicle_f32(vehicle_bytes, OFF_VEHICLE_CLUTCH_MOMENT)
+                .is_some_and(|v| v.is_finite() && v <= 0.0)
+            {
+                write_vehicle_u32(
+                    vehicle_bytes,
+                    OFF_VEHICLE_CLUTCH_MOMENT,
+                    340.0_f32.to_bits(),
+                );
+            }
+            if read_vehicle_f32(vehicle_bytes, OFF_VEHICLE_WHEEL_GRIP_MOMENT)
+                .is_some_and(|v| v.is_finite() && v <= 0.0)
+            {
+                let mass = VehicleView::from_bytes(vehicle_bytes)
+                    .mass()
+                    .filter(|&m| m.is_finite() && m > 200.0)
+                    .unwrap_or(1300.0);
+                let grip_moment = (mass * 9.81 * 0.85 * wheel_radius).clamp(1200.0, 12000.0);
+                write_vehicle_u32(
+                    vehicle_bytes,
+                    OFF_VEHICLE_WHEEL_GRIP_MOMENT,
+                    grip_moment.to_bits(),
+                );
+            }
+            if read_vehicle_f32(vehicle_bytes, OFF_VEHICLE_LOAD_RISE_RATE)
+                .is_some_and(|v| v.is_finite() && v <= 0.0)
+            {
+                write_vehicle_u32(
+                    vehicle_bytes,
+                    OFF_VEHICLE_LOAD_RISE_RATE,
+                    10.0_f32.to_bits(),
+                );
+            }
+            if read_vehicle_f32(vehicle_bytes, OFF_VEHICLE_LOAD_FALL_RATE)
+                .is_some_and(|v| v.is_finite() && v <= 0.0)
+            {
+                write_vehicle_u32(
+                    vehicle_bytes,
+                    OFF_VEHICLE_LOAD_FALL_RATE,
+                    10.0_f32.to_bits(),
+                );
+            }
+            let clutch_smoothed = read_vehicle_f32(vehicle_bytes, OFF_VEHICLE_CLUTCH_SMOOTHED)
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            if clutch_smoothed <= 0.0 {
+                write_vehicle_u32(vehicle_bytes, OFF_VEHICLE_CLUTCH_VALUE, 1.0_f32.to_bits());
+                write_vehicle_u32(
+                    vehicle_bytes,
+                    OFF_VEHICLE_CLUTCH_SMOOTHED,
+                    1.0_f32.to_bits(),
+                );
+            }
+            let engage_rate = read_vehicle_f32(vehicle_bytes, OFF_VEHICLE_CLUTCH_ENGAGE_RATE)
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            if engage_rate <= 0.0 {
+                write_vehicle_u32(
+                    vehicle_bytes,
+                    OFF_VEHICLE_CLUTCH_ENGAGE_RATE,
+                    5.0_f32.to_bits(),
+                );
+            }
+            let disengage_rate = read_vehicle_f32(vehicle_bytes, OFF_VEHICLE_CLUTCH_DISENGAGE_RATE)
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            if disengage_rate <= 0.0 {
+                write_vehicle_u32(
+                    vehicle_bytes,
+                    OFF_VEHICLE_CLUTCH_DISENGAGE_RATE,
+                    8.0_f32.to_bits(),
+                );
+            }
+            let gear_flags = read_vehicle_u32(vehicle_bytes, OFF_VEHICLE_GEAR_FLAGS).unwrap_or(0);
+            if gear_flags & GEARF_CLUTCH_ON == 0 {
+                write_vehicle_u32(
+                    vehicle_bytes,
+                    OFF_VEHICLE_GEAR_FLAGS,
+                    gear_flags | GEARF_CLUTCH_ON,
+                );
+            }
+            let clutch_now = read_vehicle_f32(vehicle_bytes, OFF_VEHICLE_CLUTCH_ENGAGEMENT)
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            if clutch_now <= 0.0 && (gear_flags & GEARF_SHIFT_MASK) == 0 {
+                write_vehicle_u32(
+                    vehicle_bytes,
+                    OFF_VEHICLE_CLUTCH_ENGAGEMENT,
+                    1.0_f32.to_bits(),
+                );
+            }
+        }
+
         // Evaluate 4-point torque curve, motor force, and clutch/RPM integration
         // through `VehicleDrivetrainState`.
+        let speed_limit =
+            read_vehicle_f32(vehicle_bytes, OFF_VEHICLE_SPEED_LIMIT).filter(|v| v.is_finite());
         let gear_ratio = active_gear_ratio(VehicleView::from_bytes(vehicle_bytes), effective_gear);
         let over_speed_limit = speed_limit.is_some_and(|limit| speed_abs > limit);
         let over_max_speed = max_speed.is_some_and(|limit| speed_abs > limit);
@@ -2547,6 +2688,65 @@ mod tests {
         assert_eq!(out.rpm_norm, 0.0);
         assert_eq!(out.engine_load, 0.0);
         assert_eq!(out.speed_mps, 0.0);
+    }
+
+    #[test]
+    fn retail_zeroed_clutch_and_speed_limit_still_produce_drive_force() {
+        let mut bytes = make_drivetrain_fixture_bytes();
+        // Simulate a freshly deserialized retail `C_Vehicle` where `speed_limit`
+        // (`+0x4a4`), `motor_power_scale` (`+0x1b0`), `clutch_smoothed` (`+0x5e4`),
+        // `clutch_value` (`+0x5e0`), and `gear_flags` (`+0x5e8`) are zero.
+        write_vehicle_u32(&mut bytes, OFF_VEHICLE_SPEED_LIMIT, 0);
+        write_vehicle_u32(&mut bytes, OFF_VEHICLE_MOTOR_POWER_SCALE, 0);
+        write_vehicle_u32(&mut bytes, OFF_VEHICLE_CLUTCH_VALUE, 0);
+        write_vehicle_u32(&mut bytes, OFF_VEHICLE_CLUTCH_SMOOTHED, 0);
+        write_vehicle_u32(&mut bytes, OFF_VEHICLE_CLUTCH_ENGAGEMENT, 0);
+        write_vehicle_u32(&mut bytes, OFF_VEHICLE_GEAR_FLAGS, 0);
+
+        let launch = step_native_drivetrain_bytes(
+            &mut bytes,
+            NativeDrivetrainInput {
+                throttle: 1.0,
+                brake: 0.0,
+                handbrake: false,
+                steer: 0.0,
+                manual_transmission: false,
+                manual_shift_delta: 0,
+                fuel_empty: false,
+                engine_stalled: false,
+                speed_mps: 0.0,
+                dt_s: 0.05,
+            },
+        )
+        .expect("launch step on retail-like buffer must succeed");
+        assert!(
+            launch.drive_force_n > 500.0,
+            "launch drive force must be positive after normalizing C_Vehicle defaults, got {}",
+            launch.drive_force_n
+        );
+        assert!(launch.clutch_engagement >= 0.99);
+
+        let rolling = step_native_drivetrain_bytes(
+            &mut bytes,
+            NativeDrivetrainInput {
+                throttle: 1.0,
+                brake: 0.0,
+                handbrake: false,
+                steer: 0.0,
+                manual_transmission: false,
+                manual_shift_delta: 0,
+                fuel_empty: false,
+                engine_stalled: false,
+                speed_mps: 8.0,
+                dt_s: 0.05,
+            },
+        )
+        .expect("rolling step on retail-like buffer must succeed");
+        assert!(
+            rolling.drive_force_n > 500.0,
+            "rolling drive force must not trip 0.0 speed_limit sentinel, got {}",
+            rolling.drive_force_n
+        );
     }
 
     #[test]

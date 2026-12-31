@@ -13,6 +13,7 @@ fn sample_telemetry(in_car: bool) -> LiveHudTelemetry {
         speed_kmh: 77.25,
         speedometer_mph: true,
         car_gear: 3,
+        manual_transmission: false,
         car_rpm_norm: 0.82,
         player_pos: [0.0, 0.0, 0.0],
         player_yaw_rad: 0.0,
@@ -1515,7 +1516,7 @@ fn composite_hud_with_assets_renders_1int_health_weapon_plates_and_1numbers_digi
     let (w, h) = (1280u32, 720u32);
     let mut assets = synthetic_hud_assets();
     // Realistic 256x256 `1int.tga`: distinct warm bronze in ammo plate [0,1,252,23]
-    // and Tommy's portrait + baked crimson health bar in [0,73,204,23].
+    // and Tommy's portrait (left 42%) + baked crimson health bar (right 58%) in [0,73,204,23].
     let mut int_rgba = vec![0u8; 256 * 256 * 4];
     for y in 1..24 {
         for x in 0..252 {
@@ -1526,7 +1527,7 @@ fn composite_hud_with_assets_renders_1int_health_weapon_plates_and_1numbers_digi
     for y in 73..96 {
         for x in 0..204 {
             let idx = (y * 256 + x) * 4;
-            let px = if x < 55 {
+            let px = if x < 86 {
                 [132, 168, 86, 255]
             } else {
                 [212, 38, 32, 255]
@@ -1539,7 +1540,7 @@ fn composite_hud_with_assets_renders_1int_health_weapon_plates_and_1numbers_digi
         height: 256,
         rgba: int_rgba,
     });
-    // Realistic 128x16 `1numbers.tga` (ITC_ALPHA bright ivory digits).
+    // Realistic 128x16 `1numbers.tga` (ITC_ALPHA bright ivory digits 0..9 + `/` slash at x=110..121).
     let mut num_rgba = vec![0u8; 128 * 16 * 4];
     for y in 2..14 {
         for d in 0..10 {
@@ -1548,6 +1549,12 @@ fn composite_hud_with_assets_renders_1int_health_weapon_plates_and_1numbers_digi
                 let idx = (y * 128 + x) * 4;
                 num_rgba[idx..idx + 4].copy_from_slice(&[250, 242, 210, 255]);
             }
+        }
+        // Distinct bright cyan-white `/` slash at cell 10 ([110, 0, 11, 16]).
+        for dx in 3..8 {
+            let x = 110 + dx;
+            let idx = (y * 128 + x) * 4;
+            num_rgba[idx..idx + 4].copy_from_slice(&[215, 248, 252, 255]);
         }
     }
     assets.numbers = Some(lhr_assets::Texture {
@@ -1565,57 +1572,84 @@ fn composite_hud_with_assets_renders_1int_health_weapon_plates_and_1numbers_digi
     let mut hud_half = hud_full.clone();
     hud_half.health = 50;
 
+    let mut hud_holstered = hud_full.clone();
+    hud_holstered.weapon_holstered = true;
+
     let mut rgba_fallback = vec![0u8; (w as usize) * (h as usize) * 4];
     let mut rgba_full = vec![0u8; (w as usize) * (h as usize) * 4];
     let mut rgba_half = vec![0u8; (w as usize) * (h as usize) * 4];
+    let mut rgba_holstered = vec![0u8; (w as usize) * (h as usize) * 4];
     composite_hud_rgba8(&mut rgba_fallback, w, h, &hud_full);
     composite_hud_rgba8_with_assets(&mut rgba_full, w, h, &hud_full, Some(&assets));
     composite_hud_rgba8_with_assets(&mut rgba_half, w, h, &hud_half, Some(&assets));
+    composite_hud_rgba8_with_assets(&mut rgba_holstered, w, h, &hud_holstered, Some(&assets));
 
     assert_ne!(rgba_fallback, rgba_full);
     assert_ne!(rgba_full, rgba_half);
+    assert_ne!(rgba_full, rgba_holstered);
 
-    // Count crimson health bar pixels, ivory digits, and bronze ammo plate pixels.
-    let count_health_cluster = |buf: &[u8]| -> (usize, usize, usize) {
+    // At 1280x720 (`scale_800 = 1.2`), exact `G_IndicatorsClass` side-by-side plates:
+    // - Health plate: `51x23 * 1.2 ≈ 61x28` at `(8, 682)` (x in `8..69`, y in `682..710`)
+    // - Ammo plate: `65x23 * 1.2 ≈ 78x28` at `(74, 682)` (x in `74..152`, y in `682..710`)
+    let count_health_cluster = |buf: &[u8]| -> (usize, usize, usize, usize) {
         let mut red_bar_pixels = 0usize;
         let mut ivory_digit_pixels = 0usize;
         let mut ammo_plate_pixels = 0usize;
-        for py in (h - 100)..(h - 12) {
-            for px in 16..220 {
+        let mut slash_pixels = 0usize;
+        for py in (h - 50)..(h - 4) {
+            for px in 4..170 {
                 let idx = ((py as usize) * (w as usize) + (px as usize)) * 4;
                 let [r, g, b, a] = [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]];
-                if py >= h - 50 && a > 200 && r >= 180 && g <= 65 && b <= 65 {
+                if px < 72 && a > 200 && r >= 180 && g <= 65 && b <= 65 {
                     red_bar_pixels += 1;
                 }
                 if a > 200 && r >= 235 && g >= 225 && b >= 190 {
                     ivory_digit_pixels += 1;
                 }
-                if py < h - 50 && a > 200 && r >= 150 && g >= 100 && b <= 85 {
+                if px >= 72 && a > 200 && r >= 150 && g >= 100 && b <= 85 {
                     ammo_plate_pixels += 1;
+                }
+                if px >= 72 && a > 200 && r >= 195 && g >= 235 && b >= 240 {
+                    slash_pixels += 1;
                 }
             }
         }
-        (red_bar_pixels, ivory_digit_pixels, ammo_plate_pixels)
+        (
+            red_bar_pixels,
+            ivory_digit_pixels,
+            ammo_plate_pixels,
+            slash_pixels,
+        )
     };
 
-    let (red_full, ivory_full, ammo_full) = count_health_cluster(&rgba_full);
-    let (red_half, _, _) = count_health_cluster(&rgba_half);
+    let (red_full, ivory_full, ammo_full, slash_full) = count_health_cluster(&rgba_full);
+    let (red_half, _, _, _) = count_health_cluster(&rgba_half);
+    let (_, _, ammo_holstered, slash_holstered) = count_health_cluster(&rgba_holstered);
     assert!(
-        red_full >= 1_500,
-        "expected single proportional crimson health bar inside 1int.tga plate, got {red_full}"
+        red_full >= 400,
+        "expected single proportional crimson health bar inside 51x23 1int.tga plate, got {red_full}"
     );
     assert!(
-        red_half < red_full * 2 / 3 && red_half >= 400,
+        red_half < red_full * 2 / 3 && red_half >= 150,
         "half health must clip the single health bar proportionally (full={red_full}, half={red_half})"
     );
     assert!(
-        ivory_full >= 60,
-        "expected bright 1numbers.tga digit pixels, got {ivory_full}"
+        ivory_full >= 120,
+        "expected bright 1numbers.tga digit pixels on health & ammo plates, got {ivory_full}"
     );
     assert!(
-        ammo_full >= 300,
-        "expected compact 1int.tga ammo/weapon strip above health plate, got {ammo_full}"
+        ammo_full >= 800,
+        "expected side-by-side 65x23 1int.tga ammo plate right of health plate, got {ammo_full}"
     );
+    assert!(
+        slash_full >= 40,
+        "expected 1numbers.tga '/' slash glyph on ammo plate, got {slash_full}"
+    );
+    assert_eq!(
+        ammo_holstered, 0,
+        "side-by-side retail ammo plate must hide when weapon is holstered"
+    );
+    assert_eq!(slash_holstered, 0);
 }
 
 #[test]
@@ -1776,7 +1810,10 @@ fn milestone26_cash_badge_renders_antique_gold_below_radar() {
     let tr_x1 = w - 8;
     let tr_y0 = 10;
     let tr_y1 = 48;
-    assert_eq!(count_nonzero_alpha(&rgba_base, w, tr_x0, tr_y0, tr_x1, tr_y1), 0);
+    assert_eq!(
+        count_nonzero_alpha(&rgba_base, w, tr_x0, tr_y0, tr_x1, tr_y1),
+        0
+    );
 
     let mut white_text_px = 0usize;
     for py in tr_y0..tr_y1 {
@@ -4348,17 +4385,19 @@ fn m56a_retail_64x256_1int_slices_health_and_weapon_without_full_height_stretch(
     let mut sentinel_leaks = 0usize;
     let mut health_plate_px = 0usize;
     let mut ammo_plate_px = 0usize;
-    for py in (h - 120)..(h - 12) {
-        for px in 16..245 {
+    // Exact `G_IndicatorsClass` side-by-side layout at 1280x720 (`scale_800 = 1.2`):
+    // health plate at `(8..69, 682..710)`, ammo plate at `(74..152, 682..710)`.
+    for py in (h - 60)..h {
+        for px in 0..200 {
             let idx = ((py as usize) * (w as usize) + (px as usize)) * 4;
             let [r, g, b, a] = [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]];
             if a > 120 && r < 40 && g > 200 && b > 200 {
                 sentinel_leaks += 1;
             }
-            if py >= h - 60 && a > 200 && g > 140 && r > 100 && b < 110 {
+            if px < 72 && a > 200 && g > 140 && r > 100 && b < 110 {
                 health_plate_px += 1;
             }
-            if py < h - 60 && a > 200 && r > 160 && g > 110 && b < 90 {
+            if px >= 72 && a > 200 && r > 160 && g > 110 && b < 90 {
                 ammo_plate_px += 1;
             }
         }
@@ -4368,12 +4407,12 @@ fn m56a_retail_64x256_1int_slices_health_and_weapon_without_full_height_stretch(
         "retail 64x256 1int.tga must not bleed pixels outside health/ammo sub-rects"
     );
     assert!(
-        health_plate_px >= 400,
-        "expected olive-gold Tommy health plate pixels, got {health_plate_px}"
+        health_plate_px >= 1_000,
+        "expected olive-gold Tommy health plate pixels at bottom-left, got {health_plate_px}"
     );
     assert!(
-        ammo_plate_px >= 400,
-        "expected bronze ammo plate pixels, got {ammo_plate_px}"
+        ammo_plate_px >= 1_200,
+        "expected bronze side-by-side ammo plate pixels right of health plate, got {ammo_plate_px}"
     );
 }
 
@@ -4400,6 +4439,20 @@ fn m56a_0textura_police_icons_slice_ticket_handcuffs_and_gun_per_tier() {
         for x in 24..103 {
             let idx = (y * 128 + x) * 4;
             tex.rgba[idx..idx + 4].copy_from_slice(&[240, 210, 40, 255]);
+        }
+    }
+    // Authentic `INDF_PROGRESS` bar fill (rows 222..238) -> crimson-magenta.
+    for y in 222..238 {
+        for x in 0..128 {
+            let idx = (y * 128 + x) * 4;
+            tex.rgba[idx..idx + 4].copy_from_slice(&[215, 42, 118, 255]);
+        }
+    }
+    // Authentic `INDF_PROGRESS` bar frame (rows 239..255) -> steel-gray.
+    for y in 239..255 {
+        for x in 0..128 {
+            let idx = (y * 128 + x) * 4;
+            tex.rgba[idx..idx + 4].copy_from_slice(&[175, 180, 190, 255]);
         }
     }
 
@@ -4490,6 +4543,140 @@ fn m56a_0textura_police_icons_slice_ticket_handcuffs_and_gun_per_tier() {
             && p[2] < 60)
             > 150,
         "Shootout tier must render orange gun icon"
+    );
+    // Authentic `0textura.tga` INDF_PROGRESS bar (frame + fill) must render beneath the symbol
+    // with zero invented dark-navy box pixels.
+    assert!(
+        count_matching(&cuffs_buf, |p| p[3] > 200
+            && p[0] > 195
+            && p[1] < 65
+            && p[2] > 95)
+            > 500,
+        "expected authentic 0textura.tga INDF_PROGRESS fill bar beneath police symbol"
+    );
+    assert!(
+        count_matching(&cuffs_buf, |p| p[3] > 200
+            && p[0] > 155
+            && p[0] < 195
+            && p[1] > 160
+            && p[2] > 170)
+            > 400,
+        "expected authentic 0textura.tga INDF_PROGRESS frame beneath police symbol"
+    );
+    assert_eq!(
+        count_matching(&cuffs_buf, |p| p[3] > 200
+            && p[0] < 35
+            && p[1] < 35
+            && p[2] > 35
+            && p[2] < 80),
+        0,
+        "retail 0textura.tga police HUD must omit invented dark-navy rectangle box"
+    );
+}
+
+#[test]
+fn retail_2intauto_transmission_icon_and_borderless_objective_match_g_indicators() {
+    let (w, h) = (1280u32, 720u32);
+    let mut assets = synthetic_hud_assets();
+
+    // `2intauto.tga` (64x32): left half = manual (magenta-red), right half = auto (emerald-green).
+    let mut icons_day = make_solid_texture(64, 32, [30, 210, 80, 255]);
+    for y in 0..32 {
+        for x in 0..32 {
+            let idx = (y * 64 + x) * 4;
+            icons_day.rgba[idx..idx + 4].copy_from_slice(&[225, 45, 95, 255]);
+        }
+    }
+    // `2intauton.tga` (64x32): night variants (left = blue, right = gold).
+    let mut icons_night = make_solid_texture(64, 32, [235, 195, 45, 255]);
+    for y in 0..32 {
+        for x in 0..32 {
+            let idx = (y * 64 + x) * 4;
+            icons_night.rgba[idx..idx + 4].copy_from_slice(&[55, 120, 240, 255]);
+        }
+    }
+    assets.icons_day = Some(icons_day);
+    assets.icons_night = Some(icons_night);
+
+    let mut auto_day = sample_telemetry(true);
+    auto_day.is_night_mission = false;
+    auto_day.manual_transmission = false;
+    auto_day.objective_text = Some("Dojeď do Salieriho baru.".into());
+    auto_day.objective_distance_m = Some(120.0);
+
+    let mut manual_day = auto_day.clone();
+    manual_day.manual_transmission = true;
+
+    let mut manual_night = manual_day.clone();
+    manual_night.is_night_mission = true;
+
+    let mut buf_auto_day = vec![0u8; (w as usize) * (h as usize) * 4];
+    let mut buf_manual_day = vec![0u8; (w as usize) * (h as usize) * 4];
+    let mut buf_manual_night = vec![0u8; (w as usize) * (h as usize) * 4];
+    let mut buf_fallback = vec![0u8; (w as usize) * (h as usize) * 4];
+
+    composite_hud_rgba8_with_assets(&mut buf_auto_day, w, h, &auto_day, Some(&assets));
+    composite_hud_rgba8_with_assets(&mut buf_manual_day, w, h, &manual_day, Some(&assets));
+    composite_hud_rgba8_with_assets(&mut buf_manual_night, w, h, &manual_night, Some(&assets));
+    composite_hud_rgba8(&mut buf_fallback, w, h, &auto_day);
+
+    // 1. `2intauto*.tga` at `(vw - 42*s, vh - 42*s, 32*s, 32*s)` -> at 1280x720 (`s = 1.2`):
+    //    `x = 1230..1268`, `y = 670..708`.
+    let count_in_icon_box = |buf: &[u8], pred: fn(&[u8; 4]) -> bool| -> usize {
+        let mut count = 0usize;
+        for py in 670..708 {
+            for px in 1230..1268 {
+                let i = (py * (w as usize) + px) * 4;
+                let px_arr = [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]];
+                if pred(&px_arr) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
+    assert!(
+        count_in_icon_box(&buf_auto_day, |p| p[3] > 200 && p[1] > 180 && p[0] < 60) >= 800,
+        "day automatic mode must sample right half of 2intauto.tga"
+    );
+    assert!(
+        count_in_icon_box(&buf_manual_day, |p| p[3] > 200 && p[0] > 190 && p[1] < 70) >= 800,
+        "day manual mode must sample left half of 2intauto.tga"
+    );
+    assert!(
+        count_in_icon_box(&buf_manual_night, |p| p[3] > 200 && p[2] > 200 && p[0] < 80) >= 800,
+        "night manual mode must sample left half of 2intauton.tga"
+    );
+
+    // 2. Borderless retail Mafia-font objective text:
+    //    - Top-right quadrant MUST stay completely clear (no invented RPG box!).
+    //    - Bottom-left above the 51x23 health plate MUST render ivory objective text.
+    //    - Procedural fallback (assets = None) keeps the top-right objective box.
+    assert_eq!(
+        count_nonzero_alpha(&buf_auto_day, w, w / 2 + 120, 0, w, h / 2),
+        0,
+        "retail Mafia font mode must omit invented top-right RPG objective box"
+    );
+    assert!(
+        count_nonzero_alpha(&buf_fallback, w, w / 2 + 120, 0, w, h / 2) > 1_000,
+        "procedural fallback mode must keep top-right objective card"
+    );
+    let mut bottom_left_obj_ivory = 0usize;
+    for py in (h - 90)..(h - 46) {
+        for px in 6..500 {
+            let i = ((py as usize) * (w as usize) + (px as usize)) * 4;
+            if buf_auto_day[i + 3] > 140
+                && buf_auto_day[i] > 180
+                && buf_auto_day[i + 1] > 170
+                && buf_auto_day[i + 2] > 140
+            {
+                bottom_left_obj_ivory += 1;
+            }
+        }
+    }
+    assert!(
+        bottom_left_obj_ivory >= 80,
+        "expected borderless Mafia-font objective text above bottom-left plates, got {bottom_left_obj_ivory}"
     );
 }
 

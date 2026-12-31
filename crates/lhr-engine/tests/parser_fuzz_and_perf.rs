@@ -1282,23 +1282,23 @@ fn golden_pixel_hud_640x360_quadrant_coverage_and_determinism() {
         "top-left radar quadrant must have substantial rendered coverage (got {radar_px} px)"
     );
 
-    //    - Top-center police badge + 0textura.tga icon ([160..460, 0..100])
+    //    - Top-center police icon + INDF_PROGRESS bar ([160..460, 0..100])
     let police_px = count_opaque_pixels(&frame_a, 640, 160, 0, 460, 100);
     assert!(
-        police_px >= 2_500,
-        "top-center police Tier 2 badge + icon must have substantial coverage (got {police_px} px)"
+        police_px >= 900,
+        "top-center police Tier 2 icon + progress bar must have substantial coverage (got {police_px} px)"
     );
 
-    //    - Bottom-left health plate ([0..260, 298..360]) and weapon plate ([0..260, 250..298])
-    let health_plate_px = count_opaque_pixels(&frame_a, 640, 0, 298, 260, 360);
-    let weapon_plate_px = count_opaque_pixels(&frame_a, 640, 0, 250, 260, 298);
+    //    - Bottom-left authentic Mafia 1 side-by-side 51x23 health + 65x23 weapon plates ([0..260, 298..360])
+    let health_plate_px = count_opaque_pixels(&frame_a, 640, 0, 298, 48, 360);
+    let weapon_plate_px = count_opaque_pixels(&frame_a, 640, 48, 298, 260, 360);
     assert!(
-        health_plate_px >= 2_500,
-        "bottom-left health plate must have substantial coverage (got {health_plate_px} px)"
+        health_plate_px >= 350,
+        "bottom-left 51x23 health plate must have substantial coverage (got {health_plate_px} px)"
     );
     assert!(
-        weapon_plate_px >= 2_500,
-        "bottom-left Colt 1911 weapon plate must have substantial coverage (got {weapon_plate_px} px)"
+        weapon_plate_px >= 350,
+        "bottom-left side-by-side 65x23 Colt 1911 weapon plate must have substantial coverage (got {weapon_plate_px} px)"
     );
 
     //    - Bottom-right speedometer dial ([460..640, 190..360])

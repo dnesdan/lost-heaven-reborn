@@ -472,7 +472,11 @@ impl MissionLoadSession {
         // Attach the new model before the shot planner reads the muzzle.
         self.refresh_player_inventory()?;
         let gt = &self.gameplay_tick;
-        let mut fire_requested = input.fire_weapon && !in_vehicle;
+        let active_spec = combat::weapon_spec_for_item_id(gt.weapons.active_item_id());
+        let full_auto_hold = input.fire_held
+            && !gt.weapons.holstered
+            && active_spec.kind == combat::MafiaWeaponKind::Smg;
+        let mut fire_requested = (input.fire_weapon || full_auto_hold) && !in_vehicle;
         let mut can_fire_weapon = !in_vehicle && gt.weapons.can_fire_now();
         let mut can_reload_weapon = !in_vehicle && gt.weapons.can_reload_now();
         if let Some(player) = gt.weapon_visual.inventory_owner {

@@ -234,17 +234,25 @@ impl ScriptedAction {
                 }
             }
             Self::CombatShowcase => {
+                if in_car {
+                    return GameplayInputState {
+                        enter_exit_car_pressed: tick_index == 0,
+                        ..GameplayInputState::default()
+                    };
+                }
                 let select_weapon_slot = match tick_index {
-                    0 => Some(1),
+                    0 | 2 => Some(1),
                     115 => Some(2),
                     _ => None,
                 };
                 let fire_weapon = matches!(tick_index, 4 | 24 | 44)
                     || ((120..=140).contains(&tick_index) && (tick_index - 120).is_multiple_of(6));
+                let aim_held = (4..=48).contains(&tick_index) || (118..=144).contains(&tick_index);
                 let reload_weapon = tick_index == 50;
                 GameplayInputState {
                     select_weapon_slot,
                     fire_weapon,
+                    aim_held,
                     reload_weapon,
                     ..GameplayInputState::default()
                 }

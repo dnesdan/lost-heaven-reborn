@@ -2,13 +2,14 @@
 #![forbid(unsafe_code)]
 
 use super::bitmap_font::{
-    clean_hud_localized_text, hud_font, measure_hud_text, text_width_px, title_font,
+    clean_hud_localized_text, hud_font, measure_hud_text, menu_font, text_width_px, title_font,
     truncate_with_ellipsis, wrap_hud_lines,
 };
 use super::gpu_hud_atlas::{
     int_hud_ammo_uv, int_hud_car_damage_uv, int_hud_health_uv, layout_fallback_text_glyphs,
-    layout_mafia_font_glyphs, mafia_font_shadow_offset, numbers_digit_uv, police_icon_aspect,
-    police_icon_uv, speedometer_dial_uv, GpuHudAtlasCache, PositionedGlyphQuad,
+    layout_mafia_font_glyphs, mafia_font_shadow_offset, numbers_digit_uv, numbers_slash_uv,
+    police_icon_uv, police_progress_fill_uv, police_progress_frame_uv, speedometer_dial_uv,
+    GpuHudAtlasCache, PositionedGlyphQuad,
 };
 use super::objectives;
 use super::race;
@@ -38,10 +39,14 @@ use super::telemetry::{
 use super::widgets_banners::{
     chapter_banner_geometry, city_service_prompt_geometry, crouch_badge_geometry,
     interaction_prompt_geometry, is_modal_or_map_open, lockpick_bar_geometry,
-    mission_banner_geometry, objective_card_geometry, subtitle_bar_geometry,
-    top_center_status_bottom, tram_badge_geometry,
+    mission_banner_geometry, objective_card_geometry, retail_objective_layout,
+    subtitle_bar_geometry, top_center_status_bottom, tram_badge_geometry,
+    COL_RETAIL_OBJECTIVE_IVORY,
 };
-use super::widgets_combat::{police_alert_geometry, weapon_card_geometry, ThrowableWeaponKind};
+use super::widgets_combat::{
+    mafia_scale_800, police_alert_geometry, police_alert_retail_bottom, police_symbol_base_size,
+    weapon_card_geometry, ThrowableWeaponKind,
+};
 use super::widgets_modals::{
     carcyclopedia_plate_geometry, draw_pause_menu_overlay, modal_menu_geometry,
 };
@@ -846,13 +851,7 @@ fn push_mission_banner_quads(ctx: &mut HudOverlayQuadCtx<'_>) {
         return;
     };
     let bn_bw = (1.8 * ctx.layout.scale).max(1.0);
-    ctx.rect(
-        banner.x,
-        banner.y,
-        banner.w,
-        banner.h,
-        COL_BRASS_HIGHLIGHT,
-    );
+    ctx.rect(banner.x, banner.y, banner.w, banner.h, COL_BRASS_HIGHLIGHT);
     ctx.rect(
         banner.x + bn_bw,
         banner.y + bn_bw,
@@ -868,9 +867,7 @@ fn push_modal_overlay_quads(ctx: &mut HudOverlayQuadCtx<'_>) {
     let active_modal = telemetry
         .scene_selector
         .as_ref()
-        .map(|s| {
-            modal_menu_geometry(vw, vh, &s.title, &s.items, s.selected_index, &s.footer_hint)
-        })
+        .map(|s| modal_menu_geometry(vw, vh, &s.title, &s.items, s.selected_index, &s.footer_hint))
         .or_else(|| {
             telemetry.options_menu.as_ref().map(|o| {
                 modal_menu_geometry(vw, vh, &o.title, &o.items, o.selected_index, &o.footer_hint)
@@ -1303,6 +1300,7 @@ pub fn build_gpu_hud_sprite_batch(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GpuTextFont {
     Hud,
+    Menu,
     Title,
 }
 
@@ -1311,6 +1309,13 @@ fn active_hud_font<'a>(
     atlas: &'a GpuHudAtlasCache,
 ) -> Option<(&'a MafiaBitmapFont, &'a Arc<lhr_render::Texture>)> {
     Some((hud_font(assets)?, atlas.hud_font_texture()?))
+}
+
+fn active_menu_font<'a>(
+    assets: Option<&'a MafiaHudAssets>,
+    atlas: &'a GpuHudAtlasCache,
+) -> Option<(&'a MafiaBitmapFont, &'a Arc<lhr_render::Texture>)> {
+    Some((menu_font(assets)?, atlas.menu_font_texture()?))
 }
 
 fn active_title_font<'a>(
@@ -1327,6 +1332,7 @@ fn active_font_for_kind<'a>(
 ) -> Option<(&'a MafiaBitmapFont, &'a Arc<lhr_render::Texture>)> {
     match kind {
         GpuTextFont::Hud => active_hud_font(assets, atlas),
+        GpuTextFont::Menu => active_menu_font(assets, atlas),
         GpuTextFont::Title => active_title_font(assets, atlas),
     }
 }
@@ -2856,7 +2862,8 @@ fn emit_gpu_radar_widget(
     }
 }
 
-/// Retail Mafia 1 top-right borderless white USD cash display with dark drop-shadow.
+/// Retail Mafia 1 top-right borderless white USD cash display with dark drop-shadow
+/// (`bonus_text`, `g_indicators.cpp:2806`: `font_menu` / `font1`, right-aligned).
 fn emit_gpu_cash_badge(
     batch: &mut HudSpriteBatch,
     width: u32,
@@ -2869,15 +2876,19 @@ fn emit_gpu_cash_badge(
     let Some(cash) = telemetry.cash_usd else {
         return;
     };
+    if width == 0 || height == 0 {
+        return;
+    }
     let w = width as f32;
     let h = height as f32;
     let sc = layout.scale;
     if sc < 0.45 {
         return;
     }
+    let scale_800 = mafia_scale_800(w, h);
     let label = format!("${}", cash.max(0));
-    let font = active_hud_font(assets, atlas).map(|(f, _)| f);
-    let line_h = (18.0 * sc).clamp(11.0, 54.0);
+    let font = active_menu_font(assets, atlas).map(|(f, _)| f);
+    let line_h = (28.0 * scale_800).clamp(11.0, 96.0);
     let fallback_scale = (sc * 1.5).round().clamp(1.0, 4.0) as i32;
     let text_w = measure_hud_text(&label, font, line_h, fallback_scale);
     let glyph_h = if font.is_some() {
@@ -2885,16 +2896,16 @@ fn emit_gpu_cash_badge(
     } else {
         (7 * fallback_scale) as f32
     };
-    let margin = (16.0 * sc).max(2.0);
-    let tx = (w - layout.safe_x - margin - text_w).clamp(0.0, (w - text_w).max(0.0));
-    let ty = margin.clamp(0.0, (h - glyph_h).max(0.0));
+    let right = w - layout.safe_x - 36.0 * scale_800;
+    let tx = (right - text_w).clamp(0.0, (w - text_w).max(0.0));
+    let ty = (20.0 * scale_800).clamp(0.0, (h - glyph_h).max(0.0));
 
     emit_gpu_text(
         batch,
         tx,
         ty,
         &label,
-        GpuTextFont::Hud,
+        GpuTextFont::Menu,
         assets,
         atlas,
         line_h,
@@ -2920,39 +2931,36 @@ fn emit_gpu_health_card(
     let sc = layout.scale;
     let frac = health_fraction(telemetry.health, telemetry.max_health);
 
+    // Real Mafia 1 bottom-left health plate (`maps/1int.tga`, `G_IndicatorsClass::_PridejWingPodklad`,
+    // `g_indicators.cpp:526-548`: exact 51x23 at `safe_x + 7*s, vh - 32*s`, colorkey alpha, no box)
+    // + authentic `maps/1numbers.tga` health digits (`_PridejWingLives`, `g_indicators.cpp:585`).
     if let Some(int_hud) = atlas.int_hud.as_ref() {
         let w = width as f32;
         let h = height as f32;
-        let margin = (16.0 * sc).max(2.0);
-        let plate_w = (196.0 * sc).min((w * 0.44).max(12.0));
-        let plate_h = (32.0 * sc).min((h * 0.16).max(10.0));
-        let px = layout.card_x.clamp(0.0, (w - plate_w).max(0.0));
-        let py = (h - margin - plate_h).max(0.0);
+        let scale_800 = mafia_scale_800(w, h);
+        let plate_w = (51.0 * scale_800).max(1.0);
+        let plate_h = (23.0 * scale_800).max(1.0);
+        let px = (layout.safe_x + 7.0 * scale_800).clamp(0.0, (w - plate_w).max(0.0));
+        let py = (h - 32.0 * scale_800).clamp(0.0, (h - plate_h).max(0.0));
 
-        gpu_fill_rect(
-            batch,
-            px + 2.0 * sc,
-            py + 2.0 * sc,
-            plate_w,
-            plate_h,
-            [0, 0, 0, 125],
-        );
-        gpu_fill_rect(batch, px, py, plate_w, plate_h, [16, 10, 9, 205]);
-        gpu_stroke_rect(
-            batch,
-            px,
-            py,
-            plate_w,
-            plate_h,
-            (1.0 * sc).max(0.75),
-            COL_BRASS_SHADOW,
-        );
-
-        // Render Tommy's portrait at full width and clip the single baked red health bar
-        // inside `1int.tga` proportionally to `frac` (no second stacked red bar).
+        // Keep Tommy's portrait unclipped on the left (~21 px of the 51 px plate)
+        // and clip the red health bar right of it proportionally to `health / max_health`,
+        // with dark translucent recessed backing ONLY behind the clipped bar half.
         let [u0, v0, u1, v1] = int_hud_health_uv(int_hud);
-        const PORTRAIT_FRAC: f32 = 0.27;
-        let portrait_w = (plate_w * PORTRAIT_FRAC).max(1.0).min(plate_w);
+        const PORTRAIT_FRAC: f32 = 0.42;
+        let portrait_w = (plate_w * PORTRAIT_FRAC).round().max(1.0).min(plate_w);
+        let bar_w = (plate_w - portrait_w).max(0.0);
+        if bar_w >= 1.0 {
+            let recess_inset = (1.0 * scale_800).min(plate_h * 0.12);
+            gpu_fill_rect(
+                batch,
+                px + portrait_w,
+                py + recess_inset,
+                bar_w,
+                (plate_h - 2.0 * recess_inset).max(1.0),
+                [16, 10, 9, 175],
+            );
+        }
         let u_split = u0 + (u1 - u0) * PORTRAIT_FRAC;
         gpu_textured_rect(
             batch,
@@ -2961,13 +2969,12 @@ fn emit_gpu_health_card(
             portrait_w,
             plate_h,
             [u0, v0, u_split, v1],
-            [1.0, 1.0, 1.0, 0.96],
+            [1.0, 1.0, 1.0, 1.0],
             int_hud,
             HudFilterMode::Linear,
         );
-        let bar_w = (plate_w - portrait_w).max(0.0);
         if frac > 0.0 && bar_w >= 1.0 {
-            let fill_w = (bar_w * frac).max(1.0);
+            let fill_w = (bar_w * frac).round().max(1.0);
             let u_fill = u_split + (u1 - u_split) * frac;
             gpu_textured_rect(
                 batch,
@@ -2976,18 +2983,20 @@ fn emit_gpu_health_card(
                 fill_w,
                 plate_h,
                 [u_split, v0, u_fill, v1],
-                [1.0, 1.0, 1.0, 0.96],
+                [1.0, 1.0, 1.0, 1.0],
                 int_hud,
                 HudFilterMode::Linear,
             );
         }
 
+        // Authentic `maps/1numbers.tga` health digits right-aligned at exact `g_indicators.cpp:585`
+        // ratios (`x = px + 35*s`, `y = py + 4*s`, `11x16*s`, stride `-0.5` after `1` else `-0.9`).
         let health_val = telemetry.health.clamp(0, telemetry.max_health.max(0)) as u32;
         if let Some(numbers_tex) = atlas.numbers.as_ref() {
-            let digit_w = (12.0 * sc).max(3.0).min(plate_w * 0.13);
-            let digit_h = (19.0 * sc).max(4.0).min(plate_h * 0.64);
-            let mut cursor_x = px + plate_w - (6.0 * sc).max(2.0) - digit_w;
-            let digit_y = py + (plate_h - digit_h) * 0.5;
+            let digit_w = (11.0 * scale_800).max(1.0);
+            let digit_h = (16.0 * scale_800).max(1.0);
+            let mut cursor_x = px + 35.0 * scale_800;
+            let digit_y = py + 4.0 * scale_800;
             let mut rem = health_val;
             for _ in 0..3 {
                 let d = (rem % 10) as u8;
@@ -2999,7 +3008,7 @@ fn emit_gpu_health_card(
                     digit_w,
                     digit_h,
                     uv,
-                    [1.0, 1.0, 1.0, 0.98],
+                    [1.0, 1.0, 1.0, 1.0],
                     numbers_tex,
                     HudFilterMode::Linear,
                 );
@@ -3008,17 +3017,17 @@ fn emit_gpu_health_card(
                     break;
                 }
                 cursor_x -= if d == 1 {
-                    digit_w * 0.55
+                    digit_w * 0.50
                 } else {
                     digit_w * 0.90
                 };
             }
         } else if sc >= 0.55 {
             let font = active_hud_font(assets, atlas).map(|(f, _)| f);
-            let line_h = (13.5 * sc).clamp(9.0, 44.0);
+            let line_h = (13.0 * scale_800).clamp(8.5, 44.0);
             let health_str = format!("{health_val}");
             let hw = measure_hud_text(&health_str, font, line_h, 1);
-            let rx = (px + plate_w - hw - 6.0 * sc).max(px + 4.0);
+            let rx = (px + plate_w - hw - 2.0 * scale_800).max(px + 2.0);
             let ry = py + (plate_h - line_h) * 0.5;
             let num_color = if frac < 0.28 {
                 COL_CRIMSON_BRIGHT
@@ -3236,6 +3245,182 @@ fn emit_gpu_weapon_card(
 ) {
     let sc = layout.scale;
     let is_reloading = telemetry.reloading && !telemetry.weapon_holstered;
+
+    // Authentic Mafia 1 side-by-side ammo plate (`maps/1int.tga`, `G_IndicatorsClass::_PridejAmmoPodklad`
+    // + `_PridejAmmo`, `g_indicators.cpp:553-850`): placed directly to the right of Tommy's health plate
+    // at `(safe_x + 62*s, vh - 32*s, 65*s, 23*s)` with NO dark box or brass border, hidden when holstered.
+    if let Some(int_hud) = atlas.int_hud.as_ref() {
+        if telemetry.championship_hud.is_some()
+            || width == 0
+            || height == 0
+            || telemetry.weapon_holstered
+        {
+            return;
+        }
+        let w = width as f32;
+        let h = height as f32;
+        let scale_800 = mafia_scale_800(w, h);
+        let ah = (23.0 * scale_800).max(1.0);
+        let py = (h - 32.0 * scale_800).clamp(0.0, (h - ah).max(0.0));
+
+        if let Some((loaded, reserve)) = telemetry.weapon_ammo {
+            let aw = (65.0 * scale_800).max(1.0);
+            let ax = (layout.safe_x + 62.0 * scale_800).clamp(0.0, (w - aw).max(0.0));
+            let ay = py;
+            let ammo_uv = int_hud_ammo_uv(int_hud);
+            gpu_textured_rect(
+                batch,
+                ax,
+                ay,
+                aw,
+                ah,
+                ammo_uv,
+                [1.0, 1.0, 1.0, 1.0],
+                int_hud,
+                HudFilterMode::Linear,
+            );
+
+            if let Some(numbers_tex) = atlas.numbers.as_ref() {
+                let digit_w = (11.0 * scale_800).max(1.0);
+                let digit_h = (16.0 * scale_800).max(1.0);
+                let mut cursor_x = layout.safe_x + 112.0 * scale_800;
+                let digit_y = h - 29.0 * scale_800;
+
+                // Spare (reserve) digits right-to-left (up to 3 digits).
+                let mut rem = u32::from(reserve).min(999);
+                for _ in 0..3 {
+                    let d = (rem % 10) as u8;
+                    gpu_textured_rect(
+                        batch,
+                        cursor_x,
+                        digit_y,
+                        digit_w,
+                        digit_h,
+                        numbers_digit_uv(numbers_tex, d),
+                        [1.0, 1.0, 1.0, 1.0],
+                        numbers_tex,
+                        HudFilterMode::Linear,
+                    );
+                    cursor_x -= if d == 1 {
+                        digit_w * 0.45
+                    } else {
+                        digit_w * 0.80
+                    };
+                    rem /= 10;
+                    if rem == 0 {
+                        break;
+                    }
+                }
+
+                // '/' slash separator.
+                gpu_textured_rect(
+                    batch,
+                    cursor_x,
+                    digit_y,
+                    digit_w,
+                    digit_h,
+                    numbers_slash_uv(numbers_tex),
+                    [1.0, 1.0, 1.0, 1.0],
+                    numbers_tex,
+                    HudFilterMode::Linear,
+                );
+                cursor_x -= digit_w * 0.80;
+
+                // Loaded (ammo) digits right-to-left (up to 3 digits).
+                let mut rem = u32::from(loaded).min(999);
+                for _ in 0..3 {
+                    let d = (rem % 10) as u8;
+                    gpu_textured_rect(
+                        batch,
+                        cursor_x,
+                        digit_y,
+                        digit_w,
+                        digit_h,
+                        numbers_digit_uv(numbers_tex, d),
+                        [1.0, 1.0, 1.0, 1.0],
+                        numbers_tex,
+                        HudFilterMode::Linear,
+                    );
+                    cursor_x -= if d == 1 {
+                        digit_w * 0.45
+                    } else {
+                        digit_w * 0.80
+                    };
+                    rem /= 10;
+                    if rem == 0 {
+                        break;
+                    }
+                }
+            } else if sc >= 0.55 {
+                let font = active_hud_font(assets, atlas).map(|(f, _)| f);
+                let line_h = (12.0 * scale_800).clamp(8.5, 42.0);
+                let ammo_str = format!("{loaded}/{reserve}");
+                let sw = measure_hud_text(&ammo_str, font, line_h, 1);
+                let rx = (ax + aw - sw - 3.0 * scale_800).max(ax + 2.0);
+                let ry = ay + (ah - line_h) * 0.5;
+                let col = if loaded == 0 {
+                    COL_CRIMSON_BRIGHT
+                } else {
+                    COL_BRASS_HIGHLIGHT
+                };
+                emit_gpu_text(
+                    batch,
+                    rx,
+                    ry,
+                    &ammo_str,
+                    GpuTextFont::Hud,
+                    assets,
+                    atlas,
+                    line_h,
+                    1,
+                    col,
+                    true,
+                );
+            }
+        }
+
+        // Subtle borderless Mafia-font weapon label right above the bottom-left plates when drawn.
+        if sc >= 0.55 {
+            let weapon_clean = telemetry
+                .weapon_label
+                .as_deref()
+                .map(clean_hud_localized_text)
+                .filter(|s| !s.is_empty());
+            let label_text = match (weapon_clean.as_deref(), is_reloading) {
+                (Some(name), true) => Some(format!("{name}  PŘEBÍJENÍ...")),
+                (Some(name), false) => Some(name.to_string()),
+                (None, true) => Some("PŘEBÍJENÍ...".to_string()),
+                (None, false) => None,
+            };
+            if let Some(label) = label_text {
+                let line_h = (13.0 * scale_800).clamp(8.5, 42.0);
+                let label_x = layout.safe_x + 9.0 * scale_800;
+                let label_y = (py - 18.0 * scale_800)
+                    .max(layout.radar_cy + layout.radar_outer_r + 4.0 * scale_800)
+                    .clamp(0.0, (h - line_h).max(0.0));
+                let col = if is_reloading {
+                    COL_RELOAD_AMBER
+                } else {
+                    COL_IVORY
+                };
+                emit_gpu_text(
+                    batch,
+                    label_x,
+                    label_y,
+                    &label,
+                    GpuTextFont::Hud,
+                    assets,
+                    atlas,
+                    line_h,
+                    1,
+                    col,
+                    true,
+                );
+            }
+        }
+        return;
+    }
+
     let Some(geom) = weapon_card_geometry(width, height, layout, telemetry) else {
         if is_reloading {
             emit_gpu_standalone_reload_pill(batch, width, height, layout, assets, atlas);
@@ -3243,159 +3428,6 @@ fn emit_gpu_weapon_card(
         return;
     };
     let font = active_hud_font(assets, atlas).map(|(f, _)| f);
-
-    if let Some(int_hud) = atlas.int_hud.as_ref() {
-        let w = width as f32;
-        let h = height as f32;
-        let margin = (16.0 * sc).max(2.0);
-        let gap = (4.0 * sc).max(2.0);
-        let health_plate_h = (32.0 * sc).min((h * 0.16).max(10.0));
-        let health_plate_y = (h - margin - health_plate_h).max(0.0);
-        let radar_bottom = layout.radar_cy + layout.radar_outer_r;
-
-        let plate_w = (196.0 * sc).min((w * 0.44).max(14.0));
-        let plate_h = (26.0 * sc).min((h * 0.14).max(10.0));
-        let px = layout.card_x.clamp(0.0, (w - plate_w).max(0.0));
-        let py = (health_plate_y - gap - plate_h)
-            .max(radar_bottom + gap)
-            .min((health_plate_y - plate_h).max(0.0))
-            .clamp(0.0, (h - plate_h).max(0.0));
-
-        gpu_fill_rect(
-            batch,
-            px + 2.0 * sc,
-            py + 2.0 * sc,
-            plate_w,
-            plate_h,
-            [0, 0, 0, 125],
-        );
-        gpu_fill_rect(batch, px, py, plate_w, plate_h, [14, 11, 9, 185]);
-
-        let ammo_uv = int_hud_ammo_uv(int_hud);
-        gpu_textured_rect(
-            batch,
-            px,
-            py,
-            plate_w,
-            plate_h,
-            ammo_uv,
-            [1.0, 1.0, 1.0, 0.86],
-            int_hud,
-            HudFilterMode::Linear,
-        );
-
-        // Holster / throwable / reload accent indicator bar.
-        let bar_w = (3.0 * sc).max(1.0);
-        if geom.holstered {
-            gpu_fill_rect(
-                batch,
-                px + (2.0 * sc).max(1.0),
-                py + (3.0 * sc).max(1.0),
-                bar_w,
-                (plate_h - (6.0 * sc).max(2.0)).max(1.0),
-                COL_WEAPON_AMBER_ACCENT,
-            );
-        } else if let Some(kind) = geom.throwable {
-            if !geom.empty_mag {
-                let accent = match kind {
-                    ThrowableWeaponKind::Molotov => COL_WEAPON_MOLOTOV_ORANGE,
-                    ThrowableWeaponKind::Grenade => COL_WEAPON_GRENADE_OLIVE,
-                };
-                gpu_fill_rect(
-                    batch,
-                    px + (2.0 * sc).max(1.0),
-                    py + (3.0 * sc).max(1.0),
-                    bar_w,
-                    (plate_h - (6.0 * sc).max(2.0)).max(1.0),
-                    accent,
-                );
-            }
-        }
-        if is_reloading {
-            let pulse = ((telemetry.fps_or_tick % 40) as f32 / 40.0).clamp(0.15, 1.0);
-            let prog_h = (2.5 * sc).max(1.5);
-            let prog_w = (plate_w - 8.0 * sc).max(4.0);
-            gpu_fill_rect(
-                batch,
-                px + 4.0 * sc,
-                py + plate_h - prog_h - 2.0 * sc,
-                prog_w,
-                prog_h,
-                COL_PANEL_RECESS,
-            );
-            gpu_fill_rect(
-                batch,
-                px + 4.0 * sc,
-                py + plate_h - prog_h - 2.0 * sc,
-                prog_w * pulse,
-                prog_h,
-                COL_RELOAD_AMBER,
-            );
-        }
-
-        if sc >= 0.55 {
-            let line_h = (12.0 * sc).clamp(9.0, 42.0);
-            let pad_x = (10.0 * sc).max(3.0);
-            let text_y = if font.is_some() {
-                py + (plate_h - line_h) * 0.5
-            } else {
-                py + (plate_h - 7.0) * 0.5
-            };
-            emit_gpu_text(
-                batch,
-                px + pad_x,
-                text_y,
-                &geom.weapon_name,
-                GpuTextFont::Hud,
-                assets,
-                atlas,
-                line_h,
-                1,
-                COL_IVORY_BRIGHT,
-                true,
-            );
-
-            let status_col = if geom.holstered {
-                COL_WEAPON_HOLSTER_MUTED
-            } else if is_reloading {
-                COL_RELOAD_AMBER
-            } else if geom.empty_mag {
-                COL_CRIMSON_BRIGHT
-            } else {
-                match geom.throwable {
-                    Some(ThrowableWeaponKind::Molotov) => COL_WEAPON_MOLOTOV_ORANGE,
-                    Some(ThrowableWeaponKind::Grenade) => COL_WEAPON_GRENADE_OLIVE,
-                    None => COL_BRASS_HIGHLIGHT,
-                }
-            };
-            let status_str = if is_reloading {
-                "PŘEBÍJENÍ..."
-            } else if font.is_some() && !geom.holstered && telemetry.weapon_ammo.is_none() {
-                "PŘIPRAVENO"
-            } else {
-                &geom.status_text
-            };
-            let sw = measure_hud_text(status_str, font, line_h, 1);
-            let right_x = (px + plate_w - pad_x - sw).max(px + pad_x);
-            let left_end = px + pad_x + measure_hud_text(&geom.weapon_name, font, line_h, 1) + 4.0;
-            if right_x >= left_end {
-                emit_gpu_text(
-                    batch,
-                    right_x,
-                    text_y,
-                    status_str,
-                    GpuTextFont::Hud,
-                    assets,
-                    atlas,
-                    line_h,
-                    1,
-                    status_col,
-                    true,
-                );
-            }
-        }
-        return;
-    }
 
     // Procedural fallback weapon card.
     gpu_fill_rect(
@@ -3900,17 +3932,46 @@ fn emit_gpu_car_damage_bar(
 // Speedometer / Tachometer, Fuel needle/lamp, bottom-left RPM sub-dial, (A) badge
 // ----------------------------------------------------------------------------
 
+/// Retail Mafia 1 bottom-right transmission icon (`2intauto.tga` / `2intauton.tga`,
+/// `g_indicators.cpp:2605-2672`), falling back to a procedural `(A)`/`(M)` circle when absent.
 fn emit_gpu_transmission_badge(
     batch: &mut HudSpriteBatch,
     vw: f32,
     vh: f32,
-    sc: f32,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
     speedo_cx: f32,
     speedo_cy: f32,
     speedo_r_out: f32,
     assets: Option<&MafiaHudAssets>,
     atlas: &GpuHudAtlasCache,
 ) {
+    let sc = layout.scale;
+    if let Some(icons_tex) = atlas.select_transmission_icons(telemetry.is_night_mission) {
+        let scale_800 = mafia_scale_800(vw, vh);
+        let icon_w = (32.0 * scale_800).max(1.0);
+        let icon_h = (32.0 * scale_800).max(1.0);
+        let ix = (vw - layout.safe_x - 42.0 * scale_800).clamp(0.0, (vw - icon_w).max(0.0));
+        let iy = (vh - 42.0 * scale_800).clamp(0.0, (vh - icon_h).max(0.0));
+        let uv = if telemetry.manual_transmission {
+            [0.0, 0.0, 0.5, 1.0]
+        } else {
+            [0.5, 0.0, 1.0, 1.0]
+        };
+        gpu_textured_rect(
+            batch,
+            ix,
+            iy,
+            icon_w,
+            icon_h,
+            uv,
+            [1.0, 1.0, 1.0, 1.0],
+            icons_tex,
+            HudFilterMode::Linear,
+        );
+        return;
+    }
+
     let r_out = (12.0 * sc).max(3.5);
     let bezel = (1.6 * sc).max(0.7);
     let r_in = (r_out - bezel).max(1.5);
@@ -3929,7 +3990,11 @@ fn emit_gpu_transmission_badge(
 
     if sc >= 0.55 {
         let font = active_hud_font(assets, atlas).map(|(f, _)| f);
-        let label = "(A)";
+        let label = if telemetry.manual_transmission {
+            "(M)"
+        } else {
+            "(A)"
+        };
         let line_h = (10.5 * sc).clamp(7.5, 32.0);
         let tw = measure_hud_text(label, font, line_h, 1);
         let tx = bx - tw * 0.5;
@@ -4261,8 +4326,10 @@ fn emit_gpu_speedometer_dial(
             }
         }
 
-        // 7. Retail `(A)` transmission badge at bottom-right of the speedometer.
-        emit_gpu_transmission_badge(batch, vw, vh, sc, cx, cy, r_out, assets, atlas);
+        // 7. Retail transmission icon (`2intauto.tga` / `2intauton.tga`) or `(A)`/`(M)` fallback.
+        emit_gpu_transmission_badge(
+            batch, vw, vh, layout, telemetry, cx, cy, r_out, assets, atlas,
+        );
 
         // 8. Speedometer typography (coalesced into a single font run!).
         if sc >= 0.55 {
@@ -4534,7 +4601,9 @@ fn emit_gpu_speedometer_dial(
         );
     }
 
-    emit_gpu_transmission_badge(batch, vw, vh, sc, cx, cy, r_out, assets, atlas);
+    emit_gpu_transmission_badge(
+        batch, vw, vh, layout, telemetry, cx, cy, r_out, assets, atlas,
+    );
 }
 
 // ----------------------------------------------------------------------------
@@ -4654,6 +4723,71 @@ fn emit_gpu_police_alert_badge(
     assets: Option<&MafiaHudAssets>,
     atlas: &GpuHudAtlasCache,
 ) {
+    if telemetry.police_alert == PoliceAlertKind::None || width == 0 || height == 0 {
+        return;
+    }
+
+    // Authentic PC Mafia 1 top-center police symbol (`INDF_SYMBOL` + `INDF_PROGRESS` from
+    // `maps/0textura.tga`, `g_indicators.cpp:2138-2412`) — NO invented dark-navy box or text.
+    if let Some(police_tex) = atlas.police_icons.as_ref() {
+        let w = width as f32;
+        let h = height as f32;
+        let scale_800 = mafia_scale_800(w, h);
+        let (base_w, base_h) =
+            police_symbol_base_size(telemetry.police_alert, telemetry.police_tier);
+        let icon_w = (base_w * scale_800).max(1.0);
+        let icon_h = (base_h * scale_800).max(1.0);
+        let icon_x = ((w - icon_w) * 0.5).clamp(0.0, (w - icon_w).max(0.0));
+        let icon_y = (h * 0.02).clamp(0.0, (h - icon_h).max(0.0));
+        let uv = police_icon_uv(police_tex, telemetry.police_alert, telemetry.police_tier);
+        gpu_textured_rect(
+            batch,
+            icon_x,
+            icon_y,
+            icon_w,
+            icon_h,
+            uv,
+            [1.0, 1.0, 1.0, 1.0],
+            police_tex,
+            HudFilterMode::Linear,
+        );
+
+        let progress = sanitize_unit(telemetry.police_progress);
+        if progress > 0.01 && police_tex.width >= 128 && police_tex.height >= 256 {
+            let bar_w = (128.0 * scale_800).max(1.0);
+            let bar_h = (16.0 * scale_800).max(1.0);
+            let bar_x = ((w - bar_w) * 0.5).clamp(0.0, (w - bar_w).max(0.0));
+            let bar_y = (92.0 * scale_800).clamp(0.0, (h - bar_h).max(0.0));
+            let frame_uv = police_progress_frame_uv(police_tex);
+            gpu_textured_rect(
+                batch,
+                bar_x,
+                bar_y,
+                bar_w,
+                bar_h,
+                frame_uv,
+                [1.0, 1.0, 1.0, 1.0],
+                police_tex,
+                HudFilterMode::Linear,
+            );
+            let fill_frac = (progress * 0.95 + 0.03).clamp(0.0, 1.0);
+            let fill_w = (bar_w * fill_frac).max(1.0);
+            let fill_uv = police_progress_fill_uv(police_tex, progress);
+            gpu_textured_rect(
+                batch,
+                bar_x,
+                bar_y,
+                fill_w,
+                bar_h,
+                fill_uv,
+                [1.0, 1.0, 1.0, 1.0],
+                police_tex,
+                HudFilterMode::Linear,
+            );
+        }
+        return;
+    }
+
     let Some(geom) = police_alert_geometry(width, height, layout, telemetry) else {
         return;
     };
@@ -4781,30 +4915,6 @@ fn emit_gpu_police_alert_badge(
         );
     }
 
-    // Authentic `0textura.tga` police alert symbol (Ticket / Handcuffs / Colt 1911).
-    if let Some(police_tex) = atlas.police_icons.as_ref() {
-        let uv = police_icon_uv(police_tex, geom.kind, telemetry.police_tier);
-        let aspect = police_icon_aspect(police_tex, geom.kind, telemetry.police_tier);
-        let max_h = (26.0 * sc).max(1.0);
-        let icon_h = (geom.h - 4.0 * sc).clamp(max_h.min(8.0), max_h);
-        let radar_right = layout.radar_cx + layout.radar_outer_r;
-        let max_w = (geom.x - radar_right - 8.0 * sc).max(icon_h).min(54.0 * sc);
-        let icon_w = (icon_h * aspect).clamp(1.0, max_w.max(1.0));
-        let icon_x = (geom.x - icon_w - 4.0 * sc).max(2.0);
-        let icon_y = geom.y + (geom.h - icon_h) * 0.5;
-        gpu_textured_rect(
-            batch,
-            icon_x,
-            icon_y,
-            icon_w,
-            icon_h,
-            uv,
-            [1.0, 1.0, 1.0, 0.96],
-            police_tex,
-            HudFilterMode::Linear,
-        );
-    }
-
     // Police banner label.
     if sc >= 0.55 {
         let font = active_hud_font(assets, atlas).map(|(f, _)| f);
@@ -4861,8 +4971,13 @@ fn emit_gpu_police_pursuit_overlay(
     let h = height as f32;
     let sc = layout.scale;
     let gap = (6.0 * sc).max(2.0);
-    let badge_bottom = police_alert_geometry(width, height, layout, telemetry)
-        .map_or((16.0 * sc).max(2.0), |g| g.y + g.h + gap);
+    let badge_bottom = if atlas.police_icons.is_some() {
+        police_alert_retail_bottom(width, height, telemetry)
+            .map_or((16.0 * sc).max(2.0), |b| b + gap)
+    } else {
+        police_alert_geometry(width, height, layout, telemetry)
+            .map_or((16.0 * sc).max(2.0), |g| g.y + g.h + gap)
+    };
     let mut next_y = badge_bottom;
     let siren_flip = (telemetry.fps_or_tick / 10).is_multiple_of(2);
     let font = active_hud_font(assets, atlas).map(|(f, _)| f);
@@ -6200,10 +6315,36 @@ fn emit_gpu_objective_card(
     assets: Option<&MafiaHudAssets>,
     atlas: &GpuHudAtlasCache,
 ) {
-    let font = active_hud_font(assets, atlas).map(|(f, _)| f);
-    let Some(geom) = objective_card_geometry(width, height, layout, telemetry, font) else {
+    // When retail Mafia fonts are loaded, omit the non-original top-right RPG "ÚKOL" box
+    // and render the active objective as borderless Mafia 1 console text above the bottom-left
+    // health/ammo panel (`g_indicators.cpp:2862`).
+    if let Some((font, _)) = active_hud_font(assets, atlas) {
+        let Some(retail) = retail_objective_layout(width, height, layout, telemetry, font) else {
+            return;
+        };
+        for (idx, line) in retail.lines.iter().enumerate() {
+            let ly = retail.y + (idx as f32) * retail.line_step;
+            emit_gpu_text(
+                batch,
+                retail.x,
+                ly,
+                line,
+                GpuTextFont::Hud,
+                assets,
+                atlas,
+                retail.line_h,
+                1,
+                COL_RETAIL_OBJECTIVE_IVORY,
+                true,
+            );
+        }
+        return;
+    }
+
+    let Some(geom) = objective_card_geometry(width, height, layout, telemetry, None) else {
         return;
     };
+    let font: Option<&MafiaBitmapFont> = None;
     let sc = geom.sc;
 
     gpu_fill_rect(
@@ -6756,5 +6897,125 @@ mod gpu_hud_batch_tests {
         };
         let batch = build_gpu_hud_sprite_batch(&bad, 800, 600, None, &atlas);
         assert_batch_valid(&batch);
+    }
+
+    #[test]
+    fn gpu_hud_sprite_batch_matches_retail_g_indicators_plates_slash_transmission_police_and_objective(
+    ) {
+        let mut assets = make_synthetic_assets();
+        assets.icons_day = Some(make_solid_asset_tex(64, 32, [215, 195, 130, 255]));
+        assets.icons_night = Some(make_solid_asset_tex(64, 32, [110, 180, 130, 255]));
+        assets.font_menu = assets.font_hud.clone();
+        let atlas = GpuHudAtlasCache::from_assets(Some(&assets));
+
+        // 1. On-foot with drawn weapon + objective + police alert + cash.
+        let telemetry = LiveHudTelemetry {
+            in_car: true,
+            speed_kmh: 55.0,
+            manual_transmission: true,
+            is_night_mission: false,
+            health: 75,
+            max_health: 100,
+            weapon_label: Some("COLT 1911".into()),
+            weapon_ammo: Some((7, 21)),
+            weapon_holstered: false,
+            police_alert: PoliceAlertKind::Wanted,
+            police_tier: 2,
+            police_progress: 0.6,
+            objective_text: Some("Dojeď k Salierimu.".into()),
+            cash_usd: Some(250),
+            ..LiveHudTelemetry::default()
+        };
+        let batch = build_gpu_hud_sprite_batch(&telemetry, 1280, 720, Some(&assets), &atlas);
+        assert_batch_valid(&batch);
+
+        // Verify `numbers_slash_uv` quad is emitted on the side-by-side ammo plate.
+        let numbers_tex = atlas.numbers.as_ref().unwrap();
+        let slash_uv = numbers_slash_uv(numbers_tex);
+        let has_slash_quad = batch.runs.iter().any(|run| {
+            run.texture
+                .as_ref()
+                .is_some_and(|t| Arc::ptr_eq(t, numbers_tex))
+                && batch.indices[run.index_range.start as usize..run.index_range.end as usize]
+                    .as_chunks::<6>()
+                    .0
+                    .iter()
+                    .any(|tri| {
+                        let v0 = &batch.vertices[tri[0] as usize];
+                        let v2 = &batch.vertices[tri[2] as usize];
+                        (v0.uv[0] - slash_uv[0]).abs() < 1e-4
+                            && (v2.uv[0] - slash_uv[2]).abs() < 1e-4
+                    })
+        });
+        assert!(
+            has_slash_quad,
+            "expected GPU ammo plate to emit numbers_slash_uv quad"
+        );
+
+        // Verify `2intauto.tga` quad uses left half (`u = 0.0..0.5`) for manual transmission
+        // and right half (`u = 0.5..1.0`) for automatic transmission.
+        let icons_day_tex = atlas.icons_day.as_ref().unwrap();
+        let find_icon_u_range = |b: &HudSpriteBatch, target: &Arc<lhr_render::Texture>| {
+            b.runs.iter().find_map(|run| {
+                if !run.texture.as_ref().is_some_and(|t| Arc::ptr_eq(t, target)) {
+                    return None;
+                }
+                let start = run.index_range.start as usize;
+                let v0 = &b.vertices[b.indices[start] as usize];
+                let v2 = &b.vertices[b.indices[start + 2] as usize];
+                Some((v0.uv[0], v2.uv[0]))
+            })
+        };
+        assert_eq!(find_icon_u_range(&batch, icons_day_tex), Some((0.0, 0.5)));
+
+        let mut auto_night = telemetry.clone();
+        auto_night.manual_transmission = false;
+        auto_night.is_night_mission = true;
+        let batch_auto_night =
+            build_gpu_hud_sprite_batch(&auto_night, 1280, 720, Some(&assets), &atlas);
+        assert_batch_valid(&batch_auto_night);
+        assert_eq!(
+            find_icon_u_range(&batch_auto_night, atlas.icons_night.as_ref().unwrap()),
+            Some((0.5, 1.0))
+        );
+
+        // Verify `0textura.tga` police alert emits symbol + progress frame + fill (3 quads)
+        // with NO solid dark-navy box in top-center.
+        let police_tex = atlas.police_icons.as_ref().unwrap();
+        let police_quad_count: usize = batch
+            .runs
+            .iter()
+            .filter(|r| {
+                r.texture
+                    .as_ref()
+                    .is_some_and(|t| Arc::ptr_eq(t, police_tex))
+            })
+            .map(|r| (r.index_range.end - r.index_range.start) as usize / 6)
+            .sum();
+        assert_eq!(
+            police_quad_count, 3,
+            "expected symbol + frame + fill quads for retail 0textura.tga police HUD"
+        );
+
+        // Verify top-right has NO RPG objective box (only white `$250` cash glyphs) when retail font is loaded.
+        let top_right_solid_quads = batch
+            .runs
+            .iter()
+            .filter(|r| r.texture.is_none())
+            .flat_map(|r| {
+                batch.indices[r.index_range.start as usize..r.index_range.end as usize]
+                    .as_chunks::<6>()
+                    .0
+                    .iter()
+            })
+            .filter(|tri| {
+                let v0 = &batch.vertices[tri[0] as usize];
+                v0.position[0] > 800.0 && v0.position[1] < 200.0
+            })
+            .count();
+        assert_eq!(
+            top_right_solid_quads, 0,
+            "retail GPU HUD must omit top-right RPG objective card box"
+        );
     }
 }

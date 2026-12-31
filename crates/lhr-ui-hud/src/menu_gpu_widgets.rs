@@ -43,6 +43,8 @@ const COL_SCRIM_MODAL: [f32; 4] = [0.02, 0.015, 0.012, 0.52];
 const COL_SCRIM_CREDITS: [f32; 4] = [0.03, 0.026, 0.022, 0.88];
 const COL_DROP_SHADOW: [f32; 4] = [0.0, 0.0, 0.0, 0.58];
 const COL_PARCHMENT_BG: [f32; 4] = [0.855, 0.776, 0.635, 0.96];
+/// Warm 1930s aged-sepia parchment tint applied to `papir3.tga` sheets.
+pub const COL_PARCHMENT_PAPER_TINT: [f32; 4] = [0.95, 0.90, 0.80, 0.96];
 const COL_PARCHMENT_HEADER_BG: [f32; 4] = [0.36, 0.09, 0.07, 0.96];
 const COL_PARCHMENT_BORDER_OUTER: [f32; 4] = [0.376, 0.259, 0.141, 0.96];
 const COL_PARCHMENT_BORDER_INNER: [f32; 4] = [0.533, 0.384, 0.212, 0.90];
@@ -873,6 +875,441 @@ pub struct MenuProfileSelectView {
     pub modal: Option<MenuProfileModalView>,
     pub status_message: Option<String>,
     pub footer_hint: String,
+}
+
+/// Single parsed technical specification row for the Carcyclopedia card
+/// (e.g. `Hmotnost`, `Výkon`, `Max. rychlost`, `Motor`, `Zdvihový objem`, `Převodovka`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CarcyclopediaSpecRow {
+    pub label: String,
+    pub value: String,
+}
+
+/// Structured Carcyclopedia technical specification rows separated from
+/// free-form Czech narrative description lines.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CarcyclopediaParsedSpecs {
+    pub specs: Vec<CarcyclopediaSpecRow>,
+    pub narrative_lines: Vec<String>,
+}
+
+/// Interactive button IDs rendered in the Carcyclopedia parchment control grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CarcyclopediaButton {
+    PrevCar,
+    NextCar,
+    ToggleRotate,
+    Back,
+}
+
+/// Viewport-pixel rectangles of the Carcyclopedia right-hand parchment card
+/// and its 2x2 interactive button grid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CarcyclopediaButtonRects {
+    pub plate: [f32; 4],
+    pub prev: [f32; 4],
+    pub next: [f32; 4],
+    pub rotate: [f32; 4],
+    pub back: [f32; 4],
+    pub footer: [f32; 4],
+}
+
+/// Computes a clean font height that starts at `base_font_h` and scales down
+/// proportionally whenever `measured_at_base` would exceed `avail_w`.
+#[must_use]
+pub fn compute_fitted_text_font_height(
+    measured_at_base: f32,
+    base_font_h: f32,
+    avail_w: f32,
+) -> f32 {
+    if !base_font_h.is_finite() || base_font_h <= 0.0 {
+        return 8.0;
+    }
+    if !measured_at_base.is_finite()
+        || !avail_w.is_finite()
+        || measured_at_base <= 0.0
+        || avail_w <= 0.0
+        || measured_at_base <= avail_w
+    {
+        return base_font_h;
+    }
+    (base_font_h * (avail_w / measured_at_base)).clamp(7.5, base_font_h)
+}
+
+/// Polished 1930s aged-sepia parchment renderer for `00menu` (`mainmenu.mnu`).
+///
+/// Preserves the exact `mainmenu.mnu` window and item hit-test rectangles
+/// (`800x600` design canvas) while tinting `papir3.tga` with warm aged-sepia
+/// (`[0.95, 0.90, 0.80, 0.96]`), framing `"Hlavni menu:"` cleanly inside the
+/// header bar, and padding/sizing menu labels so long Czech items such as
+/// `"Auto encyklopedie"` never crowd the left or right parchment edges.
+#[derive(Clone, Debug)]
+pub struct MainMenuParchmentRenderer {
+    definition: MenuDefinition,
+    labels: Vec<String>,
+    header: Option<lhr_assets::Texture>,
+    paper: Option<lhr_assets::Texture>,
+    font_menu: Option<MafiaBitmapFont>,
+    font_title: Option<MafiaBitmapFont>,
+}
+
+impl MainMenuParchmentRenderer {
+    /// Loads `tables/menu/mainmenu.mnu`, localized labels, and parchment/font
+    /// assets from `installation`, reusing already-loaded [`MafiaHudAssets`]
+    /// when supplied.
+    #[must_use]
+    pub fn load(installation: &Installation, assets: Option<&MafiaHudAssets>) -> Option<Self> {
+        let mnu_bytes = installation.read("tables/menu/mainmenu.mnu").ok()?;
+        let definition = parse_menu_definition(&mnu_bytes).ok()?;
+        if definition
+            .items
+            .first()
+            .is_none_or(|item| item.kind != *b"dniw")
+        {
+            return None;
+        }
+        let version = installation
+            .read_optional("tables/version.txt")
+            .ok()
+            .flatten();
+        let lang_code = language_code_from_version(version.as_deref().unwrap_or_default());
+        let paths = crate::original_language::language_resource_paths(lang_code).ok()?;
+        let text_bytes = installation.read(&paths.text_database).ok()?;
+        let text_db = lhr_assets::parse_raw_text_db(&text_bytes).ok()?;
+        let labels = definition
+            .items
+            .iter()
+            .map(|item| {
+                text_db
+                    .get(item.text_id)
+                    .map(|raw| {
+                        lhr_assets::decode_windows1250(raw)
+                            .unwrap_or_else(|_| String::from_utf8_lossy(raw).into_owned())
+                    })
+                    .unwrap_or_default()
+            })
+            .collect();
+
+        let owned_assets;
+        let resolved_assets = match assets {
+            Some(existing) => existing,
+            None => {
+                owned_assets = MafiaHudAssets::load(installation);
+                &owned_assets
+            }
+        };
+
+        Some(Self {
+            definition,
+            labels,
+            header: resolved_assets.menu_header.clone(),
+            paper: resolved_assets.menu_paper.clone(),
+            font_menu: resolved_assets.font_menu.clone(),
+            font_title: resolved_assets.font_title.clone(),
+        })
+    }
+
+    /// Constructs a synthetic renderer for deterministic unit testing.
+    #[cfg(test)]
+    fn from_parts(
+        definition: MenuDefinition,
+        labels: Vec<String>,
+        header: Option<lhr_assets::Texture>,
+        paper: Option<lhr_assets::Texture>,
+        font_menu: Option<MafiaBitmapFont>,
+        font_title: Option<MafiaBitmapFont>,
+    ) -> Self {
+        Self {
+            definition,
+            labels,
+            header,
+            paper,
+            font_menu,
+            font_title,
+        }
+    }
+
+    fn is_item_enabled(id: u32, extreme_enabled: bool) -> bool {
+        use crate::main_menu;
+        matches!(
+            id,
+            main_menu::MAINMENU_ITEM_TUTORIAL
+                | main_menu::MAINMENU_ITEM_NEW_GAME
+                | main_menu::MAINMENU_ITEM_LOAD_GAME
+                | main_menu::MAINMENU_ITEM_FREE_RIDE
+                | main_menu::MAINMENU_ITEM_RACING
+                | main_menu::MAINMENU_ITEM_CARCYCLOPEDIA
+                | main_menu::MAINMENU_ITEM_OPTIONS
+                | main_menu::MAINMENU_ITEM_CREDITS
+                | main_menu::MAINMENU_ITEM_CHANGE_PROFILE
+                | main_menu::MAINMENU_ITEM_QUIT
+        ) || (extreme_enabled && id == main_menu::MAINMENU_ITEM_FREE_RIDE_EXTREME)
+    }
+
+    /// Renders the polished `800x600` RGBA8 parchment overlay texture for the
+    /// currently highlighted `focus_id`.
+    #[must_use]
+    pub fn render(&self, focus_id: u32, extreme_enabled: bool) -> lhr_render::Texture {
+        const W: u32 = 800;
+        const H: u32 = 600;
+        let mut rgba = vec![0u8; (W as usize) * (H as usize) * 4];
+        let Some(root) = self.definition.items.first() else {
+            return lhr_render::Texture {
+                width: W,
+                height: H,
+                rgba,
+                repeat: [false; 2],
+            };
+        };
+        let [x, y, w, h] = root.rect;
+        let header_h = MENU_WINDOW_TITLE_HEIGHT;
+
+        // 1. Subtle exterior drop shadow along right and bottom edges (does not darken parchment).
+        cpu_fill_rect(&mut rgba, W, H, [x + w, y + 6.0, 5.0, h], [0, 0, 0, 128]);
+        cpu_fill_rect(
+            &mut rgba,
+            W,
+            H,
+            [x + 5.0, y + h, (w - 5.0).max(0.0), 6.0],
+            [0, 0, 0, 128],
+        );
+
+        // 2. Warm aged-sepia parchment body (`papir3.tga` tinted by [0.95, 0.90, 0.80, 0.96]).
+        let body_rect = [x, y + header_h - 1.0, w, (h - header_h + 1.0).max(1.0)];
+        if let Some(ref paper) = self.paper {
+            cpu_blit_tinted(&mut rgba, W, H, paper, body_rect, COL_PARCHMENT_PAPER_TINT);
+        } else {
+            cpu_fill_rect(&mut rgba, W, H, body_rect, [218, 198, 162, 245]);
+        }
+
+        // 3. Header bar (`papir5a.tga` with gentle warm tint).
+        let header_rect = [x, y, w, header_h];
+        if let Some(ref header) = self.header {
+            cpu_blit_tinted(
+                &mut rgba,
+                W,
+                H,
+                header,
+                header_rect,
+                [0.98, 0.95, 0.89, 0.98],
+            );
+        } else {
+            cpu_fill_rect(&mut rgba, W, H, header_rect, [92, 23, 18, 245]);
+        }
+
+        // 4. Double sepia Art Deco borders framing the parchment sheet.
+        cpu_stroke_rect(&mut rgba, W, H, [x, y, w, h], 1.5, [96, 66, 36, 235]);
+        if w > 12.0 && h > 12.0 {
+            cpu_stroke_rect(
+                &mut rgba,
+                W,
+                H,
+                [x + 3.0, y + 3.0, w - 6.0, h - 6.0],
+                1.0,
+                [136, 98, 54, 175],
+            );
+        }
+
+        // 5. Header text (`Hlavni menu:`) with comfortable horizontal padding & clean sizing.
+        if let Some(title) = self
+            .labels
+            .first()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            let title_pad_x = 16.0_f32.min(w * 0.14);
+            let avail_w = (w - 2.0 * title_pad_x).max(20.0);
+            let base_h = 21.0_f32;
+            if let Some(font) = self.font_title.as_ref().or(self.font_menu.as_ref()) {
+                let measured_base = font.measure_width_px(title, base_h);
+                let font_h = compute_fitted_text_font_height(measured_base, base_h, avail_w);
+                let text_w = font.measure_width_px(title, font_h);
+                let tx = x + title_pad_x + ((avail_w - text_w) * 0.5).max(0.0);
+                let ty = y + (header_h - font_h) * 0.5 - font.metrics.baseline * font_h * 0.35;
+                font.draw_text_rgba8(
+                    &mut rgba,
+                    W,
+                    H,
+                    tx,
+                    ty,
+                    font_h,
+                    [252, 246, 234, 255],
+                    true,
+                    title,
+                );
+            }
+        }
+
+        // 6. Menu items with generous horizontal padding and shrink-to-fit font sizing.
+        let item_font = self.font_menu.as_ref().or(self.font_title.as_ref());
+        for (idx, item) in self.definition.items.iter().enumerate() {
+            if item.kind != *b"ttub" {
+                continue;
+            }
+            let Some(label) = self.labels.get(idx).map(|s| s.trim()) else {
+                continue;
+            };
+            if label.is_empty() {
+                continue;
+            }
+            let [rx, ry, rw, rh] = item.rect;
+            let rect_x = x + rx;
+            let rect_y = y + header_h + ry;
+            let enabled = Self::is_item_enabled(item.id, extreme_enabled);
+            let selected = enabled && item.id == focus_id;
+
+            // Keep horizontal padding anchored to both the item rect and outer sheet edges.
+            let sheet_left = x + 16.0;
+            let sheet_right = x + w - 16.0;
+            let pad_left = (rect_x + 12.0).max(sheet_left);
+            let pad_right = (rect_x + rw - 12.0).min(sheet_right);
+            let avail_w = (pad_right - pad_left).max(20.0);
+
+            if selected {
+                let hl_x = x + 8.0;
+                let hl_w = (w - 16.0).max(16.0);
+                let hl_y = rect_y + 1.0;
+                let hl_h = (rh - 2.0).max(2.0);
+                cpu_fill_rect(&mut rgba, W, H, [hl_x, hl_y, hl_w, hl_h], [144, 26, 20, 44]);
+                cpu_fill_rect(&mut rgba, W, H, [hl_x, hl_y, 3.0, hl_h], [190, 0, 44, 232]);
+            }
+
+            let ink_color = if !enabled {
+                [126, 116, 104, 255]
+            } else if selected {
+                [138, 15, 13, 255]
+            } else {
+                [20, 14, 10, 255]
+            };
+
+            if let Some(font) = item_font {
+                let base_h = (rh * 0.78).clamp(11.0, 19.0);
+                let measured_base = font.measure_width_px(label, base_h);
+                let font_h = compute_fitted_text_font_height(measured_base, base_h, avail_w);
+                let text_w = font.measure_width_px(label, font_h);
+                let tx = pad_left + ((avail_w - text_w) * 0.5).max(0.0);
+                let ty = rect_y + (rh - font_h) * 0.5 - font.metrics.baseline * font_h * 0.35;
+                font.draw_text_rgba8(&mut rgba, W, H, tx, ty, font_h, ink_color, false, label);
+                if selected {
+                    let uw = text_w.min(avail_w);
+                    let ux = pad_left + ((avail_w - uw) * 0.5).max(0.0);
+                    cpu_fill_rect(
+                        &mut rgba,
+                        W,
+                        H,
+                        [ux, rect_y + rh - 3.0, uw, 1.5],
+                        [160, 0, 0, 255],
+                    );
+                }
+            }
+        }
+
+        lhr_render::Texture {
+            width: W,
+            height: H,
+            rgba,
+            repeat: [false; 2],
+        }
+    }
+}
+
+fn cpu_blend_pixel(canvas: &mut [u8], w: u32, x: usize, y: usize, src: [u8; 4]) {
+    let idx = (y * (w as usize) + x) * 4;
+    let alpha = u32::from(src[3]);
+    if alpha == 0 {
+        return;
+    }
+    let dst_a = u32::from(canvas[idx + 3]);
+    let inv = 255 - alpha;
+    let out_a = alpha + (dst_a * inv) / 255;
+    if out_a == 0 {
+        return;
+    }
+    for c in 0..3 {
+        let s = u32::from(src[c]) * alpha;
+        let d = u32::from(canvas[idx + c]) * dst_a * inv / 255;
+        canvas[idx + c] = ((s + d) / out_a).min(255) as u8;
+    }
+    canvas[idx + 3] = out_a.min(255) as u8;
+}
+
+fn cpu_fill_rect(canvas: &mut [u8], w: u32, h: u32, rect: [f32; 4], color: [u8; 4]) {
+    if !rect.iter().all(|v| v.is_finite()) || rect[2] <= 0.0 || rect[3] <= 0.0 {
+        return;
+    }
+    let x0 = rect[0].max(0.0).floor() as usize;
+    let y0 = rect[1].max(0.0).floor() as usize;
+    let x1 = (rect[0] + rect[2]).ceil().clamp(0.0, w as f32) as usize;
+    let y1 = (rect[1] + rect[3]).ceil().clamp(0.0, h as f32) as usize;
+    for py in y0..y1 {
+        for px in x0..x1 {
+            cpu_blend_pixel(canvas, w, px, py, color);
+        }
+    }
+}
+
+fn cpu_stroke_rect(
+    canvas: &mut [u8],
+    w: u32,
+    h: u32,
+    rect: [f32; 4],
+    thickness: f32,
+    color: [u8; 4],
+) {
+    let [x, y, rw, rh] = rect;
+    let t = thickness.max(1.0).min(rw * 0.5).min(rh * 0.5);
+    cpu_fill_rect(canvas, w, h, [x, y, rw, t], color);
+    cpu_fill_rect(canvas, w, h, [x, y + rh - t, rw, t], color);
+    let inner_h = (rh - 2.0 * t).max(0.0);
+    if inner_h > 0.0 {
+        cpu_fill_rect(canvas, w, h, [x, y + t, t, inner_h], color);
+        cpu_fill_rect(canvas, w, h, [x + rw - t, y + t, t, inner_h], color);
+    }
+}
+
+fn cpu_blit_tinted(
+    canvas: &mut [u8],
+    w: u32,
+    h: u32,
+    src: &lhr_assets::Texture,
+    rect: [f32; 4],
+    tint: [f32; 4],
+) {
+    if src.width == 0
+        || src.height == 0
+        || !rect.iter().all(|v| v.is_finite())
+        || rect[2] <= 0.0
+        || rect[3] <= 0.0
+        || src.rgba.len() < (src.width as usize) * (src.height as usize) * 4
+    {
+        return;
+    }
+    let x0 = rect[0].max(0.0).floor() as usize;
+    let y0 = rect[1].max(0.0).floor() as usize;
+    let x1 = (rect[0] + rect[2]).ceil().clamp(0.0, w as f32) as usize;
+    let y1 = (rect[1] + rect[3]).ceil().clamp(0.0, h as f32) as usize;
+    for py in y0..y1 {
+        let v = ((py as f32 - rect[1]) / rect[3]).clamp(0.0, 1.0);
+        let sy = (v * src.height as f32).clamp(0.0, src.height as f32 - 1.0) as usize;
+        for px in x0..x1 {
+            let u = ((px as f32 - rect[0]) / rect[2]).clamp(0.0, 1.0);
+            let sx = (u * src.width as f32).clamp(0.0, src.width as f32 - 1.0) as usize;
+            let off = (sy * (src.width as usize) + sx) * 4;
+            let r = (f32::from(src.rgba[off]) * tint[0])
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let g = (f32::from(src.rgba[off + 1]) * tint[1])
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let b = (f32::from(src.rgba[off + 2]) * tint[2])
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let a = (f32::from(src.rgba[off + 3]) * tint[3])
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            cpu_blend_pixel(canvas, w, px, py, [r, g, b, a]);
+        }
+    }
 }
 
 /// View model for the Carcyclopedia showroom specification plate
@@ -1761,6 +2198,416 @@ pub fn build_profile_select_gpu_batch(
     batch
 }
 
+/// Parses structured Mafia 1 Carcyclopedia technical specification rows
+/// (`Hmotnost`, `Výkon`, `Max. rychlost`, `Motor`, `Zdvihový objem`,
+/// `Převodovka`, etc.) from description text while preserving any remaining
+fn split_inline_carcyclopedia_segments(text: &str) -> Vec<String> {
+    const INLINE_SPEC_MARKERS: &[&str] = &[
+        "Hmotnost:",
+        "Váha:",
+        "Výkon:",
+        "Výkon motoru:",
+        "Max. rychlost:",
+        "Max.rychlost:",
+        "Maximální rychlost:",
+        "Rychlost:",
+        "Motor:",
+        "Typ motoru:",
+        "Zdvihový objem:",
+        "Objem motoru:",
+        "Objem:",
+        "Obsah:",
+        "Převodovka:",
+        "Počet rychlostí:",
+        "Počet válců:",
+        "Pohon:",
+        "Náhon:",
+        "Weight:",
+        "Power:",
+        "Max. speed:",
+        "Top speed:",
+        "Engine:",
+        "Gearbox:",
+        "Transmission:",
+    ];
+    let mut out = Vec::new();
+    for raw_seg in text.split(['\n', '~']) {
+        let s = raw_seg.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let mut cuts = Vec::new();
+        for marker in INLINE_SPEC_MARKERS {
+            let mut search_from = 0usize;
+            while let Some(rel) = s[search_from..].find(marker) {
+                let idx = search_from + rel;
+                if idx > 0 {
+                    cuts.push(idx);
+                }
+                search_from = idx + marker.len();
+            }
+        }
+        if cuts.is_empty() {
+            out.push(s.to_string());
+        } else {
+            cuts.sort_unstable();
+            cuts.dedup();
+            let mut prev = 0usize;
+            for cut in cuts {
+                let part = s[prev..cut].trim();
+                if !part.is_empty() {
+                    out.push(part.to_string());
+                }
+                prev = cut;
+            }
+            let tail = s[prev..].trim();
+            if !tail.is_empty() {
+                out.push(tail.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Czech narrative sentences separately.
+#[must_use]
+pub fn parse_carcyclopedia_specs(lines: &[String]) -> CarcyclopediaParsedSpecs {
+    let mut parsed = CarcyclopediaParsedSpecs::default();
+    for raw_line in lines {
+        for segment in split_inline_carcyclopedia_segments(raw_line) {
+            let trimmed = segment.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((raw_key, raw_val)) = trimmed.split_once(':') {
+                let key_trimmed = raw_key.trim();
+                let val_trimmed = raw_val.trim();
+                if !key_trimmed.is_empty() && !val_trimmed.is_empty() {
+                    if let Some(canonical_label) = canonical_carcyclopedia_spec_label(key_trimmed) {
+                        parsed.specs.push(CarcyclopediaSpecRow {
+                            label: canonical_label.to_string(),
+                            value: val_trimmed.to_string(),
+                        });
+                        continue;
+                    }
+                    if key_trimmed.chars().count() <= 22 && val_trimmed.chars().count() <= 48 {
+                        parsed.specs.push(CarcyclopediaSpecRow {
+                            label: key_trimmed.to_string(),
+                            value: val_trimmed.to_string(),
+                        });
+                        continue;
+                    }
+                }
+            }
+            parsed.narrative_lines.push(trimmed.to_string());
+        }
+    }
+    parsed
+}
+
+fn canonical_carcyclopedia_spec_label(raw_key: &str) -> Option<&'static str> {
+    let folded = fold_ascii_lowercase(raw_key);
+    let key = folded.trim().trim_end_matches('.');
+    match key {
+        "hmotnost" | "vaha" | "weight" => Some("Hmotnost"),
+        "vykon" | "vykon motoru" | "power" | "engine power" => Some("Výkon"),
+        "max rychlost" | "max. rychlost" | "maximalni rychlost" | "rychlost" | "max speed"
+        | "top speed" => Some("Max. rychlost"),
+        "motor" | "typ motoru" | "engine" => Some("Motor"),
+        "zdvihovy objem" | "objem" | "objem motoru" | "obsah" | "displacement" | "capacity" => {
+            Some("Zdvihový objem")
+        }
+        "prevodovka" | "pocet rychlosti" | "rychlosti" | "gearbox" | "transmission" => {
+            Some("Převodovka")
+        }
+        _ => None,
+    }
+}
+
+fn fold_ascii_lowercase(text: &str) -> String {
+    text.chars()
+        .map(|ch| match ch {
+            'á' | 'Á' | 'ä' | 'Ä' => 'a',
+            'č' | 'Č' => 'c',
+            'ď' | 'Ď' => 'd',
+            'é' | 'É' | 'ě' | 'Ě' => 'e',
+            'í' | 'Í' => 'i',
+            'ň' | 'Ň' => 'n',
+            'ó' | 'Ó' | 'ö' | 'Ö' => 'o',
+            'ř' | 'Ř' => 'r',
+            'š' | 'Š' => 's',
+            'ť' | 'Ť' => 't',
+            'ú' | 'Ú' | 'ů' | 'Ů' | 'ü' | 'Ü' => 'u',
+            'ý' | 'Ý' => 'y',
+            'ž' | 'Ž' => 'z',
+            other => other.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+struct CarcyclopediaCardLayout {
+    plate: [f32; 4],
+    inner_x: f32,
+    inner_w: f32,
+    name_h: f32,
+    body_h: f32,
+    spec_row_h: f32,
+    line_step: f32,
+    btn_area_y: f32,
+    footer_y: f32,
+    footer_h: f32,
+    specs: Vec<CarcyclopediaSpecRow>,
+    narrative_wrapped: Vec<String>,
+    buttons: CarcyclopediaButtonRects,
+}
+
+fn build_carcyclopedia_spec_rows(
+    view: &MenuCarcyclopediaView,
+) -> (Vec<CarcyclopediaSpecRow>, Vec<String>) {
+    let parsed = parse_carcyclopedia_specs(&view.description_lines);
+    let mut specs = parsed.specs;
+    if specs.is_empty() {
+        let mut parts = view.manufacturer_class.split('|').map(str::trim);
+        if let Some(mfg) = parts.next().filter(|s| !s.is_empty()) {
+            specs.push(CarcyclopediaSpecRow {
+                label: "Výrobce".to_string(),
+                value: mfg.to_string(),
+            });
+        }
+        if let Some(class_name) = parts.next().filter(|s| !s.is_empty()) {
+            specs.push(CarcyclopediaSpecRow {
+                label: "Kategorie".to_string(),
+                value: class_name.to_string(),
+            });
+        }
+        specs.push(CarcyclopediaSpecRow {
+            label: "Barevné varianty".to_string(),
+            value: format!("{}", view.color_count.max(1)),
+        });
+        specs.push(CarcyclopediaSpecRow {
+            label: "Otáčení točny".to_string(),
+            value: if view.auto_rotate {
+                "Zapnuto".to_string()
+            } else {
+                "Pozastaveno".to_string()
+            },
+        });
+    }
+    (specs, parsed.narrative_lines)
+}
+
+fn compute_carcyclopedia_layout(
+    view: &MenuCarcyclopediaView,
+    xf: &DesignTransform,
+) -> CarcyclopediaCardLayout {
+    let max_plate_w = (xf.vp_w - 16.0).max(8.0);
+    let plate_w = (xf.vp_w * 0.34).clamp(80.0_f32.min(max_plate_w), max_plate_w);
+    let margin_x = (20.0 * xf.scale).min(xf.vp_w * 0.05);
+    let margin_y = (22.0 * xf.scale).min(xf.vp_h * 0.05);
+    let max_plate_h = (xf.vp_h - 2.0 * margin_y).max(40.0_f32.min(xf.vp_h));
+
+    let pad_x = (14.0 * xf.scale).min(plate_w * 0.10).max(4.0);
+    let inner_w = (plate_w - 2.0 * pad_x).max(8.0);
+
+    let header_h_est = (MENU_WINDOW_TITLE_HEIGHT * xf.scale)
+        .min(max_plate_h * 0.25)
+        .max(12.0);
+    let name_h = (19.0 * xf.scale).clamp(11.0, 24.0);
+    let body_h = (12.5 * xf.scale).clamp(8.5, 16.0);
+    let spec_row_h = (20.5 * xf.scale).clamp(12.0, 25.0);
+    let line_step = (body_h + 4.5 * xf.scale).max(10.0);
+    let btn_row_h = (26.0 * xf.scale).clamp(14.0, 32.0);
+    let btn_gap_x = (8.0 * xf.scale).max(4.0);
+    let btn_gap_y = (7.0 * xf.scale).max(4.0);
+    let footer_pad_bottom = (9.0 * xf.scale).min(max_plate_h * 0.06).max(3.0);
+    let footer_h = (24.0 * xf.scale).min(max_plate_h * 0.14).max(10.0);
+
+    let (mut specs, narrative_lines) = build_carcyclopedia_spec_rows(view);
+    if specs.len() > 6 {
+        specs.truncate(6);
+    }
+
+    let avg_char_w = (body_h * 0.56).max(5.5);
+    let max_chars = ((inner_w / avg_char_w).floor() as usize).max(10);
+    let joined_narrative = narrative_lines
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let narrative_wrapped = if joined_narrative.is_empty() {
+        Vec::new()
+    } else {
+        wrap_text_lines(&joined_narrative, max_chars, 6)
+    };
+
+    // Content-driven height so the parchment card fits its sections crisply
+    // instead of leaving a 75% blank void on tall viewports.
+    let top_identity_h = 10.0 * xf.scale
+        + (name_h + 6.0 * xf.scale)
+        + if view.manufacturer_class.trim().is_empty() {
+            0.0
+        } else {
+            body_h + 5.0 * xf.scale
+        }
+        + (body_h + 8.0 * xf.scale)
+        + 10.0 * xf.scale;
+    let specs_box_h = if specs.is_empty() {
+        0.0
+    } else {
+        (specs.len() as f32) * spec_row_h + 10.0 * xf.scale + 10.0 * xf.scale
+    };
+    let narrative_h = if narrative_wrapped.is_empty() {
+        0.0
+    } else {
+        (narrative_wrapped.len() as f32) * line_step + 10.0 * xf.scale
+    };
+    let buttons_block_h = 10.0 * xf.scale + 2.0 * btn_row_h + btn_gap_y + 10.0 * xf.scale;
+    let bottom_block_h = footer_h + footer_pad_bottom + 4.0 * xf.scale;
+
+    let desired_h = header_h_est
+        + top_identity_h
+        + specs_box_h
+        + narrative_h
+        + buttons_block_h
+        + bottom_block_h;
+    let min_plate_h = (320.0 * xf.scale).min(max_plate_h);
+    let plate_h = desired_h.clamp(min_plate_h, max_plate_h);
+    let plate_x = (xf.vp_w - margin_x - plate_w).max(0.0);
+    let plate_y = ((xf.vp_h - plate_h) * 0.5).max(margin_y.min((xf.vp_h - plate_h).max(0.0)));
+    let plate = [plate_x, plate_y, plate_w, plate_h];
+    let inner_x = plate_x + pad_x;
+
+    let footer_y = plate_y + plate_h - footer_pad_bottom - footer_h;
+    let btn_grid_h = 2.0 * btn_row_h + btn_gap_y;
+    let btn_area_y = (footer_y - 10.0 * xf.scale - btn_grid_h).max(plate_y + header_h_est + 4.0);
+    let half_btn_w = ((inner_w - btn_gap_x) * 0.5).max(12.0);
+    let col2_x = inner_x + half_btn_w + btn_gap_x;
+    let row2_y = btn_area_y + btn_row_h + btn_gap_y;
+
+    let buttons = CarcyclopediaButtonRects {
+        plate,
+        prev: [inner_x, btn_area_y, half_btn_w, btn_row_h],
+        next: [col2_x, btn_area_y, half_btn_w, btn_row_h],
+        rotate: [inner_x, row2_y, half_btn_w, btn_row_h],
+        back: [col2_x, row2_y, half_btn_w, btn_row_h],
+        footer: [inner_x, footer_y, inner_w, footer_h],
+    };
+
+    CarcyclopediaCardLayout {
+        plate,
+        inner_x,
+        inner_w,
+        name_h,
+        body_h,
+        spec_row_h,
+        line_step,
+        btn_area_y,
+        footer_y,
+        footer_h,
+        specs,
+        narrative_wrapped,
+        buttons,
+    }
+}
+
+/// Computes viewport-pixel rectangles for the Carcyclopedia right-hand
+/// parchment card and its 4 interactive buttons (`< Předchozí`, `Další >`,
+/// `Otáčení (R)`, `Zpět (Esc)`).
+#[must_use]
+pub fn compute_carcyclopedia_button_rects(
+    view: &MenuCarcyclopediaView,
+    viewport: [u32; 2],
+) -> Option<CarcyclopediaButtonRects> {
+    let xf = DesignTransform::new(viewport)?;
+    Some(compute_carcyclopedia_layout(view, &xf).buttons)
+}
+
+/// Hit-tests a physical viewport cursor coordinate against the 4 interactive
+/// Carcyclopedia parchment buttons.
+#[must_use]
+pub fn hit_test_carcyclopedia_button(
+    view: &MenuCarcyclopediaView,
+    pos: [f32; 2],
+    viewport: [u32; 2],
+) -> Option<CarcyclopediaButton> {
+    if !pos[0].is_finite() || !pos[1].is_finite() {
+        return None;
+    }
+    let rects = compute_carcyclopedia_button_rects(view, viewport)?;
+    let contains = |r: [f32; 4]| {
+        pos[0] >= r[0] && pos[0] <= r[0] + r[2] && pos[1] >= r[1] && pos[1] <= r[1] + r[3]
+    };
+    if contains(rects.prev) {
+        Some(CarcyclopediaButton::PrevCar)
+    } else if contains(rects.next) {
+        Some(CarcyclopediaButton::NextCar)
+    } else if contains(rects.rotate) {
+        Some(CarcyclopediaButton::ToggleRotate)
+    } else if contains(rects.back) {
+        Some(CarcyclopediaButton::Back)
+    } else {
+        None
+    }
+}
+
+fn emit_carcyclopedia_button(
+    batch: &mut HudSpriteBatch,
+    catalog: &RetailMenuCatalog,
+    xf: &DesignTransform,
+    rect: [f32; 4],
+    label: &str,
+    active: bool,
+) {
+    let clip = xf.viewport_clip();
+    let fill = if active {
+        COL_CELL_ACTIVE_BG
+    } else {
+        COL_CELL_BG
+    };
+    let border = if active {
+        COL_CRIMSON
+    } else {
+        COL_PARCHMENT_BORDER_OUTER
+    };
+    let text_col = if active {
+        COL_INK_CRIMSON
+    } else {
+        COL_INK_DARK
+    };
+    push_solid_clipped(batch, rect, fill, clip);
+    if active {
+        push_solid_clipped(
+            batch,
+            [rect[0], rect[1], (3.0 * xf.scale).max(2.0), rect[3]],
+            COL_CRIMSON,
+            clip,
+        );
+    }
+    stroke_rect_clipped(batch, rect, (1.15 * xf.scale).max(1.0), border, clip);
+    let pad = (6.0 * xf.scale).max(3.0);
+    let text_rect = [
+        rect[0] + pad,
+        rect[1],
+        (rect[2] - 2.0 * pad).max(4.0),
+        rect[3],
+    ];
+    let font_h = (rect[3] * 0.50).clamp(8.5, 14.5);
+    emit_gpu_text(
+        batch,
+        catalog,
+        catalog.resolved_menu_font(),
+        xf,
+        text_rect,
+        label,
+        font_h,
+        TextAlign::Center,
+        text_col,
+        false,
+        clip,
+    );
+}
+
 /// Builds a batched GPU [`HudSpriteBatch`] for the Carcyclopedia 1930s
 /// parchment plate (`tables/menu/carcyclopedia.mnu`), positioned cleanly along
 /// the right margin so the center 3D showroom turntable stays unobstructed.
@@ -1801,84 +2648,79 @@ pub fn build_carcyclopedia_gpu_batch(
         emit_divider_line(&mut batch, &xf, xf.rect(div_rel), true);
     }
 
-    // Right-hand 1930s parchment specification plate (mirrors `carcyclopedia_plate_geometry`).
-    let max_plate_w = (xf.vp_w - 16.0).max(8.0);
-    let plate_w = (xf.vp_w * 0.35).clamp(80.0_f32.min(max_plate_w), max_plate_w);
-    let margin_x = (20.0 * xf.scale).min(xf.vp_w * 0.05);
-    let margin_y = (24.0 * xf.scale).min(xf.vp_h * 0.06);
-    let plate_h = (xf.vp_h - 2.0 * margin_y).max(40.0_f32.min(xf.vp_h));
-    let plate_x = (xf.vp_w - margin_x - plate_w).max(0.0);
-    let plate_y = ((xf.vp_h - plate_h) * 0.5).max(0.0);
-    let plate = [plate_x, plate_y, plate_w, plate_h];
+    let layout = compute_carcyclopedia_layout(view, &xf);
+    let [plate_x, plate_y, plate_w, _plate_h] = layout.plate;
+    let clip = xf.viewport_clip();
 
-    let header_h = emit_menu_window(&mut batch, catalog, &xf, plate, "ENCYKLOPEDIE AUT", false);
+    let header_h = emit_menu_window(
+        &mut batch,
+        catalog,
+        &xf,
+        layout.plate,
+        "ENCYKLOPEDIE AUT",
+        false,
+    );
 
-    // Index counter ("1 / 83") right-aligned inside header.
+    // Index counter ("2 / 62") right-aligned inside header.
     if !view.index_label.trim().is_empty() {
         emit_gpu_text(
             &mut batch,
             catalog,
             catalog.resolved_menu_font(),
             &xf,
-            [plate_x + plate_w * 0.55, plate_y, plate_w * 0.40, header_h],
+            [plate_x + plate_w * 0.62, plate_y, plate_w * 0.33, header_h],
             &view.index_label,
             (13.0 * xf.scale).clamp(8.5, 17.0),
             TextAlign::Right,
             COL_IVORY_BRIGHT,
             true,
-            xf.viewport_clip(),
+            clip,
         );
     }
 
-    let pad_x = (14.0 * xf.scale).min(plate_w * 0.12).max(4.0);
-    let inner_x = plate_x + pad_x;
-    let inner_w = (plate_w - 2.0 * pad_x).max(8.0);
-    let footer_h = (32.0 * xf.scale).min(plate_h * 0.18).max(10.0);
-    let footer_y = plate_y + plate_h - footer_h;
+    let inner_x = layout.inner_x;
+    let inner_w = layout.inner_w;
+    let content_bottom = (layout.btn_area_y - 8.0 * xf.scale).max(plate_y + header_h + 4.0);
+    let mut cur_y = plate_y + header_h + 10.0 * xf.scale;
 
-    let mut cur_y = plate_y + header_h + 12.0 * xf.scale;
-    let name_h = (19.0 * xf.scale).clamp(11.0, 25.0);
-    let body_h = (13.0 * xf.scale).clamp(8.5, 17.0);
-    let footer_font_h = (10.5 * xf.scale).clamp(7.5, 13.5);
-
-    // Car name in crimson ink.
-    if cur_y + name_h < footer_y {
+    // 1. Car name in crimson `font2`.
+    if cur_y + layout.name_h <= content_bottom {
         emit_gpu_text(
             &mut batch,
             catalog,
             catalog.resolved_title_font(),
             &xf,
-            [inner_x, cur_y, inner_w, name_h + 4.0 * xf.scale],
+            [inner_x, cur_y, inner_w, layout.name_h + 4.0 * xf.scale],
             &view.car_name,
-            name_h,
+            layout.name_h,
             TextAlign::Left,
             COL_INK_CRIMSON,
             false,
-            xf.viewport_clip(),
+            clip,
         );
-        cur_y += name_h + 8.0 * xf.scale;
+        cur_y += layout.name_h + 6.0 * xf.scale;
     }
 
-    // Manufacturer & class.
-    if !view.manufacturer_class.trim().is_empty() && cur_y + body_h < footer_y {
+    // 2. Manufacturer & class.
+    if !view.manufacturer_class.trim().is_empty() && cur_y + layout.body_h <= content_bottom {
         emit_gpu_text(
             &mut batch,
             catalog,
             catalog.resolved_menu_font(),
             &xf,
-            [inner_x, cur_y, inner_w, body_h + 4.0 * xf.scale],
+            [inner_x, cur_y, inner_w, layout.body_h + 3.0 * xf.scale],
             &view.manufacturer_class,
-            body_h,
+            layout.body_h,
             TextAlign::Left,
             COL_INK_MUTED,
             false,
-            xf.viewport_clip(),
+            clip,
         );
-        cur_y += body_h + 6.0 * xf.scale;
+        cur_y += layout.body_h + 5.0 * xf.scale;
     }
 
-    // Color count & turntable auto-rotate metadata.
-    if cur_y + body_h < footer_y {
+    // 3. Color count & turntable status metadata line.
+    if cur_y + layout.body_h <= content_bottom {
         let meta = format!(
             "Barvy: {}   |   Otáčení: {}",
             view.color_count.max(1),
@@ -1889,40 +2731,101 @@ pub fn build_carcyclopedia_gpu_batch(
             catalog,
             catalog.resolved_hud_font(),
             &xf,
-            [inner_x, cur_y, inner_w, body_h + 4.0 * xf.scale],
+            [inner_x, cur_y, inner_w, layout.body_h + 3.0 * xf.scale],
             &meta,
-            body_h,
+            layout.body_h,
             TextAlign::Left,
             COL_INK_DARK,
             false,
-            xf.viewport_clip(),
+            clip,
         );
-        cur_y += body_h + 10.0 * xf.scale;
+        cur_y += layout.body_h + 8.0 * xf.scale;
     }
 
-    // Decorative `enil` divider above description block.
-    if cur_y + 4.0 < footer_y {
+    // 4. Decorative divider above structured technical specs.
+    if cur_y + 4.0 <= content_bottom {
         emit_divider_line(&mut batch, &xf, [inner_x, cur_y, inner_w, 0.0], false);
-        cur_y += 10.0 * xf.scale;
+        cur_y += 8.0 * xf.scale;
     }
 
-    // Wrapped Czech description lines clipped above footer.
-    let line_step = (body_h + 5.0 * xf.scale).max(10.0);
-    let max_lines = (((footer_y - 6.0 * xf.scale - cur_y).max(0.0)) / line_step).floor() as usize;
-    if max_lines > 0 {
-        let avg_char_w = (body_h * 0.56).max(5.5);
-        let max_chars = ((inner_w / avg_char_w).floor() as usize).max(10);
-        let joined = view
-            .description_lines
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let wrapped = wrap_text_lines(&joined, max_chars, max_lines);
-        let desc_clip = [inner_x, cur_y, inner_x + inner_w, footer_y - 4.0 * xf.scale];
-        for line in wrapped {
-            if cur_y + body_h * 0.6 > footer_y {
+    // 5. Structured key/value technical specification rows inside recessed parchment panel.
+    if !layout.specs.is_empty() && cur_y + layout.spec_row_h <= content_bottom {
+        let max_rows = (((content_bottom - cur_y - 8.0 * xf.scale).max(0.0)) / layout.spec_row_h)
+            .floor() as usize;
+        let visible_specs = layout.specs.len().min(max_rows);
+        if visible_specs > 0 {
+            let box_pad_y = 4.0 * xf.scale;
+            let box_h = visible_specs as f32 * layout.spec_row_h + 2.0 * box_pad_y;
+            let spec_box = [inner_x, cur_y, inner_w, box_h];
+            push_solid_clipped(&mut batch, spec_box, COL_CELL_BG, clip);
+            stroke_rect_clipped(
+                &mut batch,
+                spec_box,
+                (1.0 * xf.scale).max(0.9),
+                COL_PARCHMENT_BORDER_INNER,
+                clip,
+            );
+            let label_w = inner_w * 0.44;
+            let val_x = inner_x + label_w + 4.0 * xf.scale;
+            let val_w = (inner_w - label_w - 10.0 * xf.scale).max(8.0);
+            let spec_font_h = (layout.body_h * 0.94).clamp(8.0, 14.5);
+
+            for (row_idx, spec) in layout.specs.iter().take(visible_specs).enumerate() {
+                let ry = cur_y + box_pad_y + row_idx as f32 * layout.spec_row_h;
+                if row_idx % 2 == 1 {
+                    push_solid_clipped(
+                        &mut batch,
+                        [
+                            inner_x + 2.0,
+                            ry,
+                            (inner_w - 4.0).max(2.0),
+                            layout.spec_row_h,
+                        ],
+                        [0.86, 0.78, 0.64, 0.36],
+                        clip,
+                    );
+                }
+                emit_gpu_text(
+                    &mut batch,
+                    catalog,
+                    catalog.resolved_hud_font(),
+                    &xf,
+                    [
+                        inner_x + 6.0 * xf.scale,
+                        ry,
+                        (label_w - 8.0 * xf.scale).max(6.0),
+                        layout.spec_row_h,
+                    ],
+                    &spec.label,
+                    spec_font_h,
+                    TextAlign::Left,
+                    COL_INK_MUTED,
+                    false,
+                    clip,
+                );
+                emit_gpu_text(
+                    &mut batch,
+                    catalog,
+                    catalog.resolved_menu_font(),
+                    &xf,
+                    [val_x, ry, val_w, layout.spec_row_h],
+                    &spec.value,
+                    spec_font_h,
+                    TextAlign::Right,
+                    COL_INK_DARK,
+                    false,
+                    clip,
+                );
+            }
+            cur_y += box_h + 8.0 * xf.scale;
+        }
+    }
+
+    // 6. Remaining Czech narrative lines cleanly clipped above the interactive button grid.
+    if !layout.narrative_wrapped.is_empty() && cur_y + layout.body_h <= content_bottom {
+        let desc_clip = [inner_x, cur_y, inner_x + inner_w, content_bottom];
+        for line in &layout.narrative_wrapped {
+            if cur_y + layout.body_h * 0.85 > content_bottom {
                 break;
             }
             emit_gpu_text(
@@ -1930,42 +2833,86 @@ pub fn build_carcyclopedia_gpu_batch(
                 catalog,
                 catalog.resolved_menu_font(),
                 &xf,
-                [inner_x, cur_y, inner_w, line_step],
-                &line,
-                body_h,
+                [inner_x, cur_y, inner_w, layout.line_step],
+                line,
+                layout.body_h,
                 TextAlign::Left,
                 COL_INK_DARK,
                 false,
                 desc_clip,
             );
-            cur_y += line_step;
+            cur_y += layout.line_step;
         }
     }
 
-    // Footer divider & showroom control hint.
-    emit_divider_line(&mut batch, &xf, [inner_x, footer_y, inner_w, 0.0], false);
+    // 7. Interactive 2x2 parchment button grid above the footer.
+    let buttons_top_div = layout.btn_area_y - 5.0 * xf.scale;
+    if buttons_top_div > plate_y + header_h + 4.0 {
+        emit_divider_line(
+            &mut batch,
+            &xf,
+            [inner_x, buttons_top_div, inner_w, 0.0],
+            false,
+        );
+    }
+    emit_carcyclopedia_button(
+        &mut batch,
+        catalog,
+        &xf,
+        layout.buttons.prev,
+        "< Předchozí",
+        false,
+    );
+    emit_carcyclopedia_button(
+        &mut batch,
+        catalog,
+        &xf,
+        layout.buttons.next,
+        "Další >",
+        false,
+    );
+    emit_carcyclopedia_button(
+        &mut batch,
+        catalog,
+        &xf,
+        layout.buttons.rotate,
+        "Otáčení (R)",
+        view.auto_rotate,
+    );
+    emit_carcyclopedia_button(
+        &mut batch,
+        catalog,
+        &xf,
+        layout.buttons.back,
+        "Zpět (Esc)",
+        false,
+    );
+
+    // 8. Footer divider & comfortably padded showroom control hint (zero bottom clipping).
+    emit_divider_line(
+        &mut batch,
+        &xf,
+        [inner_x, layout.footer_y - 3.0 * xf.scale, inner_w, 0.0],
+        false,
+    );
     let hint = if view.footer_hint.trim().is_empty() {
-        "[<- / ->] Další vůz   [R] Otáčení   [Esc] Zpět"
+        "[<- / ->] Vůz  |  [Kolečko] Zoom  |  [R] Otáčení  |  [Esc] Zpět"
     } else {
         view.footer_hint.as_str()
     };
+    let footer_font_h = (10.0 * xf.scale).clamp(7.5, 13.0);
     emit_gpu_text(
         &mut batch,
         catalog,
         catalog.resolved_hud_font(),
         &xf,
-        [
-            inner_x,
-            footer_y + 2.0 * xf.scale,
-            inner_w,
-            (footer_h - 4.0 * xf.scale).max(8.0),
-        ],
+        [inner_x, layout.footer_y, inner_w, layout.footer_h.max(8.0)],
         hint,
         footer_font_h,
         TextAlign::Center,
         COL_INK_MUTED,
         false,
-        xf.viewport_clip(),
+        clip,
     );
 
     batch
@@ -2395,8 +3342,7 @@ pub fn build_freeride_setup_gpu_batch(
     let win_w = retail_win[2].clamp(460.0, MENU_DESIGN_WIDTH - 40.0);
     let win_h = retail_win[3].clamp(380.0, MENU_DESIGN_HEIGHT - 40.0);
     let win_x = ((MENU_DESIGN_WIDTH - win_w) * 0.5).clamp(20.0, MENU_DESIGN_WIDTH - win_w - 20.0);
-    let win_y =
-        ((MENU_DESIGN_HEIGHT - win_h) * 0.5).clamp(20.0, MENU_DESIGN_HEIGHT - win_h - 20.0);
+    let win_y = ((MENU_DESIGN_HEIGHT - win_h) * 0.5).clamp(20.0, MENU_DESIGN_HEIGHT - win_h - 20.0);
 
     let win = xf.rect([win_x, win_y, win_w, win_h]);
     let header_h = emit_menu_window(
@@ -3483,13 +4429,13 @@ fn emit_menu_window(
         clip,
     );
 
-    // Parchment body (`papir3.tga` when loaded, else warm 1930s parchment fill).
+    // Parchment body (`papir3.tga` tinted warm aged-sepia when loaded, else warm 1930s fill).
     if let Some(ref paper) = catalog.menu_paper {
         push_textured_clipped(
             batch,
             [x, body_y, w, body_h],
             [0.0, 0.0, 1.0, 1.0],
-            COL_WHITE,
+            COL_PARCHMENT_PAPER_TINT,
             Arc::clone(paper),
             HudFilterMode::Linear,
             clip,
@@ -3541,10 +4487,10 @@ fn emit_menu_window(
         }
     }
 
-    // Header title in `font2` (`font_title`).
+    // Header title in `font2` (`font_title`) with comfortable horizontal padding.
     if !title.trim().is_empty() {
-        let title_h = (header_h * 0.56).clamp(10.0, 26.0);
-        let pad_x = (12.0 * xf.scale).max(4.0);
+        let title_h = (header_h * 0.52).clamp(10.0, 24.0);
+        let pad_x = (14.0 * xf.scale).max(4.0);
         emit_gpu_text(
             batch,
             catalog,
@@ -5149,5 +6095,154 @@ mod tests {
             }
             assert!(build_freeride_setup_gpu_batch(&catalog, &view, [0, 600]).is_empty());
         }
+    }
+
+    #[test]
+    fn parchment_paper_uses_warm_sepia_tint_and_main_menu_renderer_pads_long_labels() {
+        let retail = synthetic_retail_catalog();
+        let pause = MenuPauseView::czech_default(0);
+        let batch = build_pause_menu_gpu_batch(&retail, &pause, [1280, 720]);
+        let paper_run = batch
+            .runs
+            .iter()
+            .find(|r| {
+                r.texture
+                    .as_ref()
+                    .zip(retail.menu_paper.as_ref())
+                    .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+            })
+            .expect("papir3.tga run present");
+        let first_idx = batch.indices[paper_run.index_range.start as usize] as usize;
+        let first_vert = batch.vertices[first_idx];
+        assert_eq!(first_vert.color, COL_PARCHMENT_PAPER_TINT);
+
+        // Shrink-to-fit font sizing keeps long labels comfortably within padded bounds.
+        assert!((compute_fitted_text_font_height(120.0, 20.0, 180.0) - 20.0).abs() < 1e-5);
+        let shrunk = compute_fitted_text_font_height(240.0, 20.0, 180.0);
+        assert!((shrunk - 15.0).abs() < 1e-4, "shrunk={shrunk}");
+
+        // MainMenuParchmentRenderer tints white papir3 pixels warm sepia [0.95, 0.90, 0.80, 0.96].
+        let def = make_menu_def(vec![
+            (1, *b"dniw", [40.0, 40.0, 217.0, 353.0], 1, 0),
+            (
+                crate::main_menu::MAINMENU_ITEM_NEW_GAME,
+                *b"ttub",
+                [0.0, 10.0, 217.0, 26.0],
+                2,
+                0,
+            ),
+            (
+                crate::main_menu::MAINMENU_ITEM_CARCYCLOPEDIA,
+                *b"ttub",
+                [0.0, 42.0, 217.0, 26.0],
+                3,
+                0,
+            ),
+        ]);
+        let white_paper = lhr_assets::Texture {
+            width: 4,
+            height: 4,
+            rgba: vec![255; 4 * 4 * 4],
+        };
+        let renderer = MainMenuParchmentRenderer::from_parts(
+            def,
+            vec![
+                "Hlavní menu:".to_string(),
+                "Nová hra".to_string(),
+                "Auto encyklopedie".to_string(),
+            ],
+            Some(white_paper.clone()),
+            Some(white_paper),
+            Some(synthetic_bitmap_font()),
+            Some(synthetic_bitmap_font()),
+        );
+        let tex = renderer.render(crate::main_menu::MAINMENU_ITEM_NEW_GAME, true);
+        assert_eq!((tex.width, tex.height), (800, 600));
+        // Sample interior of parchment body far below items (x=150, y=300).
+        let idx = (300 * 800 + 150) * 4;
+        let [r, g, b, a] = [
+            tex.rgba[idx],
+            tex.rgba[idx + 1],
+            tex.rgba[idx + 2],
+            tex.rgba[idx + 3],
+        ];
+        assert!(
+            r > g && g > b,
+            "parchment must be warm sepia, got [{r},{g},{b},{a}]"
+        );
+        assert!((r as i32 - 242).abs() <= 2, "expected ~242 R, got {r}");
+        assert!((g as i32 - 230).abs() <= 2, "expected ~230 G, got {g}");
+        assert!((b as i32 - 204).abs() <= 2, "expected ~204 B, got {b}");
+        assert!(a >= 240, "expected ~245 A, got {a}");
+    }
+
+    #[test]
+    fn carcyclopedia_specs_parser_and_compact_button_layout() {
+        let lines = vec![
+            "Hmotnost: 980 kg~Výkon: 45 k~Max. rychlost: 112 km/h".to_string(),
+            "Motor: řadový 4-válec".to_string(),
+            "Zdvihový objem: 3285 ccm".to_string(),
+            "Převodovka: 3-stupňová".to_string(),
+            "Kultovní vůz konce dvacátých let v ulicích Lost Heaven.".to_string(),
+        ];
+        let parsed = parse_carcyclopedia_specs(&lines);
+        assert_eq!(parsed.specs.len(), 6);
+        assert_eq!(parsed.specs[0].label, "Hmotnost");
+        assert_eq!(parsed.specs[0].value, "980 kg");
+        assert_eq!(parsed.specs[2].label, "Max. rychlost");
+        assert_eq!(parsed.specs[4].label, "Zdvihový objem");
+        assert_eq!(parsed.specs[5].label, "Převodovka");
+        assert_eq!(parsed.narrative_lines.len(), 1);
+
+        let view = MenuCarcyclopediaView {
+            car_name: "Bolt Ace Tudor".to_string(),
+            manufacturer_class: "Bolt  |  Lidový vůz".to_string(),
+            index_label: "2 / 62".to_string(),
+            color_count: 5,
+            description_lines: lines,
+            auto_rotate: true,
+            footer_hint: "Šipky: Vůz  |  Kolečko: Zoom  |  Esc: Zpět".to_string(),
+        };
+
+        let vp = [1280, 720];
+        let rects = compute_carcyclopedia_button_rects(&view, vp).expect("valid layout");
+        let [px, py, pw, ph] = rects.plate;
+        // Compact structured card avoids stretching across the entire height needlessly.
+        assert!(ph < vp[1] as f32 * 0.92, "plate_h={ph}");
+        // All 4 buttons lie strictly inside plate and above the footer, non-overlapping.
+        for btn in [rects.prev, rects.next, rects.rotate, rects.back] {
+            assert!(btn[0] >= px && btn[0] + btn[2] <= px + pw);
+            assert!(btn[1] >= py && btn[1] + btn[3] < rects.footer[1]);
+        }
+        assert!(rects.prev[0] + rects.prev[2] < rects.next[0]);
+        assert!(rects.prev[1] + rects.prev[3] < rects.rotate[1]);
+        // Footer is comfortably padded above bottom border (zero clipping).
+        assert!(
+            rects.footer[1] + rects.footer[3] <= py + ph - 4.0,
+            "footer must sit comfortably above bottom border"
+        );
+
+        let center = |r: [f32; 4]| [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5];
+        assert_eq!(
+            hit_test_carcyclopedia_button(&view, center(rects.prev), vp),
+            Some(CarcyclopediaButton::PrevCar)
+        );
+        assert_eq!(
+            hit_test_carcyclopedia_button(&view, center(rects.next), vp),
+            Some(CarcyclopediaButton::NextCar)
+        );
+        assert_eq!(
+            hit_test_carcyclopedia_button(&view, center(rects.rotate), vp),
+            Some(CarcyclopediaButton::ToggleRotate)
+        );
+        assert_eq!(
+            hit_test_carcyclopedia_button(&view, center(rects.back), vp),
+            Some(CarcyclopediaButton::Back)
+        );
+        assert_eq!(hit_test_carcyclopedia_button(&view, [5.0, 5.0], vp), None);
+
+        let catalog = synthetic_retail_catalog();
+        let batch = build_carcyclopedia_gpu_batch(&catalog, &view, vp);
+        assert_valid_gpu_batch(&batch, vp);
     }
 }

@@ -363,6 +363,9 @@ pub struct LiveHudTelemetry {
     pub speedometer_mph: bool,
     /// Active gearbox selection (`-1` = R, `0` = N, `1..=5` = forward gears).
     pub car_gear: i32,
+    /// `true` when manual transmission mode is active (left half of `2intauto*.tga`),
+    /// `false` for automatic transmission (right half).
+    pub manual_transmission: bool,
     /// Normalized engine RPM (`0.0..=1.0`).
     pub car_rpm_norm: f32,
     /// Player world position `[x, y, z]`.
@@ -550,6 +553,7 @@ impl PartialEq for LiveHudTelemetry {
             speed_kmh,
             speedometer_mph,
             car_gear,
+            manual_transmission,
             car_rpm_norm,
             player_pos,
             player_yaw_rad,
@@ -628,6 +632,7 @@ impl PartialEq for LiveHudTelemetry {
             && *speed_kmh == other.speed_kmh
             && *speedometer_mph == other.speedometer_mph
             && *car_gear == other.car_gear
+            && *manual_transmission == other.manual_transmission
             && *car_rpm_norm == other.car_rpm_norm
             && *player_pos == other.player_pos
             && *player_yaw_rad == other.player_yaw_rad
@@ -714,6 +719,7 @@ impl Default for LiveHudTelemetry {
             speed_kmh: 0.0,
             speedometer_mph: true,
             car_gear: 0,
+            manual_transmission: false,
             car_rpm_norm: 0.0,
             player_pos: [0.0; 3],
             player_yaw_rad: 0.0,
@@ -1170,6 +1176,8 @@ fn fill_vehicle_telemetry(
         true
     };
     telemetry.car_gear = gear.clamp(-1, 5);
+    telemetry.manual_transmission =
+        indicators.is_some_and(crate::indicators::IndicatorsState::gearing_mode);
     telemetry.car_rpm_norm = sanitize_unit(rpm_norm);
     telemetry.headlights_on = session.headlights_active();
     telemetry.car_health = combat.car_health;
@@ -1961,6 +1969,7 @@ pub fn hud_overlay_fingerprint(
     h.write_quantized_f32(sanitize_non_negative(telemetry.speed_kmh), 10.0);
     h.write_bool(telemetry.speedometer_mph);
     h.write_i32(telemetry.car_gear);
+    h.write_bool(telemetry.manual_transmission);
     h.write_quantized_f32(sanitize_unit(telemetry.car_rpm_norm), 200.0);
 
     for c in telemetry.player_pos {

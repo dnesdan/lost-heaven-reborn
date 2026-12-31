@@ -180,8 +180,20 @@ pub fn merge_gamepad_into_input_for_mode(
         return;
     }
 
-    let sanitize_axis = |v: f32| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
-    let sanitize_trigger = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+    let sanitize_axis = |v: f32| {
+        if v.is_finite() {
+            v.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    let sanitize_trigger = |v: f32| {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
 
     let lx = sanitize_axis(curr.axes.left_x);
     let ly = sanitize_axis(curr.axes.left_y);
@@ -224,9 +236,11 @@ pub fn merge_gamepad_into_input_for_mode(
     } else {
         if rt >= TRIGGER_DIGITAL_THRESHOLD {
             input.fire_weapon = true;
+            input.fire_held = true;
         }
         if lt >= TRIGGER_DIGITAL_THRESHOLD {
             input.melee_block_held = true;
+            input.aim_held = true;
         }
     }
 
@@ -505,10 +519,9 @@ impl HostGamepad {
         if left == 0.0 && right == 0.0 {
             return;
         }
-        let (eff_left, eff_right) = self
-            .ijoy
-            .as_ref()
-            .map_or((left, right), |ijoy| ijoy.play_rumble(left, right, duration_ms));
+        let (eff_left, eff_right) = self.ijoy.as_ref().map_or((left, right), |ijoy| {
+            ijoy.play_rumble(left, right, duration_ms)
+        });
         self.rumble_left = self.rumble_left.max(eff_left);
         self.rumble_right = self.rumble_right.max(eff_right);
         self.rumble_remaining_ms = self.rumble_remaining_ms.max(duration_ms);
@@ -732,8 +745,14 @@ mod tests {
     #[test]
     fn normalize_stick_applies_deadzone_and_preserves_sign_at_extremes() {
         assert_eq!(normalize_stick(0, LEFT_THUMB_DEADZONE), 0.0);
-        assert_eq!(normalize_stick(LEFT_THUMB_DEADZONE, LEFT_THUMB_DEADZONE), 0.0);
-        assert_eq!(normalize_stick(-LEFT_THUMB_DEADZONE, LEFT_THUMB_DEADZONE), 0.0);
+        assert_eq!(
+            normalize_stick(LEFT_THUMB_DEADZONE, LEFT_THUMB_DEADZONE),
+            0.0
+        );
+        assert_eq!(
+            normalize_stick(-LEFT_THUMB_DEADZONE, LEFT_THUMB_DEADZONE),
+            0.0
+        );
         assert!((normalize_stick(i16::MAX, LEFT_THUMB_DEADZONE) - 1.0).abs() < 1e-6);
         assert!((normalize_stick(i16::MIN, LEFT_THUMB_DEADZONE) + 1.0).abs() < 1e-6);
 

@@ -8,9 +8,10 @@ use crate::{
     handle_load_game_browser_key, handle_options_menu_key, handle_profile_select_key_input,
     handle_scene_selector_key, hit_menu_design_rect, lab_camera, live_gameplay_host, menu,
     menu_camera_target_for_selection, menu_navigation, refresh_owned_material_draws, upload_bound,
-    App, AppMode, CreditsKeyOutcome, CreditsScreenState, LoadGameBrowserKeyOutcome,
-    LoadGameBrowserState, MenuMusicPlayer, OptionsMenuKeyOutcome, ProfileSelectKeyOutcome,
-    ProfileSelectState, SceneSelectorKeyOutcome, APP_NEXT_FRAME_AT, INITIAL_CAR_VIEWPORT,
+    App, AppMode, AuthoredMenuCameraPose, CreditsKeyOutcome, CreditsScreenState,
+    LoadGameBrowserKeyOutcome, LoadGameBrowserState, MenuCameraSpring, MenuCameraTargets,
+    MenuMusicPlayer, OptionsMenuKeyOutcome, ProfileSelectKeyOutcome, ProfileSelectState,
+    SceneSelectorKeyOutcome, APP_NEXT_FRAME_AT, INITIAL_CAR_VIEWPORT, RACING_SINGLE_RACE_ID,
 };
 use glam::{Quat, Vec3};
 use lhr_render::Renderer;
@@ -610,6 +611,8 @@ pub(crate) struct MainShellApp {
     menu_camera_focus_dist: f32,
     menu_camera_current_eye: [f32; 3],
     menu_camera_current_dir: [f32; 3],
+    menu_camera_targets: MenuCameraTargets,
+    menu_camera_spring: MenuCameraSpring,
     menu_camera_started_at: std::time::Instant,
     menu_camera_last_tick: Option<std::time::Instant>,
     fmv: live_gameplay_host::InWindowFmvStateMachine<live_gameplay_host::InWindowFmvPlayer>,
@@ -674,6 +677,15 @@ impl MainShellApp {
         } else {
             [0.0, 0.0, 1.0]
         };
+        let menu_camera_targets = if app.mode == AppMode::Menu && !app.options.synthetic {
+            cached_installation
+                .as_deref()
+                .map(MenuCameraTargets::load_from_installation)
+                .unwrap_or_default()
+        } else {
+            MenuCameraTargets::default()
+        };
+        let menu_camera_spring = MenuCameraSpring::new(menu_camera_base_eye, menu_camera_base_dir);
         let retail_menus = match cached_installation.as_deref() {
             Some(installation) => {
                 lhr_engine::menu_gpu_widgets::RetailMenuCatalog::load_with_assets(
@@ -722,6 +734,8 @@ impl MainShellApp {
             menu_camera_focus_dist,
             menu_camera_current_eye: menu_camera_base_eye,
             menu_camera_current_dir: menu_camera_base_dir,
+            menu_camera_targets,
+            menu_camera_spring,
             menu_camera_started_at: std::time::Instant::now(),
             menu_camera_last_tick: None,
             fmv: live_gameplay_host::InWindowFmvStateMachine::new(),
@@ -783,6 +797,52 @@ impl MainShellApp {
         }
     }
 
+    fn menu_camera_target_item_id(&self) -> u32 {
+        use lhr_engine::main_menu;
+        if self.load_game_browser.is_some() {
+            return main_menu::MAINMENU_ITEM_LOAD_GAME;
+        }
+        if self.freeride_setup_modal.open {
+            return main_menu::MAINMENU_ITEM_FREE_RIDE;
+        }
+        if self.scene_selector_open {
+            return RACING_SINGLE_RACE_ID;
+        }
+        if self.options_state.open {
+            return main_menu::MAINMENU_ITEM_OPTIONS;
+        }
+        if self.credits_screen.is_some() {
+            return main_menu::MAINMENU_ITEM_CREDITS;
+        }
+        if self.profile_select.is_some() {
+            return main_menu::MAINMENU_ITEM_CHANGE_PROFILE;
+        }
+        self.app
+            .ui
+            .as_ref()
+            .map(menu::MenuUi::focus_id)
+            .unwrap_or(main_menu::MAINMENU_ITEM_NEW_GAME)
+    }
+
+    fn resolve_authored_menu_camera_pose(&self) -> Option<AuthoredMenuCameraPose> {
+        if self.menu_camera_targets.is_empty() {
+            return None;
+        }
+        let item_id = self.menu_camera_target_item_id();
+        self.menu_camera_targets
+            .pose_for_item_id(item_id)
+            .or_else(|| {
+                if self.scene_selector_open {
+                    self.menu_camera_targets.pose_for_name("free_ride_pos")
+                } else {
+                    None
+                }
+            })
+            .or_else(|| self.menu_camera_targets.pose_for_name("new_game_pos"))
+            .or_else(|| self.menu_camera_targets.pose_for_name("camera_start"))
+            .or_else(|| self.menu_camera_targets.pose_for_name("intro_pos"))
+    }
+
     fn update_animated_menu_camera(&mut self) {
         if !self.interactive_menu_active()
             || self.app.options.headless
@@ -797,6 +857,31 @@ impl MainShellApp {
             .unwrap_or(1.0 / 60.0)
             .clamp(0.0, 0.1);
         self.menu_camera_last_tick = Some(now);
+
+        if let Some(authored) = self.resolve_authored_menu_camera_pose() {
+            self.menu_camera_spring
+                .set_target(authored.eye, authored.dir);
+            let (next_eye, next_dir) = self.menu_camera_spring.tick(dt);
+            self.menu_camera_current_eye = next_eye;
+            self.menu_camera_current_dir = next_dir;
+            let eye_vec = Vec3::from_array(next_eye);
+            let dir_vec = Vec3::from_array(next_dir);
+            if eye_vec.is_finite() && dir_vec.is_finite() && dir_vec.length_squared() > 1e-8 {
+                let unit_dir = dir_vec.normalize();
+                self.app.camera.eye = eye_vec;
+                self.app.camera.target = eye_vec + unit_dir * self.menu_camera_focus_dist;
+                let up_target = Vec3::from_array(authored.up);
+                if up_target.is_finite() && up_target.length_squared() > 1e-8 {
+                    let up_alpha = (1.0 - (-dt * 4.5).exp()).clamp(0.0, 1.0);
+                    let blended_up = self.app.camera.up.lerp(up_target.normalize(), up_alpha);
+                    if let Some(unit_up) = blended_up.try_normalize() {
+                        self.app.camera.up = unit_up;
+                    }
+                }
+            }
+            return;
+        }
+
         let elapsed_sec = now
             .saturating_duration_since(self.menu_camera_started_at)
             .as_secs_f32();
@@ -807,32 +892,14 @@ impl MainShellApp {
             selected_index,
             elapsed_sec,
         );
-        let alpha = (1.0 - (-dt * 4.5).exp()).clamp(0.0, 1.0);
-        for axis in 0..3 {
-            let next_eye = self.menu_camera_current_eye[axis]
-                + (target_eye[axis] - self.menu_camera_current_eye[axis]) * alpha;
-            self.menu_camera_current_eye[axis] = if next_eye.is_finite() {
-                next_eye
-            } else {
-                target_eye[axis]
-            };
-            let next_dir = self.menu_camera_current_dir[axis]
-                + (target_dir[axis] - self.menu_camera_current_dir[axis]) * alpha;
-            self.menu_camera_current_dir[axis] = if next_dir.is_finite() {
-                next_dir
-            } else {
-                target_dir[axis]
-            };
-        }
-        let dir_vec = Vec3::from_array(self.menu_camera_current_dir);
-        let unit_dir = if dir_vec.is_finite() && dir_vec.length_squared() > 1e-8 {
-            dir_vec.normalize()
-        } else {
-            Vec3::from_array(target_dir)
-        };
-        self.menu_camera_current_dir = unit_dir.to_array();
-        let eye_vec = Vec3::from_array(self.menu_camera_current_eye);
-        if eye_vec.is_finite() && unit_dir.is_finite() {
+        self.menu_camera_spring.set_target(target_eye, target_dir);
+        let (next_eye, next_dir) = self.menu_camera_spring.tick(dt);
+        self.menu_camera_current_eye = next_eye;
+        self.menu_camera_current_dir = next_dir;
+        let eye_vec = Vec3::from_array(next_eye);
+        let dir_vec = Vec3::from_array(next_dir);
+        if eye_vec.is_finite() && dir_vec.is_finite() && dir_vec.length_squared() > 1e-8 {
+            let unit_dir = dir_vec.normalize();
             self.app.camera.eye = eye_vec;
             self.app.camera.target = eye_vec + unit_dir * self.menu_camera_focus_dist;
         }
@@ -1017,8 +1084,9 @@ impl MainShellApp {
         {
             return self.app.refresh_menu();
         }
-        if let (Some(ui), Some(renderer)) = (&self.app.ui, &self.app.renderer) {
-            let mut pixels = ui.pixels();
+        if let (Some(mut pixels), Some(renderer)) =
+            (self.app.render_menu_texture(), &self.app.renderer)
+        {
             let telemetry = lhr_engine::session_hud_overlay::LiveHudTelemetry {
                 credits_screen: self
                     .credits_screen
@@ -2941,9 +3009,10 @@ impl MainShellApp {
                 };
                 if let Some(code) = synth_key {
                     let save_dir = lhr_engine::save_profile::default_save_dir();
-                    let outcome = self.profile_select.as_mut().map(|ps| {
-                        handle_profile_select_key_input(ps, &save_dir, code, None)
-                    });
+                    let outcome = self
+                        .profile_select
+                        .as_mut()
+                        .map(|ps| handle_profile_select_key_input(ps, &save_dir, code, None));
                     if let Some(outcome) = outcome {
                         self.apply_profile_select_outcome(event_loop, outcome);
                     }
@@ -2960,9 +3029,8 @@ impl MainShellApp {
                     };
                     let save_dir = lhr_engine::save_profile::default_save_dir();
                     let outcome = self.profile_select.as_mut().and_then(|ps| {
-                        (!ps.is_editing_name() && ps.confirm_delete.is_none()).then(|| {
-                            handle_profile_select_key_input(ps, &save_dir, code, None)
-                        })
+                        (!ps.is_editing_name() && ps.confirm_delete.is_none())
+                            .then(|| handle_profile_select_key_input(ps, &save_dir, code, None))
                     });
                     if let Some(outcome) = outcome {
                         self.apply_profile_select_outcome(event_loop, outcome);
@@ -3097,26 +3165,25 @@ impl MainShellApp {
                 }
                 let synth_key = match button {
                     MouseButton::Right => Some(KeyCode::Escape),
-                    MouseButton::Left => match (
-                        self.menu_pointer_physical,
-                        self.load_game_browser.as_mut(),
-                    ) {
-                        (Some(pos), Some(browser)) => {
-                            live_gameplay_host::shared_bridge::hit_test_load_game_row(
-                                &self.retail_menus,
-                                browser.slots.len(),
-                                true,
-                                browser.selected_index,
-                                pos,
-                                viewport,
-                            )
-                            .map(|row| {
-                                browser.selected_index = row;
-                                KeyCode::Enter
-                            })
+                    MouseButton::Left => {
+                        match (self.menu_pointer_physical, self.load_game_browser.as_mut()) {
+                            (Some(pos), Some(browser)) => {
+                                live_gameplay_host::shared_bridge::hit_test_load_game_row(
+                                    &self.retail_menus,
+                                    browser.slots.len(),
+                                    true,
+                                    browser.selected_index,
+                                    pos,
+                                    viewport,
+                                )
+                                .map(|row| {
+                                    browser.selected_index = row;
+                                    KeyCode::Enter
+                                })
+                            }
+                            _ => None,
                         }
-                        _ => None,
-                    },
+                    }
                     _ => None,
                 };
                 if let Some(code) = synth_key {
@@ -3210,7 +3277,13 @@ impl MainShellApp {
                 } else {
                     MenuGameplayLaunch::CustomMission(snapshot.mission_name.clone())
                 };
-                self.start_live_gameplay_with_state(event_loop, launch, Some(*snapshot), None, None);
+                self.start_live_gameplay_with_state(
+                    event_loop,
+                    launch,
+                    Some(*snapshot),
+                    None,
+                    None,
+                );
             }
             LoadGameBrowserKeyOutcome::CloseToMainMenu => {
                 self.dispatch_menu_transition(event_loop, MenuShellTransition::ReturnToMainMenu);

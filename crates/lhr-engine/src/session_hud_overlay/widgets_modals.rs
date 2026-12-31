@@ -856,11 +856,12 @@ pub(super) fn carcyclopedia_plate_geometry(width: u32, height: u32) -> Carcyclop
     let margin_y = (28.0 * scale).min(hf * 0.08).max(0.0);
     let max_w = (wf - 2.0 * margin_x).max(1.0);
     let w = (wf * 0.36).clamp(48.0_f32.min(max_w), max_w);
-    let h = (hf - 2.0 * margin_y).clamp(40.0_f32.min(hf), hf);
+    let max_h = (hf - 2.0 * margin_y).max(1.0);
+    let h = (hf * 0.78).clamp(40.0_f32.min(max_h), max_h);
     let x = (wf - margin_x - w).max(0.0);
     let y = ((hf - h) * 0.5).max(0.0);
     let header_h = (46.0 * scale).min(h * 0.25).max(1.0);
-    let footer_h = (36.0 * scale).min(h * 0.20).max(1.0);
+    let footer_h = (34.0 * scale).min(h * 0.20).max(1.0);
     let pad_x = (16.0 * scale).min(w * 0.12).max(1.0);
     CarcyclopediaPlateGeometry {
         x,
@@ -872,6 +873,95 @@ pub(super) fn carcyclopedia_plate_geometry(width: u32, height: u32) -> Carcyclop
         pad_x,
         scale,
     }
+}
+
+fn split_inline_carcyclopedia_segments(text: &str) -> Vec<String> {
+    const INLINE_SPEC_MARKERS: &[&str] = &[
+        "Hmotnost:",
+        "Váha:",
+        "Výkon:",
+        "Výkon motoru:",
+        "Max. rychlost:",
+        "Max.rychlost:",
+        "Maximální rychlost:",
+        "Rychlost:",
+        "Motor:",
+        "Typ motoru:",
+        "Zdvihový objem:",
+        "Objem motoru:",
+        "Objem:",
+        "Obsah:",
+        "Převodovka:",
+        "Počet rychlostí:",
+        "Počet válců:",
+        "Pohon:",
+        "Náhon:",
+        "Weight:",
+        "Power:",
+        "Max. speed:",
+        "Top speed:",
+        "Engine:",
+        "Gearbox:",
+        "Transmission:",
+    ];
+    let mut out = Vec::new();
+    for raw_seg in text.split(['\n', '~']) {
+        let s = raw_seg.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let mut cuts = Vec::new();
+        for marker in INLINE_SPEC_MARKERS {
+            let mut search_from = 0usize;
+            while let Some(rel) = s[search_from..].find(marker) {
+                let idx = search_from + rel;
+                if idx > 0 {
+                    cuts.push(idx);
+                }
+                search_from = idx + marker.len();
+            }
+        }
+        if cuts.is_empty() {
+            out.push(s.to_string());
+        } else {
+            cuts.sort_unstable();
+            cuts.dedup();
+            let mut prev = 0usize;
+            for cut in cuts {
+                let part = s[prev..cut].trim();
+                if !part.is_empty() {
+                    out.push(part.to_string());
+                }
+                prev = cut;
+            }
+            let tail = s[prev..].trim();
+            if !tail.is_empty() {
+                out.push(tail.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn split_carcyclopedia_specs_and_narrative(
+    lines: &[String],
+) -> (Vec<(String, String)>, Vec<String>) {
+    let mut specs = Vec::new();
+    let mut narrative = Vec::new();
+    for raw in lines {
+        for seg in split_inline_carcyclopedia_segments(raw) {
+            if let Some((label, val)) = seg.split_once(':') {
+                let l = clean_hud_localized_text(label.trim());
+                let v = clean_hud_localized_text(val.trim());
+                if !l.is_empty() && !v.is_empty() && l.chars().count() <= 24 && specs.len() < 8 {
+                    specs.push((l, v));
+                    continue;
+                }
+            }
+            narrative.push(seg);
+        }
+    }
+    (specs, narrative)
 }
 
 /// Render the 1930s parchment Carcyclopedia Info Plate (`autosalon` / `GM_Carcyclopedia`).
@@ -1115,22 +1205,83 @@ pub(super) fn draw_carcyclopedia_info_plate(
     );
     cursor_y += (10.0 * sc).max(5.0);
 
-    // 6. Cleanly wrapped Czech description lines.
+    // Reserve space above footer for 2x2 interactive button grid matching `GM_Carcyclopedia`.
+    let btn_gap = (6.0 * sc).max(3.0);
+    let btn_h = (28.0 * sc).clamp(16.0, 34.0);
+    let btn_area_h = btn_h * 2.0 + btn_gap + (10.0 * sc).max(4.0);
+    let btn_area_y = (footer_y - btn_area_h).max(cursor_y);
+
+    // 6. Structured technical specs table (`Label: Value` rows) + wrapped Czech narrative.
+    let (specs, narrative_lines) = split_carcyclopedia_specs_and_narrative(&card.description_lines);
+    let spec_row_h =
+        ((if m_font.is_some() { body_px } else { 8.0 }) + (6.0 * sc).max(3.0)).max(12.0);
+    if !specs.is_empty() && cursor_y + spec_row_h < btn_area_y {
+        let max_spec_rows = (((btn_area_y - cursor_y - (10.0 * sc).max(4.0)).max(0.0)) / spec_row_h)
+            .floor() as usize;
+        let vis_specs = specs.len().min(max_spec_rows);
+        if vis_specs > 0 {
+            let box_pad_y = (4.0 * sc).max(2.0);
+            let box_h = vis_specs as f32 * spec_row_h + 2.0 * box_pad_y;
+            canvas.fill_rect(content_x, cursor_y, inner_w, box_h, [202, 184, 148, 175]);
+            canvas.stroke_rect(
+                content_x,
+                cursor_y,
+                inner_w,
+                box_h,
+                (1.0 * sc).max(0.8),
+                COL_PARCHMENT_BORDER_INNER,
+            );
+            let spec_px = (body_px * 0.94).clamp(9.0, 16.0);
+            let glyph_h = if m_font.is_some() { spec_px } else { 7.0 };
+            for (idx, (lbl, val)) in specs.iter().take(vis_specs).enumerate() {
+                let ry = cursor_y + box_pad_y + idx as f32 * spec_row_h;
+                if idx % 2 == 1 {
+                    canvas.fill_rect(
+                        content_x + 1.0,
+                        ry,
+                        (inner_w - 2.0).max(1.0),
+                        spec_row_h,
+                        [188, 168, 132, 120],
+                    );
+                }
+                let ty = ry + (spec_row_h - glyph_h) * 0.5;
+                let lbl_fit = truncate_hud_text(lbl, (max_body_chars / 2).max(8));
+                canvas.draw_hud_text(
+                    content_x + (6.0 * sc).max(3.0),
+                    ty,
+                    &lbl_fit,
+                    m_font,
+                    spec_px,
+                    1,
+                    COL_PARCHMENT_MUTED_INK,
+                    false,
+                );
+                let val_fit = truncate_hud_text(val, (max_body_chars / 2).max(8));
+                let vw = measure_hud_text(&val_fit, m_font, spec_px, 1);
+                canvas.draw_hud_text(
+                    (content_x + inner_w - vw - (6.0 * sc).max(3.0)).max(content_x),
+                    ty,
+                    &val_fit,
+                    m_font,
+                    spec_px,
+                    1,
+                    COL_PARCHMENT_INK,
+                    false,
+                );
+            }
+            cursor_y += box_h + (8.0 * sc).max(4.0);
+        }
+    }
+
     let line_step =
         ((if m_font.is_some() { body_px } else { 7.0 }) + (6.0 * sc).max(3.0)).max(10.0);
-    let available_h = (footer_y - (8.0 * sc).max(4.0) - cursor_y).max(0.0);
+    let available_h = (btn_area_y - (8.0 * sc).max(4.0) - cursor_y).max(0.0);
     let max_lines = (available_h / line_step).floor().max(0.0) as usize;
-    if max_lines > 0 {
-        let combined_desc = card
-            .description_lines
-            .iter()
-            .map(|l| l.trim())
-            .filter(|l| !l.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
+    if max_lines > 0 && !narrative_lines.is_empty() {
+        let combined_desc = narrative_lines.join("\n");
         let wrapped = wrap_hud_lines(&combined_desc, max_body_chars, max_lines);
         for line in wrapped {
-            if cursor_y + line_step * 0.6 > footer_y {
+            if cursor_y + line_step * 0.6 > btn_area_y {
                 break;
             }
             canvas.draw_hud_text(
@@ -1144,6 +1295,71 @@ pub(super) fn draw_carcyclopedia_info_plate(
                 false,
             );
             cursor_y += line_step;
+        }
+    }
+
+    // 6b. 2x2 interactive showroom button grid (`< Předchozí`, `Další >`, `Otáčení`, `Zpět`).
+    if btn_area_y + btn_h * 2.0 + btn_gap <= footer_y + 1.0 {
+        let half_w = ((inner_w - btn_gap) * 0.5).max(12.0);
+        let btn_px = (body_px * 0.90).clamp(9.0, 15.0);
+        let btn_glyph_h = if m_font.is_some() { btn_px } else { 7.0 };
+        let rot_label = if card.auto_rotate {
+            "Otáčení: ZAP"
+        } else {
+            "Otáčení: VYP"
+        };
+        let buttons = [
+            (content_x, btn_area_y, "< Předchozí", false),
+            (content_x + half_w + btn_gap, btn_area_y, "Další >", false),
+            (
+                content_x,
+                btn_area_y + btn_h + btn_gap,
+                rot_label,
+                card.auto_rotate,
+            ),
+            (
+                content_x + half_w + btn_gap,
+                btn_area_y + btn_h + btn_gap,
+                "Zpět [Esc]",
+                false,
+            ),
+        ];
+        for (bx, by, label, active) in buttons {
+            let bg = if active {
+                [144, 26, 20, 210]
+            } else {
+                [214, 196, 160, 215]
+            };
+            let fg = if active {
+                COL_IVORY_BRIGHT
+            } else {
+                COL_PARCHMENT_INK
+            };
+            canvas.fill_rect(bx, by, half_w, btn_h, bg);
+            canvas.stroke_rect(
+                bx,
+                by,
+                half_w,
+                btn_h,
+                (1.1 * sc).max(0.8),
+                if active {
+                    COL_BRASS_HIGHLIGHT
+                } else {
+                    COL_PARCHMENT_BORDER_OUTER
+                },
+            );
+            let clean_lbl = clean_hud_localized_text(label);
+            let lw = measure_hud_text(&clean_lbl, m_font, btn_px, 1);
+            canvas.draw_hud_text(
+                bx + (half_w - lw) * 0.5,
+                by + (btn_h - btn_glyph_h) * 0.5,
+                &clean_lbl,
+                m_font,
+                btn_px,
+                1,
+                fg,
+                active,
+            );
         }
     }
 

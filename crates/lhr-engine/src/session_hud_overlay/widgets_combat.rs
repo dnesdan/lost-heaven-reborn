@@ -14,6 +14,111 @@ use super::software_widgets::{
 };
 use super::telemetry::{LiveHudTelemetry, PoliceAlertKind};
 use crate::mafia_hud_assets::{blit_texture_region, MafiaHudAssets};
+/// Uniform 800x600 scale factor matching original PC Mafia 1 (`G_IndicatorsClass`),
+/// preserving exact sprite aspect ratios across 4:3, 16:9, and ultrawide viewports.
+#[inline]
+pub(super) fn mafia_scale_800(width: f32, height: f32) -> f32 {
+    (width / 800.0).min(height / 600.0).max(0.0)
+}
+
+/// Authentic `0textura.tga` symbol pixel dimensions at 800x600 (`G_IndicatorsClass::DrawAll`,
+/// `g_indicators.cpp:2140-2340`): Ticket `79x70`, Handcuffs `117x59`, Colt 1911 `64x71`.
+#[inline]
+pub(super) fn police_symbol_base_size(alert: PoliceAlertKind, police_tier: u8) -> (f32, f32) {
+    if police_tier >= 3 {
+        (64.0, 71.0)
+    } else if police_tier == 2 || alert == PoliceAlertKind::Wanted {
+        (117.0, 59.0)
+    } else {
+        (79.0, 70.0)
+    }
+}
+
+/// Bottom Y coordinate of the retail `0textura.tga` police alert symbol (and optional
+/// `INDF_PROGRESS` bar beneath it), or `None` when no police alert is active.
+pub(super) fn police_alert_retail_bottom(
+    width: u32,
+    height: u32,
+    telemetry: &LiveHudTelemetry,
+) -> Option<f32> {
+    if telemetry.police_alert == PoliceAlertKind::None || width == 0 || height == 0 {
+        return None;
+    }
+    let w = width as f32;
+    let h = height as f32;
+    let scale_800 = mafia_scale_800(w, h);
+    let (_, base_h) = police_symbol_base_size(telemetry.police_alert, telemetry.police_tier);
+    let sym_bottom = h * 0.02 + (base_h * scale_800).max(1.0);
+    if sanitize_unit(telemetry.police_progress) > 0.01 {
+        Some(sym_bottom.max(92.0 * scale_800 + (16.0 * scale_800).max(1.0)))
+    } else {
+        Some(sym_bottom)
+    }
+}
+
+fn numbers_digit_src_rect(numbers_tex: &lhr_assets::Texture, digit: u32) -> [u32; 4] {
+    let d = digit % 10;
+    if numbers_tex.width >= 110 && numbers_tex.height >= 16 {
+        [d * 11, 0, 11, 16]
+    } else {
+        let cell_w = (numbers_tex.width / 10).max(1);
+        [
+            (d * cell_w).min(numbers_tex.width.saturating_sub(1)),
+            0,
+            cell_w,
+            numbers_tex.height.max(1),
+        ]
+    }
+}
+
+fn numbers_slash_src_rect(numbers_tex: &lhr_assets::Texture) -> [u32; 4] {
+    if numbers_tex.width >= 121 && numbers_tex.height >= 16 {
+        [110, 0, 11, 16]
+    } else if numbers_tex.width >= 11 {
+        let cell_w = (numbers_tex.width / 11).max(1);
+        [
+            (10 * cell_w).min(numbers_tex.width.saturating_sub(1)),
+            0,
+            cell_w,
+            numbers_tex.height.max(1),
+        ]
+    } else {
+        [0, 0, numbers_tex.width.max(1), numbers_tex.height.max(1)]
+    }
+}
+
+fn police_progress_frame_src_rect(police_tex: &lhr_assets::Texture) -> [u32; 4] {
+    let w = police_tex.width as f32;
+    let h = police_tex.height as f32;
+    let sy = (h * (239.0 / 256.0)).round() as u32;
+    let ey = (h * (255.0 / 256.0)).round() as u32;
+    let sw = (w * (254.0 / 256.0)).round().max(1.0) as u32;
+    [
+        0,
+        sy.min(police_tex.height.saturating_sub(1)),
+        sw.min(police_tex.width),
+        ey.saturating_sub(sy)
+            .max(1)
+            .min(police_tex.height.saturating_sub(sy)),
+    ]
+}
+
+fn police_progress_fill_src_rect(police_tex: &lhr_assets::Texture, fill_frac: f32) -> [u32; 4] {
+    let w = police_tex.width as f32;
+    let h = police_tex.height as f32;
+    let sy = (h * (222.0 / 256.0)).round() as u32;
+    let ey = (h * (238.0 / 256.0)).round() as u32;
+    let sw = (w * ((fill_frac * 127.0) / 128.0)).round().max(1.0) as u32;
+    [
+        0,
+        sy.min(police_tex.height.saturating_sub(1)),
+        sw.min(police_tex.width),
+        ey.saturating_sub(sy)
+            .max(1)
+            .min(police_tex.height.saturating_sub(sy)),
+    ]
+}
+
 /// Exact Tommy health plate sub-rect from `maps/1int.tga`
 /// (`G_IndicatorsClass::_PridejWingPodklad`, `g_indicators.cpp:526-548`:
 /// `u = 0..204/256`, `v = 73/256..96/256`).
@@ -69,41 +174,24 @@ pub(super) fn draw_health_card(
 ) {
     let sc = layout.scale;
 
-    // Real Mafia 1 bottom-left health plate (`maps/1int.tga`, normalized
-    // `u = 0..204/256, v = 73/256..96/256` -> `[0, 73, 51, 23]` on retail `64x256`)
-    // + authentic `maps/1numbers.tga` health digits (`digit * 11, 0, 11, 16`, ITC_ALPHA).
+    // Real Mafia 1 bottom-left health plate (`maps/1int.tga`, `G_IndicatorsClass::_PridejWingPodklad`,
+    // `g_indicators.cpp:526-548`: exact 51x23 at `safe_x + 7*s, vh - 32*s`, colorkey alpha, no box)
+    // + authentic `maps/1numbers.tga` health digits (`_PridejWingLives`, `g_indicators.cpp:585`).
     if let Some(int_hud) = assets.and_then(|a| a.int_hud.as_ref()) {
         let w = canvas.width as f32;
         let h = canvas.height as f32;
-        let margin = (16.0 * sc).max(2.0);
-        let plate_w = (196.0 * sc).min((w * 0.44).max(12.0));
-        let plate_h = (32.0 * sc).min((h * 0.16).max(10.0));
-        let px = layout.card_x.clamp(0.0, (w - plate_w).max(0.0));
-        let py = (h - margin - plate_h).max(0.0);
+        let scale_800 = mafia_scale_800(w, h);
+        let plate_w = (51.0 * scale_800).max(1.0);
+        let plate_h = (23.0 * scale_800).max(1.0);
+        let px = (layout.safe_x + 7.0 * scale_800).clamp(0.0, (w - plate_w).max(0.0));
+        let py = (h - 32.0 * scale_800).clamp(0.0, (h - plate_h).max(0.0));
 
-        // Subtle drop shadow + dark recessed empty-bar track behind missing health.
-        canvas.fill_rect(
-            px + 2.0 * sc,
-            py + 2.0 * sc,
-            plate_w,
-            plate_h,
-            [0, 0, 0, 125],
-        );
-        canvas.fill_rect(px, py, plate_w, plate_h, [16, 10, 9, 205]);
-        canvas.stroke_rect(
-            px,
-            py,
-            plate_w,
-            plate_h,
-            (1.0 * sc).max(0.75),
-            COL_BRASS_SHADOW,
-        );
-
-        // Render Tommy's portrait at full width and clip the single baked red health bar
-        // inside `1int.tga` proportionally to `frac` (no second stacked red bar).
+        // Keep Tommy's portrait unclipped on the left (~21 px of the 51 px plate)
+        // and clip the red health bar right of it proportionally to `health / max_health`,
+        // with dark translucent recessed backing ONLY behind the clipped bar half.
         let health_src = int_hud_health_src_rect(int_hud);
         let frac = health_fraction(telemetry.health, telemetry.max_health);
-        const PORTRAIT_FRAC: f32 = 0.27;
+        const PORTRAIT_FRAC: f32 = 0.42;
         let portrait_src_w = ((health_src[2] as f32) * PORTRAIT_FRAC)
             .round()
             .clamp(1.0, health_src[2].max(1) as f32) as u32;
@@ -123,11 +211,21 @@ pub(super) fn draw_health_card(
                 plate_h_i,
             ],
             true,
-            0.96,
+            1.0,
         );
 
         let bar_src_w = health_src[2].saturating_sub(portrait_src_w);
         let bar_dst_w = (plate_w - portrait_dst_w).max(0.0);
+        if bar_dst_w >= 1.0 {
+            let recess_inset = (1.0 * scale_800).min(plate_h * 0.12);
+            canvas.fill_rect(
+                px + portrait_dst_w,
+                py + recess_inset,
+                bar_dst_w,
+                (plate_h - 2.0 * recess_inset).max(1.0),
+                [16, 10, 9, 175],
+            );
+        }
         if frac > 0.0 && bar_src_w > 0 && bar_dst_w >= 1.0 {
             let fill_src_w = ((bar_src_w as f32) * frac)
                 .round()
@@ -151,32 +249,22 @@ pub(super) fn draw_health_card(
                     plate_h_i,
                 ],
                 true,
-                0.96,
+                1.0,
             );
         }
 
-        // Authentic `maps/1numbers.tga` health digits right-aligned on the plate
-        // (`G_IndicatorsClass::_PridejWingLives`: 11x16 texels per digit, ITC_ALPHA).
+        // Authentic `maps/1numbers.tga` health digits right-aligned at exact `g_indicators.cpp:585`
+        // ratios (`x = px + 35*s`, `y = py + 4*s`, `11x16*s`, stride `-0.5` after `1` else `-0.9`).
         let health_val = telemetry.health.clamp(0, telemetry.max_health.max(0)) as u32;
         if let Some(numbers_tex) = assets.and_then(|a| a.numbers.as_ref()) {
-            let digit_w = (12.0 * sc).max(3.0).min(plate_w * 0.13);
-            let digit_h = (19.0 * sc).max(4.0).min(plate_h * 0.64);
-            let mut cursor_x = px + plate_w - (6.0 * sc).max(2.0) - digit_w;
-            let digit_y = py + (plate_h - digit_h) * 0.5;
+            let digit_w = (11.0 * scale_800).max(1.0);
+            let digit_h = (16.0 * scale_800).max(1.0);
+            let mut cursor_x = px + 35.0 * scale_800;
+            let digit_y = py + 4.0 * scale_800;
             let mut rem = health_val;
             for _ in 0..3 {
                 let d = rem % 10;
-                let src_rect = if numbers_tex.width >= 110 && numbers_tex.height >= 16 {
-                    [d * 11, 0, 11, 16]
-                } else {
-                    let cell_w = (numbers_tex.width / 10).max(1);
-                    [
-                        (d * cell_w).min(numbers_tex.width.saturating_sub(1)),
-                        0,
-                        cell_w,
-                        numbers_tex.height.max(1),
-                    ]
-                };
+                let src_rect = numbers_digit_src_rect(numbers_tex, d);
                 blit_texture_region(
                     canvas.rgba,
                     canvas.width as u32,
@@ -190,24 +278,24 @@ pub(super) fn draw_health_card(
                         digit_h.round().max(1.0) as i32,
                     ],
                     false,
-                    0.98,
+                    1.0,
                 );
                 rem /= 10;
                 if rem == 0 {
                     break;
                 }
                 cursor_x -= if d == 1 {
-                    digit_w * 0.55
+                    digit_w * 0.50
                 } else {
                     digit_w * 0.90
                 };
             }
         } else if sc >= 0.55 {
             let font = hud_font(assets);
-            let line_h = (13.5 * sc).clamp(9.0, 44.0);
+            let line_h = (13.0 * scale_800).clamp(8.5, 44.0);
             let health_str = format!("{health_val}");
             let hw = measure_hud_text(&health_str, font, line_h, 1);
-            let rx = (px + plate_w - hw - 6.0 * sc).max(px + 4.0);
+            let rx = (px + plate_w - hw - 2.0 * scale_800).max(px + 2.0);
             let ry = py + (plate_h - line_h) * 0.5;
             let num_color = if frac < 0.28 {
                 COL_CRIMSON_BRIGHT
@@ -534,6 +622,84 @@ pub(super) fn draw_police_alert_badge(
     telemetry: &LiveHudTelemetry,
     assets: Option<&MafiaHudAssets>,
 ) {
+    if telemetry.police_alert == PoliceAlertKind::None || canvas.width <= 0 || canvas.height <= 0 {
+        return;
+    }
+
+    // Authentic PC Mafia 1 top-center police symbol (`INDF_SYMBOL` + `INDF_PROGRESS` from
+    // `maps/0textura.tga`, `g_indicators.cpp:2138-2412`) — NO invented dark-navy box or text.
+    if let Some(police_tex) = assets.and_then(|a| a.police_icons.as_ref()) {
+        let w = canvas.width as f32;
+        let h = canvas.height as f32;
+        let scale_800 = mafia_scale_800(w, h);
+        let (base_w, base_h) =
+            police_symbol_base_size(telemetry.police_alert, telemetry.police_tier);
+        let icon_w = (base_w * scale_800).max(1.0);
+        let icon_h = (base_h * scale_800).max(1.0);
+        let icon_x = ((w - icon_w) * 0.5).clamp(0.0, (w - icon_w).max(0.0));
+        let icon_y = (h * 0.02).clamp(0.0, (h - icon_h).max(0.0));
+        let src_rect =
+            police_icon_src_rect(police_tex, telemetry.police_alert, telemetry.police_tier);
+        blit_texture_region(
+            canvas.rgba,
+            canvas.width as u32,
+            canvas.height as u32,
+            police_tex,
+            src_rect,
+            [
+                icon_x.round() as i32,
+                icon_y.round() as i32,
+                icon_w.round().max(1.0) as i32,
+                icon_h.round().max(1.0) as i32,
+            ],
+            false,
+            1.0,
+        );
+
+        let progress = sanitize_unit(telemetry.police_progress);
+        if progress > 0.01 && police_tex.width >= 128 && police_tex.height >= 256 {
+            let bar_w = (128.0 * scale_800).max(1.0);
+            let bar_h = (16.0 * scale_800).max(1.0);
+            let bar_x = ((w - bar_w) * 0.5).clamp(0.0, (w - bar_w).max(0.0));
+            let bar_y = (92.0 * scale_800).clamp(0.0, (h - bar_h).max(0.0));
+            let frame_src = police_progress_frame_src_rect(police_tex);
+            blit_texture_region(
+                canvas.rgba,
+                canvas.width as u32,
+                canvas.height as u32,
+                police_tex,
+                frame_src,
+                [
+                    bar_x.round() as i32,
+                    bar_y.round() as i32,
+                    bar_w.round().max(1.0) as i32,
+                    bar_h.round().max(1.0) as i32,
+                ],
+                false,
+                1.0,
+            );
+            let fill_frac = (progress * 0.95 + 0.03).clamp(0.0, 1.0);
+            let fill_w = (bar_w * fill_frac).max(1.0);
+            let fill_src = police_progress_fill_src_rect(police_tex, fill_frac);
+            blit_texture_region(
+                canvas.rgba,
+                canvas.width as u32,
+                canvas.height as u32,
+                police_tex,
+                fill_src,
+                [
+                    bar_x.round() as i32,
+                    bar_y.round() as i32,
+                    fill_w.round().max(1.0) as i32,
+                    bar_h.round().max(1.0) as i32,
+                ],
+                false,
+                1.0,
+            );
+        }
+        return;
+    }
+
     let Some(geom) =
         police_alert_geometry(canvas.width as u32, canvas.height as u32, layout, telemetry)
     else {
@@ -580,32 +746,6 @@ pub(super) fn draw_police_alert_badge(
             (geom.h - 2.0 * inset).max(1.0),
             (0.9 * sc).max(0.6),
             inner_col,
-        );
-    }
-
-    // Authentic PC Mafia 1 police badge icon (`maps/0textura.tga`, ITC_ALPHA)
-    // sliced to the active pursuit symbol (Ticket / Handcuffs / Gun).
-    if let Some(police_tex) = assets.and_then(|a| a.police_icons.as_ref()) {
-        let src_rect = police_icon_src_rect(police_tex, geom.kind, telemetry.police_tier);
-        let max_h = (26.0 * sc).max(1.0);
-        let icon_h = (geom.h - 4.0 * sc).clamp(max_h.min(8.0), max_h);
-        let aspect = (src_rect[2] as f32 / src_rect[3].max(1) as f32).clamp(0.5, 2.2);
-        let radar_right = layout.radar_cx + layout.radar_outer_r;
-        let max_w = (geom.x - radar_right - 8.0 * sc).max(icon_h).min(54.0 * sc);
-        let icon_w = (icon_h * aspect).clamp(1.0, max_w.max(1.0));
-        let icon_w_i = icon_w.round().max(1.0) as i32;
-        let icon_h_i = icon_h.round().max(1.0) as i32;
-        let icon_x = (geom.x - icon_w - 4.0 * sc).max(2.0).round() as i32;
-        let icon_y = (geom.y + (geom.h - icon_h) * 0.5).round() as i32;
-        blit_texture_region(
-            canvas.rgba,
-            canvas.width as u32,
-            canvas.height as u32,
-            police_tex,
-            src_rect,
-            [icon_x, icon_y, icon_w_i, icon_h_i],
-            false,
-            0.96,
         );
     }
 
@@ -714,9 +854,13 @@ pub(super) fn draw_police_pursuit_overlay(
     let h = canvas.height as f32;
     let sc = layout.scale;
     let gap = (6.0 * sc).max(2.0);
-    let badge_bottom =
+    let badge_bottom = if assets.and_then(|a| a.police_icons.as_ref()).is_some() {
+        police_alert_retail_bottom(canvas.width as u32, canvas.height as u32, telemetry)
+            .map_or((16.0 * sc).max(2.0), |b| b + gap)
+    } else {
         police_alert_geometry(canvas.width as u32, canvas.height as u32, layout, telemetry)
-            .map_or((16.0 * sc).max(2.0), |g| g.y + g.h + gap);
+            .map_or((16.0 * sc).max(2.0), |g| g.y + g.h + gap)
+    };
     let mut next_y = badge_bottom;
     let siren_flip = (telemetry.fps_or_tick / 10).is_multiple_of(2);
 
@@ -934,6 +1078,162 @@ pub(super) fn draw_weapon_card(
 ) {
     let sc = layout.scale;
     let is_reloading = telemetry.reloading && !telemetry.weapon_holstered;
+
+    // Authentic Mafia 1 side-by-side ammo plate (`maps/1int.tga`, `G_IndicatorsClass::_PridejAmmoPodklad`
+    // + `_PridejAmmo`, `g_indicators.cpp:553-850`): placed directly to the right of Tommy's health plate
+    // at `(safe_x + 62*s, vh - 32*s, 65*s, 23*s)` with NO dark box or brass border, hidden when holstered.
+    if let Some(int_hud) = assets.and_then(|a| a.int_hud.as_ref()) {
+        if telemetry.championship_hud.is_some()
+            || canvas.width <= 0
+            || canvas.height <= 0
+            || telemetry.weapon_holstered
+        {
+            return;
+        }
+        let w = canvas.width as f32;
+        let h = canvas.height as f32;
+        let scale_800 = mafia_scale_800(w, h);
+        let ah = (23.0 * scale_800).max(1.0);
+        let py = (h - 32.0 * scale_800).clamp(0.0, (h - ah).max(0.0));
+
+        if let Some((loaded, reserve)) = telemetry.weapon_ammo {
+            let aw = (65.0 * scale_800).max(1.0);
+            let ax = (layout.safe_x + 62.0 * scale_800).clamp(0.0, (w - aw).max(0.0));
+            let ay = py;
+            let ammo_src = int_hud_ammo_src_rect(int_hud);
+            blit_texture_region(
+                canvas.rgba,
+                canvas.width as u32,
+                canvas.height as u32,
+                int_hud,
+                ammo_src,
+                [
+                    ax.round() as i32,
+                    ay.round() as i32,
+                    aw.round().max(1.0) as i32,
+                    ah.round().max(1.0) as i32,
+                ],
+                true,
+                1.0,
+            );
+
+            if let Some(numbers_tex) = assets.and_then(|a| a.numbers.as_ref()) {
+                let digit_w = (11.0 * scale_800).max(1.0);
+                let digit_h = (16.0 * scale_800).max(1.0);
+                let digit_w_i = digit_w.round().max(1.0) as i32;
+                let digit_h_i = digit_h.round().max(1.0) as i32;
+                let mut cursor_x = layout.safe_x + 112.0 * scale_800;
+                let digit_y = (h - 29.0 * scale_800).round() as i32;
+
+                // Spare (reserve) digits right-to-left (up to 3 digits).
+                let mut rem = u32::from(reserve).min(999);
+                for _ in 0..3 {
+                    let d = rem % 10;
+                    blit_texture_region(
+                        canvas.rgba,
+                        canvas.width as u32,
+                        canvas.height as u32,
+                        numbers_tex,
+                        numbers_digit_src_rect(numbers_tex, d),
+                        [cursor_x.round() as i32, digit_y, digit_w_i, digit_h_i],
+                        false,
+                        1.0,
+                    );
+                    cursor_x -= if d == 1 {
+                        digit_w * 0.45
+                    } else {
+                        digit_w * 0.80
+                    };
+                    rem /= 10;
+                    if rem == 0 {
+                        break;
+                    }
+                }
+
+                // '/' slash separator.
+                blit_texture_region(
+                    canvas.rgba,
+                    canvas.width as u32,
+                    canvas.height as u32,
+                    numbers_tex,
+                    numbers_slash_src_rect(numbers_tex),
+                    [cursor_x.round() as i32, digit_y, digit_w_i, digit_h_i],
+                    false,
+                    1.0,
+                );
+                cursor_x -= digit_w * 0.80;
+
+                // Loaded (ammo) digits right-to-left (up to 3 digits).
+                let mut rem = u32::from(loaded).min(999);
+                for _ in 0..3 {
+                    let d = rem % 10;
+                    blit_texture_region(
+                        canvas.rgba,
+                        canvas.width as u32,
+                        canvas.height as u32,
+                        numbers_tex,
+                        numbers_digit_src_rect(numbers_tex, d),
+                        [cursor_x.round() as i32, digit_y, digit_w_i, digit_h_i],
+                        false,
+                        1.0,
+                    );
+                    cursor_x -= if d == 1 {
+                        digit_w * 0.45
+                    } else {
+                        digit_w * 0.80
+                    };
+                    rem /= 10;
+                    if rem == 0 {
+                        break;
+                    }
+                }
+            } else if sc >= 0.55 {
+                let font = hud_font(assets);
+                let line_h = (12.0 * scale_800).clamp(8.5, 42.0);
+                let ammo_str = format!("{loaded}/{reserve}");
+                let sw = measure_hud_text(&ammo_str, font, line_h, 1);
+                let rx = (ax + aw - sw - 3.0 * scale_800).max(ax + 2.0);
+                let ry = ay + (ah - line_h) * 0.5;
+                let col = if loaded == 0 {
+                    COL_CRIMSON_BRIGHT
+                } else {
+                    COL_BRASS_HIGHLIGHT
+                };
+                canvas.draw_hud_text(rx, ry, &ammo_str, font, line_h, 1, col, true);
+            }
+        }
+
+        // Subtle borderless Mafia-font weapon label right above the bottom-left plates when drawn.
+        if sc >= 0.55 {
+            let weapon_clean = telemetry
+                .weapon_label
+                .as_deref()
+                .map(clean_hud_localized_text)
+                .filter(|s| !s.is_empty());
+            let label_text = match (weapon_clean.as_deref(), is_reloading) {
+                (Some(name), true) => Some(format!("{name}  PŘEBÍJENÍ...")),
+                (Some(name), false) => Some(name.to_string()),
+                (None, true) => Some("PŘEBÍJENÍ...".to_string()),
+                (None, false) => None,
+            };
+            if let Some(label) = label_text {
+                let font = hud_font(assets);
+                let line_h = (13.0 * scale_800).clamp(8.5, 42.0);
+                let label_x = layout.safe_x + 9.0 * scale_800;
+                let label_y = (py - 18.0 * scale_800)
+                    .max(layout.radar_cy + layout.radar_outer_r + 4.0 * scale_800)
+                    .clamp(0.0, (h - line_h).max(0.0));
+                let col = if is_reloading {
+                    COL_RELOAD_AMBER
+                } else {
+                    COL_IVORY
+                };
+                canvas.draw_hud_text(label_x, label_y, &label, font, line_h, 1, col, true);
+            }
+        }
+        return;
+    }
+
     let Some(geom) =
         weapon_card_geometry(canvas.width as u32, canvas.height as u32, layout, telemetry)
     else {
@@ -942,121 +1242,6 @@ pub(super) fn draw_weapon_card(
         }
         return;
     };
-
-    // Compact Mafia 1 ammo/weapon strip (`maps/1int.tga`, `src_rect = [0, 1, 252, 23]`)
-    // neatly docked above Tommy's health plate when `1int.tga` is loaded.
-    if let Some(int_hud) = assets.and_then(|a| a.int_hud.as_ref()) {
-        let w = canvas.width as f32;
-        let h = canvas.height as f32;
-        let margin = (16.0 * sc).max(2.0);
-        let gap = (4.0 * sc).max(2.0);
-        let health_plate_h = (32.0 * sc).min((h * 0.16).max(10.0));
-        let health_plate_y = (h - margin - health_plate_h).max(0.0);
-        let radar_bottom = layout.radar_cy + layout.radar_outer_r;
-
-        let plate_w = (196.0 * sc).min((w * 0.44).max(14.0));
-        let plate_h = (26.0 * sc).min((h * 0.14).max(10.0));
-        let px = layout.card_x.clamp(0.0, (w - plate_w).max(0.0));
-        let py = (health_plate_y - gap - plate_h)
-            .max(radar_bottom + gap)
-            .min((health_plate_y - plate_h).max(0.0))
-            .clamp(0.0, (h - plate_h).max(0.0));
-
-        // Drop shadow + dark backing strip so MafiaBitmapFont text stays crisp.
-        canvas.fill_rect(
-            px + 2.0 * sc,
-            py + 2.0 * sc,
-            plate_w,
-            plate_h,
-            [0, 0, 0, 125],
-        );
-        canvas.fill_rect(px, py, plate_w, plate_h, [14, 11, 9, 185]);
-
-        let ammo_src = int_hud_ammo_src_rect(int_hud);
-        blit_texture_region(
-            canvas.rgba,
-            canvas.width as u32,
-            canvas.height as u32,
-            int_hud,
-            ammo_src,
-            [
-                px.round() as i32,
-                py.round() as i32,
-                plate_w.round().max(1.0) as i32,
-                plate_h.round().max(1.0) as i32,
-            ],
-            true,
-            0.86,
-        );
-
-        if let Some(kind) = geom.throwable {
-            if !geom.holstered && !geom.empty_mag {
-                let accent = match kind {
-                    ThrowableWeaponKind::Molotov => COL_WEAPON_MOLOTOV_ORANGE,
-                    ThrowableWeaponKind::Grenade => COL_WEAPON_GRENADE_OLIVE,
-                };
-                let bar_w = (3.0 * sc).max(1.0);
-                canvas.fill_rect(
-                    px + (2.0 * sc).max(1.0),
-                    py + (3.0 * sc).max(1.0),
-                    bar_w,
-                    (plate_h - (6.0 * sc).max(2.0)).max(1.0),
-                    accent,
-                );
-            }
-        }
-
-        if sc >= 0.55 {
-            let font = hud_font(assets);
-            let line_h = (12.0 * sc).clamp(9.0, 42.0);
-            let pad_x = (10.0 * sc).max(3.0);
-            let text_y = if font.is_some() {
-                py + (plate_h - line_h) * 0.5
-            } else {
-                py + (plate_h - 7.0) * 0.5
-            };
-            canvas.draw_hud_text(
-                px + pad_x,
-                text_y,
-                &geom.weapon_name,
-                font,
-                line_h,
-                1,
-                COL_IVORY_BRIGHT,
-                true,
-            );
-
-            let status_col = if geom.holstered {
-                COL_WEAPON_HOLSTER_MUTED
-            } else if is_reloading {
-                COL_RELOAD_AMBER
-            } else if geom.empty_mag {
-                COL_CRIMSON_BRIGHT
-            } else {
-                match geom.throwable {
-                    Some(ThrowableWeaponKind::Molotov) => COL_WEAPON_MOLOTOV_ORANGE,
-                    Some(ThrowableWeaponKind::Grenade) => COL_WEAPON_GRENADE_OLIVE,
-                    None => COL_BRASS_HIGHLIGHT,
-                }
-            };
-            let status_str = if is_reloading {
-                "PŘEBÍJENÍ..."
-            } else if font.is_some() && !geom.holstered && telemetry.weapon_ammo.is_none() {
-                "PŘIPRAVENO"
-            } else {
-                &geom.status_text
-            };
-            let sw = measure_hud_text(status_str, font, line_h, 1);
-            let right_x = (px + plate_w - pad_x - sw).max(px + pad_x);
-            let left_end = px + pad_x + measure_hud_text(&geom.weapon_name, font, line_h, 1) + 4.0;
-            if right_x >= left_end {
-                canvas.draw_hud_text(
-                    right_x, text_y, status_str, font, line_h, 1, status_col, true,
-                );
-            }
-        }
-        return;
-    }
 
     // Soft drop shadow + warm dark-amber 1930s card backing.
     canvas.fill_rect(

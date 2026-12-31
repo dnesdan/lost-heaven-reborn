@@ -21,12 +21,23 @@ pub struct CarcyclopediaCard {
     pub description: String,
 }
 
+/// Single authored showroom camera pose (`autosalon` / `autosalon2`) in PC LH space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShowroomCameraFrame {
+    pub eye_pc: [f32; 3],
+    pub forward_pc: [f32; 3],
+}
+
 /// Interactive showroom state for `autosalon` / `GM_Carcyclopedia`.
 #[derive(Clone, Debug)]
 pub struct CarcyclopediaHostState {
     pub selected_index: usize,
     pub turntable_yaw: f32,
     pub zoom: f32,
+    rendered_zoom: f32,
+    last_adjusted_zoom: f32,
+    autosalon_frame: Option<ShowroomCameraFrame>,
+    autosalon2_frame: Option<ShowroomCameraFrame>,
     pub auto_rotate: bool,
     pub dragging: bool,
     pub last_cursor: Option<[f32; 2]>,
@@ -86,6 +97,49 @@ fn czech_car_class_label(class_mask: u32) -> &'static str {
 }
 
 impl CarcyclopediaHostState {
+    fn extract_showroom_frame(
+        metadata: &lhr_assets::Scene,
+        name: &str,
+    ) -> Option<ShowroomCameraFrame> {
+        let obj = metadata
+            .objects
+            .iter()
+            .find(|o| o.name.eq_ignore_ascii_case(name))?;
+        let (Some(p), Some(q)) = (obj.position, obj.rotation_wxyz) else {
+            return None;
+        };
+        if !vec3_is_finite(p) || !q.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let rot = glam::Quat::from_xyzw(-q[1], -q[2], -q[3], q[0]);
+        if !rot.is_finite() || (rot.length_squared() - 1.0).abs() > 0.001 {
+            return None;
+        }
+        let forward = (rot * glam::Vec3::Z).try_normalize()?;
+        Some(ShowroomCameraFrame {
+            eye_pc: p,
+            forward_pc: forward.to_array(),
+        })
+    }
+
+    fn load_showroom_camera_frames(
+        installation: Option<&lhr_assets::Installation>,
+    ) -> (Option<ShowroomCameraFrame>, Option<ShowroomCameraFrame>) {
+        let Some(inst) = installation else {
+            return (None, None);
+        };
+        let Ok(bytes) = inst.read("missions/autosalon/scene2.bin") else {
+            return (None, None);
+        };
+        let Ok(metadata) = lhr_assets::parse_scene2(&bytes) else {
+            return (None, None);
+        };
+        (
+            Self::extract_showroom_frame(&metadata, "autosalon"),
+            Self::extract_showroom_frame(&metadata, "autosalon2"),
+        )
+    }
+
     fn decode_car_text(bytes: &[u8]) -> String {
         lhr_assets::decode_windows1250(bytes)
             .unwrap_or_else(|_| String::from_utf8_lossy(bytes).into_owned())
@@ -116,6 +170,8 @@ impl CarcyclopediaHostState {
                 let raw_name = Self::decode_car_text(rec.name_bytes());
                 if id_str.is_empty()
                     || id_str.eq_ignore_ascii_case("none")
+                    || !id_str.chars().any(|c| c.is_ascii_alphanumeric())
+                    || raw_name == "-"
                     || raw_name.starts_with("Spatny")
                 {
                     continue;
@@ -159,7 +215,7 @@ impl CarcyclopediaHostState {
                     car_name: "Bolt Ace Tudor".into(),
                     manufacturer_class: "Bolt  |  Lidový vůz".into(),
                     color_count: 5,
-                    description: "Kultovní dvoudveřový vůz konce dvacátých let. Jednoduchý, spolehlivý a všudypřítomný v ulicích Lost Heaven.".into(),
+                    description: "Hmotnost: 980 kg\nVýkon: 40 k\nMax. rychlost: 105 km/h\nMotor: řadový 4-válec\nZdvihový objem: 3285 ccm\nPřevodovka: 3-stupňová\nKultovní dvoudveřový vůz konce dvacátých let. Jednoduchý, spolehlivý a všudypřítomný v ulicích Lost Heaven.".into(),
                 },
                 CarcyclopediaCard {
                     car_index: 2,
@@ -167,7 +223,7 @@ impl CarcyclopediaHostState {
                     car_name: "Schubert Six".into(),
                     manufacturer_class: "Schubert  |  Rodinný sedan".into(),
                     color_count: 4,
-                    description: "Elegantní šestiválcový sedan oblíbený mezi taxikáři i obchodníky na Central Islandu.".into(),
+                    description: "Hmotnost: 1240 kg\nVýkon: 65 k\nMax. rychlost: 128 km/h\nMotor: řadový 6-válec\nZdvihový objem: 3420 ccm\nPřevodovka: 3-stupňová\nElegantní šestiválcový sedan oblíbený mezi taxikáři i obchodníky na Central Islandu.".into(),
                 },
                 CarcyclopediaCard {
                     car_index: 3,
@@ -175,15 +231,21 @@ impl CarcyclopediaHostState {
                     car_name: "Lassiter V16 Phaeton".into(),
                     manufacturer_class: "Lassiter  |  Luxusní limuzína".into(),
                     color_count: 3,
-                    description: "Prestižní šestnáctiválcový křižník s mohutným výkonem a ručně zpracovanou karoserií.".into(),
+                    description: "Hmotnost: 2350 kg\nVýkon: 165 k\nMax. rychlost: 164 km/h\nMotor: vidlicový 16-válec\nZdvihový objem: 7406 ccm\nPřevodovka: 3-stupňová\nPrestižní šestnáctiválcový křižník s mohutným výkonem a ručně zpracovanou karoserií.".into(),
                 },
             ];
         }
+
+        let (autosalon_frame, autosalon2_frame) = Self::load_showroom_camera_frames(installation);
 
         Self {
             selected_index: 0,
             turntable_yaw: 0.55,
             zoom: 1.0,
+            rendered_zoom: 1.0,
+            last_adjusted_zoom: 1.0,
+            autosalon_frame,
+            autosalon2_frame,
             auto_rotate: true,
             dragging: false,
             last_cursor: None,
@@ -207,6 +269,7 @@ impl CarcyclopediaHostState {
     pub fn adjust_zoom(&mut self, delta: f32) {
         if delta.is_finite() {
             self.zoom = (self.zoom + delta).clamp(0.55, 1.85);
+            self.last_adjusted_zoom = self.zoom;
         }
     }
 
@@ -215,11 +278,47 @@ impl CarcyclopediaHostState {
     }
 
     pub fn tick(&mut self, dt_ms: u32) {
+        let dt_s = (dt_ms as f32 * 0.001).clamp(0.0, 0.1);
+        let target_zoom = if self.zoom.is_finite() {
+            self.zoom.clamp(0.55, 1.85)
+        } else {
+            1.0
+        };
+        if (target_zoom - self.last_adjusted_zoom).abs() > 1e-5 {
+            self.rendered_zoom = target_zoom;
+            self.last_adjusted_zoom = target_zoom;
+        } else if dt_s > 0.0 {
+            let alpha = (1.0 - (-dt_s * 8.0).exp()).clamp(0.0, 1.0);
+            self.rendered_zoom += (target_zoom - self.rendered_zoom) * alpha;
+            if (target_zoom - self.rendered_zoom).abs() < 1e-4 {
+                self.rendered_zoom = target_zoom;
+            }
+        }
         if self.auto_rotate && !self.dragging {
-            let dt_s = (dt_ms as f32 * 0.001).clamp(0.0, 0.1);
             self.turntable_yaw =
                 (self.turntable_yaw + dt_s * 0.42).rem_euclid(std::f32::consts::TAU);
         }
+    }
+
+    /// Returns the active smoothly-interpolated zoom in `[0.55, 1.85]`,
+    /// snapping immediately if `self.zoom` was assigned directly by caller/test.
+    pub fn effective_zoom(&self) -> f32 {
+        let target = if self.zoom.is_finite() {
+            self.zoom.clamp(0.55, 1.85)
+        } else {
+            1.0
+        };
+        if (target - self.last_adjusted_zoom).abs() > 1e-5 || !self.rendered_zoom.is_finite() {
+            target
+        } else {
+            self.rendered_zoom.clamp(0.55, 1.85)
+        }
+    }
+
+    /// Normalized `GM_Carcyclopedia::OnTick` zoom blend factor `z in [0.0, 1.0]`
+    /// where `0.0` is close-up (`autosalon2`) and `1.0` is wide (`autosalon`).
+    pub fn autosalon_zoom_factor(&self) -> f32 {
+        ((self.effective_zoom() - 0.55) / (1.85 - 0.55)).clamp(0.0, 1.0)
     }
 
     pub fn handle_mouse_button(
@@ -347,11 +446,50 @@ impl CarcyclopediaHostState {
         let car_target_pc =
             glam::Vec3::new(turntable_pc[0], turntable_pc[1] + 0.90, turntable_pc[2]);
 
-        let zoom = if self.zoom.is_finite() {
-            self.zoom.clamp(0.55, 1.85)
-        } else {
-            1.0
-        };
+        let zoom = self.effective_zoom();
+
+        // Faithful `GM_Carcyclopedia::OnTick` (`g_m_carc.cpp:125-140`) smooth
+        // `autosalon` <-> `autosalon2` interpolation when both authored frames
+        // are loaded and lie within the showroom walls around `NGon02`.
+        if let (Some(cam_wide), Some(cam_close)) = (self.autosalon_frame, self.autosalon2_frame) {
+            let z = self.autosalon_zoom_factor();
+            let wide_pos = glam::Vec3::from_array(cam_wide.eye_pc);
+            let close_pos = glam::Vec3::from_array(cam_close.eye_pc);
+            let wide_dir = glam::Vec3::from_array(cam_wide.forward_pc);
+            let close_dir = glam::Vec3::from_array(cam_close.forward_pc);
+            let interp_pos = wide_pos * z + close_pos * (1.0 - z);
+            let interp_dir = (wide_dir * z + close_dir * (1.0 - z)).try_normalize();
+            let rel = interp_pos - glam::Vec3::from_array(turntable_pc);
+            let dist = rel.length();
+            if interp_pos.is_finite()
+                && interp_dir.is_some()
+                && (2.5..=11.0).contains(&dist)
+                && (0.5..=4.5).contains(&rel.y)
+            {
+                let base_fwd = interp_dir.unwrap_or(glam::Vec3::Z);
+                let right_pc = glam::Vec3::Y
+                    .cross(base_fwd)
+                    .try_normalize()
+                    .unwrap_or(glam::Vec3::X);
+                let framed_target = car_target_pc + right_pc * (dist * 0.12).clamp(0.45, 1.15);
+                let blended_fwd = (base_fwd * 0.55
+                    + (framed_target - interp_pos)
+                        .try_normalize()
+                        .unwrap_or(base_fwd)
+                        * 0.45)
+                    .try_normalize()
+                    .unwrap_or(base_fwd);
+                return SceneCameraPose {
+                    frame_name: "autosalon_interp".into(),
+                    eye_pc: interp_pos.to_array(),
+                    forward_pc: blended_fwd.to_array(),
+                    up_pc: [0.0, 1.0, 0.0],
+                    vertical_fov_radians: 52.0_f32.to_radians(),
+                    near: 0.1,
+                    far: 400.0,
+                };
+            }
+        }
 
         let ref_cam_pc = showroom_camera_pc
             .filter(|p| vec3_is_finite(*p))
@@ -488,5 +626,52 @@ mod tests {
             state.handle_mouse_button(MouseButton::Right, true),
             CarcyclopediaKeyOutcome::ExitToMainMenu
         );
+    }
+
+    #[test]
+    fn carcyclopedia_smooth_autosalon_to_autosalon2_zoom_interpolation() {
+        let mut state = CarcyclopediaHostState::load_for_installation(None, None);
+        let wide = ShowroomCameraFrame {
+            eye_pc: [0.0, 2.2, -7.2],
+            forward_pc: [0.0, -0.18, 0.983_666_6],
+        };
+        let close = ShowroomCameraFrame {
+            eye_pc: [0.0, 1.5, -4.0],
+            forward_pc: [0.0, -0.12, 0.992_773_9],
+        };
+        state.autosalon_frame = Some(wide);
+        state.autosalon2_frame = Some(close);
+
+        // Adjust zoom smoothly via wheel/keys and step tick(): rendered_zoom glides toward target.
+        let initial_rendered = state.effective_zoom();
+        state.adjust_zoom(-0.45); // target = 0.55 (full close-up autosalon2)
+        assert!((state.zoom - 0.55).abs() < 1e-5);
+        assert!(
+            (state.effective_zoom() - initial_rendered).abs() < 1e-5,
+            "smooth zoom starts from prior value before ticking"
+        );
+        state.tick(50);
+        let mid_zoom = state.effective_zoom();
+        assert!(
+            mid_zoom < initial_rendered && mid_zoom > 0.55,
+            "zoom should smoothly glide midway, got {mid_zoom}"
+        );
+        for _ in 0..40 {
+            state.tick(50);
+        }
+        assert!((state.effective_zoom() - 0.55).abs() < 1e-3);
+        let close_pose = state.compute_orbit_camera_pose(Some([0.0, 0.0, 0.0]), None, None);
+        assert_eq!(close_pose.frame_name, "autosalon_interp");
+        assert!((close_pose.eye_pc[2] - close.eye_pc[2]).abs() < 0.05);
+
+        // Zoom out to wide `autosalon`.
+        state.adjust_zoom(1.30); // target = 1.85 (full wide autosalon)
+        for _ in 0..50 {
+            state.tick(50);
+        }
+        assert!((state.effective_zoom() - 1.85).abs() < 1e-3);
+        let wide_pose = state.compute_orbit_camera_pose(Some([0.0, 0.0, 0.0]), None, None);
+        assert_eq!(wide_pose.frame_name, "autosalon_interp");
+        assert!((wide_pose.eye_pc[2] - wide.eye_pc[2]).abs() < 0.05);
     }
 }

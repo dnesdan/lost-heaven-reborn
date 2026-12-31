@@ -19,12 +19,12 @@
 
 use super::telemetry::PoliceAlertKind;
 use crate::mafia_hud_assets::{MafiaBitmapFont, MafiaHudAssets};
-pub use lhr_ui_hud::bitmap_atlas::{
-    fallback_glyph_uv, is_colorkey_pixel, FALLBACK_FONT_ATLAS_HEIGHT, FALLBACK_FONT_ATLAS_WIDTH,
-};
 use lhr_ui_hud::bitmap_atlas::{
     bake_alpha_texture, bake_colorkey_texture, bake_fallback_font_5x7_atlas,
     bake_font_alpha_mask_texture, validate_rgba_slice,
+};
+pub use lhr_ui_hud::bitmap_atlas::{
+    fallback_glyph_uv, is_colorkey_pixel, FALLBACK_FONT_ATLAS_HEIGHT, FALLBACK_FONT_ATLAS_WIDTH,
 };
 use std::fmt;
 use std::sync::{Arc, Mutex, Weak};
@@ -306,6 +306,19 @@ impl GpuHudAtlasCache {
         }
     }
 
+    /// Select the best available baked transmission icon texture
+    /// (`2intauto.tga` / `2intauton.tga`) for day/night lighting.
+    pub fn select_transmission_icons(
+        &self,
+        is_night_mission: bool,
+    ) -> Option<&Arc<lhr_render::Texture>> {
+        if is_night_mission {
+            self.icons_night.as_ref().or(self.icons_day.as_ref())
+        } else {
+            self.icons_day.as_ref().or(self.icons_night.as_ref())
+        }
+    }
+
     /// Select the baked HUD font atlas texture matching `bitmap_font::hud_font`.
     pub fn hud_font_texture(&self) -> Option<&Arc<lhr_render::Texture>> {
         self.font_hud.as_ref().or(self.font_menu.as_ref())
@@ -462,6 +475,61 @@ pub fn numbers_digit_uv(tex: &lhr_render::Texture, digit: u8) -> [f32; 4] {
         ]
     };
     pixel_rect_to_uv(tex.width, tex.height, rect)
+}
+
+/// Normalized UV rect `[u0, v0, u1, v1]` for the `/` ammo slash glyph in `1numbers.tga`
+/// (`u = 220/256..242/256, v = 0..254/256` -> `[110, 0, 11, 16]` on retail `128x16`,
+/// matching `G_IndicatorsClass::_PridejAmmo`, `g_indicators.cpp:740`).
+pub fn numbers_slash_uv(tex: &lhr_render::Texture) -> [f32; 4] {
+    if tex.width >= 121 && tex.height >= 16 {
+        [220.0 / 256.0, 0.0, 242.0 / 256.0, 254.0 / 256.0]
+    } else if tex.width >= 11 {
+        let cell_w = (tex.width / 11).max(1);
+        pixel_rect_to_uv(
+            tex.width,
+            tex.height,
+            [
+                (10 * cell_w).min(tex.width.saturating_sub(1)),
+                0,
+                cell_w,
+                tex.height.max(1),
+            ],
+        )
+    } else {
+        [0.0, 0.0, 1.0, 1.0]
+    }
+}
+
+/// Normalized UV rect `[u0, v0, u1, v1]` for the `INDF_PROGRESS` bar frame in `0textura.tga`
+/// (`u = 0..254/256, v = 239/256..255/256`, matching `g_indicators.cpp:2350-2374`).
+pub fn police_progress_frame_uv(tex: &lhr_render::Texture) -> [f32; 4] {
+    if tex.width >= 128 && tex.height >= 256 {
+        [0.0, 239.0 / 256.0, 254.0 / 256.0, 255.0 / 256.0]
+    } else {
+        [0.0, 0.0, 1.0, 1.0]
+    }
+}
+
+/// Normalized UV rect `[u0, v0, u1, v1]` for the `INDF_PROGRESS` bar fill in `0textura.tga`
+/// (`u = 0..(fill_frac * 127/128), v = 222/256..238/256` where `fill_frac = progress * 0.95 + 0.03`,
+/// matching `g_indicators.cpp:2376-2409`).
+pub fn police_progress_fill_uv(tex: &lhr_render::Texture, progress: f32) -> [f32; 4] {
+    let clamped = if progress.is_finite() {
+        progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let fill_frac = (clamped * 0.95 + 0.03).clamp(0.0, 1.0);
+    if tex.width >= 128 && tex.height >= 256 {
+        [
+            0.0,
+            222.0 / 256.0,
+            (fill_frac * 127.0) / 128.0,
+            238.0 / 256.0,
+        ]
+    } else {
+        [0.0, 0.0, fill_frac, 1.0]
+    }
 }
 
 /// Pixel rect `[sx, sy, sw, sh]` for the active police alert symbol in `0textura.tga`
@@ -852,6 +920,10 @@ mod tests {
             numbers_digit_uv(&numbers, 7),
             [77.0 / 128.0, 0.0, 88.0 / 128.0, 1.0]
         );
+        assert_eq!(
+            numbers_slash_uv(&numbers),
+            [220.0 / 256.0, 0.0, 242.0 / 256.0, 254.0 / 256.0]
+        );
 
         let police = dummy(128, 256);
         assert_eq!(
@@ -866,6 +938,14 @@ mod tests {
             police_icon_uv(&police, PoliceAlertKind::Speeding, 1),
             [24.0 / 128.0, 149.0 / 256.0, 103.0 / 128.0, 219.0 / 256.0]
         );
+        assert_eq!(
+            police_progress_frame_uv(&police),
+            [0.0, 239.0 / 256.0, 254.0 / 256.0, 255.0 / 256.0]
+        );
+        let fill_half = police_progress_fill_uv(&police, 0.5);
+        assert!((fill_half[2] - (0.505 * 127.0 / 128.0)).abs() < 1e-5);
+        assert_eq!(fill_half[1], 222.0 / 256.0);
+        assert_eq!(fill_half[3], 238.0 / 256.0);
     }
 
     #[test]

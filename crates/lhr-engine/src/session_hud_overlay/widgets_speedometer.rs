@@ -1,7 +1,7 @@
 //! Speedometer/tachometer dial, headlights/speed-limiter pills, vehicle condition/fuel gauges, and cash badge.
 #![forbid(unsafe_code)]
 
-use super::bitmap_font::{hud_font, measure_hud_text, text_width_px};
+use super::bitmap_font::{hud_font, measure_hud_text, menu_font, text_width_px};
 use super::software_widgets::{
     dial_angle_for_norm, dial_dir, displayed_speed, format_gear_badge, format_speed_readout,
     sanitize_non_negative, sanitize_unit, speed_dial_norm, Canvas, HudLayout, COL_BRASS_HIGHLIGHT,
@@ -9,6 +9,7 @@ use super::software_widgets::{
     COL_IVORY, COL_IVORY_BRIGHT, COL_PANEL_RECESS,
 };
 use super::telemetry::LiveHudTelemetry;
+use super::widgets_combat::mafia_scale_800;
 use crate::mafia_hud_assets::{blit_texture_region, MafiaHudAssets};
 /// Select the best available retail speedometer texture (`2int*.tga`) for the
 /// current day/night lighting and KM/H vs MPH unit setting, returning
@@ -388,8 +389,8 @@ pub(super) fn draw_speedometer_dial(
             }
         }
 
-        // Retail `(A)` transmission badge at bottom-right of the speedometer dial.
-        draw_transmission_badge(canvas, layout, cx, cy, r_out, assets);
+        // Retail transmission icon (`2intauto.tga` / `2intauton.tga`) or procedural `(A)`/`(M)` fallback.
+        draw_transmission_badge(canvas, layout, telemetry, cx, cy, r_out, assets);
 
         if sc >= 0.55 {
             let font = hud_font(assets);
@@ -595,14 +596,30 @@ pub(super) fn draw_speedometer_dial(
     canvas.fill_circle_aa(cx, cy, cap_r, COL_BRASS_SHADOW);
     canvas.fill_circle_aa(cx, cy, cap_r * 0.72, COL_BRASS_HIGHLIGHT);
 
-    // Retail `(A)` transmission badge at bottom-right of the speedometer dial.
-    draw_transmission_badge(canvas, layout, cx, cy, r_out, assets);
+    // Retail transmission icon (`2intauto.tga` / `2intauton.tga`) or procedural `(A)`/`(M)` fallback.
+    draw_transmission_badge(canvas, layout, telemetry, cx, cy, r_out, assets);
 }
 
-/// Retail Mafia 1 `(A)` transmission indicator badge docked at bottom-right of the speedometer.
+/// Select the best available retail transmission icon texture (`2intauto.tga` / `2intauton.tga`)
+/// for day/night lighting.
+fn select_transmission_icons(
+    assets: Option<&MafiaHudAssets>,
+    is_night_mission: bool,
+) -> Option<&lhr_assets::Texture> {
+    let a = assets?;
+    if is_night_mission {
+        a.icons_night.as_ref().or(a.icons_day.as_ref())
+    } else {
+        a.icons_day.as_ref().or(a.icons_night.as_ref())
+    }
+}
+
+/// Retail Mafia 1 bottom-right transmission icon (`2intauto.tga` / `2intauton.tga`,
+/// `g_indicators.cpp:2605-2672`), falling back to a procedural `(A)`/`(M)` circle when absent.
 fn draw_transmission_badge(
     canvas: &mut Canvas<'_>,
     layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
     speedo_cx: f32,
     speedo_cy: f32,
     speedo_r_out: f32,
@@ -611,6 +628,43 @@ fn draw_transmission_badge(
     let vw = canvas.width as f32;
     let vh = canvas.height as f32;
     let sc = layout.scale;
+
+    if let Some(icons_tex) = select_transmission_icons(assets, telemetry.is_night_mission) {
+        let scale_800 = mafia_scale_800(vw, vh);
+        let icon_w = (32.0 * scale_800).max(1.0);
+        let icon_h = (32.0 * scale_800).max(1.0);
+        let ix = (vw - layout.safe_x - 42.0 * scale_800).clamp(0.0, (vw - icon_w).max(0.0));
+        let iy = (vh - 42.0 * scale_800).clamp(0.0, (vh - icon_h).max(0.0));
+        let half_w = (icons_tex.width / 2).max(1);
+        let src_rect = if telemetry.manual_transmission {
+            [0, 0, half_w, icons_tex.height.max(1)]
+        } else {
+            let sx = icons_tex.width / 2;
+            [
+                sx,
+                0,
+                icons_tex.width.saturating_sub(sx).max(1),
+                icons_tex.height.max(1),
+            ]
+        };
+        blit_texture_region(
+            canvas.rgba,
+            canvas.width as u32,
+            canvas.height as u32,
+            icons_tex,
+            src_rect,
+            [
+                ix.round() as i32,
+                iy.round() as i32,
+                icon_w.round().max(1.0) as i32,
+                icon_h.round().max(1.0) as i32,
+            ],
+            true,
+            1.0,
+        );
+        return;
+    }
+
     let r_out = (12.0 * sc).max(3.5);
     let bezel = (1.6 * sc).max(0.7);
     let r_in = (r_out - bezel).max(1.5);
@@ -628,7 +682,11 @@ fn draw_transmission_badge(
 
     if sc >= 0.55 {
         let font = hud_font(assets);
-        let label = "(A)";
+        let label = if telemetry.manual_transmission {
+            "(M)"
+        } else {
+            "(A)"
+        };
         let line_h = (10.5 * sc).clamp(7.5, 32.0);
         let tw = measure_hud_text(label, font, line_h, 1);
         let tx = bx - tw * 0.5;
@@ -734,7 +792,8 @@ pub(super) fn draw_vehicle_gauges(
     // retail Mafia 1 does not draw a separate `[AUTO / PALIVO]` box to the left of the dial.
 }
 
-/// Retail Mafia 1 top-right borderless white USD cash display with dark drop-shadow.
+/// Retail Mafia 1 top-right borderless white USD cash display with dark drop-shadow
+/// (`bonus_text`, `g_indicators.cpp:2806`: `font_menu` / `font1`, right-aligned).
 pub(super) fn draw_cash_badge(
     canvas: &mut Canvas<'_>,
     layout: &HudLayout,
@@ -753,9 +812,10 @@ pub(super) fn draw_cash_badge(
     if sc < 0.45 {
         return;
     }
+    let scale_800 = mafia_scale_800(w, h);
     let label = format!("${}", cash.max(0));
-    let font = hud_font(assets);
-    let line_h = (18.0 * sc).clamp(11.0, 54.0);
+    let font = menu_font(assets);
+    let line_h = (28.0 * scale_800).clamp(11.0, 96.0);
     let fallback_scale = (sc * 1.5).round().clamp(1.0, 4.0) as i32;
     let text_w = measure_hud_text(&label, font, line_h, fallback_scale);
     let glyph_h = if font.is_some() {
@@ -763,9 +823,9 @@ pub(super) fn draw_cash_badge(
     } else {
         (7 * fallback_scale) as f32
     };
-    let margin = (16.0 * sc).max(2.0);
-    let tx = (w - layout.safe_x - margin - text_w).clamp(0.0, (w - text_w).max(0.0));
-    let ty = margin.clamp(0.0, (h - glyph_h).max(0.0));
+    let right = w - layout.safe_x - 36.0 * scale_800;
+    let tx = (right - text_w).clamp(0.0, (w - text_w).max(0.0));
+    let ty = (20.0 * scale_800).clamp(0.0, (h - glyph_h).max(0.0));
 
     canvas.draw_hud_text(
         tx,
