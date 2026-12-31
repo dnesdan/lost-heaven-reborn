@@ -690,11 +690,14 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     .jump_to_label(label.to_string().as_bytes())
                     .map_or(Advance::Next, Advance::Jump));
             }
-            // Game.exe RVA 0x120bc1. A TARGET frame supplies a destination,
-            // never an alternative to the actor register. NONEXT parks the PC.
+            // Game.exe RVA 0x120bc1, jp_ai_entity.cpp:10409-10427. Out-of-range
+            // or null actor register advances to NextCommand(NULL). A null TARGET
+            // frame falls back to AddFollower(this, actor).
             0x1012 => {
                 let p = parameters()?;
-                let actor = target(integer(p, 0)?)?;
+                let Some(actor) = self.action_actor(integer(p, 0)?)? else {
+                    return Ok(Advance::Next);
+                };
                 let distance = ScriptDistance::new(distance_operand(p)?)?;
                 let mut crouch = false;
                 let mut return_requested = false;
@@ -721,25 +724,23 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     return_requested,
                     link,
                     no_next: wait,
-                    destination: destination_reg
-                        .map(|reg| {
-                            self.frame_register(reg)
-                                .ok_or(RuntimeError::Domain("empty FOLLOW frame register"))
-                        })
-                        .transpose()?,
+                    destination: destination_reg.and_then(|reg| self.frame_register(reg)),
                 }
             }
-            // Game.exe RVA 0x121353. Admission and later ticks both need the
-            // current inventory. A negative range stays a selector here.
+            // Game.exe RVA 0x121353, jp_ai_entity.cpp:10593-10615. Out-of-range
+            // or null actor register advances to NextCommand(NULL).
             0x1014 => {
                 let p = parameters()?;
+                let Some(actor) = self.action_actor(integer(p, 0)?)? else {
+                    return Ok(Advance::Next);
+                };
                 let range = if p.count() == 1 {
                     -1.0
                 } else {
                     distance_operand(p)?
                 };
                 Fire {
-                    target: target(integer(p, 0)?)?,
+                    target: actor,
                     range: if range < 0.0 {
                         None
                     } else {
@@ -747,13 +748,16 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     },
                 }
             }
-            // Game.exe RVA 0x12197a. NewRunawayDist's minimum substitution
-            // is evidenced in mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:12659.
+            // Game.exe RVA 0x12197a, jp_ai_entity.cpp:10777-10785 & 12659.
+            // Out-of-range or null actor register advances to NextCommand(NULL).
             0x1016 => {
                 let p = parameters()?;
+                let Some(source) = self.action_actor(integer(p, 0)?)? else {
+                    return Ok(Advance::Next);
+                };
                 let distance = distance_operand(p)?;
                 RunAway {
-                    source: target(integer(p, 0)?)?,
+                    source,
                     distance: ScriptDistance::new(if distance > 1.0 { distance } else { 20.0 })?,
                     return_requested: p
                         .word(2)

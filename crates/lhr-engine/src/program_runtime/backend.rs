@@ -1712,9 +1712,33 @@ pub enum SessionCommand {
     },
     Energy(ScriptEnergyCommand),
     LoadDifferences(ScriptLoadDifferences),
+    CallSubroutine {
+        issuer: ActorReferenceId,
+        pc: u32,
+        name: [u8; 64],
+        name_len: u8,
+    },
 }
 
 impl SessionCommand {
+    pub(crate) fn call_subroutine(
+        issuer: ActorReferenceId,
+        pc: u32,
+        raw_name: &[u8],
+    ) -> Option<Self> {
+        if raw_name.is_empty() || raw_name.len() > 64 {
+            return None;
+        }
+        let mut name = [0u8; 64];
+        name[..raw_name.len()].copy_from_slice(raw_name);
+        Some(Self::CallSubroutine {
+            issuer,
+            pc,
+            name,
+            name_len: raw_name.len() as u8,
+        })
+    }
+
     pub(crate) fn issuer(self) -> ActorReferenceId {
         match self {
             Self::DriveDeath(call) => call.issuer,
@@ -1722,6 +1746,7 @@ impl SessionCommand {
             Self::CarExplosion { issuer, .. } => issuer,
             Self::Energy(call) => call.issuer,
             Self::LoadDifferences(call) => call.issuer,
+            Self::CallSubroutine { issuer, .. } => issuer,
         }
     }
 
@@ -1731,6 +1756,7 @@ impl SessionCommand {
             Self::Explosion(call) => (call.pc, 49),
             Self::CarExplosion { pc, .. } => (pc, 169),
             Self::LoadDifferences(call) => (call.pc, 68),
+            Self::CallSubroutine { pc, .. } => (pc, 35),
             Self::Energy(call) => match call.change {
                 ScriptEnergyChange::SetEnergy { .. } => (call.pc, 102),
                 ScriptEnergyChange::PopCharacter => (call.pc, 216),

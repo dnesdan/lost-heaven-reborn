@@ -133,6 +133,17 @@ impl MissionContentOwner {
             // Player records create entities but contain only human data.
             2 => world.load_human_data(actor, &mut reader),
             4 => world.load_car_data(actor, &mut reader, arena).map(|_| ()),
+            5 => {
+                let mut program_reader = ProgramSliceReader::new(bytes);
+                world.load_detector_data(
+                    actor,
+                    &mut program_reader,
+                    patches.replacements(),
+                    self.mission_path.as_deref(),
+                    &ModelFrameLookup::borrow(arena, true),
+                    &mut self.memory,
+                )
+            }
             27 => world.load_entity_data(
                 actor,
                 &mut reader,
@@ -174,6 +185,9 @@ impl MissionContentOwner {
                     world.delete_actor_shot(actor, 1, &mut frames, &mut self.memory)
                 }
                 ActorVtable::Entity => world.delete_entity(actor, 1, &mut frames, &mut self.memory),
+                ActorVtable::Detector => {
+                    world.delete_detector(actor, 1, &mut frames, &mut self.memory)
+                }
                 ActorVtable::Car => world.delete_car(actor, 1, &mut frames, &mut self.memory),
                 _ => {
                     return Err(format!(
@@ -195,6 +209,7 @@ impl MissionContentOwner {
                 world.release_actor_shot(actor, &mut frames, &mut self.memory)
             }
             ActorVtable::Entity => world.release_entity(actor, &mut frames, &mut self.memory),
+            ActorVtable::Detector => world.release_detector(actor, &mut frames, &mut self.memory),
             ActorVtable::Car => world.release_car(actor, &mut frames, &mut self.memory),
             kind => return Err(format!("unsupported difference actor Release: {kind:?}")),
         }

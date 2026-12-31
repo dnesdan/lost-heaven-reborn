@@ -43,7 +43,7 @@ impl MissionLoadSession {
         }
         let kind = match (frame_actor, file_type) {
             (true, 2) => 27,
-            (_, 1 | 4 | 27 | 33) => file_type,
+            (_, 1 | 4 | 5 | 27 | 33) => file_type,
             _ => return Err(format!("unsupported difference actor type {file_type}")),
         };
         let content = &mut self
@@ -103,6 +103,9 @@ impl MissionLoadSession {
             ActorVtable::Entity => {
                 self.entity_game_init_in_session(scene, actor)?;
             }
+            ActorVtable::Detector => {
+                self.detector_game_init_in_session(scene, actor)?;
+            }
             ActorVtable::Car => {
                 self.car_game_init_in_session(scene, actor)?;
             }
@@ -155,6 +158,7 @@ impl MissionLoadSession {
                     world.base_game_done(&mut self.arena, actor)?
                 }
                 ActorVtable::Entity => self.entity_game_done_in_session(actor)?,
+                ActorVtable::Detector => self.detector_game_done_in_session(actor)?,
                 ActorVtable::Car => self.car_game_done_in_session(actor)?,
                 _ => return Err(format!("unsupported difference GameDone for {class:?}")),
             }

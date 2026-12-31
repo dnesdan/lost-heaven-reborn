@@ -2597,6 +2597,24 @@ fn dispatch_actor_programs(
             SessionCommand::LoadDifferences(command) => {
                 session.load_script_differences(state, command)
             }
+            SessionCommand::CallSubroutine { name, name_len, .. } => {
+                let sub_name = &name[..usize::from(name_len)];
+                let mut sub_budget = DispatchBudget::new(PER_TICK_SCRIPT_DISPATCH_BUDGET)
+                    .map_err(|error| format!("subroutine budget: {error:?}"))?;
+                match session.run_owned_global_program_in_world(
+                    sub_name,
+                    &mut super::SessionGameDiffPrograms,
+                    &mut sub_budget,
+                    diagnostic,
+                    GAME_INIT_PROGRAM_LOCALES,
+                ) {
+                    Ok(_) => Ok(()),
+                    Err(error) => Err(format!(
+                        "CALLSUBROUTINE {:?}: {error:?}",
+                        String::from_utf8_lossy(sub_name)
+                    )),
+                }
+            }
         };
         let call = state.session_calls.pop().expect("active session command");
         if (call.entered_death || matches!(call.command, SessionCommand::DriveDeath(_)))
@@ -3101,6 +3119,31 @@ fn step_actor_pass(
                     budget: actor_budget,
                     death_process_pending: false,
                 });
+            }
+            Ok(Err(RuntimeError::GlobalProgramOwnerUnavailable(name))) => {
+                let (_, pc, _) = inspect_program_frontier(
+                    actor_embedded_program(world, actor, kind),
+                    RuntimeStage::ProcessInterrupted,
+                );
+                if let Some(command) = SessionCommand::call_subroutine(actor, pc, name.as_bytes()) {
+                    return Some(SessionCaller {
+                        actor,
+                        kind,
+                        command,
+                        budget: actor_budget,
+                        death_process_pending,
+                    });
+                }
+                if state.record_frontier(ScriptActorFrontier {
+                    actor,
+                    kind,
+                    stage: RuntimeStage::ProcessInterrupted,
+                    program_counter: pc,
+                    opcode: Some(35),
+                    reason: format!("GlobalProgramOwnerUnavailable({name:?})"),
+                }) {
+                    report.newly_isolated_actors += 1;
+                }
             }
             Ok(Err(runtime_err)) => {
                 let (stage, pc, opcode) = inspect_program_frontier(
