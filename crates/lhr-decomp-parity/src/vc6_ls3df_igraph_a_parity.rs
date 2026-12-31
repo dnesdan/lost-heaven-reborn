@@ -1960,27 +1960,7 @@ impl IGraphCore {
     // VA 0x1006e790 | RVA 0x6e790 | ls3df/IGraph/IGraph.cpp:1634
     // ========================================================================
 
-    /// Initializes the window, Direct3D8 device, format tables, hardware workarounds,
-    /// DirectInput8, dynamic buffers, gamma detection, and optional render thread.
-    pub fn init(&mut self, host: &mut impl IGraphHost, desc: Option<&IGraphInitDesc>) -> i32 {
-        let Some(dll) = host.load_library("dpnhpast.dll") else {
-            host.dbg_printf("ERROR! DirectX version is lower 8.1 !");
-            return I3DERR_UNSUPPORTED;
-        };
-        host.free_library(dll);
-
-        let Some(init_desc) = desc else {
-            return I3DERR_INVALIDPARAMS;
-        };
-        self.init_desc = *init_desc;
-        self.close(host);
-        self.volume_stats = [0; 8];
-
-        if !host.register_window_class("LS3D", CS_CLASSDC, self.init_desc.hinstance) {
-            host.dbg_printf("IGraph::Init() - Error register window class !!");
-            return I3DERR_GENERIC;
-        }
-
+    fn init_create_windows(&mut self, host: &mut impl IGraphHost) -> Result<(), i32> {
         if (self.init_desc.flags & IGRAPH_FULLSCREEN) != 0 {
             self.init_desc.flags &= !IGRAPH_CHILD_WINDOW;
             self.init_desc.child_rect = WinRect::default();
@@ -2003,7 +1983,7 @@ impl IGraphCore {
             };
             self.main_hwnd = host.create_window_ex(&win);
             if self.main_hwnd == 0 {
-                return I3DERR_GENERIC;
+                return Err(I3DERR_GENERIC);
             }
             host.update_window(self.main_hwnd);
         } else {
@@ -2034,7 +2014,7 @@ impl IGraphCore {
             self.main_hwnd = host.create_window_ex(&win);
             if self.main_hwnd == 0 {
                 host.dbg_printf("IGraph::Init() - Error create m_MainHWnd !!");
-                return I3DERR_GENERIC;
+                return Err(I3DERR_GENERIC);
             }
             host.update_window(self.main_hwnd);
             if (self.init_desc.flags & IGRAPH_CHILD_WINDOW) != 0 {
@@ -2054,19 +2034,16 @@ impl IGraphCore {
                 self.child_hwnd = host.create_window_ex(&child);
                 if self.child_hwnd == 0 {
                     host.dbg_printf("IGraph::Init() - Error create m_ChildHWnd !!");
-                    return I3DERR_GENERIC;
+                    return Err(I3DERR_GENERIC);
                 }
                 host.update_window(self.child_hwnd);
             }
         }
-
         host.set_focus(self.main_hwnd);
-        if !host.d3d_create8(D3D_SDK_VERSION) {
-            host.dbg_printf("IGraph::Init() - Error create D3D8 object !!");
-            return I3DERR_GENERIC;
-        }
-        self.d3d8_created = true;
+        Ok(())
+    }
 
+    fn init_enumerate_modes_and_log_system(&mut self, host: &mut impl IGraphHost) {
         let mut num_modes = host.d3d_get_adapter_mode_count(self.init_desc.adapter);
         while num_modes > 0 {
             num_modes -= 1;
@@ -2143,12 +2120,17 @@ impl IGraphCore {
             }
             host.dbg_printf("");
         }
+    }
 
+    fn init_query_adapter_and_apply_caps(
+        &mut self,
+        host: &mut impl IGraphHost,
+    ) -> Result<(D3dDisplayMode, D3dCaps8), i32> {
         let mode = match host.d3d_get_adapter_display_mode(self.init_desc.adapter) {
             Ok(m) => m,
             Err(hr) => {
                 Self::log_dx_error(host, hr, 2137);
-                return I3DERR_GENERIC;
+                return Err(I3DERR_GENERIC);
             }
         };
         let id = match host.d3d_get_adapter_identifier(self.init_desc.adapter, D3DENUM_NO_WHQL_LEVEL)
@@ -2156,7 +2138,7 @@ impl IGraphCore {
             Ok(ident) => ident,
             Err(hr) => {
                 Self::log_dx_error(host, hr, 2141);
-                return I3DERR_GENERIC;
+                return Err(I3DERR_GENERIC);
             }
         };
         host.dbg_printf(&format!(
@@ -2187,7 +2169,7 @@ impl IGraphCore {
             Ok(c) => c,
             Err(hr) => {
                 Self::log_dx_error(host, hr, 2167);
-                return I3DERR_GENERIC;
+                return Err(I3DERR_GENERIC);
             }
         };
 
@@ -2276,8 +2258,14 @@ impl IGraphCore {
         }
         self.max_texture_width = caps.max_texture_width;
         self.max_texture_height = caps.max_texture_height;
+        Ok((mode, caps))
+    }
 
-        // Present parameters & back buffer format
+    fn init_configure_present_params(
+        &mut self,
+        host: &mut impl IGraphHost,
+        mode: &D3dDisplayMode,
+    ) -> Result<(), i32> {
         self.d3d_present_params = D3dPresentParameters::default();
         if (self.init_desc.flags & IGRAPH_FULLSCREEN) == 0 {
             self.d3d_present_params.windowed = true;
@@ -2340,7 +2328,7 @@ impl IGraphCore {
             }
             if self.d3d_present_params.back_buffer_format == D3DFMT_UNKNOWN {
                 host.dbg_printf("IGraph::Init() - Error. Useful BackBuffer format not found !!");
-                return I3DERR_GENERIC;
+                return Err(I3DERR_GENERIC);
             }
         }
 
@@ -2367,7 +2355,7 @@ impl IGraphCore {
         } else {
             if self.d3d_present_params.auto_depth_stencil_format == D3DFMT_UNKNOWN {
                 host.dbg_printf("IGraph::Init() - Error. Useful Z-Buffer format not found !!");
-                return I3DERR_GENERIC;
+                return Err(I3DERR_GENERIC);
             }
             if matches!(
                 self.d3d_present_params.auto_depth_stencil_format,
@@ -2438,7 +2426,13 @@ impl IGraphCore {
                 format_name(self.d3d_present_params.auto_depth_stencil_format)
             ));
         }
+        Ok(())
+    }
 
+    fn init_create_device_and_state(
+        &mut self,
+        host: &mut impl IGraphHost,
+    ) -> Result<D3dDisplayMode, i32> {
         if (self.init_desc.flags & IGRAPH_REFERENCE) != 0 {
             host.dbg_printf("\nIGraph::Init() - Warning. SLOW REFERENCE RASTERIZER used !!\n");
             self.d3d_dev_type = D3DDEVTYPE_REF;
@@ -2458,7 +2452,7 @@ impl IGraphCore {
         let hr = host.d3d_create_device(&create_desc);
         if hr < 0 {
             Self::log_dx_error(host, hr, 2547);
-            return I3DERR_GENERIC;
+            return Err(I3DERR_GENERIC);
         }
         self.d3d_device_created = true;
 
@@ -2484,7 +2478,7 @@ impl IGraphCore {
             Ok(m) => m,
             Err(hr) => {
                 Self::log_dx_error(host, hr, 2583);
-                return I3DERR_GENERIC;
+                return Err(I3DERR_GENERIC);
             }
         };
         self.d3d_viewport8 = Ls3dViewport {
@@ -2495,52 +2489,59 @@ impl IGraphCore {
             min_z: 0.0,
             max_z: 1.0,
         };
+        Ok(mode)
+    }
 
+    fn init_probe_texture_formats(
+        &mut self,
+        host: &mut impl IGraphHost,
+        adapter_format: u32,
+    ) -> Result<(), i32> {
         // Texture format probing (including the original's redundant first 16-bit pass).
-        if self.is_texture_format_ok(host, D3DFMT_R5G6B5, mode.format) {
+        if self.is_texture_format_ok(host, D3DFMT_R5G6B5, adapter_format) {
             self.texture_pixel_format = D3DFMT_R5G6B5;
-        } else if self.is_texture_format_ok(host, D3DFMT_X1R5G5B5, mode.format) {
+        } else if self.is_texture_format_ok(host, D3DFMT_X1R5G5B5, adapter_format) {
             self.texture_pixel_format = D3DFMT_X1R5G5B5;
-        } else if self.is_texture_format_ok(host, D3DFMT_A1R5G5B5, mode.format) {
+        } else if self.is_texture_format_ok(host, D3DFMT_A1R5G5B5, adapter_format) {
             self.texture_pixel_format = D3DFMT_A1R5G5B5;
         } else {
             host.dbg_printf("IGraph::Init() - Error. Useful 16bit texture format not found !!");
         }
-        if self.is_texture_format_ok(host, D3DFMT_R5G6B5, mode.format) {
+        if self.is_texture_format_ok(host, D3DFMT_R5G6B5, adapter_format) {
             self.texture_pixel_format = D3DFMT_R5G6B5;
-        } else if self.is_texture_format_ok(host, D3DFMT_X1R5G5B5, mode.format) {
+        } else if self.is_texture_format_ok(host, D3DFMT_X1R5G5B5, adapter_format) {
             self.texture_pixel_format = D3DFMT_X1R5G5B5;
-        } else if self.is_texture_format_ok(host, D3DFMT_A1R5G5B5, mode.format) {
+        } else if self.is_texture_format_ok(host, D3DFMT_A1R5G5B5, adapter_format) {
             self.texture_pixel_format = D3DFMT_A1R5G5B5;
         } else {
             host.dbg_printf("IGraph::Init() - Error. Useful 16bit texture format not found !!");
-            return I3DERR_BADTEXTUREFORMAT;
+            return Err(I3DERR_BADTEXTUREFORMAT);
         }
-        if self.is_texture_format_ok(host, D3DFMT_A1R5G5B5, mode.format) {
+        if self.is_texture_format_ok(host, D3DFMT_A1R5G5B5, adapter_format) {
             self.alpha1_texture_pixel_format = D3DFMT_A1R5G5B5;
         } else {
             host.dbg_printf(
                 "IGraph::Init() - Error. Useful 1bit Alpha texture format not found !!",
             );
-            return I3DERR_BADTEXTUREFORMAT;
+            return Err(I3DERR_BADTEXTUREFORMAT);
         }
-        if self.is_texture_format_ok(host, D3DFMT_A4R4G4B4, mode.format) {
+        if self.is_texture_format_ok(host, D3DFMT_A4R4G4B4, adapter_format) {
             self.alpha_texture_pixel_format = D3DFMT_A4R4G4B4;
-        } else if self.is_texture_format_ok(host, D3DFMT_A8R8G8B8, mode.format) {
+        } else if self.is_texture_format_ok(host, D3DFMT_A8R8G8B8, adapter_format) {
             self.alpha_texture_pixel_format = D3DFMT_A8R8G8B8;
         } else {
             host.dbg_printf("IGraph::Init() - Error. Useful Alpha texture format not found !!");
-            return I3DERR_BADTEXTUREFORMAT;
+            return Err(I3DERR_BADTEXTUREFORMAT);
         }
-        if self.is_texture_format_ok(host, D3DFMT_A8R8G8B8, mode.format) {
+        if self.is_texture_format_ok(host, D3DFMT_A8R8G8B8, adapter_format) {
             self.true_color_texture_pixel_format = D3DFMT_A8R8G8B8;
         }
         if (self.problem_flags & PROBLEM_NO_DXT) == 0 {
-            if self.is_texture_format_ok(host, D3DFMT_DXT1, mode.format) {
+            if self.is_texture_format_ok(host, D3DFMT_DXT1, adapter_format) {
                 self.hardware_caps |= HWCAPS_DXT;
                 self.dxt_texture_pixel_format = D3DFMT_DXT1;
             }
-            if self.is_texture_format_ok(host, D3DFMT_DXT3, mode.format) {
+            if self.is_texture_format_ok(host, D3DFMT_DXT3, adapter_format) {
                 self.hardware_caps |= HWCAPS_DXT;
                 self.dxt_alpha_texture_pixel_format = D3DFMT_DXT3;
             }
@@ -2582,11 +2583,18 @@ impl IGraphCore {
         host.dbg_printf(&format!("   DXT1 textures: {}", format_name(dxt1_fmt)));
         host.dbg_printf(&format!("   DXT3 textures: {}", format_name(dxt3_fmt)));
         host.dbg_printf("\n");
+        Ok(())
+    }
 
+    fn init_input_buffers_and_thread(
+        &mut self,
+        host: &mut impl IGraphHost,
+        caps: &D3dCaps8,
+    ) -> Result<(), i32> {
         let di_hr = host.di8_create(self.init_desc.hinstance, DIRECTINPUT_VERSION);
         if di_hr < 0 {
             Self::log_dx_error(host, di_hr, 2708);
-            return I3DERR_GENERIC;
+            return Err(I3DERR_GENERIC);
         }
         self.di8_created = true;
         self.left_handed_mouse = host.get_system_metrics(SM_SWAPBUTTON) != 0;
@@ -2633,6 +2641,57 @@ impl IGraphCore {
             self.texture_manager_thread_can_run = true;
             self.h_texture_manager = host.create_render_thread();
             host.set_thread_priority(self.h_texture_manager, THREAD_PRIORITY_NORMAL);
+        }
+        Ok(())
+    }
+
+    /// Initializes the window, Direct3D8 device, format tables, hardware workarounds,
+    /// DirectInput8, dynamic buffers, gamma detection, and optional render thread.
+    pub fn init(&mut self, host: &mut impl IGraphHost, desc: Option<&IGraphInitDesc>) -> i32 {
+        let Some(dll) = host.load_library("dpnhpast.dll") else {
+            host.dbg_printf("ERROR! DirectX version is lower 8.1 !");
+            return I3DERR_UNSUPPORTED;
+        };
+        host.free_library(dll);
+
+        let Some(init_desc) = desc else {
+            return I3DERR_INVALIDPARAMS;
+        };
+        self.init_desc = *init_desc;
+        self.close(host);
+        self.volume_stats = [0; 8];
+
+        if !host.register_window_class("LS3D", CS_CLASSDC, self.init_desc.hinstance) {
+            host.dbg_printf("IGraph::Init() - Error register window class !!");
+            return I3DERR_GENERIC;
+        }
+        if let Err(err) = self.init_create_windows(host) {
+            return err;
+        }
+
+        if !host.d3d_create8(D3D_SDK_VERSION) {
+            host.dbg_printf("IGraph::Init() - Error create D3D8 object !!");
+            return I3DERR_GENERIC;
+        }
+        self.d3d8_created = true;
+
+        self.init_enumerate_modes_and_log_system(host);
+        let (mode, caps) = match self.init_query_adapter_and_apply_caps(host) {
+            Ok(res) => res,
+            Err(err) => return err,
+        };
+        if let Err(err) = self.init_configure_present_params(host, &mode) {
+            return err;
+        }
+        let post_reset_mode = match self.init_create_device_and_state(host) {
+            Ok(m) => m,
+            Err(err) => return err,
+        };
+        if let Err(err) = self.init_probe_texture_formats(host, post_reset_mode.format) {
+            return err;
+        }
+        if let Err(err) = self.init_input_buffers_and_thread(host, &caps) {
+            return err;
         }
 
         self.clear(host, 0, 1.0, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER);

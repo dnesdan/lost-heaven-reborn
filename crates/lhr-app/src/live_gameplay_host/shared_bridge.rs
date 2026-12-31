@@ -1137,8 +1137,8 @@ pub fn hit_test_scene_selector_row(
     const MAX_VISIBLE: usize = 10;
     let msc = (W / 640.0).min(H / 360.0).clamp(0.25, 1.35);
     let pad_x = (20.0 * msc.clamp(0.6, 1.2)).max(4.0);
-    let header_h = (26.0 * msc.clamp(0.75, 1.15)).max(14.0).min(H * 0.24);
-    let footer_h = (26.0 * msc.clamp(0.75, 1.15)).max(12.0).min(H * 0.18);
+    let header_h = (26.0 * msc.clamp(0.75, 1.15)).clamp(14.0, H * 0.24);
+    let footer_h = (26.0 * msc.clamp(0.75, 1.15)).clamp(12.0, H * 0.18);
     let list_pad_y = (10.0 * msc.clamp(0.6, 1.15)).max(3.0);
     let row_h = (20.0 * msc.clamp(0.75, 1.15)).max(11.0);
     let max_panel_h = (H * 0.88).max(24.0);

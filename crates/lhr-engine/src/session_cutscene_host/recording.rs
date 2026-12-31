@@ -41,10 +41,10 @@ impl LiveCutsceneHostAdapter<'_> {
             return Err(format!("recording {name:?}: {error}"));
         }
         if !loaded || !host.is_playing() {
-            // VC6 C_program.cpp:3682: CMD_RECLOAD invokes cutscene.RecLoad(name)
-            // and unconditionally advances to NextCommand(NULL) even when no
-            // RECADDACTOR entry matched in the active scene.
-            if kind == Recording::Partial {
+            // VC6 C_program.cpp:3682: in retail permissive mode, CMD_RECLOAD
+            // invokes cutscene.RecLoad(name) and advances to NextCommand(NULL)
+            // even when no RECADDACTOR entry matched in the active scene.
+            if kind == Recording::Partial && self.arena.permissive_original_data() {
                 return Ok(());
             }
             return Err(format!("invalid or unplayable recording {name:?}"));

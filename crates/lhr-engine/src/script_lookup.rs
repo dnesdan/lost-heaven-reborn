@@ -84,6 +84,10 @@ pub trait LookupWorldBackend {
     /// Explicit admission for Game.exe's CRT comparator. This locale state is
     /// independent of the LS3DF CRT state used by FrameLookupBackend.
     fn diagnostic_default_c_locale(&self) -> bool;
+    /// Whether retail original-data tolerances (`permissive_original_data`) are active.
+    fn permissive_original_data(&self) -> bool {
+        false
+    }
     fn owner(&self) -> Result<Option<ActorReferenceId>, LookupError>;
     fn actor_frame(&self, actor: ActorReferenceId)
         -> Result<Option<FrameReferenceId>, LookupError>;

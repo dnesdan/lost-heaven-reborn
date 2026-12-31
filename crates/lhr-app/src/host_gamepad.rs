@@ -613,10 +613,10 @@ mod platform {
                     continue;
                 }
                 // SAFETY: `module` is a non-null HMODULE returned by `LoadLibraryA`,
-                // and both symbol names are static NUL-terminated ASCII strings.
-                let get_proc = unsafe { GetProcAddress(module, b"XInputGetState\0".as_ptr()) };
+                // and both symbol names are static NUL-terminated ASCII C strings.
+                let get_proc = unsafe { GetProcAddress(module, c"XInputGetState".as_ptr().cast()) };
                 // SAFETY: same as above.
-                let set_proc = unsafe { GetProcAddress(module, b"XInputSetState\0".as_ptr()) };
+                let set_proc = unsafe { GetProcAddress(module, c"XInputSetState".as_ptr().cast()) };
                 if get_proc.is_null() || set_proc.is_null() {
                     // SAFETY: `module` was returned by `LoadLibraryA` above and is not retained.
                     unsafe {

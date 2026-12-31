@@ -191,9 +191,10 @@ impl LodVertexBuffer {
         let at = self.at(index)?;
         let bytes = self.bytes.try_borrow().ok()?;
         let word = |i: usize| {
-            bytes
-                .get(at + 4 * i..at + 4 * i + 4)
-                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            let start = at.checked_add(4 * i)?;
+            let end = start.checked_add(4)?;
+            let raw: [u8; 4] = bytes.get(start..end)?.try_into().ok()?;
+            Some(f32::from_le_bytes(raw))
         };
         Some([word(0)?, word(1)?, word(2)?])
     }
@@ -511,25 +512,26 @@ impl CollisionLevel {
         if self.data.len() < LEVEL_HEADER_BYTES {
             return None;
         }
-        let f = |at| self.float(at).expect("level header");
         Some(CollisionLevelGrid {
-            min_x: f(0x0),
-            min_z: f(0x4),
-            max_x: f(0x8),
-            max_z: f(0xc),
-            cell_size_x: f(0x10),
-            cell_size_z: f(0x14),
-            width: self.word(0x18).expect("level header") as i32,
-            height: self.word(0x1c).expect("level header") as i32,
-            dyn_cell_size: f(0x20),
+            min_x: self.float(0x0)?,
+            min_z: self.float(0x4)?,
+            max_x: self.float(0x8)?,
+            max_z: self.float(0xc)?,
+            cell_size_x: self.float(0x10)?,
+            cell_size_z: self.float(0x14)?,
+            width: self.word(0x18)? as i32,
+            height: self.word(0x1c)? as i32,
+            dyn_cell_size: self.float(0x20)?,
         })
     }
 
     /// The face's stored plane (`normal`, `d`), read from its record.
     pub fn triangle_plane(&self, index: usize) -> Option<[f32; 4]> {
         let raw = self.bytes(self.face_record(index)? + 16, 16)?;
-        let mut plane =
-            std::array::from_fn(|i| f32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap()));
+        let mut plane = std::array::from_fn(|i| {
+            let at = i * 4;
+            f32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]])
+        });
         if self.permissive_original_data {
             for value in &mut plane {
                 *value = sanitize_collision_scalar(*value);
@@ -712,7 +714,12 @@ impl CollisionLevel {
             .volumes
             .get_mut(slot)
             .ok_or_else(|| format!("unbound collision volume {primitive:?}"))?;
-        let current = u32::from_le_bytes(self.data[base..base + 4].try_into().unwrap());
+        let current = u32::from_le_bytes([
+            self.data[base],
+            self.data[base + 1],
+            self.data[base + 2],
+            self.data[base + 3],
+        ]);
         let updated = current | bits;
         self.data[base..base + 4].copy_from_slice(&updated.to_le_bytes());
         volume.properties = updated;
@@ -789,7 +796,14 @@ impl CollisionLevel {
                 .checked_mul(primitive.kind.stride() as i64)?,
         )?;
         let raw = self.bytes(base, primitive.kind.stride())?;
-        let f = |offset: usize| f32::from_le_bytes(raw[offset..offset + 4].try_into().unwrap());
+        let f = |offset: usize| {
+            f32::from_le_bytes([
+                raw[offset],
+                raw[offset + 1],
+                raw[offset + 2],
+                raw[offset + 3],
+            ])
+        };
         let f3 = |offset: usize| [f(offset), f(offset + 4), f(offset + 8)];
         let f16 = |offset: usize| std::array::from_fn(|i| f(offset + i * 4));
         Some(match primitive.kind {
@@ -832,7 +846,10 @@ impl CollisionLevel {
         let count_at = if kind == PrimitiveKind::Triangle {
             FACE_COUNT
         } else {
-            VOLUME_ARRAYS.iter().find(|(k, _)| *k == kind).unwrap().1
+            let Some(&(_, count_at)) = VOLUME_ARRAYS.iter().find(|(k, _)| *k == kind) else {
+                return CellVolume::Unresolved(word);
+            };
+            count_at
         };
         let offset = (word & 0x00ff_ffff) as usize;
         let count = self.count(count_at).unwrap_or(0) as usize;
@@ -907,7 +924,12 @@ enum LinkRead {
 impl LinkBlock {
     fn link_offset(&self, link: usize) -> usize {
         let at = HEADER_BYTES + link * 4;
-        u32::from_le_bytes(self.bytes[at..at + 4].try_into().unwrap()) as usize
+        u32::from_le_bytes([
+            self.bytes[at],
+            self.bytes[at + 1],
+            self.bytes[at + 2],
+            self.bytes[at + 3],
+        ]) as usize
     }
     /// Offsets relative to the header made pointers into the names
     /// (g_c_glob.cpp:146-150); anything outside the names block is a host
@@ -932,9 +954,8 @@ impl LinkBlock {
         if self.touches_pointer(at, at + 4) {
             return None;
         }
-        Some(LinkRead::Bytes(u32::from_le_bytes(
-            self.bytes[at..at + 4].try_into().unwrap(),
-        )))
+        let raw: [u8; 4] = self.bytes.get(at..at.checked_add(4)?)?.try_into().ok()?;
+        Some(LinkRead::Bytes(u32::from_le_bytes(raw)))
     }
     fn write_word(&mut self, at: usize, word: Option<LinkWord>) {
         let cut: Vec<usize> = self
@@ -1154,8 +1175,14 @@ impl GameCollision {
             return Err(LoadCollisionError::DynamicObjectsPresent(objects));
         }
         self.step_actor = None;
-        self.delete_colls_level()
-            .expect("no listed object, checked above");
+        self.delete_colls_level().map_err(|err| match err {
+            DynamicCollisionError::ObjectsRemain(count) => {
+                LoadCollisionError::DynamicObjectsPresent(count)
+            }
+            DynamicCollisionError::ForeignCell(_) => {
+                LoadCollisionError::DynamicObjectsPresent(objects)
+            }
+        })?;
         self.progress = LoadCollisionProgress::default();
         let fail = |stage| move |error| LoadCollisionError::Scene { stage, error };
         let Some(mut bytes) = scene
@@ -1167,13 +1194,17 @@ impl GameCollision {
         // dtaRead(0x18) keeps the bytes that exist, so the magic compare at
         // 0x5c2bc0 sees a short file's real first word; only a matching
         // magic goes on to need the whole header.
-        if bytes.len() >= 4 && u32::from_le_bytes(bytes[..4].try_into().unwrap()) != KLZ_MAGIC {
+        if bytes.len() >= 4
+            && u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) != KLZ_MAGIC
+        {
             return Ok(LoadCollisionOutcome::MagicMismatch);
         }
         if bytes.len() < HEADER_BYTES {
             return Err(LoadCollisionError::TruncatedHeader);
         }
-        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let word = |at: usize| {
+            u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+        };
         let data_offset = word(8) as usize;
         let link_count = word(12) as usize;
         if data_offset > bytes.len() {
@@ -1250,18 +1281,23 @@ impl GameCollision {
         let Some(grid) = level.grid() else {
             return Err(LoadCollisionError::LevelHeader);
         };
-        let header = |at| i64::from(level.count(at).expect("level header"));
+        let header = |at| {
+            level
+                .count(at)
+                .map(i64::from)
+                .ok_or(LoadCollisionError::LevelHeader)
+        };
         let faces = LEVEL_HEADER_BYTES as i64
             + 4 * (i64::from(grid.width) + 1)
             + 4 * (i64::from(grid.height) + 2);
-        let mut cursor = faces + header(FACE_COUNT) * 32;
-        let volumes = VOLUME_ARRAYS.map(|(kind, count_at)| {
-            let start = cursor;
-            cursor += header(count_at) * kind.stride() as i64;
-            start
-        });
+        let mut cursor = faces + header(FACE_COUNT)? * 32;
+        let mut volumes = [0i64; 5];
+        for (slot, (kind, count_at)) in volumes.iter_mut().zip(VOLUME_ARRAYS) {
+            *slot = cursor;
+            cursor += header(count_at)? * kind.stride() as i64;
+        }
         let vertices = cursor;
-        let cells = vertices + header(VERTEX_COUNT) * 12 + 4;
+        let cells = vertices + header(VERTEX_COUNT)? * 12 + 4;
         level.layout = Some(LevelLayout {
             faces,
             volumes,
@@ -1273,7 +1309,10 @@ impl GameCollision {
         // 0x5c2e05..0x5c2efb: each volume's frame index replaced by the
         // link's frame, AABBs, XTOBBs, cylinders, OBBs, spheres.
         for (array, (kind, count_at)) in VOLUME_ARRAYS.into_iter().enumerate() {
-            for index in 0..level.count(count_at).expect("level header") as usize {
+            let volume_count = level
+                .count(count_at)
+                .ok_or(LoadCollisionError::LevelHeader)? as usize;
+            for index in 0..volume_count {
                 let primitive = PrimitiveId { kind, index };
                 let at = volumes[array] + (index * kind.stride()) as i64;
                 let (Some(properties), Some(link)) = (level.word(at), level.word(at + 4)) else {
@@ -1324,12 +1363,23 @@ impl GameCollision {
         // 0x5c2f6c..0x5c3248: faces bound to their vertices; a frame face
         // without vertices, or with near-coincident corners, is disabled.
         // Frame corners are read from the live buffer as they are bound.
-        for index in 0..level.count(FACE_COUNT).expect("level header") as usize {
+        let face_count = level
+            .count(FACE_COUNT)
+            .ok_or(LoadCollisionError::LevelHeader)? as usize;
+        for index in 0..face_count {
             let at = faces + index as i64 * 32;
             let record = level
                 .bytes(at, 16)
                 .ok_or(LoadCollisionError::FaceRecord { triangle: index })?;
-            let w = |i: usize| u32::from_le_bytes(record[i * 4..i * 4 + 4].try_into().unwrap());
+            let w = |i: usize| {
+                let off = i * 4;
+                u32::from_le_bytes([
+                    record[off],
+                    record[off + 1],
+                    record[off + 2],
+                    record[off + 3],
+                ])
+            };
             let mut properties = w(0);
             let indices = [w(1), w(2), w(3)].map(|v| v as u16);
             let link = (w(1) >> 16) as u16;
@@ -1411,7 +1461,9 @@ impl GameCollision {
                 .word(cursor)
                 .filter(|_| level.bytes(cursor, CELL_HEADER_BYTES as usize).is_some())
                 .ok_or(LoadCollisionError::CellRecord { cell })?;
-            let max_y = level.float(cursor + 12).expect("cell header");
+            let max_y = level
+                .float(cursor + 12)
+                .ok_or(LoadCollisionError::CellRecord { cell })?;
             let words = cursor + CELL_HEADER_BYTES;
             let references = (0..i64::from(count))
                 .map(|i| {
@@ -1494,7 +1546,7 @@ fn grant_coherence<E>(level: &mut CollisionLevel) -> Result<(), LoadCollisionErr
                 let volume = level
                     .volume_slot(primitive)
                     .and_then(|slot| level.volumes.get(slot))
-                    .expect("resolved volume");
+                    .ok_or(LoadCollisionError::CellReference { cell, reference })?;
                 if volume.properties & VOLF_SKIP_COHERENCE == 0 {
                     return Err(LoadCollisionError::NonFaceClassification { primitive });
                 }

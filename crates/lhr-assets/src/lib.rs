@@ -796,27 +796,71 @@ pub fn parse_four_ds_position_animation(
     })
 }
 
+#[derive(Default)]
+struct FourDsQuotas {
+    vertices: usize,
+    indices: usize,
+    skin_weights: usize,
+    morph_samples: usize,
+    morph_channels: usize,
+    morph_bytes: usize,
+    occluder_bytes: usize,
+    sector_bytes: usize,
+    mirror_bytes: usize,
+}
+
 fn parse_four_ds_impl(
     b: &[u8],
     opts: FourDsParseOptions,
 ) -> Result<(Model, u8, Vec<BillboardSource>)> {
-    let FourDsParseOptions {
-        scene,
-        allow_animation,
-        allow_skin,
-        allow_morph,
-        allow_billboard,
-        allow_plain_morph,
-        sanitize_nonfinite,
-    } = opts;
     if b.len() > MAX_BYTES {
         return err("4DS exceeds 64 MiB quota");
     }
-    let mut r = FourDsReader::new(b, sanitize_nonfinite);
+    let mut r = FourDsReader::new(b, opts.sanitize_nonfinite);
     if r.take(4)? != b"4DS\0" || r.u16()? != 29 {
         return err("expected 4DS version 29");
-    };
+    }
     r.take(8)?;
+    let materials = parse_four_ds_materials(&mut r, opts)?;
+    let count = r.u16()? as usize;
+    if count > 16384 {
+        return err("frame quota exceeded");
+    }
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut quotas = FourDsQuotas::default();
+    let mut unsupported_billboard = false;
+    let mut billboards = Vec::new();
+    for _ in 0..count {
+        let (frame, billboard) =
+            parse_four_ds_frame(&mut r, opts, materials.len(), &frames, &mut quotas)?;
+        unsupported_billboard |= frame.visual == Some(4);
+        if let Some(source) = billboard {
+            billboards.push(source);
+        }
+        frames.push(frame);
+    }
+    let load_animation_count = r.u8()?;
+    if load_animation_count != 0 && !opts.allow_animation {
+        return err("animated model unsupported");
+    }
+    if r.r.p != b.len() {
+        return err("trailing bytes after 4DS");
+    }
+    validate_four_ds_frames(&frames)?;
+    if unsupported_billboard && !opts.allow_billboard {
+        return err(UNSUPPORTED_BILLBOARD);
+    }
+    Ok((
+        Model { materials, frames },
+        load_animation_count,
+        billboards,
+    ))
+}
+
+fn parse_four_ds_materials(
+    r: &mut FourDsReader<'_>,
+    opts: FourDsParseOptions,
+) -> Result<Vec<Material>> {
     let count = r.u16()? as usize;
     let mut materials = Vec::new();
     for _ in 0..count {
@@ -825,7 +869,7 @@ fn parse_four_ds_impl(
         let mut diffuse = r.vec()?;
         let emission: [f32; 3] = r.vec()?;
         let mut opacity = r.f_or(1.0)?;
-        if !scene
+        if !opts.scene
             && (flags & (0x80000 | 0x01000000 | 0x04000000 | 0x20000000 | 0x40000000 | 0x80000000)
                 != 0
                 || opacity != 1.
@@ -833,7 +877,7 @@ fn parse_four_ds_impl(
         {
             return err("unsupported alpha, reflection, emissive or animated material");
         }
-        if sanitize_nonfinite {
+        if opts.sanitize_nonfinite {
             for channel in ambient.iter_mut().chain(diffuse.iter_mut()) {
                 *channel = channel.clamp(0.0, 1.0);
             }
@@ -892,532 +936,173 @@ fn parse_four_ds_impl(
             animation,
         });
     }
-    let count = r.u16()? as usize;
-    if count > 16384 {
-        return err("frame quota exceeded");
+    Ok(materials)
+}
+
+fn parse_four_ds_frame(
+    r: &mut FourDsReader<'_>,
+    opts: FourDsParseOptions,
+    materials_len: usize,
+    frames: &[Frame],
+    quotas: &mut FourDsQuotas,
+) -> Result<(Frame, Option<BillboardSource>)> {
+    let kind = r.u8()?;
+    if kind != 1
+        && kind != 6
+        && !(opts.scene && [2, 5, 7, 10, 12].contains(&kind))
+        && !(opts.allow_skin && kind == 10)
+    {
+        return err("unsupported frame type; only static visual and dummy supported");
+    }
+    let visual = if kind == 1 { Some(r.u8()?) } else { None };
+    let mut render_flags = 0;
+    let mut logic_flags = 0;
+    if let Some(visual) = visual {
+        if opts.allow_skin && visual == 3 && !opts.allow_morph {
+            return err("unsupported visual type 3; morph singlemesh unsupported");
+        }
+        if visual > 1
+            && visual != 4
+            && !(opts.scene && (visual == 6 || visual == 8))
+            && !(opts.allow_skin && visual == 2)
+            && !(opts.allow_morph && visual == 3)
+            && !(opts.allow_plain_morph && visual == 5)
+        {
+            return Err(Error(format!(
+                "unsupported visual type {visual}; only standard static mesh supported"
+            )));
+        }
+        render_flags = r.u8()?;
+        logic_flags = r.u8()?;
+    }
+    let parent = r.u16()? as usize;
+    let position = r.vec()?;
+    let scale = r.vec_or(1.0)?;
+    if !opts.scene && scale.iter().any(|x| *x <= 0.) {
+        return err("nonpositive scale unsupported");
+    }
+    let mut rotation_wxyz: [f32; 4] = r.vec()?;
+    if rotation_wxyz
+        .iter()
+        .map(|x| (*x as f64).powi(2))
+        .sum::<f64>()
+        < 1e-20
+    {
+        if opts.sanitize_nonfinite {
+            rotation_wxyz = [1.0, 0.0, 0.0, 0.0];
+        } else {
+            return err("zero quaternion");
+        }
+    }
+    let culling = r.u8()?;
+    let name_start = r.r.p;
+    let name = if opts.scene {
+        source_string(&mut r.r)?
+    } else {
+        r.string()?
     };
-    let mut frames: Vec<Frame> = Vec::new();
-    let mut total_vertices = 0usize;
-    let mut total_indices = 0usize;
-    let mut total_skin_weights = 0usize;
-    let mut total_morph_samples = 0usize;
-    let mut total_morph_channels = 0usize;
-    let mut total_morph_bytes = 0usize;
-    let mut total_occluder_bytes = 0usize;
-    let mut total_sector_bytes = 0usize;
-    let mut total_mirror_bytes = 0usize;
-    let mut unsupported_billboard = false;
-    let mut billboards = Vec::new();
-    for _ in 0..count {
-        let kind = r.u8()?;
-        if kind != 1
-            && kind != 6
-            && !(scene && [2, 5, 7, 10, 12].contains(&kind))
-            && !(allow_skin && kind == 10)
-        {
-            return err("unsupported frame type; only static visual and dummy supported");
-        };
-        let visual = if kind == 1 { Some(r.u8()?) } else { None };
-        let mut render_flags = 0;
-        let mut logic_flags = 0;
-        if let Some(visual) = visual {
-            if allow_skin && visual == 3 && !allow_morph {
-                return err("unsupported visual type 3; morph singlemesh unsupported");
-            }
-            if visual > 1
-                && visual != 4
-                && !(scene && (visual == 6 || visual == 8))
-                && !(allow_skin && visual == 2)
-                && !(allow_morph && visual == 3)
-                && !(allow_plain_morph && visual == 5)
-            {
-                return Err(Error(format!(
-                    "unsupported visual type {visual}; only standard static mesh supported"
-                )));
-            };
-            unsupported_billboard |= visual == 4;
-            render_flags = r.u8()?;
-            logic_flags = r.u8()?;
+    let name_bytes = r.r.b[name_start + 1..r.r.p].to_vec();
+    let property_length = r.u8()? as usize;
+    let properties = r.take(property_length)?.to_vec();
+    let mut dummy_bounds = None;
+    let mut light = None;
+    let mut joint = None;
+    let mut target = None;
+    let mut occluder = None;
+    let mut sector = None;
+    let mut lensflare = None;
+    let mut mirror = None;
+    let mut lods: Vec<Lod> = Vec::new();
+    let mut instance = None;
+    if kind == 6 {
+        let bytes = r.take(24)?;
+        dummy_bounds = Some(std::array::from_fn(|row| {
+            std::array::from_fn(|column| {
+                let offset = (row * 3 + column) * 4;
+                f32::from_le_bytes([
+                    bytes[offset],
+                    bytes[offset + 1],
+                    bytes[offset + 2],
+                    bytes[offset + 3],
+                ])
+            })
+        }));
+    } else if kind == 10 {
+        // The PC suffix is one fixed 68-byte record. Keep its words raw;
+        // numeric and binding validation belong to consumers of the joint.
+        let bytes = r.take(68)?;
+        joint = Some(JointRecord {
+            bone_matrix: std::array::from_fn(|i| {
+                let p = i * 4;
+                f32::from_le_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]])
+            }),
+            index: u32::from_le_bytes([bytes[64], bytes[65], bytes[66], bytes[67]]),
+        });
+    } else if kind == 2 {
+        light = Some(LightRecord {
+            mode: r.u32()?,
+            light_type: r.u32()?,
+            power: f32::from_bits(r.u32()?),
+            diffuse: r.raw_vec()?,
+            range: r.raw_vec()?,
+            cone: r.raw_vec()?,
+        });
+    } else if kind == 5 || kind == 12 {
+        (occluder, sector) = parse_four_ds_sector_or_occluder(r, kind, quotas)?;
+    } else if visual == Some(6) {
+        lensflare = Some(parse_four_ds_lensflare(r, materials_len)?);
+    } else if visual == Some(8) {
+        mirror = Some(parse_four_ds_mirror(r, quotas)?);
+    } else if kind == 7 {
+        let flags = r.u16()?;
+        let count = r.u8()? as usize;
+        let mut frame_indices = Vec::with_capacity(count);
+        for _ in 0..count {
+            frame_indices.push(r.u16()?);
         }
-        let parent = r.u16()? as usize;
-        let position = r.vec()?;
-        let scale = r.vec_or(1.0)?;
-        if !scene && scale.iter().any(|x| *x <= 0.) {
-            return err("nonpositive scale unsupported");
-        };
-        let mut rotation_wxyz: [f32; 4] = r.vec()?;
-        if rotation_wxyz
-            .iter()
-            .map(|x| (*x as f64).powi(2))
-            .sum::<f64>()
-            < 1e-20
-        {
-            if sanitize_nonfinite {
-                rotation_wxyz = [1.0, 0.0, 0.0, 0.0];
-            } else {
-                return err("zero quaternion");
-            }
-        };
-        let culling = r.u8()?;
-        let name_start = r.r.p;
-        let name = if scene {
-            source_string(&mut r.r)?
+        target = Some(TargetRecord {
+            flags,
+            frame_indices,
+        });
+    } else {
+        (instance, lods) =
+            parse_four_ds_mesh_lods(r, visual, opts.scene, materials_len, quotas)?;
+    }
+    let skin = if matches!(visual, Some(2 | 3)) {
+        Some(parse_four_ds_skin_suffix(
+            r,
+            lods.len(),
+            &mut quotas.skin_weights,
+        )?)
+    } else {
+        None
+    };
+    let morph = if matches!(visual, Some(3 | 5)) {
+        Some(parse_four_ds_morph_suffix(
+            r, instance, frames, &lods, quotas,
+        )?)
+    } else {
+        None
+    };
+    // A billboard shares the standard mesh/instance layout, then always
+    // stores five additional axis/mode bytes, including for mesh instances.
+    // Consume and validate extents, but never return it as a renderable model.
+    let billboard = if visual == Some(4) {
+        let raw = r.take(5)?;
+        if opts.allow_billboard {
+            Some(BillboardSource {
+                frame_index: frames.len(),
+                rot_axis_word: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+                axis_mode_byte: raw[4],
+            })
         } else {
-            r.string()?
-        };
-        let name_bytes = r.r.b[name_start + 1..r.r.p].to_vec();
-        let property_length = r.u8()? as usize;
-        let properties = r.take(property_length)?.to_vec();
-        let mut dummy_bounds = None;
-        let mut light = None;
-        let mut joint = None;
-        let mut target = None;
-        let mut occluder = None;
-        let mut sector = None;
-        let mut skin = None;
-        let mut morph = None;
-        let mut lensflare = None;
-        let mut mirror = None;
-        let mut lods: Vec<Lod> = Vec::new();
-        let mut instance = None;
-        if kind == 6 {
-            let bytes = r.take(24)?;
-            dummy_bounds = Some(std::array::from_fn(|row| {
-                std::array::from_fn(|column| {
-                    let offset = (row * 3 + column) * 4;
-                    f32::from_le_bytes([
-                        bytes[offset],
-                        bytes[offset + 1],
-                        bytes[offset + 2],
-                        bytes[offset + 3],
-                    ])
-                })
-            }));
-        } else if kind == 10 {
-            // The PC suffix is one fixed 68-byte record. Keep its words raw;
-            // numeric and binding validation belong to consumers of the joint.
-            let bytes = r.take(68)?;
-            joint = Some(JointRecord {
-                bone_matrix: std::array::from_fn(|i| {
-                    let p = i * 4;
-                    f32::from_le_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]])
-                }),
-                index: u32::from_le_bytes([bytes[64], bytes[65], bytes[66], bytes[67]]),
-            });
-        } else if kind == 2 {
-            light = Some(LightRecord {
-                mode: r.u32()?,
-                light_type: r.u32()?,
-                power: f32::from_bits(r.u32()?),
-                diffuse: r.raw_vec()?,
-                range: r.raw_vec()?,
-                cone: r.raw_vec()?,
-            });
-        } else if kind == 5 || kind == 12 {
-            let sector_header = if kind == 5 {
-                Some([r.u32()?, r.u32()?])
-            } else {
-                None
-            };
-            let vertices = r.u32()? as usize;
-            let faces = r.u32()? as usize;
-            if vertices > 1_000_000 || faces > 1_000_000 {
-                return err("sector/occluder quota exceeded");
-            }
-            let geometry_bytes = vertices
-                .checked_mul(12)
-                .and_then(|bytes| faces.checked_mul(6).and_then(|n| bytes.checked_add(n)))
-                .ok_or_else(|| Error("sector/occluder extent overflow".into()))?;
-            if kind == 12 {
-                // Retained storage is bounded in aggregate as well as by the
-                // existing per-record host count policy; neither is a native limit.
-                total_occluder_bytes = total_occluder_bytes
-                    .checked_add(geometry_bytes)
-                    .filter(|&bytes| bytes <= MAX_BYTES)
-                    .ok_or_else(|| Error("occluder decoded storage quota exceeded".into()))?;
-                // Prove the complete source extent before allocating either array.
-                let bytes = r.take(geometry_bytes)?;
-                let (vertex_bytes, face_bytes) = bytes.split_at(vertices * 12);
-                occluder = Some(OccluderRecord {
-                    vertices: vertex_bytes
-                        .as_chunks::<12>()
-                        .0
-                        .iter()
-                        .map(|vertex| {
-                            std::array::from_fn(|i| {
-                                let p = i * 4;
-                                f32::from_le_bytes([
-                                    vertex[p],
-                                    vertex[p + 1],
-                                    vertex[p + 2],
-                                    vertex[p + 3],
-                                ])
-                            })
-                        })
-                        .collect(),
-                    faces: face_bytes
-                        .as_chunks::<6>()
-                        .0
-                        .iter()
-                        .map(|face| {
-                            std::array::from_fn(|i| {
-                                let p = i * 2;
-                                u16::from_le_bytes([face[p], face[p + 1]])
-                            })
-                        })
-                        .collect(),
-                });
-            } else {
-                let header = sector_header.ok_or_else(|| Error("missing sector header".into()))?;
-                sector = Some(read_sector_suffix(
-                    &mut r.r,
-                    vertices,
-                    faces,
-                    geometry_bytes,
-                    header,
-                    &mut total_sector_bytes,
-                )?);
-            }
-        } else if visual == Some(6) {
-            // I3D_lensflare::LoadImage reads the common frame first, then a
-            // byte count and six bytes per glow. No mesh or instance follows.
-            let count = r.u8()? as usize;
-            let bytes = r.take(count * 6)?;
-            let mut glows = Vec::with_capacity(count);
-            for glow in bytes.as_chunks::<6>().0 {
-                let material_id = u16::from_le_bytes([glow[4], glow[5]]) as usize;
-                if material_id == 0 || material_id > materials.len() {
-                    return err("lensflare material reference outside table");
-                }
-                glows.push(LensflareGlowRecord {
-                    position: f32::from_le_bytes([glow[0], glow[1], glow[2], glow[3]]),
-                    material: material_id - 1,
-                });
-            }
-            lensflare = Some(LensflareRecord { glows });
-        } else if visual == Some(8) {
-            // I3D_mirror::LoadImage reads vis_bound (40 bytes), then
-            // view_box/color/range/num_verts/num_faces (88 bytes), then
-            // packed vertices (num_verts * 12) and faces (num_faces * 6).
-            let bbox_min = r.raw_vec()?;
-            let bbox_max = r.raw_vec()?;
-            let bsphere_pos = r.raw_vec()?;
-            let bsphere_radius = f32::from_bits(r.u32()?);
-            let view_box = r.raw_vec()?;
-            let color = r.raw_vec()?;
-            let range = f32::from_bits(r.u32()?);
-            let num_verts = r.u32()? as i32;
-            let num_faces = r.u32()? as i32;
-            if !(0..=1_000_000).contains(&num_verts) || !(0..=1_000_000).contains(&num_faces) {
-                return err("mirror quota exceeded");
-            }
-            let vertices_count = num_verts as usize;
-            let faces_count = num_faces as usize;
-            let geometry_bytes = vertices_count
-                .checked_mul(12)
-                .and_then(|bytes| {
-                    faces_count
-                        .checked_mul(6)
-                        .and_then(|n| bytes.checked_add(n))
-                })
-                .ok_or_else(|| Error("mirror extent overflow".into()))?;
-            total_mirror_bytes = total_mirror_bytes
-                .checked_add(geometry_bytes)
-                .filter(|&bytes| bytes <= MAX_BYTES)
-                .ok_or_else(|| Error("mirror decoded storage quota exceeded".into()))?;
-            let bytes = r.take(geometry_bytes)?;
-            let (vertex_bytes, face_bytes) = bytes.split_at(vertices_count * 12);
-            mirror = Some(MirrorRecord {
-                bbox_min,
-                bbox_max,
-                bsphere_pos,
-                bsphere_radius,
-                view_box,
-                color,
-                range,
-                vertices: vertex_bytes
-                    .as_chunks::<12>()
-                    .0
-                    .iter()
-                    .map(|vertex| {
-                        std::array::from_fn(|i| {
-                            let p = i * 4;
-                            f32::from_le_bytes([
-                                vertex[p],
-                                vertex[p + 1],
-                                vertex[p + 2],
-                                vertex[p + 3],
-                            ])
-                        })
-                    })
-                    .collect(),
-                faces: face_bytes
-                    .as_chunks::<6>()
-                    .0
-                    .iter()
-                    .map(|face| {
-                        std::array::from_fn(|i| {
-                            let p = i * 2;
-                            u16::from_le_bytes([face[p], face[p + 1]])
-                        })
-                    })
-                    .collect(),
-            });
-        } else if kind == 7 {
-            let flags = r.u16()?;
-            let count = r.u8()? as usize;
-            let mut frame_indices = Vec::with_capacity(count);
-            for _ in 0..count {
-                frame_indices.push(r.u16()?);
-            }
-            target = Some(TargetRecord {
-                flags,
-                frame_indices,
-            });
-        } else {
-            let id = r.u16()? as usize;
-            if id != 0 {
-                if matches!(visual, Some(2 | 3)) {
-                    return err("unsupported singlemesh instance");
-                }
-                instance = Some(id - 1)
-            } else {
-                let n = r.u8()?;
-                if n > 16 {
-                    return err("LOD quota exceeded");
-                };
-                for _ in 0..n {
-                    let distance = r.f()?;
-                    let source_count = r.u16()?;
-                    let n = if source_count == u16::MAX {
-                        lods.first()
-                            .ok_or_else(|| Error("UV-only LOD requires an earlier LOD0".into()))?
-                            .vertices
-                            .len()
-                    } else {
-                        source_count as usize
-                    };
-                    total_vertices += n;
-                    if total_vertices > 1_000_000 {
-                        return err("vertex quota exceeded");
-                    };
-                    let mut vertices = Vec::new();
-                    let uv_only = if source_count == u16::MAX {
-                        let mut coordinates = Vec::with_capacity(n);
-                        for _ in 0..n {
-                            coordinates.push(r.vec()?);
-                        }
-                        Some(coordinates)
-                    } else {
-                        for _ in 0..n {
-                            vertices.push(Vertex {
-                                position: r.vec()?,
-                                normal: r.vec()?,
-                                uv: r.vec()?,
-                            });
-                        }
-                        None
-                    };
-                    let index_limit = n;
-                    let groups = r.u8()?;
-                    let mut faces = Vec::new();
-                    for _ in 0..groups {
-                        let n = r.u16()? as usize * 3;
-                        total_indices += n;
-                        if total_indices > 3_000_000 {
-                            return err("index quota exceeded");
-                        };
-                        let mut indices = Vec::new();
-                        for _ in 0..n {
-                            let index = r.u16()? as usize;
-                            if index >= index_limit {
-                                return err("triangle index outside vertex array");
-                            };
-                            indices.push(index as u32)
-                        }
-                        let mat = r.u16()? as usize;
-                        if (!scene && mat == 0) || mat > materials.len() {
-                            return err("material reference outside table");
-                        };
-                        faces.push(FaceGroup {
-                            material: mat.checked_sub(1).unwrap_or(UNASSIGNED_MATERIAL),
-                            indices,
-                        });
-                    }
-                    lods.push(Lod {
-                        distance,
-                        vertices,
-                        uv_only,
-                        groups: faces,
-                    });
-                }
-            }
+            None
         }
-        if matches!(visual, Some(2 | 3)) {
-            let mut skin_lods = Vec::with_capacity(lods.len());
-            for _ in &lods {
-                let bone_count = r.u8()? as usize;
-                if bone_count == 0 {
-                    skin_lods.push(SkinLodRecord { definition: None });
-                    continue;
-                }
-                let root_vertex_count = r.u32()?;
-                let bounds = r.raw_vec()?;
-                let mut bones = Vec::with_capacity(bone_count);
-                for _ in 0..bone_count {
-                    let matrix = r.raw_vec()?;
-                    let rigid_vertex_count = r.u32()?;
-                    let weighted_vertex_count = r.u32()?;
-                    let blend_joint_index = r.u32()?;
-                    let bounds = r.raw_vec()?;
-                    total_skin_weights = total_skin_weights
-                        .checked_add(weighted_vertex_count as usize)
-                        .ok_or_else(|| Error("skin weight quota exceeded".into()))?;
-                    if total_skin_weights > 1_000_000 {
-                        return err("skin weight quota exceeded");
-                    }
-                    let weight_bytes = r.take(weighted_vertex_count as usize * 4)?;
-                    let weights = weight_bytes
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|b| f32::from_le_bytes(*b))
-                        .collect();
-                    bones.push(SkinBoneRecord {
-                        matrix,
-                        rigid_vertex_count,
-                        weighted_vertex_count,
-                        blend_joint_index,
-                        bounds,
-                        weights,
-                    });
-                }
-                skin_lods.push(SkinLodRecord {
-                    definition: Some(SkinLodDefinition {
-                        root_vertex_count,
-                        bounds,
-                        bones,
-                    }),
-                });
-            }
-            skin = Some(SkinRecord { lods: skin_lods });
-        }
-        if matches!(visual, Some(3 | 5)) {
-            let target_count = r.u8()?;
-            let definition = if target_count == 0 {
-                None
-            } else {
-                let channel_count = r.u8()?;
-                let lod_count = r.u8()? as usize;
-                let geometry = if let Some(original) = instance {
-                    &frames
-                        .get(original)
-                        .filter(|frame| frame.instance.is_none() && !frame.lods.is_empty())
-                        .ok_or_else(|| Error("invalid morph mesh instance".into()))?
-                        .lods
-                } else {
-                    &lods
-                };
-                if lod_count > geometry.len() {
-                    return err("morph LOD count exceeds geometry LODs");
-                }
-                // Empty channels still own vector metadata. Preflight the full
-                // definition before allocating any LOD/channel arrays so a tiny
-                // zero-vertex wire record cannot amplify without an aggregate cap.
-                let channel_records = lod_count * channel_count as usize;
-                total_morph_channels = total_morph_channels
-                    .checked_add(channel_records)
-                    .filter(|&count| count <= MAX_MORPH_CHANNELS)
-                    .ok_or_else(|| Error("morph channel quota exceeded".into()))?;
-                charge_morph_records::<MorphLodRecord>(&mut total_morph_bytes, lod_count)?;
-                charge_morph_records::<MorphChannelRecord>(
-                    &mut total_morph_bytes,
-                    channel_records,
-                )?;
-                let mut morph_lods = Vec::with_capacity(lod_count);
-                for lod in &geometry[..lod_count] {
-                    let mut channels = Vec::with_capacity(channel_count as usize);
-                    for _ in 0..channel_count {
-                        let vertex_count = r.u16()?;
-                        let sample_count = vertex_count as usize * target_count as usize;
-                        total_morph_samples = total_morph_samples
-                            .checked_add(sample_count)
-                            .ok_or_else(|| Error("morph sample quota exceeded".into()))?;
-                        if total_morph_samples > 1_000_000 {
-                            return err("morph sample quota exceeded");
-                        }
-                        charge_morph_records::<MorphSampleRecord>(
-                            &mut total_morph_bytes,
-                            sample_count,
-                        )?;
-                        // Check the complete sample extent before allocating records.
-                        let sample_bytes = r.take(sample_count * 24)?;
-                        let mut samples = Vec::with_capacity(sample_count);
-                        for bytes in sample_bytes.as_chunks::<24>().0 {
-                            let mut sample_reader = Reader { b: bytes, p: 0 };
-                            samples.push(MorphSampleRecord {
-                                position: sample_reader.raw_vec()?,
-                                normal: sample_reader.raw_vec()?,
-                            });
-                        }
-                        let index_mode = if vertex_count == 0 {
-                            None
-                        } else {
-                            Some(r.u8()?)
-                        };
-                        let mut vertex_indices = Vec::new();
-                        if index_mode.is_some_and(|mode| mode != 0) {
-                            charge_morph_records::<u16>(
-                                &mut total_morph_bytes,
-                                vertex_count as usize,
-                            )?;
-                            vertex_indices.reserve(vertex_count as usize);
-                            for _ in 0..vertex_count {
-                                let index = r.u16()?;
-                                if index as usize >= lod.vertices.len() {
-                                    return err("morph index outside geometry vertex array");
-                                }
-                                vertex_indices.push(index);
-                            }
-                        }
-                        channels.push(MorphChannelRecord {
-                            vertex_count,
-                            samples,
-                            index_mode,
-                            vertex_indices,
-                        });
-                    }
-                    morph_lods.push(MorphLodRecord { channels });
-                }
-                let mut trailer_words = [0; 10];
-                for word in &mut trailer_words {
-                    *word = r.u32()?;
-                }
-                Some(MorphDefinition {
-                    channel_count,
-                    lods: morph_lods,
-                    trailer_words,
-                })
-            };
-            morph = Some(MorphRecord {
-                target_count,
-                definition,
-            });
-        }
-        // A billboard shares the standard mesh/instance layout, then always
-        // stores five additional axis/mode bytes, including for mesh instances.
-        // Consume and validate extents, but never return it as a renderable model.
-        if visual == Some(4) {
-            let raw = r.take(5)?;
-            if allow_billboard {
-                billboards.push(BillboardSource {
-                    frame_index: frames.len(),
-                    rot_axis_word: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
-                    axis_mode_byte: raw[4],
-                });
-            }
-        }
-        frames.push(Frame {
+    } else {
+        None
+    };
+    Ok((
+        Frame {
             kind,
             visual,
             render_flags,
@@ -1442,15 +1127,399 @@ fn parse_four_ds_impl(
             rotation_wxyz,
             instance,
             lods,
+        },
+        billboard,
+    ))
+}
+
+fn decode_packed_geometry(bytes: &[u8], vertex_count: usize) -> (Vec<[f32; 3]>, Vec<[u16; 3]>) {
+    let (vertex_bytes, face_bytes) = bytes.split_at(vertex_count * 12);
+    let vertices = vertex_bytes
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .map(|vertex| {
+            std::array::from_fn(|i| {
+                let p = i * 4;
+                f32::from_le_bytes([vertex[p], vertex[p + 1], vertex[p + 2], vertex[p + 3]])
+            })
+        })
+        .collect();
+    let faces = face_bytes
+        .as_chunks::<6>()
+        .0
+        .iter()
+        .map(|face| {
+            std::array::from_fn(|i| {
+                let p = i * 2;
+                u16::from_le_bytes([face[p], face[p + 1]])
+            })
+        })
+        .collect();
+    (vertices, faces)
+}
+
+fn parse_four_ds_sector_or_occluder(
+    r: &mut FourDsReader<'_>,
+    kind: u8,
+    quotas: &mut FourDsQuotas,
+) -> Result<(Option<OccluderRecord>, Option<SectorRecord>)> {
+    let sector_header = if kind == 5 {
+        Some([r.u32()?, r.u32()?])
+    } else {
+        None
+    };
+    let vertices = r.u32()? as usize;
+    let faces = r.u32()? as usize;
+    if vertices > 1_000_000 || faces > 1_000_000 {
+        return err("sector/occluder quota exceeded");
+    }
+    let geometry_bytes = vertices
+        .checked_mul(12)
+        .and_then(|bytes| faces.checked_mul(6).and_then(|n| bytes.checked_add(n)))
+        .ok_or_else(|| Error("sector/occluder extent overflow".into()))?;
+    if kind == 12 {
+        // Retained storage is bounded in aggregate as well as by the
+        // existing per-record host count policy; neither is a native limit.
+        quotas.occluder_bytes = quotas
+            .occluder_bytes
+            .checked_add(geometry_bytes)
+            .filter(|&bytes| bytes <= MAX_BYTES)
+            .ok_or_else(|| Error("occluder decoded storage quota exceeded".into()))?;
+        // Prove the complete source extent before allocating either array.
+        let bytes = r.take(geometry_bytes)?;
+        let (vertices, faces) = decode_packed_geometry(bytes, vertices);
+        Ok((Some(OccluderRecord { vertices, faces }), None))
+    } else {
+        let header = sector_header.ok_or_else(|| Error("missing sector header".into()))?;
+        let sector = read_sector_suffix(
+            &mut r.r,
+            vertices,
+            faces,
+            geometry_bytes,
+            header,
+            &mut quotas.sector_bytes,
+        )?;
+        Ok((None, Some(sector)))
+    }
+}
+
+fn parse_four_ds_lensflare(
+    r: &mut FourDsReader<'_>,
+    materials_len: usize,
+) -> Result<LensflareRecord> {
+    // I3D_lensflare::LoadImage reads the common frame first, then a
+    // byte count and six bytes per glow. No mesh or instance follows.
+    let count = r.u8()? as usize;
+    let bytes = r.take(count * 6)?;
+    let mut glows = Vec::with_capacity(count);
+    for glow in bytes.as_chunks::<6>().0 {
+        let material_id = u16::from_le_bytes([glow[4], glow[5]]) as usize;
+        if material_id == 0 || material_id > materials_len {
+            return err("lensflare material reference outside table");
+        }
+        glows.push(LensflareGlowRecord {
+            position: f32::from_le_bytes([glow[0], glow[1], glow[2], glow[3]]),
+            material: material_id - 1,
         });
     }
-    let load_animation_count = r.u8()?;
-    if load_animation_count != 0 && !allow_animation {
-        return err("animated model unsupported");
-    };
-    if r.r.p != b.len() {
-        return err("trailing bytes after 4DS");
+    Ok(LensflareRecord { glows })
+}
+
+fn parse_four_ds_mirror(
+    r: &mut FourDsReader<'_>,
+    quotas: &mut FourDsQuotas,
+) -> Result<MirrorRecord> {
+    // I3D_mirror::LoadImage reads vis_bound (40 bytes), then
+    // view_box/color/range/num_verts/num_faces (88 bytes), then
+    // packed vertices (num_verts * 12) and faces (num_faces * 6).
+    let bbox_min = r.raw_vec()?;
+    let bbox_max = r.raw_vec()?;
+    let bsphere_pos = r.raw_vec()?;
+    let bsphere_radius = f32::from_bits(r.u32()?);
+    let view_box = r.raw_vec()?;
+    let color = r.raw_vec()?;
+    let range = f32::from_bits(r.u32()?);
+    let num_verts = r.u32()? as i32;
+    let num_faces = r.u32()? as i32;
+    if !(0..=1_000_000).contains(&num_verts) || !(0..=1_000_000).contains(&num_faces) {
+        return err("mirror quota exceeded");
     }
+    let vertices_count = num_verts as usize;
+    let faces_count = num_faces as usize;
+    let geometry_bytes = vertices_count
+        .checked_mul(12)
+        .and_then(|bytes| {
+            faces_count
+                .checked_mul(6)
+                .and_then(|n| bytes.checked_add(n))
+        })
+        .ok_or_else(|| Error("mirror extent overflow".into()))?;
+    quotas.mirror_bytes = quotas
+        .mirror_bytes
+        .checked_add(geometry_bytes)
+        .filter(|&bytes| bytes <= MAX_BYTES)
+        .ok_or_else(|| Error("mirror decoded storage quota exceeded".into()))?;
+    let bytes = r.take(geometry_bytes)?;
+    let (vertices, faces) = decode_packed_geometry(bytes, vertices_count);
+    Ok(MirrorRecord {
+        bbox_min,
+        bbox_max,
+        bsphere_pos,
+        bsphere_radius,
+        view_box,
+        color,
+        range,
+        vertices,
+        faces,
+    })
+}
+
+fn parse_four_ds_mesh_lods(
+    r: &mut FourDsReader<'_>,
+    visual: Option<u8>,
+    scene: bool,
+    materials_len: usize,
+    quotas: &mut FourDsQuotas,
+) -> Result<(Option<usize>, Vec<Lod>)> {
+    let id = r.u16()? as usize;
+    if id != 0 {
+        if matches!(visual, Some(2 | 3)) {
+            return err("unsupported singlemesh instance");
+        }
+        return Ok((Some(id - 1), Vec::new()));
+    }
+    let n = r.u8()?;
+    if n > 16 {
+        return err("LOD quota exceeded");
+    }
+    let mut lods: Vec<Lod> = Vec::new();
+    for _ in 0..n {
+        let distance = r.f()?;
+        let source_count = r.u16()?;
+        let n = if source_count == u16::MAX {
+            lods.first()
+                .ok_or_else(|| Error("UV-only LOD requires an earlier LOD0".into()))?
+                .vertices
+                .len()
+        } else {
+            source_count as usize
+        };
+        quotas.vertices += n;
+        if quotas.vertices > 1_000_000 {
+            return err("vertex quota exceeded");
+        }
+        let mut vertices = Vec::new();
+        let uv_only = if source_count == u16::MAX {
+            let mut coordinates = Vec::with_capacity(n);
+            for _ in 0..n {
+                coordinates.push(r.vec()?);
+            }
+            Some(coordinates)
+        } else {
+            for _ in 0..n {
+                vertices.push(Vertex {
+                    position: r.vec()?,
+                    normal: r.vec()?,
+                    uv: r.vec()?,
+                });
+            }
+            None
+        };
+        let index_limit = n;
+        let groups = r.u8()?;
+        let mut faces = Vec::new();
+        for _ in 0..groups {
+            let n = r.u16()? as usize * 3;
+            quotas.indices += n;
+            if quotas.indices > 3_000_000 {
+                return err("index quota exceeded");
+            }
+            let mut indices = Vec::new();
+            for _ in 0..n {
+                let index = r.u16()? as usize;
+                if index >= index_limit {
+                    return err("triangle index outside vertex array");
+                }
+                indices.push(index as u32);
+            }
+            let mat = r.u16()? as usize;
+            if (!scene && mat == 0) || mat > materials_len {
+                return err("material reference outside table");
+            }
+            faces.push(FaceGroup {
+                material: mat.checked_sub(1).unwrap_or(UNASSIGNED_MATERIAL),
+                indices,
+            });
+        }
+        lods.push(Lod {
+            distance,
+            vertices,
+            uv_only,
+            groups: faces,
+        });
+    }
+    Ok((None, lods))
+}
+
+fn parse_four_ds_skin_suffix(
+    r: &mut FourDsReader<'_>,
+    lod_count: usize,
+    total_skin_weights: &mut usize,
+) -> Result<SkinRecord> {
+    let mut skin_lods = Vec::with_capacity(lod_count);
+    for _ in 0..lod_count {
+        let bone_count = r.u8()? as usize;
+        if bone_count == 0 {
+            skin_lods.push(SkinLodRecord { definition: None });
+            continue;
+        }
+        let root_vertex_count = r.u32()?;
+        let bounds = r.raw_vec()?;
+        let mut bones = Vec::with_capacity(bone_count);
+        for _ in 0..bone_count {
+            let matrix = r.raw_vec()?;
+            let rigid_vertex_count = r.u32()?;
+            let weighted_vertex_count = r.u32()?;
+            let blend_joint_index = r.u32()?;
+            let bounds = r.raw_vec()?;
+            *total_skin_weights = total_skin_weights
+                .checked_add(weighted_vertex_count as usize)
+                .ok_or_else(|| Error("skin weight quota exceeded".into()))?;
+            if *total_skin_weights > 1_000_000 {
+                return err("skin weight quota exceeded");
+            }
+            let weight_bytes = r.take(weighted_vertex_count as usize * 4)?;
+            let weights = weight_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            bones.push(SkinBoneRecord {
+                matrix,
+                rigid_vertex_count,
+                weighted_vertex_count,
+                blend_joint_index,
+                bounds,
+                weights,
+            });
+        }
+        skin_lods.push(SkinLodRecord {
+            definition: Some(SkinLodDefinition {
+                root_vertex_count,
+                bounds,
+                bones,
+            }),
+        });
+    }
+    Ok(SkinRecord { lods: skin_lods })
+}
+
+fn parse_four_ds_morph_suffix(
+    r: &mut FourDsReader<'_>,
+    instance: Option<usize>,
+    frames: &[Frame],
+    lods: &[Lod],
+    quotas: &mut FourDsQuotas,
+) -> Result<MorphRecord> {
+    let target_count = r.u8()?;
+    let definition = if target_count == 0 {
+        None
+    } else {
+        let channel_count = r.u8()?;
+        let lod_count = r.u8()? as usize;
+        let geometry = if let Some(original) = instance {
+            frames
+                .get(original)
+                .filter(|frame| frame.instance.is_none() && !frame.lods.is_empty())
+                .ok_or_else(|| Error("invalid morph mesh instance".into()))?
+                .lods
+                .as_slice()
+        } else {
+            lods
+        };
+        if lod_count > geometry.len() {
+            return err("morph LOD count exceeds geometry LODs");
+        }
+        // Empty channels still own vector metadata. Preflight the full
+        // definition before allocating any LOD/channel arrays so a tiny
+        // zero-vertex wire record cannot amplify without an aggregate cap.
+        let channel_records = lod_count * channel_count as usize;
+        quotas.morph_channels = quotas
+            .morph_channels
+            .checked_add(channel_records)
+            .filter(|&count| count <= MAX_MORPH_CHANNELS)
+            .ok_or_else(|| Error("morph channel quota exceeded".into()))?;
+        charge_morph_records::<MorphLodRecord>(&mut quotas.morph_bytes, lod_count)?;
+        charge_morph_records::<MorphChannelRecord>(&mut quotas.morph_bytes, channel_records)?;
+        let mut morph_lods = Vec::with_capacity(lod_count);
+        for lod in &geometry[..lod_count] {
+            let mut channels = Vec::with_capacity(channel_count as usize);
+            for _ in 0..channel_count {
+                let vertex_count = r.u16()?;
+                let sample_count = vertex_count as usize * target_count as usize;
+                quotas.morph_samples = quotas
+                    .morph_samples
+                    .checked_add(sample_count)
+                    .ok_or_else(|| Error("morph sample quota exceeded".into()))?;
+                if quotas.morph_samples > 1_000_000 {
+                    return err("morph sample quota exceeded");
+                }
+                charge_morph_records::<MorphSampleRecord>(&mut quotas.morph_bytes, sample_count)?;
+                // Check the complete sample extent before allocating records.
+                let sample_bytes = r.take(sample_count * 24)?;
+                let mut samples = Vec::with_capacity(sample_count);
+                for bytes in sample_bytes.as_chunks::<24>().0 {
+                    let mut sample_reader = Reader { b: bytes, p: 0 };
+                    samples.push(MorphSampleRecord {
+                        position: sample_reader.raw_vec()?,
+                        normal: sample_reader.raw_vec()?,
+                    });
+                }
+                let index_mode = if vertex_count == 0 {
+                    None
+                } else {
+                    Some(r.u8()?)
+                };
+                let mut vertex_indices = Vec::new();
+                if index_mode.is_some_and(|mode| mode != 0) {
+                    charge_morph_records::<u16>(&mut quotas.morph_bytes, vertex_count as usize)?;
+                    vertex_indices.reserve(vertex_count as usize);
+                    for _ in 0..vertex_count {
+                        let index = r.u16()?;
+                        if index as usize >= lod.vertices.len() {
+                            return err("morph index outside geometry vertex array");
+                        }
+                        vertex_indices.push(index);
+                    }
+                }
+                channels.push(MorphChannelRecord {
+                    vertex_count,
+                    samples,
+                    index_mode,
+                    vertex_indices,
+                });
+            }
+            morph_lods.push(MorphLodRecord { channels });
+        }
+        let mut trailer_words = [0; 10];
+        for word in &mut trailer_words {
+            *word = r.u32()?;
+        }
+        Some(MorphDefinition {
+            channel_count,
+            lods: morph_lods,
+            trailer_words,
+        })
+    };
+    Ok(MorphRecord {
+        target_count,
+        definition,
+    })
+}
+
+fn validate_four_ds_frames(frames: &[Frame]) -> Result<()> {
     for (i, f) in frames.iter().enumerate() {
         let mut seen = vec![false; frames.len()];
         seen[i] = true;
@@ -1458,7 +1527,7 @@ fn parse_four_ds_impl(
         while let Some(n) = p {
             if n >= frames.len() || seen[n] {
                 return err("invalid or cyclic frame hierarchy");
-            };
+            }
             seen[n] = true;
             p = frames[n].parent;
         }
@@ -1468,14 +1537,7 @@ fn parse_four_ds_impl(
             return err("invalid or chained mesh instance");
         }
     }
-    if unsupported_billboard && !allow_billboard {
-        return err(UNSUPPORTED_BILLBOARD);
-    }
-    Ok((
-        Model { materials, frames },
-        load_animation_count,
-        billboards,
-    ))
+    Ok(())
 }
 fn texture_name(r: &mut Reader<'_>) -> Result<String> {
     let name = r.string()?;

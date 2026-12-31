@@ -417,7 +417,12 @@ pub(super) fn insert_exhaust_projection<B: VehicleInitBackend>(
     .map(|_| ())
 }
 fn stack_word(s: &VehicleComponentTailScratch, offset: usize) -> u32 {
-    u32::from_le_bytes(s.bytes[offset..offset + 4].try_into().unwrap())
+    u32::from_le_bytes([
+        s.bytes[offset],
+        s.bytes[offset + 1],
+        s.bytes[offset + 2],
+        s.bytes[offset + 3],
+    ])
 }
 fn stack_store(s: &mut VehicleComponentTailScratch, offset: usize, value: u32) {
     s.bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
@@ -524,7 +529,10 @@ impl VehicleInitState {
         match outcome {
             VehicleComponentsOutcome::Rejected(r) => Ok(VehicleComponentTailOutcome::Rejected(r)),
             VehicleComponentsOutcome::UnavailableFrontier(_) => {
-                storage.scratch = self.tail_scratch.take().unwrap();
+                storage.scratch = self
+                    .tail_scratch
+                    .take()
+                    .ok_or(VehicleComponentTailUnavailable::ProjectionStorage)?;
                 self.continue_component_tail(backend, storage)
             }
         }
@@ -541,16 +549,22 @@ impl VehicleInitState {
             .take()
             .ok_or(VehicleComponentTailUnavailable::NoContinuation)?;
         self.validate_tail_storage::<B>(&storage)?;
+        let component_scratch = self
+            .component_scratch
+            .ok_or(VehicleComponentTailUnavailable::NoContinuation)?;
+        let init_scratch = self
+            .scratch
+            .ok_or(VehicleComponentTailUnavailable::NoContinuation)?;
         let base = storage.bodycol.vehicle_address;
         self.tail_vehicle_address = Some(base);
-        self.tail_scratch = Some(storage.scratch);
-        let scratch = self.tail_scratch.as_mut().unwrap();
-        put_vector(scratch, 0x58, self.component_scratch.unwrap());
-        put_vector(scratch, 0x68, self.scratch.unwrap());
+        let scratch = self.tail_scratch.insert(storage.scratch);
+        put_vector(scratch, 0x58, component_scratch);
+        put_vector(scratch, 0x68, init_scratch);
         let result = self.run_component_tail(backend, base, frontier);
-        let scratch = self.tail_scratch.as_ref().unwrap();
-        self.component_scratch = Some(vector(scratch, 0x58));
-        self.scratch = Some(vector(scratch, 0x68));
+        if let Some(scratch) = self.tail_scratch.as_ref() {
+            self.component_scratch = Some(vector(scratch, 0x58));
+            self.scratch = Some(vector(scratch, 0x68));
+        }
         result
     }
     pub(super) fn validate_tail_storage<B: VehicleInitBackend>(
@@ -589,25 +603,40 @@ impl VehicleInitState {
         Ok(())
     }
     pub(crate) fn live_tail_memory(&mut self) -> VehicleComponentTailMemory<'_> {
+        let scratch = self.tail_scratch.get_or_insert(VehicleComponentTailScratch {
+            address: 0,
+            bytes: [0; VEHICLE_INIT_STACK_BYTES],
+        });
         VehicleComponentTailMemory {
             car: self.car.as_mut().map(CarInitOwned::memory),
-            vehicle_address: self.tail_vehicle_address.unwrap(),
+            vehicle_address: self.tail_vehicle_address.unwrap_or(0),
             vehicle: &mut self.bytes,
             vehicle_known: Some(&mut self.known),
-            scratch: self.tail_scratch.as_mut().unwrap(),
+            scratch,
         }
     }
     pub fn component_tail_scratch(&self) -> Option<&VehicleComponentTailScratch> {
         self.tail_scratch.as_ref()
     }
     pub(super) fn tail_word(&self, offset: usize) -> u32 {
-        stack_word(self.tail_scratch.as_ref().unwrap(), offset)
+        self.tail_scratch
+            .as_ref()
+            .map_or(0, |scratch| stack_word(scratch, offset))
     }
     pub(super) fn tail_store(&mut self, offset: usize, value: u32) {
-        stack_store(self.tail_scratch.as_mut().unwrap(), offset, value);
+        if let Some(scratch) = self.tail_scratch.as_mut() {
+            stack_store(scratch, offset, value);
+        }
     }
     pub(super) fn tail_vector(&self, offset: usize) -> VehicleInitFrameVector {
-        vector(self.tail_scratch.as_ref().unwrap(), offset)
+        self.tail_scratch.as_ref().map_or(
+            VehicleInitFrameVector {
+                begin: 0,
+                end: 0,
+                capacity: 0,
+            },
+            |scratch| vector(scratch, offset),
+        )
     }
     pub(super) fn tail_zero(&mut self, offset: usize, words: usize) {
         for i in 0..words {
@@ -622,16 +651,26 @@ impl VehicleInitState {
         b: &mut B,
         address: u32,
     ) -> Result<u32, B::Error> {
-        self.tail_projection(b, self.tail_vehicle_address.unwrap())
-            .read_word(address)
+        let Some(base) = self.tail_vehicle_address else {
+            return Err(VehicleUninitializedStorage { address }.into());
+        };
+        if self.tail_scratch.is_none() {
+            return Err(VehicleUninitializedStorage { address }.into());
+        }
+        self.tail_projection(b, base).read_word(address)
     }
     pub(super) fn tail_read_byte<B: VehicleInitBackend>(
         &mut self,
         b: &mut B,
         address: u32,
     ) -> Result<u8, B::Error> {
-        self.tail_projection(b, self.tail_vehicle_address.unwrap())
-            .read_byte(address)
+        let Some(base) = self.tail_vehicle_address else {
+            return Err(VehicleUninitializedStorage { address }.into());
+        };
+        if self.tail_scratch.is_none() {
+            return Err(VehicleUninitializedStorage { address }.into());
+        }
+        self.tail_projection(b, base).read_byte(address)
     }
     pub(super) fn tail_write_word<B: VehicleInitBackend>(
         &mut self,
@@ -639,8 +678,13 @@ impl VehicleInitState {
         address: u32,
         value: u32,
     ) -> Result<(), B::Error> {
-        self.tail_projection(b, self.tail_vehicle_address.unwrap())
-            .write_word(address, value)
+        let Some(base) = self.tail_vehicle_address else {
+            return Err(VehicleUninitializedStorage { address }.into());
+        };
+        if self.tail_scratch.is_none() {
+            return Err(VehicleUninitializedStorage { address }.into());
+        }
+        self.tail_projection(b, base).write_word(address, value)
     }
     fn tail_frame<B: VehicleInitBackend>(
         &mut self,
@@ -697,7 +741,13 @@ impl VehicleInitState {
         query: VehicleComponentTailQuery,
         offset: usize,
     ) -> TailResult<B, ()> {
-        let scratch = self.tail_scratch.as_mut().unwrap();
+        let vehicle_address = self
+            .tail_vehicle_address
+            .ok_or(VehicleComponentTailUnavailable::ProjectionStorage)?;
+        let scratch = self
+            .tail_scratch
+            .as_mut()
+            .ok_or(VehicleComponentTailUnavailable::ProjectionStorage)?;
         scratch.bytes[offset] = scratch.bytes[0x37];
         put_vector(
             scratch,
@@ -721,7 +771,7 @@ impl VehicleInitState {
                 offset,
                 vehicle: &mut self.bytes,
                 vehicle_known: Some(&mut self.known),
-                vehicle_address: self.tail_vehicle_address.unwrap(),
+                vehicle_address,
             },
         )?;
         Ok(())
@@ -731,6 +781,10 @@ impl VehicleInitState {
         b: &'a mut B,
         base: u32,
     ) -> Projection<'a, B> {
+        let scratch = self.tail_scratch.get_or_insert(VehicleComponentTailScratch {
+            address: 0,
+            bytes: [0; VEHICLE_INIT_STACK_BYTES],
+        });
         Projection {
             backend: b,
             memory: VehicleComponentTailMemory {
@@ -738,7 +792,7 @@ impl VehicleInitState {
                 vehicle_address: base,
                 vehicle: &mut self.bytes,
                 vehicle_known: Some(&mut self.known),
-                scratch: self.tail_scratch.as_mut().unwrap(),
+                scratch,
             },
         }
     }
@@ -937,7 +991,10 @@ impl VehicleInitState {
             }
             let direction = self.tail_direction(b, frame)?;
             if f32::from_bits(direction[2]) < 0. {
-                self.tail_scratch.as_mut().unwrap().bytes[0xe4] |= 0xc;
+                self.tail_scratch
+                    .as_mut()
+                    .ok_or(VehicleComponentTailUnavailable::ProjectionStorage)?
+                    .bytes[0xe4] |= 0xc;
             }
             // Native property lookup scans once for length, then for '[' and
             // a comma/bracket-delimited I; even the post-NUL read is retained.
@@ -984,7 +1041,10 @@ impl VehicleInitState {
                         .map_err(Effect)?
                         == b'I'
                     {
-                        self.tail_scratch.as_mut().unwrap().bytes[0xe4] |= 4;
+                        self.tail_scratch
+                            .as_mut()
+                            .ok_or(VehicleComponentTailUnavailable::ProjectionStorage)?
+                            .bytes[0xe4] |= 4;
                     }
                     break;
                 }
@@ -1016,7 +1076,7 @@ impl VehicleInitState {
             let source = self
                 .tail_scratch
                 .as_ref()
-                .unwrap()
+                .ok_or(VehicleComponentTailUnavailable::ProjectionStorage)?
                 .address
                 .wrapping_add(0xb4);
             vehicle_door_records_insert(
@@ -1052,7 +1112,7 @@ impl VehicleInitState {
                         let container = self
                             .tail_scratch
                             .as_ref()
-                            .unwrap()
+                            .ok_or(VehicleComponentTailUnavailable::ProjectionStorage)?
                             .address
                             .wrapping_add(0x38);
                         vehicle_component_pointers_insert(
@@ -1100,7 +1160,7 @@ impl VehicleInitState {
             let source = self
                 .tail_scratch
                 .as_ref()
-                .unwrap()
+                .ok_or(VehicleComponentTailUnavailable::ProjectionStorage)?
                 .address
                 .wrapping_add(0x8c);
             vehicle_ballast_records_insert(
@@ -1175,7 +1235,7 @@ impl VehicleInitState {
             let source = self
                 .tail_scratch
                 .as_ref()
-                .unwrap()
+                .ok_or(VehicleComponentTailUnavailable::ProjectionStorage)?
                 .address
                 .wrapping_add(0x8c);
             vehicle_seat_records_insert(
@@ -1190,12 +1250,16 @@ impl VehicleInitState {
             if function != 0 {
                 let frame = self.tail_frame(b, 0x48, index)?;
                 let context = self.load(0xc74)?;
+                let scratch = self
+                    .tail_scratch
+                    .as_mut()
+                    .ok_or(VehicleComponentTailUnavailable::ProjectionStorage)?;
                 let memory = VehicleComponentTailMemory {
                     car: self.car.as_mut().map(CarInitOwned::memory),
                     vehicle_address: base,
                     vehicle: &mut self.bytes,
                     vehicle_known: Some(&mut self.known),
-                    scratch: self.tail_scratch.as_mut().unwrap(),
+                    scratch,
                 };
                 b.seat_callback(memory, function, context, frame)
                     .map_err(Effect)?;

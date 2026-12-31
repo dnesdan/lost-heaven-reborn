@@ -1347,11 +1347,11 @@ mod tests {
         assert_eq!(resting_near.sound_played_id, Some(PARITY_CARTRIDGE_SOUND_ID));
 
         // Resting casing beyond 10 m (dist^2 > CARTRIDGE_SOUND_DIST_SQ) stays silent.
-        assert!(CARTRIDGE_SOUND_DIST_SQ > 0.0);
+        let far_x = CARTRIDGE_SOUND_DIST_SQ.sqrt() + 10.0;
         let resting_far = step_ejected_cartridge_parity(
             None,
             [0.0, 1.5, 0.0],
-            [20.0, 0.0, 0.0],
+            [far_x, 0.0, 0.0],
             [0.0, 0.0, 0.0],
             true,
             16,

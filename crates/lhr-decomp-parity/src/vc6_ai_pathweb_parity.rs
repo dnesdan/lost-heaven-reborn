@@ -4405,76 +4405,56 @@ impl EntityCore {
         self.advance_command(None, host);
     }
 
-    /// Faithful port of `C_entity::Process(uint time)`
-    /// (`Game.exe` `0x0051fda0`, RVA `0x11fda0`, `game/ai/jp_ai_entity.cpp:9877`).
-    pub fn process(&mut self, time: u32, host: &mut impl EntityHost) {
-        if self.cur_command >= self.instructions.len() {
-            self.ai_priority = 0.0;
-            return;
-        }
-        let mut add_time = true;
-        if (self.script_flags & ESCRIPTF_NEXT) != 0 && (self.script_flags & ESCRIPTF_JOB_DONE) == 0
-        {
-            self.advance_command(None, host);
-            self.script_flags &= !ESCRIPTF_NEXT;
-            if self.cur_command >= self.instructions.len() {
-                return;
-            }
-        }
-        let instr = self.instructions[self.cur_command].clone();
-        match (instr.command, instr.params) {
+    fn process_basic_script_cmd(
+        &mut self,
+        instr: &EntityInstruction,
+        time: u32,
+        host: &mut impl EntityHost,
+    ) -> bool {
+        match (instr.command, &instr.params) {
             (CMD_ENTITY_MOVE, EntityCommandParams::EntityMove { node, run }) => {
                 if self.command_state != 1 {
-                    let valid_reg = (self.float_regs.len() as i32) > node.reg;
-                    if valid_reg {
-                        let id = if node.reg < 0 {
-                            node.value as i32
-                        } else {
-                            self.float_regs[node.reg as usize] as i32
-                        };
-                        if id != -1 {
-                            let idx = host.web_find_node_id(id as u16);
-                            if idx != -1 {
-                                if let Some(pos) = host.web_node_pos(idx as usize) {
-                                    let _my_pos = host.frame_world_pos(self.frame_id);
-                                    let run_flag = u32::from(run);
-                                    host.do_crouched(self.actor_id, false);
-                                    host.do_aimed(self.actor_id, false);
-                                    let job = self.action_manager.make_action(
-                                        AIACTION_MOVE,
-                                        0,
-                                        ActionPayload::Move {
-                                            pos,
-                                            mode: 0,
-                                            way_mode: ENTITY_SCRIPT_WEBF,
-                                            flags: run_flag,
-                                            dist: 0.0,
-                                        },
-                                    );
-                                    self.action_manager.add_job(job);
-                                    host.force_ai(self.actor_id, ENTITY_STATE_SCRIPT, 1, 0.0);
-                                    self.command_state = 1;
-                                    self.script_flags |= ESCRIPTF_JOB_RUNNING;
-                                } else {
-                                    self.advance_command(None, host);
-                                    self.command_time = self.command_time.wrapping_add(time);
-                                    return;
-                                }
-                            } else {
-                                self.advance_command(None, host);
-                                self.command_time = self.command_time.wrapping_add(time);
-                                return;
-                            }
-                        } else {
-                            self.advance_command(None, host);
-                            self.command_time = self.command_time.wrapping_add(time);
-                            return;
-                        }
-                    } else {
+                    if (self.float_regs.len() as i32) <= node.reg {
                         self.advance_command(None, host);
-                        self.command_time = self.command_time.wrapping_add(time);
-                        return;
+                        return true;
                     }
+                    let id = if node.reg < 0 {
+                        node.value as i32
+                    } else {
+                        self.float_regs[node.reg as usize] as i32
+                    };
+                    if id == -1 {
+                        self.advance_command(None, host);
+                        return true;
+                    }
+                    let idx = host.web_find_node_id(id as u16);
+                    if idx == -1 {
+                        self.advance_command(None, host);
+                        return true;
+                    }
+                    let Some(pos) = host.web_node_pos(idx as usize) else {
+                        self.advance_command(None, host);
+                        return true;
+                    };
+                    let _my_pos = host.frame_world_pos(self.frame_id);
+                    let run_flag = u32::from(*run);
+                    host.do_crouched(self.actor_id, false);
+                    host.do_aimed(self.actor_id, false);
+                    let job = self.action_manager.make_action(
+                        AIACTION_MOVE,
+                        0,
+                        ActionPayload::Move {
+                            pos,
+                            mode: 0,
+                            way_mode: ENTITY_SCRIPT_WEBF,
+                            flags: run_flag,
+                            dist: 0.0,
+                        },
+                    );
+                    self.action_manager.add_job(job);
+                    host.force_ai(self.actor_id, ENTITY_STATE_SCRIPT, 1, 0.0);
+                    self.command_state = 1;
+                    self.script_flags |= ESCRIPTF_JOB_RUNNING;
                 }
                 self.finish_or_wait_job(host);
             }
@@ -4486,9 +4466,10 @@ impl EntityCore {
                     simple,
                 },
             ) => {
+                let (result_reg, simple) = (*result_reg, *simple);
                 self.idle_time = -1;
                 self.breath_time = -1;
-                let anim_len = host.set_anim(self.actor_id, &anim, simple);
+                let anim_len = host.set_anim(self.actor_id, anim, simple);
                 if result_reg >= 0 && (result_reg as usize) < self.float_regs.len() {
                     self.float_regs[result_reg as usize] = anim_len as f32;
                 }
@@ -4502,13 +4483,13 @@ impl EntityCore {
                 self.advance_command(None, host);
             }
             (CMD_ENTITY_LOOKTO, EntityCommandParams::LookTo { pos }) => {
-                self.look_pos = pos;
+                self.look_pos = *pos;
                 self.script_flags &= !ESCRIPTF_STOPPED;
                 self.script_flags |= ESCRIPTF_JOB;
                 self.advance_command(None, host);
             }
             (CMD_ENTITY_LOOK, EntityCommandParams::ActorReg(reg)) => {
-                if let Some(act_id) = self.get_actor_reg(reg) {
+                if let Some(act_id) = self.get_actor_reg(*reg) {
                     if let Some(summary) = host.actor_summary(act_id) {
                         if summary.frame.is_some() {
                             let mut pos = host.frame_world_pos(summary.frame);
@@ -4539,6 +4520,7 @@ impl EntityCore {
                 }
             }
             (CMD_ENTITY_TALK, EntityCommandParams::Talk { reg, speech, kind }) => {
+                let (reg, speech, kind) = (*reg, *speech, *kind);
                 if reg == -1 {
                     let ch = host.dabing_get_free_channel();
                     self.command_state = ch;
@@ -4566,7 +4548,53 @@ impl EntityCore {
                 self.script_flags |= ESCRIPTF_STOPPED;
                 self.advance_command(None, host);
             }
+            (CMD_ENTITY_FINDCORNER, EntityCommandParams::ActorReg(reg)) => {
+                let pos_a = host.frame_world_pos(self.frame_id);
+                let mut pos_b = pos_a;
+                if let Some(act_id) = self.get_actor_reg(*reg) {
+                    if let Some(sum) = host.actor_summary(act_id) {
+                        pos_b = host.frame_world_pos(sum.frame);
+                    }
+                }
+                if host.wayfind_corner_near(pos_a, pos_b, ENTITY_SCRIPT_WEBF) {
+                    self.script_walking = 1;
+                    if self.has_path {
+                        host.clear_entity_path(self.actor_id);
+                        self.has_path = false;
+                    }
+                    let start = host.frame_pos(self.frame_id);
+                    self.has_path = host.wayfind_has_optimal_path(self.actor_id, start, false);
+                    self.script_flags &= !ESCRIPTF_STOPPED;
+                }
+                self.advance_command(None, host);
+            }
+            (CMD_ENTITY_TURNBACK, EntityCommandParams::UintValue(reg)) => {
+                if let Some(act) = self.get_actor_reg_u32(*reg) {
+                    if let Some(sum) = host.actor_summary(act) {
+                        let my_pos = host.frame_world_pos(self.frame_id);
+                        let delta = host.frame_world_pos(sum.frame) - my_pos;
+                        let behind = my_pos - delta;
+                        if host.human_look_to(self.actor_id, behind, time) {
+                            return true;
+                        }
+                    }
+                }
+                host.do_breath(self.actor_id);
+                self.advance_command(None, host);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn process_vehicle_cmd(
+        &mut self,
+        instr: &EntityInstruction,
+        host: &mut impl EntityHost,
+    ) -> bool {
+        match (instr.command, &instr.params) {
             (CMD_ENTITY_USECAR, EntityCommandParams::UseCar { reg, seat }) => {
+                let (reg, seat) = (*reg, *seat);
                 if reg >= 0 && (reg as usize) < self.actor_regs.len() {
                     if self.car.is_none() && self.using_car.is_none() {
                         if let Some(car_id) = self.get_actor_reg(reg) {
@@ -4623,6 +4651,7 @@ impl EntityCore {
                     value_other,
                 },
             ) => {
+                let (reg, value_same, value_other) = (*reg, *value_same, *value_other);
                 if reg < 0 || (reg as usize) >= self.actor_regs.len() {
                     self.advance_command(None, host);
                 } else {
@@ -4644,27 +4673,8 @@ impl EntityCore {
                     self.advance_command(Some(&label), host);
                 }
             }
-            (CMD_ENTITY_FINDCORNER, EntityCommandParams::ActorReg(reg)) => {
-                let pos_a = host.frame_world_pos(self.frame_id);
-                let mut pos_b = pos_a;
-                if let Some(act_id) = self.get_actor_reg(reg) {
-                    if let Some(sum) = host.actor_summary(act_id) {
-                        pos_b = host.frame_world_pos(sum.frame);
-                    }
-                }
-                if host.wayfind_corner_near(pos_a, pos_b, ENTITY_SCRIPT_WEBF) {
-                    self.script_walking = 1;
-                    if self.has_path {
-                        host.clear_entity_path(self.actor_id);
-                        self.has_path = false;
-                    }
-                    let start = host.frame_pos(self.frame_id);
-                    self.has_path = host.wayfind_has_optimal_path(self.actor_id, start, false);
-                    self.script_flags &= !ESCRIPTF_STOPPED;
-                }
-                self.advance_command(None, host);
-            }
             (CMD_ENTITY_MOVE_TO_CAR, EntityCommandParams::MoveToCar { reg, seat, run }) => {
+                let (reg, seat, run) = (*reg, *seat, *run);
                 if self.command_state != 1 {
                     if let Some(car_id) = self.get_actor_reg(reg) {
                         if host
@@ -4693,6 +4703,85 @@ impl EntityCore {
                 }
                 self.finish_or_wait_job(host);
             }
+            (CMD_ENTITY_KICKDRIVER, EntityCommandParams::UintValue(reg)) => {
+                if self.command_state != 1 {
+                    if let Some(human) = self.get_actor_reg_u32(*reg) {
+                        let job = self.action_manager.make_action(
+                            AIACTION_KICKDRIVER,
+                            0,
+                            ActionPayload::KickDriver {
+                                human,
+                                dist: 50.0,
+                                door_dist: 0.3,
+                                way_mode: ENTITY_AI_WEBF,
+                            },
+                        );
+                        self.action_manager.new_job(job);
+                        host.force_ai(self.actor_id, ENTITY_STATE_SCRIPT, 1, 0.0);
+                        self.command_state = 1;
+                        self.script_flags |= ESCRIPTF_JOB_RUNNING;
+                    } else {
+                        self.advance_command(None, host);
+                    }
+                }
+                self.finish_or_wait_job(host);
+            }
+            (CMD_ENTITY_ACTION_CARJUMP, EntityCommandParams::UintValue(flags)) => {
+                let job = self.action_manager.make_action(
+                    AIACTION_CARJUMP,
+                    0,
+                    ActionPayload::CarJump { flags: *flags },
+                );
+                self.action_manager.new_job(job);
+                host.force_ai(self.actor_id, ENTITY_STATE_SCRIPT, 1, 0.0);
+                self.advance_command(None, host);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn poll_sledovacka_status(
+        &mut self,
+        car: ActorId,
+        result_reg: Option<usize>,
+        host: &mut impl EntityHost,
+    ) {
+        match host.sledovacka_status(car) {
+            SLEDOVACKA_STATUS_DONE => {
+                host.sledovacka_remove_car(car);
+                self.command_state = 0;
+                if let Some(reg) = result_reg {
+                    self.set_float_reg(reg, 0.0);
+                }
+                self.advance_command(None, host);
+            }
+            SLEDOVACKA_STATUS_FAILED => {
+                host.sledovacka_remove_car(car);
+                host.car_set_driver(car, true);
+                if let Some(reg) = result_reg {
+                    self.set_float_reg(reg, 1.0);
+                }
+            }
+            SLEDOVACKA_STATUS_DRIVER_DEAD => {
+                host.sledovacka_remove_car(car);
+                self.death(host);
+                self.command_state = 0;
+                if let Some(reg) = result_reg {
+                    self.set_float_reg(reg, 2.0);
+                }
+                self.advance_command(None, host);
+            }
+            _ => {}
+        }
+    }
+
+    fn process_car_sledovacka_cmd(
+        &mut self,
+        instr: &EntityInstruction,
+        host: &mut impl EntityHost,
+    ) -> bool {
+        match (instr.command, &instr.params) {
             (
                 CMD_ENTITY_CAR_HUNT,
                 EntityCommandParams::CarHunt {
@@ -4704,46 +4793,21 @@ impl EntityCore {
                     result_reg,
                 },
             ) => {
-                if let (Some(hunter), Some(target)) =
-                    (self.get_actor_reg(car_reg), self.get_actor_reg(target_reg))
-                {
+                if let (Some(hunter), Some(target)) = (
+                    self.get_actor_reg(*car_reg),
+                    self.get_actor_reg(*target_reg),
+                ) {
                     if self.command_state != 1 {
                         host.sledovacka_add_hunt(&CarHuntRequest {
                             hunter,
                             target,
-                            how,
-                            time: hunt_time,
-                            factor: factor as f32 * 0.01,
+                            how: *how,
+                            time: *hunt_time,
+                            factor: *factor as f32 * 0.01,
                         });
                         self.command_state = 1;
                     }
-                    match host.sledovacka_status(hunter) {
-                        SLEDOVACKA_STATUS_DONE => {
-                            host.sledovacka_remove_car(hunter);
-                            self.command_state = 0;
-                            if result_reg >= 0 {
-                                self.set_float_reg(result_reg as usize, 0.0);
-                            }
-                            self.advance_command(None, host);
-                        }
-                        SLEDOVACKA_STATUS_FAILED => {
-                            host.sledovacka_remove_car(hunter);
-                            host.car_set_driver(hunter, true);
-                            if result_reg >= 0 {
-                                self.set_float_reg(result_reg as usize, 1.0);
-                            }
-                        }
-                        SLEDOVACKA_STATUS_DRIVER_DEAD => {
-                            host.sledovacka_remove_car(hunter);
-                            self.death(host);
-                            self.command_state = 0;
-                            if result_reg >= 0 {
-                                self.set_float_reg(result_reg as usize, 2.0);
-                            }
-                            self.advance_command(None, host);
-                        }
-                        _ => {}
-                    }
+                    self.poll_sledovacka_status(hunter, usize::try_from(*result_reg).ok(), host);
                 }
             }
             (
@@ -4759,9 +4823,9 @@ impl EntityCore {
                 },
             ) => {
                 if let (Some(escaper), Some(target), Some(place_frame)) = (
-                    self.get_actor_reg(car_reg),
-                    self.get_actor_reg(target_reg),
-                    self.get_frame_reg(frame_reg),
+                    self.get_actor_reg(*car_reg),
+                    self.get_actor_reg(*target_reg),
+                    self.get_frame_reg(*frame_reg),
                 ) {
                     let place = host.frame_world_pos(Some(place_frame));
                     if self.command_state != 1 {
@@ -4769,31 +4833,14 @@ impl EntityCore {
                             escaper,
                             target,
                             place,
-                            stop: stop != 0,
-                            speed,
-                            dist,
-                            factor,
+                            stop: *stop != 0,
+                            speed: *speed,
+                            dist: *dist,
+                            factor: *factor,
                         });
                         self.command_state = 1;
                     }
-                    match host.sledovacka_status(escaper) {
-                        SLEDOVACKA_STATUS_DONE => {
-                            host.sledovacka_remove_car(escaper);
-                            self.command_state = 0;
-                            self.advance_command(None, host);
-                        }
-                        SLEDOVACKA_STATUS_FAILED => {
-                            host.sledovacka_remove_car(escaper);
-                            host.car_set_driver(escaper, true);
-                        }
-                        SLEDOVACKA_STATUS_DRIVER_DEAD => {
-                            host.sledovacka_remove_car(escaper);
-                            self.death(host);
-                            self.command_state = 0;
-                            self.advance_command(None, host);
-                        }
-                        _ => {}
-                    }
+                    self.poll_sledovacka_status(escaper, None, host);
                 }
             }
             (
@@ -4806,6 +4853,8 @@ impl EntityCore {
                     flags,
                 },
             ) => {
+                let (car_reg, frame_reg, back, stop, flags) =
+                    (*car_reg, *frame_reg, *back, *stop, *flags);
                 if car_reg >= 0
                     && (car_reg as usize) < self.actor_regs.len()
                     && frame_reg >= 0
@@ -4828,38 +4877,29 @@ impl EntityCore {
                             });
                             self.command_state = 1;
                         }
-                        match host.sledovacka_status(mover_id) {
-                            SLEDOVACKA_STATUS_DONE => {
-                                host.sledovacka_remove_car(mover_id);
-                                self.command_state = 0;
-                                self.advance_command(None, host);
-                            }
-                            SLEDOVACKA_STATUS_FAILED => {
-                                host.sledovacka_remove_car(mover_id);
-                                host.car_set_driver(mover_id, true);
-                            }
-                            SLEDOVACKA_STATUS_DRIVER_DEAD => {
-                                host.sledovacka_remove_car(mover_id);
-                                self.death(host);
-                                self.command_state = 0;
-                                self.advance_command(None, host);
-                            }
-                            _ => {}
-                        }
+                        self.poll_sledovacka_status(mover_id, None, host);
                     }
                 }
             }
-            (CMD_ENTITY_BLUESCREEN | CMD_ENTITY_TEXT | CMD_ENTITY_DEBUG_GRAPHS, _) => {
-                self.advance_command(None, host);
-            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn process_movement_action_cmd(
+        &mut self,
+        instr: &EntityInstruction,
+        host: &mut impl EntityHost,
+    ) -> bool {
+        match (instr.command, &instr.params) {
             (CMD_ENTITY_ACTION_MOVE, EntityCommandParams::ActionMove { node, mode }) => {
+                let (node, mode) = (*node, *mode);
                 if self.command_state != 1 {
                     let idx = host.web_find_node_id(node);
                     if idx == -1 {
                         self.command_state = 0;
                         self.advance_command(None, host);
-                        self.command_time = self.command_time.wrapping_add(time);
-                        return;
+                        return true;
                     }
                     if let Some(pos) = host.web_node_pos(idx as usize) {
                         let job = self.action_manager.make_action(
@@ -4892,6 +4932,7 @@ impl EntityCore {
                     dist,
                 },
             ) => {
+                let (reg, flags, frame_reg, dist) = (*reg, *flags, *frame_reg, *dist);
                 if self.command_state != 1 {
                     if let Some(target) = self.get_actor_reg(reg) {
                         let clean_flags = flags & !FOLLOWF_NONEXT;
@@ -4943,15 +4984,127 @@ impl EntityCore {
                 }
             }
             (
-                CMD_ENTITY_ENTER_DOOR,
-                EntityCommandParams::EnterDoor {
-                    door_reg,
-                    close_after,
+                CMD_ENTITY_ACTION_RUNAWAY,
+                EntityCommandParams::Runaway {
+                    actor_reg,
+                    flags,
+                    distance,
                 },
             ) => {
-                self.process_enter_door(door_reg, close_after, host);
+                let (actor_reg, flags, distance) = (*actor_reg, *flags, *distance);
+                if self.command_state != 1 {
+                    if let Some(actor) = self.get_actor_reg(actor_reg) {
+                        let job = self.action_manager.make_action(
+                            AIACTION_RUNAWAYDIST,
+                            0,
+                            ActionPayload::RunawayDist {
+                                actor,
+                                dist: distance,
+                                last_shock: flags,
+                                look_wait: 5000,
+                                way_mode: ENTITY_SCRIPT_WEBF,
+                            },
+                        );
+                        self.action_manager.new_job(job);
+                        host.force_ai(self.actor_id, ENTITY_STATE_SCRIPT, 1, 0.0);
+                        self.command_state = 1;
+                        self.script_flags |= ESCRIPTF_JOB_RUNNING;
+                    }
+                }
+                self.finish_or_wait_job(host);
             }
+            (
+                CMD_ENTITY_ACTION_RUNCLOSERTO,
+                EntityCommandParams::RunCloserTo {
+                    reg,
+                    value1,
+                    value2,
+                },
+            ) => {
+                let (reg, value1, value2) = (*reg, *value1, *value2);
+                if self.command_state != 1 {
+                    if let Some(act) = self.get_actor_reg_u32(reg) {
+                        let job = self.action_manager.make_action(
+                            AIACTION_RUNCLOSERTO,
+                            0,
+                            ActionPayload::RunCloserTo {
+                                actor: act,
+                                dist: value1,
+                                end_dist: value2,
+                                flags: 1,
+                                way_mode: ENTITY_SCRIPT_WEBF,
+                            },
+                        );
+                        self.action_manager.new_job(job);
+                        host.force_ai(self.actor_id, ENTITY_STATE_SCRIPT, 1, 0.0);
+                        self.command_state = 1;
+                        self.script_flags |= ESCRIPTF_JOB_RUNNING;
+                    } else {
+                        self.advance_command(None, host);
+                    }
+                }
+                self.finish_or_wait_job(host);
+            }
+            (
+                CMD_ENTITY_MOVE_TO_FRAME,
+                EntityCommandParams::MoveToFrame { reg, flags, value },
+            ) => {
+                let (reg, flags, value) = (*reg, *flags, *value);
+                let Some(frm) = self.get_frame_reg_u32(reg) else {
+                    self.advance_command(None, host);
+                    return true;
+                };
+                if self.command_state != 1 {
+                    let pos = host.frame_world_pos(Some(frm));
+                    let job = self.action_manager.make_action(
+                        AIACTION_MOVE,
+                        0,
+                        ActionPayload::Move {
+                            pos,
+                            mode: MOVE_MODE_SHORTEST,
+                            way_mode: ENTITY_SCRIPT_WEBF,
+                            flags: flags | MOVEF_STOP_NEAR,
+                            dist: value,
+                        },
+                    );
+                    self.action_manager.add_job(job);
+                    host.force_ai(self.actor_id, ENTITY_STATE_SCRIPT, 1, 0.0);
+                    self.command_state = 1;
+                    self.script_flags |= ESCRIPTF_JOB_RUNNING;
+                }
+                self.finish_or_wait_job(host);
+            }
+            (CMD_ENTITY_ACTION_STEPAWAY, EntityCommandParams::UintValue(reg)) => {
+                if self.command_state != 1 {
+                    if let Some(act) = self.get_actor_reg_u32(*reg) {
+                        let job = self.action_manager.make_action(
+                            AIACTION_STEPAWAY,
+                            0,
+                            ActionPayload::StepAway { actor: act },
+                        );
+                        self.action_manager.add_job(job);
+                        host.force_ai(self.actor_id, ENTITY_STATE_SCRIPT, 1, 0.0);
+                        self.command_state = 1;
+                        self.script_flags |= ESCRIPTF_JOB_RUNNING;
+                    } else {
+                        self.advance_command(None, host);
+                    }
+                }
+                self.finish_or_wait_job(host);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn process_combat_action_cmd(
+        &mut self,
+        instr: &EntityInstruction,
+        host: &mut impl EntityHost,
+    ) -> bool {
+        match (instr.command, &instr.params) {
             (CMD_ENTITY_ACTION_FIRE, EntityCommandParams::IntFloat { value1, value2 }) => {
+                let (value1, value2) = (*value1, *value2);
                 if self.command_state != 1 {
                     if let Some(target) = self.get_actor_reg(value1) {
                         host.weapon_choose(self.actor_id);
@@ -5017,40 +5170,6 @@ impl EntityCore {
                 }
                 self.finish_or_wait_job(host);
             }
-            (CMD_ENTITY_USE_RAILWAY, EntityCommandParams::UseRailway { range_sq }) => {
-                if self.process_use_railway(range_sq, host) {
-                    return;
-                }
-            }
-            (
-                CMD_ENTITY_ACTION_RUNAWAY,
-                EntityCommandParams::Runaway {
-                    actor_reg,
-                    flags,
-                    distance,
-                },
-            ) => {
-                if self.command_state != 1 {
-                    if let Some(actor) = self.get_actor_reg(actor_reg) {
-                        let job = self.action_manager.make_action(
-                            AIACTION_RUNAWAYDIST,
-                            0,
-                            ActionPayload::RunawayDist {
-                                actor,
-                                dist: distance,
-                                last_shock: flags,
-                                look_wait: 5000,
-                                way_mode: ENTITY_SCRIPT_WEBF,
-                            },
-                        );
-                        self.action_manager.new_job(job);
-                        host.force_ai(self.actor_id, ENTITY_STATE_SCRIPT, 1, 0.0);
-                        self.command_state = 1;
-                        self.script_flags |= ESCRIPTF_JOB_RUNNING;
-                    }
-                }
-                self.finish_or_wait_job(host);
-            }
             (
                 CMD_ENTITY_ACTION_SIDELOOK,
                 EntityCommandParams::SideLook {
@@ -5058,6 +5177,7 @@ impl EntityCore {
                     duration,
                 },
             ) => {
+                let (actor_reg, duration) = (*actor_reg, *duration);
                 if self.command_state != 1 {
                     if let Some(target) = self.get_actor_reg(actor_reg) {
                         let mut dir = Vec3::new(0.0, 0.0, 1.0);
@@ -5105,44 +5225,78 @@ impl EntityCore {
                 }
                 self.finish_or_wait_job(host);
             }
-            (
-                CMD_ENTITY_ACTION_RUNCLOSERTO,
-                EntityCommandParams::RunCloserTo {
-                    reg,
-                    value1,
-                    value2,
-                },
-            ) => {
+            (CMD_ENTITY_ACTION_STRAFE, EntityCommandParams::Strafe { flags, time: dur }) => {
+                let (flags, dur) = (*flags, *dur);
                 if self.command_state != 1 {
-                    if let Some(act) = self.get_actor_reg_u32(reg) {
-                        let job = self.action_manager.make_action(
-                            AIACTION_RUNCLOSERTO,
-                            0,
-                            ActionPayload::RunCloserTo {
-                                actor: act,
-                                dist: value1,
-                                end_dist: value2,
-                                flags: 1,
-                                way_mode: ENTITY_SCRIPT_WEBF,
-                            },
-                        );
-                        self.action_manager.new_job(job);
-                        host.force_ai(self.actor_id, ENTITY_STATE_SCRIPT, 1, 0.0);
-                        self.command_state = 1;
-                        self.script_flags |= ESCRIPTF_JOB_RUNNING;
-                    } else {
-                        self.advance_command(None, host);
-                    }
+                    let job = self.action_manager.make_action(
+                        AIACTION_STRAFE,
+                        0,
+                        ActionPayload::Strafe {
+                            duration: dur as u32,
+                            flags,
+                            radius: dur,
+                        },
+                    );
+                    self.action_manager.add_job(job);
+                    host.force_ai(self.actor_id, ENTITY_STATE_SCRIPT, 1, 0.0);
+                    self.command_state = 1;
+                    self.script_flags |= ESCRIPTF_JOB_RUNNING;
                 }
                 self.finish_or_wait_job(host);
             }
-            (CMD_ENTITY_VIDIM, EntityCommandParams::IntValue(val)) => {
-                match val {
-                    0 => self.ai_flags &= !ENTITYF_NOSTATESWITCH,
-                    1 => self.ai_flags |= ENTITYF_NOSTATESWITCH,
-                    _ => {}
+            (CMD_ENTITY_ACTION_JUMP, EntityCommandParams::UintValue(flags)) => {
+                if self.command_state != 1 {
+                    let job = self.action_manager.make_action(
+                        AIACTION_JUMP,
+                        0,
+                        ActionPayload::Jump { flags: *flags },
+                    );
+                    self.action_manager.add_job(job);
+                    host.force_ai(self.actor_id, ENTITY_STATE_SCRIPT, 1, 0.0);
+                    self.command_state = 1;
+                    self.script_flags |= ESCRIPTF_JOB_RUNNING;
                 }
-                self.advance_command(None, host);
+                self.finish_or_wait_job(host);
+            }
+            (CMD_ENTITY_ACTION_PHONECALL, EntityCommandParams::UintValue(phone)) => {
+                let phone = *phone;
+                if self.command_state != 1 && (phone as usize) < host.telephones_count() {
+                    let job = self.action_manager.make_action(
+                        AIACTION_POLICECALL,
+                        0,
+                        ActionPayload::PoliceCall {
+                            phone,
+                            time: 40000,
+                            way_mode: ENTITY_AI_WEBF,
+                        },
+                    );
+                    self.action_manager.new_job(job);
+                    host.force_ai(self.actor_id, ENTITY_STATE_SCRIPT, 1, 0.0);
+                    self.command_state = 1;
+                    self.script_flags |= ESCRIPTF_JOB_RUNNING;
+                }
+                self.finish_or_wait_job(host);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn process_world_interaction_cmd(
+        &mut self,
+        instr: &EntityInstruction,
+        time: u32,
+        host: &mut impl EntityHost,
+    ) -> bool {
+        match (instr.command, &instr.params) {
+            (
+                CMD_ENTITY_ENTER_DOOR,
+                EntityCommandParams::EnterDoor {
+                    door_reg,
+                    close_after,
+                },
+            ) => {
+                self.process_enter_door(*door_reg, *close_after, host);
             }
             (CMD_ENTITY_EXIT_RAILWAY, _) => {
                 match self.command_state {
@@ -5193,58 +5347,11 @@ impl EntityCore {
                     }
                 }
             }
-            (
-                CMD_ENTITY_MOVE_TO_FRAME,
-                EntityCommandParams::MoveToFrame { reg, flags, value },
-            ) => {
-                let Some(frm) = self.get_frame_reg_u32(reg) else {
-                    self.advance_command(None, host);
-                    self.command_time = self.command_time.wrapping_add(time);
-                    return;
-                };
-                if self.command_state != 1 {
-                    let pos = host.frame_world_pos(Some(frm));
-                    let job = self.action_manager.make_action(
-                        AIACTION_MOVE,
-                        0,
-                        ActionPayload::Move {
-                            pos,
-                            mode: MOVE_MODE_SHORTEST,
-                            way_mode: ENTITY_SCRIPT_WEBF,
-                            flags: flags | MOVEF_STOP_NEAR,
-                            dist: value,
-                        },
-                    );
-                    self.action_manager.add_job(job);
-                    host.force_ai(self.actor_id, ENTITY_STATE_SCRIPT, 1, 0.0);
-                    self.command_state = 1;
-                    self.script_flags |= ESCRIPTF_JOB_RUNNING;
-                }
-                self.finish_or_wait_job(host);
-            }
-            (CMD_ENTITY_GETSTATE, EntityCommandParams::UintValue(reg)) => {
-                if (reg as usize) < self.float_regs.len() {
-                    let state = self.ai_state;
-                    if state > 6 {
-                        self.command_time = self.command_time.wrapping_add(time);
-                        return;
-                    }
-                    let normalized = if state >= ENTITY_STATE_STOPPED {
-                        state - ENTITY_STATE_STOPPED
-                    } else if state >= ENTITY_STATE_BLOCKED {
-                        state - ENTITY_STATE_BLOCKED
-                    } else {
-                        state
-                    };
-                    self.float_regs[reg as usize] = normalized as f32;
-                }
-                self.advance_command(None, host);
-            }
             (CMD_ENTITY_BOX_GOTO, EntityCommandParams::IntFloat { value1, value2 }) => {
+                let (value1, value2) = (*value1, *value2);
                 let Some(box_dest) = host.box_get_enemy_dest(self.actor_id, value1) else {
                     self.advance_command(None, host);
-                    self.command_time = self.command_time.wrapping_add(time);
-                    return;
+                    return true;
                 };
                 let pos = host.frame_world_pos(Some(box_dest));
                 if self.command_state != 1 {
@@ -5268,7 +5375,7 @@ impl EntityCore {
             }
             (CMD_ENTITY_BOX_TAKE, EntityCommandParams::IntValue(idx)) => {
                 if self.carried_box.is_none() {
-                    self.box_index = idx;
+                    self.box_index = *idx;
                     if let Some(box_dest) = host.box_get_enemy_dest(self.actor_id, self.box_index) {
                         if host.do_fucking_box(self.actor_id, Some(box_dest)) {
                             self.carried_box = Some(box_dest);
@@ -5288,59 +5395,74 @@ impl EntityCore {
                 }
                 self.advance_command(None, host);
             }
-            (CMD_ENTITY_ACTION_STEPAWAY, EntityCommandParams::UintValue(reg)) => {
-                if self.command_state != 1 {
-                    if let Some(act) = self.get_actor_reg_u32(reg) {
-                        let job = self.action_manager.make_action(
-                            AIACTION_STEPAWAY,
-                            0,
-                            ActionPayload::StepAway { actor: act },
-                        );
-                        self.action_manager.add_job(job);
-                        host.force_ai(self.actor_id, ENTITY_STATE_SCRIPT, 1, 0.0);
-                        self.command_state = 1;
-                        self.script_flags |= ESCRIPTF_JOB_RUNNING;
-                    } else {
-                        self.advance_command(None, host);
-                    }
-                }
-                self.finish_or_wait_job(host);
-            }
-            (CMD_ENTITY_ACTION_STRAFE, EntityCommandParams::Strafe { flags, time: dur }) => {
-                if self.command_state != 1 {
-                    let job = self.action_manager.make_action(
-                        AIACTION_STRAFE,
-                        0,
-                        ActionPayload::Strafe {
-                            duration: dur as u32,
-                            flags,
-                            radius: dur,
-                        },
-                    );
-                    self.action_manager.add_job(job);
-                    host.force_ai(self.actor_id, ENTITY_STATE_SCRIPT, 1, 0.0);
-                    self.command_state = 1;
-                    self.script_flags |= ESCRIPTF_JOB_RUNNING;
-                }
-                self.finish_or_wait_job(host);
-            }
-            (CMD_ENTITY_ACTION_JUMP, EntityCommandParams::UintValue(flags)) => {
-                if self.command_state != 1 {
-                    let job = self.action_manager.make_action(
-                        AIACTION_JUMP,
-                        0,
-                        ActionPayload::Jump { flags },
-                    );
-                    self.action_manager.add_job(job);
-                    host.force_ai(self.actor_id, ENTITY_STATE_SCRIPT, 1, 0.0);
-                    self.command_state = 1;
-                    self.script_flags |= ESCRIPTF_JOB_RUNNING;
-                }
-                self.finish_or_wait_job(host);
-            }
             (CMD_ENTITY_USE_DETECTOR, EntityCommandParams::UintValue(reg)) => {
-                if let Some(act) = self.get_actor_reg_u32(reg) {
+                if let Some(act) = self.get_actor_reg_u32(*reg) {
                     host.detector_use(act);
+                }
+                self.advance_command(None, host);
+            }
+            (CMD_ENTITY_BLOCK_CHECKPOINT, EntityCommandParams::U16Value(node_id)) => {
+                let idx = host.web_find_node_id(*node_id);
+                if idx >= 0 {
+                    host.web_block_node(idx as usize);
+                }
+                self.advance_command(None, host);
+            }
+            (
+                CMD_ENTITY_WATCH,
+                EntityCommandParams::Watch {
+                    watcher_reg,
+                    target_reg,
+                    result_reg,
+                    threshold,
+                    range,
+                },
+            ) => {
+                self.process_watch(
+                    WatchRequest {
+                        watcher_reg: *watcher_reg,
+                        target_reg: *target_reg,
+                        result_reg: *result_reg,
+                        threshold: *threshold,
+                        range: *range,
+                    },
+                    host,
+                );
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn process_state_and_lock_cmd(
+        &mut self,
+        instr: &EntityInstruction,
+        host: &mut impl EntityHost,
+    ) -> bool {
+        match (instr.command, &instr.params) {
+            (CMD_ENTITY_VIDIM, EntityCommandParams::IntValue(val)) => {
+                match *val {
+                    0 => self.ai_flags &= !ENTITYF_NOSTATESWITCH,
+                    1 => self.ai_flags |= ENTITYF_NOSTATESWITCH,
+                    _ => {}
+                }
+                self.advance_command(None, host);
+            }
+            (CMD_ENTITY_GETSTATE, EntityCommandParams::UintValue(reg)) => {
+                let reg = *reg;
+                if (reg as usize) < self.float_regs.len() {
+                    let state = self.ai_state;
+                    if state > 6 {
+                        return true;
+                    }
+                    let normalized = if state >= ENTITY_STATE_STOPPED {
+                        state - ENTITY_STATE_STOPPED
+                    } else if state >= ENTITY_STATE_BLOCKED {
+                        state - ENTITY_STATE_BLOCKED
+                    } else {
+                        state
+                    };
+                    self.float_regs[reg as usize] = normalized as f32;
                 }
                 self.advance_command(None, host);
             }
@@ -5353,7 +5475,7 @@ impl EntityCore {
                     ..
                 },
             ) => {
-                host.force_ai(self.actor_id, state as u32, substate, param_time);
+                host.force_ai(self.actor_id, *state as u32, *substate, *param_time);
                 self.ai_flags = ENTITYF_NOSTATESWITCH;
                 self.advance_command(None, host);
             }
@@ -5366,6 +5488,7 @@ impl EntityCore {
                     time: param_time,
                 },
             ) => {
+                let (state, substate, lock, param_time) = (*state, *substate, *lock, *param_time);
                 let state_u32 = state as u32;
                 let is_guard = state_u32 == ENTITY_STATE_FIGHT
                     && matches!(
@@ -5433,21 +5556,6 @@ impl EntityCore {
                 }
                 self.advance_command(None, host);
             }
-            (CMD_ENTITY_TURNBACK, EntityCommandParams::UintValue(reg)) => {
-                if let Some(act) = self.get_actor_reg_u32(reg) {
-                    if let Some(sum) = host.actor_summary(act) {
-                        let my_pos = host.frame_world_pos(self.frame_id);
-                        let delta = host.frame_world_pos(sum.frame) - my_pos;
-                        let behind = my_pos - delta;
-                        if host.human_look_to(self.actor_id, behind, time) {
-                            self.command_time = self.command_time.wrapping_add(time);
-                            return;
-                        }
-                    }
-                }
-                host.do_breath(self.actor_id);
-                self.advance_command(None, host);
-            }
             (CMD_ENTITY_BRAINWASH, _) => {
                 self.logs.clear();
                 self.sensors_initialized = true;
@@ -5456,30 +5564,22 @@ impl EntityCore {
                 self.substate_locks.clear();
                 self.advance_command(None, host);
             }
-            (CMD_ENTITY_KICKDRIVER, EntityCommandParams::UintValue(reg)) => {
-                if self.command_state != 1 {
-                    if let Some(human) = self.get_actor_reg_u32(reg) {
-                        let job = self.action_manager.make_action(
-                            AIACTION_KICKDRIVER,
-                            0,
-                            ActionPayload::KickDriver {
-                                human,
-                                dist: 50.0,
-                                door_dist: 0.3,
-                                way_mode: ENTITY_AI_WEBF,
-                            },
-                        );
-                        self.action_manager.new_job(job);
-                        host.force_ai(self.actor_id, ENTITY_STATE_SCRIPT, 1, 0.0);
-                        self.command_state = 1;
-                        self.script_flags |= ESCRIPTF_JOB_RUNNING;
-                    } else {
-                        self.advance_command(None, host);
-                    }
-                }
-                self.finish_or_wait_job(host);
+            _ => return false,
+        }
+        true
+    }
+
+    fn process_group_and_flag_cmd(
+        &mut self,
+        instr: &EntityInstruction,
+        host: &mut impl EntityHost,
+    ) -> bool {
+        match (instr.command, &instr.params) {
+            (CMD_ENTITY_BLUESCREEN | CMD_ENTITY_TEXT | CMD_ENTITY_DEBUG_GRAPHS, _) => {
+                self.advance_command(None, host);
             }
             (CMD_ENTITY_GROUP_NEW, EntityCommandParams::UintValue(reg)) => {
+                let reg = *reg;
                 if (reg as usize) < self.float_regs.len() {
                     self.float_regs[reg as usize] = host.groups_new_group() as f32;
                 }
@@ -5493,6 +5593,7 @@ impl EntityCore {
                     role,
                 },
             ) => {
+                let (group_reg, actor_reg, role) = (*group_reg, *actor_reg, *role);
                 if let (Some(&grp_f), Some(ent)) = (
                     self.float_regs.get(group_reg as usize),
                     self.get_actor_reg_u32(actor_reg),
@@ -5513,6 +5614,7 @@ impl EntityCore {
                     actor_reg,
                 },
             ) => {
+                let (group_reg, actor_reg) = (*group_reg, *actor_reg);
                 if let (Some(&grp_f), Some(ent)) = (
                     self.float_regs.get(group_reg as usize),
                     self.get_actor_reg_u32(actor_reg),
@@ -5532,85 +5634,6 @@ impl EntityCore {
                 }
                 self.advance_command(None, host);
             }
-            (CMD_ENTITY_ARREST_PLAYER, _) => {
-                if let Some(player) = host.player_actor() {
-                    host.police_start_arrest(player, self.actor_id);
-                }
-                self.ai_flags |= ENTITYF_NOSTATESWITCH;
-                host.indicators_add_flags(INDF_SYMBOL);
-                host.indicators_set_symbol(2, 1.0);
-                self.advance_command(None, host);
-            }
-            (CMD_ENTITY_NASERSE, EntityCommandParams::IntFloat { value1, value2 }) => {
-                if let Some(act) = self.get_actor_reg(value1) {
-                    host.entity_event(
-                        self.actor_id,
-                        act,
-                        ENTITY_EVENT_UNDER_ATTACK,
-                        Some(value2),
-                    );
-                    if let Some(sum) = host.actor_summary(act) {
-                        if sum.actor_type == ACTOR_PLAYER || sum.actor_type == ACTOR_ENTITY {
-                            host.entity_sniff_blob(self.actor_id, act);
-                        }
-                    }
-                }
-                self.advance_command(None, host);
-            }
-            (CMD_ENTITY_ACTIONSCLEAR, _) => {
-                self.action_manager.clear(false);
-                self.advance_command(None, host);
-            }
-            (CMD_ENTITY_BLOCK_CHECKPOINT, EntityCommandParams::U16Value(node_id)) => {
-                let idx = host.web_find_node_id(node_id);
-                if idx >= 0 {
-                    host.web_block_node(idx as usize);
-                }
-                self.advance_command(None, host);
-            }
-            (CMD_ENTITY_SHUT_UP, EntityCommandParams::IntValue(val)) => {
-                self.talkman.enabled = val == 0;
-                self.advance_command(None, host);
-            }
-            (CMD_ENTITY_ACTION_CARJUMP, EntityCommandParams::UintValue(flags)) => {
-                let job = self.action_manager.make_action(
-                    AIACTION_CARJUMP,
-                    0,
-                    ActionPayload::CarJump { flags },
-                );
-                self.action_manager.new_job(job);
-                host.force_ai(self.actor_id, ENTITY_STATE_SCRIPT, 1, 0.0);
-                self.advance_command(None, host);
-            }
-            (CMD_ENTITY_PODVADIM_JAK, EntityCommandParams::UintValue(val)) => {
-                if val > 0 {
-                    self.script_flags |= ESCRIPTF_PODVADIM_JAK;
-                } else {
-                    self.script_flags &= !ESCRIPTF_PODVADIM_JAK;
-                }
-                self.advance_command(None, host);
-            }
-            (
-                CMD_ENTITY_WATCH,
-                EntityCommandParams::Watch {
-                    watcher_reg,
-                    target_reg,
-                    result_reg,
-                    threshold,
-                    range,
-                },
-            ) => {
-                self.process_watch(
-                    WatchRequest {
-                        watcher_reg,
-                        target_reg,
-                        result_reg,
-                        threshold,
-                        range,
-                    },
-                    host,
-                );
-            }
             (
                 CMD_ENTITY_GROUP_ADDCAR,
                 EntityCommandParams::GroupAddCar {
@@ -5619,6 +5642,7 @@ impl EntityCore {
                     factor,
                 },
             ) => {
+                let (group_reg, actor_reg, factor) = (*group_reg, *actor_reg, *factor);
                 if let (Some(&grp_f), Some(car_id)) = (
                     self.float_regs.get(group_reg as usize),
                     self.get_actor_reg_u32(actor_reg),
@@ -5639,6 +5663,7 @@ impl EntityCore {
                     actor_reg,
                 },
             ) => {
+                let (group_reg, actor_reg) = (*group_reg, *actor_reg);
                 if let (Some(&grp_f), Some(act)) = (
                     self.float_regs.get(group_reg as usize),
                     self.get_actor_reg_u32(actor_reg),
@@ -5653,30 +5678,54 @@ impl EntityCore {
                 }
                 self.advance_command(None, host);
             }
+            (CMD_ENTITY_ARREST_PLAYER, _) => {
+                if let Some(player) = host.player_actor() {
+                    host.police_start_arrest(player, self.actor_id);
+                }
+                self.ai_flags |= ENTITYF_NOSTATESWITCH;
+                host.indicators_add_flags(INDF_SYMBOL);
+                host.indicators_set_symbol(2, 1.0);
+                self.advance_command(None, host);
+            }
+            (CMD_ENTITY_NASERSE, EntityCommandParams::IntFloat { value1, value2 }) => {
+                let (value1, value2) = (*value1, *value2);
+                if let Some(act) = self.get_actor_reg(value1) {
+                    host.entity_event(
+                        self.actor_id,
+                        act,
+                        ENTITY_EVENT_UNDER_ATTACK,
+                        Some(value2),
+                    );
+                    if let Some(sum) = host.actor_summary(act) {
+                        if sum.actor_type == ACTOR_PLAYER || sum.actor_type == ACTOR_ENTITY {
+                            host.entity_sniff_blob(self.actor_id, act);
+                        }
+                    }
+                }
+                self.advance_command(None, host);
+            }
+            (CMD_ENTITY_ACTIONSCLEAR, _) => {
+                self.action_manager.clear(false);
+                self.advance_command(None, host);
+            }
+            (CMD_ENTITY_SHUT_UP, EntityCommandParams::IntValue(val)) => {
+                self.talkman.enabled = *val == 0;
+                self.advance_command(None, host);
+            }
+            (CMD_ENTITY_PODVADIM_JAK, EntityCommandParams::UintValue(val)) => {
+                if *val > 0 {
+                    self.script_flags |= ESCRIPTF_PODVADIM_JAK;
+                } else {
+                    self.script_flags &= !ESCRIPTF_PODVADIM_JAK;
+                }
+                self.advance_command(None, host);
+            }
             (CMD_ENTITY_NAROHYSEVYSER, _) => {
                 self.fight_modes.weights[FIGHTMODE_CORNER] = [0.0; 5];
                 self.advance_command(None, host);
             }
-            (CMD_ENTITY_ACTION_PHONECALL, EntityCommandParams::UintValue(phone)) => {
-                if self.command_state != 1 && (phone as usize) < host.telephones_count() {
-                    let job = self.action_manager.make_action(
-                        AIACTION_POLICECALL,
-                        0,
-                        ActionPayload::PoliceCall {
-                            phone,
-                            time: 40000,
-                            way_mode: ENTITY_AI_WEBF,
-                        },
-                    );
-                    self.action_manager.new_job(job);
-                    host.force_ai(self.actor_id, ENTITY_STATE_SCRIPT, 1, 0.0);
-                    self.command_state = 1;
-                    self.script_flags |= ESCRIPTF_JOB_RUNNING;
-                }
-                self.finish_or_wait_job(host);
-            }
             (CMD_ENTITY_NAPRDELIVAUTE, EntityCommandParams::IntValue(val)) => {
-                if val == 1 {
+                if *val == 1 {
                     self.script_flags |= ESCRIPTF_NAPRDELIVAUTE;
                 } else {
                     self.script_flags &= !ESCRIPTF_NAPRDELIVAUTE;
@@ -5684,7 +5733,7 @@ impl EntityCore {
                 self.advance_command(None, host);
             }
             (CMD_ENTITY_FOLLOWPLAYER, EntityCommandParams::IntValue(val)) => {
-                if val == 1 {
+                if *val == 1 {
                     self.script_flags |= ESCRIPTF_FOLLOWPLAYER;
                 } else {
                     self.script_flags &= !ESCRIPTF_FOLLOWPLAYER;
@@ -5707,13 +5756,48 @@ impl EntityCore {
                 self.script_flags |= ESCRIPTF_BLASTFIRE;
                 self.advance_command(None, host);
             }
-            _ => {
-                host.program_process(self.actor_id, time);
-                add_time = false;
+            _ => return false,
+        }
+        true
+    }
+
+    /// Faithful port of `C_entity::Process(uint time)`
+    /// (`Game.exe` `0x0051fda0`, RVA `0x11fda0`, `game/ai/jp_ai_entity.cpp:9877`).
+    pub fn process(&mut self, time: u32, host: &mut impl EntityHost) {
+        if self.cur_command >= self.instructions.len() {
+            self.ai_priority = 0.0;
+            return;
+        }
+        if (self.script_flags & ESCRIPTF_NEXT) != 0 && (self.script_flags & ESCRIPTF_JOB_DONE) == 0
+        {
+            self.advance_command(None, host);
+            self.script_flags &= !ESCRIPTF_NEXT;
+            if self.cur_command >= self.instructions.len() {
+                return;
             }
         }
-        if add_time {
+        let instr = self.instructions[self.cur_command].clone();
+        if let (CMD_ENTITY_USE_RAILWAY, EntityCommandParams::UseRailway { range_sq }) =
+            (instr.command, &instr.params)
+        {
+            if self.process_use_railway(*range_sq, host) {
+                return;
+            }
             self.command_time = self.command_time.wrapping_add(time);
+            return;
+        }
+        let handled = self.process_basic_script_cmd(&instr, time, host)
+            || self.process_vehicle_cmd(&instr, host)
+            || self.process_car_sledovacka_cmd(&instr, host)
+            || self.process_movement_action_cmd(&instr, host)
+            || self.process_combat_action_cmd(&instr, host)
+            || self.process_world_interaction_cmd(&instr, time, host)
+            || self.process_state_and_lock_cmd(&instr, host)
+            || self.process_group_and_flag_cmd(&instr, host);
+        if handled {
+            self.command_time = self.command_time.wrapping_add(time);
+        } else {
+            host.program_process(self.actor_id, time);
         }
     }
 }

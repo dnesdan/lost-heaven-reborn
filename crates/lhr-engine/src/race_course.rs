@@ -719,6 +719,7 @@ impl RaceRun {
 
     /// A finished car keeps its place even when another car passes it on
     /// the cool-down lap. Equal tick times break by stable competitor index.
+    #[cfg(test)]
     pub fn running_order(&self, finished: bool) -> Vec<usize> {
         let mut order: Vec<_> = (0..=self.rivals.len()).collect();
         let score = |index: usize| {

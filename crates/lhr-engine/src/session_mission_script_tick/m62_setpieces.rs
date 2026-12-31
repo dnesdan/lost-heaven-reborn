@@ -2729,331 +2729,226 @@ impl MissionLoadSession {
 
         // 1b. Advance active `ENEMY_ACTION_SIDELOOK` / `BACKLOOK` timed jobs and
         //     signal `ESCRIPTF_JOB_DONE2` upon completion.
-        if !state.m62.entity_look_jobs.is_empty() {
-            let job_ids: Vec<u32> = state.m62.entity_look_jobs.keys().copied().collect();
-            for id in job_ids {
-                let Some(mut job) = state.m62.entity_look_jobs.get(&id).copied() else {
-                    continue;
-                };
-                if let Some(target) = job.target {
-                    self.orient_entity_toward_actor(&mut state.m62.saved_frames, job.owner, target);
-                }
-                job.remaining_ms = job.remaining_ms.saturating_sub(dt_ms);
-                if job.remaining_ms == 0 {
-                    state.m62.entity_look_jobs.remove(&id);
-                    if let Some(loader) = self.loader.as_mut() {
-                        set_entity_job_done2(&mut loader.content.actors.world, job.owner);
-                    }
-                } else {
-                    state.m62.entity_look_jobs.insert(id, job);
-                }
-            }
-        }
+        self.tick_m62_entity_look_jobs(state, dt_ms);
 
         // 2. Advance active scripted `C_airplane` flight + propeller spin + HUD damage,
         //    synchronized with real `ActorWorld` `AirplaneActorState` (`CT_ACTORDATA`).
-        if !state.m62.airplanes.is_empty() {
-            let plane_ids: Vec<u32> = state.m62.airplanes.keys().copied().collect();
-            for id in plane_ids {
-                let Some(mut plane) = state.m62.airplanes.get(&id).cloned() else {
-                    continue;
-                };
-                let (
-                    is_dead,
-                    derived_accel,
-                    derived_max_speed,
-                    derived_taxi_speed,
-                    derived_prop_speed,
-                    derived_prop_axis,
-                    derived_vrt,
-                    derived_on_vrt,
-                ) = if let Some(loader) = self.loader.as_ref() {
-                    let world = &loader.content.actors.world;
-                    let dead = world.actor_dead(plane.actor).unwrap_or(false);
-                    if let Ok(derived) = world.airplane(plane.actor) {
-                        if derived.max_energy.is_finite() && derived.max_energy > 0.0 {
-                            plane.max_energy = derived.max_energy;
-                        }
-                        if derived.acceleration.is_finite() && derived.acceleration > 0.0 {
-                            plane.acceleration = derived.acceleration;
-                        }
-                        // Sync engine damage driven by explosions or script overrides.
-                        plane.engine_energy_left =
-                            plane.engine_energy_left.min(derived.engine_energy_left);
-                        plane.engine_energy_right =
-                            plane.engine_energy_right.min(derived.engine_energy_right);
-                        let accel =
-                            if derived.acceleration.is_finite() && derived.acceleration > 0.0 {
-                                derived.acceleration
-                            } else {
-                                5.0
-                            };
-                        let max_spd = if derived.max_speed.is_finite() && derived.max_speed > 0.0 {
-                            derived.max_speed
-                        } else {
-                            25.0
-                        };
-                        let taxi = if derived.taxi_speed.is_finite() && derived.taxi_speed > 0.0 {
-                            derived.taxi_speed
-                        } else {
-                            9.0
-                        };
-                        let prop_spd = if derived.propeller_speed.is_finite()
-                            && derived.propeller_speed > 0.0
-                        {
-                            derived.propeller_speed
-                        } else {
-                            5.0
-                        };
-                        (
-                            dead || derived.is_destroyed(),
-                            accel,
-                            max_spd,
-                            taxi,
-                            prop_spd,
-                            derived.propeller_axis,
-                            derived.vrt_frames.clone(),
-                            derived.on_vrt_frames.clone(),
-                        )
-                    } else {
-                        (
-                            dead,
-                            plane.acceleration.max(1.0),
-                            plane.target_speed_mps.max(1.0),
-                            9.0,
-                            5.0,
-                            [0.0, 0.0, 1.0],
-                            Vec::new(),
-                            Vec::new(),
-                        )
-                    }
-                } else {
-                    (
-                        false,
-                        plane.acceleration.max(1.0),
-                        plane.target_speed_mps.max(1.0),
-                        9.0,
-                        5.0,
-                        [0.0, 0.0, 1.0],
-                        Vec::new(),
-                        Vec::new(),
-                    )
-                };
-                if is_dead || (plane.engine_energy_left <= 0.0 && plane.engine_energy_right <= 0.0)
-                {
-                    plane.destroyed = true;
-                    plane.engine_energy_left = 0.0;
-                    plane.engine_energy_right = 0.0;
-                }
-                let mut show_vrt_now = true;
-                let mut show_on_vrt_now = false;
-                if plane.state == AIRPLANE_STATE_FLYING {
-                    let target_spd = plane
-                        .target_speed_mps
-                        .min(derived_max_speed.max(plane.target_speed_mps));
-                    let accel = derived_accel * dt_s;
-                    if plane.speed_mps < target_spd {
-                        plane.speed_mps = (plane.speed_mps + accel).min(target_spd);
-                    } else if plane.speed_mps > target_spd {
-                        plane.speed_mps = (plane.speed_mps - accel).max(target_spd);
-                    }
-                    let fast_prop = plane.speed_mps >= derived_taxi_speed;
-                    show_vrt_now = !fast_prop;
-                    show_on_vrt_now = fast_prop;
-
-                    if let Some(frame) = self.resolve_live_actor_frame(plane.actor) {
-                        save_m62_frame_once(&mut self.arena, &mut state.m62.saved_frames, frame);
-                        if let Ok(pos) = self.arena.frame_world_position(frame) {
-                            let mut dir = self
-                                .arena
-                                .frame_world_direction(frame)
-                                .ok()
-                                .filter(|d| {
-                                    d.iter().all(|v| v.is_finite())
-                                        && (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) > 1e-8
-                                })
-                                .unwrap_or([0.0, 0.0, 1.0]);
-                            // Follow connected `web_path` edges when available.
-                            if let Some(web) = self.navigation.web_path() {
-                                if plane.current_node.is_none() && web.node_count() > 0 {
-                                    let mut best_node = None;
-                                    for idx in 0..web.node_count() as usize {
-                                        if let Some(node) = web.node(idx) {
-                                            let npos = node.pos();
-                                            let dx = npos[0] - pos[0];
-                                            let dz = npos[2] - pos[2];
-                                            let dsq = dx * dx + dz * dz;
-                                            if dsq.is_finite()
-                                                && dsq <= 400.0
-                                                && best_node.is_none_or(|(_, b)| dsq < b)
-                                            {
-                                                best_node = Some((idx, dsq));
-                                            }
-                                        }
-                                    }
-                                    plane.current_node = best_node.map(|(i, _)| i);
-                                }
-                                if let Some(node_idx) = plane.current_node {
-                                    if let Some(node) = web.node(node_idx) {
-                                        let mut best_next: Option<(usize, [f32; 3], f32)> = None;
-                                        for ci in 0..usize::from(node.connection_count()) {
-                                            let Some(conn) = node.connection(ci) else {
-                                                continue;
-                                            };
-                                            let next_idx = usize::from(conn.node_index);
-                                            let Some(next_node) = web.node(next_idx) else {
-                                                continue;
-                                            };
-                                            let npos = next_node.pos();
-                                            let to_next = [
-                                                npos[0] - pos[0],
-                                                npos[1] - pos[1],
-                                                npos[2] - pos[2],
-                                            ];
-                                            let dsq = to_next[0] * to_next[0]
-                                                + to_next[1] * to_next[1]
-                                                + to_next[2] * to_next[2];
-                                            if !dsq.is_finite() || dsq <= 1e-4 {
-                                                continue;
-                                            }
-                                            let inv = dsq.sqrt().recip();
-                                            let align = dir[0] * to_next[0] * inv
-                                                + dir[1] * to_next[1] * inv
-                                                + dir[2] * to_next[2] * inv;
-                                            if align > 0.25
-                                                && best_next.is_none_or(|(_, _, b)| align > b)
-                                            {
-                                                best_next = Some((next_idx, npos, align));
-                                            }
-                                        }
-                                        if let Some((next_idx, npos, _)) = best_next {
-                                            let to_next = [
-                                                npos[0] - pos[0],
-                                                npos[1] - pos[1],
-                                                npos[2] - pos[2],
-                                            ];
-                                            let dist = (to_next[0] * to_next[0]
-                                                + to_next[1] * to_next[1]
-                                                + to_next[2] * to_next[2])
-                                                .sqrt();
-                                            if dist.is_finite() && dist > 1e-3 {
-                                                dir = [
-                                                    to_next[0] / dist,
-                                                    to_next[1] / dist,
-                                                    to_next[2] / dist,
-                                                ];
-                                                if dist <= (plane.speed_mps * dt_s).max(2.0) {
-                                                    plane.current_node = Some(next_idx);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if plane.destroyed {
-                                dir[1] = (dir[1] - 0.15 * dt_s).clamp(-0.6, 0.0);
-                            }
-                            let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2])
-                                .sqrt()
-                                .max(1e-4);
-                            let unit = [dir[0] / len, dir[1] / len, dir[2] / len];
-                            let next_pos = [
-                                pos[0] + unit[0] * plane.speed_mps * dt_s,
-                                pos[1] + unit[1] * plane.speed_mps * dt_s,
-                                pos[2] + unit[2] * plane.speed_mps * dt_s,
-                            ];
-                            if next_pos.iter().all(|v| v.is_finite()) {
-                                let _ = self.arena.set_frame_position(frame, next_pos);
-                                let _ = self.arena.set_frame_direction(frame, unit, 0.0);
-                                let _ = self.arena.update_frame(frame);
-                                if let Some(loader) = self.loader.as_mut() {
-                                    if let Ok(base) =
-                                        loader.content.actors.world.state_mut_inner(plane.actor)
-                                    {
-                                        base.set_pos(next_pos);
-                                        base.set_dir(unit);
-                                    }
-                                }
-                            }
-                            plane.propeller_angle_rad = (plane.propeller_angle_rad
-                                + dt_s * (derived_prop_speed * 4.8).max(8.0))
-                            .rem_euclid(TAU);
-                            if !derived_vrt.is_empty() || !derived_on_vrt.is_empty() {
-                                for &vf in &derived_vrt {
-                                    save_m62_frame_once(
-                                        &mut self.arena,
-                                        &mut state.m62.saved_frames,
-                                        vf,
-                                    );
-                                    let _ = self.arena.set_frame_on(vf, u32::from(show_vrt_now));
-                                    if let Ok(q) = SQuat::try_make_axis_angle_reduced(
-                                        derived_prop_axis,
-                                        plane.propeller_angle_rad,
-                                    ) {
-                                        let _ = self.arena.graph.assign_rotation(vf, q);
-                                        let _ = self.arena.update_frame(vf);
-                                    }
-                                }
-                                for &ovf in &derived_on_vrt {
-                                    save_m62_frame_once(
-                                        &mut self.arena,
-                                        &mut state.m62.saved_frames,
-                                        ovf,
-                                    );
-                                    let _ =
-                                        self.arena.set_frame_on(ovf, u32::from(show_on_vrt_now));
-                                    if let Ok(q) = SQuat::try_make_axis_angle_reduced(
-                                        derived_prop_axis,
-                                        plane.propeller_angle_rad,
-                                    ) {
-                                        let _ = self.arena.graph.assign_rotation(ovf, q);
-                                        let _ = self.arena.update_frame(ovf);
-                                    }
-                                }
-                            } else if let Some(prop) =
-                                find_airplane_propeller_frame(&self.arena, frame)
-                            {
-                                save_m62_frame_once(
-                                    &mut self.arena,
-                                    &mut state.m62.saved_frames,
-                                    prop,
-                                );
-                                if let Ok(q) = SQuat::try_make_axis_angle_reduced(
-                                    derived_prop_axis,
-                                    plane.propeller_angle_rad,
-                                ) {
-                                    let _ = self.arena.graph.assign_rotation(prop, q);
-                                    let _ = self.arena.update_frame(prop);
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(loader) = self.loader.as_mut() {
-                    if let Ok(derived) = loader.content.actors.world.airplane_mut(plane.actor) {
-                        derived.flight_state = plane.state;
-                        derived.active_flight = plane.state == AIRPLANE_STATE_FLYING;
-                        derived.speed = plane.speed_mps;
-                        derived.engine_energy_left = plane.engine_energy_left;
-                        derived.engine_energy_right = plane.engine_energy_right;
-                        derived.propeller_angle = plane.propeller_angle_rad;
-                        derived.show_vrt = show_vrt_now;
-                        derived.show_on_vrt = show_on_vrt_now;
-                        derived.show_damage = plane.show_damage;
-                    }
-                }
-                if plane.show_damage {
-                    if let Some(hud) = self.indicators.as_mut() {
-                        hud.add_flags(AIRPLANE_INDF_REFULLING);
-                        hud.set_progress(plane.damage_progress());
-                    }
-                }
-                state.m62.airplanes.insert(id, plane);
-            }
-        }
+        self.tick_m62_airplanes(state, dt_s);
 
         // 2b. Advance live `C_turnout` rail switches (`ToRail1` / `ToRail2`),
         //     updating rail visibility and triggering `RecompileNewPath` on wagons.
+        let active_turnout_branches = self.tick_m62_turnouts(state, dt_ms);
+
+        // 3. Update `C_wagon` `WEBF_RAIL` motion, `kolo` wheel spin, `WagonActorState`
+        //    node history, and fire bound `WAGON_SETEVENT`.
+        self.tick_m62_wagons(state, &active_turnout_branches, dt_s);
+
+        // 4. Advance `ENEMY_BOX_GOTO` walkers toward their target crate frame.
+        self.tick_m62_box_orders(state, dt_s);
+    }
+
+    fn tick_m62_entity_look_jobs(&mut self, state: &mut MissionScriptTickState, dt_ms: u32) {
+        if state.m62.entity_look_jobs.is_empty() {
+            return;
+        }
+        let job_ids: Vec<u32> = state.m62.entity_look_jobs.keys().copied().collect();
+        for id in job_ids {
+            let Some(mut job) = state.m62.entity_look_jobs.get(&id).copied() else {
+                continue;
+            };
+            if let Some(target) = job.target {
+                self.orient_entity_toward_actor(&mut state.m62.saved_frames, job.owner, target);
+            }
+            job.remaining_ms = job.remaining_ms.saturating_sub(dt_ms);
+            if job.remaining_ms == 0 {
+                state.m62.entity_look_jobs.remove(&id);
+                if let Some(loader) = self.loader.as_mut() {
+                    set_entity_job_done2(&mut loader.content.actors.world, job.owner);
+                }
+            } else {
+                state.m62.entity_look_jobs.insert(id, job);
+            }
+        }
+    }
+
+    fn sync_airplane_derived_params(&self, plane: &mut ScriptAirplaneState) -> AirplaneTickParams {
+        let mut dead = false;
+        if let Some(loader) = self.loader.as_ref() {
+            let world = &loader.content.actors.world;
+            dead = world.actor_dead(plane.actor).unwrap_or(false);
+            if let Ok(derived) = world.airplane(plane.actor) {
+                if derived.max_energy.is_finite() && derived.max_energy > 0.0 {
+                    plane.max_energy = derived.max_energy;
+                }
+                if derived.acceleration.is_finite() && derived.acceleration > 0.0 {
+                    plane.acceleration = derived.acceleration;
+                }
+                // Sync engine damage driven by explosions or script overrides.
+                plane.engine_energy_left =
+                    plane.engine_energy_left.min(derived.engine_energy_left);
+                plane.engine_energy_right =
+                    plane.engine_energy_right.min(derived.engine_energy_right);
+                let accel = if derived.acceleration.is_finite() && derived.acceleration > 0.0 {
+                    derived.acceleration
+                } else {
+                    5.0
+                };
+                let max_speed = if derived.max_speed.is_finite() && derived.max_speed > 0.0 {
+                    derived.max_speed
+                } else {
+                    25.0
+                };
+                let taxi_speed = if derived.taxi_speed.is_finite() && derived.taxi_speed > 0.0 {
+                    derived.taxi_speed
+                } else {
+                    9.0
+                };
+                let prop_speed =
+                    if derived.propeller_speed.is_finite() && derived.propeller_speed > 0.0 {
+                        derived.propeller_speed
+                    } else {
+                        5.0
+                    };
+                return AirplaneTickParams {
+                    is_dead: dead || derived.is_destroyed(),
+                    accel,
+                    max_speed,
+                    taxi_speed,
+                    prop_speed,
+                    prop_axis: derived.propeller_axis,
+                    vrt_frames: derived.vrt_frames.clone(),
+                    on_vrt_frames: derived.on_vrt_frames.clone(),
+                };
+            }
+        }
+        AirplaneTickParams {
+            is_dead: dead,
+            accel: plane.acceleration.max(1.0),
+            max_speed: plane.target_speed_mps.max(1.0),
+            taxi_speed: 9.0,
+            prop_speed: 5.0,
+            prop_axis: [0.0, 0.0, 1.0],
+            vrt_frames: Vec::new(),
+            on_vrt_frames: Vec::new(),
+        }
+    }
+
+    fn tick_m62_airplanes(&mut self, state: &mut MissionScriptTickState, dt_s: f32) {
+        if state.m62.airplanes.is_empty() {
+            return;
+        }
+        let plane_ids: Vec<u32> = state.m62.airplanes.keys().copied().collect();
+        for id in plane_ids {
+            let Some(mut plane) = state.m62.airplanes.get(&id).cloned() else {
+                continue;
+            };
+            let params = self.sync_airplane_derived_params(&mut plane);
+            if params.is_dead
+                || (plane.engine_energy_left <= 0.0 && plane.engine_energy_right <= 0.0)
+            {
+                plane.destroyed = true;
+                plane.engine_energy_left = 0.0;
+                plane.engine_energy_right = 0.0;
+            }
+            let mut show_vrt_now = true;
+            let mut show_on_vrt_now = false;
+            if plane.state == AIRPLANE_STATE_FLYING {
+                let target_spd = plane
+                    .target_speed_mps
+                    .min(params.max_speed.max(plane.target_speed_mps));
+                let accel = params.accel * dt_s;
+                if plane.speed_mps < target_spd {
+                    plane.speed_mps = (plane.speed_mps + accel).min(target_spd);
+                } else if plane.speed_mps > target_spd {
+                    plane.speed_mps = (plane.speed_mps - accel).max(target_spd);
+                }
+                let fast_prop = plane.speed_mps >= params.taxi_speed;
+                show_vrt_now = !fast_prop;
+                show_on_vrt_now = fast_prop;
+
+                if let Some(frame) = self.resolve_live_actor_frame(plane.actor) {
+                    save_m62_frame_once(&mut self.arena, &mut state.m62.saved_frames, frame);
+                    if let Ok(pos) = self.arena.frame_world_position(frame) {
+                        let mut dir = self
+                            .arena
+                            .frame_world_direction(frame)
+                            .ok()
+                            .filter(|d| {
+                                d.iter().all(|v| v.is_finite())
+                                    && (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) > 1e-8
+                            })
+                            .unwrap_or([0.0, 0.0, 1.0]);
+                        // Follow connected `web_path` edges when available.
+                        if let Some(web) = self.navigation.web_path() {
+                            dir = step_airplane_web_path_dir(&web, pos, dir, &mut plane, dt_s);
+                        }
+                        if plane.destroyed {
+                            dir[1] = (dir[1] - 0.15 * dt_s).clamp(-0.6, 0.0);
+                        }
+                        let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2])
+                            .sqrt()
+                            .max(1e-4);
+                        let unit = [dir[0] / len, dir[1] / len, dir[2] / len];
+                        let next_pos = [
+                            pos[0] + unit[0] * plane.speed_mps * dt_s,
+                            pos[1] + unit[1] * plane.speed_mps * dt_s,
+                            pos[2] + unit[2] * plane.speed_mps * dt_s,
+                        ];
+                        if next_pos.iter().all(|v| v.is_finite()) {
+                            let _ = self.arena.set_frame_position(frame, next_pos);
+                            let _ = self.arena.set_frame_direction(frame, unit, 0.0);
+                            let _ = self.arena.update_frame(frame);
+                            if let Some(loader) = self.loader.as_mut() {
+                                if let Ok(base) =
+                                    loader.content.actors.world.state_mut_inner(plane.actor)
+                                {
+                                    base.set_pos(next_pos);
+                                    base.set_dir(unit);
+                                }
+                            }
+                        }
+                        plane.propeller_angle_rad = (plane.propeller_angle_rad
+                            + dt_s * (params.prop_speed * 4.8).max(8.0))
+                        .rem_euclid(TAU);
+                        spin_airplane_propellers(
+                            &mut self.arena,
+                            &mut state.m62.saved_frames,
+                            frame,
+                            &params,
+                            plane.propeller_angle_rad,
+                            fast_prop,
+                        );
+                    }
+                }
+            }
+            if let Some(loader) = self.loader.as_mut() {
+                if let Ok(derived) = loader.content.actors.world.airplane_mut(plane.actor) {
+                    derived.flight_state = plane.state;
+                    derived.active_flight = plane.state == AIRPLANE_STATE_FLYING;
+                    derived.speed = plane.speed_mps;
+                    derived.engine_energy_left = plane.engine_energy_left;
+                    derived.engine_energy_right = plane.engine_energy_right;
+                    derived.propeller_angle = plane.propeller_angle_rad;
+                    derived.show_vrt = show_vrt_now;
+                    derived.show_on_vrt = show_on_vrt_now;
+                    derived.show_damage = plane.show_damage;
+                }
+            }
+            if plane.show_damage {
+                if let Some(hud) = self.indicators.as_mut() {
+                    hud.add_flags(AIRPLANE_INDF_REFULLING);
+                    hud.set_progress(plane.damage_progress());
+                }
+            }
+            state.m62.airplanes.insert(id, plane);
+        }
+    }
+
+    fn tick_m62_turnouts(
+        &mut self,
+        state: &mut MissionScriptTickState,
+        dt_ms: u32,
+    ) -> Vec<(u32, u32, u32)> {
         let mut any_turnout_switched = false;
         let mut active_turnout_branches: Vec<(u32, u32, u32)> = Vec::new();
         if let Some(loader) = self.loader.as_mut() {
@@ -3113,9 +3008,15 @@ impl MissionLoadSession {
         if any_turnout_switched {
             self.recompile_wagon_rail_paths(&active_turnout_branches);
         }
+        active_turnout_branches
+    }
 
-        // 3. Update `C_wagon` `WEBF_RAIL` motion, `kolo` wheel spin, `WagonActorState`
-        //    node history, and fire bound `WAGON_SETEVENT`.
+    fn tick_m62_wagons(
+        &mut self,
+        state: &mut MissionScriptTickState,
+        active_turnout_branches: &[(u32, u32, u32)],
+        dt_s: f32,
+    ) {
         if let Some(loader) = self.loader.as_ref() {
             let world = &loader.content.actors.world;
             for actor in world.owned_actor_references() {
@@ -3136,156 +3037,107 @@ impl MissionLoadSession {
                 }
             }
         }
-        if !state.m62.wagons.is_empty() {
-            let wagon_ids: Vec<u32> = state.m62.wagons.keys().copied().collect();
-            for id in wagon_ids {
-                let Some(mut wagon) = state.m62.wagons.get(&id).copied() else {
-                    continue;
-                };
-                let derived_meta = self.loader.as_ref().and_then(|l| {
-                    l.content.actors.world.wagon(wagon.wagon).ok().map(|w| {
-                        (
-                            w.drive_speed,
-                            w.max_speed,
-                            w.acceleration,
-                            w.stopped,
-                            w.deactivate_count,
-                            w.inv_wheel_radius,
-                            w.wheel_frames.clone(),
-                            w.forward_nodes.clone(),
-                        )
+        if state.m62.wagons.is_empty() {
+            return;
+        }
+        let wagon_ids: Vec<u32> = state.m62.wagons.keys().copied().collect();
+        for id in wagon_ids {
+            let Some(mut wagon) = state.m62.wagons.get(&id).copied() else {
+                continue;
+            };
+            let derived_meta = self.loader.as_ref().and_then(|l| {
+                l.content
+                    .actors
+                    .world
+                    .wagon(wagon.wagon)
+                    .ok()
+                    .map(|w| WagonTickMeta {
+                        drive_speed: w.drive_speed,
+                        max_speed: w.max_speed,
+                        acceleration: w.acceleration,
+                        stopped: w.stopped,
+                        deactivate_count: w.deactivate_count,
+                        inv_wheel_radius: w.inv_wheel_radius,
+                        wheel_frames: w.wheel_frames.clone(),
+                        forward_nodes: w.forward_nodes.clone(),
                     })
-                });
-                let mut next_drive_speed = derived_meta.as_ref().map(|m| m.0).unwrap_or(0.0);
-                let mut next_forward_nodes = derived_meta
-                    .as_ref()
-                    .map(|m| m.7.clone())
-                    .unwrap_or_default();
-                let mut next_deactivate = derived_meta.as_ref().map(|m| m.4).unwrap_or(0);
-                if let Some(frame) = self.resolve_live_actor_frame(wagon.wagon) {
-                    if let Ok(mut wpos) = self.arena.frame_world_position(frame) {
-                        if let Some(web) = self.navigation.web_path() {
-                            // Prefer `WEBF_RAIL` nodes; fall back to any web node for minimal tests.
-                            let mut nearest_rail: Option<(usize, i32, f32)> = None;
-                            let mut nearest_any: Option<(usize, i32, f32)> = None;
-                            for idx in 0..web.node_count() as usize {
-                                if let Some(node) = web.node(idx) {
-                                    let npos = node.pos();
-                                    let dx = npos[0] - wpos[0];
-                                    let dz = npos[2] - wpos[2];
-                                    let dsq = dx * dx + dz * dz;
-                                    if !dsq.is_finite() || dsq > 16.0 {
-                                        continue;
-                                    }
-                                    let entry = (idx, i32::from(node.id()), dsq);
-                                    if (node.flags() & WEBF_RAIL) != 0
-                                        && nearest_rail.is_none_or(|(_, _, b)| dsq < b)
-                                    {
-                                        nearest_rail = Some(entry);
-                                    }
-                                    if nearest_any.is_none_or(|(_, _, b)| dsq < b) {
-                                        nearest_any = Some(entry);
-                                    }
-                                }
+            });
+            let mut next_drive_speed = derived_meta.as_ref().map(|m| m.drive_speed).unwrap_or(0.0);
+            let mut next_forward_nodes = derived_meta
+                .as_ref()
+                .map(|m| m.forward_nodes.clone())
+                .unwrap_or_default();
+            let mut next_deactivate = derived_meta
+                .as_ref()
+                .map(|m| m.deactivate_count)
+                .unwrap_or(0);
+            if let Some(frame) = self.resolve_live_actor_frame(wagon.wagon) {
+                if let Ok(mut wpos) = self.arena.frame_world_position(frame) {
+                    if let Some(web) = self.navigation.web_path() {
+                        if let Some((node_idx, node_id)) = find_nearest_wagon_rail_node(&web, wpos)
+                        {
+                            wagon.last_node = node_id;
+                            if next_forward_nodes.is_empty() {
+                                next_forward_nodes = collect_wagon_forward_rail_nodes(
+                                    &web,
+                                    node_idx,
+                                    active_turnout_branches,
+                                    8,
+                                );
                             }
-                            if let Some((node_idx, node_id, _)) = nearest_rail.or(nearest_any) {
-                                wagon.last_node = node_id;
-                                if next_forward_nodes.is_empty() {
-                                    next_forward_nodes = collect_wagon_forward_rail_nodes(
-                                        &web,
-                                        node_idx,
-                                        &active_turnout_branches,
-                                        8,
-                                    );
-                                }
-                            }
-                            // Advance wagon smoothly along `WEBF_RAIL` when driving.
-                            if let Some((
-                                _,
-                                max_speed,
-                                accel,
-                                stopped,
-                                _,
-                                inv_wheel_radius,
-                                ref wheel_frames,
-                                _,
-                            )) = derived_meta
+                        }
+                        // Advance wagon smoothly along `WEBF_RAIL` when driving.
+                        if let Some(ref meta) = derived_meta {
+                            if !meta.stopped
+                                && next_drive_speed > 0.0
+                                && !next_forward_nodes.is_empty()
                             {
-                                if !stopped
-                                    && next_drive_speed > 0.0
-                                    && !next_forward_nodes.is_empty()
-                                {
-                                    next_drive_speed = (next_drive_speed + accel * dt_s)
-                                        .min(max_speed.max(next_drive_speed));
-                                    let target_idx = next_forward_nodes[0] as usize;
-                                    if let Some(target_node) = web.node(target_idx) {
-                                        let dst = target_node.pos();
-                                        let dx = dst[0] - wpos[0];
-                                        let dy = dst[1] - wpos[1];
-                                        let dz = dst[2] - wpos[2];
-                                        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-                                        if dist.is_finite() && dist > 1e-3 {
-                                            let step = (next_drive_speed * dt_s).min(dist);
-                                            let dir = [dx / dist, dy / dist, dz / dist];
-                                            wpos = [
-                                                wpos[0] + dir[0] * step,
-                                                wpos[1] + dir[1] * step,
-                                                wpos[2] + dir[2] * step,
-                                            ];
-                                            save_m62_frame_once(
-                                                &mut self.arena,
-                                                &mut state.m62.saved_frames,
-                                                frame,
-                                            );
-                                            let _ = self.arena.set_frame_position(frame, wpos);
-                                            let _ = self.arena.set_frame_direction(frame, dir, 0.0);
-                                            let _ = self.arena.update_frame(frame);
-                                            if step >= dist - 1e-2 {
-                                                wagon.last_node = i32::from(target_node.id());
-                                                next_forward_nodes.remove(0);
-                                                if next_forward_nodes.is_empty() {
-                                                    next_forward_nodes =
-                                                        collect_wagon_forward_rail_nodes(
-                                                            &web,
-                                                            target_idx,
-                                                            &active_turnout_branches,
-                                                            8,
-                                                        );
-                                                }
-                                            }
-                                            // Spin `kolo*` wheel frames proportionally to travel distance.
-                                            let wheel_delta = step * inv_wheel_radius;
-                                            if wheel_delta.is_finite() && wheel_delta.abs() > 1e-6 {
-                                                for &wf in wheel_frames {
-                                                    save_m62_frame_once(
-                                                        &mut self.arena,
-                                                        &mut state.m62.saved_frames,
-                                                        wf,
+                                next_drive_speed = (next_drive_speed + meta.acceleration * dt_s)
+                                    .min(meta.max_speed.max(next_drive_speed));
+                                let target_idx = next_forward_nodes[0] as usize;
+                                if let Some(target_node) = web.node(target_idx) {
+                                    let dst = target_node.pos();
+                                    let dx = dst[0] - wpos[0];
+                                    let dy = dst[1] - wpos[1];
+                                    let dz = dst[2] - wpos[2];
+                                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                                    if dist.is_finite() && dist > 1e-3 {
+                                        let step = (next_drive_speed * dt_s).min(dist);
+                                        let dir = [dx / dist, dy / dist, dz / dist];
+                                        wpos = [
+                                            wpos[0] + dir[0] * step,
+                                            wpos[1] + dir[1] * step,
+                                            wpos[2] + dir[2] * step,
+                                        ];
+                                        save_m62_frame_once(
+                                            &mut self.arena,
+                                            &mut state.m62.saved_frames,
+                                            frame,
+                                        );
+                                        let _ = self.arena.set_frame_position(frame, wpos);
+                                        let _ = self.arena.set_frame_direction(frame, dir, 0.0);
+                                        let _ = self.arena.update_frame(frame);
+                                        if step >= dist - 1e-2 {
+                                            wagon.last_node = i32::from(target_node.id());
+                                            next_forward_nodes.remove(0);
+                                            if next_forward_nodes.is_empty() {
+                                                next_forward_nodes =
+                                                    collect_wagon_forward_rail_nodes(
+                                                        &web,
+                                                        target_idx,
+                                                        active_turnout_branches,
+                                                        8,
                                                     );
-                                                    let cur = self
-                                                        .arena
-                                                        .graph
-                                                        .frame_rotation(wf)
-                                                        .unwrap_or(SQuat {
-                                                            wxyz: [1.0, 0.0, 0.0, 0.0],
-                                                        });
-                                                    if let Ok(spin) =
-                                                        SQuat::try_make_axis_angle_reduced(
-                                                            [1.0, 0.0, 0.0],
-                                                            wheel_delta,
-                                                        )
-                                                    {
-                                                        let _ = self
-                                                            .arena
-                                                            .graph
-                                                            .assign_rotation(wf, cur.compose(spin));
-                                                        let _ = self.arena.update_frame(wf);
-                                                    }
-                                                }
                                             }
-                                            if next_deactivate > 0 {
-                                                next_deactivate -= 1;
-                                            }
+                                        }
+                                        spin_wagon_wheels(
+                                            &mut self.arena,
+                                            &mut state.m62.saved_frames,
+                                            &meta.wheel_frames,
+                                            step * meta.inv_wheel_radius,
+                                        );
+                                        if next_deactivate > 0 {
+                                            next_deactivate -= 1;
                                         }
                                     }
                                 }
@@ -3293,94 +3145,96 @@ impl MissionLoadSession {
                         }
                     }
                 }
-                if let Some(loader) = self.loader.as_mut() {
-                    if let Ok(derived) = loader.content.actors.world.wagon_mut(wagon.wagon) {
-                        derived.drive_speed = next_drive_speed;
-                        derived.deactivate_count = next_deactivate;
-                        derived.forward_nodes = next_forward_nodes;
-                        if wagon.last_node >= 0 {
-                            let node_u32 = wagon.last_node as u32;
-                            if derived.back_nodes.last().copied() != Some(node_u32) {
-                                derived.back_nodes.push(node_u32);
-                            }
-                        }
-                    }
-                }
-                let start_node = *wagon.initial_node.get_or_insert(wagon.last_node);
-                let reached_target = match wagon.target_node {
-                    Some(target) => wagon.last_node == target && wagon.last_node != start_node,
-                    None => wagon.last_node >= 0 && wagon.last_node != start_node,
-                };
-                if !wagon.event_fired && wagon.event_id > 0 && reached_target {
-                    if let Some(recipient) = wagon.event_target {
-                        if let Some(loader) = self.loader.as_mut() {
-                            let _ = loader.content.actors.world.program_set_event(
-                                recipient,
-                                wagon.event_id,
-                                Some(self.game_inline.act_state_changed_mut()),
-                            );
-                        }
-                        wagon.event_fired = true;
-                    }
-                }
-                state.m62.wagons.insert(id, wagon);
             }
-        }
-
-        // 4. Advance `ENEMY_BOX_GOTO` walkers toward their target crate frame.
-        if !state.m62.box_orders.is_empty() {
-            let order_ids: Vec<u32> = state.m62.box_orders.keys().copied().collect();
-            for id in order_ids {
-                let Some(order) = state.m62.box_orders.get(&id).copied() else {
-                    continue;
-                };
-                let Some(entity_frame) = self.resolve_live_actor_frame(order.entity) else {
-                    state.m62.box_orders.remove(&id);
-                    continue;
-                };
-                let Some(target_ref) = order.target_frame else {
-                    state.m62.box_orders.remove(&id);
-                    continue;
-                };
-                let Ok(target_key) = live_frame_key(&self.arena, target_ref) else {
-                    state.m62.box_orders.remove(&id);
-                    continue;
-                };
-                let (Ok(cur_pos), Ok(dst_pos)) = (
-                    self.arena.frame_world_position(entity_frame),
-                    self.arena.frame_world_position(target_key),
-                ) else {
-                    continue;
-                };
-                let dx = dst_pos[0] - cur_pos[0];
-                let dz = dst_pos[2] - cur_pos[2];
-                let dist = dx.hypot(dz);
-                if !dist.is_finite() || dist <= order.stop_dist.max(0.25) {
-                    state.m62.box_orders.remove(&id);
-                    continue;
+            if let Some(loader) = self.loader.as_mut() {
+                if let Ok(derived) = loader.content.actors.world.wagon_mut(wagon.wagon) {
+                    derived.drive_speed = next_drive_speed;
+                    derived.deactivate_count = next_deactivate;
+                    derived.forward_nodes = next_forward_nodes;
+                    if wagon.last_node >= 0 {
+                        let node_u32 = wagon.last_node as u32;
+                        if derived.back_nodes.last().copied() != Some(node_u32) {
+                            derived.back_nodes.push(node_u32);
+                        }
+                    }
                 }
-                save_m62_frame_once(&mut self.arena, &mut state.m62.saved_frames, entity_frame);
-                let step = (2.1 * dt_s).min(dist - order.stop_dist.max(0.25));
-                if step > 0.0 {
-                    let dir = [dx / dist, 0.0, dz / dist];
-                    let next_pos = [
-                        cur_pos[0] + dir[0] * step,
-                        cur_pos[1],
-                        cur_pos[2] + dir[2] * step,
-                    ];
-                    let _ = self.arena.set_frame_position(entity_frame, next_pos);
-                    let _ = self.arena.set_frame_direction(entity_frame, dir, 0.0);
-                    let _ = self.arena.update_frame(entity_frame);
+            }
+            let start_node = *wagon.initial_node.get_or_insert(wagon.last_node);
+            let reached_target = match wagon.target_node {
+                Some(target) => wagon.last_node == target && wagon.last_node != start_node,
+                None => wagon.last_node >= 0 && wagon.last_node != start_node,
+            };
+            if !wagon.event_fired && wagon.event_id > 0 && reached_target {
+                if let Some(recipient) = wagon.event_target {
                     if let Some(loader) = self.loader.as_mut() {
-                        let world = &mut loader.content.actors.world;
-                        if let Ok(h) = world.human_mut(order.entity) {
-                            h.runtime.pos = next_pos;
-                            h.set_dir(dir);
-                        }
-                        if let Ok(base) = world.state_mut_inner(order.entity) {
-                            base.set_pos(next_pos);
-                            base.set_dir(dir);
-                        }
+                        let _ = loader.content.actors.world.program_set_event(
+                            recipient,
+                            wagon.event_id,
+                            Some(self.game_inline.act_state_changed_mut()),
+                        );
+                    }
+                    wagon.event_fired = true;
+                }
+            }
+            state.m62.wagons.insert(id, wagon);
+        }
+    }
+
+    fn tick_m62_box_orders(&mut self, state: &mut MissionScriptTickState, dt_s: f32) {
+        if state.m62.box_orders.is_empty() {
+            return;
+        }
+        let order_ids: Vec<u32> = state.m62.box_orders.keys().copied().collect();
+        for id in order_ids {
+            let Some(order) = state.m62.box_orders.get(&id).copied() else {
+                continue;
+            };
+            let Some(entity_frame) = self.resolve_live_actor_frame(order.entity) else {
+                state.m62.box_orders.remove(&id);
+                continue;
+            };
+            let Some(target_ref) = order.target_frame else {
+                state.m62.box_orders.remove(&id);
+                continue;
+            };
+            let Ok(target_key) = live_frame_key(&self.arena, target_ref) else {
+                state.m62.box_orders.remove(&id);
+                continue;
+            };
+            let (Ok(cur_pos), Ok(dst_pos)) = (
+                self.arena.frame_world_position(entity_frame),
+                self.arena.frame_world_position(target_key),
+            ) else {
+                continue;
+            };
+            let dx = dst_pos[0] - cur_pos[0];
+            let dz = dst_pos[2] - cur_pos[2];
+            let dist = dx.hypot(dz);
+            if !dist.is_finite() || dist <= order.stop_dist.max(0.25) {
+                state.m62.box_orders.remove(&id);
+                continue;
+            }
+            save_m62_frame_once(&mut self.arena, &mut state.m62.saved_frames, entity_frame);
+            let step = (2.1 * dt_s).min(dist - order.stop_dist.max(0.25));
+            if step > 0.0 {
+                let dir = [dx / dist, 0.0, dz / dist];
+                let next_pos = [
+                    cur_pos[0] + dir[0] * step,
+                    cur_pos[1],
+                    cur_pos[2] + dir[2] * step,
+                ];
+                let _ = self.arena.set_frame_position(entity_frame, next_pos);
+                let _ = self.arena.set_frame_direction(entity_frame, dir, 0.0);
+                let _ = self.arena.update_frame(entity_frame);
+                if let Some(loader) = self.loader.as_mut() {
+                    let world = &mut loader.content.actors.world;
+                    if let Ok(h) = world.human_mut(order.entity) {
+                        h.runtime.pos = next_pos;
+                        h.set_dir(dir);
+                    }
+                    if let Ok(base) = world.state_mut_inner(order.entity) {
+                        base.set_pos(next_pos);
+                        base.set_dir(dir);
                     }
                 }
             }
@@ -3664,6 +3518,180 @@ impl MissionLoadSession {
                     w.forward_nodes = path;
                 }
             }
+        }
+    }
+}
+
+struct AirplaneTickParams {
+    is_dead: bool,
+    accel: f32,
+    max_speed: f32,
+    taxi_speed: f32,
+    prop_speed: f32,
+    prop_axis: [f32; 3],
+    vrt_frames: Vec<FrameKey>,
+    on_vrt_frames: Vec<FrameKey>,
+}
+
+struct WagonTickMeta {
+    drive_speed: f32,
+    max_speed: f32,
+    acceleration: f32,
+    stopped: bool,
+    deactivate_count: i32,
+    inv_wheel_radius: f32,
+    wheel_frames: Vec<FrameKey>,
+    forward_nodes: Vec<u32>,
+}
+
+fn step_airplane_web_path_dir(
+    web: &crate::mission_components::WebPathView<'_>,
+    pos: [f32; 3],
+    mut dir: [f32; 3],
+    plane: &mut ScriptAirplaneState,
+    dt_s: f32,
+) -> [f32; 3] {
+    if plane.current_node.is_none() && web.node_count() > 0 {
+        let mut best_node = None;
+        for idx in 0..web.node_count() as usize {
+            if let Some(node) = web.node(idx) {
+                let npos = node.pos();
+                let dx = npos[0] - pos[0];
+                let dz = npos[2] - pos[2];
+                let dsq = dx * dx + dz * dz;
+                if dsq.is_finite() && dsq <= 400.0 && best_node.is_none_or(|(_, b)| dsq < b) {
+                    best_node = Some((idx, dsq));
+                }
+            }
+        }
+        plane.current_node = best_node.map(|(i, _)| i);
+    }
+    if let Some(node_idx) = plane.current_node {
+        if let Some(node) = web.node(node_idx) {
+            let mut best_next: Option<(usize, [f32; 3], f32)> = None;
+            for ci in 0..usize::from(node.connection_count()) {
+                let Some(conn) = node.connection(ci) else {
+                    continue;
+                };
+                let next_idx = usize::from(conn.node_index);
+                let Some(next_node) = web.node(next_idx) else {
+                    continue;
+                };
+                let npos = next_node.pos();
+                let to_next = [npos[0] - pos[0], npos[1] - pos[1], npos[2] - pos[2]];
+                let dsq = to_next[0] * to_next[0] + to_next[1] * to_next[1] + to_next[2] * to_next[2];
+                if !dsq.is_finite() || dsq <= 1e-4 {
+                    continue;
+                }
+                let inv = dsq.sqrt().recip();
+                let align =
+                    dir[0] * to_next[0] * inv + dir[1] * to_next[1] * inv + dir[2] * to_next[2] * inv;
+                if align > 0.25 && best_next.is_none_or(|(_, _, b)| align > b) {
+                    best_next = Some((next_idx, npos, align));
+                }
+            }
+            if let Some((next_idx, npos, _)) = best_next {
+                let to_next = [npos[0] - pos[0], npos[1] - pos[1], npos[2] - pos[2]];
+                let dist = (to_next[0] * to_next[0]
+                    + to_next[1] * to_next[1]
+                    + to_next[2] * to_next[2])
+                    .sqrt();
+                if dist.is_finite() && dist > 1e-3 {
+                    dir = [to_next[0] / dist, to_next[1] / dist, to_next[2] / dist];
+                    if dist <= (plane.speed_mps * dt_s).max(2.0) {
+                        plane.current_node = Some(next_idx);
+                    }
+                }
+            }
+        }
+    }
+    dir
+}
+
+fn spin_airplane_propellers(
+    arena: &mut ModelArena,
+    saved_frames: &mut Vec<SavedM62FrameTransform>,
+    frame: FrameKey,
+    params: &AirplaneTickParams,
+    angle_rad: f32,
+    fast_prop: bool,
+) {
+    let show_vrt_now = !fast_prop;
+    let show_on_vrt_now = fast_prop;
+    if !params.vrt_frames.is_empty() || !params.on_vrt_frames.is_empty() {
+        for &vf in &params.vrt_frames {
+            save_m62_frame_once(arena, saved_frames, vf);
+            let _ = arena.set_frame_on(vf, u32::from(show_vrt_now));
+            if let Ok(q) = SQuat::try_make_axis_angle_reduced(params.prop_axis, angle_rad) {
+                let _ = arena.graph.assign_rotation(vf, q);
+                let _ = arena.update_frame(vf);
+            }
+        }
+        for &ovf in &params.on_vrt_frames {
+            save_m62_frame_once(arena, saved_frames, ovf);
+            let _ = arena.set_frame_on(ovf, u32::from(show_on_vrt_now));
+            if let Ok(q) = SQuat::try_make_axis_angle_reduced(params.prop_axis, angle_rad) {
+                let _ = arena.graph.assign_rotation(ovf, q);
+                let _ = arena.update_frame(ovf);
+            }
+        }
+    } else if let Some(prop) = find_airplane_propeller_frame(arena, frame) {
+        save_m62_frame_once(arena, saved_frames, prop);
+        if let Ok(q) = SQuat::try_make_axis_angle_reduced(params.prop_axis, angle_rad) {
+            let _ = arena.graph.assign_rotation(prop, q);
+            let _ = arena.update_frame(prop);
+        }
+    }
+}
+
+fn find_nearest_wagon_rail_node(
+    web: &crate::mission_components::WebPathView<'_>,
+    wpos: [f32; 3],
+) -> Option<(usize, i32)> {
+    // Prefer `WEBF_RAIL` nodes; fall back to any web node for minimal tests.
+    let mut nearest_rail: Option<(usize, i32, f32)> = None;
+    let mut nearest_any: Option<(usize, i32, f32)> = None;
+    for idx in 0..web.node_count() as usize {
+        if let Some(node) = web.node(idx) {
+            let npos = node.pos();
+            let dx = npos[0] - wpos[0];
+            let dz = npos[2] - wpos[2];
+            let dsq = dx * dx + dz * dz;
+            if !dsq.is_finite() || dsq > 16.0 {
+                continue;
+            }
+            let entry = (idx, i32::from(node.id()), dsq);
+            if (node.flags() & WEBF_RAIL) != 0 && nearest_rail.is_none_or(|(_, _, b)| dsq < b) {
+                nearest_rail = Some(entry);
+            }
+            if nearest_any.is_none_or(|(_, _, b)| dsq < b) {
+                nearest_any = Some(entry);
+            }
+        }
+    }
+    nearest_rail
+        .or(nearest_any)
+        .map(|(node_idx, node_id, _)| (node_idx, node_id))
+}
+
+fn spin_wagon_wheels(
+    arena: &mut ModelArena,
+    saved_frames: &mut Vec<SavedM62FrameTransform>,
+    wheel_frames: &[FrameKey],
+    wheel_delta: f32,
+) {
+    // Spin `kolo*` wheel frames proportionally to travel distance.
+    if !wheel_delta.is_finite() || wheel_delta.abs() <= 1e-6 {
+        return;
+    }
+    for &wf in wheel_frames {
+        save_m62_frame_once(arena, saved_frames, wf);
+        let cur = arena.graph.frame_rotation(wf).unwrap_or(SQuat {
+            wxyz: [1.0, 0.0, 0.0, 0.0],
+        });
+        if let Ok(spin) = SQuat::try_make_axis_angle_reduced([1.0, 0.0, 0.0], wheel_delta) {
+            let _ = arena.graph.assign_rotation(wf, cur.compose(spin));
+            let _ = arena.update_frame(wf);
         }
     }
 }

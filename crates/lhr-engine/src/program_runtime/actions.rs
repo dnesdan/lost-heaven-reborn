@@ -588,6 +588,10 @@ impl<B: RuntimeBackend> Process<'_, B> {
             .parameter
             .as_ref()
             .and_then(InstructionParameter::entity_parameter);
+        let permissive = self
+            .backend
+            .lookup_world()
+            .is_ok_and(|world| world.permissive_original_data());
         let parameters = || params.ok_or(RuntimeError::Domain("missing entity action operands"));
         let target = |reg| {
             self.actor_register(reg)
@@ -690,13 +694,18 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     .jump_to_label(label.to_string().as_bytes())
                     .map_or(Advance::Next, Advance::Jump));
             }
-            // Game.exe RVA 0x120bc1, jp_ai_entity.cpp:10409-10427. Out-of-range
-            // or null actor register advances to NextCommand(NULL). A null TARGET
-            // frame falls back to AddFollower(this, actor).
+            // Game.exe RVA 0x120bc1, jp_ai_entity.cpp:10409-10427. In retail
+            // permissive mode, out-of-range or null actor register advances to
+            // NextCommand(NULL) and a null TARGET frame falls back to None.
             0x1012 => {
                 let p = parameters()?;
-                let Some(actor) = self.action_actor(integer(p, 0)?)? else {
-                    return Ok(Advance::Next);
+                let actor = if permissive {
+                    let Some(actor) = self.action_actor(integer(p, 0)?)? else {
+                        return Ok(Advance::Next);
+                    };
+                    actor
+                } else {
+                    target(integer(p, 0)?)?
                 };
                 let distance = ScriptDistance::new(distance_operand(p)?)?;
                 let mut crouch = false;
@@ -717,6 +726,16 @@ impl<B: RuntimeBackend> Process<'_, B> {
                         destination_reg = Some(integer(p, i + 1)?);
                     }
                 }
+                let destination = if permissive {
+                    destination_reg.and_then(|reg| self.frame_register(reg))
+                } else {
+                    destination_reg
+                        .map(|reg| {
+                            self.frame_register(reg)
+                                .ok_or(RuntimeError::Domain("empty FOLLOW frame register"))
+                        })
+                        .transpose()?
+                };
                 Follow {
                     target: actor,
                     distance,
@@ -724,15 +743,21 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     return_requested,
                     link,
                     no_next: wait,
-                    destination: destination_reg.and_then(|reg| self.frame_register(reg)),
+                    destination,
                 }
             }
-            // Game.exe RVA 0x121353, jp_ai_entity.cpp:10593-10615. Out-of-range
-            // or null actor register advances to NextCommand(NULL).
+            // Game.exe RVA 0x121353, jp_ai_entity.cpp:10593-10615. In retail
+            // permissive mode, out-of-range or null actor register advances to
+            // NextCommand(NULL).
             0x1014 => {
                 let p = parameters()?;
-                let Some(actor) = self.action_actor(integer(p, 0)?)? else {
-                    return Ok(Advance::Next);
+                let actor = if permissive {
+                    let Some(actor) = self.action_actor(integer(p, 0)?)? else {
+                        return Ok(Advance::Next);
+                    };
+                    actor
+                } else {
+                    target(integer(p, 0)?)?
                 };
                 let range = if p.count() == 1 {
                     -1.0
@@ -749,11 +774,17 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 }
             }
             // Game.exe RVA 0x12197a, jp_ai_entity.cpp:10777-10785 & 12659.
-            // Out-of-range or null actor register advances to NextCommand(NULL).
+            // In retail permissive mode, out-of-range or null actor register
+            // advances to NextCommand(NULL).
             0x1016 => {
                 let p = parameters()?;
-                let Some(source) = self.action_actor(integer(p, 0)?)? else {
-                    return Ok(Advance::Next);
+                let source = if permissive {
+                    let Some(source) = self.action_actor(integer(p, 0)?)? else {
+                        return Ok(Advance::Next);
+                    };
+                    source
+                } else {
+                    target(integer(p, 0)?)?
                 };
                 let distance = distance_operand(p)?;
                 RunAway {

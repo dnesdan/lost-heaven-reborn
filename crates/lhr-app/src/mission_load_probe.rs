@@ -1257,80 +1257,72 @@ pub(super) fn run_freeride_start(
         None
     };
     let mut report = String::new();
-    writeln!(report, "Indicator texture/font prefix executed; native ResetValues and live HUD device not established.").unwrap();
-    writeln!(report, "Startup definition intake returned {definitions_loaded}; completed tables retained for mission Init.").unwrap();
+    let _ = writeln!(report, "Indicator texture/font prefix executed; native ResetValues and live HUD device not established.");
+    let _ = writeln!(report, "Startup definition intake returned {definitions_loaded}; completed tables retained for mission Init.");
     if let Some(count) = session
         .startup_definition_count(lhr_engine::game_definition_tables::DefinitionKind::Particles)
     {
-        writeln!(
+        let _ = writeln!(
             report,
             "Startup definition intake retained {count} complete vehicle particle records."
-        )
-        .unwrap();
+        );
     }
-    writeln!(
+    let _ = writeln!(
         report,
         "Original Freeride startup diagnostic; fixed mission: {FREERIDE_MISSION}"
-    )
-    .unwrap();
-    writeln!(report, "Scope: fresh session; original active-mission Close and native repeatable lifecycle are not composed").unwrap();
-    writeln!(report, "Host inputs: {}x{}, full viewport, initial PC24 sticky precision flag=false; model directories={model_directories:?}; profile settings={settings_status}; input={input_status}", size[0], size[1]).unwrap();
-    writeln!(
+    );
+    let _ = writeln!(report, "Scope: fresh session; original active-mission Close and native repeatable lifecycle are not composed");
+    let _ = writeln!(report, "Host inputs: {}x{}, full viewport, initial PC24 sticky precision flag=false; model directories={model_directories:?}; profile settings={settings_status}; input={input_status}", size[0], size[1]);
+    let _ = writeln!(
         report,
         "No implicit model directory, substitute map, car selection or filename fallback"
-    )
-    .unwrap();
-    writeln!(report, "Car database host intake: {:?}; cars={}; players={}; bytes={}. Native AllDefault/repeated Init/short reads are not composed.", session.car_database().intake(), session.car_database().car_count(), session.car_database().player_count(), session.car_database().index_storage_bytes()).unwrap();
-    writeln!(report, "Freeride selection: {selection_status}").unwrap();
+    );
+    let _ = writeln!(report, "Car database host intake: {:?}; cars={}; players={}; bytes={}. Native AllDefault/repeated Init/short reads are not composed.", session.car_database().intake(), session.car_database().car_count(), session.car_database().player_count(), session.car_database().index_storage_bytes());
+    let _ = writeln!(report, "Freeride selection: {selection_status}");
     match presentation {
         FreerideProbePresentation::Window { layout, .. } => {
-            writeln!(report, "Window diagnostic layout: {layout:?}; no active menu cursor. Windowed presents scheduled: Open loading={}; Init scene={init_scene_presents}; Init loading={init_loading_presents}.", render.diagnostic.loading_presents).unwrap();
-            writeln!(report, "Open's camera-less 3D Render and global blend step remain diagnostic; Init Scene frames and loading frames use the same swapchain. No displayed-frame or native numeric parity claimed.").unwrap();
+            let _ = writeln!(report, "Window diagnostic layout: {layout:?}; no active menu cursor. Windowed presents scheduled: Open loading={}; Init scene={init_scene_presents}; Init loading={init_loading_presents}.", render.diagnostic.loading_presents);
+            let _ = writeln!(report, "Open's camera-less 3D Render and global blend step remain diagnostic; Init Scene frames and loading frames use the same swapchain. No displayed-frame or native numeric parity claimed.");
         }
         FreerideProbePresentation::Capture(path) => {
-            writeln!(report, "Reached GameInit scene capture: {scene_capture:?}; request: {path:?}. Later GameInit loading-screen Draw/Present is not synthesized.").unwrap();
+            let _ = writeln!(report, "Reached GameInit scene capture: {scene_capture:?}; request: {path:?}. Later GameInit loading-screen Draw/Present is not synthesized.");
         }
         FreerideProbePresentation::Headless => {
-            writeln!(report, "No GameInit presentation host selected.").unwrap();
+            let _ = writeln!(report, "No GameInit presentation host selected.");
         }
     }
-    writeln!(
+    let _ = writeln!(
         report,
         "Startup reached: {:?}; result: {result:?}",
         attempt.reached()
-    )
-    .unwrap();
-    writeln!(
+    );
+    let _ = writeln!(
         report,
         "Open reached: {:?}; result: {:?}; failure: {:?}",
         attempt.open().reached(),
         attempt.open_result(),
         session.failure()
-    )
-    .unwrap();
-    writeln!(
+    );
+    let _ = writeln!(
         report,
         "Freeride active: {}; setup: {:?}",
         session.freeride().active,
         session.freeride_setup_progress()
-    )
-    .unwrap();
-    writeln!(
+    );
+    let _ = writeln!(
         report,
         "GameInit entered: {}; last: {:?}",
         attempt.init().entered(),
         attempt.init().last()
-    )
-    .unwrap();
+    );
     if let (Some(path), Some(outcome)) = (post_init_capture, &post_init_result) {
         match outcome {
-            Ok((blocks, models)) => writeln!(
+            Ok((blocks, models)) => { let _ = writeln!(
                 report,
                 "Post-Init GPU readback (streamed {blocks} base blocks, {models} models) written to {}",
                 path.display()
-            )
-            .unwrap(),
-            Err(error) => writeln!(report, "Post-Init GPU readback stopped: {error}").unwrap(),
+            ); }
+            Err(error) => { let _ = writeln!(report, "Post-Init GPU readback stopped: {error}"); }
         }
     }
     append_init_asset_report(&mut report, &session, FREERIDE_MISSION);
@@ -1350,49 +1342,44 @@ pub(super) fn run_freeride_start(
                     .active()
                     .get(pc as usize)
                     .map(|instruction| instruction.opcode);
-                writeln!(
+                let _ = writeln!(
                     report,
                     "Interrupted mission program {index}: name={name:?} pc={pc} opcode={opcode:?}"
-                )
-                .unwrap();
+                );
             }
         }
     }
-    writeln!(report, "{}", box_census_line(&mut session)).unwrap();
-    writeln!(report, "{}", door_census_line(&session)).unwrap();
-    writeln!(report, "{}", pumper_census_line(&session)).unwrap();
-    writeln!(report, "{}", bridge_census_line(&session)).unwrap();
-    writeln!(report, "{}", traffic_census_lines(&session)).unwrap();
-    writeln!(
+    let _ = writeln!(report, "{}", box_census_line(&mut session));
+    let _ = writeln!(report, "{}", door_census_line(&session));
+    let _ = writeln!(report, "{}", pumper_census_line(&session));
+    let _ = writeln!(report, "{}", bridge_census_line(&session));
+    let _ = writeln!(report, "{}", traffic_census_lines(&session));
+    let _ = writeln!(
         report,
         "Owners before terminal disposal: {:?}",
         session.owned_counts()
-    )
-    .unwrap();
+    );
     let release = discard_interrupted_probe(&mut session);
-    writeln!(report, "{}", runtime_release_line(&release)).unwrap();
+    let _ = writeln!(report, "{}", runtime_release_line(&release));
     let disposal = release.map(|_| ());
-    writeln!(
+    let _ = writeln!(
         report,
         "Terminal disposal: {disposal:?}; phase: {:?}; failure: {:?}",
         session.discard_progress(),
         session.discard_failure()
-    )
-    .unwrap();
-    writeln!(
+    );
+    let _ = writeln!(
         report,
         "Owners after terminal disposal: {:?}; held setup model creators: {}",
         session.owned_counts(),
         session.freeride_setup_progress().held_model_creators()
-    )
-    .unwrap();
-    writeln!(report, "Freeride gameplay: NOT PLAYABLE; no player/car coupling, successful game ticks, traffic or repeatable Close is claimed. Terminal disposal is host cleanup, not native Close.").unwrap();
-    writeln!(
+    );
+    let _ = writeln!(report, "Freeride gameplay: NOT PLAYABLE; no player/car coupling, successful game ticks, traffic or repeatable Close is claimed. Terminal disposal is host cleanup, not native Close.");
+    let _ = writeln!(
         report,
         "Session-owned startup database retained through terminal mission disposal: {} bytes; cross-session application ownership is not composed",
         session.car_database().index_storage_bytes()
-    )
-    .unwrap();
+    );
     {
         use std::io::Write as _;
         std::io::stdout()
@@ -1600,35 +1587,31 @@ pub fn run(
     // historical. Always attempt genuine disposal before emitting the report;
     // an output failure must not short-circuit ownership cleanup.
     let mut report = String::new();
-    writeln!(report, "Mission load probe: {mission}").unwrap();
+    let _ = writeln!(report, "Mission load probe: {mission}");
     if let (Some(path), Some(outcome)) = (post_init_capture, &post_init_result) {
         match outcome {
-            Ok((blocks, models)) => writeln!(
+            Ok((blocks, models)) => { let _ = writeln!(
                 report,
                 "Post-Init GPU readback (streamed {blocks} base blocks, {models} models) written to {}",
                 path.display()
-            )
-            .unwrap(),
-            Err(error) => writeln!(report, "Post-Init GPU readback stopped: {error}").unwrap(),
+            ); }
+            Err(error) => { let _ = writeln!(report, "Post-Init GPU readback stopped: {error}"); }
         }
     }
-    writeln!(
+    let _ = writeln!(
         report,
         "World input: {world_input}; scene2 input: {scene2_path}"
-    )
-    .unwrap();
-    writeln!(report, "Host profile: {}x{}, full viewport; projection mode=0, screen flag=false; requested headless Rust PCM backend; initial PC24 precision=false", size[0], size[1]).unwrap();
-    writeln!(
+    );
+    let _ = writeln!(report, "Host profile: {}x{}, full viewport; projection mode=0, screen flag=false; requested headless Rust PCM backend; initial PC24 precision=false", size[0], size[1]);
+    let _ = writeln!(
         report,
         "Sound cache AddDir input: Sounds (stored as Sounds\\); model cache AddDir inputs in order: {model_directories:?}"
-    )
-    .unwrap();
-    writeln!(
+    );
+    let _ = writeln!(
         report,
         "An empty list installs no implicit model search directory."
-    )
-    .unwrap();
-    writeln!(
+    );
+    let _ = writeln!(
         report,
         "Mission Open (C_mission::Open order): result={:?}; last={:?}; steps={}; Render calls={}; cache progress={}; restore_volume={}; opened={}",
         new_mission.open_result(),
@@ -1638,10 +1621,9 @@ pub fn run(
         session.open_cache_progress(),
         session.open_restore_volume(),
         session.open_mission_opened()
-    )
-    .unwrap();
+    );
     let loading_screen = session.load_save_progress().progress.as_ref();
-    writeln!(
+    let _ = writeln!(
         report,
         "Loading screen (cbLoadScene 0x5bcc10 over scene->Open): Open presents={} STEP SetState calls={} last Open bar={:?}; callback last_bit={} own screen={}; mafiaLoadSave.progress components={:?} bar={:?} mission picture={:?}; Init presents bars={:?} ({})",
         render.diagnostic.loading_presents,
@@ -1660,10 +1642,9 @@ pub fn run(
         } else {
             "headless: counted, not drawn"
         }
-    )
-    .unwrap();
+    );
     if let Some(index) = render.diagnostic.refuse_loading_present {
-        writeln!(
+        let _ = writeln!(
             report,
             "Diagnostic loading-present refusal: requested index {index}, {}",
             if render.diagnostic.refused_loading_present {
@@ -1671,11 +1652,10 @@ pub fn run(
             } else {
                 "not reached (normal load)"
             }
-        )
-        .unwrap();
+        );
     }
     if let Some((_, layout)) = window {
-        writeln!(report, "Window diagnostic layout: {layout:?}; no active menu cursor. Windowed presents: Open loading={}; Init scene={init_scene_presents}; Init loading={}. Open's camera-less 3D Render stays diagnostic; no displayed-frame or native numeric parity claimed.", render.diagnostic.loading_presents, init_loading_presents.len()).unwrap();
+        let _ = writeln!(report, "Window diagnostic layout: {layout:?}; no active menu cursor. Windowed presents: Open loading={}; Init scene={init_scene_presents}; Init loading={}. Open's camera-less 3D Render stays diagnostic; no displayed-frame or native numeric parity claimed.", render.diagnostic.loading_presents, init_loading_presents.len());
     }
     let new_mission_status = match &new_mission_result {
         Ok(result) => format!("{result:?}"),
@@ -1684,34 +1664,31 @@ pub fn run(
         }
         Err(NewMissionRunError::AlreadyEntered) => "unexpected repeated attempt".into(),
     };
-    writeln!(
+    let _ = writeln!(
         report,
         "Mission start on a fresh session (Main.cpp:385-396 order; intro leg Main.cpp:373-384 not composed, scope={:?}): {new_mission_status}; reached={:?}; mission numbers (next, current)={:?}; composed GameInit entered={}",
         new_mission.scope(),
         new_mission.reached(),
         session.mission_numbers(),
         new_mission.init().entered()
-    )
-    .unwrap();
-    writeln!(
+    );
+    let _ = writeln!(
         report,
         "mafiaLoadSave.settings (G_LoadSaveClass::Init profile intake): {:?}; HUD GameInit dial/icons={:?}/{:?}",
         profile_intake,
         session.indicators().and_then(|hud| hud.dial_asset()),
         session.indicators().and_then(|hud| hud.icons_asset())
-    )
-    .unwrap();
-    writeln!(
+    );
+    let _ = writeln!(
         report,
         "Process input adopted={}; ff_manager.GameInit complete={}; human/car flag bytes={:?}; force-feedback reset value={}",
         session.input().is_some(),
         session.force_feedback().game_init_complete(),
         session.force_feedback().effect_flag_bytes(),
         session.force_feedback().reset_value()
-    )
-    .unwrap();
+    );
     let progress = session.load_save_progress();
-    writeln!(
+    let _ = writeln!(
         report,
         "G_LoadSaveClass new-game progress (SaveGameNewGame 0x605ff0): steal_cars={:#x} last_stolen={:?} occupied garage slots={} shown cars={} freeride.active={}",
         progress.steal_cars,
@@ -1719,24 +1696,21 @@ pub fn run(
         progress.garage.slots.iter().filter(|slot| slot.car != 0 || slot.actor.is_some()).count(),
         progress.garage.shown_cars.iter().filter(|&&car| car != 0).count(),
         session.freeride().active
-    )
-    .unwrap();
+    );
     match (&init_capture, capture) {
-        (Some(Ok(())), Some(path)) => writeln!(
+        (Some(Ok(())), Some(path)) => { let _ = writeln!(
             report,
             "Mission GPU readback at composed Init render boundary written to {}",
             path.display()
-        )
-        .unwrap(),
-        (Some(Err(error)), _) => writeln!(
+        ); }
+        (Some(Err(error)), _) => { let _ = writeln!(
             report,
             "Mission GPU readback at composed Init render boundary stopped: {error}"
-        )
-        .unwrap(),
+        ); }
         _ => {}
     }
     let collision = session.collision();
-    writeln!(
+    let _ = writeln!(
         report,
         "Collision owner (gifCollision): progress={:?}; level installed={}; level_size={}; dynamic grid={}; LoadedLevel={}",
         collision.load_progress(),
@@ -1744,8 +1718,7 @@ pub fn run(
         collision.level_size(),
         collision.dynamic_grid().is_some(),
         collision.loaded_level()
-    )
-    .unwrap();
+    );
     append_load_report(&mut report, &session);
     append_world_completeness_report(&mut report, root, mission, &session);
     append_navigation_report(&mut report, &session);
@@ -1773,7 +1746,7 @@ pub fn run(
         Ok(()) => {
             let police = session.police_init();
             let traffic = session.traffic_flags();
-            writeln!(
+            let _ = writeln!(
                 report,
                 "GameInit prefix: police active={} speeds={}/{} throttle_lists={}/{}/{}; traffic taxi_driver={} in_taxi={} scream={}",
                 police.active(),
@@ -1785,21 +1758,19 @@ pub fn run(
                 traffic.taxi_driver_enabled(),
                 traffic.player_in_taxi(),
                 traffic.valid_scream()
-            )
-            .unwrap();
+            );
         }
         Err(detail) => {
-            writeln!(report, "GameInit prefix stopped: {detail}").unwrap();
+            let _ = writeln!(report, "GameInit prefix stopped: {detail}");
         }
     }
     match &scripts {
         Ok(script) => {
-            writeln!(
+            let _ = writeln!(
                 report,
                 "GameInitStart: {:?} beeps={} budget_remaining={} light_cache_lights={}",
                 script.outcome, script.beeps, script.budget_remaining, script.light_cache_lights
-            )
-            .unwrap();
+            );
             let schedule = &script.schedule;
             let detector_init = if schedule.detectors_by_game_init {
                 "ActorsGameInit".to_string()
@@ -1808,7 +1779,7 @@ pub fn run(
             } else {
                 schedule.detector_init.to_string()
             };
-            match &schedule.error {
+            let _ = match &schedule.error {
                 None => writeln!(
                     report,
                     "GameInit scheduling: entity_init={} detector_init={} ticks={} entity_ticks={} detector_ticks={} light_tick_evals={} lights_on={} lights_off={}",
@@ -1833,52 +1804,47 @@ pub fn run(
                     schedule.lights_on,
                     schedule.lights_off
                 ),
-            }
-            .unwrap();
+            };
             let frontier = &script.frontier;
-            writeln!(
+            let _ = writeln!(
                 report,
                 "Schedule frontier: {} interrupted detector programs",
                 frontier.len()
-            )
-            .unwrap();
+            );
             for entry in frontier.iter().take(12) {
-                writeln!(
+                let _ = writeln!(
                     report,
                     "  detector identity={} stage={:?} pc={} opcode={:?}",
                     entry.identity, entry.stage, entry.program_counter, entry.opcode
-                )
-                .unwrap();
+                );
             }
             if frontier.len() > 12 {
-                writeln!(report, "  ... ({} more)", frontier.len() - 12).unwrap();
+                let _ = writeln!(report, "  ... ({} more)", frontier.len() - 12);
             }
-            writeln!(
+            let _ = writeln!(
                 report,
                 "Mission objectives staged: {:?}; subtitles staged: {:?}",
                 session.game_state().objectives(),
                 session.game_state().subtitles()
-            )
-            .unwrap();
+            );
             for line in mission_text_lines(
                 root,
                 session.game_state().objectives(),
                 session.game_state().subtitles(),
             ) {
-                writeln!(report, "{line}").unwrap();
+                let _ = writeln!(report, "{line}");
             }
         }
         Err(detail) => {
-            writeln!(report, "GameInitStart stopped: {detail}").unwrap();
+            let _ = writeln!(report, "GameInitStart stopped: {detail}");
         }
     }
-    writeln!(
+    let _ = writeln!(
         report,
         "Session script state: night_mission={} anim_preload={}",
         session.game_state().night_mission(),
         session.game_state().anim_preload()
-    )
-    .unwrap();
+    );
     // Independent ordered Init inspection AFTER the GameInitStart script
     // diagnostic above. It starts with the actual retained Scene, but is not
     // a continuation of that diagnostic or a successful full GameInit. In
@@ -1897,17 +1863,15 @@ pub fn run(
                 };
                 let result = capture_retained_mission_frame(snapshot, path);
                 match &result {
-                    Ok(()) => writeln!(
+                    Ok(()) => { let _ = writeln!(
                         report,
                         "Mission GPU readback at Init render boundary written to {}",
                         path.display()
-                    )
-                    .unwrap(),
-                    Err(error) => writeln!(
+                    ); }
+                    Err(error) => { let _ = writeln!(
                         report,
                         "Mission GPU readback at Init render boundary stopped: {error}"
-                    )
-                    .unwrap(),
+                    ); }
                 }
                 init_capture = Some(result.clone());
                 result
@@ -1922,32 +1886,29 @@ pub fn run(
             Ok(()) => "all ordered callbacks returned (gameplay unverified)".into(),
         };
         let (passed, car_sounds, weather, buffer) = session.game_init_reset_observation();
-        writeln!(
+        let _ = writeln!(
             report,
             "GameInit ordered inspection (independent, after script diagnostic): {status}; last={:?}; mission_passed={passed} car_sounds={car_sounds} weather={weather:?} weather_buffer={buffer} PCM_gain={:?}; {}",
             attempt.last(),
             session.audio().master_gain(),
             reset_flags_observation(&session)
-        )
-        .unwrap();
+        );
     } else if new_mission.init().entered() {
         // The composed start entered Init after SaveGameNewGame; its stop is
         // reported above. Init is one-shot, so it is not run again here.
         let (passed, car_sounds, weather, buffer) = session.game_init_reset_observation();
-        writeln!(
+        let _ = writeln!(
             report,
             "GameInit ordered inspection: composed new-game start already entered Init; last={:?}; mission_passed={passed} car_sounds={car_sounds} weather={weather:?} weather_buffer={buffer} PCM_gain={:?}; {}",
             new_mission.init().last(),
             session.audio().master_gain(),
             reset_flags_observation(&session)
-        )
-        .unwrap();
+        );
     } else {
-        writeln!(
+        let _ = writeln!(
             report,
             "GameInit ordered inspection: skipped after stopped load"
-        )
-        .unwrap();
+        );
     }
     append_init_asset_report(&mut report, &session, mission);
     // A separate CPU presentation observation over the SAME retained Scene.
@@ -1956,7 +1917,7 @@ pub fn run(
     if load.is_ok() {
         match session.snapshot_loaded_scene(target, &mut sequence) {
             Ok(snapshot) => {
-                writeln!(
+                let _ = writeln!(
                     report,
                     "Mission presentation snapshot: scene meshes={} source frames={} main/backdrop/near draws={}/{}/{} viewport={:?} (CPU only)",
                     snapshot.scene.meshes.len(),
@@ -1965,19 +1926,17 @@ pub fn run(
                     snapshot.frame.backdrop.draws.len(),
                     snapshot.frame.near.draws.len(),
                     snapshot.frame.viewport,
-                )
-                .unwrap();
+                );
             }
             Err(error) => {
-                writeln!(report, "Mission presentation snapshot unavailable: {error}").unwrap();
+                let _ = writeln!(report, "Mission presentation snapshot unavailable: {error}");
             }
         }
     } else {
-        writeln!(
+        let _ = writeln!(
             report,
             "Mission presentation snapshot: skipped after stopped load"
-        )
-        .unwrap();
+        );
     }
     let capture_result = if capture.is_some() {
         init_capture.unwrap_or_else(|| {
@@ -1997,46 +1956,41 @@ pub fn run(
     } else {
         Ok(())
     };
-    writeln!(report, "{}", box_census_line(&mut session)).unwrap();
-    writeln!(report, "{}", door_census_line(&session)).unwrap();
-    writeln!(report, "{}", pumper_census_line(&session)).unwrap();
-    writeln!(report, "{}", bridge_census_line(&session)).unwrap();
-    writeln!(report, "{}", traffic_census_lines(&session)).unwrap();
-    writeln!(
+    let _ = writeln!(report, "{}", box_census_line(&mut session));
+    let _ = writeln!(report, "{}", door_census_line(&session));
+    let _ = writeln!(report, "{}", pumper_census_line(&session));
+    let _ = writeln!(report, "{}", bridge_census_line(&session));
+    let _ = writeln!(report, "{}", traffic_census_lines(&session));
+    let _ = writeln!(
         report,
         "Owners before terminal disposal: {:?}",
         session.owned_counts()
-    )
-    .unwrap();
+    );
     let release = discard_interrupted_probe(&mut session);
-    writeln!(report, "{}", runtime_release_line(&release)).unwrap();
+    let _ = writeln!(report, "{}", runtime_release_line(&release));
     let discard = release.map(|_| ());
-    writeln!(
+    let _ = writeln!(
         report,
         "Terminal disposal: {:?}",
         session.discard_progress()
-    )
-    .unwrap();
-    writeln!(
+    );
+    let _ = writeln!(
         report,
         "Scene CPU Close: {:?}",
         session.scene_close_report()
-    )
-    .unwrap();
+    );
     if let Some(failure) = session.discard_failure() {
-        writeln!(
+        let _ = writeln!(
             report,
             "Disposal failure (separate from load failure): {failure:?}"
-        )
-        .unwrap();
+        );
     }
-    writeln!(
+    let _ = writeln!(
         report,
         "Owners after terminal disposal: {:?}",
         session.owned_counts()
-    )
-    .unwrap();
-    writeln!(report, "Gameplay acceptance: NOT EVALUATED. This probe runs the ordered C_mission::Open source intake and reports where the new-game start stops, but does not execute later GameInit, mission scheduling, objectives or mission completion.").unwrap();
+    );
+    let _ = writeln!(report, "Gameplay acceptance: NOT EVALUATED. This probe runs the ordered C_mission::Open source intake and reports where the new-game start stops, but does not execute later GameInit, mission scheduling, objectives or mission completion.");
     {
         use std::io::Write as _;
         std::io::stdout()
@@ -2061,29 +2015,26 @@ fn append_init_asset_report(report: &mut String, session: &MissionLoadSession, m
     if state == SegmentsLoadState::Cleared {
         return;
     }
-    writeln!(
+    let _ = writeln!(
         report,
         "AI check segments (Missions\\{mission}\\clusters.seg): {state:?}; declared records: {:?}",
         segments.declared_segment_count()
-    )
-    .unwrap();
+    );
     let car_tables = session.init_car_tables();
-    writeln!(
+    let _ = writeln!(
         report,
         "Init car tables: {:?}; tyre/material/particle returns: {:?}",
         car_tables.state(),
         car_tables.loader_returns()
-    )
-    .unwrap();
-    writeln!(
+    );
+    let _ = writeln!(
         report,
         "Init wheel animations (anim_cache.Create over Anims\\): wheel_anim_time={} ms, wheel_anim_time_formula={} ms; anim cache items={}; ShadowModels gate (intern_load && anim_preload)={:?}",
         session.game_state().wheel_anim_time(),
         session.game_state().wheel_anim_time_formula(),
         session.anim_cache_len(),
         session.shadow_models_gate()
-    )
-    .unwrap();
+    );
     let (shadow_temp, open_results) = session.shadow_models();
     if session.shadow_models_gate() == Some(true) || !shadow_temp.is_empty() {
         // One record per entry: its name with Open's result word.
@@ -2107,14 +2058,13 @@ fn append_init_asset_report(report: &mut String, session: &MissionLoadSession, m
             .filter(|(_, word)| *word != 0 && *word != nofile)
             .map(|(name, word)| format!("{name}={word:#010x}"))
             .collect();
-        writeln!(
+        let _ = writeln!(
             report,
             "Init AddShadowModel (shadow_temp over models\\*.6ds): entries={}; Open I3D_OK={found}, I3DERR_NOFILE={} {missing:?}, other={other:?}; shadow visuals live={}",
             shadow_temp.len(),
             missing.len(),
             session.driver().shadow_visual_count()
-        )
-        .unwrap();
+        );
     }
     if let Some(select) = session.player_select() {
         let cutscene = select
@@ -2122,7 +2072,7 @@ fn append_init_asset_report(report: &mut String, session: &MissionLoadSession, m
             .iter()
             .filter(|(_, cutscene)| *cutscene)
             .count();
-        writeln!(
+        let _ = writeln!(
             report,
             "Init PlayerSelect (mission actors, last non-cutscene ACTOR_PLAYER): candidates={} (ACTF_CUTSCENE={cutscene}); player={:?}; player_pos={:?}; RadarAddCar calls={}; camera behind player at {:?}; don_ocas={:?}; traffic SetVisible(true) changed={} ClearElements forgot={}; door ResetLinks={}",
             select.player_candidates.len(),
@@ -2134,27 +2084,24 @@ fn append_init_asset_report(report: &mut String, session: &MissionLoadSession, m
             select.traffic_visibility_changed,
             select.traffic_elements_cleared,
             select.doors_reset.len()
-        )
-        .unwrap();
+        );
     }
     let pump = session.host_message_pump();
     let counts = pump.counts();
-    writeln!(
+    let _ = writeln!(
         report,
         "IGraph::ProcessWinMessages host pumps (mode {:?}): empty drains with no window (host configuration)={}, not pumped during the one-shot window run (events queued meanwhile discarded at exit)={}; no key input supplied",
         pump.mode(),
         counts.empty_drains,
         counts.not_pumped_one_shot_window
-    )
-    .unwrap();
+    );
     if let Some(world) = session.loader().map(|loader| &loader.content.actors.world) {
-        writeln!(
+        let _ = writeln!(
             report,
             "Vehicle particles (v_particle records, live emitters): {:?}; retained interrupted frames: {}",
             world.car_particle_counts(),
             world.retained_car_particle_frames()
-        )
-        .unwrap();
+        );
     }
 }
 
@@ -2162,10 +2109,10 @@ fn append_navigation_report(report: &mut String, session: &MissionLoadSession) {
     use lhr_engine::mission_session_navigation::SessionNavigationOutcome;
     match session.navigation().outcome() {
         SessionNavigationOutcome::NotAttempted => {
-            writeln!(report, "Navigation graph: not attempted").unwrap();
+            let _ = writeln!(report, "Navigation graph: not attempted");
         }
         SessionNavigationOutcome::Absent { path } => {
-            writeln!(report, "Navigation graph: absent ({path})").unwrap();
+            let _ = writeln!(report, "Navigation graph: absent ({path})");
         }
         SessionNavigationOutcome::Loaded {
             path,
@@ -2175,21 +2122,19 @@ fn append_navigation_report(report: &mut String, session: &MissionLoadSession) {
             read_calls,
             short_reads,
         } => {
-            writeln!(
+            let _ = writeln!(
                 report,
                 "Navigation graph: {path} nodes={nodes} links={links} source_bytes={source_bytes} reads={read_calls} short_reads={short_reads}"
-            )
-            .unwrap();
+            );
         }
         SessionNavigationOutcome::SourceUnavailable { path, detail } => {
-            writeln!(
+            let _ = writeln!(
                 report,
                 "Navigation graph: source unavailable ({path}): {detail}"
-            )
-            .unwrap();
+            );
         }
         SessionNavigationOutcome::Failed { path, detail } => {
-            writeln!(report, "Navigation graph: failed ({path}): {detail}").unwrap();
+            let _ = writeln!(report, "Navigation graph: failed ({path}): {detail}");
         }
     }
 }
@@ -2203,11 +2148,10 @@ fn append_world_completeness_report(
     let files = match mission_world_completeness::mission_world_files(mission) {
         Ok(files) => files,
         Err(error) => {
-            writeln!(
+            let _ = writeln!(
                 report,
                 "World completeness: mission name rejected: {error:?}"
-            )
-            .unwrap();
+            );
             return;
         }
     };
@@ -2216,76 +2160,71 @@ fn append_world_completeness_report(
     let installation = match lhr_assets::Installation::open(root) {
         Ok(installation) => installation,
         Err(error) => {
-            writeln!(
+            let _ = writeln!(
                 report,
                 "World completeness: installation reopen failed: {}",
                 error
-            )
-            .unwrap();
+            );
             return;
         }
     };
     match mission_world_completeness::read_world_file_sizes(&installation, &files) {
         Ok(states) => {
             for state in &states {
-                writeln!(
+                let _ = writeln!(
                     report,
                     "World file: {} present={} bytes={}",
                     state.path, state.present, state.bytes
-                )
-                .unwrap();
+                );
             }
         }
         Err(error) => {
-            writeln!(report, "World file intake stopped: {error:?}").unwrap();
+            let _ = writeln!(report, "World file intake stopped: {error:?}");
             return;
         }
     }
     let road_path = files.road.clone();
     match installation.read_optional(&road_path) {
         Ok(Some(bytes)) => match lhr_engine::road_network::parse_road_network(&bytes) {
-            Ok(network) => writeln!(
+            Ok(network) => { let _ = writeln!(
                 report,
                 "Road network: nodes={} links={} (session-owned nodes={} links={})",
                 network.nodes.len(),
                 network.links.len(),
                 session.roads().node_count(),
                 session.roads().link_count()
-            )
-            .unwrap(),
-            Err(error) => writeln!(report, "Road network parse stopped: {error:?}").unwrap(),
+            ); }
+            Err(error) => { let _ = writeln!(report, "Road network parse stopped: {error:?}"); }
         },
-        Ok(None) => writeln!(report, "Road network: absent").unwrap(),
-        Err(error) => writeln!(report, "Road network read stopped: {}", error).unwrap(),
+        Ok(None) => { let _ = writeln!(report, "Road network: absent"); }
+        Err(error) => { let _ = writeln!(report, "Road network read stopped: {}", error); }
     }
-    writeln!(
+    let _ = writeln!(
         report,
         "Base cache: open={} blocks={} model_sets={} (`Open` 0x4013f0 pending)",
         session.base_cache().is_open(),
         session.base_cache().blocks().len(),
         session.base_cache().model_sets().len()
-    )
-    .unwrap();
+    );
     let cache_path = files.cache.clone();
     match installation.read_optional(&cache_path) {
         Ok(Some(bytes)) => match mission_world_completeness::summarize_city_cache(&bytes) {
-            Ok(summary) => writeln!(
+            Ok(summary) => { let _ = writeln!(
                 report,
                 "City cache: parts={} objects={} unknown_chunks={}",
                 summary.parts, summary.objects, summary.unknown_chunks
-            )
-            .unwrap(),
-            Err(error) => writeln!(report, "City cache parse stopped: {}", error.detail).unwrap(),
+            ); }
+            Err(error) => { let _ = writeln!(report, "City cache parse stopped: {}", error.detail); }
         },
-        Ok(None) => writeln!(report, "City cache: absent").unwrap(),
-        Err(error) => writeln!(report, "City cache read stopped: {}", error).unwrap(),
+        Ok(None) => { let _ = writeln!(report, "City cache: absent"); }
+        Err(error) => { let _ = writeln!(report, "City cache read stopped: {}", error); }
     }
     let scene2_path = format!("missions/{mission}/scene2.bin");
     match installation.read_optional(&scene2_path) {
         Ok(Some(bytes)) => match lhr_assets::parse_scene2(&bytes) {
             Ok(scene) => {
                 let actors = mission_world_completeness::resolve_mission_actors(&scene);
-                writeln!(
+                let _ = writeln!(
                     report,
                     "Mission actors: player_found={} taxi_found={} player_pos={:?} taxi_pos={:?}; scene objects={} actors={} scripts={} unknown_chunks={}",
                     actors.player_found,
@@ -2296,47 +2235,45 @@ fn append_world_completeness_report(
                     scene.actors.len(),
                     scene.scripts.len(),
                     scene.unknown_chunks
-                )
-                .unwrap();
+                );
                 let detectors = mission_world_completeness::mission_detector_standings(&scene);
-                writeln!(report, "Mission detectors (kind 5): {}", detectors.len()).unwrap();
+                let _ = writeln!(report, "Mission detectors (kind 5): {}", detectors.len());
                 for (name, position) in detectors.iter().take(40) {
-                    writeln!(report, "  detector {name}: pos={position:?}").unwrap();
+                    let _ = writeln!(report, "  detector {name}: pos={position:?}");
                 }
                 if detectors.len() > 40 {
-                    writeln!(report, "  ... ({} more)", detectors.len() - 40).unwrap();
+                    let _ = writeln!(report, "  ... ({} more)", detectors.len() - 40);
                 }
             }
             Err(error) => {
-                writeln!(report, "Mission actor metadata parse stopped: {}", error).unwrap()
+                let _ = writeln!(report, "Mission actor metadata parse stopped: {}", error);
             }
         },
-        Ok(None) => writeln!(report, "Mission actor metadata: scene2 absent").unwrap(),
-        Err(error) => writeln!(report, "Mission actor metadata read stopped: {}", error).unwrap(),
+        Ok(None) => { let _ = writeln!(report, "Mission actor metadata: scene2 absent"); }
+        Err(error) => { let _ = writeln!(report, "Mission actor metadata read stopped: {}", error); }
     }
 }
 
 fn append_load_report(report: &mut String, session: &MissionLoadSession) {
-    writeln!(report, "Load phase: {:?}", session.phase()).unwrap();
-    writeln!(
+    let _ = writeln!(report, "Load phase: {:?}", session.phase());
+    let _ = writeln!(
         report,
         "Host PCM backend bound to driver: {}",
         session.driver().host_sound_backend().is_some()
-    )
-    .unwrap();
+    );
     if let Some(world) = session.world_progress() {
-        writeln!(report, "World: {:?}; {} source frames, {} transferred, {} prepared sectors; staging model retained={}",
+        let _ = writeln!(report, "World: {:?}; {} source frames, {} transferred, {} prepared sectors; staging model retained={}",
             world.phase(), world.frames().len(), world.transferred_frames(),
-            world.prepared_sectors(), world.staging_model().is_some()).unwrap();
+            world.prepared_sectors(), world.staging_model().is_some());
     }
     if let Some(map) = session.load_map() {
-        writeln!(report, "Load-map publications: {}", map.publications.len()).unwrap();
+        let _ = writeln!(report, "Load-map publications: {}", map.publications.len());
     }
     if let Some(loader) = session.loader() {
-        writeln!(report, "Scene2: cursor={} / {:?} bytes; completed objects={}; current kind={:#x}; current frame retained={}; camera retained={}",
+        let _ = writeln!(report, "Scene2: cursor={} / {:?} bytes; completed objects={}; current kind={:#x}; current frame retained={}; camera retained={}",
             loader.cursor, session.scene2_byte_count(), loader.finished_objects,
-            loader.current_kind, loader.current_frame.is_some(), loader.camera.is_some()).unwrap();
-        writeln!(
+            loader.current_kind, loader.current_frame.is_some(), loader.camera.is_some());
+        let _ = writeln!(
             report,
             "Pending scene2 effects: model_open={}, occluder_geometry={}, light_sector_link={}, visual_creator={}, factory_creator={}",
             loader.pending_model_open.is_some(),
@@ -2344,8 +2281,7 @@ fn append_load_report(report: &mut String, session: &MissionLoadSession) {
             loader.pending_light_sector_link.is_some(),
             loader.pending_visual_replacement.is_some(),
             loader.pending_factory_creator.is_some()
-        )
-        .unwrap();
+        );
         let world = &loader.content.actors.world;
         for actor in world.owned_actor_references() {
             if let Some(traffic) = world.inspect_traffic_generator(actor) {
@@ -2366,73 +2302,68 @@ fn append_load_report(report: &mut String, session: &MissionLoadSession) {
                 let unknown_weight_bytes = traffic.weights().map_or(0, |weights| {
                     weights.bytes().iter().filter(|byte| byte.is_none()).count()
                 });
-                writeln!(report, "Traffic generator actor {}: phase={:?}; count={:?}; total bits={:?}; record slots={}; weight bytes={}; unknown record bytes={}; unknown weight bytes={}",
+                let _ = writeln!(report, "Traffic generator actor {}: phase={:?}; count={:?}; total bits={:?}; record slots={}; weight bytes={}; unknown record bytes={}; unknown weight bytes={}",
                     actor.identity(), world.phase(actor), traffic.count_bits(), traffic.total_bits(),
                     traffic.records().map_or(0, |records| records.records().len()),
                     traffic.weights().map_or(0, |weights| weights.bytes().len()),
-                    unknown_record_bytes, unknown_weight_bytes).unwrap();
+                    unknown_record_bytes, unknown_weight_bytes);
             }
             if let Some(car) = world.inspect_car(actor) {
-                writeln!(
+                let _ = writeln!(
                     report,
                     "Car actor {}: Init temporaries={:?}; retained source allocations={}",
                     actor.identity(),
                     world.inspect_car_init_temporaries(actor),
                     car.retained_source_allocation_count()
-                )
-                .unwrap();
+                );
             }
         }
     }
     if let Some(progress) = session.caches().model_open_progress() {
-        writeln!(report, "Model cache: phase={:?}; directory index={}; cached source retained={}; native ModelOpen result={:?}",
+        let _ = writeln!(report, "Model cache: phase={:?}; directory index={}; cached source retained={}; native ModelOpen result={:?}",
             progress.phase, progress.directory, progress.cached_source.is_some(),
-            progress.model_open_result).unwrap();
+            progress.model_open_result);
     }
     if let Some(progress) = session.caches().sound_open_progress() {
-        writeln!(report, "Sound cache: phase={:?}; name={:?}; flags={:#x}; directory index={}; attempted path={:?}; cached source retained={}; sound Open result={:?}; cache interrupted={}",
+        let _ = writeln!(report, "Sound cache: phase={:?}; name={:?}; flags={:#x}; directory index={}; attempted path={:?}; cached source retained={}; sound Open result={:?}; cache interrupted={}",
             progress.phase, progress.name, progress.flags, progress.directory,
             progress.path, progress.cached_source.is_some(), progress.sound_open_result,
-            session.caches().is_interrupted(lhr_engine::mission_resources::MissionCacheKind::Sound)).unwrap();
+            session.caches().is_interrupted(lhr_engine::mission_resources::MissionCacheKind::Sound));
     }
     match session.audio().load_failures() {
         Ok(failures) => {
             for failure in failures {
-                writeln!(report, "Host PCM load failure: {failure:?}").unwrap();
+                let _ = writeln!(report, "Host PCM load failure: {failure:?}");
             }
         }
         Err(error) => {
-            writeln!(
+            let _ = writeln!(
                 report,
                 "Host PCM load failure diagnostics unavailable: {error:?}"
-            )
-            .unwrap();
+            );
         }
     }
-    writeln!(
+    let _ = writeln!(
         report,
         "Retained PC24 precision flag: {}",
         session.precision_state().precision_raised()
-    )
-    .unwrap();
+    );
     if let Some(failure) = session.failure() {
         match &failure.cause {
             MissionLoadCause::Scene2Prefix(error) => {
-                writeln!(
+                let _ = writeln!(
                     report,
                     "First load failure: phase={:?}; cursor={}; reached entry={:#010x}; {}",
                     failure.phase, error.cursor, error.entry, error.detail
-                )
-                .unwrap();
+                );
             }
-            _ => writeln!(report, "First load failure: {failure:?}").unwrap(),
+            _ => { let _ = writeln!(report, "First load failure: {failure:?}"); }
         }
     } else {
-        writeln!(
+        let _ = writeln!(
             report,
             "Only the admitted prefix completed; this is not a playable mission result."
-        )
-        .unwrap();
+        );
     }
 }
 

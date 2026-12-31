@@ -1982,7 +1982,7 @@ impl I3dFrameGraph {
             return Err(FrameError::UnsupportedDestruction(key));
         }
         if node.state.kind == FrameKind::Joint {
-            let joint = node.joint.as_ref().unwrap();
+            let joint = node.joint.as_ref().ok_or(FrameError::NotJoint(key))?;
             for (owner, binding) in self.singlemesh_bindings() {
                 for (slot, &linked) in binding.joints.iter().enumerate() {
                     if linked == Some(key)
@@ -2019,7 +2019,7 @@ impl I3dFrameGraph {
             let joints = self.singlemesh_binding(key)?.joints().to_vec();
             for joint in joints.into_iter().flatten() {
                 if self.joint_state(joint)?.singlemesh == Some(key) {
-                    self.node_mut(joint)?.joint.as_mut().unwrap().singlemesh = None;
+                    self.joint_state_mut(joint)?.singlemesh = None;
                 }
             }
             // The owned slot array is freed with the singlemesh. Clear the
@@ -2028,28 +2028,44 @@ impl I3dFrameGraph {
             self.node_mut(key)?
                 .binding
                 .as_mut()
-                .unwrap()
+                .ok_or(FrameError::SinglemeshBindingUnavailable(key))?
                 .joints
                 .fill(None);
         }
         if let Some(joint) = self.node(key)?.joint {
             if let Some(target) = joint.singlemesh {
-                let linked = self.singlemesh_binding(target)?.joints[joint.index as usize].unwrap();
-                self.node_mut(linked)?.joint.as_mut().unwrap().singlemesh = None;
-                self.node_mut(target)?.binding.as_mut().unwrap().joints[joint.index as usize] =
-                    None;
+                let linked = self
+                    .singlemesh_binding(target)?
+                    .joints
+                    .get(joint.index as usize)
+                    .copied()
+                    .flatten()
+                    .ok_or(FrameError::SinglemeshBindingUnavailable(target))?;
+                self.joint_state_mut(linked)?.singlemesh = None;
+                let slot = self
+                    .node_mut(target)?
+                    .binding
+                    .as_mut()
+                    .and_then(|binding| binding.joints.get_mut(joint.index as usize))
+                    .ok_or(FrameError::SinglemeshBindingUnavailable(target))?;
+                *slot = None;
             }
         }
         if self.state(key)?.kind == FrameKind::Target {
             let mut targets = std::mem::take(&mut self.targets);
+            let mut link_error = None;
             let result = targets.destroy_target(key, |linked| {
-                self.node_mut(linked)
-                    .expect("preflighted target link")
-                    .state
-                    .flags &= !0x4000;
+                if let Ok(node) = self.node_mut(linked) {
+                    node.state.flags &= !0x4000;
+                } else if link_error.is_none() {
+                    link_error = Some(FrameError::UnknownFrame(linked));
+                }
             });
             self.targets = targets;
             result.map_err(|_| FrameError::TargetUnavailable(key))?;
+            if let Some(error) = link_error {
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -2246,7 +2262,7 @@ impl I3dFrameGraph {
     /// row without touching any cache.
     pub fn frame_local_position(&self, key: FrameKey) -> Result<[f32; 3], FrameError> {
         let local = self.state(key)?.local;
-        Ok(local.elements[12..15].try_into().unwrap())
+        Ok([local.elements[12], local.elements[13], local.elements[14]])
     }
     /// Working name for the LS3DF-inlined `I3D_frame::GetWorldPos` read
     /// (mafia-re ls3df/I3D/I3D.h:551-556). No LS3DF FUNCTION address
@@ -2255,7 +2271,7 @@ impl I3dFrameGraph {
     /// reports its translation row.
     pub fn frame_world_position(&mut self, key: FrameKey) -> Result<[f32; 3], FrameError> {
         let world = self.world_matrix(key)?;
-        Ok(world.elements[12..15].try_into().unwrap())
+        Ok([world.elements[12], world.elements[13], world.elements[14]])
     }
     /// Working name for the LS3DF-inlined `I3D_frame::GetWorldScale` read
     /// (mafia-re ls3df/I3D/I3D.h:519-528). No LS3DF FUNCTION address
@@ -2561,8 +2577,9 @@ impl I3dFrameGraph {
         self.targets
             .insert(key, state)
             .map_err(|_| FrameError::TargetUnavailable(key))?;
-        for index in 0..self.targets.state(key).unwrap().frames().len() {
-            let linked = self.targets.state(key).unwrap().frames()[index];
+        let len = self.target_state(key)?.frames().len();
+        for index in 0..len {
+            let linked = self.target_state(key)?.frames()[index];
             self.node_mut(linked)?.state.flags |= 0x4000;
         }
         Ok(())
@@ -2629,12 +2646,12 @@ impl I3dFrameGraph {
         frame: FrameKey,
     ) -> Result<(), FrameError> {
         self.target_state(target)?;
-        self.index(frame)?;
+        let frame_index = self.index(frame)?;
         let mut targets = std::mem::take(&mut self.targets);
         let result = targets.add_to_target(
             target,
             frame,
-            &mut self.node_mut(frame).unwrap().state.flags,
+            &mut self.nodes[frame_index].state.flags,
         );
         self.targets = targets;
         result.map_err(|_| FrameError::TargetUnavailable(target))
@@ -2685,10 +2702,10 @@ impl I3dFrameGraph {
                 .joint_matrix
                 .ok_or(FrameError::JointMatrixUnavailable(key));
         }
-        self.node_mut(key)?.joint.as_mut().unwrap().flags |= 0x10;
+        self.joint_state_mut(key)?.flags |= 0x10;
         let result = (|| {
             let local = self.local_matrix(key)?;
-            self.node_mut(key)?.joint.as_mut().unwrap().joint_matrix = Some(local);
+            self.joint_state_mut(key)?.joint_matrix = Some(local);
             let mut parent = self.links(key)?.parent;
             while let Some(at) = parent {
                 let kind = self.state(at)?.kind;
@@ -2711,16 +2728,18 @@ impl I3dFrameGraph {
                 let product = self
                     .joint_state(key)?
                     .joint_matrix
-                    .unwrap()
+                    .ok_or(FrameError::JointMatrixUnavailable(key))?
                     .try_mul_affine(&right)
                     .map_err(|_| FrameError::NumericDomain("GetJointMatrix multiply"))?;
-                self.node_mut(key)?.joint.as_mut().unwrap().joint_matrix = Some(product);
+                self.joint_state_mut(key)?.joint_matrix = Some(product);
                 if cached {
                     break;
                 }
                 parent = self.links(at)?.parent;
             }
-            Ok(self.joint_state(key)?.joint_matrix.unwrap())
+            self.joint_state(key)?
+                .joint_matrix
+                .ok_or(FrameError::JointMatrixUnavailable(key))
         })();
         self.node_mut(key)?.joint_error = result.as_ref().err().copied();
         result
@@ -2954,7 +2973,7 @@ impl I3dFrameGraph {
         self.node_mut(key)?
             .binding
             .as_mut()
-            .unwrap()
+            .ok_or(FrameError::SinglemeshBindingUnavailable(key))?
             .bvol_joints_changed = changed;
         let result = (|| {
             let binding = self.singlemesh_binding(key)?;
@@ -2971,7 +2990,13 @@ impl I3dFrameGraph {
             }
             let boxes: Vec<_> = joint_boxes[..count].iter().copied().map(Some).collect();
             let volume = calculate_singlemesh_bounds(initial_bbox, &boxes, |index| {
-                let joint = self.singlemesh_binding(key)?.joints[index].unwrap();
+                let joint = self
+                    .singlemesh_binding(key)?
+                    .joints
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .ok_or(FrameError::SinglemeshBindingUnavailable(key))?;
                 self.get_joint_matrix(joint)
             })
             .map_err(|error| match error {
@@ -2981,7 +3006,10 @@ impl I3dFrameGraph {
                 }
             })?;
             let node = self.node_mut(key)?;
-            node.binding.as_mut().unwrap().bound_volume = Some(volume);
+            node.binding
+                .as_mut()
+                .ok_or(FrameError::SinglemeshBindingUnavailable(key))?
+                .bound_volume = Some(volume);
             node.state.visual_flags = (node.state.visual_flags & !0x40000) | 0x20000;
             self.discard_hr_bound_vol(key)
         })();
@@ -3072,9 +3100,16 @@ impl I3dFrameGraph {
         {
             return Err(FrameError::SinglemeshBindingUnavailable(key));
         }
-        let old = std::mem::take(&mut self.node_mut(key)?.binding.as_mut().unwrap().joints);
+        let old = std::mem::take(
+            &mut self
+                .node_mut(key)?
+                .binding
+                .as_mut()
+                .ok_or(FrameError::SinglemeshBindingUnavailable(key))?
+                .joints,
+        );
         for joint in old.into_iter().flatten() {
-            self.node_mut(joint)?.joint.as_mut().unwrap().singlemesh = None;
+            self.joint_state_mut(joint)?.singlemesh = None;
         }
         if !self.singlemesh_binding(key)?.mesh_present {
             return Ok(DBuildBindingOutcome::NoMesh);
@@ -3088,12 +3123,16 @@ impl I3dFrameGraph {
             for &joint in &found {
                 if self.joint_state(joint)?.index == index as u32 {
                     *slot = Some(joint);
-                    self.node_mut(joint)?.joint.as_mut().unwrap().singlemesh = Some(key);
+                    self.joint_state_mut(joint)?.singlemesh = Some(key);
                     break;
                 }
             }
         }
-        self.node_mut(key)?.binding.as_mut().unwrap().joints = slots;
+        self.node_mut(key)?
+            .binding
+            .as_mut()
+            .ok_or(FrameError::SinglemeshBindingUnavailable(key))?
+            .joints = slots;
         Ok(DBuildBindingOutcome::BoundVolumeUpdateRequired)
     }
     /// Import only a known singlemesh frame/counter projection for linked
@@ -3128,7 +3167,7 @@ impl I3dFrameGraph {
         if let Some(target) = target {
             self.singlemesh_invalidation_state(target)?;
         }
-        self.node_mut(key)?.joint.as_mut().unwrap().singlemesh = target;
+        self.joint_state_mut(key)?.singlemesh = target;
         Ok(())
     }
     /// Clear one singlemesh joint slot for the joint destructor. Host helper,
@@ -3160,7 +3199,8 @@ impl I3dFrameGraph {
     /// 0x47a720, which is not claimed here. Reports the stored local
     /// position row; no cache is refreshed.
     pub fn frame_local_pos_of(&self, key: FrameKey) -> Result<[f32; 3], FrameError> {
-        Ok(self.state(key)?.local.elements[12..15].try_into().unwrap())
+        let local = self.state(key)?.local;
+        Ok([local.elements[12], local.elements[13], local.elements[14]])
     }
     /// Working name for the inlined `I3D_frame::GetWorldPos` read
     /// (mafia-re ls3df/I3D/I3D.h:552-556 at pin 113b5b6: `return
@@ -3170,7 +3210,8 @@ impl I3dFrameGraph {
     /// matrix through the native `WMAT_VALID` gate, then reports its
     /// position row.
     pub fn frame_world_pos_of(&mut self, key: FrameKey) -> Result<[f32; 3], FrameError> {
-        Ok(self.world_matrix(key)?.elements[12..15].try_into().unwrap())
+        let world = self.world_matrix(key)?;
+        Ok([world.elements[12], world.elements[13], world.elements[14]])
     }
     /// Working name for the inlined `I3D_frame::GetScale` member read
     /// (mafia-re ls3df/I3D/I3D.h:477-481 at pin 113b5b6). Same
@@ -3530,8 +3571,16 @@ impl I3dFrameGraph {
                 .state
                 .local
                 .try_set_dir3(
-                    relative.elements[8..11].try_into().unwrap(),
-                    relative.elements[4..7].try_into().unwrap(),
+                    [
+                        relative.elements[8],
+                        relative.elements[9],
+                        relative.elements[10],
+                    ],
+                    [
+                        relative.elements[4],
+                        relative.elements[5],
+                        relative.elements[6],
+                    ],
                 )
                 .map_err(|_| FrameError::DirectionFromVectorsUnavailable)?;
             let state = &mut self.node_mut(key)?.state;
@@ -3675,13 +3724,28 @@ impl I3dFrameGraph {
                 .state
                 .local
                 .try_set_dir3(
-                    relative.elements[8..11].try_into().unwrap(),
-                    relative.elements[4..7].try_into().unwrap(),
+                    [
+                        relative.elements[8],
+                        relative.elements[9],
+                        relative.elements[10],
+                    ],
+                    [
+                        relative.elements[4],
+                        relative.elements[5],
+                        relative.elements[6],
+                    ],
                 )
                 .map_err(|_| FrameError::DirectionFromVectorsUnavailable)?;
             let state = &mut self.node_mut(key)?.state;
             state.flags = (state.flags & 0xfffffed3) | 0x40000010;
-            self.assign_position(key, relative.elements[12..15].try_into().unwrap())?;
+            self.assign_position(
+                key,
+                [
+                    relative.elements[12],
+                    relative.elements[13],
+                    relative.elements[14],
+                ],
+            )?;
             Ok(())
         })();
         let node = self.node_mut(key)?;

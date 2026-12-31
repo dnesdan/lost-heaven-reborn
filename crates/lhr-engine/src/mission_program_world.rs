@@ -575,6 +575,9 @@ impl<D> LookupWorldBackend for MissionLookupWorld<'_, D> {
     fn diagnostic_default_c_locale(&self) -> bool {
         self.locales.game_default_c_locale
     }
+    fn permissive_original_data(&self) -> bool {
+        self.world.permissive_original_data()
+    }
     fn owner(&self) -> Result<Option<ActorReferenceId>, LookupError> {
         Err(LookupError::Backend(
             "lookup requires the actual program owner".into(),

@@ -3263,12 +3263,17 @@ fn carcyclopedia_state_controls_orbit_camera_script_and_native_save_mirror() {
     assert_eq!(decoded_p2.number, 2);
     assert_eq!(decoded_p2.name_str(), "Paulie");
 
-    // Decrypt both files with GStream::decrypt_in_place and verify exact binary headers.
+    // Decrypt both files with GStream::decrypt_in_place and verify exact binary headers
+    // (full 1,052-byte retail Game.exe profile payload: head + 60 controls + settings + tail).
     let prof_raw = std::fs::read(&prof_path).unwrap();
     assert_eq!(
         prof_raw.len(),
-        24 + lhr_engine::load_save_ui::PROFILE_HEAD_BYTES
+        24 + lhr_engine::binary_savegame::retail_game_exe::RETAIL_PROFILE_PAYLOAD_BYTES
     );
+    let retail_prof =
+        lhr_engine::binary_savegame::retail_game_exe::decode_retail_profile_bytes(&prof_raw)
+            .expect("valid full retail Game.exe mafia000.sav");
+    assert_eq!(retail_prof.head.name_str(), "Tommy");
     let mut prof_dec = prof_raw[24..].to_vec();
     let mut s1 = GStream::new();
     s1.set_params(PROFILE_MAGIC, true, false);
