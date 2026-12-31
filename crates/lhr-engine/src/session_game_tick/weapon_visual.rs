@@ -332,10 +332,13 @@ impl MissionLoadSession {
         }
         let actor = owner.or_else(|| self.resolve_gameplay_player_actor());
         let mut hidden = gt.in_car.is_some() || gt.in_tram.is_some();
+        let use_human_inventory = owner.is_some() || !self.uses_host_weapons();
         if let (Some(actor), Some(loader)) = (actor, &self.loader) {
             if let Ok(human) = loader.content.actors.world.human(actor) {
                 hidden |= human.holster_requires_carry_drop();
-                if human.runtime.weapon_model.is_some() || human.runtime.game_init_entered {
+                if use_human_inventory
+                    && (human.runtime.weapon_model.is_some() || human.runtime.game_init_entered)
+                {
                     return self.show_human_weapon(actor, hidden, force);
                 }
             }

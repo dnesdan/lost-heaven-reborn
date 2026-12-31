@@ -40,15 +40,16 @@ use super::widgets_banners::{
     chapter_banner_geometry, city_service_prompt_geometry, crouch_badge_geometry,
     interaction_prompt_geometry, is_modal_or_map_open, lockpick_bar_geometry,
     mission_banner_geometry, objective_card_geometry, retail_objective_layout,
-    subtitle_bar_geometry, top_center_status_bottom, tram_badge_geometry,
-    COL_RETAIL_OBJECTIVE_IVORY,
+    subtitle_bar_geometry, top_center_status_bottom, top_center_status_bottom_with_retail,
+    tram_badge_geometry, COL_RETAIL_OBJECTIVE_IVORY,
 };
 use super::widgets_combat::{
     mafia_scale_800, police_alert_geometry, police_alert_retail_bottom, police_symbol_base_size,
     weapon_card_geometry, ThrowableWeaponKind,
 };
 use super::widgets_modals::{
-    carcyclopedia_plate_geometry, draw_pause_menu_overlay, modal_menu_geometry,
+    carcyclopedia_plate_geometry, carcyclopedia_plate_geometry_for_card, draw_pause_menu_overlay,
+    modal_menu_geometry,
 };
 use crate::mafia_hud_assets::{MafiaBitmapFont, MafiaHudAssets};
 use glam::Vec2;
@@ -258,7 +259,12 @@ fn push_credits_screen_quads(ctx: &mut HudOverlayQuadCtx<'_>) {
 }
 
 fn push_carcyclopedia_quads(ctx: &mut HudOverlayQuadCtx<'_>) {
-    let geom = carcyclopedia_plate_geometry(ctx.viewport[0], ctx.viewport[1]);
+    let geom = match ctx.telemetry.carcyclopedia.as_ref() {
+        Some(card) => {
+            carcyclopedia_plate_geometry_for_card(ctx.viewport[0], ctx.viewport[1], card, None)
+        }
+        None => carcyclopedia_plate_geometry(ctx.viewport[0], ctx.viewport[1]),
+    };
     let bw = (2.0 * geom.scale).max(1.0);
     ctx.rect(geom.x, geom.y, geom.w, geom.h, COL_BRASS_OUTER);
     ctx.rect(
@@ -4971,7 +4977,8 @@ fn emit_gpu_police_pursuit_overlay(
     let h = height as f32;
     let sc = layout.scale;
     let gap = (6.0 * sc).max(2.0);
-    let badge_bottom = if atlas.police_icons.is_some() {
+    let has_retail_police_icons = atlas.police_icons.is_some();
+    let badge_bottom = if has_retail_police_icons {
         police_alert_retail_bottom(width, height, telemetry)
             .map_or((16.0 * sc).max(2.0), |b| b + gap)
     } else {
@@ -4982,93 +4989,99 @@ fn emit_gpu_police_pursuit_overlay(
     let siren_flip = (telemetry.fps_or_tick / 10).is_multiple_of(2);
     let font = active_hud_font(assets, atlas).map(|(f, _)| f);
 
-    if let Some(prompt_raw) = telemetry.police_prompt.as_deref() {
-        let prompt = clean_hud_localized_text(prompt_raw);
-        if !prompt.is_empty() {
-            let line_h = (12.5 * sc).clamp(8.5, 42.0);
-            let pad_x = (14.0 * sc).max(4.0);
-            let pad_y = (6.0 * sc).max(2.0);
-            let radar_right = layout.radar_cx + layout.radar_outer_r + (10.0 * sc).max(2.0);
-            let max_pill_w = ((w - 2.0 * radar_right).max(w * 0.52))
-                .min((w - (12.0 * sc).max(4.0)).max(12.0))
-                .max(12.0);
-            let inner_w = (max_pill_w - 2.0 * pad_x).max(6.0);
-            let max_chars = ((inner_w / 6.0).floor() as usize).max(8);
-            let label = truncate_with_ellipsis(&prompt, max_chars);
-            let tw = measure_hud_text(&label, font, line_h, 1);
-            let pill_w = (tw + 2.0 * pad_x + (12.0 * sc).max(4.0))
-                .clamp((48.0 * sc).min(max_pill_w), max_pill_w);
-            let pill_h = (line_h + 2.0 * pad_y).min((h * 0.16).max(6.0)).max(6.0);
-            let x = ((w - pill_w) * 0.5).clamp(0.0, (w - pill_w).max(0.0));
-            let y = next_y.clamp(0.0, (h - pill_h).max(0.0));
+    // Original Mafia 1 (`G_IndicatorsClass`, `g_indicators.cpp`) renders only the
+    // `0textura.tga` police symbol + `INDF_PROGRESS` bar at top-center; suppress the
+    // fallback text pill whenever retail `police_icons` are loaded and `police_tier >= 1`.
+    let suppress_police_prompt = has_retail_police_icons && telemetry.police_tier >= 1;
+    if !suppress_police_prompt {
+        if let Some(prompt_raw) = telemetry.police_prompt.as_deref() {
+            let prompt = clean_hud_localized_text(prompt_raw);
+            if !prompt.is_empty() {
+                let line_h = (12.5 * sc).clamp(8.5, 42.0);
+                let pad_x = (14.0 * sc).max(4.0);
+                let pad_y = (6.0 * sc).max(2.0);
+                let radar_right = layout.radar_cx + layout.radar_outer_r + (10.0 * sc).max(2.0);
+                let max_pill_w = ((w - 2.0 * radar_right).max(w * 0.52))
+                    .min((w - (12.0 * sc).max(4.0)).max(12.0))
+                    .max(12.0);
+                let inner_w = (max_pill_w - 2.0 * pad_x).max(6.0);
+                let max_chars = ((inner_w / 6.0).floor() as usize).max(8);
+                let label = truncate_with_ellipsis(&prompt, max_chars);
+                let tw = measure_hud_text(&label, font, line_h, 1);
+                let pill_w = (tw + 2.0 * pad_x + (12.0 * sc).max(4.0))
+                    .clamp((48.0 * sc).min(max_pill_w), max_pill_w);
+                let pill_h = (line_h + 2.0 * pad_y).min((h * 0.16).max(6.0)).max(6.0);
+                let x = ((w - pill_w) * 0.5).clamp(0.0, (w - pill_w).max(0.0));
+                let y = next_y.clamp(0.0, (h - pill_h).max(0.0));
 
-            let bg_col = if telemetry.police_tier >= 3 {
-                [56, 12, 18, 238]
-            } else if telemetry.police_tier == 2 {
-                [24, 18, 46, 236]
-            } else {
-                COL_POLICE_NAVY_BG
-            };
-            gpu_fill_rect(
-                batch,
-                x + 2.0 * sc,
-                y + 2.0 * sc,
-                pill_w,
-                pill_h,
-                [0, 0, 0, 145],
-            );
-            gpu_fill_rect(batch, x, y, pill_w, pill_h, bg_col);
-            let border_t = (1.6 * sc).max(1.0);
-            gpu_stroke_rect(batch, x, y, pill_w, pill_h, border_t, COL_BRASS_HIGHLIGHT);
-
-            let accent_w = (3.5 * sc).max(1.5).min((pill_w * 0.12).max(1.0));
-            let inner_h = (pill_h - 2.0 * border_t).max(1.0);
-            let (left_col, right_col) = if siren_flip {
-                (COL_POLICE_SIREN_RED, COL_POLICE_SIREN_BLUE)
-            } else {
-                (COL_POLICE_SIREN_BLUE, COL_POLICE_SIREN_RED)
-            };
-            gpu_fill_rect(
-                batch,
-                x + border_t,
-                y + border_t,
-                accent_w,
-                inner_h,
-                left_col,
-            );
-            gpu_fill_rect(
-                batch,
-                (x + pill_w - border_t - accent_w).max(x),
-                y + border_t,
-                accent_w,
-                inner_h,
-                right_col,
-            );
-
-            if sc >= 0.45 {
-                let tx = x + (pill_w - tw) * 0.5;
-                let glyph_h = if font.is_some() { line_h } else { 7.0 };
-                let ty = y + (pill_h - glyph_h) * 0.5;
-                let text_col = if telemetry.police_tier >= 2 {
-                    COL_IVORY_BRIGHT
+                let bg_col = if telemetry.police_tier >= 3 {
+                    [56, 12, 18, 238]
+                } else if telemetry.police_tier == 2 {
+                    [24, 18, 46, 236]
                 } else {
-                    COL_BRASS_HIGHLIGHT
+                    COL_POLICE_NAVY_BG
                 };
-                emit_gpu_text(
+                gpu_fill_rect(
                     batch,
-                    tx,
-                    ty,
-                    &label,
-                    GpuTextFont::Hud,
-                    assets,
-                    atlas,
-                    line_h,
-                    1,
-                    text_col,
-                    true,
+                    x + 2.0 * sc,
+                    y + 2.0 * sc,
+                    pill_w,
+                    pill_h,
+                    [0, 0, 0, 145],
                 );
+                gpu_fill_rect(batch, x, y, pill_w, pill_h, bg_col);
+                let border_t = (1.6 * sc).max(1.0);
+                gpu_stroke_rect(batch, x, y, pill_w, pill_h, border_t, COL_BRASS_HIGHLIGHT);
+
+                let accent_w = (3.5 * sc).max(1.5).min((pill_w * 0.12).max(1.0));
+                let inner_h = (pill_h - 2.0 * border_t).max(1.0);
+                let (left_col, right_col) = if siren_flip {
+                    (COL_POLICE_SIREN_RED, COL_POLICE_SIREN_BLUE)
+                } else {
+                    (COL_POLICE_SIREN_BLUE, COL_POLICE_SIREN_RED)
+                };
+                gpu_fill_rect(
+                    batch,
+                    x + border_t,
+                    y + border_t,
+                    accent_w,
+                    inner_h,
+                    left_col,
+                );
+                gpu_fill_rect(
+                    batch,
+                    (x + pill_w - border_t - accent_w).max(x),
+                    y + border_t,
+                    accent_w,
+                    inner_h,
+                    right_col,
+                );
+
+                if sc >= 0.45 {
+                    let tx = x + (pill_w - tw) * 0.5;
+                    let glyph_h = if font.is_some() { line_h } else { 7.0 };
+                    let ty = y + (pill_h - glyph_h) * 0.5;
+                    let text_col = if telemetry.police_tier >= 2 {
+                        COL_IVORY_BRIGHT
+                    } else {
+                        COL_BRASS_HIGHLIGHT
+                    };
+                    emit_gpu_text(
+                        batch,
+                        tx,
+                        ty,
+                        &label,
+                        GpuTextFont::Hud,
+                        assets,
+                        atlas,
+                        line_h,
+                        1,
+                        text_col,
+                        true,
+                    );
+                }
+                next_y = y + pill_h + gap;
             }
-            next_y = y + pill_h + gap;
         }
     }
 
@@ -5432,7 +5445,13 @@ fn emit_gpu_status_toast(
         .max(8.0);
     let x = ((w - pill_w) * 0.5).clamp(0.0, (w - pill_w).max(0.0));
     let mut y = (78.0 * sc).clamp(0.0, (h - pill_h).max(0.0));
-    if let Some(top_bottom) = top_center_status_bottom(width, height, layout, telemetry) {
+    if let Some(top_bottom) = top_center_status_bottom_with_retail(
+        width,
+        height,
+        layout,
+        telemetry,
+        atlas.police_icons.is_some(),
+    ) {
         let below_status = top_bottom + (6.0 * sc).max(2.0);
         if below_status > y {
             y = below_status.clamp(0.0, (h - pill_h).max(0.0));
@@ -7016,6 +7035,32 @@ mod gpu_hud_batch_tests {
         assert_eq!(
             top_right_solid_quads, 0,
             "retail GPU HUD must omit top-right RPG objective card box"
+        );
+
+        // Verify retail `police_icons` suppresses the redundant `police_prompt` pill for
+        // police_tier >= 1 (identical batch to police_prompt == None), while keeping the
+        // `arrest_progress` bar when > 0.01.
+        let mut with_prompt = telemetry.clone();
+        with_prompt.police_tier = 3;
+        with_prompt.police_prompt = None;
+        let batch_no_prompt =
+            build_gpu_hud_sprite_batch(&with_prompt, 1280, 720, Some(&assets), &atlas);
+        with_prompt.police_prompt = Some("POLICIE - STŘELBA A ZÁTARASY!".into());
+        let batch_with_prompt =
+            build_gpu_hud_sprite_batch(&with_prompt, 1280, 720, Some(&assets), &atlas);
+        assert_eq!(
+            batch_no_prompt.vertices.len(),
+            batch_with_prompt.vertices.len(),
+            "retail GPU police HUD must suppress redundant police_prompt pill for tier >= 1"
+        );
+
+        let mut with_arrest = with_prompt.clone();
+        with_arrest.arrest_progress = 0.55;
+        let batch_with_arrest =
+            build_gpu_hud_sprite_batch(&with_arrest, 1280, 720, Some(&assets), &atlas);
+        assert!(
+            batch_with_arrest.vertices.len() > batch_with_prompt.vertices.len(),
+            "arrest_progress bar must still emit GPU geometry when retail police_icons are loaded"
         );
     }
 }

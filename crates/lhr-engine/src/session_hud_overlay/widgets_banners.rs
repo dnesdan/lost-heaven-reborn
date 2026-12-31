@@ -15,7 +15,7 @@ use super::software_widgets::{
     COL_SUBTITLE_BG, COL_TOAST_MAHOGANY,
 };
 use super::telemetry::LiveHudTelemetry;
-use super::widgets_combat::{mafia_scale_800, police_alert_geometry};
+use super::widgets_combat::{mafia_scale_800, police_alert_geometry, police_alert_retail_bottom};
 use crate::mafia_hud_assets::{MafiaBitmapFont, MafiaHudAssets};
 #[derive(Clone, Debug)]
 pub(super) struct SubtitleBarGeometry {
@@ -649,24 +649,41 @@ pub(super) fn top_center_status_bottom(
     layout: &HudLayout,
     telemetry: &LiveHudTelemetry,
 ) -> Option<f32> {
+    top_center_status_bottom_with_retail(width, height, layout, telemetry, false)
+}
+
+/// Retail-aware variant of [`top_center_status_bottom`]: when `has_retail_police_icons`
+/// is `true`, uses the `0textura.tga` icon + `INDF_PROGRESS` bottom and skips the
+/// suppressed fallback `police_prompt` pill for `police_tier >= 1`.
+pub(super) fn top_center_status_bottom_with_retail(
+    width: u32,
+    height: u32,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+    has_retail_police_icons: bool,
+) -> Option<f32> {
     if width == 0 || height == 0 {
         return None;
     }
     let h = height as f32;
     let sc = layout.scale;
     let gap = (6.0 * sc).max(2.0);
-    let badge_geom = police_alert_geometry(width, height, layout, telemetry);
-    let mut bottom = badge_geom.as_ref().map(|g| g.y + g.h);
+    let badge_bottom = if has_retail_police_icons {
+        police_alert_retail_bottom(width, height, telemetry)
+    } else {
+        police_alert_geometry(width, height, layout, telemetry).map(|g| g.y + g.h)
+    };
+    let mut bottom = badge_bottom;
 
     if !telemetry.busted {
-        let mut next_y = badge_geom
-            .as_ref()
-            .map_or((16.0 * sc).max(2.0), |g| g.y + g.h + gap);
-        if telemetry
-            .police_prompt
-            .as_deref()
-            .map(clean_hud_localized_text)
-            .is_some_and(|p| !p.is_empty())
+        let mut next_y = badge_bottom.map_or((16.0 * sc).max(2.0), |b| b + gap);
+        let suppress_police_prompt = has_retail_police_icons && telemetry.police_tier >= 1;
+        if !suppress_police_prompt
+            && telemetry
+                .police_prompt
+                .as_deref()
+                .map(clean_hud_localized_text)
+                .is_some_and(|p| !p.is_empty())
         {
             let line_h = (12.5 * sc).clamp(8.5, 42.0);
             let pad_y = (6.0 * sc).max(2.0);
@@ -741,9 +758,14 @@ pub(super) fn draw_status_toast(
         .max(8.0);
     let x = ((w - pill_w) * 0.5).clamp(0.0, (w - pill_w).max(0.0));
     let mut y = (78.0 * sc).clamp(0.0, (h - pill_h).max(0.0));
-    if let Some(top_bottom) =
-        top_center_status_bottom(canvas.width as u32, canvas.height as u32, layout, telemetry)
-    {
+    let has_retail_police_icons = assets.and_then(|a| a.police_icons.as_ref()).is_some();
+    if let Some(top_bottom) = top_center_status_bottom_with_retail(
+        canvas.width as u32,
+        canvas.height as u32,
+        layout,
+        telemetry,
+        has_retail_police_icons,
+    ) {
         let below_status = top_bottom + (6.0 * sc).max(2.0);
         if below_status > y {
             y = below_status.clamp(0.0, (h - pill_h).max(0.0));

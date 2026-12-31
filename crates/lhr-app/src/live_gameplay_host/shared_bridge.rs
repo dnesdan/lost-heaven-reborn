@@ -25,7 +25,7 @@ use winit::{
     dpi::PhysicalSize,
     event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent},
     keyboard::{KeyCode, PhysicalKey},
-    window::Window,
+    window::{CursorGrabMode, Window},
 };
 
 /// Controls sub-screen row index for `"Obnovit výchozí klávesy"`.
@@ -1542,6 +1542,21 @@ pub(crate) fn apply_window_display_options(window: &Window, options: &GameOption
     WindowDisplaySync::apply_window_display_options(window, options);
 }
 
+/// Confine and hide the OS cursor when `capture` is `true` (falling back from
+/// `CursorGrabMode::Confined` to `CursorGrabMode::Locked` if unsupported), or
+/// cleanly release grab and restore cursor visibility when `capture` is `false`.
+pub fn apply_window_cursor_capture(window: &Window, capture: bool) {
+    if capture {
+        if window.set_cursor_grab(CursorGrabMode::Confined).is_err() {
+            let _ = window.set_cursor_grab(CursorGrabMode::Locked);
+        }
+        window.set_cursor_visible(false);
+    } else {
+        let _ = window.set_cursor_grab(CursorGrabMode::None);
+        window.set_cursor_visible(true);
+    }
+}
+
 /// Result of forwarding a single `WindowEvent` to an active
 /// [`LiveGameplaySessionController`] through [`LiveControllerEventBridge`].
 #[derive(Debug)]
@@ -1631,6 +1646,9 @@ impl LiveControllerEventBridge {
         is_synthetic: bool,
     ) -> Result<Option<PauseMenuAction>, String> {
         let _ = controller.handle_key(code, state, repeat, is_synthetic);
+        if let Some(window) = window {
+            controller.sync_cursor_capture(window);
+        }
         if let (Some(window), Some(swapchain)) = (window, swapchain) {
             WindowDisplaySync::sync_display_options(controller, window, swapchain, surface_config)?;
         }
@@ -1657,6 +1675,7 @@ impl LiveControllerEventBridge {
                 } else {
                     controller.on_focus_lost();
                 }
+                controller.sync_cursor_capture(window);
                 Ok(BridgedWindowEventOutcome::Handled)
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -1780,6 +1799,7 @@ impl LiveControllerEventBridge {
                     }
                 }
                 controller.handle_mouse_button(button, state);
+                controller.sync_cursor_capture(window);
                 Ok(BridgedWindowEventOutcome::Handled)
             }
             WindowEvent::MouseWheel { delta, .. } => {

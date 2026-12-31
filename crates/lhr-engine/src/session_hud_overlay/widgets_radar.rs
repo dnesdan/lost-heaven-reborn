@@ -659,15 +659,30 @@ pub(super) fn draw_full_city_map_overlay(
     // 3. Header title `"MAPA LOST HEAVEN"` in `font_title`.
     if panel_w >= 48.0 && panel_h >= 36.0 {
         let t_font = title_font(assets);
-        let title_h = (20.0 * msc).clamp(10.0, 72.0);
-        let title_scale = if canvas.height >= 540 {
+        let base_title_h = (20.0 * msc).clamp(10.0, 72.0);
+        let mut title_scale = if canvas.height >= 540 {
             hud_bitmap_text_scale(canvas.width as u32, msc * 0.5)
         } else {
             1
         };
         let title = "MAPA LOST HEAVEN";
+        let avail_w = (panel_w - (24.0 * msc).max(8.0)).max(12.0);
+        let title_h = if let Some(f) = t_font {
+            let measured = f.measure_width_px(title, base_title_h);
+            if measured > avail_w {
+                (base_title_h * (avail_w / measured)).clamp(8.0, base_title_h)
+            } else {
+                base_title_h
+            }
+        } else {
+            while title_scale > 1 && measure_hud_text(title, None, base_title_h, title_scale) > avail_w
+            {
+                title_scale -= 1;
+            }
+            base_title_h
+        };
         let tw = measure_hud_text(title, t_font, title_h, title_scale);
-        let tx = panel_x + (panel_w - tw) * 0.5;
+        let tx = (panel_x + (panel_w - tw) * 0.5).max(panel_x + (6.0 * msc).max(2.0));
         let glyph_h = if t_font.is_some() {
             title_h
         } else {
@@ -920,14 +935,25 @@ pub(super) fn draw_full_city_map_overlay(
     // 6. Centered footer hint `"TAB / M: ZAVŘÍT MAPU"`.
     if panel_w >= 48.0 && panel_h >= 36.0 {
         let h_font = hud_font(assets);
-        let footer_h_px = (12.5 * msc).clamp(8.5, 15.0);
+        let base_footer_h = (12.5 * msc).clamp(8.5, 15.0);
         let footer = if h_font.is_some() {
             "TAB / M: ZAVŘÍT MAPU"
         } else {
             "TAB / M: ZAVRIT MAPU"
         };
+        let avail_w = (panel_w - (24.0 * msc).max(8.0)).max(12.0);
+        let footer_h_px = if let Some(f) = h_font {
+            let measured = f.measure_width_px(footer, base_footer_h);
+            if measured > avail_w {
+                (base_footer_h * (avail_w / measured)).clamp(7.5, base_footer_h)
+            } else {
+                base_footer_h
+            }
+        } else {
+            base_footer_h
+        };
         let fw = measure_hud_text(footer, h_font, footer_h_px, 1);
-        let fx = panel_x + (panel_w - fw) * 0.5;
+        let fx = (panel_x + (panel_w - fw) * 0.5).max(panel_x + (6.0 * msc).max(2.0));
         let glyph_h = if h_font.is_some() { footer_h_px } else { 7.0 };
         let fy = footer_y + (footer_h - glyph_h) * 0.5;
         canvas.draw_hud_text(

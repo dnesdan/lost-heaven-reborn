@@ -16,7 +16,149 @@ use super::telemetry::{
     CarcyclopediaHudCard, ChampionshipHudOverlay, CreditsOverlay, PauseMenuOverlay,
     SceneSelectorOverlay,
 };
-use crate::mafia_hud_assets::{blit_texture_region, MafiaHudAssets};
+use crate::mafia_hud_assets::{MafiaBitmapFont, MafiaHudAssets};
+
+/// Warm 1930s aged-sepia parchment tint applied to `papir3.tga` panels, matching
+/// `lhr_ui_hud::menu_gpu_widgets::COL_PARCHMENT_PAPER_TINT`.
+const COL_PARCHMENT_PAPER_TINT: [f32; 4] = [0.95, 0.90, 0.80, 0.96];
+
+/// Bilinear-blits a parchment texture (`papir3.tga`) with multiplicative warm sepia tint.
+fn blit_parchment_paper_tinted(
+    canvas: &mut Canvas<'_>,
+    src: &lhr_assets::Texture,
+    dst_rect: [i32; 4],
+    tint: [f32; 4],
+) {
+    let [dx0, dy0, dw, dh] = dst_rect;
+    if canvas.width <= 0
+        || canvas.height <= 0
+        || src.width == 0
+        || src.height == 0
+        || dw <= 0
+        || dh <= 0
+    {
+        return;
+    }
+    let Some(req) = (src.width as usize)
+        .checked_mul(src.height as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return;
+    };
+    if src.rgba.len() < req {
+        return;
+    }
+    let x_start = dx0.max(0);
+    let y_start = dy0.max(0);
+    let x_end = (dx0 + dw).min(canvas.width);
+    let y_end = (dy0 + dh).min(canvas.height);
+    if x_start >= x_end || y_start >= y_end {
+        return;
+    }
+    let sw = src.width as usize;
+    let sh = src.height as usize;
+    let inv_dw = 1.0 / (dw as f32);
+    let inv_dh = 1.0 / (dh as f32);
+    let max_sx = (sw - 1) as f32;
+    let max_sy = (sh - 1) as f32;
+    let tr = tint[0].clamp(0.0, 1.0);
+    let tg = tint[1].clamp(0.0, 1.0);
+    let tb = tint[2].clamp(0.0, 1.0);
+    let ta = tint[3].clamp(0.0, 1.0);
+
+    for py in y_start..y_end {
+        let v = (((py - dy0) as f32 + 0.5) * inv_dh * (sh as f32) - 0.5).clamp(0.0, max_sy);
+        let y0 = (v.floor() as usize).min(sh - 1);
+        let y1 = (y0 + 1).min(sh - 1);
+        let fy = v - (y0 as f32);
+        let row0 = y0 * sw;
+        let row1 = y1 * sw;
+        for px in x_start..x_end {
+            let u = (((px - dx0) as f32 + 0.5) * inv_dw * (sw as f32) - 0.5).clamp(0.0, max_sx);
+            let x0 = (u.floor() as usize).min(sw - 1);
+            let x1 = (x0 + 1).min(sw - 1);
+            let fx = u - (x0 as f32);
+
+            let i00 = (row0 + x0) * 4;
+            let i10 = (row0 + x1) * 4;
+            let i01 = (row1 + x0) * 4;
+            let i11 = (row1 + x1) * 4;
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+
+            let sample = |ch: usize| -> f32 {
+                f32::from(src.rgba[i00 + ch]) * w00
+                    + f32::from(src.rgba[i10 + ch]) * w10
+                    + f32::from(src.rgba[i01 + ch]) * w01
+                    + f32::from(src.rgba[i11 + ch]) * w11
+            };
+            let r = (sample(0) * tr).round().clamp(0.0, 255.0) as u8;
+            let g = (sample(1) * tg).round().clamp(0.0, 255.0) as u8;
+            let b = (sample(2) * tb).round().clamp(0.0, 255.0) as u8;
+            let a = sample(3).round().clamp(0.0, 255.0) as u8;
+            canvas.blend_pixel(px, py, [r, g, b, a], ta);
+        }
+    }
+}
+
+/// Proportionally scales down `base_h` (clamped to `min_h..=base_h`) whenever `text`
+/// would overflow `avail_w`, and only truncates with ellipsis if even the shrunk
+/// string still exceeds `avail_w`.
+fn fit_hud_text_to_width(
+    text: &str,
+    font: Option<&MafiaBitmapFont>,
+    base_h: f32,
+    min_h: f32,
+    base_scale: i32,
+    avail_w: f32,
+) -> (f32, i32, String) {
+    if text.is_empty() || !avail_w.is_finite() || avail_w <= 1.0 {
+        return (base_h, base_scale.max(1), String::new());
+    }
+    if let Some(f) = font {
+        let measured = f.measure_width_px(text, base_h);
+        let eff_h = if measured > avail_w {
+            (base_h * (avail_w / measured)).clamp(min_h.min(base_h), base_h)
+        } else {
+            base_h
+        };
+        if f.measure_width_px(text, eff_h) <= avail_w + 0.5 {
+            return (eff_h, base_scale.max(1), text.to_string());
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let mut lo = 0usize;
+        let mut hi = chars.len();
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            let mut candidate: String = chars[..mid].iter().collect();
+            candidate.push_str("...");
+            if f.measure_width_px(&candidate, eff_h) <= avail_w {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let mut out: String = chars[..lo.max(1)].iter().collect();
+        if lo < chars.len() && f.measure_width_px("...", eff_h) <= avail_w {
+            out.push_str("...");
+        }
+        (eff_h, base_scale.max(1), out)
+    } else {
+        let mut scale = base_scale.max(1);
+        while scale > 1 && (text_width_px(text, scale) as f32) > avail_w {
+            scale -= 1;
+        }
+        let max_chars = ((avail_w / ((6 * scale) as f32)).floor() as usize).max(1);
+        let fit = if text.chars().count() <= max_chars {
+            text.to_string()
+        } else {
+            truncate_hud_text(text, max_chars)
+        };
+        (base_h, scale, fit)
+    }
+}
 /// 1930s parchment/crimson **Velká cena Lost Heaven** championship modal
 /// rendered during `PreRaceSetup`, `RoundStandings`, and `PodiumFinish`.
 pub(super) fn draw_championship_modal_overlay(
@@ -45,20 +187,16 @@ pub(super) fn draw_championship_modal_overlay(
     canvas.fill_rect(x + 6.0 * sc, y + 7.0 * sc, modal_w, modal_h, [0, 0, 0, 180]);
     canvas.fill_rect(x, y, modal_w, modal_h, COL_PARCHMENT_BG);
     if let Some(paper) = paper_tex {
-        blit_texture_region(
-            canvas.rgba,
-            canvas.width as u32,
-            canvas.height as u32,
+        blit_parchment_paper_tinted(
+            canvas,
             paper,
-            [0, 0, paper.width, paper.height],
             [
                 x.round() as i32,
                 y.round() as i32,
                 modal_w.round().max(1.0) as i32,
                 modal_h.round().max(1.0) as i32,
             ],
-            false,
-            0.94,
+            COL_PARCHMENT_PAPER_TINT,
         );
     }
 
@@ -510,20 +648,16 @@ fn draw_modal_menu_overlay(
     );
     if let Some(paper) = paper_tex {
         canvas.fill_rect(geom.x, geom.y, geom.w, geom.h, [218, 198, 162, 244]);
-        blit_texture_region(
-            canvas.rgba,
-            w,
-            h,
+        blit_parchment_paper_tinted(
+            canvas,
             paper,
-            [0, 0, paper.width, paper.height],
             [
                 geom.x.round() as i32,
                 geom.y.round() as i32,
                 geom.w.round().max(1.0) as i32,
                 geom.h.round().max(1.0) as i32,
             ],
-            false,
-            0.96,
+            COL_PARCHMENT_PAPER_TINT,
         );
         // Subtle warm parchment header wash so the crimson title stands out.
         canvas.fill_rect(geom.x, geom.y, geom.w, geom.header_h, [72, 22, 16, 48]);
@@ -626,15 +760,25 @@ fn draw_modal_menu_overlay(
     // 5. Header title text (+ scroll counter when scrollable).
     if msc >= 0.45 {
         let title_clean = clean_hud_localized_text(title);
-        let max_title_chars =
-            (((geom.w - 2.0 * geom.pad_x) / (6 * geom.title_scale) as f32).floor() as usize).max(4);
-        let title_fit = truncate_hud_text(&title_clean, max_title_chars);
-        let tw = measure_hud_text(&title_fit, t_font, title_h_px, geom.title_scale);
+        let counter_str = scrollable.then(|| format!("{}/{}", geom.selected + 1, geom.total_items));
+        let counter_reserve = counter_str.as_deref().map_or(0.0, |c| {
+            measure_hud_text(c, m_font, footer_h_px, 1) + (12.0 * msc).max(6.0)
+        });
+        let title_avail_w = (geom.w - 2.0 * geom.pad_x - 2.0 * counter_reserve).max(16.0);
+        let (eff_title_h, eff_title_scale, title_fit) = fit_hud_text_to_width(
+            &title_clean,
+            t_font,
+            title_h_px,
+            9.0,
+            geom.title_scale,
+            title_avail_w,
+        );
+        let tw = measure_hud_text(&title_fit, t_font, eff_title_h, eff_title_scale);
         let tx = geom.x + (geom.w - tw) * 0.5;
         let glyph_h = if t_font.is_some() {
-            title_h_px
+            eff_title_h
         } else {
-            (7 * geom.title_scale) as f32
+            (7 * eff_title_scale) as f32
         };
         let ty = geom.y + (geom.header_h - glyph_h) * 0.5;
         let title_col = if has_paper {
@@ -647,19 +791,18 @@ fn draw_modal_menu_overlay(
             ty,
             &title_fit,
             t_font,
-            title_h_px,
-            geom.title_scale,
+            eff_title_h,
+            eff_title_scale,
             title_col,
             !has_paper,
         );
 
-        if scrollable {
-            let counter = format!("{}/{}", geom.selected + 1, geom.total_items);
+        if let Some(counter) = counter_str {
             let cw = measure_hud_text(&counter, m_font, footer_h_px, 1);
             let cx = geom.x + geom.w - geom.pad_x - cw;
             let ch_h = if m_font.is_some() { footer_h_px } else { 7.0 };
             let cy = geom.y + (geom.header_h - ch_h) * 0.5;
-            if cx > tx + tw + 6.0 {
+            if cx > tx + tw + 4.0 {
                 let cnt_col = if has_paper {
                     [72, 48, 28, 255]
                 } else {
@@ -683,8 +826,7 @@ fn draw_modal_menu_overlay(
     let row_x = geom.x + geom.pad_x;
     let row_w = (geom.w - 2.0 * geom.pad_x - scrollbar_reserve).max(8.0);
     let text_inset_x = (10.0 * msc.clamp(0.7, 1.2)).max(4.0);
-    let max_row_chars =
-        (((row_w - 2.0 * text_inset_x) / (6 * geom.item_scale) as f32).floor() as usize).max(4);
+    let row_text_avail_w = (row_w - 2.0 * text_inset_x).max(8.0);
 
     for vis_idx in 0..geom.visible_rows {
         let item_idx = geom.scroll_start + vis_idx;
@@ -734,12 +876,19 @@ fn draw_modal_menu_overlay(
             } else {
                 format!("  {item_clean}")
             };
-            let fitted = truncate_hud_text(&label, max_row_chars);
+            let (eff_item_h, eff_item_scale, fitted) = fit_hud_text_to_width(
+                &label,
+                m_font,
+                item_h_px,
+                8.5,
+                geom.item_scale,
+                row_text_avail_w,
+            );
             let tx = row_x + text_inset_x;
             let glyph_h = if m_font.is_some() {
-                item_h_px
+                eff_item_h
             } else {
-                (7 * geom.item_scale) as f32
+                (7 * eff_item_scale) as f32
             };
             let ty = ry + (geom.row_h - glyph_h) * 0.5;
             let color = if is_selected {
@@ -754,8 +903,8 @@ fn draw_modal_menu_overlay(
                 ty,
                 &fitted,
                 m_font,
-                item_h_px,
-                geom.item_scale,
+                eff_item_h,
+                eff_item_scale,
                 color,
                 is_selected || !has_paper,
             );
@@ -779,14 +928,25 @@ fn draw_modal_menu_overlay(
         canvas.fill_rect(track_x, thumb_y, track_w, thumb_h, COL_BRASS_HIGHLIGHT);
     }
 
-    // 8. Centered footer hint.
+    // 8. Centered footer hint (shrink-to-fit so Czech strings never clip).
     if msc >= 0.45 && !footer_hint.trim().is_empty() {
         let footer_clean = clean_hud_localized_text(footer_hint);
-        let max_footer_chars = (((geom.w - 2.0 * geom.pad_x) / 6.0).floor() as usize).max(6);
-        let footer_fit = truncate_hud_text(&footer_clean, max_footer_chars);
-        let fw = measure_hud_text(&footer_fit, m_font, footer_h_px, 1);
+        let footer_avail_w = (geom.w - 2.0 * geom.pad_x).max(16.0);
+        let (eff_footer_h, eff_footer_scale, footer_fit) = fit_hud_text_to_width(
+            &footer_clean,
+            m_font,
+            footer_h_px,
+            7.5,
+            1,
+            footer_avail_w,
+        );
+        let fw = measure_hud_text(&footer_fit, m_font, eff_footer_h, eff_footer_scale);
         let fx = geom.x + (geom.w - fw) * 0.5;
-        let glyph_h = if m_font.is_some() { footer_h_px } else { 7.0 };
+        let glyph_h = if m_font.is_some() {
+            eff_footer_h
+        } else {
+            (7 * eff_footer_scale) as f32
+        };
         let fy = footer_y + (geom.footer_h - glyph_h) * 0.5;
         let footer_col = if has_paper {
             [68, 44, 24, 255]
@@ -798,8 +958,8 @@ fn draw_modal_menu_overlay(
             fy,
             &footer_fit,
             m_font,
-            footer_h_px,
-            1,
+            eff_footer_h,
+            eff_footer_scale,
             footer_col,
             !has_paper,
         );
@@ -872,6 +1032,95 @@ pub(super) fn carcyclopedia_plate_geometry(width: u32, height: u32) -> Carcyclop
         footer_h,
         pad_x,
         scale,
+    }
+}
+
+/// Content-fitted Carcyclopedia plate geometry: preserves the exact right-side
+/// placement and HiDPI `scale` of [`carcyclopedia_plate_geometry`], while
+/// auto-sizing height tightly around actual specs, narrative lines, 2x2 buttons,
+/// and footer (`46%..=78%` of viewport height, vertically centered on the right)
+/// so there is no giant empty parchment void.
+pub(super) fn carcyclopedia_plate_geometry_for_card(
+    width: u32,
+    height: u32,
+    card: &CarcyclopediaHudCard,
+    assets: Option<&MafiaHudAssets>,
+) -> CarcyclopediaPlateGeometry {
+    let base = carcyclopedia_plate_geometry(width, height);
+    let hf = height.max(1) as f32;
+    let sc = base.scale;
+    let max_h = base.h;
+    let min_h = (hf * 0.46).min(max_h).max(40.0_f32.min(max_h));
+
+    let t_font = title_font(assets);
+    let m_font = menu_font(assets);
+    let name_scale: i32 = if sc >= 0.75 { 2 } else { 1 };
+    let name_px = (21.0 * sc.clamp(0.7, 1.2)).clamp(13.0, 26.0);
+    let body_px = (14.0 * sc.clamp(0.7, 1.15)).clamp(10.0, 18.0);
+    let name_h = if t_font.is_some() {
+        name_px
+    } else {
+        (7 * name_scale) as f32
+    };
+    let body_h = if m_font.is_some() { body_px } else { 7.0 };
+
+    let inner_w = (base.w - 2.0 * base.pad_x).max(16.0);
+    let max_body_chars = ((inner_w
+        / (if m_font.is_some() {
+            body_px * 0.52
+        } else {
+            6.0
+        }))
+    .floor() as usize)
+        .max(12);
+
+    let (specs, narrative_lines) = split_carcyclopedia_specs_and_narrative(&card.description_lines);
+    let header_h = (46.0 * sc).min(max_h * 0.25).max(1.0);
+    let footer_h = (34.0 * sc).min(max_h * 0.20).max(1.0);
+    let btn_gap = (6.0 * sc).max(3.0);
+    let btn_h = (28.0 * sc).clamp(16.0, 34.0);
+    let btn_area_h = btn_h * 2.0 + btn_gap + (10.0 * sc).max(4.0);
+
+    let mut content_h = header_h + (12.0 * sc).max(5.0);
+    content_h += name_h + (6.0 * sc).max(3.0);
+    if !clean_hud_localized_text(&card.manufacturer_class).is_empty() {
+        content_h += body_h + (5.0 * sc).max(2.0);
+    }
+    content_h += body_h + (8.0 * sc).max(4.0);
+    content_h += (9.0 * sc).max(4.0);
+
+    let spec_row_h =
+        ((if m_font.is_some() { body_px } else { 8.0 }) + (6.0 * sc).max(3.0)).max(12.0);
+    let box_pad_y = (4.0 * sc).max(2.0);
+    if !specs.is_empty() {
+        content_h += (specs.len() as f32) * spec_row_h + 2.0 * box_pad_y + (8.0 * sc).max(4.0);
+    }
+
+    let line_step =
+        ((if m_font.is_some() { body_px } else { 7.0 }) + (6.0 * sc).max(3.0)).max(10.0);
+    if !narrative_lines.is_empty() {
+        let combined = narrative_lines.join("\n");
+        let wrapped = wrap_hud_lines(&combined, max_body_chars, 6);
+        if !wrapped.is_empty() {
+            content_h += (wrapped.len() as f32) * line_step + (8.0 * sc).max(4.0);
+        }
+    }
+
+    let desired_h = content_h + btn_area_h + footer_h;
+    let h = desired_h.clamp(min_h, max_h);
+    let y = ((hf - h) * 0.5).max(0.0);
+    let header_h = (46.0 * sc).min(h * 0.25).max(1.0);
+    let footer_h = (34.0 * sc).min(h * 0.20).max(1.0);
+
+    CarcyclopediaPlateGeometry {
+        x: base.x,
+        y,
+        w: base.w,
+        h,
+        header_h,
+        footer_h,
+        pad_x: base.pad_x,
+        scale: base.scale,
     }
 }
 
@@ -975,11 +1224,11 @@ pub(super) fn draw_carcyclopedia_info_plate(
     }
     let w = canvas.width as u32;
     let h = canvas.height as u32;
-    let geom = carcyclopedia_plate_geometry(w, h);
+    let geom = carcyclopedia_plate_geometry_for_card(w, h, card, assets);
     let sc = geom.scale;
     let paper_tex = assets.and_then(|a| a.menu_paper.as_ref());
 
-    // 1. Subtle bottom-right drop shadow + 1930s parchment sheet (`papir3.tga` when loaded).
+    // 1. Subtle bottom-right drop shadow + 1930s warm aged-sepia parchment sheet (`papir3.tga`).
     canvas.fill_rect(
         geom.x + (5.0 * sc).max(1.0),
         geom.y + (6.0 * sc).max(1.0),
@@ -989,20 +1238,16 @@ pub(super) fn draw_carcyclopedia_info_plate(
     );
     canvas.fill_rect(geom.x, geom.y, geom.w, geom.h, COL_PARCHMENT_BG);
     if let Some(paper) = paper_tex {
-        blit_texture_region(
-            canvas.rgba,
-            w,
-            h,
+        blit_parchment_paper_tinted(
+            canvas,
             paper,
-            [0, 0, paper.width, paper.height],
             [
                 geom.x.round() as i32,
                 geom.y.round() as i32,
                 geom.w.round().max(1.0) as i32,
                 geom.h.round().max(1.0) as i32,
             ],
-            false,
-            0.94,
+            COL_PARCHMENT_PAPER_TINT,
         );
     }
 
@@ -1094,27 +1339,43 @@ pub(super) fn draw_carcyclopedia_info_plate(
     let content_x = geom.x + geom.pad_x;
 
     // 4. Header text: "ENCYKLOPEDIE AUT" + right-aligned index ("1 / 83").
-    let header_title = "ENCYKLOPEDIE AUT";
-    let hdr_h = if t_font.is_some() {
-        header_px
+    let index_clean = clean_hud_localized_text(&card.index_label);
+    let idx_w = if index_clean.is_empty() {
+        0.0
     } else {
-        (7 * header_scale) as f32
+        measure_hud_text(&index_clean, m_font, body_px, 1)
+    };
+    let title_avail_w = if idx_w > 0.0 {
+        (inner_w - idx_w - (10.0 * sc).max(4.0)).max(16.0)
+    } else {
+        inner_w
+    };
+    let (eff_hdr_px, eff_hdr_scale, header_fit) = fit_hud_text_to_width(
+        "ENCYKLOPEDIE AUT",
+        t_font,
+        header_px,
+        10.0,
+        header_scale,
+        title_avail_w,
+    );
+    let hdr_h = if t_font.is_some() {
+        eff_hdr_px
+    } else {
+        (7 * eff_hdr_scale) as f32
     };
     let hdr_y = geom.y + (geom.header_h - hdr_h) * 0.5;
     canvas.draw_hud_text(
         content_x,
         hdr_y,
-        header_title,
+        &header_fit,
         t_font,
-        header_px,
-        header_scale,
+        eff_hdr_px,
+        eff_hdr_scale,
         COL_BRASS_HIGHLIGHT,
         true,
     );
 
-    let index_clean = clean_hud_localized_text(&card.index_label);
     if !index_clean.is_empty() {
-        let idx_w = measure_hud_text(&index_clean, m_font, body_px, 1);
         let idx_x = (geom.x + geom.w - geom.pad_x - idx_w).max(content_x);
         let idx_h = if m_font.is_some() { body_px } else { 7.0 };
         let idx_y = geom.y + (geom.header_h - idx_h) * 0.5;
@@ -1131,25 +1392,31 @@ pub(super) fn draw_carcyclopedia_info_plate(
     }
 
     // 5. Car Name (prominent crimson ink) + Manufacturer/Class + Color count & Turntable pill.
-    let mut cursor_y = header_rule_y + (14.0 * sc).max(6.0);
-    let max_name_chars = ((inner_w / (6 * name_scale) as f32).floor() as usize).max(8);
-    let car_name_fit = truncate_hud_text(&clean_hud_localized_text(&card.car_name), max_name_chars);
+    let mut cursor_y = header_rule_y + (12.0 * sc).max(5.0);
+    let (eff_name_px, eff_name_scale, car_name_fit) = fit_hud_text_to_width(
+        &clean_hud_localized_text(&card.car_name),
+        t_font,
+        name_px,
+        10.5,
+        name_scale,
+        inner_w,
+    );
     let name_h = if t_font.is_some() {
-        name_px
+        eff_name_px
     } else {
-        (7 * name_scale) as f32
+        (7 * eff_name_scale) as f32
     };
     canvas.draw_hud_text(
         content_x,
         cursor_y,
         &car_name_fit,
         t_font,
-        name_px,
-        name_scale,
+        eff_name_px,
+        eff_name_scale,
         [136, 20, 16, 255],
         false,
     );
-    cursor_y += name_h + (8.0 * sc).max(4.0);
+    cursor_y += name_h + (6.0 * sc).max(3.0);
 
     let max_body_chars = ((inner_w
         / (if m_font.is_some() {
@@ -1161,19 +1428,24 @@ pub(super) fn draw_carcyclopedia_info_plate(
         .max(12);
     let mfg_clean = clean_hud_localized_text(&card.manufacturer_class);
     if !mfg_clean.is_empty() {
-        let mfg_fit = truncate_hud_text(&mfg_clean, max_body_chars);
-        let mfg_h = if m_font.is_some() { body_px } else { 7.0 };
+        let (eff_mfg_px, eff_mfg_scale, mfg_fit) =
+            fit_hud_text_to_width(&mfg_clean, m_font, body_px, 8.5, 1, inner_w);
+        let mfg_h = if m_font.is_some() {
+            eff_mfg_px
+        } else {
+            (7 * eff_mfg_scale) as f32
+        };
         canvas.draw_hud_text(
             content_x,
             cursor_y,
             &mfg_fit,
             m_font,
-            body_px,
-            1,
+            eff_mfg_px,
+            eff_mfg_scale,
             COL_PARCHMENT_MUTED_INK,
             false,
         );
-        cursor_y += mfg_h + (6.0 * sc).max(3.0);
+        cursor_y += mfg_h + (5.0 * sc).max(2.0);
     }
 
     let meta_line = format!(
@@ -1181,19 +1453,24 @@ pub(super) fn draw_carcyclopedia_info_plate(
         card.color_count.max(1),
         if card.auto_rotate { "ZAP" } else { "VYP" }
     );
-    let meta_fit = truncate_hud_text(&meta_line, max_body_chars);
-    let meta_h = if m_font.is_some() { body_px } else { 7.0 };
+    let (eff_meta_px, eff_meta_scale, meta_fit) =
+        fit_hud_text_to_width(&meta_line, m_font, body_px, 8.5, 1, inner_w);
+    let meta_h = if m_font.is_some() {
+        eff_meta_px
+    } else {
+        (7 * eff_meta_scale) as f32
+    };
     canvas.draw_hud_text(
         content_x,
         cursor_y,
         &meta_fit,
         m_font,
-        body_px,
-        1,
+        eff_meta_px,
+        eff_meta_scale,
         COL_PARCHMENT_INK,
         false,
     );
-    cursor_y += meta_h + (10.0 * sc).max(5.0);
+    cursor_y += meta_h + (8.0 * sc).max(4.0);
 
     // Thin decorative rule above Czech description block.
     canvas.fill_rect(
@@ -1203,7 +1480,7 @@ pub(super) fn draw_carcyclopedia_info_plate(
         (1.0 * sc).max(1.0),
         COL_PARCHMENT_BORDER_INNER,
     );
-    cursor_y += (10.0 * sc).max(5.0);
+    cursor_y += (8.0 * sc).max(4.0);
 
     // Reserve space above footer for 2x2 interactive button grid matching `GM_Carcyclopedia`.
     let btn_gap = (6.0 * sc).max(3.0);
@@ -1216,7 +1493,7 @@ pub(super) fn draw_carcyclopedia_info_plate(
     let spec_row_h =
         ((if m_font.is_some() { body_px } else { 8.0 }) + (6.0 * sc).max(3.0)).max(12.0);
     if !specs.is_empty() && cursor_y + spec_row_h < btn_area_y {
-        let max_spec_rows = (((btn_area_y - cursor_y - (10.0 * sc).max(4.0)).max(0.0)) / spec_row_h)
+        let max_spec_rows = (((btn_area_y - cursor_y - (8.0 * sc).max(4.0)).max(0.0)) / spec_row_h)
             .floor() as usize;
         let vis_specs = specs.len().min(max_spec_rows);
         if vis_specs > 0 {
@@ -1232,7 +1509,9 @@ pub(super) fn draw_carcyclopedia_info_plate(
                 COL_PARCHMENT_BORDER_INNER,
             );
             let spec_px = (body_px * 0.94).clamp(9.0, 16.0);
-            let glyph_h = if m_font.is_some() { spec_px } else { 7.0 };
+            let cell_pad = (6.0 * sc).max(3.0);
+            let lbl_avail_w = (inner_w * 0.44 - cell_pad).max(12.0);
+            let val_avail_w = (inner_w * 0.54 - cell_pad).max(12.0);
             for (idx, (lbl, val)) in specs.iter().take(vis_specs).enumerate() {
                 let ry = cursor_y + box_pad_y + idx as f32 * spec_row_h;
                 if idx % 2 == 1 {
@@ -1244,27 +1523,38 @@ pub(super) fn draw_carcyclopedia_info_plate(
                         [188, 168, 132, 120],
                     );
                 }
-                let ty = ry + (spec_row_h - glyph_h) * 0.5;
-                let lbl_fit = truncate_hud_text(lbl, (max_body_chars / 2).max(8));
+                let (eff_lbl_px, eff_lbl_scale, lbl_fit) =
+                    fit_hud_text_to_width(lbl, m_font, spec_px, 8.0, 1, lbl_avail_w);
+                let lbl_gh = if m_font.is_some() {
+                    eff_lbl_px
+                } else {
+                    (7 * eff_lbl_scale) as f32
+                };
                 canvas.draw_hud_text(
-                    content_x + (6.0 * sc).max(3.0),
-                    ty,
+                    content_x + cell_pad,
+                    ry + (spec_row_h - lbl_gh) * 0.5,
                     &lbl_fit,
                     m_font,
-                    spec_px,
-                    1,
+                    eff_lbl_px,
+                    eff_lbl_scale,
                     COL_PARCHMENT_MUTED_INK,
                     false,
                 );
-                let val_fit = truncate_hud_text(val, (max_body_chars / 2).max(8));
-                let vw = measure_hud_text(&val_fit, m_font, spec_px, 1);
+                let (eff_val_px, eff_val_scale, val_fit) =
+                    fit_hud_text_to_width(val, m_font, spec_px, 8.0, 1, val_avail_w);
+                let vw = measure_hud_text(&val_fit, m_font, eff_val_px, eff_val_scale);
+                let val_gh = if m_font.is_some() {
+                    eff_val_px
+                } else {
+                    (7 * eff_val_scale) as f32
+                };
                 canvas.draw_hud_text(
-                    (content_x + inner_w - vw - (6.0 * sc).max(3.0)).max(content_x),
-                    ty,
+                    (content_x + inner_w - vw - cell_pad).max(content_x),
+                    ry + (spec_row_h - val_gh) * 0.5,
                     &val_fit,
                     m_font,
-                    spec_px,
-                    1,
+                    eff_val_px,
+                    eff_val_scale,
                     COL_PARCHMENT_INK,
                     false,
                 );
@@ -1302,7 +1592,7 @@ pub(super) fn draw_carcyclopedia_info_plate(
     if btn_area_y + btn_h * 2.0 + btn_gap <= footer_y + 1.0 {
         let half_w = ((inner_w - btn_gap) * 0.5).max(12.0);
         let btn_px = (body_px * 0.90).clamp(9.0, 15.0);
-        let btn_glyph_h = if m_font.is_some() { btn_px } else { 7.0 };
+        let btn_text_avail_w = (half_w - (10.0 * sc).max(4.0)).max(8.0);
         let rot_label = if card.auto_rotate {
             "Otáčení: ZAP"
         } else {
@@ -1349,47 +1639,52 @@ pub(super) fn draw_carcyclopedia_info_plate(
                 },
             );
             let clean_lbl = clean_hud_localized_text(label);
-            let lw = measure_hud_text(&clean_lbl, m_font, btn_px, 1);
+            let (eff_btn_px, eff_btn_scale, fit_lbl) =
+                fit_hud_text_to_width(&clean_lbl, m_font, btn_px, 8.0, 1, btn_text_avail_w);
+            let lw = measure_hud_text(&fit_lbl, m_font, eff_btn_px, eff_btn_scale);
+            let btn_glyph_h = if m_font.is_some() {
+                eff_btn_px
+            } else {
+                (7 * eff_btn_scale) as f32
+            };
             canvas.draw_hud_text(
                 bx + (half_w - lw) * 0.5,
                 by + (btn_h - btn_glyph_h) * 0.5,
-                &clean_lbl,
+                &fit_lbl,
                 m_font,
-                btn_px,
-                1,
+                eff_btn_px,
+                eff_btn_scale,
                 fg,
                 active,
             );
         }
     }
 
-    // 7. Bottom control hint bar.
+    // 7. Bottom control hint bar (shrink-to-fit with generous horizontal margin, zero clipping).
     let hint_src = if card.footer_hint.trim().is_empty() {
         CarcyclopediaHudCard::DEFAULT_FOOTER_HINT
     } else {
         card.footer_hint.as_str()
     };
     let hint_clean = clean_hud_localized_text(hint_src);
-    let max_hint_chars = ((inner_w
-        / (if m_font.is_some() {
-            footer_px * 0.52
-        } else {
-            6.0
-        }))
-    .floor() as usize)
-        .max(10);
-    let hint_fit = truncate_hud_text(&hint_clean, max_hint_chars);
-    let hint_w = measure_hud_text(&hint_fit, m_font, footer_px, 1);
+    let footer_avail_w = (inner_w - (8.0 * sc).max(4.0)).max(16.0);
+    let (eff_hint_px, eff_hint_scale, hint_fit) =
+        fit_hud_text_to_width(&hint_clean, m_font, footer_px, 7.5, 1, footer_avail_w);
+    let hint_w = measure_hud_text(&hint_fit, m_font, eff_hint_px, eff_hint_scale);
     let hint_x = geom.x + (geom.w - hint_w) * 0.5;
-    let hint_h = if m_font.is_some() { footer_px } else { 7.0 };
+    let hint_h = if m_font.is_some() {
+        eff_hint_px
+    } else {
+        (7 * eff_hint_scale) as f32
+    };
     let hint_y = footer_y + (geom.footer_h - hint_h) * 0.5;
     canvas.draw_hud_text(
         hint_x,
         hint_y,
         &hint_fit,
         m_font,
-        footer_px,
-        1,
+        eff_hint_px,
+        eff_hint_scale,
         COL_PARCHMENT_MUTED_INK,
         false,
     );
@@ -1424,20 +1719,16 @@ pub(super) fn draw_credits_screen_overlay(
 
     canvas.fill_rect(px, py, pw, ph, [22, 17, 14, 244]);
     if let Some(paper) = paper_tex {
-        blit_texture_region(
-            canvas.rgba,
-            w,
-            h,
+        blit_parchment_paper_tinted(
+            canvas,
             paper,
-            [0, 0, paper.width, paper.height],
             [
                 px.round() as i32,
                 py.round() as i32,
                 pw.round().max(1.0) as i32,
                 ph.round().max(1.0) as i32,
             ],
-            false,
-            0.22,
+            [0.95, 0.90, 0.80, 0.22],
         );
     }
     canvas.fill_rect(px, py, pw, header_h, COL_MODAL_HEADER_BG);

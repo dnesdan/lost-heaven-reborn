@@ -933,7 +933,7 @@ pub fn compute_fitted_text_font_height(
     {
         return base_font_h;
     }
-    (base_font_h * (avail_w / measured_at_base)).clamp(7.5, base_font_h)
+    (base_font_h * (avail_w / measured_at_base)).clamp(7.5_f32.min(base_font_h), base_font_h)
 }
 
 /// Polished 1930s aged-sepia parchment renderer for `00menu` (`mainmenu.mnu`).
@@ -1547,21 +1547,30 @@ pub fn build_load_game_gpu_batch(
         [307.0, 40.0, 450.0, 519.0],
     );
     let main_win = xf.rect(main_design);
-    let main_hdr_h = emit_menu_window(&mut batch, catalog, &xf, main_win, &view.title, false);
+    let main_hdr_h = emit_menu_window_with_title_right_reserve(
+        &mut batch,
+        catalog,
+        &xf,
+        main_win,
+        &view.title,
+        false,
+        main_win[2] * 0.44,
+    );
 
     // Occupied counter badge in the header bar (`id=10` in retail loadgame.mnu).
     let occupied_count = view.slots.iter().filter(|s| s.occupied).count();
     let count_label = format!("Uloženo: {occupied_count}/{}", view.slots.len());
     let count_h = (12.0 * xf.scale).clamp(8.0, 16.0);
+    let hdr_pad_x = (14.0 * xf.scale).max(4.0);
     emit_gpu_text(
         &mut batch,
         catalog,
         catalog.resolved_hud_font(),
         &xf,
         [
-            main_win[0] + main_win[2] * 0.52,
+            main_win[0] + main_win[2] * 0.56,
             main_win[1],
-            main_win[2] * 0.44,
+            (main_win[2] * 0.44 - hdr_pad_x).max(8.0),
             main_hdr_h,
         ],
         &count_label,
@@ -1583,7 +1592,8 @@ pub fn build_load_game_gpu_batch(
     let client_y = main_win[1] + main_hdr_h;
     let list_x = client_x + list_rel[0] * xf.scale;
     let list_y = client_y + list_rel[1] * xf.scale;
-    let list_w = (list_rel[2] * xf.scale).min((main_win[2] - 20.0 * xf.scale).max(16.0));
+    let max_list_w = (main_win[0] + main_win[2] - 10.0 * xf.scale - list_x).max(16.0);
+    let list_w = (list_rel[2] * xf.scale).min(max_list_w);
     let footer_h = 34.0 * xf.scale;
     let max_list_h = (main_win[1] + main_win[3] - footer_h - list_y - 8.0 * xf.scale).max(20.0);
     let list_h = (list_rel[3] * xf.scale).min(max_list_h);
@@ -1901,12 +1911,18 @@ pub fn build_profile_select_gpu_batch(
         .and_then(|i| view.profiles.get(i))
         .map(String::as_str)
         .unwrap_or("—");
+    let active_text_pad = (8.0 * xf.scale).max(3.0);
     emit_gpu_text(
         &mut batch,
         catalog,
         catalog.resolved_menu_font(),
         &xf,
-        active_box,
+        [
+            active_box[0] + active_text_pad,
+            active_box[1],
+            (active_box[2] - 2.0 * active_text_pad).max(8.0),
+            active_box[3],
+        ],
         &format!("Aktivní profil: {active_name}"),
         (13.5 * xf.scale).clamp(9.0, 18.0),
         TextAlign::Center,
@@ -2136,12 +2152,18 @@ pub fn build_profile_select_gpu_batch(
                     COL_CRIMSON,
                     xf.viewport_clip(),
                 );
+                let name_box_pad = (8.0 * xf.scale).max(3.0);
                 emit_gpu_text(
                     &mut batch,
                     catalog,
                     catalog.resolved_menu_font(),
                     &xf,
-                    name_box,
+                    [
+                        name_box[0] + name_box_pad,
+                        name_box[1],
+                        (name_box[2] - 2.0 * name_box_pad).max(8.0),
+                        name_box[3],
+                    ],
                     target_profile_name,
                     (15.0 * xf.scale).clamp(10.0, 19.0),
                     TextAlign::Center,
@@ -2471,8 +2493,11 @@ fn compute_carcyclopedia_layout(
         + narrative_h
         + buttons_block_h
         + bottom_block_h;
-    let min_plate_h = (320.0 * xf.scale).min(max_plate_h);
-    let plate_h = desired_h.clamp(min_plate_h, max_plate_h);
+    let min_plate_h = (xf.vp_h * 0.46)
+        .min(max_plate_h)
+        .max(40.0_f32.min(max_plate_h));
+    let cap_plate_h = (xf.vp_h * 0.78).min(max_plate_h).max(min_plate_h);
+    let plate_h = desired_h.clamp(min_plate_h, cap_plate_h);
     let plate_x = (xf.vp_w - margin_x - plate_w).max(0.0);
     let plate_y = ((xf.vp_h - plate_h) * 0.5).max(margin_y.min((xf.vp_h - plate_h).max(0.0)));
     let plate = [plate_x, plate_y, plate_w, plate_h];
@@ -2652,23 +2677,35 @@ pub fn build_carcyclopedia_gpu_batch(
     let [plate_x, plate_y, plate_w, _plate_h] = layout.plate;
     let clip = xf.viewport_clip();
 
-    let header_h = emit_menu_window(
+    let index_reserve = if view.index_label.trim().is_empty() {
+        0.0
+    } else {
+        plate_w * 0.32
+    };
+    let header_h = emit_menu_window_with_title_right_reserve(
         &mut batch,
         catalog,
         &xf,
         layout.plate,
         "ENCYKLOPEDIE AUT",
         false,
+        index_reserve,
     );
 
-    // Index counter ("2 / 62") right-aligned inside header.
+    // Index counter ("2 / 62") right-aligned inside header without touching title.
     if !view.index_label.trim().is_empty() {
+        let hdr_pad = (14.0 * xf.scale).max(4.0);
         emit_gpu_text(
             &mut batch,
             catalog,
             catalog.resolved_menu_font(),
             &xf,
-            [plate_x + plate_w * 0.62, plate_y, plate_w * 0.33, header_h],
+            [
+                plate_x + plate_w * 0.68,
+                plate_y,
+                (plate_w * 0.32 - hdr_pad).max(8.0),
+                header_h,
+            ],
             &view.index_label,
             (13.0 * xf.scale).clamp(8.5, 17.0),
             TextAlign::Right,
@@ -2888,7 +2925,7 @@ pub fn build_carcyclopedia_gpu_batch(
         false,
     );
 
-    // 8. Footer divider & comfortably padded showroom control hint (zero bottom clipping).
+    // 8. Footer divider & comfortably padded showroom control hint (shrink-to-fit, zero clipping).
     emit_divider_line(
         &mut batch,
         &xf,
@@ -2896,17 +2933,23 @@ pub fn build_carcyclopedia_gpu_batch(
         false,
     );
     let hint = if view.footer_hint.trim().is_empty() {
-        "[<- / ->] Vůz  |  [Kolečko] Zoom  |  [R] Otáčení  |  [Esc] Zpět"
+        "Šipky: Vůz  |  Kolečko: Zoom  |  R: Otáčení  |  Esc: Zpět"
     } else {
         view.footer_hint.as_str()
     };
-    let footer_font_h = (10.0 * xf.scale).clamp(7.5, 13.0);
+    let footer_pad_x = (4.0 * xf.scale).min(inner_w * 0.10);
+    let footer_font_h = (10.5 * xf.scale).clamp(7.5, 13.0);
     emit_gpu_text(
         &mut batch,
         catalog,
         catalog.resolved_hud_font(),
         &xf,
-        [inner_x, layout.footer_y, inner_w, layout.footer_h.max(8.0)],
+        [
+            inner_x + footer_pad_x,
+            layout.footer_y,
+            (inner_w - 2.0 * footer_pad_x).max(8.0),
+            layout.footer_h.max(8.0),
+        ],
         hint,
         footer_font_h,
         TextAlign::Center,
@@ -3872,15 +3915,29 @@ fn emit_controls_table(
         [125.0, 20.0, 550.0, 550.0],
     );
     let win = xf.rect(retail_win);
-    let header_h = emit_menu_window(batch, catalog, xf, win, &controls.title, false);
+    let header_h = emit_menu_window_with_title_right_reserve(
+        batch,
+        catalog,
+        xf,
+        win,
+        &controls.title,
+        false,
+        win[2] * 0.46,
+    );
 
-    // Preset readout right-aligned in header.
+    // Preset readout right-aligned in header without touching title.
+    let hdr_pad = (14.0 * xf.scale).max(4.0);
     emit_gpu_text(
         batch,
         catalog,
         catalog.resolved_hud_font(),
         xf,
-        [win[0] + win[2] * 0.50, win[1], win[2] * 0.46, header_h],
+        [
+            win[0] + win[2] * 0.54,
+            win[1],
+            (win[2] * 0.46 - hdr_pad).max(8.0),
+            header_h,
+        ],
         &format!("Profil: {}", controls.preset_label),
         (12.0 * xf.scale).clamp(8.0, 15.5),
         TextAlign::Right,
@@ -4053,9 +4110,10 @@ fn emit_controls_table(
     let btn_y = footer_bar_y + 4.0 * xf.scale;
     let btn_h = 22.0 * xf.scale;
     let tab_labels = ["Vše", "Pěšky", "Vozidlo"];
-    let tab_w = (inner_w * 0.16).max(36.0);
+    let tab_gap = (4.0 * xf.scale).min(inner_w * 0.02);
+    let tab_w = (inner_w * 0.16).min((inner_w * 0.50 - 2.0 * tab_gap) / 3.0).max(8.0);
     for (idx, tab) in tab_labels.iter().enumerate() {
-        let tx = inner_x + idx as f32 * (tab_w + 4.0 * xf.scale);
+        let tx = inner_x + idx as f32 * (tab_w + tab_gap);
         let active_tab = controls.active_tab == idx;
         let measured = emit_gpu_text(
             batch,
@@ -4080,9 +4138,10 @@ fn emit_controls_table(
         }
     }
 
-    let action_w = (inner_w * 0.20).max(48.0);
+    let action_gap = (8.0 * xf.scale).min(inner_w * 0.04);
+    let action_w = (inner_w * 0.19).min((inner_w * 0.44 - action_gap) * 0.5).max(12.0);
     let back_x = inner_x + inner_w - action_w;
-    let reset_x = back_x - action_w - 8.0 * xf.scale;
+    let reset_x = back_x - action_w - action_gap;
     emit_selectable_row(
         batch,
         catalog,
@@ -4183,12 +4242,18 @@ fn emit_rebind_prompt_modal(
         COL_CRIMSON,
         xf.viewport_clip(),
     );
+    let action_text_pad = (8.0 * xf.scale).max(3.0);
     emit_gpu_text(
         batch,
         catalog,
         catalog.resolved_title_font(),
         xf,
-        action_box,
+        [
+            action_box[0] + action_text_pad,
+            action_box[1],
+            (action_box[2] - 2.0 * action_text_pad).max(8.0),
+            action_box[3],
+        ],
         &format!("{}  [{}]", rebind.action_label, rebind.current_key_label),
         (15.0 * xf.scale).clamp(9.5, 19.0),
         TextAlign::Center,
@@ -4412,6 +4477,21 @@ fn emit_menu_window(
     title: &str,
     center_title: bool,
 ) -> f32 {
+    emit_menu_window_with_title_right_reserve(batch, catalog, xf, rect, title, center_title, 0.0)
+}
+
+/// Same as [`emit_menu_window`], reserving `title_right_reserve` pixels on the
+/// right side of the header bar (e.g. for an index counter or profile label) so
+/// left-aligned titles never collide with right-aligned header badges.
+fn emit_menu_window_with_title_right_reserve(
+    batch: &mut HudSpriteBatch,
+    catalog: &RetailMenuCatalog,
+    xf: &DesignTransform,
+    rect: [f32; 4],
+    title: &str,
+    center_title: bool,
+    title_right_reserve: f32,
+) -> f32 {
     let [x, y, w, h] = rect;
     let clip = xf.viewport_clip();
     let header_h = (MENU_WINDOW_TITLE_HEIGHT * xf.scale)
@@ -4491,12 +4571,18 @@ fn emit_menu_window(
     if !title.trim().is_empty() {
         let title_h = (header_h * 0.52).clamp(10.0, 24.0);
         let pad_x = (14.0 * xf.scale).max(4.0);
+        let right_reserve = if center_title {
+            0.0
+        } else {
+            title_right_reserve.max(0.0)
+        };
+        let title_w = (w - 2.0 * pad_x - right_reserve).max(8.0);
         emit_gpu_text(
             batch,
             catalog,
             catalog.resolved_title_font(),
             xf,
-            [x + pad_x, y, (w - 2.0 * pad_x).max(8.0), header_h],
+            [x + pad_x, y, title_w, header_h],
             title,
             title_h,
             if center_title {
@@ -4880,22 +4966,28 @@ fn emit_gpu_text(
     }
 
     if let Some(gpu_font) = font {
+        let measured_base = gpu_font.measure_width_px(&cleaned, line_height_px);
+        let effective_h = if measured_base > rect[2] {
+            compute_fitted_text_font_height(measured_base, line_height_px, rect[2])
+        } else {
+            line_height_px
+        };
         let fitted = fit_text_to_width(&cleaned, rect[2], |s| {
-            gpu_font.measure_width_px(s, line_height_px)
+            gpu_font.measure_width_px(s, effective_h)
         });
-        let width = gpu_font.measure_width_px(&fitted, line_height_px);
+        let width = gpu_font.measure_width_px(&fitted, effective_h);
         let origin_x = aligned_x(rect[0], rect[2], width, align);
-        let glyph_h = line_height_px * gpu_font.metrics.height_scale;
+        let glyph_h = effective_h * gpu_font.metrics.height_scale;
         let origin_y = rect[1] + (rect[3] - glyph_h) * 0.5;
 
         if shadow {
-            let off = (line_height_px * 0.06).clamp(1.0, 2.0);
+            let off = (effective_h * 0.06).clamp(1.0, 2.0);
             emit_mafia_font_pass(
                 batch,
                 gpu_font,
                 origin_x + off,
                 origin_y + off,
-                line_height_px,
+                effective_h,
                 [0.0, 0.0, 0.0, (color[3] * 0.78).clamp(0.0, 1.0)],
                 &fitted,
                 text_clip,
@@ -4906,14 +4998,17 @@ fn emit_gpu_text(
             gpu_font,
             origin_x,
             origin_y,
-            line_height_px,
+            effective_h,
             color,
             &fitted,
             text_clip,
         );
         width
     } else {
-        let fallback_scale = (line_height_px / 9.0).round().clamp(1.0, 3.0) as i32;
+        let mut fallback_scale = (line_height_px / 9.0).round().clamp(1.0, 3.0) as i32;
+        while fallback_scale > 1 && fallback_text_width_px(&cleaned, fallback_scale) > rect[2] {
+            fallback_scale -= 1;
+        }
         let _ = xf;
         let fitted = fit_text_to_width(&cleaned, rect[2], |s| {
             fallback_text_width_px(s, fallback_scale)
@@ -6244,5 +6339,148 @@ mod tests {
         let catalog = synthetic_retail_catalog();
         let batch = build_carcyclopedia_gpu_batch(&catalog, &view, vp);
         assert_valid_gpu_batch(&batch, vp);
+    }
+
+    #[test]
+    fn all_czech_submenu_builders_stay_in_bounds_with_sepia_tint_and_shrink_to_fit_footer() {
+        let catalog = synthetic_retail_catalog();
+        let options = GameOptions::default();
+        let options_view = MenuOptionsView::from_game_options(&options, 3, true);
+        let controls_view = MenuControlsView::from_key_bindings(&options.key_bindings, 4);
+        let rebind_view = MenuRebindPromptView::for_action(BindableAction::Interact, "E");
+        let conflict_view = MenuConflictPromptView::for_conflict(
+            BindableAction::Reload,
+            BindableAction::Interact,
+            "E",
+            true,
+        );
+        let load_view = MenuLoadGameView {
+            title: "NAČÍST ULOŽENOU POZICI".to_string(),
+            profile_name: "Tommy Angelo".to_string(),
+            slots: vec![
+                MenuLoadGameSlotView {
+                    label: "01 — Nabídka, která se neodmítá".to_string(),
+                    occupied: true,
+                    mission_name: "Nabídka, která se neodmítá".to_string(),
+                    timestamp_label: "12.05.1930  21:40".to_string(),
+                    play_time_label: "Herní čas: 02:14".to_string(),
+                    health_pct: Some(85),
+                    cash_usd: Some(450),
+                },
+                MenuLoadGameSlotView {
+                    label: "02 — Prázdná pozice".to_string(),
+                    occupied: false,
+                    mission_name: String::new(),
+                    timestamp_label: String::new(),
+                    play_time_label: String::new(),
+                    health_pct: None,
+                    cash_usd: None,
+                },
+            ],
+            selected_index: 0,
+            include_back_row: true,
+            status_message: Some("Vyberte uloženou pozici".to_string()),
+            footer_hint: "Enter: Načíst  |  Del: Smazat  |  Esc: Zpět".to_string(),
+        };
+        let profile_view = MenuProfileSelectView {
+            title: "SPRÁVA PROFILŮ HRÁČE".to_string(),
+            profiles: vec![
+                "Tommy Angelo — Lost Heaven".to_string(),
+                "Paulie Lombardo".to_string(),
+            ],
+            active_profile_index: Some(0),
+            selected_index: 0,
+            include_create_row: true,
+            status_message: None,
+            footer_hint: "Enter: Aktivovat  |  N: Nový  |  Del: Smazat  |  Esc: Zpět".to_string(),
+            modal: None,
+        };
+        let freeride_view = MenuFreerideSetupView {
+            map_label: "Město — Den (Malá Itálie)",
+            car_label: "Trautenberg Model J Cabrio",
+            location_label: "Salieriho bar — Malá Itálie",
+            traffic_pct: 75,
+            pedestrians_pct: 60,
+            police_pct: 50,
+            selected_index: 1,
+        };
+        let carc_view = MenuCarcyclopediaView {
+            car_name: "Trautenberg Model J".to_string(),
+            manufacturer_class: "Trautenberg  |  Luxusní limuzína".to_string(),
+            index_label: "14 / 62".to_string(),
+            color_count: 6,
+            description_lines: vec![
+                "Hmotnost: 1980 kg".to_string(),
+                "Výkon: 120 k".to_string(),
+                "Max. rychlost: 145 km/h".to_string(),
+                "Motor: řadový 8-válec".to_string(),
+                "Zdvihový objem: 5400 ccm".to_string(),
+                "Převodovka: 3-stupňová".to_string(),
+            ],
+            auto_rotate: true,
+            footer_hint:
+                "Šipky / A-D: Vůz | LMB tažení: Otáčení | Kolečko: Zoom | R: Auto | Esc: Zpět"
+                    .to_string(),
+        };
+
+        let paper_tex = catalog.menu_paper.as_ref().expect("paper tex");
+        for vp in [[1280, 720], [1024, 768]] {
+            let batches = [
+                ("pause", build_pause_menu_gpu_batch(&catalog, &MenuPauseView::czech_default(1), vp)),
+                ("options", build_options_gpu_batch(&catalog, &options_view, vp)),
+                (
+                    "controls",
+                    build_controls_gpu_batch(
+                        &catalog,
+                        &controls_view,
+                        Some(&rebind_view),
+                        Some(&conflict_view),
+                        vp,
+                    ),
+                ),
+                ("load_game", build_load_game_gpu_batch(&catalog, &load_view, vp)),
+                ("profile_select", build_profile_select_gpu_batch(&catalog, &profile_view, vp)),
+                ("freeride", build_freeride_setup_gpu_batch(&catalog, &freeride_view, vp)),
+                ("carcyclopedia", build_carcyclopedia_gpu_batch(&catalog, &carc_view, vp)),
+            ];
+            for (name, batch) in batches {
+                assert!(!batch.is_empty(), "{name} at {vp:?} must emit sprites");
+                assert_valid_gpu_batch(&batch, vp);
+                // Every papir3.tga panel must carry the consistent warm sepia tint.
+                let mut found_paper = false;
+                for run in &batch.runs {
+                    if run.texture.as_ref().is_some_and(|t| Arc::ptr_eq(t, paper_tex)) {
+                        found_paper = true;
+                        let vidx = batch.indices[run.index_range.start as usize] as usize;
+                        assert_eq!(
+                            batch.vertices[vidx].color, COL_PARCHMENT_PAPER_TINT,
+                            "{name} at {vp:?}: papir3.tga must use COL_PARCHMENT_PAPER_TINT"
+                        );
+                    }
+                }
+                assert!(found_paper, "{name} at {vp:?} must render papir3.tga panel");
+            }
+
+            // Carcyclopedia compact height fits 6 specs + 2x2 buttons tightly within 46%..=78% viewport height.
+            let rects = compute_carcyclopedia_button_rects(&carc_view, vp).expect("carc rects");
+            let plate_h = rects.plate[3];
+            assert!(
+                plate_h >= vp[1] as f32 * 0.45 && plate_h <= vp[1] as f32 * 0.785,
+                "carcyclopedia plate_h={plate_h} out of compact 46%..=78% band at {vp:?}"
+            );
+            // Long Czech footer fits inside footer width via shrink-to-fit with zero ellipsis.
+            let hud_font = catalog.resolved_hud_font().expect("hud font");
+            let footer_avail_w = (rects.footer[2] - 8.0).max(8.0);
+            let base_fh = 12.5;
+            let fitted_fh = compute_fitted_text_font_height(
+                hud_font.measure_width_px(&carc_view.footer_hint, base_fh),
+                base_fh,
+                footer_avail_w,
+            );
+            assert!(
+                hud_font.measure_width_px(&carc_view.footer_hint, fitted_fh) <= footer_avail_w + 1.0,
+                "long Czech Carcyclopedia footer must shrink to fit cleanly at {vp:?}"
+            );
+        }
     }
 }

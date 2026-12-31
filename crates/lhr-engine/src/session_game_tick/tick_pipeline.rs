@@ -1696,6 +1696,45 @@ impl MissionLoadSession {
                     *player_anim_ticked = true;
                 }
             }
+        } else if !in_vehicle
+            && !self.gameplay_tick.combat.game_over
+            && !self.gameplay_tick.airborne
+            && self.gameplay_tick.lockpick.is_none()
+            && self.player_carry_action().is_none()
+            && !self.gameplay_tick.weapons.holstered
+        {
+            let stance = crate::human_anim_blender::weapon_stance_for_item(
+                self.gameplay_tick.weapons.active_item_id(),
+                false,
+            );
+            if stance != HumanWeaponStance::Unarmed {
+                let crouched = self.gameplay_tick.crouching;
+                let combat_anim = if self.gameplay_tick.reload_started_this_tick
+                    && self.gameplay_tick.combat.is_reloading()
+                {
+                    // Reuse Stage 2's locomotion key so `effective_player_anim_key`
+                    // maps it to the weapon's reload clip without key-churn on tick 2.
+                    Some(self.desired_player_anim_key(
+                        input,
+                        false,
+                        self.gameplay_tick.player_moving,
+                    ))
+                } else if combat.shot_fired && !self.gameplay_tick.player_moving {
+                    Some(HumanAnimKey::new_crouched(
+                        stance,
+                        HumanLocomotionKind::Firing,
+                        crouched,
+                    ))
+                } else {
+                    None
+                };
+                if let (Some(anim_key), Some(pframe)) = (combat_anim, player_frame) {
+                    let anim_dt = if *player_anim_ticked { 0 } else { dt_ms };
+                    if self.apply_player_blended_animation(pframe, anim_key, anim_dt, 0.0, false)? {
+                        *player_anim_ticked = true;
+                    }
+                }
+            }
         }
         let colt_shot_fired =
             combat.shot_fired && active_slot == crate::combat_gameplay::SLOT_COLT_1911;
@@ -2248,5 +2287,67 @@ mod tests {
         };
         let off_nan = camera_swing_offset(nan_phase).expect("sanitized phase offset");
         assert!(off_nan.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn on_foot_combat_animation_selects_two_handed_aim_and_reload_stances() {
+        let fixture = TestFixture::new("on-foot-combat-anim-stance");
+        let (mut session, scene, _) = open_gameplay_test_session(&fixture);
+        let (player, _) =
+            spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        session.game_inline.set_player(Some(player));
+
+        // Select Thompson 1928 (slot 2) and hold aim while stationary -> two-handed SMG AlertAim.
+        session.gameplay_tick.weapons.select_and_draw(2);
+        session.gameplay_tick.current_input.aim_held = true;
+        let smg_idle = HumanAnimKey::new(HumanWeaponStance::Smg, HumanLocomotionKind::Idle);
+        assert_eq!(
+            session.effective_player_anim_key(smg_idle),
+            HumanAnimKey::new(HumanWeaponStance::Smg, HumanLocomotionKind::AlertAim)
+        );
+
+        // Select Pump Shotgun (slot 3) while aiming -> two-handed Rifle/Shotgun AlertAim.
+        session.gameplay_tick.weapons.select_and_draw(3);
+        let shotgun_idle = HumanAnimKey::new(HumanWeaponStance::Smg, HumanLocomotionKind::Idle);
+        assert_eq!(
+            session.effective_player_anim_key(shotgun_idle),
+            HumanAnimKey::new(HumanWeaponStance::Rifle, HumanLocomotionKind::AlertAim)
+        );
+
+        // Select Colt 1911 (slot 1) while aiming -> Pistol AlertAim.
+        session.gameplay_tick.weapons.select_and_draw(1);
+        let pistol_idle = HumanAnimKey::new(HumanWeaponStance::Pistol, HumanLocomotionKind::Idle);
+        assert_eq!(
+            session.effective_player_anim_key(pistol_idle),
+            HumanAnimKey::new(HumanWeaponStance::Pistol, HumanLocomotionKind::AlertAim)
+        );
+
+        // Active reload overrides into Reload locomotion in the weapon's stance (standing & crouched).
+        session.gameplay_tick.weapons.select_and_draw(2);
+        session.gameplay_tick.combat.reload_remaining_ms = 900;
+        assert_eq!(
+            session.effective_player_anim_key(HumanAnimKey::new_crouched(
+                HumanWeaponStance::Smg,
+                HumanLocomotionKind::Walk,
+                true
+            )),
+            HumanAnimKey::new_crouched(HumanWeaponStance::Smg, HumanLocomotionKind::Reload, true)
+        );
+
+        // Holstered unarmed remains Idle even with aim_held.
+        session.gameplay_tick.combat.reload_remaining_ms = 0;
+        session.gameplay_tick.weapons.holstered = true;
+        let unarmed_idle = HumanAnimKey::new(HumanWeaponStance::Unarmed, HumanLocomotionKind::Idle);
+        assert_eq!(
+            session.effective_player_anim_key(unarmed_idle),
+            unarmed_idle
+        );
+
+        session.release_gameplay_tick_host().unwrap();
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
     }
 }

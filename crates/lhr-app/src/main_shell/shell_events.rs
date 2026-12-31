@@ -1434,9 +1434,10 @@ impl MainShellApp {
                 self.app.pointer.leave();
                 self.menu_pointer_physical = None;
                 if let (Some(window), Some(controller)) =
-                    (self.app.window.as_ref(), self.state.active())
+                    (self.app.window.as_ref(), self.state.active_mut())
                 {
                     window.set_title(&controller.window_title());
+                    controller.sync_cursor_capture(window);
                     window.request_redraw();
                 }
             }
@@ -1463,6 +1464,9 @@ impl MainShellApp {
     }
 
     fn restart_live_gameplay(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(window) = self.app.window.as_ref() {
+            live_gameplay_host::shared_bridge::apply_window_cursor_capture(window, false);
+        }
         let incoming = self
             .state
             .active()
@@ -1497,6 +1501,9 @@ impl MainShellApp {
     }
 
     fn transition_to_next_mission(&mut self, event_loop: &ActiveEventLoop, next_scene: String) {
+        if let Some(window) = self.app.window.as_ref() {
+            live_gameplay_host::shared_bridge::apply_window_cursor_capture(window, false);
+        }
         let incoming = match self
             .state
             .active()
@@ -1547,6 +1554,9 @@ impl MainShellApp {
         mission_name: String,
         snapshot: lhr_engine::binary_savegame::BinarySaveSnapshot,
     ) {
+        if let Some(window) = self.app.window.as_ref() {
+            live_gameplay_host::shared_bridge::apply_window_cursor_capture(window, false);
+        }
         match self
             .state
             .teardown_to_menu(live_gameplay_host::LiveGameplaySessionController::shutdown)
@@ -1579,6 +1589,9 @@ impl MainShellApp {
     }
 
     fn return_to_main_menu(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(window) = self.app.window.as_ref() {
+            live_gameplay_host::shared_bridge::apply_window_cursor_capture(window, false);
+        }
         self.active_launch = None;
         match self
             .state
@@ -1635,6 +1648,9 @@ impl MainShellApp {
     }
 
     pub(crate) fn teardown_live_gameplay_for_exit(&mut self) {
+        if let Some(window) = self.app.window.as_ref() {
+            live_gameplay_host::shared_bridge::apply_window_cursor_capture(window, false);
+        }
         self.fmv
             .shutdown(live_gameplay_host::InWindowFmvPlayer::stop);
         if let Some(music) = self.menu_music.as_mut() {

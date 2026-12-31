@@ -425,3 +425,134 @@ fn refused_release_keeps_the_equipped_owner_and_stops_replacement() {
         assert!(s.arena.frame(root).is_err());
     });
 }
+
+#[test]
+fn freeride_host_weapons_attach_loaded_visual_model_on_game_init_player_with_zero_leaks() {
+    use crate::frame_transform::{frame_is_on_flag, FrameKind};
+    use crate::mission_load_session::game_tick::tests::{
+        four_ds_with_material, mesh_frame_bytes, open_gameplay_test_session, TestFixture,
+    };
+    use crate::mission_load_session::MissionOwnedCounts;
+
+    let fixture = TestFixture::new("freeride-host-weapon-visual");
+    let weapon_4ds = four_ds_with_material(&[mesh_frame_bytes(
+        0,
+        [0.0; 3],
+        b"muzzle",
+        &[[0.0; 3], [0.25, 0.0, 0.0], [0.0, 0.12, 0.65]],
+        &[[0, 1, 2]],
+        None,
+    )]);
+    fixture.write("Models/colt1911.4ds", &weapon_4ds);
+    fixture.write("Models/thompson.4ds", &weapon_4ds);
+
+    let (mut s, scene, _) = open_gameplay_test_session(&fixture);
+    s.definition_tables = GameDefinitionTables::for_player_inventory_test();
+    s.definition_tables.weapon_catalog().unwrap();
+    let (player, _) = spawn_dummy_actor(
+        &mut s,
+        scene,
+        crate::human_actor::ACTOR_PLAYER,
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+    );
+    s.game_inline.set_player(Some(player));
+    // Run full Player::GameInit (just like Freeride) while keeping
+    // `inventory_owner == None` (`uses_host_weapons() == true`).
+    let (_human_model, gun1, _r_hand) = init_player_rig(&mut s);
+    assert!(s.uses_host_weapons());
+    assert!(s.gameplay_tick.weapon_visual.inventory_owner.is_none());
+    assert!(carrier(&mut s).runtime.weapon_model.is_some());
+    assert!(carrier(&mut s).runtime.game_init_entered);
+
+    // Select Thompson 1928 (slot 2 / item 10): must attach a live 3D weapon
+    // model to `gun1` with loaded plain visual resources and visible mesh.
+    s.tick_gameplay(
+        16,
+        &GameplayInputState {
+            select_weapon_slot: Some(2),
+            aim_held: true,
+            ..GameplayInputState::default()
+        },
+    )
+    .unwrap();
+    let thompson_root = s
+        .gameplay_tick
+        .weapon_visual
+        .weapon_model_frame
+        .expect("Thompson 1928 3D model must attach in Freeride host-weapon mode");
+    assert_eq!(
+        s.gameplay_tick.weapon_visual.attached_item,
+        Some(weapon_models::GAMEITEM_THOMPSON as u16)
+    );
+    assert_eq!(s.arena.links(thompson_root).unwrap().parent, Some(gun1));
+    assert!(frame_is_on_flag(s.arena.state(thompson_root).unwrap().flags));
+    let thompson_members = &s.arena.model(ModelKey(thompson_root)).unwrap().frames;
+    let visible_meshes: Vec<FrameKey> = thompson_members
+        .iter()
+        .copied()
+        .filter(|&key| {
+            s.arena
+                .state(key)
+                .is_ok_and(|st| st.kind == FrameKind::Mesh && frame_is_on_flag(st.flags))
+                && s.arena
+                    .frame(key)
+                    .is_ok_and(|fr| fr.object_resources.is_some())
+        })
+        .collect();
+    assert!(
+        !visible_meshes.is_empty(),
+        "equipped Thompson 1928 must have loaded plain visual resources and visible mesh frame(s)"
+    );
+
+    // Switch to Colt 1911 (slot 1 / item 9): Thompson released cleanly, Colt attached.
+    s.tick_gameplay(
+        16,
+        &GameplayInputState {
+            select_weapon_slot: Some(1),
+            ..GameplayInputState::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        s.arena.frame(thompson_root).is_err(),
+        "previous host weapon model must be released on switch"
+    );
+    let colt_root = s
+        .gameplay_tick
+        .weapon_visual
+        .weapon_model_frame
+        .expect("Colt 1911 3D model must attach");
+    assert_eq!(
+        s.gameplay_tick.weapon_visual.attached_item,
+        Some(weapon_models::GAMEITEM_COLT_1911 as u16)
+    );
+    assert_eq!(s.arena.links(colt_root).unwrap().parent, Some(gun1));
+
+    // Holster (`Q`): releases Colt cleanly.
+    s.tick_gameplay(
+        16,
+        &GameplayInputState {
+            toggle_holster: true,
+            ..GameplayInputState::default()
+        },
+    )
+    .unwrap();
+    assert!(s.gameplay_tick.weapon_visual.weapon_model_frame.is_none());
+    assert!(s.arena.frame(colt_root).is_err());
+
+    // Re-equip Thompson, then tear down player + host + session: zero leaks!
+    s.tick_gameplay(
+        16,
+        &GameplayInputState {
+            select_weapon_slot: Some(2),
+            ..GameplayInputState::default()
+        },
+    )
+    .unwrap();
+    assert!(s.gameplay_tick.weapon_visual.weapon_model_frame.is_some());
+    s.release_gameplay_tick_host().unwrap();
+    s.player_game_done_in_session(player).unwrap();
+    s.discard_terminal().unwrap();
+    assert_eq!(s.owned_counts().unwrap(), MissionOwnedCounts::default());
+}

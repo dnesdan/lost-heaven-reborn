@@ -5173,3 +5173,195 @@ fn m62b_compass_dial_renders_2int_slice_and_rotates_needle_with_player_yaw() {
         "no duplicate 50x50 compass dial should render below top-left radar with assets"
     );
 }
+
+#[test]
+fn retail_police_icons_suppress_redundant_police_prompt_pill_while_keeping_arrest_bar() {
+    let (w, h) = (1280u32, 720u32);
+    let mut assets = synthetic_hud_assets();
+    assets.police_icons = Some(make_solid_texture(128, 256, [220, 180, 60, 255]));
+
+    // 1. With retail police_icons and police_tier >= 1, adding police_prompt must NOT
+    //    paint an extra text pill below the 0textura.tga icon + INDF_PROGRESS bar.
+    let base = LiveHudTelemetry {
+        police_alert: PoliceAlertKind::Wanted,
+        police_progress: 0.75,
+        police_tier: 3,
+        police_prompt: None,
+        arrest_progress: 0.0,
+        fps_or_tick: 24,
+        ..LiveHudTelemetry::default()
+    };
+    let mut with_prompt = base.clone();
+    with_prompt.police_prompt = Some("POLICIE - STŘELBA A ZÁTARASY!".into());
+
+    let mut rgba_base = vec![0u8; (w as usize) * (h as usize) * 4];
+    let mut rgba_prompt = vec![0u8; (w as usize) * (h as usize) * 4];
+    composite_hud_rgba8_with_assets(&mut rgba_base, w, h, &base, Some(&assets));
+    composite_hud_rgba8_with_assets(&mut rgba_prompt, w, h, &with_prompt, Some(&assets));
+    assert_eq!(
+        rgba_base, rgba_prompt,
+        "retail 0textura.tga police HUD must suppress redundant police_prompt pill for tier >= 1"
+    );
+
+    // 2. Arrest progress bar (> 0.01) STILL renders underneath the retail icon + progress bar.
+    let mut with_arrest = with_prompt.clone();
+    with_arrest.police_tier = 2;
+    with_arrest.arrest_progress = 0.6;
+    let mut rgba_arrest = vec![0u8; (w as usize) * (h as usize) * 4];
+    composite_hud_rgba8_with_assets(&mut rgba_arrest, w, h, &with_arrest, Some(&assets));
+    let mut no_arrest = with_arrest.clone();
+    no_arrest.arrest_progress = 0.0;
+    let mut rgba_no_arrest = vec![0u8; (w as usize) * (h as usize) * 4];
+    composite_hud_rgba8_with_assets(&mut rgba_no_arrest, w, h, &no_arrest, Some(&assets));
+    assert_ne!(
+        rgba_no_arrest, rgba_arrest,
+        "arrest_progress bar must still render when retail police_icons are loaded"
+    );
+
+    // 3. Fallback HUD (police_icons == None) OR police_tier == 0 still draws police_prompt pill.
+    let mut assets_no_icons = assets.clone();
+    assets_no_icons.police_icons = None;
+    let mut rgba_fb_base = vec![0u8; (w as usize) * (h as usize) * 4];
+    let mut rgba_fb_prompt = vec![0u8; (w as usize) * (h as usize) * 4];
+    composite_hud_rgba8_with_assets(&mut rgba_fb_base, w, h, &base, Some(&assets_no_icons));
+    composite_hud_rgba8_with_assets(&mut rgba_fb_prompt, w, h, &with_prompt, Some(&assets_no_icons));
+    assert_ne!(
+        rgba_fb_base, rgba_fb_prompt,
+        "fallback HUD without police_icons must keep drawing police_prompt pill"
+    );
+
+    let mut tier0_base = base.clone();
+    tier0_base.police_tier = 0;
+    let mut tier0_prompt = with_prompt.clone();
+    tier0_prompt.police_tier = 0;
+    let mut rgba_t0_base = vec![0u8; (w as usize) * (h as usize) * 4];
+    let mut rgba_t0_prompt = vec![0u8; (w as usize) * (h as usize) * 4];
+    composite_hud_rgba8_with_assets(&mut rgba_t0_base, w, h, &tier0_base, Some(&assets));
+    composite_hud_rgba8_with_assets(&mut rgba_t0_prompt, w, h, &tier0_prompt, Some(&assets));
+    assert_ne!(
+        rgba_t0_base, rgba_t0_prompt,
+        "police_tier == 0 must keep drawing police_prompt pill"
+    );
+}
+
+#[test]
+fn carcyclopedia_compact_height_warm_sepia_parchment_and_czech_submenu_bounds() {
+    let mut assets = synthetic_hud_assets();
+    assets.menu_paper = Some(make_solid_texture(32, 32, [255, 255, 255, 255]));
+
+    let spec_card = CarcyclopediaHudCard {
+        car_name: "Bolt Ace Tudor".to_string(),
+        manufacturer_class: "Bolt  |  Klasický osobní vůz".to_string(),
+        index_label: "1 / 62".to_string(),
+        color_count: 5,
+        description_lines: vec![
+            "Hmotnost: 980 kg".to_string(),
+            "Výkon: 45 k".to_string(),
+            "Max. rychlost: 112 km/h".to_string(),
+            "Motor: řadový 4-válec".to_string(),
+            "Zdvihový objem: 3285 ccm".to_string(),
+            "Převodovka: 3-stupňová".to_string(),
+        ],
+        auto_rotate: true,
+        footer_hint:
+            "Šipky / A-D: Vůz | LMB tažení: Otáčení | Kolečko: Zoom | R: Auto | Esc: Zpět"
+                .to_string(),
+    };
+
+    for (w, h) in [(1280u32, 720u32), (1024, 768)] {
+        let base_geom = carcyclopedia_plate_geometry(w, h);
+        let compact =
+            widgets_modals::carcyclopedia_plate_geometry_for_card(w, h, &spec_card, Some(&assets));
+        // Compact height must be strictly smaller than the old fixed 78% viewport height
+        // for a 6-row spec card without narrative, while staying >= 46% viewport height.
+        assert!(
+            compact.h < base_geom.h - 24.0,
+            "{w}x{h}: compact carcyclopedia height ({}) should shrink below 78% cap ({})",
+            compact.h,
+            base_geom.h
+        );
+        assert!(
+            compact.h >= (h as f32) * 0.45,
+            "{w}x{h}: compact carcyclopedia height ({}) unexpectedly tiny",
+            compact.h
+        );
+        assert_eq!(compact.x, base_geom.x);
+        assert_eq!(compact.w, base_geom.w);
+        assert!((compact.scale - base_geom.scale).abs() < 1e-5);
+
+        let tel = LiveHudTelemetry {
+            carcyclopedia: Some(spec_card.clone()),
+            ..LiveHudTelemetry::default()
+        };
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8_with_assets(&mut rgba, w, h, &tel, Some(&assets));
+
+        // Left showroom area stays 100% clear.
+        assert_eq!(
+            count_nonzero_alpha(&rgba, w, 0, 0, compact.x.floor() as u32, h),
+            0,
+            "{w}x{h}: left showroom area must stay clear"
+        );
+        // Right plate renders generously (> 50_000 px).
+        let plate_px = count_nonzero_alpha(
+            &rgba,
+            w,
+            compact.x.floor() as u32,
+            compact.y.floor() as u32,
+            (compact.x + compact.w).ceil().min(w as f32) as u32,
+            (compact.y + compact.h).ceil().min(h as f32) as u32,
+        );
+        assert!(plate_px > 50_000, "{w}x{h}: plate_px={plate_px}");
+
+        // Pause menu, options menu, and full city map render cleanly with warm sepia tint
+        // on white papir3.tga (R > G > B) and long Czech option labels without panic.
+        let mut pause_tel = LiveHudTelemetry {
+            pause_menu: Some(PauseMenuOverlay::czech_default(2)),
+            ..LiveHudTelemetry::default()
+        };
+        let mut rgba_pause = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8_with_assets(&mut rgba_pause, w, h, &pause_tel, Some(&assets));
+        let pgeom = widgets_modals::modal_menu_geometry(
+            w,
+            h,
+            &pause_tel.pause_menu.as_ref().unwrap().title,
+            &pause_tel.pause_menu.as_ref().unwrap().items,
+            2,
+            &pause_tel.pause_menu.as_ref().unwrap().footer_hint,
+        );
+        // Sample parchment interior near right side of an unselected row (below selected row).
+        let sx = (pgeom.x + pgeom.w - pgeom.pad_x - 8.0).round() as usize;
+        let sy = (pgeom.list_y + pgeom.row_h * 0.5).round() as usize;
+        let idx = (sy * (w as usize) + sx) * 4;
+        assert!(
+            rgba_pause[idx] > rgba_pause[idx + 1] && rgba_pause[idx + 1] > rgba_pause[idx + 2],
+            "{w}x{h}: pause menu papir3.tga must have warm sepia tint (R>G>B), got {:?}",
+            &rgba_pause[idx..idx + 4]
+        );
+
+        pause_tel.pause_menu = None;
+        pause_tel.options_menu = Some(PauseMenuOverlay {
+            title: "NASTAVENÍ HRY — GRAFIKA A ZVUK".to_string(),
+            items: vec![
+                "Omezovač rychlosti (F5): ZAPNUTO".to_string(),
+                "Anizotropní filtrování: 16x".to_string(),
+                "Režim zobrazení: Celá obrazovka bez okrajů".to_string(),
+                "Pozastavit na pozadí: Zapnuto".to_string(),
+            ],
+            selected_index: 2,
+            footer_hint: "Šipky / WASD: Výběr / Změnit  |  Enter: Potvrdit  |  Esc: Zpět"
+                .to_string(),
+        });
+        let mut rgba_opts = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8_with_assets(&mut rgba_opts, w, h, &pause_tel, Some(&assets));
+        assert!(count_nonzero_alpha(&rgba_opts, w, w / 4, h / 4, (w * 3) / 4, (h * 3) / 4) > 50_000);
+
+        let map_tel = LiveHudTelemetry {
+            full_map_open: true,
+            ..LiveHudTelemetry::default()
+        };
+        let mut rgba_map = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8_with_assets(&mut rgba_map, w, h, &map_tel, Some(&assets));
+        assert!(count_nonzero_alpha(&rgba_map, w, w / 4, h / 4, (w * 3) / 4, (h * 3) / 4) > 50_000);
+    }
+}

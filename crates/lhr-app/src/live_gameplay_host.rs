@@ -1235,6 +1235,21 @@ impl InteractiveInputTracker {
         }
     }
 
+    /// Explicitly enable or disable continuous mouse-look (equivalent to `F4` lock).
+    /// Resets `last_cursor_pos` on transitions so cursor re-entry never jumps.
+    pub fn set_mouse_look_locked(&mut self, locked: bool) {
+        if self.mouse_look_locked != locked {
+            self.mouse_look_locked = locked;
+            self.last_cursor_pos = None;
+        }
+    }
+
+    /// Returns `true` when continuous mouse-look (without holding RMB) is active.
+    #[must_use]
+    pub const fn is_mouse_look_locked(&self) -> bool {
+        self.mouse_look_locked
+    }
+
     /// Consume a pending city radio cycle delta (`+1` for `N`, `-1` for `B`, `0` if none).
     pub fn take_radio_delta(&mut self) -> i8 {
         std::mem::take(&mut self.pending_radio_delta)
@@ -2185,6 +2200,60 @@ struct LiveSessionBootBundle {
     carcyclopedia: Option<CarcyclopediaHostState>,
 }
 
+/// Returns `true` for interactive playable missions where Mafia 1 default
+/// continuous mouse-look and cursor capture should engage automatically
+/// (excludes `00menu`, cutscenes/FMVs, and `autosalon` Carcyclopedia).
+#[must_use]
+pub fn mission_uses_default_mouse_look(mission: &str) -> bool {
+    !is_menu_or_cutscene_mission(mission) && !is_carcyclopedia_mission(mission)
+}
+
+/// Snapshot of modal, focus, and session flags governing whether the live
+/// gameplay window should confine and hide the OS cursor.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CursorCaptureInputs {
+    pub window_focused: bool,
+    pub mouse_look_locked: bool,
+    pub mission_allows_mouse_look: bool,
+    pub carcyclopedia_active: bool,
+    pub use_scene_camera: bool,
+    pub fmv_active: bool,
+    pub pause_menu_open: bool,
+    pub save_slot_picker_open: bool,
+    pub options_menu_open: bool,
+    pub full_map_open: bool,
+    pub garage_modal_open: bool,
+    pub gunshop_modal_open: bool,
+    pub championship_modal_open: bool,
+    pub script_menu_open: bool,
+    pub game_over: bool,
+    pub campaign_failed: bool,
+    pub campaign_finished: bool,
+}
+
+/// Pure predicate deciding whether the interactive gameplay window should grab
+/// (`CursorGrabMode::Confined`) and hide the cursor for continuous mouse-look.
+#[must_use]
+pub const fn should_capture_cursor_for(state: &CursorCaptureInputs) -> bool {
+    state.window_focused
+        && state.mouse_look_locked
+        && state.mission_allows_mouse_look
+        && !state.carcyclopedia_active
+        && !state.use_scene_camera
+        && !state.fmv_active
+        && !state.pause_menu_open
+        && !state.save_slot_picker_open
+        && !state.options_menu_open
+        && !state.full_map_open
+        && !state.garage_modal_open
+        && !state.gunshop_modal_open
+        && !state.championship_modal_open
+        && !state.script_menu_open
+        && !state.game_over
+        && !state.campaign_failed
+        && !state.campaign_finished
+}
+
 /// Reusable live DX12 gameplay session controller over [`MissionLoadSession`].
 ///
 /// Runs inside either a standalone `--play-mission` window or an existing
@@ -2229,6 +2298,7 @@ pub struct LiveGameplaySessionController {
     applied_resolution_preset: ResolutionPreset,
     applied_vsync: bool,
     window_focused: bool,
+    cursor_captured: bool,
     options_state: shared_bridge::OptionsModalState,
     active_radio_track: Option<String>,
     full_map_open: bool,
@@ -2551,6 +2621,10 @@ impl LiveGameplaySessionController {
                     .set_toast(toast, 3500);
             }
         }
+        let mut input = InteractiveInputTracker::default();
+        if mission_uses_default_mouse_look(&config.mission) {
+            input.set_mouse_look_locked(true);
+        }
         Self {
             config,
             mission_label,
@@ -2567,7 +2641,7 @@ impl LiveGameplaySessionController {
             audio: bundle.audio,
             audio_output,
             sequence: bundle.sequence,
-            input: InteractiveInputTracker::default(),
+            input,
             gamepad: crate::host_gamepad::HostGamepad::new(),
             summary,
             has_ticked: false,
@@ -2588,6 +2662,7 @@ impl LiveGameplaySessionController {
             applied_resolution_preset: options.resolution_preset,
             applied_vsync: options.vsync,
             window_focused: true,
+            cursor_captured: false,
             options,
             options_state: shared_bridge::OptionsModalState::default(),
             active_radio_track: None,
@@ -3170,12 +3245,58 @@ impl LiveGameplaySessionController {
         let tick = self.session.gameplay_tick_state();
         !self.fmv.is_active()
             && !self.pause_menu_open
+            && self.save_slot_picker.is_none()
             && !self.options_state.open
             && !self.full_map_open
             && !tick.salieri_garage.modal_open
             && !tick.yellow_pete_gunshop.modal_open
+            && !tick.championship_modal_open()
             && !self.script_menu.is_open()
+            && !tick.combat.game_over
             && !self.session.campaign_failed()
+            && !self.session.campaign_finished()
+    }
+
+    /// Snapshot of modal, focus, and mission flags governing cursor capture.
+    #[must_use]
+    pub fn cursor_capture_inputs(&self) -> CursorCaptureInputs {
+        let tick = self.session.gameplay_tick_state();
+        CursorCaptureInputs {
+            window_focused: self.window_focused,
+            mouse_look_locked: self.input.is_mouse_look_locked(),
+            mission_allows_mouse_look: mission_uses_default_mouse_look(&self.config.mission),
+            carcyclopedia_active: self.carcyclopedia.is_some(),
+            use_scene_camera: self.use_scene_camera,
+            fmv_active: self.fmv.is_active(),
+            pause_menu_open: self.pause_menu_open,
+            save_slot_picker_open: self.save_slot_picker.is_some(),
+            options_menu_open: self.options_state.open,
+            full_map_open: self.full_map_open,
+            garage_modal_open: tick.salieri_garage.modal_open,
+            gunshop_modal_open: tick.yellow_pete_gunshop.modal_open,
+            championship_modal_open: tick.championship_modal_open(),
+            script_menu_open: self.script_menu.is_open(),
+            game_over: tick.combat.game_over,
+            campaign_failed: self.session.campaign_failed(),
+            campaign_finished: self.session.campaign_finished(),
+        }
+    }
+
+    /// Whether OS cursor confinement + hiding should currently be engaged.
+    #[must_use]
+    pub fn should_capture_cursor(&self) -> bool {
+        should_capture_cursor_for(&self.cursor_capture_inputs())
+    }
+
+    /// Synchronize the host window's cursor grab mode and cursor visibility
+    /// with the current mouse-look / modal / focus state.
+    pub fn sync_cursor_capture(&mut self, window: &Window) {
+        let desired = self.should_capture_cursor();
+        if desired == self.cursor_captured {
+            return;
+        }
+        shared_bridge::apply_window_cursor_capture(window, desired);
+        self.cursor_captured = desired;
     }
 
     /// Forward a mouse wheel scroll event to Carcyclopedia zoom or cycle owned
@@ -3423,6 +3544,7 @@ impl LiveGameplaySessionController {
             return Ok(());
         }
         self.sync_display_options(window, swapchain)?;
+        self.sync_cursor_capture(window);
         if self.fmv.is_active() {
             self.gamepad.stop_rumble();
             self.step_and_present_active_fmv(window, swapchain)?;
@@ -3907,6 +4029,7 @@ impl LiveGameplaySessionController {
             self.next_frame_at = Instant::now() + Duration::from_millis(u64::from(FIXED_TICK_MS));
             return Ok(());
         }
+        self.sync_cursor_capture(window);
         let frame = &resident_frame;
         let renderer = &self.renderer;
         let surface_config = &self.surface_config;
@@ -4078,6 +4201,9 @@ impl InteractiveGameplayApp {
     fn handle_pause_action(&mut self, event_loop: &ActiveEventLoop, action: PauseMenuAction) {
         match action {
             PauseMenuAction::ReturnToMainMenu | PauseMenuAction::QuitApp => {
+                if let Some(window) = self.window.as_ref() {
+                    shared_bridge::apply_window_cursor_capture(window, false);
+                }
                 self.exit_requested = true;
                 event_loop.exit();
             }
@@ -4144,6 +4270,9 @@ impl InteractiveGameplayApp {
         self.config.mission = mission_name;
         self.config.pending_binary_save = Some(snapshot);
         let gpu = old.renderer.render_device();
+        if let Some(window) = self.window.as_ref() {
+            shared_bridge::apply_window_cursor_capture(window, false);
+        }
         let old = self.controller.take().ok_or("no mission to close")?;
         let report = old.shutdown()?;
         if !report.zero_leaks || report.owned_counts_after_disposal != MissionOwnedCounts::default()
@@ -4158,7 +4287,7 @@ impl InteractiveGameplayApp {
         let surface = self.surface_config.as_mut().ok_or("no gameplay surface")?;
         surface.width = size.width.max(1);
         surface.height = size.height.max(1);
-        let fresh = LiveGameplaySessionController::start_on_swapchain(
+        let mut fresh = LiveGameplaySessionController::start_on_swapchain(
             self.config.clone(),
             self.adapter.as_ref().ok_or("no gameplay adapter")?,
             gpu,
@@ -4167,6 +4296,7 @@ impl InteractiveGameplayApp {
         )?;
         surface.present_mode = present_mode_for_vsync(fresh.options().vsync);
         window.set_title(&fresh.window_title());
+        fresh.sync_cursor_capture(window);
         self.controller = Some(fresh);
         window.request_redraw();
         Ok(())
@@ -4188,6 +4318,9 @@ impl InteractiveGameplayApp {
         // Keep only the presentation device across a restart. Closing a
         // mission still releases all of its meshes, audio and game owners.
         let gpu = old.renderer.render_device();
+        if let Some(window) = self.window.as_ref() {
+            shared_bridge::apply_window_cursor_capture(window, false);
+        }
         let old = self.controller.take().ok_or("no mission to close")?;
         let report = old.shutdown()?;
         if !report.zero_leaks || report.owned_counts_after_disposal != MissionOwnedCounts::default()
@@ -4202,7 +4335,7 @@ impl InteractiveGameplayApp {
         let surface = self.surface_config.as_mut().ok_or("no gameplay surface")?;
         surface.width = size.width.max(1);
         surface.height = size.height.max(1);
-        let fresh = LiveGameplaySessionController::start_on_swapchain(
+        let mut fresh = LiveGameplaySessionController::start_on_swapchain(
             self.config.clone(),
             self.adapter.as_ref().ok_or("no gameplay adapter")?,
             gpu,
@@ -4211,6 +4344,7 @@ impl InteractiveGameplayApp {
         )?;
         surface.present_mode = present_mode_for_vsync(fresh.options().vsync);
         window.set_title(&fresh.window_title());
+        fresh.sync_cursor_capture(window);
         self.controller = Some(fresh);
         window.request_redraw();
         Ok(())
@@ -4250,12 +4384,13 @@ impl InteractiveGameplayApp {
             .ok_or("Gameplay window has no presentation configuration")?;
         surface_config.present_mode = present_mode_for_vsync(initial_options.vsync);
 
-        let (controller, swapchain) = LiveGameplaySessionController::start_with_surface(
+        let (mut controller, swapchain) = LiveGameplaySessionController::start_with_surface(
             self.config.clone(),
             &adapter,
             surface,
             surface_config.clone(),
         )?;
+        controller.sync_cursor_capture(&window);
         window.request_redraw();
         self.adapter = Some(adapter);
         self.surface_config = Some(surface_config);
@@ -4292,6 +4427,7 @@ impl ApplicationHandler for InteractiveGameplayApp {
             return;
         }
         if matches!(event, WindowEvent::CloseRequested) {
+            shared_bridge::apply_window_cursor_capture(window, false);
             self.exit_requested = true;
             event_loop.exit();
             return;

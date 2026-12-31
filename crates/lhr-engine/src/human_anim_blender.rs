@@ -55,6 +55,7 @@ pub enum HumanLocomotionKind {
     Lockpick,
     AlertAim,
     Firing,
+    Reload,
 }
 
 /// Alias for [`HumanLocomotionKind`] used by animation intent callers.
@@ -103,6 +104,68 @@ pub fn melee_block_clip_name(weapon_item_id: Option<u16>) -> &'static str {
         | Some(crate::combat_gameplay::GAMEITEM_CROWBAR) => "boj HPT basb kryt.i3d",
         _ => "boj HPT box kryt.i3d",
     }
+}
+
+/// Map a retail `tables/predmety.def` weapon `item_id` (and holster flag) to an
+/// authentic Mafia 1 [`HumanWeaponStance`]:
+/// - Handguns (Colt 1911, revolvers) -> [`HumanWeaponStance::Pistol`]
+/// - Thompson 1928 -> [`HumanWeaponStance::Smg`]
+/// - Shotguns & Rifles (Pump Shotgun, Sawed-Off, Springfield, Mosin-Nagant) -> [`HumanWeaponStance::Rifle`]
+/// - Holstered, melee, or throwables -> [`HumanWeaponStance::Unarmed`]
+pub fn weapon_stance_for_item(item_id: u16, holstered: bool) -> HumanWeaponStance {
+    if holstered || item_id == 0 {
+        return HumanWeaponStance::Unarmed;
+    }
+    use crate::combat_gameplay::{mafia_weapon_spec, MafiaWeaponKind};
+    match mafia_weapon_spec(item_id).map(|spec| spec.kind) {
+        Some(MafiaWeaponKind::Pistol) => HumanWeaponStance::Pistol,
+        Some(MafiaWeaponKind::Smg) => HumanWeaponStance::Smg,
+        Some(MafiaWeaponKind::Shotgun | MafiaWeaponKind::Rifle) => HumanWeaponStance::Rifle,
+        Some(MafiaWeaponKind::Melee | MafiaWeaponKind::Thrown) | None => {
+            HumanWeaponStance::Unarmed
+        }
+    }
+}
+
+/// Authentic Mafia 1 firearm reload animation filename (`C_human::ai_start_fire_reload`,
+/// `gun0{gun} stoj Reload.i3d` / `gun0{gun} drep Reload.i3d`) for the active weapon
+/// stance, optional retail `item_id`, and crouch posture.
+pub fn reload_clip_name(
+    stance: HumanWeaponStance,
+    weapon_item_id: Option<u16>,
+    crouched: bool,
+) -> Option<&'static str> {
+    use crate::combat_gameplay::{
+        GAMEITEM_COLT_1911, GAMEITEM_COLT_DETECTIVE, GAMEITEM_MOSIN_NAGANT, GAMEITEM_PUMP_SHOTGUN,
+        GAMEITEM_SAWED_OFF, GAMEITEM_SPRINGFIELD, GAMEITEM_SW_MODEL_10, GAMEITEM_SW_MODEL_27,
+        GAMEITEM_THOMPSON_1928,
+    };
+    let clip = match (weapon_item_id, stance, crouched) {
+        (Some(GAMEITEM_COLT_DETECTIVE | GAMEITEM_SW_MODEL_27 | GAMEITEM_SW_MODEL_10), _, false) => {
+            "gun01 stoj Reload.i3d"
+        }
+        (Some(GAMEITEM_COLT_DETECTIVE | GAMEITEM_SW_MODEL_27 | GAMEITEM_SW_MODEL_10), _, true) => {
+            "gun01 drep Reload.i3d"
+        }
+        (Some(GAMEITEM_COLT_1911), _, false) => "gun02 stoj Reload.i3d",
+        (Some(GAMEITEM_COLT_1911), _, true) => "gun02 drep Reload.i3d",
+        (Some(GAMEITEM_SPRINGFIELD | GAMEITEM_MOSIN_NAGANT), _, false) => "gun03 stoj Reload.i3d",
+        (Some(GAMEITEM_SPRINGFIELD | GAMEITEM_MOSIN_NAGANT), _, true) => "gun03 drep Reload.i3d",
+        (Some(GAMEITEM_THOMPSON_1928), _, false) => "gun04 stoj Reload.i3d",
+        (Some(GAMEITEM_THOMPSON_1928), _, true) => "gun04 drep Reload.i3d",
+        (Some(GAMEITEM_SAWED_OFF), _, false) => "gun07 stoj Reload.i3d",
+        (Some(GAMEITEM_SAWED_OFF), _, true) => "gun07 drep Reload.i3d",
+        (Some(GAMEITEM_PUMP_SHOTGUN), _, false) => "gun08 stoj Reload.i3d",
+        (Some(GAMEITEM_PUMP_SHOTGUN), _, true) => "gun08 drep Reload.i3d",
+        (_, HumanWeaponStance::Pistol, false) => "gun02 stoj Reload.i3d",
+        (_, HumanWeaponStance::Pistol, true) => "gun02 drep Reload.i3d",
+        (_, HumanWeaponStance::Smg, false) => "gun04 stoj Reload.i3d",
+        (_, HumanWeaponStance::Smg, true) => "gun04 drep Reload.i3d",
+        (_, HumanWeaponStance::Rifle, false) => "gun03 stoj Reload.i3d",
+        (_, HumanWeaponStance::Rifle, true) => "gun03 drep Reload.i3d",
+        (_, HumanWeaponStance::Unarmed, _) => return None,
+    };
+    Some(clip)
 }
 
 /// Complete animation selection key combining weapon stance, locomotion kind,
@@ -166,10 +229,46 @@ pub fn catalog_codes_for(key: HumanAnimKey) -> (u32, u32) {
         HumanLocomotionKind::Jump => (0x005f, 0x0067),
         // KradeniAuta01.i3d / breath01a.i3d
         HumanLocomotionKind::Lockpick => (0x00f5, 0x0001),
-        // enm streh pis stat A.i3d / breath02a.i3d
-        HumanLocomotionKind::AlertAim => (0x0222, 0x0201),
-        // enm roh pis stoj fire01 L.i3d / enm streh pis stat A.i3d
-        HumanLocomotionKind::Firing => (0x0253, 0x0222),
+        // Stance- & posture-aware aiming clips:
+        // Pistol: `enm streh pis stat A.i3d` / `enm roh pis drep stat L.i3d`
+        // SMG (Thompson): `enm streh sapik stat A.i3d` / `enm roh puska drep stat L.i3d`
+        // Rifle/Shotgun: `enm streh puska stat A.i3d` / `enm roh puska drep stat L.i3d`
+        HumanLocomotionKind::AlertAim => match (key.stance, key.crouched) {
+            (HumanWeaponStance::Pistol, false) => (0x0222, 0x0201),
+            (HumanWeaponStance::Pistol, true) => (0x404e, 0x4001),
+            (HumanWeaponStance::Smg, false) => (0x0822, 0x0401),
+            (HumanWeaponStance::Smg, true) => (0x804e, 0x8001),
+            (HumanWeaponStance::Rifle, false) => (0x0422, 0x0801),
+            (HumanWeaponStance::Rifle, true) => (0x804e, 0x8001),
+            (HumanWeaponStance::Unarmed, false) => (0x0015, 0x0001),
+            (HumanWeaponStance::Unarmed, true) => (0x204e, 0x2001),
+        },
+        // Stance- & posture-aware firing clips:
+        // Pistol: `enm roh pis stoj fire01 L.i3d` / `enm roh pis drep fire01 L.i3d`
+        // SMG (Thompson): `enm roh sap stoj fire01 L.i3d` / `enm roh puska drep fire01 L.i3d`
+        // Rifle/Shotgun: `enm roh brok stoj fire01 L.i3d` / `enm roh puska drep fire01 L.i3d`
+        HumanLocomotionKind::Firing => match (key.stance, key.crouched) {
+            (HumanWeaponStance::Pistol, false) => (0x0253, 0x0222),
+            (HumanWeaponStance::Pistol, true) => (0x4053, 0x4001),
+            (HumanWeaponStance::Smg, false) => (0x0854, 0x0822),
+            (HumanWeaponStance::Smg, true) => (0x8053, 0x8001),
+            (HumanWeaponStance::Rifle, false) => (0x0853, 0x0422),
+            (HumanWeaponStance::Rifle, true) => (0x8053, 0x8001),
+            (HumanWeaponStance::Unarmed, false) => (0x0253, 0x0222),
+            (HumanWeaponStance::Unarmed, true) => (0x4053, 0x4001),
+        },
+        // Reload fallback codes when the named `gun0* Reload.i3d` extended clip
+        // is absent in synthetic test fixtures (keeps the weapon's stance).
+        HumanLocomotionKind::Reload => match (key.stance, key.crouched) {
+            (HumanWeaponStance::Pistol, false) => (0x0201, 0x0001),
+            (HumanWeaponStance::Pistol, true) => (0x4001, 0x0201),
+            (HumanWeaponStance::Smg, false) => (0x0401, 0x0001),
+            (HumanWeaponStance::Smg, true) => (0x8001, 0x0401),
+            (HumanWeaponStance::Rifle, false) => (0x0801, 0x0001),
+            (HumanWeaponStance::Rifle, true) => (0x8001, 0x0801),
+            (HumanWeaponStance::Unarmed, false) => (0x0001, 0x0001),
+            (HumanWeaponStance::Unarmed, true) => (0x2001, 0x0001),
+        },
         _ => {
             let standing_base = match key.stance {
                 HumanWeaponStance::Unarmed => 0x0000,
@@ -203,7 +302,8 @@ pub fn catalog_codes_for(key: HumanAnimKey) -> (u32, u32) {
                 | HumanLocomotionKind::Jump
                 | HumanLocomotionKind::Lockpick
                 | HumanLocomotionKind::AlertAim
-                | HumanLocomotionKind::Firing => unreachable!(),
+                | HumanLocomotionKind::Firing
+                | HumanLocomotionKind::Reload => unreachable!(),
             };
             let fallback = if key.crouched {
                 standing_base | offset
@@ -216,8 +316,8 @@ pub fn catalog_codes_for(key: HumanAnimKey) -> (u32, u32) {
 }
 
 /// Returns whether a locomotion kind loops (`I3DANIMOP_LOOP`) or plays once
-/// (`I3DANIMOP_ONCE`). `HitReaction`, `Death`, `MeleeSwing`, `Jump`, and
-/// `Firing` are one-shots; all others loop.
+/// (`I3DANIMOP_ONCE`). `HitReaction`, `Death`, `MeleeSwing`, `Jump`, `Firing`,
+/// and `Reload` are one-shots; all others loop.
 pub fn is_looping(loco: HumanLocomotionKind) -> bool {
     !matches!(
         loco,
@@ -226,6 +326,7 @@ pub fn is_looping(loco: HumanLocomotionKind) -> bool {
             | HumanLocomotionKind::MeleeSwing
             | HumanLocomotionKind::Jump
             | HumanLocomotionKind::Firing
+            | HumanLocomotionKind::Reload
     )
 }
 
@@ -257,7 +358,8 @@ pub fn nominal_speed_mps(loco: HumanLocomotionKind) -> f32 {
         | HumanLocomotionKind::Jump
         | HumanLocomotionKind::Lockpick
         | HumanLocomotionKind::AlertAim
-        | HumanLocomotionKind::Firing => 0.0,
+        | HumanLocomotionKind::Firing
+        | HumanLocomotionKind::Reload => 0.0,
     }
 }
 
@@ -610,7 +712,7 @@ mod tests {
         HumanWeaponStance::Rifle,
     ];
 
-    const ALL_LOCOS: [HumanLocomotionKind; 17] = [
+    const ALL_LOCOS: [HumanLocomotionKind; 18] = [
         HumanLocomotionKind::Idle,
         HumanLocomotionKind::Walk,
         HumanLocomotionKind::Run,
@@ -628,6 +730,7 @@ mod tests {
         HumanLocomotionKind::Lockpick,
         HumanLocomotionKind::AlertAim,
         HumanLocomotionKind::Firing,
+        HumanLocomotionKind::Reload,
     ];
 
     fn catalog_filename(code: u32) -> Option<&'static [u8]> {
@@ -752,7 +855,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked_pairs, 136);
+        assert_eq!(checked_pairs, 144);
 
         // Verify authentic Mafia 1 crouch banks (0x2000 unarmed, 0x4000 pistol, 0x8000 SMG)
         // and Jump / Lockpick / AlertAim / Firing action codes.
@@ -821,6 +924,140 @@ mod tests {
             catalog_filename(0x0253),
             Some(b"enm roh pis stoj fire01 L.i3d".as_slice())
         );
+
+        // Two-handed Thompson (SMG) & Shotgun/Rifle aiming and firing stances.
+        assert_eq!(
+            catalog_codes_for(HumanAnimKey::new(
+                HumanWeaponStance::Smg,
+                HumanLocomotionKind::AlertAim
+            )),
+            (0x0822, 0x0401)
+        );
+        assert_eq!(
+            catalog_filename(0x0822),
+            Some(b"enm streh sapik stat A.i3d".as_slice())
+        );
+        assert_eq!(
+            catalog_codes_for(HumanAnimKey::new(
+                HumanWeaponStance::Smg,
+                HumanLocomotionKind::Firing
+            )),
+            (0x0854, 0x0822)
+        );
+        assert_eq!(
+            catalog_filename(0x0854),
+            Some(b"enm roh sap stoj fire01 L.i3d".as_slice())
+        );
+        assert_eq!(
+            catalog_codes_for(HumanAnimKey::new(
+                HumanWeaponStance::Rifle,
+                HumanLocomotionKind::AlertAim
+            )),
+            (0x0422, 0x0801)
+        );
+        assert_eq!(
+            catalog_filename(0x0422),
+            Some(b"enm streh puska stat A.i3d".as_slice())
+        );
+        assert_eq!(
+            catalog_codes_for(HumanAnimKey::new(
+                HumanWeaponStance::Rifle,
+                HumanLocomotionKind::Firing
+            )),
+            (0x0853, 0x0422)
+        );
+        assert_eq!(
+            catalog_filename(0x0853),
+            Some(b"enm roh brok stoj fire01 L.i3d".as_slice())
+        );
+        // Crouched aiming & firing preserve stance-appropriate crouch banks.
+        assert_eq!(
+            catalog_codes_for(HumanAnimKey::new_crouched(
+                HumanWeaponStance::Smg,
+                HumanLocomotionKind::AlertAim,
+                true
+            )),
+            (0x804e, 0x8001)
+        );
+        assert_eq!(
+            catalog_codes_for(HumanAnimKey::new_crouched(
+                HumanWeaponStance::Rifle,
+                HumanLocomotionKind::Firing,
+                true
+            )),
+            (0x8053, 0x8001)
+        );
+    }
+
+    #[test]
+    fn weapon_stance_and_reload_clip_selection_cover_all_weapon_families() {
+        use crate::combat_gameplay::{
+            GAMEITEM_BASEBALL_BAT, GAMEITEM_COLT_1911, GAMEITEM_COLT_DETECTIVE,
+            GAMEITEM_FRAG_GRENADE, GAMEITEM_MOSIN_NAGANT, GAMEITEM_PUMP_SHOTGUN,
+            GAMEITEM_SAWED_OFF, GAMEITEM_SPRINGFIELD, GAMEITEM_THOMPSON_1928,
+        };
+        assert_eq!(
+            weapon_stance_for_item(GAMEITEM_COLT_1911, false),
+            HumanWeaponStance::Pistol
+        );
+        assert_eq!(
+            weapon_stance_for_item(GAMEITEM_COLT_1911, true),
+            HumanWeaponStance::Unarmed
+        );
+        assert_eq!(
+            weapon_stance_for_item(GAMEITEM_THOMPSON_1928, false),
+            HumanWeaponStance::Smg
+        );
+        assert_eq!(
+            weapon_stance_for_item(GAMEITEM_PUMP_SHOTGUN, false),
+            HumanWeaponStance::Rifle
+        );
+        assert_eq!(
+            weapon_stance_for_item(GAMEITEM_SPRINGFIELD, false),
+            HumanWeaponStance::Rifle
+        );
+        assert_eq!(
+            weapon_stance_for_item(GAMEITEM_BASEBALL_BAT, false),
+            HumanWeaponStance::Unarmed
+        );
+        assert_eq!(
+            weapon_stance_for_item(GAMEITEM_FRAG_GRENADE, false),
+            HumanWeaponStance::Unarmed
+        );
+
+        assert_eq!(
+            reload_clip_name(HumanWeaponStance::Pistol, Some(GAMEITEM_COLT_1911), false),
+            Some("gun02 stoj Reload.i3d")
+        );
+        assert_eq!(
+            reload_clip_name(HumanWeaponStance::Pistol, Some(GAMEITEM_COLT_1911), true),
+            Some("gun02 drep Reload.i3d")
+        );
+        assert_eq!(
+            reload_clip_name(
+                HumanWeaponStance::Pistol,
+                Some(GAMEITEM_COLT_DETECTIVE),
+                false
+            ),
+            Some("gun01 stoj Reload.i3d")
+        );
+        assert_eq!(
+            reload_clip_name(HumanWeaponStance::Smg, Some(GAMEITEM_THOMPSON_1928), false),
+            Some("gun04 stoj Reload.i3d")
+        );
+        assert_eq!(
+            reload_clip_name(HumanWeaponStance::Rifle, Some(GAMEITEM_PUMP_SHOTGUN), false),
+            Some("gun08 stoj Reload.i3d")
+        );
+        assert_eq!(
+            reload_clip_name(HumanWeaponStance::Rifle, Some(GAMEITEM_SAWED_OFF), true),
+            Some("gun07 drep Reload.i3d")
+        );
+        assert_eq!(
+            reload_clip_name(HumanWeaponStance::Rifle, Some(GAMEITEM_MOSIN_NAGANT), false),
+            Some("gun03 stoj Reload.i3d")
+        );
+        assert_eq!(reload_clip_name(HumanWeaponStance::Unarmed, None, false), None);
     }
 
     #[test]
@@ -912,6 +1149,7 @@ mod tests {
                     | HumanLocomotionKind::MeleeSwing
                     | HumanLocomotionKind::Jump
                     | HumanLocomotionKind::Firing
+                    | HumanLocomotionKind::Reload
             );
             assert_eq!(is_looping(loco), expected_loop, "{loco:?}");
             assert_eq!(

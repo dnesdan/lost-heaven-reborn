@@ -4,9 +4,10 @@
 
 use super::{
     catalog_codes_for, ActorReferenceId, AnimationSetKey, FrameKey, HumanAnimBlender, HumanAnimKey,
-    HumanAnimSetCache, MissionLoadSession, ModelKey,
+    HumanAnimSetCache, HumanLocomotionKind, HumanWeaponStance, MissionLoadSession, ModelKey,
 };
 use crate::animation_blending::SetAnimBackend;
+use crate::human_anim_blender::{reload_clip_name, weapon_stance_for_item};
 use crate::mission_load_session::actors_game_init::SessionSetAnimBackend;
 
 /// A named clip that failed to open must not select the original clip.
@@ -80,17 +81,102 @@ impl MissionLoadSession {
             .map(MotionClip::Replacement)
     }
 
+    fn resolve_player_named_anim_clip(
+        &mut self,
+        frame: FrameKey,
+        name: &str,
+    ) -> Option<AnimationSetKey> {
+        self.host_message_pump.mode()?;
+        let cache = &mut self.gameplay_tick.player_anim_cache;
+        let mut backend = SessionSetAnimBackend {
+            model: ModelKey(frame),
+            script_slots: None,
+            arena: &mut self.arena,
+            caches: &mut self.caches,
+            cache_memory: &mut self.cache_memory,
+            installation: &self.installation,
+            ls3df_loading_anim: &mut self.ls3df_loading_anim,
+            host_message_pump: &mut self.host_message_pump,
+        };
+        cache
+            .resolve_replacement(name, || Ok(backend.create_anim_set(name.as_bytes()).ok().flatten()))
+            .ok()
+            .flatten()
+    }
+
+    /// Resolve effective stance/locomotion for Tommy's on-foot combat posture:
+    /// - Reloading plays the weapon's authentic reload clip while `combat.is_reloading()`.
+    /// - Aiming while stationary (`current_input.aim_held`) plays the authentic
+    ///   weapon-specific aiming stance (two-handed SMG/Rifle/Shotgun or Pistol).
+    pub(super) fn effective_player_anim_key(&self, key: HumanAnimKey) -> HumanAnimKey {
+        if matches!(
+            key.loco,
+            HumanLocomotionKind::CarDriver
+                | HumanLocomotionKind::FormulaDriver
+                | HumanLocomotionKind::CarPassenger
+                | HumanLocomotionKind::Death
+                | HumanLocomotionKind::HitReaction
+                | HumanLocomotionKind::Jump
+                | HumanLocomotionKind::Lockpick
+                | HumanLocomotionKind::MeleeSwing
+                | HumanLocomotionKind::MeleeBlock
+        ) || self.gameplay_tick.in_car.is_some()
+            || self.gameplay_tick.in_tram.is_some()
+            || self.gameplay_tick.combat.game_over
+            || self.player_carry_action().is_some()
+        {
+            return key;
+        }
+        let item_id = self.gameplay_tick.weapons.active_item_id();
+        let stance = if self.gameplay_tick.weapons.holstered {
+            key.stance
+        } else {
+            let from_item = weapon_stance_for_item(item_id, false);
+            if from_item != HumanWeaponStance::Unarmed {
+                from_item
+            } else {
+                key.stance
+            }
+        };
+        if stance == HumanWeaponStance::Unarmed {
+            return key;
+        }
+        if key.loco == HumanLocomotionKind::Reload || self.gameplay_tick.combat.is_reloading() {
+            return HumanAnimKey::new_crouched(stance, HumanLocomotionKind::Reload, key.crouched);
+        }
+        if key.loco == HumanLocomotionKind::Idle && self.gameplay_tick.current_input.aim_held {
+            return HumanAnimKey::new_crouched(stance, HumanLocomotionKind::AlertAim, key.crouched);
+        }
+        HumanAnimKey::new_crouched(stance, key.loco, key.crouched)
+    }
+
     pub(super) fn gameplay_human_clip(
         &mut self,
         actor: Option<ActorReferenceId>,
         frame: FrameKey,
         key: HumanAnimKey,
     ) -> Result<Option<AnimationSetKey>, String> {
+        let effective = self.effective_player_anim_key(key);
         let clip = match actor {
-            Some(actor) => self.changed_human_clip(actor, frame, catalog_codes_for(key).0, None)?,
+            Some(actor) => {
+                self.changed_human_clip(actor, frame, catalog_codes_for(effective).0, None)?
+            }
             None => MotionClip::Catalog,
         };
-        Ok(clip.or_catalog(|| self.resolve_player_anim_set(key)))
+        Ok(clip.or_catalog(|| {
+            if effective.loco == HumanLocomotionKind::Reload {
+                let item_id = (!self.gameplay_tick.weapons.holstered)
+                    .then(|| self.gameplay_tick.weapons.active_item_id())
+                    .filter(|&id| id != 0);
+                if let Some(name) = reload_clip_name(effective.stance, item_id, effective.crouched)
+                {
+                    if let Some(set) = self.resolve_player_named_anim_clip(frame, name) {
+                        return Some(set);
+                    }
+                }
+            }
+            self.resolve_player_anim_set(effective)
+        }))
     }
 
     // mafia-re 2a0d9f5 game/actors/C_animations.cpp:329-333,491-514.

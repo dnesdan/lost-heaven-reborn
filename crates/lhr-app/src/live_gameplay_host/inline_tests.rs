@@ -4769,3 +4769,166 @@ fn fmv_state_machine_logs_missing_ffmpeg_once_and_emits_czech_hud_toast() {
     );
     assert_eq!(sm.take_status_toast(), None);
 }
+
+#[test]
+fn interactive_input_tracker_mouse_look_lock_setter_and_focus_persistence() {
+    let mut tracker = InteractiveInputTracker::default();
+    assert!(!tracker.is_mouse_look_locked());
+
+    tracker.on_cursor_moved(100.0, 100.0, true);
+    assert_eq!(tracker.last_cursor_pos, Some([100.0, 100.0]));
+
+    // Enabling locked mouse-look clears cursor baseline so the first motion after lock never jumps.
+    tracker.set_mouse_look_locked(true);
+    assert!(tracker.is_mouse_look_locked());
+    assert_eq!(tracker.last_cursor_pos, None);
+
+    tracker.on_cursor_moved(300.0, 250.0, true);
+    let first = tracker.take_tick_input();
+    assert_eq!(first.look_yaw_delta, 0.0);
+    assert_eq!(first.look_pitch_delta, 0.0);
+
+    // Subsequent mouse movement orbits without holding RMB.
+    tracker.on_cursor_moved(320.0, 240.0, true);
+    let moved = tracker.take_tick_input();
+    assert!((moved.look_yaw_delta - 20.0 * MOUSE_LOOK_RAD_PER_PX).abs() < 1e-6);
+    assert!((moved.look_pitch_delta - (-10.0 * MOUSE_LOOK_RAD_PER_PX)).abs() < 1e-6);
+
+    // Focus loss clears held inputs & deltas, but preserves the user's mouse-look lock preference
+    // so regaining focus resumes cleanly once cursor capture re-engages.
+    tracker.on_focus_lost();
+    assert!(tracker.is_mouse_look_locked());
+    assert_eq!(tracker.last_cursor_pos, None);
+
+    // Pressing F4 toggles it off cleanly.
+    assert!(!tracker.on_key(KeyCode::F4, ElementState::Pressed, false, false));
+    assert!(!tracker.is_mouse_look_locked());
+    tracker.set_mouse_look_locked(false);
+    assert!(!tracker.is_mouse_look_locked());
+}
+
+#[test]
+fn cursor_capture_engages_in_playable_missions_and_auto_releases_for_modals_and_focus_loss() {
+    // Playable missions enable default mouse-look; menu, cutscene, and showroom scenes do not.
+    assert!(mission_uses_default_mouse_look("freeride"));
+    assert!(mission_uses_default_mouse_look("MISE01"));
+    assert!(mission_uses_default_mouse_look("MISE20-GALERY"));
+    assert!(mission_uses_default_mouse_look("EXTREME"));
+    assert!(!mission_uses_default_mouse_look("00menu"));
+    assert!(!mission_uses_default_mouse_look("autosalon"));
+    assert!(!mission_uses_default_mouse_look("intro"));
+    assert!(!mission_uses_default_mouse_look("intermezzo01"));
+    assert!(!mission_uses_default_mouse_look("fmv_konec"));
+
+    let base = CursorCaptureInputs {
+        window_focused: true,
+        mouse_look_locked: true,
+        mission_allows_mouse_look: true,
+        ..CursorCaptureInputs::default()
+    };
+    assert!(should_capture_cursor_for(&base));
+
+    // Pause (`Esc`), Map (`Tab`/`M`), Garage (`F6`), Gunshop (`F7`), Options (`O`),
+    // Save/Load picker, Championship modal, Script Menu, FMV, F4 unlock, Game Over,
+    // Carcyclopedia, scene camera, campaign failure/finish, and focus loss each auto-release.
+    type CaptureMutator = fn(&mut CursorCaptureInputs);
+    let release_cases: [(&str, CaptureMutator); 15] = [
+        ("focus_lost", |s| s.window_focused = false),
+        ("f4_unlocked", |s| s.mouse_look_locked = false),
+        ("non_playable_mission", |s| {
+            s.mission_allows_mouse_look = false
+        }),
+        ("carcyclopedia", |s| s.carcyclopedia_active = true),
+        ("scene_camera", |s| s.use_scene_camera = true),
+        ("fmv", |s| s.fmv_active = true),
+        ("pause_esc", |s| s.pause_menu_open = true),
+        ("save_slot_picker", |s| s.save_slot_picker_open = true),
+        ("options_modal", |s| s.options_menu_open = true),
+        ("full_map_tab_m", |s| s.full_map_open = true),
+        ("garage_f6", |s| s.garage_modal_open = true),
+        ("gunshop_f7", |s| s.gunshop_modal_open = true),
+        ("championship_modal", |s| s.championship_modal_open = true),
+        ("script_menu", |s| s.script_menu_open = true),
+        ("game_over", |s| s.game_over = true),
+    ];
+
+    for (label, mutate) in release_cases {
+        let mut state = base;
+        mutate(&mut state);
+        assert!(
+            !should_capture_cursor_for(&state),
+            "cursor capture must auto-release on {label}"
+        );
+    }
+
+    // Simulated Esc pause -> Resume and Tab map -> Close and Focus loss -> Regain resume cleanly.
+    let mut tracker = InteractiveInputTracker::default();
+    tracker.set_mouse_look_locked(true);
+    let mut pause_open = false;
+    let mut pause_selected = 0usize;
+    let mut pending_action = None;
+    let mut pause_cmd = PauseMenuCommand::None;
+    let mut full_map_open = false;
+
+    // Open pause via Esc -> auto-releases cursor capture.
+    assert!(handle_pause_menu_key(
+        &mut pause_open,
+        &mut pause_selected,
+        &mut pending_action,
+        &mut pause_cmd,
+        &mut tracker,
+        KeyCode::Escape,
+        ElementState::Pressed,
+        false,
+        false,
+    ));
+    let mut live = base;
+    live.pause_menu_open = pause_open;
+    live.mouse_look_locked = tracker.is_mouse_look_locked();
+    assert!(!should_capture_cursor_for(&live));
+
+    // Close pause via Esc -> resumes cursor capture cleanly.
+    assert!(handle_pause_menu_key(
+        &mut pause_open,
+        &mut pause_selected,
+        &mut pending_action,
+        &mut pause_cmd,
+        &mut tracker,
+        KeyCode::Escape,
+        ElementState::Pressed,
+        false,
+        false,
+    ));
+    live.pause_menu_open = pause_open;
+    assert!(should_capture_cursor_for(&live));
+
+    // Toggle full map via Tab -> releases; press Tab again -> resumes.
+    assert!(handle_full_map_key(
+        &mut full_map_open,
+        pause_open,
+        KeyCode::Tab,
+        ElementState::Pressed,
+        false,
+        false,
+    ));
+    live.full_map_open = full_map_open;
+    assert!(!should_capture_cursor_for(&live));
+    assert!(handle_full_map_key(
+        &mut full_map_open,
+        pause_open,
+        KeyCode::Tab,
+        ElementState::Pressed,
+        false,
+        false,
+    ));
+    live.full_map_open = full_map_open;
+    assert!(should_capture_cursor_for(&live));
+
+    // Focus loss -> releases; focus regain -> resumes.
+    tracker.on_focus_lost();
+    live.window_focused = false;
+    live.mouse_look_locked = tracker.is_mouse_look_locked();
+    assert!(!should_capture_cursor_for(&live));
+    live.window_focused = true;
+    assert!(should_capture_cursor_for(&live));
+}
