@@ -12,6 +12,12 @@
 //!   on every platform.
 
 use lhr_engine::mission_load_session::GameplayInputState;
+use lhr_engine::vc6_ijoy_parity::{
+    create_joy_base, DirectInputBackend, FfEffect, JoyBase, JoyDevice, LeakDetector,
+    SoftwareGamepadInput, SoftwareJoystickBackend, FF_CONSTANT_FORCE, JOY_BACKGROUND,
+    JOY_UPDATE_RESET,
+};
+use std::sync::{Arc, Mutex};
 
 /// Standard XInput left thumbstick deadzone (`XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE`).
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -281,10 +287,119 @@ pub fn merge_gamepad_into_input_for_mode(
     input.look_pitch_delta += ry * RIGHT_STICK_PITCH_RAD_PER_TICK;
 }
 
+struct IJoyParityBridge {
+    backend: Arc<Mutex<SoftwareJoystickBackend>>,
+    leaks: Arc<Mutex<LeakDetector>>,
+    base: JoyBase,
+    device: JoyDevice,
+    rumble_effect: Option<FfEffect>,
+}
+
+impl IJoyParityBridge {
+    fn new() -> Option<Self> {
+        let backend = Arc::new(Mutex::new(SoftwareJoystickBackend::new(
+            XUSER_MAX_COUNT as usize,
+        )));
+        let leaks = Arc::new(Mutex::new(LeakDetector::new()));
+        let di_backend = Arc::clone(&backend) as Arc<Mutex<dyn DirectInputBackend>>;
+        let base = create_joy_base(di_backend, Arc::clone(&leaks), 1, 1, None, 0)?;
+        let device = base.create_joy(0, JOY_BACKGROUND)?;
+        let rumble_effect = device.create_effect();
+        if let Some(effect) = &rumble_effect {
+            let _ = effect.set_effect(FF_CONSTANT_FORCE, 0.0, 0, 1.0, None, None);
+        }
+        Some(Self {
+            backend,
+            leaks,
+            base,
+            device,
+            rumble_effect,
+        })
+    }
+
+    fn sync_snapshot(&self, slot: u32, snap: GamepadSnapshot) {
+        let to_i16 = |v: f32| -> i16 {
+            if v.is_finite() {
+                (v.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16
+            } else {
+                0
+            }
+        };
+        let to_u8 = |v: f32| -> u8 {
+            if v.is_finite() {
+                (v.clamp(0.0, 1.0) * f32::from(u8::MAX)).round() as u8
+            } else {
+                0
+            }
+        };
+        let input = SoftwareGamepadInput {
+            connected: snap.connected,
+            left_stick_x: to_i16(snap.axes.left_x),
+            left_stick_y: to_i16(snap.axes.left_y),
+            right_stick_x: to_i16(snap.axes.right_x),
+            right_stick_y: to_i16(snap.axes.right_y),
+            left_trigger: to_u8(snap.axes.left_trigger),
+            right_trigger: to_u8(snap.axes.right_trigger),
+            buttons: snap.buttons,
+        };
+        let mut guard = match self.backend.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.feed_xinput_snapshot(slot as usize, input);
+        drop(guard);
+        let _ = self.device.update(JOY_UPDATE_RESET);
+    }
+
+    fn play_rumble(&self, left: f32, right: f32, duration_ms: u32) -> (f32, f32) {
+        let magnitude = left.max(right).clamp(0.0, 1.0);
+        if let Some(effect) = &self.rumble_effect {
+            let _ = effect.set_duration(duration_ms.saturating_mul(1000), false);
+            let _ = effect.set_constant_force(magnitude, true);
+            let _ = effect.play(1, false);
+        }
+        let guard = match self.backend.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let (ff_left, ff_right) = guard.compute_rumble_motors(0);
+        let ff_mag = ff_left.max(ff_right).clamp(0.0, 1.0);
+        if magnitude > 0.0 && ff_mag > 0.0 {
+            let eff_left = (ff_mag * (left / magnitude)).clamp(0.0, 1.0);
+            let eff_right = (ff_mag * (right / magnitude)).clamp(0.0, 1.0);
+            (eff_left, eff_right)
+        } else {
+            (left, right)
+        }
+    }
+
+    fn stop_rumble(&self) {
+        if let Some(effect) = &self.rumble_effect {
+            let _ = effect.stop(false);
+        }
+    }
+}
+
+impl Drop for IJoyParityBridge {
+    fn drop(&mut self) {
+        if let Some(effect) = self.rumble_effect.take() {
+            let _ = effect.stop(true);
+            let _ = effect.release();
+        }
+        let _ = self.device.release();
+        let _ = self.base.release();
+        let _leaks = match self.leaks.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+    }
+}
+
 /// Stateful host gamepad controller managing dynamic XInput polling and timed
 /// force-feedback (rumble) decay for interactive gameplay sessions.
 pub struct HostGamepad {
     backend: platform::XInputBackend,
+    ijoy: Option<IJoyParityBridge>,
     active_user_index: u32,
     prev_snapshot: GamepadSnapshot,
     rumble_remaining_ms: u32,
@@ -304,6 +419,7 @@ impl HostGamepad {
     pub fn new() -> Self {
         Self {
             backend: platform::XInputBackend::load(),
+            ijoy: IJoyParityBridge::new(),
             active_user_index: 0,
             prev_snapshot: GamepadSnapshot::default(),
             rumble_remaining_ms: 0,
@@ -352,10 +468,16 @@ impl HostGamepad {
         });
 
         let Some(curr) = polled else {
+            if let Some(ijoy) = &self.ijoy {
+                ijoy.sync_snapshot(self.active_user_index, GamepadSnapshot::default());
+            }
             self.prev_snapshot = GamepadSnapshot::default();
             return GamepadPollOutcome::default();
         };
 
+        if let Some(ijoy) = &self.ijoy {
+            ijoy.sync_snapshot(self.active_user_index, curr);
+        }
         let prev = self.prev_snapshot;
         merge_gamepad_into_input_for_mode(input, prev, curr, in_car);
         let outcome = GamepadPollOutcome {
@@ -383,8 +505,12 @@ impl HostGamepad {
         if left == 0.0 && right == 0.0 {
             return;
         }
-        self.rumble_left = self.rumble_left.max(left);
-        self.rumble_right = self.rumble_right.max(right);
+        let (eff_left, eff_right) = self
+            .ijoy
+            .as_ref()
+            .map_or((left, right), |ijoy| ijoy.play_rumble(left, right, duration_ms));
+        self.rumble_left = self.rumble_left.max(eff_left);
+        self.rumble_right = self.rumble_right.max(eff_right);
         self.rumble_remaining_ms = self.rumble_remaining_ms.max(duration_ms);
         if self.prev_snapshot.connected {
             self.set_vibration(self.active_user_index, self.rumble_left, self.rumble_right);
@@ -408,6 +534,9 @@ impl HostGamepad {
             self.rumble_remaining_ms = 0;
             self.rumble_left = 0.0;
             self.rumble_right = 0.0;
+            if let Some(ijoy) = &self.ijoy {
+                ijoy.stop_rumble();
+            }
             self.set_vibration(self.active_user_index, 0.0, 0.0);
         }
     }
@@ -785,5 +914,33 @@ mod tests {
         assert_eq!(pad.rumble_remaining_ms, 0);
         assert_eq!(pad.rumble_left, 0.0);
         assert_eq!(pad.rumble_right, 0.0);
+    }
+
+    #[test]
+    fn host_gamepad_wires_live_ijoy_dll_device_state_and_ff_rumble() {
+        let mut pad = HostGamepad::new();
+        let ijoy = pad.ijoy.as_ref().expect("IJoy bridge should initialize");
+        assert_eq!(ijoy.base.get_device_count(), XUSER_MAX_COUNT as i32);
+
+        let snap = connected_snapshot(
+            buttons::A | buttons::X,
+            GamepadAxisState {
+                left_x: 0.5,
+                left_y: -0.75,
+                right_x: 0.25,
+                right_y: 0.0,
+                left_trigger: 0.0,
+                right_trigger: 0.8,
+            },
+        );
+        ijoy.sync_snapshot(0, snap);
+        let state = ijoy.device.get_state();
+        assert!(state.x > 0.4 && state.x < 0.6, "state.x={}", state.x);
+        assert!(state.y > 0.65 && state.y < 0.85, "state.y={}", state.y);
+
+        pad.trigger_rumble(0.5, 0.7, 120);
+        assert!(pad.rumble_left >= 0.5 && pad.rumble_right >= 0.7);
+        pad.stop_rumble();
+        assert_eq!(pad.rumble_remaining_ms, 0);
     }
 }

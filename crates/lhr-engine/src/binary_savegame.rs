@@ -15,6 +15,7 @@
 pub mod gameplay;
 pub mod profile;
 mod race;
+pub mod retail_game_exe;
 pub use crate::save_profile::{
     delete_profile_save_slot, is_non_playable_scene, list_profile_save_slots, SaveSlotMetadata,
     AUTOSAVE_SLOT_INDEX, MANUAL_SAVE_SLOT_COUNT,
@@ -2413,9 +2414,59 @@ pub fn load_binary_slot(
     load_binary_slot_typed(save_dir, profile_num, slot).map_err(String::from)
 }
 
+fn is_retail_non_lhrg_savegame(raw: &[u8]) -> bool {
+    if raw.len() < STREAM_HEAD_BYTES
+        || raw.len() > MAX_STREAM_RECORD_BYTES
+        || u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) != SAVEGAME_MAGIC
+    {
+        return false;
+    }
+    let headers_len = SAVEGAME_HEAD_BYTES + SAVEGAME_INFO_BYTES + SAVEGAME_GAME_HEAD_BYTES;
+    let Some(enc_headers) = raw.get(STREAM_HEAD_BYTES..STREAM_HEAD_BYTES + headers_len) else {
+        return false;
+    };
+    let mut stream = GStream::new();
+    stream.set_params(SAVEGAME_MAGIC, true, false);
+    let mut head_bytes = enc_headers.to_vec();
+    stream.decrypt_in_place(&mut head_bytes);
+
+    let Some(sg_head) = SaveGameFileHead::from_bytes(&head_bytes[..SAVEGAME_HEAD_BYTES]) else {
+        return false;
+    };
+    let Some(game_head) = SaveGameGameHead::from_bytes(
+        &head_bytes[SAVEGAME_HEAD_BYTES + SAVEGAME_INFO_BYTES..headers_len],
+    ) else {
+        return false;
+    };
+    let blob_len = game_head.size as usize;
+    if sg_head.magic != SAVEGAME_HEAD_MAGIC
+        || sg_head.version != SAVEGAME_VERSION
+        || blob_len == 0
+        || blob_len > MAX_STREAM_RECORD_BYTES
+    {
+        return false;
+    }
+    let blob_start = STREAM_HEAD_BYTES + headers_len;
+    let probe_len = blob_len.min(LHRG_MAGIC.len());
+    let Some(blob_prefix_enc) = raw.get(blob_start..blob_start + probe_len) else {
+        return false;
+    };
+    let mut blob_prefix = blob_prefix_enc.to_vec();
+    stream.decrypt_in_place(&mut blob_prefix);
+    !retail_game_exe::is_lhrg_game_blob(&blob_prefix)
+}
+
 /// Typed variant of [`decode_binary_savegame_bytes`] returning structured [`SaveGameError`]
 /// diagnostics.
 pub fn decode_binary_savegame_bytes_typed(raw: &[u8]) -> Result<BinarySaveSnapshot, SaveGameError> {
+    // Detect genuine retail PC Game.exe saves (whose game_blob does not start with LHRG_MAGIC
+    // and whose packed structs may not be 4-byte aligned) before enforcing LHRG's strict
+    // whole-stream 4-byte alignment requirement.
+    if is_retail_non_lhrg_savegame(raw) {
+        let record = retail_game_exe::decode_retail_savegame_bytes(raw)?;
+        return retail_game_exe::import_retail_savegame_to_snapshot(&record);
+    }
+
     let plaintext = decode_gstream(SAVEGAME_MAGIC, raw)?;
     let mut c = Cursor::new(&plaintext);
 

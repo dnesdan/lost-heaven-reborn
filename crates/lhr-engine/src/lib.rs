@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::identity_op))]
 
+pub use lhr_decomp_parity::vc6_ijoy_parity;
 pub use lhr_ls3df::{
     animation_set_keys, billboard_state, buffer_managers, driver_state, driver_strings,
     driver_visual_factory, frame_delta, frame_dispatch, frame_name_comparison, frame_user,

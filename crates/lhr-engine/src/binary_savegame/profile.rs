@@ -3,6 +3,9 @@
 //! mafia-re 2a0d9f5 game/ui/g_loadsave.cpp:307-334,361-381.
 #![forbid(unsafe_code)]
 
+use super::retail_game_exe::{
+    decode_retail_profile_bytes, encode_retail_profile_bytes, RetailProfileFile,
+};
 use super::{
     atomic_write_file, binary_profile_path_typed, decode_gstream, encode_gstream, path_absent,
     read_save_file, SaveGameError,
@@ -40,17 +43,10 @@ impl ProfileFile {
                 path.display()
             )));
         }
-        let mut head = ProfileFileHead {
-            magic: PROFILE_MAGIC,
-            version: PROFILE_VERSION,
-            number,
-            ..Default::default()
-        };
-        let name = stored_name(name);
-        head.name[..name.len()].copy_from_slice(name.as_bytes());
+        let retail = RetailProfileFile::default_for(number, stored_name(name));
         Ok(Self {
-            head,
-            payload: vec![0; PROFILE_HEAD_BYTES],
+            head: retail.head,
+            payload: retail.to_payload_bytes(),
             stream_header: None,
         })
     }
@@ -122,6 +118,47 @@ pub fn read_profile_head_typed(
 
 pub fn read_profile_head(dir: &Path, number: u32) -> Result<Option<ProfileFileHead>, String> {
     read_profile_head_typed(dir, number).map_err(String::from)
+}
+
+/// Typed variant of [`read_retail_profile`] decoding a full 1,052-byte retail PC
+/// `Game.exe` `savegame/mafiaNNN.sav` profile (head + 60 controls + settings + `unknown_520`).
+pub fn read_retail_profile_typed(
+    dir: &Path,
+    number: u32,
+) -> Result<Option<RetailProfileFile>, SaveGameError> {
+    let path = binary_profile_path_typed(dir, number)?;
+    let Some(bytes) = read_save_file(&path)? else {
+        return Ok(None);
+    };
+    let mut profile = decode_retail_profile_bytes(&bytes)
+        .map_err(|error| error.with_prefix(&format!("invalid retail profile '{}'", path.display())))?;
+    profile.head.number = number;
+    Ok(Some(profile))
+}
+
+/// Read and decode a full retail PC `Game.exe` `savegame/mafiaNNN.sav` profile.
+pub fn read_retail_profile(
+    dir: &Path,
+    number: u32,
+) -> Result<Option<RetailProfileFile>, String> {
+    read_retail_profile_typed(dir, number).map_err(String::from)
+}
+
+/// Typed variant of [`write_retail_profile`] atomically writing a full 1,052-byte retail PC
+/// `Game.exe` `savegame/mafiaNNN.sav` profile.
+pub fn write_retail_profile_typed(
+    dir: &Path,
+    profile: &RetailProfileFile,
+) -> Result<PathBuf, SaveGameError> {
+    let path = binary_profile_path_typed(dir, profile.head.number)?;
+    let bytes = encode_retail_profile_bytes(profile);
+    atomic_write_file(&path, &bytes)?;
+    Ok(path)
+}
+
+/// Atomically write a full retail PC `Game.exe` `savegame/mafiaNNN.sav` profile.
+pub fn write_retail_profile(dir: &Path, profile: &RetailProfileFile) -> Result<PathBuf, String> {
+    write_retail_profile_typed(dir, profile).map_err(String::from)
 }
 
 /// The menu's persisted choice can be stale. Compare it with the native
