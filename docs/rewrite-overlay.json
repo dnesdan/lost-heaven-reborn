@@ -36657,6 +36657,906 @@
       "symbol": "lhr_decomp_parity::vc6_tools_cache_main_parity::GmGarageManager::on_before_create",
       "tier": "contract",
       "evidence": "VC6-matched game/ui/g_loadsave.cpp:3610 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1987f0",
+      "va": "0x5987f0",
+      "name": "C_recorder::CreateRecords",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::CutsceneRecorder::create_records",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:136 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x198970",
+      "va": "0x598970",
+      "name": "C_recorder::ResetRecords",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::CutsceneRecorder::reset_records",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:187 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x198b80",
+      "va": "0x598b80",
+      "name": "C_recorder::SetTime",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::CutsceneRecorder::set_time",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:275 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1990e0",
+      "va": "0x5990e0",
+      "name": "C_recorder::RemoveActors",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::CutsceneRecorder::remove_actors",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:407 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1991e0",
+      "va": "0x5991e0",
+      "name": "C_recorder::HasActor",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::CutsceneRecorder::has_actor",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:437 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x199370",
+      "va": "0x599370",
+      "name": "C_recorder::HasActor2Only",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::CutsceneRecorder::has_actor2_only",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:498 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19ac30",
+      "va": "0x59ac30",
+      "name": "C_recorder::RecSaveFull",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::CutsceneRecorder::rec_save_full",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:1148 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19b210",
+      "va": "0x59b210",
+      "name": "C_recorder::GetSaveSize",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::CutsceneRecorder::get_save_size",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:1291 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19b2a0",
+      "va": "0x59b2a0",
+      "name": "C_recorder::SaveBuffer",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::CutsceneRecorder::save_buffer",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:1309 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19b430",
+      "va": "0x59b430",
+      "name": "C_recorder::LoadBuffer",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::CutsceneRecorder::load_buffer",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:1355 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19b570",
+      "va": "0x59b570",
+      "name": "C_recorder::SaveFile",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::CutsceneRecorder::save_file",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:1403 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19b5b0",
+      "va": "0x59b5b0",
+      "name": "C_recorder::LoadFile",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::CutsceneRecorder::load_file",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:1415 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19b8c0",
+      "va": "0x59b8c0",
+      "name": "C_cutscene_anim_names::LoadBuffer",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::CutsceneAnimNames::load_buffer",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:1534 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19b940",
+      "va": "0x59b940",
+      "name": "C_cutscene_anim_names::SaveBuffer",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::CutsceneAnimNames::save_buffer",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:1551 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19b9a0",
+      "va": "0x59b9a0",
+      "name": "C_cutscene_anim_names::LoadFile",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::CutsceneAnimNames::load_file",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:1566 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19ba40",
+      "va": "0x59ba40",
+      "name": "C_cutscene_anim_names::SaveFile",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::CutsceneAnimNames::save_file",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:1584 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19bb70",
+      "va": "0x59bb70",
+      "name": "C_cutscene_anim_names::GetSaveSize",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::CutsceneAnimNames::get_save_size",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:1627 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19bb90",
+      "va": "0x59bb90",
+      "name": "C_recorder::AddAnim",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::CutsceneRecorder::add_anim",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:1638 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19bc20",
+      "va": "0x59bc20",
+      "name": "C_recorder::CreateAnim",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::CutsceneRecorder::create_anim",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:1655 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19bdb0",
+      "va": "0x59bdb0",
+      "name": "C_recorder::GetAnim",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::CutsceneRecorder::get_anim",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:1696 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19c2f0",
+      "va": "0x59c2f0",
+      "name": "C_recorder::CreateAnims",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::CutsceneRecorder::create_anims",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:1807 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19c690",
+      "va": "0x59c690",
+      "name": "C_recorder::RecUpdateActors",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::CutsceneRecorder::rec_update_actors",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:1930 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19d350",
+      "va": "0x59d350",
+      "name": "C_cutscene_recording::ReleaseData",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::CutsceneRecording::release_data",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:2232 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19d3c0",
+      "va": "0x59d3c0",
+      "name": "C_cutscene_recording::UpdateActors",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::CutsceneRecording::update_actors",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:2253 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19e020",
+      "va": "0x59e020",
+      "name": "C_recorder::GetAnimEndTime",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::CutsceneRecorder::get_anim_end_time",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:2442 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19e110",
+      "va": "0x59e110",
+      "name": "C_recorder::SetOverlay",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::CutsceneRecorder::set_overlay",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:2472 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19e170",
+      "va": "0x59e170",
+      "name": "C_recorder::TickDabing",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::CutsceneRecorder::tick_dabing",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:2488 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19e180",
+      "va": "0x59e180",
+      "name": "C_recorder::OpenShow",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::CutsceneRecorder::open_show",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:2495 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19e1f0",
+      "va": "0x59e1f0",
+      "name": "C_recorder::TickShow",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::CutsceneRecorder::tick_show",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:2520 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19e890",
+      "va": "0x59e890",
+      "name": "C_seagull::GameInit",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::SeagullFlock::game_init",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:2623 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19f6a0",
+      "va": "0x59f6a0",
+      "name": "C_seagull::GameDone",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::SeagullFlock::game_done",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:2725 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19f710",
+      "va": "0x59f710",
+      "name": "C_seagull::Collision",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::SeagullFlock::collision",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:2735 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19f920",
+      "va": "0x59f920",
+      "name": "C_seagull::AI",
+      "symbol": "lhr_decomp_parity::vc6_recorder_parity::SeagullFlock::ai",
+      "tier": "contract",
+      "evidence": "VC6-matched game/mission/C_recorder.cpp:2786 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e4920",
+      "va": "0x5e4920",
+      "name": "GM_Racing::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmRacing::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:228 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e4d60",
+      "va": "0x5e4d60",
+      "name": "GM_SingleRace::OnCreate",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSingleRace::on_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:314 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e4e60",
+      "va": "0x5e4e60",
+      "name": "GM_SingleRace::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSingleRace::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:335 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e5060",
+      "va": "0x5e5060",
+      "name": "GM_SingleRace::OnTick",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSingleRace::on_tick",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:368 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e5080",
+      "va": "0x5e5080",
+      "name": "GM_SingleRace::OnCloseChild",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSingleRace::on_close_child",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:376 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e5160",
+      "va": "0x5e5160",
+      "name": "GM_SelectCircuit::OnCreate",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSelectCircuit::on_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:398 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e5230",
+      "va": "0x5e5230",
+      "name": "GM_SelectCircuit::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSelectCircuit::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:421 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e5290",
+      "va": "0x5e5290",
+      "name": "GM_SelectCircuit::OnChange",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSelectCircuit::on_change",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:435 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e5560",
+      "va": "0x5e5560",
+      "name": "GM_SelectCarManufacturer::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSelectCarManufacturer::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:503 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e8340",
+      "va": "0x5e8340",
+      "name": "GM_SelectChampCarManufacturer::OnCloseChild",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSelectChampCarManufacturer::on_close_child",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:1811 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e58c0",
+      "va": "0x5e58c0",
+      "name": "GM_SelectCarModel::OnClose",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSelectCarModel::on_close",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:591 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e58d0",
+      "va": "0x5e58d0",
+      "name": "GM_SelectCarModel::OnCloseChild",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSelectCarModel::on_close_child",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:599 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e5900",
+      "va": "0x5e5900",
+      "name": "GM_SelectCarModel::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSelectCarModel::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:611 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e5a20",
+      "va": "0x5e5a20",
+      "name": "GM_SelectCarModel::OnChange",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSelectCarModel::on_change",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:630 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e5b40",
+      "va": "0x5e5b40",
+      "name": "GM_SelectCarModification::OnCreate",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSelectCarModification::on_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:654 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e5c50",
+      "va": "0x5e5c50",
+      "name": "GM_SelectOpponents::OnCreate",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSelectOpponents::on_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:690 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e5d10",
+      "va": "0x5e5d10",
+      "name": "GM_SelectOpponents::OnCloseChild",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSelectOpponents::on_close_child",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:711 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e5d50",
+      "va": "0x5e5d50",
+      "name": "GM_SelectOpponents::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSelectOpponents::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:720 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e5e30",
+      "va": "0x5e5e30",
+      "name": "GM_SingleRaceSecond::OnCreate",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSingleRaceSecond::on_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:746 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e62e0",
+      "va": "0x5e62e0",
+      "name": "GM_SingleRaceSecond::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSingleRaceSecond::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:856 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e6360",
+      "va": "0x5e6360",
+      "name": "GM_SingleRaceResults::OnCreate",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSingleRaceResults::on_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:882 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e6aa0",
+      "va": "0x5e6aa0",
+      "name": "GM_SingleRaceResults::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSingleRaceResults::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:1078 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e6c10",
+      "va": "0x5e6c10",
+      "name": "GM_ChampionshipResults::OnKey",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmChampionshipResults::on_key",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:1733 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e6c50",
+      "va": "0x5e6c50",
+      "name": "GM_SingleRaceResults::OnTick",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSingleRaceResults::on_tick",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:1118 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e6ca0",
+      "va": "0x5e6ca0",
+      "name": "GM_DamageDifficulty::OnCreate",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmDamageDifficulty::on_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:1132 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e6cf0",
+      "va": "0x5e6cf0",
+      "name": "GM_DamageDifficulty::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmDamageDifficulty::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:1143 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e6d80",
+      "va": "0x5e6d80",
+      "name": "GM_Championship::OnCreate",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmChampionship::on_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:1167 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e6ed0",
+      "va": "0x5e6ed0",
+      "name": "GM_Championship::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmChampionship::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:1221 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e6fc0",
+      "va": "0x5e6fc0",
+      "name": "GM_SelectInRound::OnTick",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSelectInRound::on_tick",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:1323 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e6fe0",
+      "va": "0x5e6fe0",
+      "name": "GM_SelectInRound::OnCreate",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSelectInRound::on_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:1251 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e70f0",
+      "va": "0x5e70f0",
+      "name": "GM_SelectInRound::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSelectInRound::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:1303 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e71b0",
+      "va": "0x5e71b0",
+      "name": "GM_ChampionshipRace::OnCreate",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmChampionshipRace::on_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:1336 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e7740",
+      "va": "0x5e7740",
+      "name": "GM_ChampionshipRace::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmChampionshipRace::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:1473 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e7890",
+      "va": "0x5e7890",
+      "name": "GM_ChampionshipRace::OnCloseChild",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmChampionshipRace::on_close_child",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:1504 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e78c0",
+      "va": "0x5e78c0",
+      "name": "GM_GameMenuRacing::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmGameMenuRacing::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:1515 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e79a0",
+      "va": "0x5e79a0",
+      "name": "GM_ChampionshipResults::OnCreate",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmChampionshipResults::on_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:1538 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e7f70",
+      "va": "0x5e7f70",
+      "name": "GM_ChampionshipResults::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmChampionshipResults::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:1711 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e8370",
+      "va": "0x5e8370",
+      "name": "GM_BonusCar::OnCreate",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmBonusCar::on_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:1823 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e8480",
+      "va": "0x5e8480",
+      "name": "GM_BonusCar::OnClick",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmBonusCar::on_click",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.cpp:1856 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x149ce0",
+      "va": "0x549ce0",
+      "name": "GM_Racing::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmRacing::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.h:41 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e4a20",
+      "va": "0x5e4a20",
+      "name": "GM_SingleRace::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSingleRace::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.h:64 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e5030",
+      "va": "0x5e5030",
+      "name": "GM_SelectCircuit::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSelectCircuit::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.h:86 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e1db0",
+      "va": "0x5e1db0",
+      "name": "GM_SelectCarManufacturer::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSelectCarManufacturer::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.h:126 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e5610",
+      "va": "0x5e5610",
+      "name": "GM_SelectCarModel::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSelectCarModel::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.h:141 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e5a10",
+      "va": "0x5e5a10",
+      "name": "GM_SelectCarModification::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSelectCarModification::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.h:168 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e5050",
+      "va": "0x5e5050",
+      "name": "GM_SelectOpponents::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSelectOpponents::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.h:188 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e4b80",
+      "va": "0x5e4b80",
+      "name": "GM_SingleRaceSecond::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSingleRaceSecond::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.h:208 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x156f30",
+      "va": "0x556f30",
+      "name": "GM_SingleRaceResults::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSingleRaceResults::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.h:229 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1564d0",
+      "va": "0x5564d0",
+      "name": "GM_DamageDifficulty::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmDamageDifficulty::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.h:254 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e4a40",
+      "va": "0x5e4a40",
+      "name": "GM_Championship::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmChampionship::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.h:274 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e4d20",
+      "va": "0x5e4d20",
+      "name": "GM_SelectInRound::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSelectInRound::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.h:290 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e4d30",
+      "va": "0x5e4d30",
+      "name": "GM_ChampionshipRace::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmChampionshipRace::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.h:317 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x149910",
+      "va": "0x549910",
+      "name": "GM_GameMenuRacing::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmGameMenuRacing::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.h:342 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x156f40",
+      "va": "0x556f40",
+      "name": "GM_ChampionshipResults::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmChampionshipResults::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.h:358 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e7870",
+      "va": "0x5e7870",
+      "name": "GM_SelectChampCarManufacturer::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmSelectChampCarManufacturer::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.h:388 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x156f50",
+      "va": "0x556f50",
+      "name": "GM_BonusCar::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_racing_menu_parity::GmBonusCar::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_race.h:415 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x196250",
+      "va": "0x596250",
+      "name": "C_racecam::Init",
+      "symbol": "lhr_decomp_parity::vc6_racecam_carc_parity::RaceCamActor::init",
+      "tier": "contract",
+      "evidence": "VC6-matched game/camera/c_racecam.cpp:25 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1962b0",
+      "va": "0x5962b0",
+      "name": "C_racecam::SaveData",
+      "symbol": "lhr_decomp_parity::vc6_racecam_carc_parity::RaceCamActor::save_data",
+      "tier": "contract",
+      "evidence": "VC6-matched game/camera/c_racecam.cpp:41 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x196360",
+      "va": "0x596360",
+      "name": "C_racecam::DuplicateFrom",
+      "symbol": "lhr_decomp_parity::vc6_racecam_carc_parity::RaceCamActor::duplicate_from",
+      "tier": "contract",
+      "evidence": "VC6-matched game/camera/c_racecam.cpp:57 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x152a20",
+      "va": "0x552a20",
+      "name": "compareQtime",
+      "symbol": "lhr_decomp_parity::vc6_racecam_carc_parity::compare_qtime",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/racing.cpp:1621 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x152a80",
+      "va": "0x552a80",
+      "name": "compareChampPoint",
+      "symbol": "lhr_decomp_parity::vc6_racecam_carc_parity::compare_champ_point",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/racing.cpp:1643 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x152aa0",
+      "va": "0x552aa0",
+      "name": "comparePos",
+      "symbol": "lhr_decomp_parity::vc6_racecam_carc_parity::compare_pos",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/racing.cpp:1653 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d7680",
+      "va": "0x5d7680",
+      "name": "GM_Carcyclopedia::OnCreate",
+      "symbol": "lhr_decomp_parity::vc6_racecam_carc_parity::GmCarcyclopedia::on_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_carc.cpp:31 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d7b10",
+      "va": "0x5d7b10",
+      "name": "GM_Carcyclopedia::OnTick",
+      "symbol": "lhr_decomp_parity::vc6_racecam_carc_parity::GmCarcyclopedia::on_tick",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_carc.cpp:91 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1bf510",
+      "va": "0x5bf510",
+      "name": "GM_Carcyclopedia::OnBeforeCreate",
+      "symbol": "lhr_decomp_parity::vc6_racecam_carc_parity::GmCarcyclopedia::on_before_create",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_m_carc.h:48 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20f850",
+      "va": "0x60f850",
+      "name": "S_unknown_2508::S_unknown_2508",
+      "symbol": "lhr_decomp_parity::vc6_racecam_carc_parity::Unknown2508::new",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/unnamed_114.cpp:30 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1498f0",
+      "va": "0x5498f0",
+      "name": "GM_Menu::OnKey",
+      "symbol": "lhr_decomp_parity::vc6_racecam_carc_parity::GmMenuBase::on_key",
+      "tier": "contract",
+      "evidence": "VC6-matched game/ui/g_menu.h:190 + unit test"
     }
   ],
   "vm": {
