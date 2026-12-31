@@ -44,6 +44,8 @@ pub mod traffic_ped_ops;
 pub mod vc6_ai_pathweb_parity;
 pub mod vc6_airplane_physics_parity;
 pub mod vc6_dog_dynobj_door_parity;
+pub mod vc6_ls3df_igraph_a_parity;
+pub mod vc6_ls3df_igraph_ishow_parity;
 pub mod vc6_menu_comps2_parity;
 pub mod vc6_menu_comps_a_parity;
 pub mod vc6_menu_comps_b_parity;

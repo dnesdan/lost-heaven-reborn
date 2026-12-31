@@ -39429,6 +39429,465 @@
       "symbol": "lhr_decomp_parity::vc6_menu_func_start_parity::GmProfileDelete::on_before_create",
       "tier": "contract",
       "evidence": "VC6-matched game/ui/g_m_start.h:127 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x6c2c0",
+      "va": "0x1006c2c0",
+      "name": "IGraph::CreateITexture(const char *, const char *, uint, ITexture **)",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_a_parity::IGraphCore::create_itexture_from_name",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:604 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x6c8b0",
+      "va": "0x1006c8b0",
+      "name": "IGraph::SetAppNameDebug",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_a_parity::IGraphCore::set_app_name_debug",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:697 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x6ca40",
+      "va": "0x1006ca40",
+      "name": "IGraph::ProcessWinMessages",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_a_parity::IGraphCore::process_win_messages",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:732 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x6cc50",
+      "va": "0x1006cc50",
+      "name": "IGraph::Clear",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_a_parity::IGraphCore::clear",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:813 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x6cca0",
+      "va": "0x1006cca0",
+      "name": "IGraph::ResetRenderProps",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_a_parity::IGraphCore::reset_render_props",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:827 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x6cd40",
+      "va": "0x1006cd40",
+      "name": "IGraph::SetState",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_a_parity::IGraphCore::set_state",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:853 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x6d350",
+      "va": "0x1006d350",
+      "name": "IGraph::GetState",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_a_parity::IGraphCore::get_state",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:1009 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x6d450",
+      "va": "0x1006d450",
+      "name": "IGraph::SetWorldMatrix",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_a_parity::IGraphCore::set_world_matrix",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:1053 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x6d470",
+      "va": "0x1006d470",
+      "name": "IGraph::BeginScene",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_a_parity::IGraphCore::begin_scene",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:1060 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x6d4a0",
+      "va": "0x1006d4a0",
+      "name": "IGraph::EndScene",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_a_parity::IGraphCore::end_scene",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:1070 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x6d4c0",
+      "va": "0x1006d4c0",
+      "name": "IGraph::Present",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_a_parity::IGraphCore::present",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:1079 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x6d640",
+      "va": "0x1006d640",
+      "name": "IGraph::DrawPrimitiveList",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_a_parity::IGraphCore::draw_primitive_list",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:1120 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x6e740",
+      "va": "0x1006e740",
+      "name": "IGraph::SetViewPort",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_a_parity::IGraphCore::set_view_port",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:1612 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x6e780",
+      "va": "0x1006e780",
+      "name": "IGraph::GetViewPort",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_a_parity::IGraphCore::get_view_port",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:1620 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x6e790",
+      "va": "0x1006e790",
+      "name": "IGraph::Init",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_a_parity::IGraphCore::init",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:1634 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x70180",
+      "va": "0x10070180",
+      "name": "IGraph::IsInit",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_a_parity::IGraphCore::is_init",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:2156 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x70190",
+      "va": "0x10070190",
+      "name": "IGraph::GetResInitDesc",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_a_parity::IGraphCore::get_res_init_desc",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:2163 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x701a0",
+      "va": "0x100701a0",
+      "name": "IGraph::Close",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_a_parity::IGraphCore::close",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:2171 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x704e0",
+      "va": "0x100704e0",
+      "name": "IGraph::Scrn_sx",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_a_parity::IGraphCore::scrn_sx",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:2254 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x70500",
+      "va": "0x10070500",
+      "name": "IGraph::Scrn_sy",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_a_parity::IGraphCore::scrn_sy",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:2261 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x70520",
+      "va": "0x10070520",
+      "name": "IGraph::BPP",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_a_parity::IGraphCore::bpp",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:2268 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x70530",
+      "va": "0x10070530",
+      "name": "IGraph::GetD3DFormat",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_a_parity::IGraphCore::get_d3d_format",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:2275 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x70890",
+      "va": "0x10070890",
+      "name": "IGraph::SaveShot",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_ishow_parity::IGraphPartB::save_shot",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:2449 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x717b0",
+      "va": "0x100717b0",
+      "name": "IGraph::IsKeyboardInit",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_ishow_parity::IGraphPartB::is_keyboard_init",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:2790 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x717c0",
+      "va": "0x100717c0",
+      "name": "IGraph::KeyboardClose",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_ishow_parity::IGraphPartB::keyboard_close",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:2797 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x717f0",
+      "va": "0x100717f0",
+      "name": "IGraph::UpdateKeyboardData",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_ishow_parity::IGraphPartB::update_keyboard_data",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:2811 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x71c40",
+      "va": "0x10071c40",
+      "name": "IGraph::GetKeyName",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_ishow_parity::IGraphPartB::get_key_name",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:2991 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x71dc0",
+      "va": "0x10071dc0",
+      "name": "IGraph::IsMouseInit",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_ishow_parity::IGraphPartB::is_mouse_init",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:3046 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x71dd0",
+      "va": "0x10071dd0",
+      "name": "IGraph::MouseClose",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_ishow_parity::IGraphPartB::mouse_close",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:3053 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x71e20",
+      "va": "0x10071e20",
+      "name": "IGraph::UpdateMouseData",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_ishow_parity::IGraphPartB::update_mouse_data",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:3069 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x71f90",
+      "va": "0x10071f90",
+      "name": "IGraph::Mouse_rx",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_ishow_parity::IGraphPartB::mouse_rx",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:3112 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x71fa0",
+      "va": "0x10071fa0",
+      "name": "IGraph::Mouse_ry",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_ishow_parity::IGraphPartB::mouse_ry",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:3119 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x71fb0",
+      "va": "0x10071fb0",
+      "name": "IGraph::Mouse_rz",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_ishow_parity::IGraphPartB::mouse_rz",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:3126 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x71fc0",
+      "va": "0x10071fc0",
+      "name": "IGraph::SetMousePos",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_ishow_parity::IGraphPartB::set_mouse_pos",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:3134 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x720a0",
+      "va": "0x100720a0",
+      "name": "IGraph::Mouse_x",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_ishow_parity::IGraphPartB::mouse_x",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:3160 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x720b0",
+      "va": "0x100720b0",
+      "name": "IGraph::Mouse_y",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_ishow_parity::IGraphPartB::mouse_y",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:3167 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x720c0",
+      "va": "0x100720c0",
+      "name": "IGraph::GetMouseButtons",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_ishow_parity::IGraphPartB::get_mouse_buttons",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:3175 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x726d0",
+      "va": "0x100726d0",
+      "name": "IGraph::GetCachedTextures",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_ishow_parity::IGraphPartB::get_cached_textures",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:3364 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x726e0",
+      "va": "0x100726e0",
+      "name": "IGraph::GetCachedTextureCnt",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_ishow_parity::IGraphPartB::get_cached_texture_cnt",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:3371 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x726f0",
+      "va": "0x100726f0",
+      "name": "IGraph::GetUncachedTextures",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_ishow_parity::IGraphPartB::get_uncached_textures",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:3378 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x72700",
+      "va": "0x10072700",
+      "name": "IGraph::GetUncachedTextureCnt",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_ishow_parity::IGraphPartB::get_uncached_texture_cnt",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:3385 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x72710",
+      "va": "0x10072710",
+      "name": "IGraph::SetGammaRamp",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_ishow_parity::IGraphPartB::set_gamma_ramp",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:3392 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x72750",
+      "va": "0x10072750",
+      "name": "IGraph::GetGammaRamp",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_ishow_parity::IGraphPartB::get_gamma_ramp",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IGraph.cpp:3403 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x73ba0",
+      "va": "0x10073ba0",
+      "name": "IShow::Open",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_ishow_parity::IShowRuntime::open",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IShow.cpp:488 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x73fe0",
+      "va": "0x10073fe0",
+      "name": "OggThreadProc",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_ishow_parity::ogg_thread_proc",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IShow.cpp:596 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x74700",
+      "va": "0x10074700",
+      "name": "IShow::GetEvent",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_ishow_parity::IShowRuntime::get_event",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IShow.cpp:886 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x74800",
+      "va": "0x10074800",
+      "name": "IShow::SetCurrentPos",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_ishow_parity::IShowRuntime::set_current_pos",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IShow.cpp:921 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x74960",
+      "va": "0x10074960",
+      "name": "IShow::GetCurrentPos",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_ishow_parity::IShowRuntime::get_current_pos",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IShow.cpp:953 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x75480",
+      "va": "0x10075480",
+      "name": "CTextureRenderer::CheckMediaType",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_ishow_parity::TextureRenderer::check_media_type",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IShow.cpp:1332 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x75530",
+      "va": "0x10075530",
+      "name": "CTextureRenderer::SetMediaType",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_ishow_parity::TextureRenderer::set_media_type",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IShow.cpp:1357 + unit test"
+    },
+    {
+      "binary": "LS3DF.dll",
+      "rva": "0x758e0",
+      "va": "0x100758e0",
+      "name": "AC3CallbackFn",
+      "symbol": "lhr_decomp_parity::vc6_ls3df_igraph_ishow_parity::ac3_callback_fn",
+      "tier": "contract",
+      "evidence": "VC6-matched ls3df/IGraph/IShowAC3.cpp:15 + unit test"
     }
   ],
   "vm": {
