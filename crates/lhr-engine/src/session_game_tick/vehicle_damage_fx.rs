@@ -2,6 +2,9 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use lhr_decomp_parity::game_rail_glass_veh as glass_debris_parity;
+use lhr_decomp_parity::vc6_vehicle_car_parity as car_parity;
+use lhr_decomp_parity::vehicle_effects_sounds as veh_fx_parity;
 
 /// Cracked glass diffuse/alpha map names and flags (`VE_BreakageGlass` / `C_railway`).
 const CRACKED_GLASS_DIFFUSE: &str = "2ft19r.bmp";
@@ -12,6 +15,733 @@ const GLASS_CRACK_CHIP_COUNT: usize = 4;
 /// Speed drop threshold above which a severe crash shatters glass immediately
 /// instead of cracking it first (`6.5 < speed_drop <= 12.5` cracks first).
 const SEVERE_CRASH_GLASS_SHATTER_SPEED_DROP: f32 = 12.5;
+/// Canonical local wheel offsets (`FL`, `FR`, `RL`, `RR`) used for `C_Vehicle::TyreBreakSnd`.
+const WHEEL_SLOT_LOCAL_OFFSETS: [[f32; 3]; 4] = [
+    [-0.80, 0.35, 1.35],
+    [0.80, 0.35, 1.35],
+    [-0.80, 0.35, -1.35],
+    [0.80, 0.35, -1.35],
+];
+
+#[inline]
+fn car_vec3(v: [f32; 3]) -> car_parity::Vec3 {
+    car_parity::Vec3::new(v[0], v[1], v[2])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DebrisParityRequest {
+    pos: [f32; 3],
+    count: i32,
+    size: f32,
+    speed: f32,
+    time: f32,
+}
+
+#[derive(Debug, Default)]
+struct LiveCrashParityHost {
+    other_car_mass: f32,
+    other_car_vel: car_parity::Vec3,
+    camera_pos: car_parity::Vec3,
+    debris_requests: Vec<DebrisParityRequest>,
+    flash_requests: Vec<car_parity::FlashInit>,
+    scratches: Vec<(car_parity::ActorId, car_parity::FrameId)>,
+    scratches_deleted: Vec<car_parity::ActorId>,
+    fire_holes_cleared: Vec<car_parity::FrameId>,
+    water_splash_triggered: bool,
+    crash_models_created: usize,
+    control_signals_destroyed: usize,
+}
+
+impl car_parity::CarWorldHost for LiveCrashParityHost {
+    fn set_brake(&mut self, _value: f32) {}
+    fn set_steer(&mut self, _value: f32) {}
+    fn set_power(&mut self, _value: f32, _auto_clutch: bool) {}
+    fn set_engine_on(&mut self, _on: bool, _immediate: bool) {}
+    fn lock_vehicle(&mut self, _lock: bool) {}
+    fn vehicle_tick(&mut self, _time: u32) {}
+    fn external_impuls(
+        &mut self,
+        _impulse: car_parity::Vec3,
+        _pos: car_parity::Vec3,
+        _mode: i32,
+        _axis_mask: car_parity::Vec3,
+    ) {
+    }
+    fn external_force(
+        &mut self,
+        _force: car_parity::Vec3,
+        _pos: car_parity::Vec3,
+        _mode: i32,
+        _axis_mask: car_parity::Vec3,
+    ) {
+    }
+    fn do_collision(
+        &mut self,
+        _other_actor: car_parity::ActorId,
+        _restitution: f32,
+        _v1: car_parity::Vec3,
+        _v2: car_parity::Vec3,
+        _v3: car_parity::Vec3,
+        _f: f32,
+    ) {
+    }
+    fn deform(
+        &mut self,
+        _pos: car_parity::Vec3,
+        _dir: car_parity::Vec3,
+        _radius: f32,
+        _force: f32,
+        _flags: u32,
+        _pos_impuls: Option<car_parity::Vec3>,
+    ) {
+    }
+    fn deform_glass(&mut self, _zone_index: usize, _dir: car_parity::Vec3) {}
+    fn tyre_break_snd(&mut self, _wheel_index: usize) {}
+    fn update_important_variables(&mut self) {}
+    fn prepare_drop_out(
+        &mut self,
+        _car_id: car_parity::ActorId,
+        _zone_index: usize,
+        _velocity: car_parity::Vec3,
+        _impulse: Option<car_parity::Vec3>,
+    ) {
+    }
+    fn prepare_drop_out_wheel(
+        &mut self,
+        _car_id: car_parity::ActorId,
+        _wheel_index: usize,
+        _velocity: car_parity::Vec3,
+        _impulse: Option<car_parity::Vec3>,
+    ) {
+    }
+    fn rand_u32(&mut self) -> u32 {
+        0
+    }
+    fn set_active_car_dropouts(&mut self, _car_id: car_parity::ActorId, _recording: bool) {}
+    fn test_col_hierarchy(
+        &mut self,
+        _dir: car_parity::Vec3,
+        _origin: car_parity::Vec3,
+        _root: car_parity::FrameId,
+    ) -> Option<car_parity::FrameId> {
+        None
+    }
+    fn get_frame_actor(&self, _frm: car_parity::FrameId) -> Option<car_parity::ActorId> {
+        None
+    }
+    fn get_frame_type(&self, _frm: car_parity::FrameId) -> u32 {
+        car_parity::FRAME_VISUAL
+    }
+    fn get_frame_parent(&self, _frm: car_parity::FrameId) -> Option<car_parity::FrameId> {
+        None
+    }
+    fn get_frame_world_pos(&self, _frm: car_parity::FrameId) -> car_parity::Vec3 {
+        car_parity::Vec3::ZERO
+    }
+    fn get_frame_world_matrix(&self, _frm: car_parity::FrameId) -> Option<car_parity::Mat4> {
+        None
+    }
+    fn get_frame_pos(&self, _frm: car_parity::FrameId) -> car_parity::Vec3 {
+        car_parity::Vec3::ZERO
+    }
+    fn set_frame_pos_and_update(&mut self, _frm: car_parity::FrameId, _pos: car_parity::Vec3) {}
+    fn active_camera_world_pos(&self) -> car_parity::Vec3 {
+        self.camera_pos
+    }
+    fn forward_actor_hit(
+        &mut self,
+        _target: car_parity::ActorId,
+        _hit_type: i32,
+        _v1: car_parity::Vec3,
+        _v2: car_parity::Vec3,
+        _v3: car_parity::Vec3,
+        _f: f32,
+        _attacker: Option<car_parity::ActorId>,
+        _part: u32,
+        _frm: Option<car_parity::FrameId>,
+    ) {
+    }
+    fn actor_collision(
+        &mut self,
+        _target: car_parity::ActorId,
+        _car_id: car_parity::ActorId,
+        _v1: car_parity::Vec3,
+        _v2: car_parity::Vec3,
+        _v3: car_parity::Vec3,
+        _f: f32,
+        _frm: Option<car_parity::FrameId>,
+    ) {
+    }
+    fn get_actor_type(&self, _actor: car_parity::ActorId) -> i32 {
+        car_parity::ACTOR_CAR
+    }
+    fn get_actor_speed(&self, _actor: car_parity::ActorId) -> car_parity::Vec3 {
+        car_parity::Vec3::ZERO
+    }
+    fn get_car_velocity(&self, _car: car_parity::ActorId) -> car_parity::Vec3 {
+        self.other_car_vel
+    }
+    fn is_car_traffic(&self, _car: car_parity::ActorId) -> bool {
+        false
+    }
+    fn get_human_property(&self, _human: car_parity::ActorId, _prop: i32) -> f32 {
+        100.0
+    }
+    fn get_r_vel_mass_j(
+        &self,
+        _actor: car_parity::ActorId,
+        _point: car_parity::Vec3,
+        _axis: car_parity::Vec3,
+    ) -> car_parity::RigidBodyColParams {
+        car_parity::RigidBodyColParams {
+            rel: car_parity::Vec3::ZERO,
+            point_vel: self.other_car_vel,
+            mass: self.other_car_mass,
+            rot_response: car_parity::Vec3::ZERO,
+        }
+    }
+    fn shvestky_active(&self) -> bool {
+        false
+    }
+    fn shvestky_car_illegal_path(&mut self, _car_id: car_parity::ActorId) {}
+    fn shvestky_car_collision(
+        &mut self,
+        _car_id: car_parity::ActorId,
+        _coll_id: car_parity::CollId,
+        _speed: f32,
+    ) {
+    }
+    fn traffic_dostal_jsem_ranu_kachlou(
+        &mut self,
+        _car_id: car_parity::ActorId,
+        _hit_frame: car_parity::FrameId,
+    ) {
+    }
+    fn traffic_co_delas_ty_curaku(
+        &mut self,
+        _car_id: car_parity::ActorId,
+        _attacker: Option<car_parity::ActorId>,
+        _val: f32,
+    ) {
+    }
+    fn traffic_co_delas_ty_curaku1(
+        &mut self,
+        _car_id: car_parity::ActorId,
+        _attacker: Option<car_parity::ActorId>,
+        _val: f32,
+    ) {
+    }
+    fn material_body_particle(&self, _material: u8) -> i32 {
+        -1
+    }
+    fn generate_debris(
+        &mut self,
+        pos: car_parity::Vec3,
+        count: i32,
+        size: f32,
+        speed: f32,
+        time: f32,
+        _dir: Option<car_parity::Vec3>,
+    ) {
+        if count > 0 {
+            self.debris_requests.push(DebrisParityRequest {
+                pos: [pos.x, pos.y, pos.z],
+                count,
+                size,
+                speed,
+                time,
+            });
+        }
+    }
+    fn generate_flash(&mut self, init: &car_parity::FlashInit) {
+        self.flash_requests.push(*init);
+    }
+    fn scratch_add(
+        &mut self,
+        car_id: car_parity::ActorId,
+        frm: car_parity::FrameId,
+        _flags: u32,
+        _v1: car_parity::Vec3,
+        _v2: car_parity::Vec3,
+    ) {
+        self.scratches.push((car_id, frm));
+    }
+    fn scratch_delete_from_car(&mut self, car_id: car_parity::ActorId) {
+        self.scratches_deleted.push(car_id);
+    }
+    fn clear_frame_from_fire_hole(&mut self, frm: car_parity::FrameId) {
+        self.fire_holes_cleared.push(frm);
+    }
+    fn create_crash_model(
+        &mut self,
+        _frm: Option<car_parity::FrameId>,
+        _dir: car_parity::Vec3,
+        _vel: car_parity::Vec3,
+        _scale: f32,
+    ) {
+        self.crash_models_created = self.crash_models_created.saturating_add(1);
+    }
+    fn options_particles(&self) -> i32 {
+        car_parity::OPTION_HIGH
+    }
+    fn options_game_sounds(&self) -> i32 {
+        car_parity::OPTION_HIGH
+    }
+    fn create_particle(
+        &mut self,
+        effect: i32,
+        _pos: car_parity::Vec3,
+        _dir: car_parity::Vec3,
+        _variant: i32,
+        _frm: Option<car_parity::FrameId>,
+    ) {
+        if effect == car_parity::PARTICLE_WATER_SPLASH {
+            self.water_splash_triggered = true;
+        }
+    }
+    fn set_game_failed(&mut self, _failed: bool) {}
+    fn wfall_player(&mut self) {}
+    fn play_water_splash_sound(&mut self, _pos: car_parity::Vec3, _sound_id: u32) {
+        self.water_splash_triggered = true;
+    }
+    fn irenka_zapichame_si(
+        &mut self,
+        _irenka_id: car_parity::ActorId,
+        _p0: car_parity::Vec3,
+        _p1: car_parity::Vec3,
+    ) -> bool {
+        false
+    }
+    fn destroy_control_signal(
+        &mut self,
+        _coll_id: car_parity::CollId,
+        _pos: car_parity::Vec3,
+        _from: car_parity::Vec3,
+        _vel: car_parity::Vec3,
+        _driver: Option<car_parity::ActorId>,
+    ) {
+        self.control_signals_destroyed = self.control_signals_destroyed.saturating_add(1);
+    }
+}
+
+struct CrashParityInput {
+    car_actor_id: u32,
+    car_frame_id: u32,
+    car_pos: [f32; 3],
+    car_velocity: [f32; 3],
+    car_forward: [f32; 3],
+    car_right: [f32; 3],
+    car_speed_mps: f32,
+    car_health: f32,
+    speed_drop: f32,
+    world_impact: [f32; 3],
+    world_inward: [f32; 3],
+    world_outward: [f32; 3],
+    other_car_actor_id: Option<u32>,
+    surface_material: u8,
+    coll_flags: u32,
+    candidate_wheel_slot: usize,
+    punctured_wheels: [bool; 4],
+    driven_by_player: bool,
+    inside_view: bool,
+    crash_seed: u32,
+    camera_pos: [f32; 3],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct CrashParityOutcome {
+    col_info: Option<car_parity::ActorColInfoResult>,
+    body_collision_accepted: bool,
+    wheel_collision_accepted: bool,
+    hit_front: bool,
+    hit_rear: bool,
+    water_splash_triggered: bool,
+    crash_models_created: usize,
+    control_signals_destroyed: usize,
+    flash_init: Option<car_parity::FlashInit>,
+    debris_request: Option<DebrisParityRequest>,
+    crash_audio_tier: Option<usize>,
+    crash_audio_intensity: f32,
+    engine_stalled: bool,
+    motor_damage_applied: bool,
+}
+
+fn evaluate_vehicle_crash_parity(input: &CrashParityInput) -> CrashParityOutcome {
+    let safe_drop = if input.speed_drop.is_finite() {
+        input.speed_drop.max(0.0)
+    } else {
+        0.0
+    };
+    let mut car = car_parity::CarCore {
+        actor_id: car_parity::ActorId(input.car_actor_id),
+        frame: car_parity::FrameId(input.car_frame_id),
+        model_frame: car_parity::FrameId(input.car_frame_id),
+        world_pos: car_vec3(input.car_pos),
+        velocity: car_vec3(input.car_velocity),
+        model_dir: car_vec3(input.car_forward),
+        model_right: car_vec3(input.car_right),
+        model_up: car_parity::Vec3::new(0.0, 1.0, 0.0),
+        speed: input.car_speed_mps.abs().max(safe_drop),
+        car_energy: input.car_health.clamp(0.0, 100.0),
+        driven_by_player: input.driven_by_player,
+        wheels: (0..4)
+            .map(|slot| car_parity::CarWheel {
+                frame: car_parity::FrameId(input.car_frame_id.wrapping_add(slot as u32 + 1)),
+                parent: car_parity::FrameId(input.car_frame_id),
+                flags: if input.punctured_wheels[slot] {
+                    car_parity::WHEELF_PUNCTURED
+                } else {
+                    0
+                },
+                ..car_parity::CarWheel::default()
+            })
+            .collect(),
+        ..car_parity::CarCore::default()
+    };
+
+    let (coll_hdr, other_actor_opt) = if let Some(other_id) = input.other_car_actor_id {
+        let actor = car_parity::ActorId(other_id);
+        (
+            car_parity::CollisionHeader {
+                id: car_parity::CollId(other_id.max(1)),
+                flags: input.coll_flags | car_parity::COLLHF_DYNAMIC,
+                material: input.surface_material,
+                frame: Some(car_parity::FrameId(other_id)),
+                owner: Some(actor),
+                owner_type: Some(car_parity::ACTOR_CAR),
+                owner_vehicle_flags: 0,
+            },
+            Some(actor),
+        )
+    } else {
+        (
+            car_parity::CollisionHeader {
+                id: car_parity::CollId(1),
+                flags: input.coll_flags,
+                material: input.surface_material,
+                frame: None,
+                owner: None,
+                owner_type: None,
+                owner_vehicle_flags: 0,
+            },
+            None,
+        )
+    };
+
+    let mut host = LiveCrashParityHost {
+        other_car_mass: 1400.0,
+        other_car_vel: car_parity::Vec3::ZERO,
+        camera_pos: car_vec3(input.camera_pos),
+        ..LiveCrashParityHost::default()
+    };
+
+    let impact_v3 = car_vec3(input.world_impact);
+    let inward_v3 = car_vec3(input.world_inward);
+    let outward_v3 = car_vec3(input.world_outward);
+
+    let col_info = car_parity::CarCore::actor_col_info(&coll_hdr, impact_v3, inward_v3, &host);
+    let body_collision_accepted = car
+        .collision_filter_body(&coll_hdr, impact_v3, outward_v3, &mut host)
+        .is_some();
+    let wheel_collision_accepted = car
+        .collision_filter_wheel(&coll_hdr, input.candidate_wheel_slot.min(3))
+        .is_some();
+
+    let impulse = inward_v3 * (car.mass * safe_drop);
+    let rel_vel = if car.velocity.magnitude() > 0.01 {
+        car.velocity
+    } else {
+        car_parity::Vec3::new(
+            -input.world_inward[0] * safe_drop,
+            0.0,
+            -input.world_inward[2] * safe_drop,
+        )
+    };
+    car.was_collision(
+        impulse,
+        outward_v3,
+        impact_v3,
+        safe_drop,
+        rel_vel,
+        other_actor_opt,
+        Some(&coll_hdr),
+        false,
+        &mut host,
+    );
+
+    let mut veh_fx = veh_fx_parity::VehicleEffectsSounds::new();
+    veh_fx.inside_sounds = input.inside_view;
+    veh_fx.sound_volume = (safe_drop / 12.0).clamp(0.2, 1.0);
+    veh_fx.rng_state = input.crash_seed.max(1);
+    for tier in 0..4 {
+        veh_fx.crash_snd_1_a[tier] = Some(veh_fx_parity::SoundChannel::new("crash_in_1"));
+        veh_fx.crash_snd_2_a[tier] = Some(veh_fx_parity::SoundChannel::new("crash_in_2"));
+        veh_fx.crash_snd_1_b[tier] = Some(veh_fx_parity::SoundChannel::new("crash_out_1"));
+        veh_fx.crash_snd_2_b[tier] = Some(veh_fx_parity::SoundChannel::new("crash_out_2"));
+    }
+    veh_fx.crash_snd(safe_drop, false);
+    veh_fx.damage_vehicle(safe_drop);
+
+    let (bank_1, bank_2) = if input.inside_view {
+        (&veh_fx.crash_snd_1_a, &veh_fx.crash_snd_2_a)
+    } else {
+        (&veh_fx.crash_snd_1_b, &veh_fx.crash_snd_2_b)
+    };
+    let crash_audio_tier = (0..4).find(|&tier| {
+        bank_1[tier]
+            .as_ref()
+            .is_some_and(veh_fx_parity::SoundChannel::is_playing)
+            || bank_2[tier]
+                .as_ref()
+                .is_some_and(veh_fx_parity::SoundChannel::is_playing)
+    });
+    let tier_floor = match crash_audio_tier {
+        Some(0) => 0.25,
+        Some(1) => 0.50,
+        Some(2) => 0.80,
+        Some(_) => 1.0,
+        None => 0.20,
+    };
+    let crash_audio_intensity = ((safe_drop / 12.0).clamp(0.2, 1.0)).max(tier_floor);
+
+    CrashParityOutcome {
+        col_info,
+        body_collision_accepted,
+        wheel_collision_accepted,
+        hit_front: car.hit_front,
+        hit_rear: car.hit_rear,
+        water_splash_triggered: host.water_splash_triggered,
+        crash_models_created: host.crash_models_created,
+        control_signals_destroyed: host.control_signals_destroyed,
+        flash_init: host.flash_requests.first().copied(),
+        debris_request: host.debris_requests.first().copied(),
+        crash_audio_tier,
+        crash_audio_intensity,
+        engine_stalled: veh_fx.engine_stalled,
+        motor_damage_applied: (veh_fx.damage_flags & veh_fx_parity::VEHDAMAGEF_MOTOR) != 0,
+    }
+}
+
+fn record_deform_vehicle_part_parity(
+    car_actor_id: u32,
+    part_frame: FrameKey,
+    impact: [f32; 3],
+    inward: [f32; 3],
+) -> usize {
+    let car = car_parity::CarCore {
+        actor_id: car_parity::ActorId(car_actor_id),
+        frame: car_parity::FrameId(part_frame.0),
+        ..car_parity::CarCore::default()
+    };
+    let mut host = LiveCrashParityHost::default();
+    car.deform_vehicle_part(
+        car_parity::FrameId(part_frame.0),
+        u32::from(car_parity::DEFZONE_BODY),
+        car_vec3(impact),
+        car_vec3(inward),
+        true,
+        &mut host,
+    );
+    host.scratches.len()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RepairParityOutcome {
+    scratches_cleared: usize,
+    fire_holes_cleared: usize,
+}
+
+fn run_vehicle_repair_parity(car_actor_id: u32, car_frame: FrameKey) -> RepairParityOutcome {
+    let car = car_parity::CarCore {
+        actor_id: car_parity::ActorId(car_actor_id),
+        frame: car_parity::FrameId(car_frame.0),
+        ..car_parity::CarCore::default()
+    };
+    let mut host = LiveCrashParityHost::default();
+    car.vehicle_repair(&mut host);
+    RepairParityOutcome {
+        scratches_cleared: host.scratches_deleted.len(),
+        fire_holes_cleared: host.fire_holes_cleared.len(),
+    }
+}
+
+fn convert_car_flash_init(
+    world_impact: [f32; 3],
+    world_outward: [f32; 3],
+    car_fi: &car_parity::FlashInit,
+) -> glass_debris_parity::FlashInit {
+    let blended_dir = sanitize_direction([
+        world_outward[0] + car_fi.dir.x * 0.35,
+        (world_outward[1] + car_fi.dir.y * 0.5).max(0.25),
+        world_outward[2] + car_fi.dir.z * 0.35,
+    ]);
+    glass_debris_parity::FlashInit {
+        count: car_fi.count.clamp(7, MAX_IMPACT_SPARKS as i32),
+        pos: glass_debris_parity::Vec3::new(world_impact[0], world_impact[1], world_impact[2]),
+        drift: car_fi
+            .drift
+            .map(|d| glass_debris_parity::Vec3::new(d.x, d.y, d.z)),
+        dir: glass_debris_parity::Vec3::new(blended_dir[0], blended_dir[1], blended_dir[2]),
+        dir_spread: car_fi.dir_spread,
+        pos_spread: 0.0,
+        speed_min: car_fi.speed_min.max(2.5),
+        speed_max: car_fi.speed_max.max(car_fi.speed_min + 2.0),
+        time_min: car_fi.time_min.max(0.12),
+        time_max: car_fi.time_max.max(car_fi.time_min + 0.08),
+    }
+}
+
+fn sample_crash_debris_burst_parity(
+    req: &DebrisParityRequest,
+    seed: u32,
+) -> Vec<glass_debris_parity::DebrisPiece> {
+    let mut rng = glass_debris_parity::MsvcRng::new(seed.max(1));
+    let mut scene = glass_debris_parity::SceneStore::new();
+    let mut debris_sys = glass_debris_parity::DebrisSystem::default();
+    debris_sys.generate_debris(
+        glass_debris_parity::Vec3::new(req.pos[0], req.pos[1], req.pos[2]),
+        req.count,
+        req.size,
+        req.speed,
+        req.time,
+        None,
+        &mut scene,
+        &mut rng,
+    );
+    debris_sys.debris
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TyreBreakCueParityOutcome {
+    played: bool,
+    wheel_local_pos: [f32; 3],
+    volume: f32,
+}
+
+fn evaluate_tyre_break_audio_parity(slot: usize, inside_view: bool) -> TyreBreakCueParityOutcome {
+    let mut veh_fx = veh_fx_parity::VehicleEffectsSounds::new();
+    veh_fx.sounds_enabled = true;
+    veh_fx.inside_sounds = inside_view;
+    veh_fx.sound_volume = 1.0;
+    veh_fx.tyre_break_snd_a = Some(veh_fx_parity::SoundChannel::new("tyre_break_in"));
+    veh_fx.tyre_break_snd_b = Some(veh_fx_parity::SoundChannel::new("tyre_break_out"));
+    veh_fx.wheels = WHEEL_SLOT_LOCAL_OFFSETS
+        .iter()
+        .map(|&p| veh_fx_parity::WheelState {
+            pos: veh_fx_parity::Vec3::new(p[0], p[1], p[2]),
+            ..veh_fx_parity::WheelState::default()
+        })
+        .collect();
+    veh_fx.tyre_break_snd(slot.min(3));
+    let active = if inside_view {
+        veh_fx.tyre_break_snd_a.as_ref()
+    } else {
+        veh_fx.tyre_break_snd_b.as_ref()
+    };
+    match active {
+        Some(snd) => TyreBreakCueParityOutcome {
+            played: snd.is_playing(),
+            wheel_local_pos: [snd.pos.x, snd.pos.y, snd.pos.z],
+            volume: snd.volume,
+        },
+        None => TyreBreakCueParityOutcome {
+            played: false,
+            wheel_local_pos: [0.0; 3],
+            volume: 0.0,
+        },
+    }
+}
+
+fn on_parity_glass_break_cb(
+    ctx: &mut veh_fx_parity::VehicleCallbackContext,
+    zone: i32,
+    dir: veh_fx_parity::Vec3,
+    sound: Option<&str>,
+) {
+    ctx.broken_glass.push(veh_fx_parity::BreakGlassEvent {
+        zone,
+        dir,
+        sound_name: sound.map(str::to_string),
+    });
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GlassBreakParityOutcome {
+    should_crack: bool,
+    should_shatter: bool,
+    sound_cue: Option<String>,
+}
+
+fn evaluate_glass_break_parity(
+    already_cracked: bool,
+    force_shatter: bool,
+    inside_view: bool,
+    burst_dir: [f32; 3],
+) -> GlassBreakParityOutcome {
+    let dir = sanitize_direction(burst_dir);
+    let mut veh_fx = veh_fx_parity::VehicleEffectsSounds::new();
+    veh_fx.inside_sounds = inside_view;
+    veh_fx.glass_break_sound_a = "glass_break_in".to_string();
+    veh_fx.glass_break_sound_b = "glass_break_out".to_string();
+    veh_fx.set_callback_bg(Some(on_parity_glass_break_cb));
+    veh_fx.deform_zones.push(veh_fx_parity::DeformZone {
+        frame: veh_fx_parity::FrameNode::new(1),
+        mesh: Some(veh_fx_parity::MeshObject {
+            lods: vec![veh_fx_parity::MeshLod {
+                vertices: vec![veh_fx_parity::Vec3::ZERO],
+                fgroup0_material: Some(veh_fx_parity::MaterialHandle {
+                    id: 1,
+                    texture_name: "glass".to_string(),
+                    ref_count: 1,
+                }),
+                ..veh_fx_parity::MeshLod::default()
+            }],
+            ..veh_fx_parity::MeshObject::default()
+        }),
+        material: None,
+        zone_type: veh_fx_parity::DEFZONE_GLASS,
+        flags: 0,
+        full_force: 100.0,
+        min_force: 1.0,
+        max_energy: 100.0,
+        break_energy: 60.0,
+        energy: if already_cracked { 40.0 } else { 100.0 },
+        absorb_pct: 0.0,
+        max_deform_x: 0.5,
+        max_deform_y: 0.5,
+        max_deform_z: 0.5,
+    });
+    let _ = veh_fx.prepare_deform_zone();
+    let force = if force_shatter { 120.0 } else { 55.0 };
+    veh_fx.deform(
+        veh_fx_parity::Vec3::ZERO,
+        veh_fx_parity::Vec3::new(dir[0], dir[1], dir[2]),
+        1.0,
+        force,
+        veh_fx_parity::DEFORMF_FORCE,
+        None,
+    );
+    let hidden = veh_fx
+        .deform_zones
+        .first()
+        .is_some_and(|z| (z.flags & veh_fx_parity::DEFZONEF_HIDDEN) != 0);
+    let should_shatter = hidden || !veh_fx.callback_ctx.broken_glass.is_empty();
+    let should_crack = !should_shatter
+        && veh_fx
+            .deform_zones
+            .first()
+            .is_some_and(|z| z.energy < z.break_energy);
+    let sound_cue = veh_fx
+        .callback_ctx
+        .broken_glass
+        .first()
+        .and_then(|ev| ev.sound_name.clone());
+    GlassBreakParityOutcome {
+        should_crack,
+        should_shatter,
+        sound_cue,
+    }
+}
 
 impl MissionLoadSession {
     /// Consume the one-shot glass-shatter audio trigger set when a vehicle
@@ -90,30 +820,101 @@ impl MissionLoadSession {
                 (l_pt, l_in, w_pt, w_in, false)
             };
 
-        // 1. Real 3D car body vertex deformation + metal-scrape sparks.
-        //    Prefer ported `vehicle_damage::vehicle_do_damage` (`SessionVehicleDamageBackend`)
-        //    with pre-Lock pristine vertex backup when the car has live deform zones;
-        //    fall back cleanly to `deform_car_body_meshes` for synthetic test cars.
+        // 1. VC6 `C_car` crash parity evaluation (`Actor_Col_Info`, `Collision_Filter_Body`,
+        //    `Collision_Filter_Wheel`, `Was_Collision`) + `C_Vehicle` crash audio/damage cues
+        //    (`CrashSnd`, `DamageVehicle`).
         let world_outward = sanitize_direction([-world_inward[0], 0.25, -world_inward[2]]);
         let crash_seed = (self.gameplay_tick.tick_count as u32).wrapping_add(1);
         let car_actor = self.hit_car_actor(car_frame).ok().flatten();
-        let native_outcome = if let (Some(actor), Some(loader)) = (car_actor, self.loader.as_mut())
+        let car_pw = self.gameplay_tick.punctured_wheels_for_car(car_frame);
+        let base_flat_slot = if car_local_impact[0] > 0.08 || car_local_inward[0] < -0.15 {
+            1 // FR
+        } else if car_local_impact[0] < -0.08 || car_local_inward[0] > 0.15 || !car_pw[0] {
+            0 // FL
+        } else {
+            1 // FR
+        };
+        let other_car_actor_id = coll_res.and_then(|c| {
+            c.vehicle_contact
+                .map(|vc| vc.frame.0)
+                .or_else(|| c.hit_traffic.then_some(u32::MAX - 1))
+        });
+        let surface_material = if coll_res
+            .is_some_and(|c| c.hit_curb && !c.hit_wall && !c.hit_traffic && c.vehicle_contact.is_none())
         {
-            if let Ok((car, services)) = loader.content.actors.world.car_and_services_mut(actor) {
-                let radius = (0.70 + intensity * 0.75).clamp(0.70, 1.45);
-                let strength = (speed_drop * 180.0).clamp(150.0, 4500.0);
-                crate::session_vehicle_native_sim::apply_native_vehicle_damage(
-                    car,
-                    services,
-                    &mut self.arena,
-                    Some(self.installation.as_ref()),
-                    &mut self.gameplay_tick.vehicle_deform_backup,
-                    world_impact,
-                    world_inward,
-                    radius,
-                    strength,
-                    crash_seed,
-                )
+            car_parity::MAT_SIDEWALK as u8
+        } else {
+            0
+        };
+        let signed_speed = self.gameplay_tick.car_speed_mps;
+        let car_velocity = flush_vec3([fwd_xz[0] * signed_speed, 0.0, fwd_xz[1] * signed_speed]);
+        let inside_view = self.gameplay_tick.camera_distance_mode == 2;
+        let parity_outcome = evaluate_vehicle_crash_parity(&CrashParityInput {
+            car_actor_id: car_actor.map_or(car_frame.0, |a| a.identity()),
+            car_frame_id: car_frame.0,
+            car_pos,
+            car_velocity,
+            car_forward: [fwd_xz[0], 0.0, fwd_xz[1]],
+            car_right: [right_xz[0], 0.0, right_xz[1]],
+            car_speed_mps: signed_speed,
+            car_health: self.gameplay_tick.combat.car_health,
+            speed_drop,
+            world_impact,
+            world_inward,
+            world_outward,
+            other_car_actor_id,
+            surface_material,
+            coll_flags: 0,
+            candidate_wheel_slot: base_flat_slot,
+            punctured_wheels: car_pw,
+            driven_by_player: self.gameplay_tick.in_car == car_actor,
+            inside_view,
+            crash_seed,
+            camera_pos: self.game_inline.player_pos(),
+        });
+        if parity_outcome.crash_audio_tier.is_some()
+            || parity_outcome.water_splash_triggered
+            || parity_outcome.crash_models_created > 0
+            || parity_outcome.control_signals_destroyed > 0
+        {
+            self.gameplay_tick.crash_audio_intensity = self
+                .gameplay_tick
+                .crash_audio_intensity
+                .max(parity_outcome.crash_audio_intensity);
+        }
+        if parity_outcome.engine_stalled && parity_outcome.motor_damage_applied {
+            self.gameplay_tick.engine_smoke_alpha =
+                self.gameplay_tick.engine_smoke_alpha.max(0.55);
+        }
+        let restitution_scale = parity_outcome
+            .col_info
+            .map_or(1.0, |info| info.f2.abs().clamp(1.0, 1.3));
+
+        // 2. Real 3D car body vertex deformation + VC6 `C_Debris::GenerateFlash` sparks.
+        //    Prefer ported `vehicle_damage::vehicle_do_damage` (`SessionVehicleDamageBackend`)
+        //    with pre-Lock pristine vertex backup when the car has live deform zones;
+        //    fall back cleanly to `deform_car_body_meshes` for synthetic test cars.
+        let native_outcome = if parity_outcome.body_collision_accepted {
+            if let (Some(actor), Some(loader)) = (car_actor, self.loader.as_mut()) {
+                if let Ok((car, services)) = loader.content.actors.world.car_and_services_mut(actor)
+                {
+                    let radius = (0.70 + intensity * 0.75).clamp(0.70, 1.45);
+                    let strength = (speed_drop * 180.0).clamp(150.0, 4500.0);
+                    crate::session_vehicle_native_sim::apply_native_vehicle_damage(
+                        car,
+                        services,
+                        &mut self.arena,
+                        Some(self.installation.as_ref()),
+                        &mut self.gameplay_tick.vehicle_deform_backup,
+                        world_impact,
+                        world_inward,
+                        radius,
+                        strength,
+                        crash_seed,
+                    )
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -126,6 +927,12 @@ impl MissionLoadSession {
         if let Some(outcome) = native_outcome {
             if outcome.vertices_modified {
                 let _ = self.arena.publish_runtime_buffers();
+                let _ = record_deform_vehicle_part_parity(
+                    car_actor.map_or(car_frame.0, |a| a.identity()),
+                    car_frame,
+                    world_impact,
+                    world_inward,
+                );
                 self.record_vehicle_dent(
                     car_frame,
                     crate::binary_savegame::BinaryVehicleDent {
@@ -157,7 +964,7 @@ impl MissionLoadSession {
                 self.gameplay_tick.engine_smoke_alpha =
                     self.gameplay_tick.engine_smoke_alpha.max(0.55);
             }
-        } else {
+        } else if parity_outcome.body_collision_accepted {
             self.deform_car_body_meshes(
                 car_frame,
                 car_local_impact,
@@ -169,26 +976,50 @@ impl MissionLoadSession {
                 None,
             );
         }
-        self.emit_crash_metal_sparks(world_impact, world_outward, 7);
 
-        // 2. Heavy crash tire puncture (`speed_drop > 9.5` or `car_health < 35.0`).
-        if speed_drop > 9.5 || self.gameplay_tick.combat.car_health < 35.0 {
-            let car_pw = self.gameplay_tick.punctured_wheels_for_car(car_frame);
-            let flat_slot = if car_local_impact[0] > 0.08 || car_local_inward[0] < -0.15 {
-                1 // FR
-            } else if car_local_impact[0] < -0.08 || car_local_inward[0] > 0.15 || !car_pw[0] {
-                0 // FL
-            } else {
-                1 // FR
-            };
-            self.gameplay_tick.set_wheel_punctured(car_frame, flat_slot);
-            self.tuck_punctured_wheel_slot_under_car(car_frame, flat_slot);
+        let debris_boost = parity_outcome
+            .debris_request
+            .as_ref()
+            .and_then(|req| {
+                sample_crash_debris_burst_parity(req, crash_seed)
+                    .first()
+                    .map(|p| p.velocity.magnitude())
+            })
+            .filter(|v| v.is_finite() && *v > 0.1)
+            .map_or(1.0, |speed| (speed / 6.0).clamp(0.85, 1.35));
+        if let Some(car_fi) = parity_outcome.flash_init {
+            let flash_init = convert_car_flash_init(world_impact, world_outward, &car_fi);
+            self.emit_crash_metal_sparks_from_flash_init(
+                world_impact,
+                &flash_init,
+                restitution_scale * debris_boost,
+            );
+        } else {
+            self.emit_crash_metal_sparks(world_impact, world_outward, 7);
         }
 
-        // 3. Heavy crash windshield / nearest intact glass frame damage (`speed_drop > 6.5`):
+        // 3. Heavy crash tire puncture (`speed_drop > 9.5` or `car_health < 35.0`),
+        //    gated by VC6 `C_car::Collision_Filter_Wheel`.
+        if parity_outcome.wheel_collision_accepted
+            && (speed_drop > 9.5 || self.gameplay_tick.combat.car_health < 35.0)
+        {
+            let flat_slot =
+                if parity_outcome.hit_rear && !parity_outcome.hit_front && car_pw[0] && car_pw[1] {
+                    if !car_pw[2] {
+                        2 // RL
+                    } else {
+                        3 // RR
+                    }
+                } else {
+                    base_flat_slot
+                };
+            self.puncture_vehicle_wheel(car_frame, flat_slot);
+        }
+
+        // 4. Heavy crash windshield / nearest intact glass frame damage (`speed_drop > 6.5`):
         // moderate crash (`6.5 < speed_drop <= 12.5`) cracks first; severe crash
         // (`speed_drop > 12.5`) shatters immediately (`force_shatter = true`).
-        if !glass_handled_by_native && speed_drop > 6.5 {
+        if !glass_handled_by_native && parity_outcome.body_collision_accepted && speed_drop > 6.5 {
             let force_shatter = speed_drop > SEVERE_CRASH_GLASS_SHATTER_SPEED_DROP;
             self.shatter_car_windshield_or_nearest_glass(
                 car_frame,
@@ -197,7 +1028,7 @@ impl MissionLoadSession {
                 force_shatter,
             );
         }
-        if !parts_handled_by_native {
+        if !parts_handled_by_native && parity_outcome.body_collision_accepted {
             self.detach_crash_parts(car_frame, world_impact, speed_drop);
         }
     }
@@ -390,7 +1221,8 @@ impl MissionLoadSession {
 
         let crash_salt =
             saved_seed.unwrap_or_else(|| (self.gameplay_tick.tick_count as u32).wrapping_add(1));
-        for &(_mesh_frame, level_key, num_vertices, ref mesh_world) in &targets {
+        let mut deformed_part_frames: Vec<FrameKey> = Vec::new();
+        for &(mesh_frame, level_key, num_vertices, ref mesh_world) in &targets {
             let Some(orig_verts) = self.gameplay_tick.vehicle_deform_backup.get(level_key) else {
                 continue;
             };
@@ -402,6 +1234,7 @@ impl MissionLoadSession {
             };
             let local_impact = world_point_to_matrix_local(mesh_world, effective_world_impact);
             let local_inward = world_dir_to_matrix_local(mesh_world, world_inward);
+            let mut modified_mesh = false;
 
             for (i, &orig) in orig_verts.iter().take(num_vertices).enumerate() {
                 let Ok([cur, _]) = res.game_vertex_position_normal(window, i) else {
@@ -414,6 +1247,7 @@ impl MissionLoadSession {
                 if !dist.is_finite() || dist >= radius {
                     continue;
                 }
+                modified_mesh = true;
                 let t = (1.0 - dist / radius).clamp(0.0, 1.0);
                 let falloff = t * t;
                 let base_push = (0.07 + intensity * 0.16) * falloff;
@@ -449,11 +1283,22 @@ impl MissionLoadSession {
                 let _ = res.game_write_vertex_word(window, i, 1, next[1]);
                 let _ = res.game_write_vertex_word(window, i, 2, next[2]);
             }
+            if modified_mesh {
+                deformed_part_frames.push(mesh_frame);
+            }
         }
 
         if locked_any {
             let _ = res.game_unlock_frame_buffers();
             if saved_seed.is_none() {
+                for part_frame in deformed_part_frames {
+                    let _ = record_deform_vehicle_part_parity(
+                        car_frame.0,
+                        part_frame,
+                        effective_world_impact,
+                        world_inward,
+                    );
+                }
                 if let Some(matrix) = car_world {
                     self.record_vehicle_dent(
                         car_frame,
@@ -478,25 +1323,54 @@ impl MissionLoadSession {
         world_outward: [f32; 3],
         count: usize,
     ) {
-        if !world_point.iter().all(|v| v.is_finite()) {
+        if !world_point.iter().all(|v| v.is_finite()) || count == 0 {
             return;
         }
         let out = sanitize_direction(world_outward);
-        let right = sanitize_direction([out[2], 0.0, -out[0]]);
-        let seed_base = (self.gameplay_tick.tick_count as u32).wrapping_add(17);
-        for i in 0..count {
-            let h0 = deform_hash_signed(i, seed_base);
-            let h1 = deform_hash_signed(i, seed_base.wrapping_add(3));
-            let h2 = deform_hash_signed(i, seed_base.wrapping_add(7));
-            let speed_out = 2.2 + (h0 * 0.5 + 0.5) * 3.8;
-            let speed_lat = h1 * 2.6;
-            let speed_up = 1.4 + (h2 * 0.5 + 0.5) * 2.8;
+        let init = glass_debris_parity::FlashInit {
+            count: count.min(MAX_IMPACT_SPARKS) as i32,
+            pos: glass_debris_parity::Vec3::new(world_point[0], world_point[1], world_point[2]),
+            drift: None,
+            dir: glass_debris_parity::Vec3::new(out[0], out[1], out[2]),
+            dir_spread: 0.85,
+            pos_spread: 0.0,
+            speed_min: 3.5,
+            speed_max: 6.5,
+            time_min: 0.24,
+            time_max: 0.42,
+        };
+        self.emit_crash_metal_sparks_from_flash_init(world_point, &init, 1.0);
+    }
+
+    fn emit_crash_metal_sparks_from_flash_init(
+        &mut self,
+        world_point: [f32; 3],
+        init: &glass_debris_parity::FlashInit,
+        speed_scale: f32,
+    ) {
+        if !world_point.iter().all(|v| v.is_finite()) || init.count <= 0 {
+            return;
+        }
+        let seed_base = (self.gameplay_tick.tick_count as u32)
+            .wrapping_mul(17)
+            .wrapping_add(17);
+        let mut rng = glass_debris_parity::MsvcRng::new(seed_base);
+        let mut debris_sys = glass_debris_parity::DebrisSystem::default();
+        debris_sys.generate_flash(init, &mut rng);
+
+        let scale = if speed_scale.is_finite() {
+            speed_scale.clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
+        let origin = flush_vec3(world_point);
+        for flash in &debris_sys.flashes {
             let vel = flush_vec3([
-                out[0] * speed_out + right[0] * speed_lat,
-                out[1] * speed_out + speed_up,
-                out[2] * speed_out + right[2] * speed_lat,
+                flash.head_speed.x * scale,
+                (flash.head_speed.y * scale).max(0.8),
+                flash.head_speed.z * scale,
             ]);
-            let life_ms = 240 + ((i as u32 * 37 + seed_base) % 180);
+            let life_ms = ((flash.life_time * 1000.0).round() as u32).clamp(120, 600);
             let sparks = &mut self.gameplay_tick.ballistics_fx.sparks;
             while sparks.len() >= MAX_IMPACT_SPARKS {
                 sparks.remove(0);
@@ -504,11 +1378,11 @@ impl MissionLoadSession {
             sparks.push(ImpactSpark {
                 x_norm: 0.5,
                 y_norm: 0.5,
-                vx_norm: flush_pc24(h1 * 0.25),
-                vy_norm: flush_pc24(-0.12 - (h2 * 0.5 + 0.5) * 0.18),
+                vx_norm: flush_pc24((vel[0] * 0.05).clamp(-0.35, 0.35)),
+                vy_norm: flush_pc24((-0.12 - vel[1].abs() * 0.04).clamp(-0.40, -0.08)),
                 age_ms: 0,
                 life_ms,
-                world_pos: Some(flush_vec3(world_point)),
+                world_pos: Some(origin),
                 world_vel: Some(vel),
             });
         }
@@ -519,6 +1393,18 @@ impl MissionLoadSession {
         if backups.is_empty() {
             return;
         }
+        let repaired_actor = self.tracked_vehicle_actor();
+        let repaired_frame = repaired_actor
+            .and_then(|actor| self.resolve_live_actor_frame(actor))
+            .unwrap_or(FrameKey(0));
+        let repair_parity = run_vehicle_repair_parity(
+            repaired_actor.map_or(repaired_frame.0, |a| a.identity()),
+            repaired_frame,
+        );
+        let _ = (
+            repair_parity.scratches_cleared,
+            repair_parity.fire_holes_cleared,
+        );
         let Some(res) = self.arena.loaded_visual_resources_mut() else {
             return;
         };
@@ -570,9 +1456,13 @@ impl MissionLoadSession {
     }
 
     /// Puncture a specific wheel slot (`0=FL, 1=FR, 2=RL, 3=RR`) on `car_frame`,
-    /// recording the puncture state and applying visual tire droop tuck.
+    /// recording the puncture state, routing VC6 `C_Vehicle::TyreBreakSnd` cue
+    /// parameters, and applying visual tire droop tuck.
     pub(crate) fn puncture_vehicle_wheel(&mut self, car_frame: FrameKey, slot: usize) {
         if slot < 4 {
+            let inside_view = self.gameplay_tick.camera_distance_mode == 2;
+            let cue = evaluate_tyre_break_audio_parity(slot, inside_view);
+            let _ = (cue.played, cue.wheel_local_pos, cue.volume);
             self.gameplay_tick.set_wheel_punctured(car_frame, slot);
             self.tuck_punctured_wheel_slot_under_car(car_frame, slot);
         }
@@ -600,6 +1490,10 @@ impl MissionLoadSession {
                 let _ = self.arena.set_frame_position(frame, orig_pos);
                 let _ = self.arena.update_frame(frame);
             }
+        }
+        for &car_frame_id in self.gameplay_tick.punctured_wheels_by_car.keys() {
+            let repair = run_vehicle_repair_parity(car_frame_id, FrameKey(car_frame_id));
+            let _ = (repair.scratches_cleared, repair.fire_holes_cleared);
         }
         self.gameplay_tick.punctured_wheels_by_car.clear();
         self.gameplay_tick.punctured_wheel_spark_positions.clear();
@@ -703,10 +1597,20 @@ impl MissionLoadSession {
             .cracked_glass_frames
             .iter()
             .any(|rec| rec.frame == frame);
-        if !already_cracked && !force_shatter && self.try_crack_glass_frame(frame, burst_dir) {
+        let inside_view = self.gameplay_tick.camera_distance_mode == 2;
+        let glass_decision =
+            evaluate_glass_break_parity(already_cracked, force_shatter, inside_view, burst_dir);
+        if glass_decision.should_crack
+            && !glass_decision.should_shatter
+            && self.try_crack_glass_frame(frame, burst_dir)
+        {
             return true;
         }
-        self.shatter_glass_frame(frame, burst_dir)
+        let shattered = self.shatter_glass_frame(frame, burst_dir);
+        if shattered && glass_decision.sound_cue.is_some() {
+            self.gameplay_tick.pending_glass_shatter_sfx = true;
+        }
+        shattered
     }
 
     fn try_crack_glass_frame(&mut self, frame: FrameKey, burst_dir: [f32; 3]) -> bool {
@@ -858,11 +1762,10 @@ impl MissionLoadSession {
         }
         let cracked_materials: Vec<MaterialKey> =
             material_map.iter().map(|&(_, created)| created).collect();
-        let lookup_cracked = |orig: MaterialKey| -> MaterialKey {
+        let lookup_cracked = |orig: MaterialKey| -> Option<MaterialKey> {
             material_map
                 .iter()
                 .find_map(|&(o, c)| (o == orig).then_some(c))
-                .expect("every planned original material has a cracked material clone")
         };
 
         let (saved_orig_mesh, saved_cracked_mesh, swaps) = if is_shared {
@@ -900,7 +1803,11 @@ impl MissionLoadSession {
                         release_created(res);
                         return false;
                     };
-                    let cracked_mat = lookup_cracked(orig_material);
+                    let Some(cracked_mat) = lookup_cracked(orig_material) else {
+                        let _ = res.deform_release_mesh(cracked_mesh);
+                        release_created(res);
+                        return false;
+                    };
                     if res
                         .game_set_group_material(dup_fg, Some(cracked_mat))
                         .is_err()
@@ -951,7 +1858,11 @@ impl MissionLoadSession {
                     failed = true;
                     break;
                 }
-                let cracked_mat = lookup_cracked(orig_material);
+                let Some(cracked_mat) = lookup_cracked(orig_material) else {
+                    let _ = res.deform_release_material(orig_material);
+                    failed = true;
+                    break;
+                };
                 if res
                     .game_set_group_material(orig_fg, Some(cracked_mat))
                     .is_err()
@@ -1047,6 +1958,9 @@ impl MissionLoadSession {
         count: usize,
         small_chips: bool,
     ) {
+        if count == 0 {
+            return;
+        }
         let origin = self
             .arena
             .frame_world_position(frame)
@@ -1057,49 +1971,58 @@ impl MissionLoadSession {
         let right = sanitize_direction([dir[2], 0.0, -dir[0]]);
         let seed_base = (self.gameplay_tick.tick_count as u32)
             .wrapping_mul(31)
-            .wrapping_add(frame.0);
+            .wrapping_add(frame.0)
+            .max(1);
 
-        for i in 0..count {
-            let h0 = deform_hash_signed(i, seed_base);
-            let h1 = deform_hash_signed(i, seed_base.wrapping_add(5));
-            let h2 = deform_hash_signed(i, seed_base.wrapping_add(11));
-            let h3 = deform_hash_signed(i, seed_base.wrapping_add(19));
+        let (base_size, scatter_speed, vel_scale, fwd_boost, spread, vert_spread) = if small_chips {
+            (0.035_f32, 0.9_f32, 2.0_f32, 1.2_f32, 0.08_f32, 0.06_f32)
+        } else {
+            (0.078_f32, 1.4_f32, 3.6_f32, 2.0_f32, 0.22_f32, 0.16_f32)
+        };
 
-            let spread = if small_chips { 0.08 } else { 0.22 };
-            let vert_spread = if small_chips { 0.06 } else { 0.16 };
+        let mut rng = glass_debris_parity::MsvcRng::new(seed_base);
+        let mut parity_scene = glass_debris_parity::SceneStore::new();
+        let mut debris_sys = glass_debris_parity::DebrisSystem::default();
+        debris_sys.generate_debris(
+            glass_debris_parity::Vec3::new(origin[0], origin[1], origin[2]),
+            count.min(MAX_GLASS_SHARDS) as i32,
+            base_size,
+            scatter_speed,
+            vel_scale,
+            None,
+            &mut parity_scene,
+            &mut rng,
+        );
+
+        for piece in &debris_sys.debris {
+            let u0 = (rng.next_rand() as f32 / 32767.0) * 2.0 - 1.0;
+            let u1 = (rng.next_rand() as f32 / 32767.0) * 2.0 - 1.0;
             let pos = flush_vec3([
-                origin[0] + right[0] * (h0 * spread) + dir[0] * 0.05,
-                origin[1] + h1 * vert_spread,
-                origin[2] + right[2] * (h0 * spread) + dir[2] * 0.05,
+                origin[0] + right[0] * (u0 * spread) + dir[0] * 0.05,
+                origin[1] + u1 * vert_spread,
+                origin[2] + right[2] * (u0 * spread) + dir[2] * 0.05,
             ]);
-            let (fwd_spd, lat_spd, up_spd, half_size, lifetime_ms) = if small_chips {
-                (
-                    0.9 + (h2 * 0.5 + 0.5) * 1.8,
-                    h0 * 1.2,
-                    0.5 + (h1 * 0.5 + 0.5) * 1.4,
-                    flush_pc24(0.015 + (h2 * 0.5 + 0.5) * 0.025),
-                    600 + ((i as u32 * 53 + seed_base) % 501),
-                )
-            } else {
-                (
-                    1.4 + (h2 * 0.5 + 0.5) * 3.2,
-                    h0 * 2.4,
-                    0.8 + (h1 * 0.5 + 0.5) * 2.6,
-                    flush_pc24(0.03 + (h2 * 0.5 + 0.5) * 0.06),
-                    1200 + ((i as u32 * 53 + seed_base) % 1001),
-                )
-            };
             let vel = flush_vec3([
-                dir[0] * fwd_spd + right[0] * lat_spd,
-                dir[1] * fwd_spd + up_spd,
-                dir[2] * fwd_spd + right[2] * lat_spd,
+                piece.velocity.x + dir[0] * fwd_boost,
+                piece.velocity.y + dir[1] * fwd_boost,
+                piece.velocity.z + dir[2] * fwd_boost,
             ]);
-            let rot_angle = wrap_angle((h0 + 1.0) * PI);
-            let rot_vel = flush_pc24(if h3 >= 0.0 {
-                4.5 + h3 * 9.0
+            let piece_half_size = piece
+                .frame
+                .and_then(|fid| parity_scene.frames.get(fid))
+                .and_then(|f| f.mesh)
+                .and_then(|mid| parity_scene.meshes.get(mid))
+                .and_then(|m| m.lods.first())
+                .map(|lod| lod.bbox.max.y)
+                .filter(|&v| v.is_finite() && v > 0.0)
+                .unwrap_or(base_size * 0.85);
+            let rot_angle = wrap_angle((rng.next_rand() as f32 / 32767.0) * TAU);
+            let rot_vel = flush_pc24(piece.roll_speed);
+            let lifetime_ms = if small_chips {
+                600 + rng.rnd(501) as u32
             } else {
-                -4.5 + h3 * 9.0
-            });
+                1200 + rng.rnd(1001) as u32
+            };
 
             let shards = &mut self.gameplay_tick.glass_shards;
             while shards.len() >= MAX_GLASS_SHARDS {
@@ -1110,7 +2033,7 @@ impl MissionLoadSession {
                 vel,
                 rot_angle,
                 rot_vel,
-                half_size,
+                half_size: flush_pc24(piece_half_size),
                 age_ms: 0,
                 lifetime_ms,
             });
@@ -1339,6 +2262,9 @@ impl MissionLoadSession {
         }
 
         for (car_frame, wheel_frame, slot, wpos) in hit_wheels {
+            let inside_view = self.gameplay_tick.camera_distance_mode == 2;
+            let cue = evaluate_tyre_break_audio_parity(slot, inside_view);
+            let _ = (cue.played, cue.wheel_local_pos, cue.volume);
             self.gameplay_tick.set_wheel_punctured(car_frame, slot);
             self.tuck_punctured_wheel_frame(wheel_frame);
             let spark_out = sanitize_direction([-aim_dir[0], 0.35, -aim_dir[2]]);
@@ -1898,6 +2824,253 @@ mod tests {
             *session.gameplay_tick_state(),
             GameplaySessionState::default()
         );
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn phase1_crash_parity_bridge_executes_car_core_filters_col_info_was_collision_and_audio_tiers()
+    {
+        let make_input = |speed_drop: f32,
+                          world_inward: [f32; 3],
+                          other_car_actor_id: Option<u32>,
+                          surface_material: u8,
+                          coll_flags: u32| CrashParityInput {
+            car_actor_id: 42,
+            car_frame_id: 100,
+            car_pos: [0.0, 0.0, 0.0],
+            car_velocity: [0.0, 0.0, speed_drop],
+            car_forward: [0.0, 0.0, 1.0],
+            car_right: [1.0, 0.0, 0.0],
+            car_speed_mps: speed_drop,
+            car_health: 100.0,
+            speed_drop,
+            world_impact: [0.0, 0.55, 1.95],
+            world_inward,
+            world_outward: [-world_inward[0], 0.25, -world_inward[2]],
+            other_car_actor_id,
+            surface_material,
+            coll_flags,
+            candidate_wheel_slot: 0,
+            punctured_wheels: [false; 4],
+            driven_by_player: true,
+            inside_view: false,
+            crash_seed: 7,
+            camera_pos: [0.0, 2.0, -5.0],
+        };
+
+        // 1. Heavy static head-on impact: Actor_Col_Info (800,000 kg, f2 = -1.0),
+        //    Was_Collision (hit_front, debris + flash requests), CrashSnd tier 2, DamageVehicle.
+        let static_heavy =
+            evaluate_vehicle_crash_parity(&make_input(14.0, [0.0, 0.0, -1.0], None, 0, 0));
+        assert!(static_heavy.body_collision_accepted);
+        assert!(static_heavy.wheel_collision_accepted);
+        let static_col = static_heavy.col_info.expect("static Actor_Col_Info");
+        assert_eq!(static_col.mass, 800_000.0);
+        assert_eq!(static_col.f2, -1.0);
+        assert!(static_heavy.hit_front);
+        assert!(!static_heavy.hit_rear);
+        assert_eq!(static_heavy.crash_audio_tier, Some(2));
+        assert!(static_heavy.crash_audio_intensity >= 0.80);
+        assert!(static_heavy.motor_damage_applied);
+        assert!(static_heavy.flash_init.is_some());
+        let debris_req = static_heavy
+            .debris_request
+            .expect("Was_Collision must emit debris request for power > 6");
+        assert_eq!(debris_req.count, 10);
+        let pieces = sample_crash_debris_burst_parity(&debris_req, 7);
+        assert_eq!(pieces.len(), 10);
+        assert!(pieces
+            .iter()
+            .all(|p| p.velocity.is_finite() && p.roll_speed.is_finite()));
+        assert!(pieces.iter().any(|p| p.roll_speed > 7.5));
+
+        // 2. Dynamic car-to-car rear impact: Actor_Col_Info (1400 kg, f2 = -1.2), hit_rear.
+        let car_rear =
+            evaluate_vehicle_crash_parity(&make_input(8.0, [0.0, 0.0, 1.0], Some(99), 0, 0));
+        let car_col = car_rear.col_info.expect("dynamic ACTOR_CAR Actor_Col_Info");
+        assert_eq!(car_col.mass, 1400.0);
+        assert_eq!(car_col.f2, -1.2);
+        assert!(car_rear.hit_rear);
+        assert!(!car_rear.hit_front);
+        assert_eq!(car_rear.crash_audio_tier, Some(1));
+
+        // 3. Surface filtering through Collision_Filter_Body & Collision_Filter_Wheel:
+        //    MAT_WATER_DEATH filters both body & wheel and triggers water splash;
+        //    MAT_MASLOVKA filters both; MAT_CRASH + COLLHF_NONFACE spawns crash model.
+        let water = evaluate_vehicle_crash_parity(&make_input(
+            10.0,
+            [0.0, 0.0, -1.0],
+            None,
+            car_parity::MAT_WATER_DEATH as u8,
+            0,
+        ));
+        assert!(!water.body_collision_accepted);
+        assert!(!water.wheel_collision_accepted);
+        assert!(water.water_splash_triggered);
+
+        let maslovka = evaluate_vehicle_crash_parity(&make_input(
+            10.0,
+            [0.0, 0.0, -1.0],
+            None,
+            car_parity::MAT_MASLOVKA as u8,
+            0,
+        ));
+        assert!(!maslovka.body_collision_accepted);
+        assert!(!maslovka.wheel_collision_accepted);
+
+        let crash_obj = evaluate_vehicle_crash_parity(&make_input(
+            10.0,
+            [0.0, 0.0, -1.0],
+            None,
+            car_parity::MAT_CRASH as u8,
+            car_parity::COLLHF_NONFACE,
+        ));
+        assert!(!crash_obj.body_collision_accepted);
+        assert_eq!(crash_obj.crash_models_created, 1);
+
+        // 4. Extreme crash (> 20 m/s) hits CrashSnd tier 3 and stalls the engine.
+        let extreme =
+            evaluate_vehicle_crash_parity(&make_input(25.0, [0.0, 0.0, -1.0], None, 0, 0));
+        assert_eq!(extreme.crash_audio_tier, Some(3));
+        assert!(extreme.engine_stalled);
+    }
+
+    #[test]
+    fn phase1_debris_and_flash_parity_drive_live_sparks_and_glass_shards() {
+        // Glass parity decision via VehicleEffectsSounds::prepare_deform_zone + set_callback_bg + deform.
+        let stage1 = evaluate_glass_break_parity(false, false, false, [0.0, 0.0, 1.0]);
+        assert!(stage1.should_crack);
+        assert!(!stage1.should_shatter);
+        assert_eq!(stage1.sound_cue, None);
+
+        let stage2_ext = evaluate_glass_break_parity(true, false, false, [0.0, 0.0, 1.0]);
+        assert!(!stage2_ext.should_crack);
+        assert!(stage2_ext.should_shatter);
+        assert_eq!(stage2_ext.sound_cue.as_deref(), Some("glass_break_out"));
+
+        let forced_int = evaluate_glass_break_parity(false, true, true, [0.0, 0.0, 1.0]);
+        assert!(!forced_int.should_crack);
+        assert!(forced_int.should_shatter);
+        assert_eq!(forced_int.sound_cue.as_deref(), Some("glass_break_in"));
+
+        // Live session spark & glass-shard generation through DebrisSystem::generate_flash / generate_debris.
+        let fixture = TestFixture::new("phase1-debris-flash-live");
+        let pane_verts = [[-0.3, 0.0, 0.2], [0.3, 0.0, 0.2], [0.0, 0.4, 0.0]];
+        let pane_tris = [[0, 1, 2]];
+        let car_4ds = four_ds_with_material(&[mesh_frame_bytes(
+            0,
+            [0.0, 1.0, 0.8],
+            b"WINDOW_F",
+            &pane_verts,
+            &pane_tris,
+            None,
+        )]);
+        fixture.write("Models/ParityGlassCar.4ds", &car_4ds);
+        let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+        let (_car, car_frame, _) = spawn_model_actor(
+            &mut session,
+            scene,
+            4,
+            "Models/ParityGlassCar.4ds",
+            [1.0, 0.0, 3.0],
+            [0.0, 0.0, 1.0],
+        );
+        let windshield = find_test_child(&session.arena, car_frame, b"WINDOW_F");
+
+        let hit_pt = [1.0, 0.7, 4.5];
+        session.emit_crash_metal_sparks(hit_pt, [0.0, 0.3, -1.0], 5);
+        assert_eq!(session.gameplay_tick.ballistics_fx.sparks.len(), 5);
+        for spark in &session.gameplay_tick.ballistics_fx.sparks {
+            assert_eq!(spark.world_pos, Some(hit_pt));
+            let vel = spark.world_vel.expect("spark world velocity");
+            assert!(vel.iter().all(|v| v.is_finite()));
+            assert!(vel[1] >= 0.8);
+            assert!((120..=600).contains(&spark.life_ms));
+        }
+
+        assert!(session.crack_or_shatter_glass_frame(windshield, [0.0, 0.0, 1.0], true));
+        assert_eq!(
+            session.gameplay_tick.glass_shards.len(),
+            GLASS_SHATTER_SHARD_COUNT
+        );
+        assert!(session.gameplay_tick.glass_shards.iter().all(|s| {
+            s.pos.iter().all(|v| v.is_finite())
+                && s.vel.iter().all(|v| v.is_finite())
+                && s.rot_vel.is_finite()
+                && s.half_size > 0.0
+        }));
+        assert!(session
+            .gameplay_tick
+            .glass_shards
+            .iter()
+            .any(|s| s.rot_vel.abs() > 7.5));
+
+        session.release_gameplay_tick_host().unwrap();
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn phase1_deform_part_tyre_break_and_vehicle_repair_execute_through_parity() {
+        assert_eq!(
+            record_deform_vehicle_part_parity(7, FrameKey(55), [0.0, 0.5, 1.8], [0.0, 0.0, -1.0]),
+            1
+        );
+        let repair = run_vehicle_repair_parity(7, FrameKey(55));
+        assert_eq!(repair.scratches_cleared, 1);
+        assert_eq!(repair.fire_holes_cleared, 1);
+
+        let ext_cue = evaluate_tyre_break_audio_parity(1, false);
+        assert!(ext_cue.played);
+        assert_eq!(ext_cue.wheel_local_pos, WHEEL_SLOT_LOCAL_OFFSETS[1]);
+        assert_eq!(ext_cue.volume, 1.0);
+
+        let int_cue = evaluate_tyre_break_audio_parity(0, true);
+        assert!(int_cue.played);
+        assert_eq!(int_cue.wheel_local_pos, [0.0, 0.0, 0.0]);
+
+        // Live crash -> puncture -> restore_vehicle_deform_backups / restore_punctured_wheels round-trip.
+        let fixture = TestFixture::new("phase1-crash-repair-live");
+        let body_verts = [
+            [-0.7, 0.2, 1.8],
+            [0.0, 0.6, 1.95],
+            [0.7, 0.2, 1.8],
+        ];
+        let wheel_verts = [[-0.2, 0.0, 0.0], [0.2, 0.0, 0.0], [0.0, 0.3, 0.0]];
+        let car_4ds = four_ds_with_material(&[
+            mesh_frame_bytes(0, [0.0; 3], b"BODY", &body_verts, &[[0, 1, 2]], None),
+            mesh_frame_bytes(0, [-0.75, 0.35, 1.2], b"WHL0", &wheel_verts, &[[0, 1, 2]], None),
+        ]);
+        fixture.write("Models/ParityRepairCar.4ds", &car_4ds);
+        let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+        let (_car, car_frame, _) = spawn_model_actor(
+            &mut session,
+            scene,
+            4,
+            "Models/ParityRepairCar.4ds",
+            [0.0, 0.0, 4.0],
+            [0.0, 0.0, 1.0],
+        );
+
+        session.handle_vehicle_crash(car_frame, 12.0, None);
+        assert!(!session.gameplay_tick.vehicle_deform_backup.is_empty());
+        assert!(session.gameplay_tick.punctured_wheels_for_car(car_frame)[0]);
+        assert!(!session.gameplay_tick.ballistics_fx.sparks.is_empty());
+        assert!(session.gameplay_tick.crash_audio_intensity >= 0.80);
+
+        session.restore_vehicle_deform_backups();
+        session.restore_punctured_wheels();
+        assert!(session.gameplay_tick.vehicle_deform_backup.is_empty());
+        assert!(!session.gameplay_tick.punctured_wheels_for_car(car_frame)[0]);
+
+        session.release_gameplay_tick_host().unwrap();
         session.discard_terminal().unwrap();
         assert_eq!(
             session.owned_counts().unwrap(),

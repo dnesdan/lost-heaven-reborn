@@ -15,11 +15,34 @@ use crate::combat_gameplay::{
     CombatVehicle, VehicleCondition, DEFAULT_CAR_FUEL, DEFAULT_CAR_HEALTH, VEHICLE_ESCAPE_MS,
 };
 use crate::frame_transform::I3DLINK_UPDMATRIX;
-use crate::grenade_explosions::{ExplosionEvent, MAX_ACTIVE_EXPLOSIONS};
+use crate::grenade_explosions::{ExplosionEvent, MAX_ACTIVE_EXPLOSIONS, MAX_EXPLOSION_SMOKE_TRAILS};
 use crate::mission_load_session::collision_response::VehicleContact;
 use crate::native_transform::SMatrix;
 use crate::session_vehicle_audio_bridge::CarWheelFrames;
 use glam::{Quat, Vec3};
+use lhr_decomp_parity::ph_things_wagon_seats::{
+    BBox as PhBBox, CollisionContact as PhCollisionContact, PhHitEvent, PhThing, ThingBoxParams,
+    ThingWheelParams, Vec3 as PhVec3, HIT_EXPLOSION as PH_HIT_EXPLOSION, HIT_SHOT as PH_HIT_SHOT,
+    HIT_STROKE as PH_HIT_STROKE,
+};
+use lhr_decomp_parity::vc6_airplane_physics_parity::{
+    ActiveActorInfo as AirplaneActiveActorInfo, ActorWorld as ParityActorWorld,
+    Airplane as ParityAirplane, AirplaneWorld as ParityAirplaneWorld, BBox as ParityBBox,
+    CollisionEvent as ParityCollisionEvent, CrashActorsRequest, CrashObj as ParityCrashObj,
+    CrashObjWorld, DebrisInit, DynamicCollObject as ParityDynCollObject, ExplosionSpawn,
+    FireSpawn, FlashInit, HitEvent as ParityHitEvent, Mat4 as ParityMat4,
+    ParticleSpawn as ParityParticleSpawn, PhysicsWorld as ParityPhysicsWorld, Quat as ParityQuat,
+    SphereSweepHit, SphereSweepQuery, Vec3 as ParityVec3, WebConn as ParityWebConn, CRASHF_DEBRIS,
+    CRASHF_DESTROY, CRASHF_EXPLODE, CRASHF_FIRE, CRASHF_HEALTH, CRASHF_SPARKS,
+    HIT_EXPLOSION as PARITY_HIT_EXPLOSION, HIT_SHOT as PARITY_HIT_SHOT,
+    OPTION_HIGH as PARITY_OPTION_HIGH,
+};
+use lhr_decomp_parity::vc6_world_fx_actors_parity::{
+    ActorBase as FxActorBase, BBox as FxBBox, BottleWorldHost, BoxNewActor, BoxNewHost,
+    CollisionEvent as FxCollisionEvent, DropOutActor, DropOutHost, DynCollObject as FxDynColl,
+    HitEvent as FxHitEvent, LineHitResult as FxLineHitResult, Mat3 as FxMat3, MsvcrtRng,
+    Quat as FxQuat, SmokeTrailActor, Vec3 as FxVec3, ACTSTATE_NONE as FX_ACTSTATE_NONE,
+};
 
 #[path = "player_sight.rs"]
 mod player_sight;
@@ -64,6 +87,8 @@ struct Vehicle {
     hit_actor: Option<ActorReferenceId>,
     hit_pending: bool,
     wreck_actor: Option<ActorReferenceId>,
+    /// VC6-matched `C_crash_obj` destructible state machine for this vehicle.
+    crash_obj: ParityCrashObj,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -97,6 +122,8 @@ struct DetachedPart {
     spin: Vec3,
     ground_y: f32,
     age_ms: u32,
+    /// VC6-matched `C_DropOut` lifecycle & fading state for this detached part.
+    dropout: DropOutActor,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -113,6 +140,803 @@ pub(super) struct VehicleDamageState {
     explosion_audio: VecDeque<[f32; 3]>,
     /// One host police cue. Actor and world damage is already complete.
     script_blast_near: bool,
+    /// Running count passed to `C_crash_obj::GameInit`.
+    crash_obj_count: i32,
+    /// Live VC6 `C_smoke_trail` debris actors launched by vehicle explosions.
+    smoke_trails: Vec<SmokeTrailActor>,
+    /// Live VC6 `C_box_new` prop hit/collision parity records.
+    box_props: Vec<BoxNewActor>,
+    /// Live VC6 `C_airplane` engine-damage & particle parity actors.
+    airplanes: Vec<ParityAirplane>,
+}
+
+fn build_phthing_for_part(
+    kind: PartKind,
+    pos: Vec3,
+    velocity: Vec3,
+    spin: Vec3,
+) -> PhThing {
+    let mut ph = PhThing::new();
+    let ph_vel = PhVec3::new(velocity.x, velocity.y, velocity.z);
+    if matches!(kind, PartKind::Wheel(_)) {
+        ph.init_wheel(ThingWheelParams {
+            radius: 0.34,
+            width: 0.22,
+            weight: 14.0,
+            velocity: ph_vel,
+            friction: 0.45,
+            rolling_friction: 0.04,
+        });
+    } else {
+        let half = match kind {
+            PartKind::Hood | PartKind::Door => 0.45,
+            PartKind::Bumper | PartKind::Wing => 0.35,
+            PartKind::Light | PartKind::Mirror | PartKind::LicensePlate => 0.16,
+            PartKind::Wheel(_) => 0.34,
+        };
+        let weight = match kind {
+            PartKind::Hood | PartKind::Door => 16.0,
+            PartKind::Bumper | PartKind::Wing => 12.0,
+            PartKind::Light | PartKind::Mirror | PartKind::LicensePlate => 6.0,
+            PartKind::Wheel(_) => 14.0,
+        };
+        ph.init_box(
+            ThingBoxParams {
+                weight,
+                velocity: ph_vel,
+                friction: 0.45,
+            },
+            PhBBox {
+                min: PhVec3::new(-half, -0.08, -half),
+                max: PhVec3::new(half, 0.08, half),
+            },
+        );
+    }
+    ph.pos = PhVec3::new(pos.x, pos.y, pos.z);
+    ph.center = ph.pos;
+    ph.has_center_offset = false;
+    ph.rot_velocity = PhVec3::new(spin.x, spin.y, spin.z);
+    ph.bounce = 1.32;
+    ph
+}
+
+struct DetachedDropOutHost {
+    frame_id: u32,
+    ph: PhThing,
+    rot: FxQuat,
+}
+
+impl DetachedDropOutHost {
+    fn new(
+        frame_id: u32,
+        kind: PartKind,
+        pos: Vec3,
+        velocity: Vec3,
+        spin: Vec3,
+        rotation: Quat,
+    ) -> Self {
+        let [x, y, z, w] = rotation.to_array();
+        Self {
+            frame_id,
+            ph: build_phthing_for_part(kind, pos, velocity, spin),
+            rot: FxQuat::new(w, x, y, z),
+        }
+    }
+
+    fn glam_velocity(&self) -> Option<Vec3> {
+        let v = Vec3::new(self.ph.velocity.x, self.ph.velocity.y, self.ph.velocity.z);
+        v.is_finite().then_some(v)
+    }
+
+    fn glam_spin(&self) -> Option<Vec3> {
+        let s = Vec3::new(
+            self.ph.rot_velocity.x,
+            self.ph.rot_velocity.y,
+            self.ph.rot_velocity.z,
+        );
+        s.is_finite().then_some(s)
+    }
+}
+
+impl DropOutHost for DetachedDropOutHost {
+    fn create_visual(&mut self, _visual_type: u32) -> u32 {
+        self.frame_id
+    }
+
+    fn duplicate_frame(&mut self, _dst: u32, _src: u32) {}
+
+    fn set_frame_on(&mut self, _frame: u32, _on: bool) {}
+
+    fn frame_world_pos(&self, _frame: u32) -> FxVec3 {
+        FxVec3::new(self.ph.pos.x, self.ph.pos.y, self.ph.pos.z)
+    }
+
+    fn frame_world_rot(&self, _frame: u32) -> FxQuat {
+        self.rot
+    }
+
+    fn frame_world_scale(&self, _frame: u32) -> FxVec3 {
+        FxVec3::new(1.0, 1.0, 1.0)
+    }
+
+    fn frame_local_pos(&self, _frame: u32) -> FxVec3 {
+        FxVec3::new(self.ph.pos.x, self.ph.pos.y, self.ph.pos.z)
+    }
+
+    fn frame_local_rot(&self, _frame: u32) -> FxQuat {
+        self.rot
+    }
+
+    fn set_frame_pos(&mut self, _frame: u32, pos: FxVec3) {
+        self.ph.pos = PhVec3::new(pos.x, pos.y, pos.z);
+        self.ph.center = self.ph.pos;
+    }
+
+    fn set_frame_rot(&mut self, _frame: u32, rot: FxQuat) {
+        self.rot = rot;
+    }
+
+    fn set_frame_scale(&mut self, _frame: u32, _scale: FxVec3) {}
+
+    fn set_frame_sector(&mut self, _frame: u32) {}
+
+    fn update_frame(&mut self, _frame: u32) {}
+
+    fn link_frame_to(&mut self, _frame: u32, _parent: Option<u32>, _flags: u32) {}
+
+    fn release_frame(&mut self, _frame: u32) {}
+
+    fn phthing_init(&mut self, _frame: u32) -> bool {
+        true
+    }
+
+    fn phthing_ai(&mut self, _time: u32) {}
+
+    fn phthing_update(&mut self, _time: u32) {}
+
+    fn phthing_collision(&mut self, event: &FxCollisionEvent) -> bool {
+        let mut vel = self.ph.velocity;
+        let mut rot_vel = self.ph.rot_velocity;
+        let contact = PhCollisionContact {
+            normal: PhVec3::new(event.v3.x, event.v3.y, event.v3.z),
+            point: PhVec3::new(event.v1.x, event.v1.y, event.v1.z),
+            time: event.force.max(0.001),
+            index: 0,
+            actor_id: None,
+        };
+        self.ph.collision_count(&mut vel, &mut rot_vel, contact);
+        self.ph.velocity = vel;
+        self.ph.rot_velocity = rot_vel;
+        true
+    }
+
+    fn phthing_hit(&mut self, event: &FxHitEvent) -> bool {
+        self.ph.hit(PhHitEvent {
+            hit_type: event.hit_type,
+            along: PhVec3::new(event.v1.x, event.v1.y, event.v1.z),
+            point: PhVec3::new(event.v2.x, event.v2.y, event.v2.z),
+            normal: PhVec3::new(event.v3.x, event.v3.y, event.v3.z),
+            force: event.damage,
+            actor_id: event.attacker,
+            flags: event.part,
+            frame_id: event.frame,
+        })
+    }
+
+    fn cutscene_add_actor(&mut self, _actor: u32, _size1: usize, _size2: usize, _size3: usize) {}
+}
+
+struct BoxNewSessionHost {
+    ph: PhThing,
+}
+
+impl BoxNewSessionHost {
+    fn from_box_actor(actor: &BoxNewActor) -> Self {
+        let mut ph = PhThing::new();
+        let weight = if actor.weight.is_finite() && actor.weight > 0.01 {
+            actor.weight
+        } else {
+            10.0
+        };
+        let friction = if actor.friction.is_finite() && actor.friction >= 0.0 {
+            actor.friction
+        } else {
+            0.5
+        };
+        if actor.is_box {
+            ph.init_box(
+                ThingBoxParams {
+                    weight,
+                    velocity: PhVec3::ZERO,
+                    friction,
+                },
+                PhBBox {
+                    min: PhVec3::new(-0.35, -0.35, -0.35),
+                    max: PhVec3::new(0.35, 0.35, 0.35),
+                },
+            );
+        } else {
+            ph.init_wheel(ThingWheelParams {
+                radius: actor.radius.max(0.2),
+                width: actor.width.max(0.15),
+                weight,
+                velocity: PhVec3::ZERO,
+                friction,
+                rolling_friction: actor.rolling_friction.max(0.01),
+            });
+        }
+        ph.pos = PhVec3::new(actor.base.pos.x, actor.base.pos.y, actor.base.pos.z);
+        ph.center = ph.pos;
+        ph.has_center_offset = false;
+        Self { ph }
+    }
+}
+
+impl BoxNewHost for BoxNewSessionHost {
+    fn phthing_game_done(&mut self, base: &mut FxActorBase) {
+        base.set_act_state(FX_ACTSTATE_NONE);
+    }
+
+    fn phthing_duplicate_from(&mut self, _dst: u32, _src: u32) {}
+
+    fn phthing_collision(&mut self, event: &FxCollisionEvent) -> bool {
+        let mut vel = self.ph.velocity;
+        let mut rot_vel = self.ph.rot_velocity;
+        let contact = PhCollisionContact {
+            normal: PhVec3::new(event.v3.x, event.v3.y, event.v3.z),
+            point: PhVec3::new(event.v1.x, event.v1.y, event.v1.z),
+            time: 0.016,
+            index: 0,
+            actor_id: Some(event.other_actor),
+        };
+        self.ph.collision_count(&mut vel, &mut rot_vel, contact);
+        self.ph.velocity = vel;
+        self.ph.rot_velocity = rot_vel;
+        true
+    }
+
+    fn phthing_hit(&mut self, event: &FxHitEvent) -> bool {
+        self.ph.hit(PhHitEvent {
+            hit_type: event.hit_type,
+            along: PhVec3::new(event.v1.x, event.v1.y, event.v1.z),
+            point: PhVec3::new(event.v2.x, event.v2.y, event.v2.z),
+            normal: PhVec3::new(event.v3.x, event.v3.y, event.v3.z),
+            force: event.damage,
+            actor_id: event.attacker,
+            flags: event.part,
+            frame_id: event.frame,
+        })
+    }
+}
+
+struct SmokeTrailSessionHost {
+    ground_y: f32,
+    removed: bool,
+}
+
+impl SmokeTrailSessionHost {
+    fn new(ground_y: f32) -> Self {
+        Self {
+            ground_y,
+            removed: false,
+        }
+    }
+}
+
+impl BottleWorldHost for SmokeTrailSessionHost {
+    fn actor_init(&mut self, _actor: u32, _frame: u32) -> bool {
+        true
+    }
+
+    fn actor_game_init(&mut self, base: &mut FxActorBase) {
+        base.alive = true;
+        base.dead = false;
+    }
+
+    fn actor_game_done(&mut self, base: &mut FxActorBase) {
+        base.alive = false;
+    }
+
+    fn debustize_frame(&mut self, _frame: u32) {}
+
+    fn frame_is_on(&self, _frame: u32) -> bool {
+        !self.removed
+    }
+
+    fn set_frame_on(&mut self, _frame: u32, _on: bool) {}
+
+    fn set_frame_pos(&mut self, _frame: u32, _pos: FxVec3) {}
+
+    fn set_frame_dir(&mut self, _frame: u32, _dir: FxVec3, _roll: f32) {}
+
+    fn set_frame_dir1(&mut self, _frame: u32, _dir: FxVec3, _up: FxVec3) {}
+
+    fn update_frame(&mut self, _frame: u32) {}
+
+    fn set_frame_sector(&mut self, _frame: u32) {}
+
+    fn tick_frame(&mut self, _frame: u32, _time: u32) {}
+
+    fn link_frame_to(&mut self, _frame: u32, _parent: Option<u32>, _flags: u32) {}
+
+    fn release_frame(&mut self, _frame: u32) {}
+
+    fn frame_hr_bbox(&self, _frame: u32) -> FxBBox {
+        FxBBox {
+            min: FxVec3::new(-0.1, -0.1, -0.1),
+            max: FxVec3::new(0.1, 0.1, 0.1),
+        }
+    }
+
+    fn frame_world_scale(&self, _frame: u32) -> FxVec3 {
+        FxVec3::new(1.0, 1.0, 1.0)
+    }
+
+    fn frame_rot_matrix(&self, _frame: u32) -> FxMat3 {
+        FxMat3::IDENTITY
+    }
+
+    fn test_line_v(
+        &mut self,
+        from: FxVec3,
+        dir: FxVec3,
+        _flags: u32,
+        _flags2: u32,
+        _ignore_coll: Option<&FxDynColl>,
+    ) -> Option<FxLineHitResult> {
+        if dir.y < -1e-6 && from.y + dir.y <= self.ground_y {
+            let t = ((self.ground_y - from.y) / dir.y).clamp(0.0, 1.0);
+            return Some(FxLineHitResult {
+                hit_pos: from + dir * t,
+                normal: FxVec3::UNIT_Y,
+                flags: 0,
+                material: 1,
+                owner: None,
+            });
+        }
+        None
+    }
+
+    fn dyn_insert(&mut self, _coll: &FxDynColl) {}
+
+    fn dyn_update(&mut self, _coll: &FxDynColl) {}
+
+    fn dyn_erase(&mut self, _coll: &FxDynColl) {}
+
+    fn invalidate_actor(&mut self, _actor: u32, _flag: bool) {}
+
+    fn remove_temporary_actor(&mut self, _actor: u32) {
+        self.removed = true;
+    }
+}
+
+struct CrashObjSessionWorld {
+    pos: ParityVec3,
+    dir: ParityVec3,
+    particles_opt: i32,
+    rng_state: u32,
+    explosion: Option<ExplosionSpawn>,
+    next_particle: i32,
+}
+
+impl CrashObjSessionWorld {
+    fn new(pos: [f32; 3], particles_opt: i32, seed: u32) -> Self {
+        Self {
+            pos: ParityVec3::new(pos[0], pos[1], pos[2]),
+            dir: ParityVec3::UNIT_Z,
+            particles_opt,
+            rng_state: seed.max(1),
+            explosion: None,
+            next_particle: 1,
+        }
+    }
+}
+
+impl ParityActorWorld for CrashObjSessionWorld {
+    fn frame_is_on(&self, _frame: u32) -> bool {
+        true
+    }
+
+    fn frame_set_on(&mut self, _frame: u32, _on: bool) {}
+
+    fn frame_pos(&self, _frame: u32) -> ParityVec3 {
+        self.pos
+    }
+
+    fn frame_set_pos(&mut self, _frame: u32, pos: ParityVec3) {
+        self.pos = pos;
+    }
+
+    fn frame_rot(&self, _frame: u32) -> ParityQuat {
+        ParityQuat::IDENTITY
+    }
+
+    fn frame_set_rot(&mut self, _frame: u32, _rot: ParityQuat) {}
+
+    fn frame_dir(&self, _frame: u32) -> ParityVec3 {
+        self.dir
+    }
+
+    fn frame_set_dir(&mut self, _frame: u32, dir: ParityVec3, _roll: f32) {
+        self.dir = dir;
+    }
+
+    fn frame_world_pos(&self, _frame: u32) -> ParityVec3 {
+        self.pos
+    }
+
+    fn frame_world_dir(&self, _frame: u32) -> ParityVec3 {
+        self.dir
+    }
+
+    fn frame_world_scale(&self, _frame: u32) -> ParityVec3 {
+        ParityVec3::new(1.0, 1.0, 1.0)
+    }
+
+    fn frame_matrix(&self, _frame: u32) -> ParityMat4 {
+        ParityMat4::from_pos_rot(self.pos, ParityQuat::IDENTITY)
+    }
+
+    fn frame_local_matrix(&self, _frame: u32) -> ParityMat4 {
+        ParityMat4::from_pos_rot(self.pos, ParityQuat::IDENTITY)
+    }
+
+    fn frame_update(&mut self, _frame: u32) {}
+
+    fn frame_parent(&self, _frame: u32) -> Option<u32> {
+        None
+    }
+
+    fn frame_link_to(&mut self, _frame: u32, _parent: Option<u32>, _flags: u32) {}
+
+    fn frame_type(&self, _frame: u32) -> u32 {
+        9
+    }
+
+    fn frame_find_child(&self, _parent: u32, _name: &str) -> Option<u32> {
+        None
+    }
+
+    fn frame_bbox(&self, _frame: u32) -> ParityBBox {
+        ParityBBox {
+            min: ParityVec3::new(-0.8, 0.0, -1.8),
+            max: ParityVec3::new(0.8, 1.5, 1.8),
+        }
+    }
+
+    fn frame_add_ref(&mut self, _frame: u32) {}
+
+    fn frame_release(&mut self, _frame: u32) {}
+
+    fn debustize_frame(&mut self, _frame: u32) {}
+
+    fn primary_sector(&self) -> Option<u32> {
+        None
+    }
+
+    fn set_frame_sector(&mut self, _frame: u32) {}
+
+    fn set_frame_sector_pos(&mut self, _frame: u32, _pos: ParityVec3) {}
+
+    fn frame_actor(&self, _frame: u32) -> Option<u32> {
+        None
+    }
+
+    fn set_frame_actor(&mut self, _frame: u32, _actor: Option<u32>) {}
+
+    fn mark_act_state_changed(&mut self) {}
+}
+
+impl ParityPhysicsWorld for CrashObjSessionWorld {
+    fn dyn_insert(&mut self, _obj: ParityDynCollObject) -> u32 {
+        1
+    }
+
+    fn dyn_update(&mut self, _obj: &ParityDynCollObject) {}
+
+    fn dyn_erase(&mut self, _coll_id: u32) {}
+
+    fn create_sound(&mut self) -> Option<u32> {
+        None
+    }
+
+    fn sound_release(&mut self, _sound: u32) {}
+
+    fn sound_set_on(&mut self, _sound: u32, _on: bool) {}
+
+    fn sound_is_playing(&self, _sound: u32) -> bool {
+        false
+    }
+
+    fn sound_construct(&mut self, _sound: u32, _sound_id: i32) -> bool {
+        false
+    }
+
+    fn sound_set_volume(&mut self, _sound: u32, _volume: f32) {}
+
+    fn sound_set_pos(&mut self, _sound: u32, _pos: ParityVec3) {}
+
+    fn sound_link_to_primary_sector(&mut self, _sound: u32) {}
+
+    fn material_hit_sound(&self, _material_idx: usize, _hit_sound: i32) -> Option<i32> {
+        None
+    }
+
+    fn num_materials(&self) -> usize {
+        64
+    }
+
+    fn actor_world_pos(&self, _actor: u32) -> ParityVec3 {
+        self.pos
+    }
+}
+
+impl CrashObjWorld for CrashObjSessionWorld {
+    fn invalidate_actor(&mut self, _actor: u32, _keep: bool) {}
+
+    fn remove_temporary_actor(&mut self, _actor: u32) {}
+
+    fn new_fire(&mut self, _req: &FireSpawn) {}
+
+    fn new_explosion(&mut self, req: &ExplosionSpawn) {
+        self.explosion = Some(*req);
+    }
+
+    fn break_glass(&mut self, _frame: u32, _dir: ParityVec3, _sound_name: &str, _flag: bool) {}
+
+    fn rnd(&mut self, limit: u32) -> u32 {
+        if limit == 0 {
+            return 0;
+        }
+        self.rng_state = self
+            .rng_state
+            .wrapping_mul(214_013)
+            .wrapping_add(2_531_011);
+        ((self.rng_state >> 16) & 0x7fff) % limit
+    }
+
+    fn generate_flash(&mut self, _init: &FlashInit) {}
+
+    fn generate_debris(&mut self, _init: &DebrisInit) {}
+
+    fn create_crash_actors(&mut self, _req: &CrashActorsRequest) {}
+
+    fn particles_option(&self) -> i32 {
+        self.particles_opt
+    }
+
+    fn create_particle(&mut self, _spawn: &ParityParticleSpawn) -> i32 {
+        let id = self.next_particle;
+        self.next_particle = self.next_particle.saturating_add(1);
+        id
+    }
+}
+
+struct AirplaneSessionWorld {
+    pos: ParityVec3,
+    rot: ParityQuat,
+    dir: ParityVec3,
+    effects_opt: i32,
+    rng_state: u32,
+    next_coll: u32,
+    next_particle: i32,
+    flash_pos: Option<[f32; 3]>,
+}
+
+impl AirplaneSessionWorld {
+    fn new(pos: [f32; 3], dir: [f32; 3], effects_opt: i32, seed: u32) -> Self {
+        let dir_v = ParityVec3::new(dir[0], dir[1], dir[2]).normalized();
+        Self {
+            pos: ParityVec3::new(pos[0], pos[1], pos[2]),
+            rot: ParityQuat::from_dir(dir_v, 0.0),
+            dir: dir_v,
+            effects_opt,
+            rng_state: seed.max(1),
+            next_coll: 1,
+            next_particle: 1,
+            flash_pos: None,
+        }
+    }
+}
+
+impl ParityActorWorld for AirplaneSessionWorld {
+    fn frame_is_on(&self, _frame: u32) -> bool {
+        true
+    }
+
+    fn frame_set_on(&mut self, _frame: u32, _on: bool) {}
+
+    fn frame_pos(&self, _frame: u32) -> ParityVec3 {
+        self.pos
+    }
+
+    fn frame_set_pos(&mut self, _frame: u32, pos: ParityVec3) {
+        self.pos = pos;
+    }
+
+    fn frame_rot(&self, _frame: u32) -> ParityQuat {
+        self.rot
+    }
+
+    fn frame_set_rot(&mut self, _frame: u32, rot: ParityQuat) {
+        self.rot = rot;
+    }
+
+    fn frame_dir(&self, _frame: u32) -> ParityVec3 {
+        self.dir
+    }
+
+    fn frame_set_dir(&mut self, _frame: u32, dir: ParityVec3, _roll: f32) {
+        self.dir = dir;
+    }
+
+    fn frame_world_pos(&self, _frame: u32) -> ParityVec3 {
+        self.pos
+    }
+
+    fn frame_world_dir(&self, _frame: u32) -> ParityVec3 {
+        self.dir
+    }
+
+    fn frame_world_scale(&self, _frame: u32) -> ParityVec3 {
+        ParityVec3::new(1.0, 1.0, 1.0)
+    }
+
+    fn frame_matrix(&self, _frame: u32) -> ParityMat4 {
+        ParityMat4::from_pos_rot(self.pos, self.rot)
+    }
+
+    fn frame_local_matrix(&self, _frame: u32) -> ParityMat4 {
+        ParityMat4::from_pos_rot(self.pos, self.rot)
+    }
+
+    fn frame_update(&mut self, _frame: u32) {}
+
+    fn frame_parent(&self, _frame: u32) -> Option<u32> {
+        None
+    }
+
+    fn frame_link_to(&mut self, _frame: u32, _parent: Option<u32>, _flags: u32) {}
+
+    fn frame_type(&self, _frame: u32) -> u32 {
+        9
+    }
+
+    fn frame_find_child(&self, _parent: u32, _name: &str) -> Option<u32> {
+        None
+    }
+
+    fn frame_bbox(&self, _frame: u32) -> ParityBBox {
+        ParityBBox {
+            min: ParityVec3::new(-4.0, -1.5, -5.0),
+            max: ParityVec3::new(4.0, 1.5, 5.0),
+        }
+    }
+
+    fn frame_add_ref(&mut self, _frame: u32) {}
+
+    fn frame_release(&mut self, _frame: u32) {}
+
+    fn debustize_frame(&mut self, _frame: u32) {}
+
+    fn primary_sector(&self) -> Option<u32> {
+        None
+    }
+
+    fn set_frame_sector(&mut self, _frame: u32) {}
+
+    fn set_frame_sector_pos(&mut self, _frame: u32, _pos: ParityVec3) {}
+
+    fn frame_actor(&self, _frame: u32) -> Option<u32> {
+        None
+    }
+
+    fn set_frame_actor(&mut self, _frame: u32, _actor: Option<u32>) {}
+
+    fn mark_act_state_changed(&mut self) {}
+}
+
+impl ParityAirplaneWorld for AirplaneSessionWorld {
+    fn dyn_insert(&mut self, _obj: ParityDynCollObject) -> u32 {
+        let id = self.next_coll;
+        self.next_coll = self.next_coll.saturating_add(1);
+        id
+    }
+
+    fn dyn_update(&mut self, _obj: &ParityDynCollObject) {}
+
+    fn dyn_erase(&mut self, _coll_id: u32) {}
+
+    fn test_sphere_b(&mut self, _query: &SphereSweepQuery) -> Option<SphereSweepHit> {
+        None
+    }
+
+    fn create_sound(&mut self) -> Option<u32> {
+        None
+    }
+
+    fn sound_construct(&mut self, _sound: u32, _sound_id: i32) -> bool {
+        false
+    }
+
+    fn sound_release(&mut self, _sound: u32) {}
+
+    fn sound_set_on(&mut self, _sound: u32, _on: bool, _restart: bool) {}
+
+    fn sound_is_on(&self, _sound: u32) -> bool {
+        false
+    }
+
+    fn sound_set_loop(&mut self, _sound: u32, _looping: bool) {}
+
+    fn sound_link_to(&mut self, _sound: u32, _frame: u32) {}
+
+    fn sound_add_to_primary_sector(&mut self, _sound: u32) {}
+
+    fn sound_delete_from_primary_sector(&mut self, _sound: u32) {}
+
+    fn sound_set_volume(&mut self, _sound: u32, _volume: f32) {}
+
+    fn sound_set_frequency(&mut self, _sound: u32, _freq: f32) {}
+
+    fn sound_set_velocity(&mut self, _sound: u32, _vel: ParityVec3) {}
+
+    fn create_particle(&mut self, _spawn: &ParityParticleSpawn) -> i32 {
+        let id = self.next_particle;
+        self.next_particle = self.next_particle.saturating_add(1);
+        id
+    }
+
+    fn destroy_particle(&mut self, _handle: i32) {}
+
+    fn game_effects_option(&self) -> i32 {
+        self.effects_opt
+    }
+
+    fn rnd(&mut self, limit: u32) -> u32 {
+        if limit == 0 {
+            return 0;
+        }
+        self.rng_state = self
+            .rng_state
+            .wrapping_mul(214_013)
+            .wrapping_add(2_531_011);
+        ((self.rng_state >> 16) & 0x7fff) % limit
+    }
+
+    fn generate_flash(&mut self, init: &FlashInit) {
+        self.flash_pos = Some([init.pos.x, init.pos.y, init.pos.z]);
+    }
+
+    fn set_refulling_indicator(&mut self, _value: f32) {}
+
+    fn set_indicator_flag(&mut self, _flag: u32) {}
+
+    fn clear_indicator_flag(&mut self, _flag: u32) {}
+
+    fn web_num_nodes(&self) -> usize {
+        0
+    }
+
+    fn web_node_id(&self, _idx: usize) -> Option<i32> {
+        None
+    }
+
+    fn web_node_pos(&self, _idx: usize) -> Option<ParityVec3> {
+        None
+    }
+
+    fn web_node_conns(&self, _idx: usize) -> Vec<ParityWebConn> {
+        Vec::new()
+    }
+
+    fn active_actors(&self) -> Vec<AirplaneActiveActorInfo> {
+        Vec::new()
+    }
+
+    fn notify_actor_collision(&mut self, _target: u32, _event: &ParityCollisionEvent) {}
+
+    fn notify_actor_hit(&mut self, _target: u32, _event: &ParityHitEvent) {}
 }
 
 fn live_frame(arena: &ModelArena, id: FrameReferenceId) -> Option<FrameKey> {
@@ -140,6 +964,14 @@ impl VehicleDamageState {
             .iter()
             .position(|v| v.root == root)
             .unwrap_or_else(|| {
+                let mut crash_obj = ParityCrashObj::new(root.identity());
+                crash_obj.flags =
+                    CRASHF_HEALTH | CRASHF_FIRE | CRASHF_EXPLODE | CRASHF_SPARKS | CRASHF_DEBRIS;
+                crash_obj.health = DEFAULT_CAR_HEALTH;
+                crash_obj.has_physics = false;
+                let mut crash_world =
+                    CrashObjSessionWorld::new([0.0; 3], PARITY_OPTION_HIGH, root.identity());
+                crash_obj.game_init(&mut self.crash_obj_count, &mut crash_world);
                 self.vehicles.push(Vehicle {
                     root,
                     parked: Some(Vitals::default()),
@@ -149,6 +981,7 @@ impl VehicleDamageState {
                     hit_actor: None,
                     hit_pending: false,
                     wreck_actor: None,
+                    crash_obj,
                 });
                 self.vehicles.len() - 1
             });
@@ -378,6 +1211,8 @@ impl MissionLoadSession {
             let vehicle = self.gameplay_tick.vehicle_damage.register(root);
             vehicle.condition = VehicleCondition::Running;
             vehicle.dents.clear();
+            vehicle.crash_obj.flags &= !CRASHF_DESTROY;
+            vehicle.crash_obj.health = DEFAULT_CAR_HEALTH;
             if let Some(parked) = &mut vehicle.parked {
                 parked.health = DEFAULT_CAR_HEALTH;
             } else {
@@ -484,6 +1319,7 @@ impl MissionLoadSession {
         events: &mut Vec<ExplosionEvent>,
     ) -> Result<(), String> {
         self.tick_detached_parts(dt_ms);
+        self.tick_explosion_smoke_trails(dt_ms);
         self.gameplay_tick
             .vehicle_damage
             .vehicles
@@ -508,17 +1344,34 @@ impl MissionLoadSession {
                 .ok()
                 .filter(|p| p.iter().all(|v| v.is_finite()))
                 .unwrap_or(car.engine_pos);
+            let mut crash_world = CrashObjSessionWorld::new(
+                center,
+                self.mission_options.particles,
+                self.gameplay_tick.tick_count as u32,
+            );
+            let car = &mut self.gameplay_tick.vehicle_damage.vehicles[index];
+            car.crash_obj.ph.actor.pos = ParityVec3::new(center[0], center[1], center[2]);
+            car.crash_obj.health = -1.0;
+            car.crash_obj.ai(dt_ms, &mut crash_world);
             self.mark_host_wreck(frame)?;
-            let event = self
-                .gameplay_tick
-                .grenade_explosions
-                .trigger_car_explosion(center);
+            let event = if let Some(spawn) = crash_world.explosion {
+                self.gameplay_tick.grenade_explosions.trigger_explosion(
+                    [spawn.pos.x, spawn.pos.y, spawn.pos.z],
+                    spawn.radius,
+                    spawn.power,
+                )
+            } else {
+                self.gameplay_tick
+                    .grenade_explosions
+                    .trigger_car_explosion(center)
+            };
             self.blast_vehicle(frame, event, player_pos)?;
             events.push(event);
         }
         if !events.is_empty() || !self.gameplay_tick.grenade_explosions.fire_zones.is_empty() {
             self.damage_vehicles_in_fire(events, dt_ms)?;
         }
+        self.tick_parity_airplanes(dt_ms, events);
         let gauges = self.gameplay_tick.gauges();
         for index in 0..self.gameplay_tick.vehicle_damage.vehicles.len() {
             let car = &self.gameplay_tick.vehicle_damage.vehicles[index];
@@ -561,6 +1414,9 @@ impl MissionLoadSession {
     ) -> Result<(), String> {
         self.detach_explosion_parts(frame);
         self.mark_wreck_meshes(frame);
+        self.spawn_explosion_smoke_trails(event.pos, event.power);
+        self.apply_explosion_impulses_to_detached_parts(event);
+        self.apply_explosion_to_box_props(event);
         let gt = &mut self.gameplay_tick;
         let occupant = gt.vehicle_damage.driver == Some(self.arena.lookup_reference(frame));
         gt.vehicle_damage.queue_explosion_audio(event.pos);
@@ -583,12 +1439,18 @@ impl MissionLoadSession {
         root: FrameReferenceId,
         center: [f32; 3],
     ) -> Option<ExplosionEvent> {
+        let particles_opt = self.mission_options.particles;
+        let seed = self.gameplay_tick.tick_count as u32;
         let gt = &mut self.gameplay_tick;
         let vehicle = gt.vehicle_damage.register(root);
         if vehicle.condition == VehicleCondition::Wreck {
             return None;
         }
         vehicle.condition = VehicleCondition::Wreck;
+        vehicle.crash_obj.ph.actor.pos = ParityVec3::new(center[0], center[1], center[2]);
+        vehicle.crash_obj.health = -1.0;
+        let mut crash_world = CrashObjSessionWorld::new(center, particles_opt, seed);
+        vehicle.crash_obj.ai(16, &mut crash_world);
         if let Some(parked) = &mut vehicle.parked {
             parked.health = 0.0;
         } else {
@@ -600,6 +1462,7 @@ impl MissionLoadSession {
             crate::vehicle_small_accessors::CAR_EXPLOSION_POWER,
         );
         gt.vehicle_damage.queue_explosion_audio(event.pos);
+        self.spawn_explosion_smoke_trails(event.pos, event.power);
         Some(event)
     }
 
@@ -617,9 +1480,468 @@ impl MissionLoadSession {
         event: ExplosionEvent,
         player_pos: [f32; 3],
     ) {
+        self.apply_explosion_impulses_to_detached_parts(event);
+        self.apply_explosion_to_box_props(event);
+        self.apply_explosion_to_parity_airplanes(event);
         Self::apply_unrepresented_vehicle_targets(&mut self.gameplay_tick, event);
         let near = self.apply_host_explosion_reactions(event, player_pos);
         self.gameplay_tick.vehicle_damage.script_blast_near |= near;
+    }
+
+    fn spawn_explosion_smoke_trails(&mut self, center: [f32; 3], power: f32) {
+        if !center.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let seed = (self.gameplay_tick.tick_count as u32)
+            .wrapping_mul(2_654_435_761)
+            .wrapping_add(center[0].to_bits() ^ center[2].to_bits());
+        let mut rng = MsvcrtRng::new(seed.max(1));
+        let base_speed = if power.is_finite() {
+            (power * 0.12).clamp(4.0, 14.0)
+        } else {
+            6.0
+        };
+        let trails = &mut self.gameplay_tick.vehicle_damage.smoke_trails;
+        for i in 0..4u32 {
+            while trails.len() >= MAX_EXPLOSION_SMOKE_TRAILS {
+                let mut oldest = trails.remove(0);
+                let mut done_host = SmokeTrailSessionHost::new(center[1]);
+                oldest.game_done(&mut done_host);
+            }
+            let id = seed.wrapping_add(i).max(1);
+            let mut trail = SmokeTrailActor::new(id);
+            let mut host = SmokeTrailSessionHost::new(center[1]);
+            if trail.init(Some(id), &mut host) {
+                trail.game_init(&mut host, &mut rng);
+                trail.bottle.base.pos = FxVec3::new(center[0], center[1] + 0.35, center[2]);
+                let angle = (i as f32) * std::f32::consts::FRAC_PI_2 + 0.35;
+                let mut dir = FxVec3::new(angle.cos() * 0.55, 0.85, angle.sin() * 0.55);
+                dir.normalize();
+                trail.bottle.move_dir = dir;
+                trail.bottle.speed = base_speed;
+                trail.bottle.fall_speed = 0.0;
+                trails.push(trail);
+            }
+        }
+    }
+
+    fn tick_explosion_smoke_trails(&mut self, dt_ms: u32) {
+        if dt_ms == 0 || self.gameplay_tick.vehicle_damage.smoke_trails.is_empty() {
+            return;
+        }
+        let trails = std::mem::take(&mut self.gameplay_tick.vehicle_damage.smoke_trails);
+        let mut active = Vec::with_capacity(trails.len());
+        for mut trail in trails {
+            let pos = trail.bottle.base.pos;
+            let ground = self.query_ground_height([pos.x, pos.y, pos.z]);
+            let ground_y = if ground.is_finite() { ground } else { 0.0 };
+            let mut host = SmokeTrailSessionHost::new(ground_y);
+            trail.ai(dt_ms, &mut host);
+            if host.removed {
+                trail.game_done(&mut host);
+            } else {
+                trail.update(dt_ms, &mut host);
+                active.push(trail);
+            }
+        }
+        self.gameplay_tick.vehicle_damage.smoke_trails = active;
+    }
+
+    fn apply_explosion_impulses_to_detached_parts(&mut self, event: ExplosionEvent) {
+        if !event.radius.is_finite() || event.radius <= 0.0 || !event.power.is_finite() {
+            return;
+        }
+        for part in &mut self.gameplay_tick.vehicle_damage.detached {
+            if part.age_ms >= DEBRIS_LIFETIME_MS || part.dropout.fading {
+                continue;
+            }
+            let power = blast_damage(event, part.pos.to_array());
+            if power <= 0.0 {
+                continue;
+            }
+            let outward = (part.pos - Vec3::from_array(event.pos))
+                .try_normalize()
+                .unwrap_or(Vec3::Y);
+            let mut host = DetachedDropOutHost::new(
+                part.frame.identity(),
+                part.kind,
+                part.pos,
+                part.velocity,
+                part.spin,
+                part.rotation,
+            );
+            let hit_event = FxHitEvent {
+                hit_type: PH_HIT_EXPLOSION,
+                v1: FxVec3::new(outward.x, outward.y, outward.z),
+                v2: FxVec3::new(event.pos[0], event.pos[1], event.pos[2]),
+                v3: FxVec3::new(outward.x, outward.y, outward.z),
+                damage: (power * 0.4).min(25.0),
+                attacker: None,
+                part: 0,
+                frame: Some(part.frame.identity()),
+            };
+            let _ = part.dropout.hit(&hit_event, &mut host);
+            if let Some(vel) = host.glam_velocity() {
+                part.velocity = vel;
+            }
+            if let Some(spin) = host.glam_spin() {
+                part.spin = spin;
+            }
+        }
+    }
+
+    fn apply_shot_impulse_to_detached_parts(
+        &mut self,
+        start: [f32; 3],
+        point: [f32; 3],
+        damage: f32,
+    ) {
+        if !damage.is_finite() || damage <= 0.0 {
+            return;
+        }
+        let shot_dir = (Vec3::from_array(point) - Vec3::from_array(start))
+            .try_normalize()
+            .unwrap_or(Vec3::Z);
+        let impact = Vec3::from_array(point);
+        for part in &mut self.gameplay_tick.vehicle_damage.detached {
+            if part.age_ms >= DEBRIS_LIFETIME_MS
+                || part.dropout.fading
+                || part.pos.distance_squared(impact) > 1.44
+            {
+                continue;
+            }
+            let mut host = DetachedDropOutHost::new(
+                part.frame.identity(),
+                part.kind,
+                part.pos,
+                part.velocity,
+                part.spin,
+                part.rotation,
+            );
+            let hit_event = FxHitEvent {
+                hit_type: PH_HIT_SHOT,
+                v1: FxVec3::new(shot_dir.x, shot_dir.y, shot_dir.z),
+                v2: FxVec3::new(point[0], point[1], point[2]),
+                v3: FxVec3::new(-shot_dir.x, -shot_dir.y, -shot_dir.z),
+                damage: damage.min(20.0),
+                attacker: None,
+                part: 0,
+                frame: Some(part.frame.identity()),
+            };
+            let _ = part.dropout.hit(&hit_event, &mut host);
+            if let Some(vel) = host.glam_velocity() {
+                part.velocity = vel;
+            }
+            if let Some(spin) = host.glam_spin() {
+                part.spin = spin;
+            }
+        }
+    }
+
+    fn sync_live_box_props(&mut self) {
+        struct BoxPropCandidate {
+            actor: ActorReferenceId,
+            frame: Option<FrameKey>,
+            pos: [f32; 3],
+            is_box: bool,
+            weight: f32,
+            friction: f32,
+            radius: f32,
+            width: f32,
+            rolling_friction: f32,
+        }
+
+        let mut candidates: Vec<BoxPropCandidate> = {
+            let Some(loader) = self.loader.as_ref() else {
+                return;
+            };
+            let world = &loader.content.actors.world;
+            self.actor_lists
+                .active_actors
+                .iter()
+                .chain(&self.actor_lists.inactive_actors)
+                .copied()
+                .filter_map(|actor| {
+                    let base = world.state(actor).ok()?;
+                    if base.vtable != ActorVtable::BoxNew {
+                        return None;
+                    }
+                    let bx = world.box_new(actor).ok()?;
+                    Some(BoxPropCandidate {
+                        actor,
+                        frame: self.resolve_live_actor_frame(actor),
+                        pos: base.pos(),
+                        is_box: bx.is_box != 0,
+                        weight: bx.weight,
+                        friction: bx.friction,
+                        radius: bx.radius,
+                        width: bx.width,
+                        rolling_friction: bx.rolling_friction,
+                    })
+                })
+                .collect()
+        };
+        for item in &mut candidates {
+            if let Some(world_pos) = item
+                .frame
+                .and_then(|f| self.arena.frame_world_position(f).ok())
+                .filter(|p| p.iter().all(|v| v.is_finite()))
+            {
+                item.pos = world_pos;
+            }
+        }
+        let props = &mut self.gameplay_tick.vehicle_damage.box_props;
+        for item in candidates {
+            let id = item.actor.identity();
+            if let Some(existing) = props.iter_mut().find(|p| p.base.id == id) {
+                existing.base.pos = FxVec3::new(item.pos[0], item.pos[1], item.pos[2]);
+            } else {
+                let mut prop = BoxNewActor::new(id);
+                prop.base.pos = FxVec3::new(item.pos[0], item.pos[1], item.pos[2]);
+                prop.is_box = item.is_box;
+                prop.weight = item.weight;
+                prop.friction = item.friction;
+                prop.radius = item.radius;
+                prop.width = item.width;
+                prop.rolling_friction = item.rolling_friction;
+                props.push(prop);
+            }
+        }
+    }
+
+    fn apply_explosion_to_box_props(&mut self, event: ExplosionEvent) {
+        self.sync_live_box_props();
+        for prop in &mut self.gameplay_tick.vehicle_damage.box_props {
+            let pos = [prop.base.pos.x, prop.base.pos.y, prop.base.pos.z];
+            let power = blast_damage(event, pos);
+            if power <= 0.0 {
+                continue;
+            }
+            let dir = (Vec3::from_array(pos) - Vec3::from_array(event.pos))
+                .try_normalize()
+                .unwrap_or(Vec3::Y);
+            let mut host = BoxNewSessionHost::from_box_actor(prop);
+            let hit_event = FxHitEvent {
+                hit_type: PH_HIT_EXPLOSION,
+                v1: FxVec3::new(dir.x, dir.y, dir.z),
+                v2: FxVec3::new(event.pos[0], event.pos[1], event.pos[2]),
+                v3: FxVec3::new(dir.x, dir.y, dir.z),
+                damage: power,
+                attacker: None,
+                part: 0,
+                frame: prop.base.frame,
+            };
+            let _ = prop.hit(&hit_event, &mut host);
+        }
+    }
+
+    fn apply_vehicle_contact_to_box_props(&mut self, impact_point: [f32; 3], speed_drop: f32) {
+        if !speed_drop.is_finite() || speed_drop <= 0.0 {
+            return;
+        }
+        self.sync_live_box_props();
+        let impact = Vec3::from_array(impact_point);
+        for prop in &mut self.gameplay_tick.vehicle_damage.box_props {
+            let prop_pos = Vec3::new(prop.base.pos.x, prop.base.pos.y, prop.base.pos.z);
+            if prop_pos.distance_squared(impact) > 9.0 {
+                continue;
+            }
+            let normal = (prop_pos - impact).try_normalize().unwrap_or(Vec3::Y);
+            let mut host = BoxNewSessionHost::from_box_actor(prop);
+            host.ph.velocity = PhVec3::new(
+                -normal.x * speed_drop,
+                -normal.y * speed_drop,
+                -normal.z * speed_drop,
+            );
+            let coll_event = FxCollisionEvent {
+                other_actor: 0,
+                other_actor_type: 4,
+                v1: FxVec3::new(impact.x, impact.y, impact.z),
+                v2: FxVec3::new(
+                    normal.x * speed_drop,
+                    normal.y * speed_drop,
+                    normal.z * speed_drop,
+                ),
+                v3: FxVec3::new(normal.x, normal.y, normal.z),
+                force: speed_drop,
+                frame: prop.base.frame,
+            };
+            let _ = prop.collision(&coll_event, &mut host);
+        }
+    }
+
+    fn sync_live_parity_airplanes(&mut self) -> Vec<(ActorReferenceId, u32)> {
+        struct AirplaneSnapshot {
+            actor: ActorReferenceId,
+            frame: Option<FrameKey>,
+            pos: [f32; 3],
+            dir: [f32; 3],
+            max_energy: f32,
+            left: f32,
+            right: f32,
+        }
+
+        let mut live_ids = Vec::new();
+        let mut snapshots: Vec<AirplaneSnapshot> = {
+            let Some(loader) = self.loader.as_ref() else {
+                return live_ids;
+            };
+            let world = &loader.content.actors.world;
+            self.actor_lists
+                .active_actors
+                .iter()
+                .chain(&self.actor_lists.inactive_actors)
+                .copied()
+                .filter_map(|actor| {
+                    let base = world.state(actor).ok()?;
+                    if base.vtable != ActorVtable::Airplane {
+                        return None;
+                    }
+                    let state = world.airplane(actor).ok()?;
+                    Some(AirplaneSnapshot {
+                        actor,
+                        frame: self.resolve_live_actor_frame(actor),
+                        pos: base.pos(),
+                        dir: base.dir(),
+                        max_energy: state.max_energy,
+                        left: state.engine_energy_left,
+                        right: state.engine_energy_right,
+                    })
+                })
+                .collect()
+        };
+        for snap in &mut snapshots {
+            if let Some(world_pos) = snap
+                .frame
+                .and_then(|f| self.arena.frame_world_position(f).ok())
+                .filter(|p| p.iter().all(|v| v.is_finite()))
+            {
+                snap.pos = world_pos;
+            }
+            if let Some(world_dir) = snap
+                .frame
+                .and_then(|f| self.arena.frame_world_direction(f).ok())
+                .filter(|d| d.iter().all(|v| v.is_finite()))
+            {
+                snap.dir = world_dir;
+            }
+        }
+        let effects_opt = self.mission_options.game_effects;
+        let seed = self.gameplay_tick.tick_count as u32;
+        let planes = &mut self.gameplay_tick.vehicle_damage.airplanes;
+        for snap in snapshots {
+            let id = snap.actor.identity();
+            live_ids.push((snap.actor, id));
+            if let Some(existing) = planes.iter_mut().find(|p| p.actor.id == id) {
+                existing.actor.pos = ParityVec3::new(snap.pos[0], snap.pos[1], snap.pos[2]);
+                existing.actor.dir =
+                    ParityVec3::new(snap.dir[0], snap.dir[1], snap.dir[2]).normalized();
+                existing.rot = ParityQuat::from_dir(existing.actor.dir, 0.0);
+                existing.engine_energy_left = snap.left;
+                existing.engine_energy_right = snap.right;
+            } else {
+                let mut plane = ParityAirplane::new(id);
+                plane.actor.frame = Some(id);
+                plane.max_energy = snap.max_energy.max(1.0);
+                let mut world_host =
+                    AirplaneSessionWorld::new(snap.pos, snap.dir, effects_opt, seed);
+                plane.game_init(&mut world_host);
+                plane.actor.pos = ParityVec3::new(snap.pos[0], snap.pos[1], snap.pos[2]);
+                plane.actor.dir =
+                    ParityVec3::new(snap.dir[0], snap.dir[1], snap.dir[2]).normalized();
+                plane.rot = ParityQuat::from_dir(plane.actor.dir, 0.0);
+                plane.engine_energy_left = snap.left;
+                plane.engine_energy_right = snap.right;
+                planes.push(plane);
+            }
+        }
+        live_ids
+    }
+
+    fn apply_explosion_to_parity_airplanes(&mut self, event: ExplosionEvent) {
+        if !event.radius.is_finite() || event.radius <= 0.0 || !event.power.is_finite() {
+            return;
+        }
+        let live_ids = self.sync_live_parity_airplanes();
+        let effects_opt = self.mission_options.game_effects;
+        let seed = self.gameplay_tick.tick_count as u32;
+        let mut updates: Vec<(u32, f32, f32, i32, i32)> = Vec::new();
+        let mut spark_points: Vec<[f32; 3]> = Vec::new();
+        for plane in &mut self.gameplay_tick.vehicle_damage.airplanes {
+            let pos = [plane.actor.pos.x, plane.actor.pos.y, plane.actor.pos.z];
+            let power = blast_damage(event, pos);
+            if power <= 0.0 {
+                continue;
+            }
+            let dir = [plane.actor.dir.x, plane.actor.dir.y, plane.actor.dir.z];
+            let mut world_host = AirplaneSessionWorld::new(pos, dir, effects_opt, seed);
+            let to_plane = (Vec3::from_array(pos) - Vec3::from_array(event.pos))
+                .try_normalize()
+                .unwrap_or(Vec3::Y);
+            let hit_event = ParityHitEvent {
+                hit_type: PARITY_HIT_EXPLOSION,
+                dir: ParityVec3::new(to_plane.x, to_plane.y, to_plane.z),
+                pos: ParityVec3::new(event.pos[0], event.pos[1], event.pos[2]),
+                normal: ParityVec3::new(to_plane.x, to_plane.y, to_plane.z),
+                force: power,
+                attacker: None,
+                part: 0,
+                frame: plane.actor.frame,
+            };
+            let _ = plane.hit(&hit_event, &mut world_host);
+            if let Some(flash) = world_host.flash_pos {
+                spark_points.push(flash);
+            }
+            updates.push((
+                plane.actor.id,
+                plane.engine_energy_left,
+                plane.engine_energy_right,
+                plane.smoke_state_left,
+                plane.smoke_state_right,
+            ));
+        }
+        for pt in spark_points {
+            self.emit_crash_metal_sparks(pt, [0.0, 1.0, 0.0], 2);
+        }
+        if let Some(loader) = self.loader.as_mut() {
+            let world = &mut loader.content.actors.world;
+            for (id, left, right, smoke_l, smoke_r) in updates {
+                if let Some(&(actor, _)) = live_ids.iter().find(|&&(_, aid)| aid == id) {
+                    let mut destroyed = false;
+                    if let Ok(state) = world.airplane_mut(actor) {
+                        state.engine_energy_left = left;
+                        state.engine_energy_right = right;
+                        state.smoke_state_left = smoke_l;
+                        state.smoke_state_right = smoke_r;
+                        destroyed = state.is_destroyed();
+                    }
+                    if destroyed {
+                        let _ = world.set_actor_dead(actor, true);
+                    }
+                }
+            }
+        }
+    }
+
+    fn tick_parity_airplanes(&mut self, dt_ms: u32, events: &[ExplosionEvent]) {
+        let _ = self.sync_live_parity_airplanes();
+        if self.gameplay_tick.vehicle_damage.airplanes.is_empty() {
+            return;
+        }
+        let effects_opt = self.mission_options.game_effects;
+        let seed = self.gameplay_tick.tick_count as u32;
+        for plane in &mut self.gameplay_tick.vehicle_damage.airplanes {
+            let pos = [plane.actor.pos.x, plane.actor.pos.y, plane.actor.pos.z];
+            let dir = [plane.actor.dir.x, plane.actor.dir.y, plane.actor.dir.z];
+            let mut world_host = AirplaneSessionWorld::new(pos, dir, effects_opt, seed);
+            plane.ai(dt_ms, &mut world_host);
+            plane.update(dt_ms, &mut world_host);
+        }
+        for &event in events {
+            if !event.is_fire {
+                self.apply_explosion_to_parity_airplanes(event);
+            }
+        }
     }
 
     pub(super) fn take_script_blast_alert(&mut self) -> bool {
@@ -1424,6 +2746,30 @@ impl MissionLoadSession {
             },
         )? {
             self.damage_vehicle(root, damage);
+            let root_ref = self.arena.lookup_reference(root);
+            let shot_dir = (Vec3::from_array(point) - Vec3::from_array(start))
+                .try_normalize()
+                .unwrap_or(Vec3::Z);
+            let mut crash_world = CrashObjSessionWorld::new(
+                point,
+                self.mission_options.particles,
+                self.gameplay_tick.tick_count as u32,
+            );
+            let vehicle = self.gameplay_tick.vehicle_damage.register(root_ref);
+            let _material_id = vehicle.crash_obj.get_material_id(Some(mesh.0));
+            let _ = vehicle.crash_obj.hit(
+                &ParityHitEvent {
+                    hit_type: PARITY_HIT_SHOT,
+                    dir: ParityVec3::new(shot_dir.x, shot_dir.y, shot_dir.z),
+                    pos: ParityVec3::new(point[0], point[1], point[2]),
+                    normal: ParityVec3::new(-shot_dir.x, -shot_dir.y, -shot_dir.z),
+                    force: damage,
+                    attacker: None,
+                    part: 0,
+                    frame: Some(mesh.0),
+                },
+                &mut crash_world,
+            );
             if let Some(actor) = car_actor {
                 let tank_exploded = self
                     .gameplay_tick
@@ -1462,6 +2808,7 @@ impl MissionLoadSession {
                 }
             }
         }
+        self.apply_shot_impulse_to_detached_parts(start, point, damage);
         self.emit_crash_metal_sparks(
             point,
             (Vec3::from_array(start) - Vec3::from_array(point)).to_array(),
@@ -1510,6 +2857,27 @@ impl MissionLoadSession {
             && self.apply_live_vehicle_hit(frame, VehicleImpact::Blast { delta, power })?
         {
             self.damage_vehicle(frame, power);
+            let root_ref = self.arena.lookup_reference(frame);
+            let blast_dir = Vec3::from_array(delta).try_normalize().unwrap_or(Vec3::Y);
+            let mut crash_world = CrashObjSessionWorld::new(
+                pos,
+                self.mission_options.particles,
+                self.gameplay_tick.tick_count as u32,
+            );
+            let vehicle = self.gameplay_tick.vehicle_damage.register(root_ref);
+            let _ = vehicle.crash_obj.hit(
+                &ParityHitEvent {
+                    hit_type: PARITY_HIT_EXPLOSION,
+                    dir: ParityVec3::new(blast_dir.x, blast_dir.y, blast_dir.z),
+                    pos: ParityVec3::new(origin[0], origin[1], origin[2]),
+                    normal: ParityVec3::new(blast_dir.x, blast_dir.y, blast_dir.z),
+                    force: power,
+                    attacker: None,
+                    part: 0,
+                    frame: Some(frame.0),
+                },
+                &mut crash_world,
+            );
         }
         Ok(())
     }
@@ -1614,6 +2982,25 @@ impl MissionLoadSession {
         }
         if loss > 3.5 {
             self.damage_vehicle(frame, (loss * 3.2).clamp(4.0, 28.0));
+            let root_ref = self.arena.lookup_reference(frame);
+            let mut crash_world = CrashObjSessionWorld::new(
+                contact.point,
+                self.mission_options.particles,
+                self.gameplay_tick.tick_count as u32,
+            );
+            let vehicle = self.gameplay_tick.vehicle_damage.register(root_ref);
+            let _ = vehicle.crash_obj.collision(
+                &ParityCollisionEvent {
+                    other: None,
+                    point: ParityVec3::new(contact.point[0], contact.point[1], contact.point[2]),
+                    vel: ParityVec3::new(0.0, 0.0, loss),
+                    normal: ParityVec3::UNIT_Z,
+                    force: loss,
+                    frame: Some(frame.0),
+                },
+                &mut crash_world,
+            );
+            self.apply_vehicle_contact_to_box_props(contact.point, loss);
             self.detach_crash_parts(frame, contact.point, loss);
         }
         Ok(())
@@ -1840,10 +3227,45 @@ impl MissionLoadSession {
         let outward = outward.try_normalize().unwrap_or(Vec3::Z);
         let lateral = Vec3::new(outward.z, 0.0, -outward.x);
         let scatter = deform_hash_signed(frame.0 as usize, self.gameplay_tick.tick_count as u32);
-        let velocity = outward * (1.3 + impulse * 0.16)
+        let base_velocity = outward * (1.3 + impulse * 0.16)
             + lateral * (scatter * 2.0)
             + Vec3::Y * (1.4 + impulse * 0.19);
-        let spin = lateral * (4.0 + impulse * 0.29) + Vec3::Y * (2.5 * scatter);
+        let base_spin = lateral * (4.0 + impulse * 0.29) + Vec3::Y * (2.5 * scatter);
+        let rotation = rotation.normalize();
+        let mut dropout = DropOutActor::new(frame.0);
+        let mut dropout_host =
+            DetachedDropOutHost::new(frame.0, kind, pos, base_velocity, base_spin, rotation);
+        let _ = dropout.init(frame.0, &mut dropout_host);
+        if impulse > 0.0 {
+            let (hit_type, along, hit_point, force) = if impulse >= 25.0 {
+                (
+                    PH_HIT_EXPLOSION,
+                    outward,
+                    center,
+                    (impulse * 0.35).min(12.0),
+                )
+            } else {
+                (
+                    PH_HIT_STROKE,
+                    (outward + Vec3::Y * 0.6).normalize_or_zero(),
+                    pos - Vec3::Y * 0.08,
+                    (impulse * 0.25).min(6.0),
+                )
+            };
+            let hit_event = FxHitEvent {
+                hit_type,
+                v1: FxVec3::new(along.x, along.y, along.z),
+                v2: FxVec3::new(hit_point.x, hit_point.y, hit_point.z),
+                v3: FxVec3::new(outward.x, outward.y, outward.z),
+                damage: force,
+                attacker: None,
+                part: 0,
+                frame: Some(frame.0),
+            };
+            let _ = dropout.hit(&hit_event, &mut dropout_host);
+        }
+        let velocity = dropout_host.glam_velocity().unwrap_or(base_velocity);
+        let spin = dropout_host.glam_spin().unwrap_or(base_spin);
         if let PartKind::Wheel(slot) = kind {
             self.gameplay_tick.set_wheel_punctured(root, slot);
         }
@@ -1858,10 +3280,11 @@ impl MissionLoadSession {
                 kind,
                 pos,
                 velocity,
-                rotation: rotation.normalize(),
+                rotation,
                 spin,
                 ground_y: center.y,
                 age_ms: 0,
+                dropout,
             });
         true
     }
@@ -1877,12 +3300,25 @@ impl MissionLoadSession {
                 continue;
             };
             part.age_ms = part.age_ms.saturating_add(dt_ms);
+            let mut dropout_host = DetachedDropOutHost::new(
+                key.0,
+                part.kind,
+                part.pos,
+                part.velocity,
+                part.spin,
+                part.rotation,
+            );
             if part.age_ms >= DEBRIS_LIFETIME_MS {
+                part.dropout.fading = true;
+                part.dropout.ai(dt_ms, &mut dropout_host);
+                part.dropout.update(dt_ms, &mut dropout_host);
                 let _ = self.arena.set_frame_on(key, 0);
                 let _ = self.arena.update_frame(key);
                 continue;
             }
+            part.dropout.ai(dt_ms, &mut dropout_host);
             if part.velocity == Vec3::ZERO {
+                part.dropout.update(dt_ms, &mut dropout_host);
                 continue;
             }
             part.velocity.y -= 9.81 * dt;
@@ -1892,20 +3328,45 @@ impl MissionLoadSession {
             if ground.is_finite() {
                 part.ground_y = ground;
             }
-            let bottom = part.ground_y
-                + if matches!(part.kind, PartKind::Wheel(_)) {
-                    0.20
-                } else {
-                    0.08
-                };
+            let half_h = if matches!(part.kind, PartKind::Wheel(_)) {
+                0.20
+            } else {
+                0.08
+            };
+            let bottom = part.ground_y + half_h;
             if part.pos.y <= bottom && part.velocity.y <= 0.0 {
                 part.pos.y = bottom;
-                part.velocity *= Vec3::new(0.55, -0.32, 0.55);
-                part.spin *= 0.55;
-                if part.velocity.y < 0.7 {
+                let mut coll_host = DetachedDropOutHost::new(
+                    key.0,
+                    part.kind,
+                    part.pos,
+                    part.velocity,
+                    part.spin,
+                    part.rotation,
+                );
+                let coll_event = FxCollisionEvent {
+                    other_actor: 0,
+                    other_actor_type: 1,
+                    v1: FxVec3::new(part.pos.x, part.ground_y, part.pos.z),
+                    v2: FxVec3::new(part.velocity.x, part.velocity.y, part.velocity.z),
+                    v3: FxVec3::UNIT_Y,
+                    force: dt.max(0.001),
+                    frame: Some(key.0),
+                };
+                let _ = part.dropout.collision(&coll_event, &mut coll_host);
+                let bounced_vel = coll_host
+                    .glam_velocity()
+                    .unwrap_or(part.velocity * Vec3::new(0.55, -0.32, 0.55));
+                let bounced_spin = coll_host.glam_spin().unwrap_or(part.spin * 0.55);
+                if bounced_vel.y < 0.7 {
                     part.velocity = Vec3::ZERO;
+                    part.spin = bounced_spin * 0.55;
+                } else {
+                    part.velocity = bounced_vel;
+                    part.spin = bounced_spin;
                 }
             }
+            part.dropout.update(dt_ms, &mut dropout_host);
             let local = self.world_pos_to_frame_local(key, part.pos.to_array());
             let [x, y, z, w] = part.rotation.to_array();
             let _ = self.arena.set_frame_position(key, local);
@@ -2262,6 +3723,20 @@ impl MissionLoadSession {
         self.restore_hit_owners()?;
         self.restore_wheel_travel();
         let state = std::mem::take(&mut self.gameplay_tick.vehicle_damage);
+        for mut trail in state.smoke_trails {
+            let mut host = SmokeTrailSessionHost::new(0.0);
+            trail.game_done(&mut host);
+        }
+        for mut prop in state.box_props {
+            let mut host = BoxNewSessionHost::from_box_actor(&prop);
+            prop.game_done(&mut host);
+        }
+        for mut plane in state.airplanes {
+            let pos = [plane.actor.pos.x, plane.actor.pos.y, plane.actor.pos.z];
+            let dir = [plane.actor.dir.x, plane.actor.dir.y, plane.actor.dir.z];
+            let mut host = AirplaneSessionWorld::new(pos, dir, self.mission_options.game_effects, 1);
+            plane.game_done(&mut host);
+        }
         for part in state.detached.into_iter().rev() {
             let Some(frame) = live_frame(&self.arena, part.frame) else {
                 continue;
@@ -3779,5 +5254,155 @@ mod tests {
         s.release_gameplay_tick_host().unwrap();
         s.discard_terminal().unwrap();
         assert_eq!(s.owned_counts().unwrap(), MissionOwnedCounts::default());
+    }
+
+    #[test]
+    fn phase1_live_wiring_dropout_phthing_hit_collision_and_fade_transition() {
+        let mut road = road("p1-dropout-phthing");
+        assert!(road.interact().in_car);
+        road.crash(100.0, 18.0);
+        assert_eq!(road.session.gameplay_tick.detached_vehicle_part_count(), 3);
+        assert!(road
+            .session
+            .gameplay_tick
+            .vehicle_damage
+            .detached
+            .iter()
+            .all(|part| part.dropout.base.frame == Some(part.frame.identity())
+                && !part.dropout.fading
+                && part.dropout.base.act_state != FX_ACTSTATE_NONE));
+
+        // Drive an explosion impulse into the detached parts through DropOutActor::hit -> PhThing::hit.
+        let sample_pos = road.session.gameplay_tick.vehicle_damage.detached[0]
+            .pos
+            .to_array();
+        let vel_before = road.session.gameplay_tick.vehicle_damage.detached[0].velocity;
+        road.session
+            .apply_explosion_impulses_to_detached_parts(ExplosionEvent {
+                pos: [sample_pos[0], sample_pos[1] - 0.5, sample_pos[2] - 1.0],
+                radius: 10.0,
+                power: 50.0,
+                is_fire: false,
+            });
+        let vel_after = road.session.gameplay_tick.vehicle_damage.detached[0].velocity;
+        assert_ne!(vel_after, vel_before);
+
+        // Force ground contact and verify PhThing::collision_count bounces the part cleanly.
+        {
+            let part = &mut road.session.gameplay_tick.vehicle_damage.detached[0];
+            part.pos.y = part.ground_y + 0.08;
+            part.velocity = Vec3::new(3.0, -5.0, 0.0);
+        }
+        road.session.tick_detached_parts(16);
+        let bounced = &road.session.gameplay_tick.vehicle_damage.detached[0];
+        assert!(bounced.velocity.y > 0.7, "expected rebound: {:?}", bounced.velocity);
+
+        // Advance past DEBRIS_LIFETIME_MS and verify DropOutActor transitions to fading + ACTSTATE_NONE.
+        road.session.tick_detached_parts(DEBRIS_LIFETIME_MS);
+        assert!(road
+            .session
+            .gameplay_tick
+            .vehicle_damage
+            .detached
+            .iter()
+            .all(|part| part.dropout.fading && part.dropout.base.act_state == FX_ACTSTATE_NONE));
+        road.finish();
+    }
+
+    #[test]
+    fn phase1_live_wiring_crash_obj_smoke_trail_box_new_and_airplane_bridges() {
+        use lhr_decomp_parity::vc6_airplane_physics_parity::{
+            AIRPLANE_SMOKE_DAMAGED, AIRPLANE_SMOKE_DESTROYED,
+        };
+
+        let mut road = road("p1-crash-smoke-box-plane");
+        let car_center = road
+            .session
+            .arena
+            .frame_world_position(road.car_a)
+            .unwrap();
+
+        // Register a live BoxNewActor prop and a live ParityAirplane near car_a.
+        let mut box_prop = BoxNewActor::new(9001);
+        box_prop.base.pos = FxVec3::new(car_center[0] + 1.5, car_center[1], car_center[2]);
+        assert!(!box_prop.hit);
+        road.session
+            .gameplay_tick
+            .vehicle_damage
+            .box_props
+            .push(box_prop);
+
+        let mut plane = ParityAirplane::new(9002);
+        plane.actor.frame = Some(9002);
+        plane.max_energy = 100.0;
+        let mut plane_world =
+            AirplaneSessionWorld::new([car_center[0] + 2.0, car_center[1], car_center[2]], [0.0, 0.0, 1.0], PARITY_OPTION_HIGH, 1);
+        plane.game_init(&mut plane_world);
+        plane.actor.pos = ParityVec3::new(car_center[0] + 2.0, car_center[1], car_center[2]);
+        plane.actor.dir = ParityVec3::UNIT_Z;
+        plane.rot = ParityQuat::from_dir(ParityVec3::UNIT_Z, 0.0);
+        road.session
+            .gameplay_tick
+            .vehicle_damage
+            .airplanes
+            .push(plane);
+
+        // Burn car_a down to wreck so CrashObj::ai triggers the 10m/50 blast and spawns SmokeTrailActors.
+        road.session.damage_vehicle(road.car_a, 100.0);
+        road.advance(16);
+        assert!(road.session.gameplay_tick.vehicle_damage.crash_obj_count >= 1);
+        road.advance(VEHICLE_ESCAPE_MS);
+
+        assert_eq!(
+            road.session.gameplay_tick.vehicle_condition(road.car_a),
+            VehicleCondition::Wreck
+        );
+        assert!(
+            !road
+                .session
+                .gameplay_tick
+                .vehicle_damage
+                .smoke_trails
+                .is_empty(),
+            "vehicle blast should launch live SmokeTrailActor instances"
+        );
+        assert!(
+            road.session.gameplay_tick.vehicle_damage.box_props[0].hit,
+            "vehicle blast should invoke BoxNewActor::hit"
+        );
+
+        // Verify ParityAirplane::hit damaged the closer (left) engine via get_engines_pos + update_particles.
+        let plane_after = &road.session.gameplay_tick.vehicle_damage.airplanes[0];
+        assert!(
+            plane_after.engine_energy_left < 100.0,
+            "blast to the left of the airplane must damage the left engine"
+        );
+        assert_eq!(plane_after.engine_energy_right, 100.0);
+
+        // A second strong blast near the left engine drives it to zero and AIRPLANE_SMOKE_DESTROYED.
+        road.session
+            .apply_explosion_to_parity_airplanes(ExplosionEvent {
+                pos: [car_center[0] - 1.0, car_center[1], car_center[2] + 4.0],
+                radius: 12.0,
+                power: 200.0,
+                is_fire: false,
+            });
+        let plane_destroyed = &road.session.gameplay_tick.vehicle_damage.airplanes[0];
+        assert_eq!(plane_destroyed.engine_energy_left, 0.0);
+        assert!(matches!(
+            plane_destroyed.smoke_state_left,
+            AIRPLANE_SMOKE_DAMAGED | AIRPLANE_SMOKE_DESTROYED
+        ));
+        assert_eq!(plane_destroyed.smoke_state_left, AIRPLANE_SMOKE_DESTROYED);
+
+        // Verify SmokeTrailActor::ai settles and removes finished trails cleanly over time.
+        road.advance(5_000);
+        assert!(road
+            .session
+            .gameplay_tick
+            .vehicle_damage
+            .smoke_trails
+            .is_empty());
+        road.finish();
     }
 }
