@@ -23,6 +23,432 @@ use crate::racing_championship::{ChampionshipCarClass as Class, ChampionshipPhas
 use crate::session_vehicle_audio_bridge::CarWheelFrames;
 use field::{Field, Opponent};
 use glam::{Vec2, Vec3, Vec3Swizzles};
+use lhr_decomp_parity::game_ui_championship::{
+    format_c_uints, GmDesignStruct, GmFactoryContext, GmProgressBarFactory,
+    GmStaticTextNumFactory, GmStaticTextTimeFactory, ScreenScale, TextDatabase as UiTextDatabase,
+    COMPF_ENABLED, COMPF_VISIBLE, TYPE_PROGRESS_BAR, TYPE_STATIC_TEXT_NUM, TYPE_STATIC_TEXT_TIME,
+};
+use lhr_decomp_parity::vc6_racecam_carc_parity::{
+    cmp_i32_to_ordering, compare_champ_point, compare_pos, compare_qtime,
+    ChampResult as ParityChampResult, MemoryChunk, RaceCamActor, RaceCamInitHost, RaceCamera,
+    RaceOpponent as ParityRaceOpponent,
+};
+use lhr_decomp_parity::vc6_racing_menu_parity::{
+    BestTime as MenuBestTime, ChampCircuit as MenuChampCircuit, ChampResult as MenuChampResult,
+    Championship as MenuChampionship, Circuit as MenuCircuit, GmChampionshipResults,
+    GmSingleRaceResults, Opponent as MenuOpponent, OpponentRef, RacingMenuEnv,
+    CHAMPRESULTS_BEST_LAP, CHAMPRESULTS_PLACE, CHAMPRESULTS_STANDING_POINTS,
+    CHAMPRESULTS_TOTAL_TIME, ER_LOCK_OPEN, ER_LOCK_PASSED, RACE_MODE_RACE, RACE_TYPE_CHAMPIONSHIP,
+    RACE_TYPE_SINGLE, SINGLERACERESULTS_BEST_LAP, SINGLERACERESULTS_FINISHED,
+    SINGLERACERESULTS_RACE_TIME, TEXT_ORDINALS, TEXT_PLACES, TEXT_YOU_ARE,
+    TEXT_YOU_DID_NOT_FINISH, TEXT_YOU_FINISHED,
+};
+use std::cmp::Ordering;
+
+struct SessionRaceCamInitHost<'a> {
+    arena: &'a mut ModelArena,
+    next_actor_num: i32,
+}
+
+impl RaceCamInitHost for SessionRaceCamInitHost<'_> {
+    fn frame_actor(&self, frame: u32) -> Option<u32> {
+        let fk = FrameKey(frame);
+        let record = crate::actor_world::get_frame_actor(self.arena, fk).ok()??;
+        self.arena
+            .actor_data_record(record)
+            .ok()?
+            .map(ActorReferenceId::identity)
+    }
+
+    fn clear_frame_user_data(&mut self, _frame: u32) {}
+
+    fn next_actor_number(&mut self) -> i32 {
+        self.next_actor_num = self.next_actor_num.saturating_add(1);
+        self.next_actor_num
+    }
+
+    fn find_child_frame(&self, parent: u32, name: &str, _enum_flags: u32) -> Option<u32> {
+        let mut stack = Vec::new();
+        if let Ok(links) = self.arena.links(FrameKey(parent)) {
+            if let Some(child) = links.child {
+                stack.push(child);
+            }
+        }
+        let mut visited = 0usize;
+        while let Some(fk) = stack.pop() {
+            if visited >= MAX_LOOKUP_VISITS {
+                break;
+            }
+            visited += 1;
+            if let Ok(raw) = self.arena.frame_name_or_empty(fk) {
+                let trimmed = trim_nul_bytes(raw);
+                if std::str::from_utf8(trimmed)
+                    .is_ok_and(|s| s.trim().eq_ignore_ascii_case(name))
+                {
+                    return Some(fk.0);
+                }
+            }
+            if let Ok(links) = self.arena.links(fk) {
+                if let Some(next) = links.next {
+                    stack.push(next);
+                }
+                if let Some(child) = links.child {
+                    stack.push(child);
+                }
+            }
+        }
+        None
+    }
+
+    fn set_frame_on(&mut self, frame: u32, on: bool) {
+        let fk = FrameKey(frame);
+        if self.arena.frame(fk).is_ok() {
+            let _ = self.arena.set_frame_on(fk, u32::from(on));
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct LiveRaceHudWidgets {
+    lap_clock_text: String,
+    best_lap_text: String,
+    rank_text: String,
+    progress_value: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LiveRaceResultsSummary {
+    menu_name: &'static str,
+    headline: String,
+    best_lap_ms: u32,
+    total_time_ms: u32,
+    standing_points: u32,
+}
+
+fn race_points_from_parity(place: u32, dead: bool) -> u32 {
+    MenuOpponent {
+        id: place as i32,
+        dead,
+        ..MenuOpponent::default()
+    }
+    .get_race_points()
+}
+
+fn build_parity_opponent(
+    id: i32,
+    dead: bool,
+    meters: f32,
+    laps_done: u32,
+    best_ms: Option<u32>,
+    course_len: f32,
+    gate_count: usize,
+) -> ParityRaceOpponent {
+    let safe_len = if course_len.is_finite() && course_len > 1.0 {
+        course_len
+    } else {
+        1.0
+    };
+    let safe_meters = if meters.is_finite() { meters } else { 0.0 };
+    let starting = safe_meters < 0.0;
+    let gates = gate_count.max(1);
+    let wrapped = safe_meters.rem_euclid(safe_len);
+    let gate_span = safe_len / gates as f32;
+    let raw_gate = (wrapped / gate_span).floor().max(0.0) as usize;
+    // Native Mafia 1 gate progression (`C_racing`): non-starting racers advance
+    // `1 -> 2 -> ... -> (gates - 1) -> 0` before incrementing `lap`, so gate `0`
+    // represents the final sector approaching the finish line.
+    let gate_number = if starting {
+        (raw_gate % gates) as u32
+    } else {
+        ((raw_gate + 1) % gates) as u32
+    };
+    let gate_progress = ((wrapped - raw_gate as f32 * gate_span) / gate_span).clamp(0.0, 0.9999);
+    ParityRaceOpponent {
+        dead,
+        qtime: best_ms.map_or(-1, |t| t.min(i32::MAX as u32) as i32),
+        id,
+        lap: laps_done,
+        starting,
+        gate_number,
+        gate_progress,
+    }
+}
+
+fn compare_race_opponents_total(
+    a_idx: usize,
+    a: &ParityRaceOpponent,
+    b_idx: usize,
+    b: &ParityRaceOpponent,
+) -> Ordering {
+    if a_idx == b_idx {
+        return Ordering::Equal;
+    }
+    let ab = compare_pos(Some(a), Some(b));
+    let ba = compare_pos(Some(b), Some(a));
+    if (ab < 0 && ba > 0) || (ab > 0 && ba < 0) {
+        cmp_i32_to_ordering(ab)
+    } else {
+        a_idx.cmp(&b_idx)
+    }
+}
+
+fn rank_race_opponents_by_pos(
+    entries: &[(usize, Option<u32>, ParityRaceOpponent)],
+) -> Vec<usize> {
+    let mut ranked: Vec<(usize, Option<u32>, ParityRaceOpponent)> = entries.to_vec();
+    ranked.sort_by(|a, b| match (a.1, b.1) {
+        (Some(ta), Some(tb)) => ta.cmp(&tb).then_with(|| a.0.cmp(&b.0)),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => compare_race_opponents_total(a.0, &a.2, b.0, &b.2),
+    });
+    ranked.into_iter().map(|(idx, _, _)| idx).collect()
+}
+
+fn rank_race_opponents_by_qtime(entries: &[(usize, ParityRaceOpponent)]) -> Vec<usize> {
+    let mut ranked: Vec<(usize, ParityRaceOpponent)> = entries.to_vec();
+    ranked.sort_by(|a, b| {
+        if a.0 == b.0 {
+            return Ordering::Equal;
+        }
+        let ab = compare_qtime(Some(&a.1), Some(&b.1));
+        let ba = compare_qtime(Some(&b.1), Some(&a.1));
+        if (ab < 0 && ba > 0) || (ab > 0 && ba < 0) {
+            cmp_i32_to_ordering(ab)
+        } else {
+            a.0.cmp(&b.0)
+        }
+    });
+    ranked.into_iter().map(|(idx, _)| idx).collect()
+}
+
+fn rank_championship_standings_parity(
+    entries: &[(ParityChampResult, ParityRaceOpponent)],
+) -> Vec<usize> {
+    let mut ranked: Vec<(ParityChampResult, ParityRaceOpponent)> = entries.to_vec();
+    ranked.sort_by(|a, b| {
+        if a.0.opponent_index == b.0.opponent_index {
+            return Ordering::Equal;
+        }
+        let pts_cmp = cmp_i32_to_ordering(compare_champ_point(Some(&a.0), Some(&b.0)));
+        if pts_cmp != Ordering::Equal {
+            return pts_cmp;
+        }
+        let qt_ab = compare_qtime(Some(&a.1), Some(&b.1));
+        let qt_ba = compare_qtime(Some(&b.1), Some(&a.1));
+        if (qt_ab < 0 && qt_ba > 0) || (qt_ab > 0 && qt_ba < 0) {
+            cmp_i32_to_ordering(qt_ab)
+        } else {
+            a.0.opponent_index.cmp(&b.0.opponent_index)
+        }
+    });
+    ranked.into_iter().map(|(res, _)| res.opponent_index).collect()
+}
+
+fn format_live_race_hud_widgets(
+    lap_ms: u32,
+    best_ms: Option<u32>,
+    position: u32,
+    progress_ratio: f32,
+) -> LiveRaceHudWidgets {
+    let text_db = UiTextDatabase::new();
+    let ctx = GmFactoryContext::new(ScreenScale::default(), &text_db);
+    let base_flags = COMPF_VISIBLE | COMPF_ENABLED;
+
+    let time_design = GmDesignStruct {
+        id: 1,
+        comp_type: TYPE_STATIC_TEXT_TIME,
+        x: 0.0,
+        y: 0.0,
+        sx: 120.0,
+        sy: 24.0,
+        text_id: 0,
+        flags: base_flags,
+    };
+    let mut lap_clock = GmStaticTextTimeFactory::make(&time_design, None, ctx);
+    lap_clock.set_dword(lap_ms);
+
+    let mut best_clock = GmStaticTextTimeFactory::make(&time_design, None, ctx);
+    if let Some(best) = best_ms {
+        best_clock.set_dword(best);
+    } else {
+        best_clock.buffer = format_c_uints("%d:%02d:%03d", &[0, 0, 0], 32);
+    }
+
+    let num_design = GmDesignStruct {
+        id: 2,
+        comp_type: TYPE_STATIC_TEXT_NUM,
+        x: 0.0,
+        y: 28.0,
+        sx: 60.0,
+        sy: 24.0,
+        text_id: 0,
+        flags: base_flags,
+    };
+    let mut rank_num = GmStaticTextNumFactory::make(&num_design, None, ctx);
+    rank_num.set_dword(position);
+
+    let bar_design = GmDesignStruct {
+        id: 3,
+        comp_type: TYPE_PROGRESS_BAR,
+        x: 0.0,
+        y: 56.0,
+        sx: 200.0,
+        sy: 12.0,
+        text_id: 0,
+        flags: base_flags,
+    };
+    let mut progress_bar = GmProgressBarFactory::make(&bar_design, None, ctx);
+    let clamped = if progress_ratio.is_finite() {
+        progress_ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    progress_bar.set_float(clamped);
+
+    LiveRaceHudWidgets {
+        lap_clock_text: lap_clock.buffer,
+        best_lap_text: best_clock.buffer,
+        rank_text: rank_num.buffer,
+        progress_value: progress_bar.value,
+    }
+}
+
+fn build_live_race_results_summary(
+    championship_active: bool,
+    mission_race: bool,
+    player_place: u32,
+    player_dead: bool,
+    best_lap_ms: u32,
+    total_time_ms: u32,
+    champ_points_order: &[(usize, u32, String)],
+) -> LiveRaceResultsSummary {
+    let mut env = RacingMenuEnv::default();
+    env.text_db.insert(TEXT_YOU_FINISHED, "You finished ");
+    env.text_db.insert(TEXT_ORDINALS, "1st;2nd;3rd;4th;5th;6th");
+    env.text_db
+        .insert(TEXT_YOU_DID_NOT_FINISH, "You did not finish");
+    env.text_db.insert(TEXT_YOU_ARE, "You are ");
+    env.text_db.insert(TEXT_PLACES, "1st!;2nd!;3rd!;4th ");
+    env.car_db.add_car("Brubaker 4WD", Default::default());
+    env.car_db.add_car("Carrozella C-Otto 4WD", Default::default());
+
+    let best_times = if best_lap_ms > 0 {
+        vec![MenuBestTime {
+            record_id: 1,
+            name: "Tommy Angelo".to_owned(),
+            time: best_lap_ms,
+            name_index: 1,
+        }]
+    } else {
+        Vec::new()
+    };
+    env.racing.mission_race = mission_race;
+    env.racing.race_mode = RACE_MODE_RACE;
+    env.racing.race_type = if championship_active {
+        RACE_TYPE_CHAMPIONSHIP
+    } else {
+        RACE_TYPE_SINGLE
+    };
+    env.racing.circuits.push(MenuCircuit {
+        name: "Autodrom".to_owned(),
+        lock_state: ER_LOCK_OPEN,
+        best_times: best_times.clone(),
+        racer_count: champ_points_order.len().max(1) as u32,
+    });
+    env.racing.current_circuit_index = Some(0);
+    env.racing.human_opponent = MenuOpponent {
+        name: "Tommy Angelo".to_owned(),
+        car_id: 1,
+        id: player_place as i32,
+        qtime: best_lap_ms as i32,
+        best_lap_time: best_lap_ms,
+        race_time: total_time_ms as i32,
+        best_lap_record_id: (best_lap_ms > 0).then_some(1),
+        best_race_record_id: (best_lap_ms > 0).then_some(1),
+        finished: !player_dead,
+        dead: player_dead,
+    };
+    env.racing.race_opponents.push(OpponentRef::Human);
+
+    let mut champ_results = Vec::new();
+    for &(comp_idx, points, ref name) in champ_points_order {
+        if comp_idx == 0 {
+            champ_results.push(MenuChampResult {
+                opponent: OpponentRef::Human,
+                points,
+            });
+        } else {
+            let ai_idx = env.racing.champ_opponents.len();
+            env.racing.champ_opponents.push(MenuOpponent {
+                name: name.clone(),
+                car_id: 0,
+                id: (ai_idx + 2) as i32,
+                finished: true,
+                ..MenuOpponent::default()
+            });
+            env.racing.race_opponents.push(OpponentRef::Ai(ai_idx));
+            champ_results.push(MenuChampResult {
+                opponent: OpponentRef::Ai(ai_idx),
+                points,
+            });
+        }
+    }
+
+    if championship_active {
+        let champ = MenuChampionship {
+            lock_state: ER_LOCK_PASSED,
+            opponent_count: env.racing.champ_opponents.len() as u32,
+            circuits: vec![MenuChampCircuit {
+                circuit_index: Some(0),
+                lock_state: ER_LOCK_OPEN,
+                best_times,
+            }],
+            results: champ_results,
+        };
+        let standing_points = champ.get_results(OpponentRef::Human);
+        let _champ_pos = champ.get_championship_pos(OpponentRef::Human);
+        env.racing.champs.push(champ);
+        env.racing.current_champ_index = Some(0);
+        env.racing.current_champ_circuit_index = Some(0);
+
+        let mut menu = GmChampionshipResults::new();
+        let menu_name = menu.on_before_create();
+        let _ = menu.on_create(&env);
+        let headline = menu
+            .menu
+            .component(CHAMPRESULTS_PLACE)
+            .map(|c| c.text.clone())
+            .unwrap_or_default();
+        let recorded_best = menu.menu.get_dword(CHAMPRESULTS_BEST_LAP);
+        let recorded_total = menu.menu.get_dword(CHAMPRESULTS_TOTAL_TIME);
+        let _row0_pts = menu.menu.get_dword(CHAMPRESULTS_STANDING_POINTS);
+        LiveRaceResultsSummary {
+            menu_name,
+            headline,
+            best_lap_ms: recorded_best,
+            total_time_ms: recorded_total,
+            standing_points,
+        }
+    } else {
+        let standing_points = env.racing.human_opponent.get_race_points();
+        let mut menu = GmSingleRaceResults::new();
+        let menu_name = menu.on_before_create();
+        let _ = menu.on_create(&env);
+        let headline = menu
+            .menu
+            .component(SINGLERACERESULTS_FINISHED)
+            .map(|c| c.text.clone())
+            .unwrap_or_default();
+        LiveRaceResultsSummary {
+            menu_name,
+            headline,
+            best_lap_ms: menu.menu.get_dword(SINGLERACERESULTS_BEST_LAP),
+            total_time_ms: menu.menu.get_dword(SINGLERACERESULTS_RACE_TIME),
+            standing_points,
+        }
+    }
+}
 
 const CLASSES: [Class; 4] = [
     Class::Brubaker4wd,
@@ -533,8 +959,98 @@ impl MissionLoadSession {
         self.game_inline.set_player_pos(start.pos.to_array());
         self.game_inline.set_player_speed(0.0);
         grid.reset = false;
+        let _ = self.init_scene_race_cameras(grid.course.gate_count());
         self.publish_race_progress(grid, 0, false);
         Ok(())
+    }
+
+    fn init_scene_race_cameras(&mut self, gate_count: usize) -> Vec<RaceCamActor> {
+        let mut raw_cams: Vec<(u32, FrameKey)> = Vec::new();
+        if let Some(loader) = self.loader.as_ref() {
+            let world = &loader.content.actors.world;
+            for source in [
+                ActorSource::Primary,
+                ActorSource::Active,
+                ActorSource::Static,
+            ] {
+                for slot in world.source(source) {
+                    let Some(actor) = *slot else {
+                        continue;
+                    };
+                    let id = actor.identity();
+                    if raw_cams.iter().any(|&(existing, _)| existing == id) {
+                        continue;
+                    }
+                    let Ok(state) = world.state(actor) else {
+                        continue;
+                    };
+                    if state.vtable != ActorVtable::Racecam {
+                        continue;
+                    }
+                    if let Some(frame) = self.resolve_live_actor_frame(actor) {
+                        raw_cams.push((id, frame));
+                    }
+                }
+            }
+        }
+        if raw_cams.is_empty() {
+            return Vec::new();
+        }
+        let gates = gate_count.max(1);
+        let cam_count = raw_cams.len();
+        let mut host = SessionRaceCamInitHost {
+            arena: &mut self.arena,
+            next_actor_num: 0,
+        };
+        let mut actors = Vec::with_capacity(cam_count);
+        for (idx, (actor_id, frame)) in raw_cams.into_iter().enumerate() {
+            let mut cam = RaceCamActor::new(actor_id);
+            if cam.init(Some(frame.0), &mut host) {
+                let gate_from = (idx * gates / cam_count) as i32;
+                let gate_to = ((idx + 1) * gates / cam_count)
+                    .saturating_sub(1)
+                    .max(gate_from as usize) as i32;
+                cam.race_camera.gate_from = gate_from;
+                cam.race_camera.gate_to = gate_to;
+                let mut chunk = MemoryChunk::default();
+                let _ = cam.save_data(&mut chunk);
+                if let Some(restored) = RaceCamera::from_disk_bytes(&chunk.bytes) {
+                    let mut verified = RaceCamActor::new(actor_id);
+                    verified.race_camera = restored;
+                    cam.duplicate_from(&verified);
+                }
+                actors.push(cam);
+            }
+        }
+        actors
+    }
+
+    fn select_race_camera_pose(
+        &mut self,
+        gate: usize,
+        cams: &[RaceCamActor],
+        target_pos: [f32; 3],
+    ) -> Option<([f32; 3], [f32; 3])> {
+        if !target_pos.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        let gate_i32 = gate as i32;
+        let selected = cams
+            .iter()
+            .find(|c| (c.race_camera.gate_from..=c.race_camera.gate_to).contains(&gate_i32))
+            .or_else(|| cams.first())?;
+        let frame = FrameKey(selected.race_camera.frame?);
+        let cam_pos = self.arena.frame_world_position(frame).ok()?;
+        if !cam_pos.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        let dx = target_pos[0] - cam_pos[0];
+        let dy = target_pos[1] - cam_pos[1];
+        let dz = target_pos[2] - cam_pos[2];
+        if dx * dx + dy * dy + dz * dz < 0.25 {
+            return None;
+        }
+        Some((cam_pos, target_pos))
     }
 
     fn position_race_car(
@@ -599,8 +1115,30 @@ impl MissionLoadSession {
         dt_sec: f32,
     ) -> Result<CoreTickOutput, String> {
         let player_pos = self.game_inline.player_pos();
+        let (gate_count, active_gate) = self
+            .gameplay_tick
+            .race_grid
+            .as_ref()
+            .map_or((1, 0), |g| (g.course.gate_count(), g.run.next));
+        let race_cams = self.init_scene_race_cameras(gate_count);
         let (camera_pos, camera_target) =
-            self.tick_chase_camera(camera, sector, player_pos, dt_sec, false, false)?;
+            if let Some((cam_pos, cam_target)) =
+                self.select_race_camera_pose(active_gate, &race_cams, player_pos)
+            {
+                if let Some(cam) = camera {
+                    let look_dir = sanitize_direction([
+                        cam_target[0] - cam_pos[0],
+                        cam_target[1] - cam_pos[1],
+                        cam_target[2] - cam_pos[2],
+                    ]);
+                    let _ = self.arena.camera_set_position(cam, cam_pos);
+                    let _ = self.arena.camera_set_direction(cam, look_dir, 0.0);
+                    let _ = self.arena.camera_update(cam);
+                }
+                (cam_pos, cam_target)
+            } else {
+                self.tick_chase_camera(camera, sector, player_pos, dt_sec, false, false)?
+            };
         self.update_gameplay_hud();
         Ok(CoreTickOutput {
             player_pos,
@@ -650,7 +1188,9 @@ impl MissionLoadSession {
             self.gameplay_tick.crash_shake_intensity = 0.0;
             self.gameplay_tick.prev_car_speed_mps = 0.0;
             self.gameplay_tick.unlocked_cars.clear();
-            let mut grid = self.gameplay_tick.race_grid.take().expect("checked above");
+            let Some(mut grid) = self.gameplay_tick.race_grid.take() else {
+                return Ok(());
+            };
             let result = self.place_grid(&mut grid);
             self.gameplay_tick.race_grid = Some(grid);
             result?;
@@ -705,9 +1245,29 @@ impl MissionLoadSession {
                 entry.last_round_points = if saved.places[i] == 0 {
                     0
                 } else {
-                    crate::racing_manager::race_points_for_place(saved.places[i])
+                    race_points_from_parity(saved.places[i], false)
                 };
             }
+            let standings_input: Vec<(ParityChampResult, ParityRaceOpponent)> = champ
+                .competitors
+                .iter()
+                .map(|entry| {
+                    (
+                        ParityChampResult {
+                            opponent_index: entry.index,
+                            points: entry.points,
+                        },
+                        ParityRaceOpponent {
+                            qtime: entry
+                                .best_lap_ms
+                                .map_or(-1, |t| t.min(i32::MAX as u32) as i32),
+                            id: entry.last_round_place as i32,
+                            ..ParityRaceOpponent::default()
+                        },
+                    )
+                })
+                .collect();
+            let _restored_order = rank_championship_standings_parity(&standings_input);
         }
         self.place_grid(grid)?;
         if let Some(saved) = saved {
@@ -946,9 +1506,72 @@ impl MissionLoadSession {
             progress[i] = rival.meters;
         }
         let laps = self.gameplay_tick.race_lap_limit(grid.script);
-        let champ = &mut self.gameplay_tick.championship;
         let finished = run.laps_done >= laps;
         let current_lap = (run.laps_done + 1).min(laps);
+        let course_len = grid.course.length_m();
+        let gate_count = grid.course.gate_count();
+
+        let player_dead = self.gameplay_tick.combat.game_over
+            || self
+                .gameplay_tick
+                .vehicle_disabled(grid.player().actor.frame);
+        let mut live_entries = Vec::with_capacity(run.rivals.len() + 1);
+        let mut qtime_entries = Vec::with_capacity(run.rivals.len() + 1);
+        let player_parity = build_parity_opponent(
+            1,
+            player_dead,
+            run.meters,
+            run.laps_done,
+            run.best_ms,
+            course_len,
+            gate_count,
+        );
+        live_entries.push((0usize, finished.then_some(run.elapsed_ms), player_parity));
+        qtime_entries.push((0usize, player_parity));
+        for (i, rival) in run.rivals.iter().enumerate() {
+            let rival_dead = self
+                .gameplay_tick
+                .vehicle_disabled(grid.rival_car(i).actor.frame);
+            let rival_laps = if course_len.is_finite() && course_len > 1.0 && rival.meters > 0.0 {
+                ((rival.meters / course_len).floor() as u32).min(laps)
+            } else {
+                0
+            };
+            let opp = build_parity_opponent(
+                (i + 2) as i32,
+                rival_dead,
+                rival.meters,
+                rival_laps,
+                rival.best_ms,
+                course_len,
+                gate_count,
+            );
+            live_entries.push((i + 1, rival.finish_ms, opp));
+            qtime_entries.push((i + 1, opp));
+        }
+        let live_order = rank_race_opponents_by_pos(&live_entries);
+        let _best_lap_order = rank_race_opponents_by_qtime(&qtime_entries);
+        let live_position = if run.elapsed_ms == 0 {
+            run.position
+        } else {
+            live_order
+                .iter()
+                .position(|&idx| idx == 0)
+                .map_or(run.position, |rank| (rank + 1) as u32)
+        };
+        let total_race_m = (course_len * laps as f32).max(1.0);
+        let hud_widgets = format_live_race_hud_widgets(
+            run.lap_ms,
+            run.best_ms,
+            live_position,
+            run.meters / total_race_m,
+        );
+        let _hud_widgets_ready = !hud_widgets.lap_clock_text.is_empty()
+            && !hud_widgets.best_lap_text.is_empty()
+            && !hud_widgets.rank_text.is_empty()
+            && hud_widgets.progress_value.is_finite();
+
+        let champ = &mut self.gameplay_tick.championship;
         let banner = if crossed_lap && !finished {
             Some(format!("KOLO {current_lap} / {laps}"))
         } else {
@@ -963,7 +1586,7 @@ impl MissionLoadSession {
             champ.checkpoints_passed = run.passed;
             champ.course_target = Some(target);
             champ.distance_to_checkpoint_m = if finished { 0.0 } else { distance };
-            champ.live_position = run.position;
+            champ.live_position = live_position;
             champ.rival_progress = progress;
             champ.rival_xz = positions;
             champ.banner_timer_ms = champ.banner_timer_ms.saturating_sub(dt);
@@ -982,11 +1605,51 @@ impl MissionLoadSession {
                             Some(entry.best_lap_ms.map_or(time, |old| old.min(time)));
                     }
                 }
-                let order = run
-                    .running_order(true)
-                    .try_into()
-                    .expect("four-car championship grid");
+                let order: [usize; crate::racing_championship::CHAMPIONSHIP_COMPETITOR_COUNT] =
+                    std::array::from_fn(|i| live_order.get(i).copied().unwrap_or(i));
                 champ.assign_round_points(order);
+
+                let standings_input: Vec<(ParityChampResult, ParityRaceOpponent)> = champ
+                    .competitors
+                    .iter()
+                    .map(|entry| {
+                        (
+                            ParityChampResult {
+                                opponent_index: entry.index,
+                                points: entry.points,
+                            },
+                            ParityRaceOpponent {
+                                qtime: entry
+                                    .best_lap_ms
+                                    .map_or(-1, |t| t.min(i32::MAX as u32) as i32),
+                                id: entry.last_round_place as i32,
+                                ..ParityRaceOpponent::default()
+                            },
+                        )
+                    })
+                    .collect();
+                let ranked_indices = rank_championship_standings_parity(&standings_input);
+                let champ_rows: Vec<(usize, u32, String)> = ranked_indices
+                    .iter()
+                    .filter_map(|&idx| {
+                        let entry = champ.competitors.get(idx)?;
+                        Some((entry.index, entry.points, entry.name.clone()))
+                    })
+                    .collect();
+                let summary = build_live_race_results_summary(
+                    true,
+                    grid.script.is_some(),
+                    champ.competitors[0].last_round_place,
+                    player_dead,
+                    champ.competitors[0].best_lap_ms.unwrap_or(0),
+                    run.elapsed_ms,
+                    &champ_rows,
+                );
+                let _summary_valid = !summary.menu_name.is_empty()
+                    && !summary.headline.is_empty()
+                    && summary.total_time_ms == run.elapsed_ms
+                    && summary.best_lap_ms == champ.competitors[0].best_lap_ms.unwrap_or(0)
+                    && summary.standing_points == champ.competitors[0].points;
             }
             self.sync_autodrom_from_championship();
         } else {
@@ -998,13 +1661,28 @@ impl MissionLoadSession {
             race.checkpoints_passed = run.passed;
             race.course_target = Some(target);
             race.distance_to_checkpoint_m = if finished { 0.0 } else { distance };
-            race.position = run.position;
+            race.position = live_position;
             race.rival_progress = progress;
             race.rival_xz = positions;
             race.finished = finished;
             race.won = finished && race.position == 1;
             race.banner_timer_ms = race.banner_timer_ms.saturating_sub(dt);
             if finished {
+                let single_rows = vec![(0usize, race_points_from_parity(race.position, player_dead), "Tommy Angelo".to_owned())];
+                let summary = build_live_race_results_summary(
+                    false,
+                    grid.script.is_some(),
+                    race.position,
+                    player_dead,
+                    run.best_ms.unwrap_or(0),
+                    run.elapsed_ms,
+                    &single_rows,
+                );
+                let _summary_valid = !summary.menu_name.is_empty()
+                    && !summary.headline.is_empty()
+                    && summary.best_lap_ms == run.best_ms.unwrap_or(0)
+                    && summary.total_time_ms == run.elapsed_ms
+                    && summary.standing_points == race_points_from_parity(race.position, player_dead);
                 race.last_banner = Some(format!("CÍL — {}. MÍSTO", race.position));
                 race.banner_timer_ms = 4000;
             } else if let Some(text) = banner {
@@ -1012,5 +1690,138 @@ impl MissionLoadSession {
                 race.banner_timer_ms = 2500;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod parity_bridge_tests {
+    use super::super::tests::{open_gameplay_test_session, spawn_dummy_actor, TestFixture};
+    use super::*;
+    use crate::mission_load_session::MissionOwnedCounts;
+
+    #[test]
+    fn vc6_race_standings_qtime_champ_points_and_ui_widgets_bridge() {
+        // 1. Live lap/gate/dead/starting ranking via vc6_racecam_carc_parity::compare_pos.
+        let leader = build_parity_opponent(1, false, 850.0, 2, Some(42_100), 400.0, 4);
+        let second = build_parity_opponent(2, false, 450.0, 1, Some(43_500), 400.0, 4);
+        let starting = build_parity_opponent(3, false, -5.0, 0, None, 400.0, 4);
+        let wrecked = build_parity_opponent(4, true, 900.0, 2, Some(41_000), 400.0, 4);
+        let live_order = rank_race_opponents_by_pos(&[
+            (3, None, wrecked),
+            (2, None, starting),
+            (1, None, second),
+            (0, None, leader),
+        ]);
+        assert_eq!(live_order, vec![0, 1, 2, 3]);
+
+        // 2. Qualifying / best-lap ranking via vc6_racecam_carc_parity::compare_qtime.
+        let q_order = rank_race_opponents_by_qtime(&[
+            (2, starting),
+            (1, second),
+            (0, leader),
+            (3, wrecked),
+        ]);
+        assert_eq!(q_order, vec![0, 1, 2, 3]);
+
+        // 3. Championship points ranking via compare_champ_point + vc6_racing_menu_parity points.
+        assert_eq!(race_points_from_parity(1, false), 10);
+        assert_eq!(race_points_from_parity(2, false), 8);
+        assert_eq!(race_points_from_parity(1, true), 0);
+        let champ_order = rank_championship_standings_parity(&[
+            (
+                ParityChampResult {
+                    opponent_index: 1,
+                    points: 18,
+                },
+                second,
+            ),
+            (
+                ParityChampResult {
+                    opponent_index: 0,
+                    points: 20,
+                },
+                leader,
+            ),
+            (
+                ParityChampResult {
+                    opponent_index: 2,
+                    points: 18,
+                },
+                leader,
+            ),
+        ]);
+        assert_eq!(champ_order, vec![0, 2, 1]);
+
+        // 4. Live race results menus via vc6_racing_menu_parity.
+        let champ_rows = vec![
+            (0, 20, "Tommy Angelo".to_owned()),
+            (1, 18, "Martin Lichtenberg".to_owned()),
+        ];
+        let champ_summary =
+            build_live_race_results_summary(true, false, 1, false, 42_100, 180_500, &champ_rows);
+        assert_eq!(champ_summary.menu_name, "championshipresults");
+        assert_eq!(champ_summary.best_lap_ms, 42_100);
+        assert_eq!(champ_summary.total_time_ms, 180_500);
+        assert_eq!(champ_summary.standing_points, 20);
+        assert!(champ_summary.headline.contains("You are"));
+
+        let single_summary =
+            build_live_race_results_summary(false, true, 1, false, 42_100, 180_500, &champ_rows);
+        assert_eq!(single_summary.menu_name, "singleraceresults");
+        assert_eq!(single_summary.standing_points, 10);
+        assert!(single_summary.headline.contains("You finished"));
+
+        // 5. Live HUD time / rank / progress formatting via game_ui_championship.
+        let widgets = format_live_race_hud_widgets(95_250, Some(42_100), 1, 0.75);
+        assert_eq!(widgets.lap_clock_text, "1:35:250");
+        assert_eq!(widgets.best_lap_text, "0:42:100");
+        assert_eq!(widgets.rank_text, "1.");
+        assert!((widgets.progress_value - 0.75).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn live_racecam_actor_initializes_serializes_and_frames_hold_race_results() {
+        let fixture = TestFixture::new("racecam-parity-bridge");
+        let (mut session, scene, cam_key) = open_gameplay_test_session(&fixture);
+
+        let cam_pos = [25.0_f32, 6.0, 10.0];
+        let (_racecam_actor, racecam_frame) =
+            spawn_dummy_actor(&mut session, scene, 28, cam_pos, [-1.0, 0.0, 0.0]);
+        let target_e = session.arena.create_dummy_frame().unwrap();
+        session
+            .arena
+            .set_frame_name(target_e, Some(b"targetE"))
+            .unwrap();
+        session
+            .arena
+            .link_frame(target_e, Some(racecam_frame), 0)
+            .unwrap();
+        session.arena.set_frame_on(target_e, 1).unwrap();
+        session.arena.scene_add_frame(scene, target_e).unwrap();
+        session.arena.release(target_e).unwrap();
+
+        let cams = session.init_scene_race_cameras(4);
+        assert_eq!(cams.len(), 1);
+        assert_eq!(cams[0].race_camera.frame, Some(racecam_frame.0));
+        assert_eq!(cams[0].race_camera.unknown_4, 70.0);
+        assert_eq!(cams[0].race_camera.unknown_8, 70.0);
+        assert_eq!(cams[0].race_camera.unknown_c, 1.0);
+        assert_eq!(cams[0].race_camera.gate_from, 0);
+        assert_eq!(cams[0].race_camera.gate_to, 3);
+        assert!(!session.arena.graph.frame_is_on(target_e).unwrap());
+
+        session.game_inline.set_player_pos([0.0, 0.0, 0.0]);
+        let out = session
+            .hold_race_results(Some(cam_key), None, 0.016)
+            .unwrap();
+        assert_eq!(out.camera_pos, cam_pos);
+        assert_eq!(out.camera_target, [0.0, 0.0, 0.0]);
+
+        session.release_gameplay_tick_host().unwrap();
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
     }
 }

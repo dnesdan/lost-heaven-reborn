@@ -21,6 +21,22 @@ use crate::police_pursuit::{
 };
 use crate::road_network::{RoadNetwork, ROAD_INVALID_NODE, ROAD_ZONE_BIT};
 use glam::Vec3;
+use lhr_decomp_parity::game_actors_misc::{
+    angle_to_2 as sled_angle_to_2, RoadCrossing as SledRoadCrossing, RoadNode as SledRoadNode,
+    SledActorSnapshot, SledCarNode, SledCarState, SledDriver, SledElement, SledWorld, Sledovacka,
+    Vec2 as SledVec2, Vec3 as SledVec3, ACTOR_PLAYER as SLED_ACTOR_PLAYER,
+    ACTSTATE_ACTIVE as SLED_ACTSTATE_ACTIVE, DRIVER_MODE_CHASE, NEARNODE_NONE, SLEDF_ROBERTEK,
+    SLEDF_STRAIGHT, SLED_STATUS_RUNNING, VOLE_TARGET,
+};
+use lhr_decomp_parity::traffic_ped_ops::{
+    CarState as ParityCarState, ModelFrame as ParityModelFrame, PedestrianWorld,
+    PoliceTakeoverRequest, TrafficCar as ParityTrafficCar,
+    TrafficCarElement as ParityTrafficCarElement, TrafficCarWorld, TrafficElement,
+    TrafficGenerator, Vec3 as PedVec3, WebNode as PedWebNode, WebPath as PedWebPath,
+    WorldActor as ParityWorldActor, ACTOR_PLAYER as PED_ACTOR_PLAYER,
+    ACTOR_TRAFFIC_CAR as PED_ACTOR_TRAFFIC_CAR, ANIM_USKOK_BACK_RIGHT, ANIM_USKOK_RIGHT_FRONT,
+    WEBF_PEDESTRIAN as PED_WEBF_PEDESTRIAN,
+};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 
@@ -435,6 +451,240 @@ struct PatrolOfficerPathCache {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct PursuerTrafficEval {
+    pub(super) last_pursuer_horn: bool,
+    pub(super) last_sled_brake: bool,
+    pub(super) last_ram_reported: bool,
+    #[cfg(test)]
+    pub(super) last_takeover_count: usize,
+    #[cfg(test)]
+    pub(super) last_ped_dodges: usize,
+    #[cfg(test)]
+    pub(super) last_traffic_yields: usize,
+    #[cfg(test)]
+    pub(super) last_approach_angle_rad: f32,
+}
+
+struct PatrolOfficerStep<'a> {
+    officer: HostileCombatant,
+    player: PlayerMotion,
+    side: Vec3,
+    door: Option<[f32; 3]>,
+    dt_ms: u32,
+    officer_paths: &'a mut BTreeMap<u32, PatrolOfficerPathCache>,
+    web_searches_this_tick: &'a mut usize,
+}
+
+struct PursuitSledWorld<'a> {
+    cars: BTreeMap<u32, SledCarState>,
+    actors: BTreeMap<u32, SledActorSnapshot>,
+    traffic_positions: Vec<SledVec3>,
+    collision: &'a GameCollision,
+    roads: &'a RoadNetwork,
+    prng: u32,
+}
+
+impl SledWorld for PursuitSledWorld<'_> {
+    fn car_mut(&mut self, car_id: u32) -> Option<&mut SledCarState> {
+        self.cars.get_mut(&car_id)
+    }
+
+    fn car(&self, car_id: u32) -> Option<&SledCarState> {
+        self.cars.get(&car_id)
+    }
+
+    fn actor(&self, actor_id: u32) -> Option<SledActorSnapshot> {
+        self.actors.get(&actor_id).copied()
+    }
+
+    fn get_near_node(&self, pos: SledVec3) -> u16 {
+        if !pos.is_finite() || self.roads.links.is_empty() {
+            return NEARNODE_NONE;
+        }
+        let max_links = self
+            .roads
+            .links
+            .len()
+            .min((ROAD_ZONE_BIT as usize).saturating_sub(1));
+        let mut best_idx = NEARNODE_NONE;
+        let mut best_sq = f32::INFINITY;
+        for idx in 0..max_links {
+            if let Some(p) = road_point_position(self.roads, ROAD_ZONE_BIT | idx as u16) {
+                let dx = p[0] - pos.x;
+                let dy = p[1] - pos.y;
+                let dz = p[2] - pos.z;
+                let sq = dx * dx + dy * dy + dz * dz;
+                if sq.is_finite() && sq < best_sq {
+                    best_sq = sq;
+                    best_idx = idx as u16;
+                }
+            }
+        }
+        best_idx
+    }
+
+    fn find_road_path(&self, _from: u16, _to: u16) -> Option<Vec<u16>> {
+        None
+    }
+
+    fn road_node(&self, index: usize) -> Option<SledRoadNode> {
+        if index >= self.roads.links.len() || index >= ROAD_ZONE_BIT as usize {
+            return None;
+        }
+        let p = road_point_position(self.roads, ROAD_ZONE_BIT | index as u16)?;
+        Some(SledRoadNode {
+            pos: SledVec3::new(p[0], p[1], p[2]),
+            conns: [NEARNODE_NONE, NEARNODE_NONE],
+        })
+    }
+
+    fn road_crossing(&self, index: usize) -> Option<SledRoadCrossing> {
+        if index >= self.roads.nodes.len() || index >= ROAD_ZONE_BIT as usize {
+            return None;
+        }
+        let p = road_point_position(self.roads, index as u16)?;
+        Some(SledRoadCrossing {
+            pos: SledVec3::new(p[0], p[1], p[2]),
+        })
+    }
+
+    fn prepare_and_recompile_path(&mut self, _driver: &mut SledDriver) -> bool {
+        true
+    }
+
+    fn test_line_static(&self, from: SledVec3, dir: SledVec3) -> bool {
+        if !from.is_finite() || !dir.is_finite() {
+            return false;
+        }
+        raycast_static_fraction_in_collision(
+            self.collision,
+            [from.x, from.y + 0.8, from.z],
+            [from.x + dir.x, from.y + 0.8 + dir.y, from.z + dir.z],
+            crate::collision_queries::COLF2_SEE_THROUGH,
+        )
+        .is_some_and(|f| f < 0.99)
+    }
+
+    fn test_line_chase(&self, from: SledVec3, dir: SledVec3) -> Option<SledVec3> {
+        if !from.is_finite() || !dir.is_finite() {
+            return None;
+        }
+        let frac = raycast_static_fraction_in_collision(
+            self.collision,
+            [from.x, from.y + 0.8, from.z],
+            [from.x + dir.x, from.y + 0.8 + dir.y, from.z + dir.z],
+            crate::collision_queries::COLF2_SEE_THROUGH,
+        )?;
+        if frac < 0.99 {
+            Some(SledVec3::new(
+                from.x + dir.x * frac,
+                from.y + dir.y * frac,
+                from.z + dir.z * frac,
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn traffic_car_positions(&self) -> Vec<SledVec3> {
+        self.traffic_positions.clone()
+    }
+
+    fn next_rand(&mut self) -> u32 {
+        self.prng = self
+            .prng
+            .wrapping_mul(1_664_525)
+            .wrapping_add(1_013_904_223);
+        (self.prng >> 16) & 0x7fff
+    }
+}
+
+/// Evaluates VC6 `C_traffic_car::CoDelasTyCuraku` (`0xb9460`) for a live police
+/// cruiser collision contact.
+fn evaluate_police_car_ram_parity(
+    car_id: u32,
+    frame_id: u32,
+    pos: [f32; 3],
+    dir: [f32; 3],
+    speed_loss_mps: f32,
+    attacker_id: u32,
+) -> bool {
+    let mut world = TrafficCarWorld::new();
+    let mut car_state = ParityCarState::new(car_id, frame_id, "poli");
+    car_state.pos = PedVec3::new(
+        finite_or_zero(pos[0]),
+        finite_or_zero(pos[1]),
+        finite_or_zero(pos[2]),
+    );
+    car_state.dir = PedVec3::new(
+        finite_or_zero(dir[0]),
+        finite_or_zero(dir[1]),
+        finite_or_zero(dir[2]),
+    );
+    car_state.police_car = true;
+    world.cars.push(car_state);
+    world
+        .frames
+        .push(ParityModelFrame::new(frame_id, "traffic_element", "poli00.i3d"));
+
+    let mut elem = ParityTrafficCarElement::new(car_id, car_id, frame_id);
+    elem.active = true;
+    elem.police = true;
+    let mut traffic_car = ParityTrafficCar::new();
+    traffic_car.add_slot(elem);
+    traffic_car.co_delas_ty_curaku(
+        car_id,
+        attacker_id,
+        finite_or_zero(speed_loss_mps),
+        &mut world,
+    ) && !world.police_reports.is_empty()
+}
+
+/// Evaluates VC6 `C_traffic_element::ObejdiTuPicovinu` (`0x51400`) to produce a
+/// lateral detour waypoint when a dismounted patrol officer lacks a `WebPath` route.
+fn compute_officer_detour_waypoint(
+    officer_pos: [f32; 3],
+    goal_pos: [f32; 3],
+    collision: &GameCollision,
+) -> Option<[f32; 3]> {
+    if !officer_pos.iter().all(|v| v.is_finite()) || !goal_pos.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let mut world = PedestrianWorld::new();
+    world.ground_y = Some(query_ground_height_bounded(collision, officer_pos, 2.5));
+    world.web_path = PedWebPath {
+        nodes: vec![
+            PedWebNode {
+                pos: PedVec3::new(officer_pos[0], officer_pos[1], officer_pos[2]),
+                flags: PED_WEBF_PEDESTRIAN,
+                width_cm: 120,
+                conns: Vec::new(),
+            },
+            PedWebNode {
+                pos: PedVec3::new(goal_pos[0], goal_pos[1], goal_pos[2]),
+                flags: PED_WEBF_PEDESTRIAN,
+                width_cm: 120,
+                conns: Vec::new(),
+            },
+        ],
+    };
+    let mut gen = TrafficGenerator::new();
+    let mut elem = TrafficElement::new();
+    elem.active = true;
+    elem.prev_node = 0;
+    elem.node = 1;
+    elem.pos = PedVec3::new(officer_pos[0], officer_pos[1], officer_pos[2]);
+    elem.target = PedVec3::new(goal_pos[0], goal_pos[1], goal_pos[2]);
+    if elem.obejdi_tu_picovinu(Some(PED_ACTOR_PLAYER), &mut gen, &mut world)
+        && elem.target.is_finite()
+    {
+        Some([elem.target.x, officer_pos[1], elem.target.z])
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct PolicePatrols {
     cars: [Option<Patrol>; MAX_PATROLS],
     /// Losing a cruiser leaves its dismounted officers under combat control.
@@ -444,6 +694,14 @@ pub(super) struct PolicePatrols {
     player: PlayerMotion,
     /// Per-officer cached `WebPath` waypoints & repath cooldowns (keyed by hostile ID).
     officer_paths: BTreeMap<u32, PatrolOfficerPathCache>,
+    /// VC6 `lhr_decomp_parity` police action, fight manager, police logs & chase director.
+    pub(super) parity: police_pursuit_tick::PoliceParityDirector,
+    /// VC6 `traffic_ped_ops::TrafficCar` registry tracking active claimed police patrol slots.
+    parity_traffic_car: ParityTrafficCar,
+    /// VC6 `game_actors_misc::Sledovacka` tracker for live pursuer-vs-traffic driving evaluation.
+    pursuer_sled: Sledovacka,
+    /// Latest live pursuer/traffic interaction & avoidance state.
+    pub(super) traffic_eval: PursuerTrafficEval,
     /// Diagnostic count of full `WebPath` A* searches executed for patrol officers.
     #[cfg(test)]
     patrol_web_searches_total: usize,
@@ -605,6 +863,22 @@ impl MissionLoadSession {
                 if let Some(action) = &mut self.ai_manager.police.patrol_action {
                     action.retain_independent_pursuit();
                 }
+                let speed_loss = finite_or_zero(
+                    self.gameplay_tick.prev_car_speed_mps.abs()
+                        - self.gameplay_tick.car_speed_mps.abs(),
+                )
+                .max(4.0);
+                let rammed_car_id = self
+                    .gameplay_tick
+                    .police_pursuers()
+                    .next()
+                    .and_then(|c| c.car_actor)
+                    .map(|a| a.identity());
+                self.record_police_ram_parity(speed_loss, rammed_car_id);
+                self.gameplay_tick
+                    .police_patrols
+                    .traffic_eval
+                    .last_ram_reported = true;
             }
             return PoliceResponse::Automatic;
         }
@@ -625,6 +899,8 @@ impl MissionLoadSession {
         if self.has_police_response() {
             self.release_police_roadblocks();
         }
+        self.gameplay_tick.police_patrols.parity = Default::default();
+        self.gameplay_tick.police_patrols.traffic_eval = PursuerTrafficEval::default();
         self.gameplay_tick.police.reset();
         self.gameplay_tick.police_alert = PoliceAlertKind::None;
         self.gameplay_tick.police_progress = 0.0;
@@ -887,12 +1163,39 @@ impl MissionLoadSession {
         {
             return false;
         }
-        gt.police_roadblock_frames().any(|frame| frame == hit.frame)
-            || gt
-                .city_tick
-                .traffic_cars
-                .iter()
-                .any(|car| car.frame == hit.frame && self.eligible_police_car(car))
+        let attacker_id = self
+            .game_inline
+            .get_player()
+            .map_or(1, |actor| actor.identity());
+        if gt.police_roadblock_frames().any(|frame| frame == hit.frame) {
+            return evaluate_police_car_ram_parity(
+                hit.frame.0.saturating_add(1),
+                hit.frame.0,
+                hit.point,
+                [0.0, 0.0, 1.0],
+                hit.speed_loss_mps,
+                attacker_id,
+            );
+        }
+        if let Some(car) = gt
+            .city_tick
+            .traffic_cars
+            .iter()
+            .find(|car| car.frame == hit.frame && self.eligible_police_car(car))
+        {
+            let car_id = car
+                .car_actor
+                .map_or(car.frame.0.saturating_add(1), |a| a.identity());
+            return evaluate_police_car_ram_parity(
+                car_id,
+                car.frame.0,
+                car.pos,
+                car.dir,
+                hit.speed_loss_mps,
+                attacker_id,
+            );
+        }
+        false
     }
 
     /// Traffic crew meshes belong to the pool. Once its car is taken, keep
@@ -951,7 +1254,26 @@ impl MissionLoadSession {
 
     pub(super) fn release_patrol_cars(&mut self) {
         self.ai_manager.police.patrol_action = None;
-        let response = std::mem::take(&mut self.gameplay_tick.police_patrols);
+        let mut response = std::mem::take(&mut self.gameplay_tick.police_patrols);
+        let mut tc_world = TrafficCarWorld::new();
+        for idx in 0..response.parity_traffic_car.elems.len() {
+            if let Some(ref elem) = response.parity_traffic_car.elems[idx] {
+                if elem.active {
+                    let cid = elem.car_id;
+                    let fid = elem.frame_id.unwrap_or(cid);
+                    tc_world.cars.push(ParityCarState::new(cid, fid, "poli"));
+                    tc_world
+                        .frames
+                        .push(ParityModelFrame::new(fid, "traffic_element", "poli00.i3d"));
+                }
+            }
+            let _ = response
+                .parity_traffic_car
+                .deactivate_elem(idx, false, &mut tc_world);
+        }
+        for elem in response.parity_traffic_car.elems.iter_mut().flatten() {
+            elem.destroy();
+        }
         for mut patrol in response.cars.into_iter().flatten() {
             patrol.restore_seat(&mut self.arena, 0);
             patrol.restore_seat(&mut self.arena, 1);
@@ -1074,6 +1396,88 @@ impl MissionLoadSession {
         } else {
             1
         };
+
+        // Live VC6 `C_traffic_car::HulaaaaaMuf` (`0xb8940`) takeover evaluation
+        // across eligible police traffic cruisers.
+        let suspect_id = self
+            .game_inline
+            .get_player()
+            .map_or(1, |actor| actor.identity());
+        let mut tc_world = TrafficCarWorld::new();
+        tc_world.actors.push(ParityWorldActor::new(
+            suspect_id,
+            PED_ACTOR_PLAYER,
+            PedVec3::new(
+                finite_or_zero(pos[0]),
+                finite_or_zero(pos[1]),
+                finite_or_zero(pos[2]),
+            ),
+            PedVec3::UNIT_Z,
+        ));
+        let mut parity_traffic_car = ParityTrafficCar::new();
+        let mut elem_to_pool: Vec<(u32, usize)> = Vec::new();
+        for car in &candidates {
+            let cid = car
+                .car_actor
+                .map_or(car.frame.0.saturating_add(1), |a| a.identity());
+            let fid = car.frame.0;
+            let mut cs = ParityCarState::new(cid, fid, "poli");
+            cs.pos = PedVec3::new(car.pos[0], car.pos[1], car.pos[2]);
+            cs.dir = PedVec3::new(car.dir[0], car.dir[1], car.dir[2]);
+            cs.speed = finite_or_zero(car.speed_mps).abs();
+            cs.police_car = true;
+            tc_world.cars.push(cs);
+            let mut mf = ParityModelFrame::new(fid, "traffic_element", "poli00.i3d");
+            mf.pos = PedVec3::new(car.pos[0], car.pos[1], car.pos[2]);
+            mf.dir = PedVec3::new(car.dir[0], car.dir[1], car.dir[2]);
+            mf.on = true;
+            tc_world.frames.push(mf);
+            let mut elem = ParityTrafficCarElement::new(cid, cid, fid);
+            elem.active = true;
+            elem.police = true;
+            parity_traffic_car.add_slot(elem);
+            elem_to_pool.push((cid, car.pool_index));
+        }
+        let mut taken_over_cars = Vec::new();
+        parity_traffic_car.hulaaaaa_muf(
+            PoliceTakeoverRequest {
+                target_actor_id: Some(suspect_id),
+                max_cars: limit as i32,
+                in_front: false,
+                filter_car_id: None,
+                range_sq: MAX_DISPATCH_DISTANCE * MAX_DISPATCH_DISTANCE,
+            },
+            &mut taken_over_cars,
+            &mut tc_world,
+        );
+        let taken_over_pools: Vec<usize> = parity_traffic_car
+            .elems
+            .iter()
+            .flatten()
+            .filter(|e| e.taken_over)
+            .filter_map(|e| {
+                elem_to_pool
+                    .iter()
+                    .find(|&&(cid, _)| cid == e.car_id)
+                    .map(|&(_, pool_idx)| pool_idx)
+            })
+            .collect();
+        response.parity_traffic_car = parity_traffic_car;
+        #[cfg(test)]
+        {
+            response.traffic_eval.last_takeover_count = taken_over_cars.len();
+        }
+        if !taken_over_pools.is_empty() {
+            candidates.sort_by(|a, b| {
+                let a_pri = !taken_over_pools.contains(&a.pool_index);
+                let b_pri = !taken_over_pools.contains(&b.pool_index);
+                a_pri
+                    .cmp(&b_pri)
+                    .then_with(|| route_length(a).total_cmp(&route_length(b)))
+            });
+        }
+        let _ = (taken_over_cars.len(), response.traffic_eval.last_ram_reported);
+
         for car in candidates {
             if distance(car.pos, pos) > MAX_DISPATCH_DISTANCE
                 || response.cars.iter().flatten().any(|p| p.matches(car))
@@ -1123,8 +1527,132 @@ impl MissionLoadSession {
         }
 
         self.update_patrol_crews(&mut response, dt_ms);
+        self.evaluate_pursuer_pedestrian_avoidance(&mut response, dt_ms);
         self.gameplay_tick.police_patrols = response;
+        self.sync_police_parity_tick(pos, dt_ms);
         self.observe_script_patrol(pos);
+    }
+
+    /// Evaluates VC6 `C_car::ChcesMeSejmout` and `C_traffic_element::{Tick, SetPanic}`
+    /// for active city pedestrians near moving police pursuit cruisers.
+    fn evaluate_pursuer_pedestrian_avoidance(
+        &mut self,
+        response: &mut PolicePatrols,
+        dt_ms: u32,
+    ) {
+        if self.gameplay_tick.city_tick.pedestrians.is_empty() {
+            return;
+        }
+        let active_cruisers: Vec<(u32, [f32; 3], [f32; 3], f32)> = self
+            .gameplay_tick
+            .city_tick
+            .traffic_cars
+            .iter()
+            .filter(|car| {
+                response.cars.iter().flatten().any(|p| p.matches(car))
+                    && car.speed_mps.is_finite()
+                    && car.speed_mps.abs() > 0.5
+                    && car.pos.iter().all(|v| v.is_finite())
+            })
+            .map(|car| {
+                let cid = car
+                    .car_actor
+                    .map_or(car.frame.0.saturating_add(1), |a| a.identity());
+                (cid, car.pos, car.dir, car.speed_mps.abs())
+            })
+            .collect();
+        if active_cruisers.is_empty() {
+            return;
+        }
+
+        let mut panic_origins: Vec<[f32; 3]> = Vec::new();
+        let mut dodge_count = 0usize;
+        let horn_active = response.traffic_eval.last_pursuer_horn;
+
+        for (cid, cpos, cdir, cspeed) in active_cruisers {
+            let mut cruiser_state = ParityCarState::new(cid, cid, "poli");
+            cruiser_state.pos = PedVec3::new(cpos[0], cpos[1], cpos[2]);
+            cruiser_state.dir = PedVec3::new(cdir[0], cdir[1], cdir[2]);
+            cruiser_state.speed = cspeed;
+            cruiser_state.velocity = cruiser_state.dir * cspeed;
+            cruiser_state.police_car = true;
+            cruiser_state.chces_me_sejmout_radius_sq = 12.0 * 12.0;
+
+            let nearby_peds: Vec<(u32, [f32; 3], f32)> = self
+                .gameplay_tick
+                .city_tick
+                .pedestrians
+                .iter()
+                .filter(|ped| !ped.defeated && ped.pos.iter().all(|v| v.is_finite()))
+                .filter(|ped| distance(ped.pos, cpos) <= 14.0)
+                .map(|ped| (ped.frame.0, ped.pos, ped.yaw))
+                .collect();
+            if nearby_peds.is_empty() {
+                continue;
+            }
+
+            for (ped_fid, ppos, pyaw) in nearby_peds {
+                let ped_vec = PedVec3::new(ppos[0], ppos[1], ppos[2]);
+                let in_danger = cruiser_state.chces_me_sejmout(ped_vec, 1.0);
+                if !in_danger && !horn_active {
+                    continue;
+                }
+                let mut ped_world = PedestrianWorld::new();
+                ped_world.ground_y = Some(ppos[1]);
+                ped_world.render_number = 1;
+                let mut pf = ParityModelFrame::new(ped_fid, "ped", "ped.i3d");
+                pf.pos = ped_vec;
+                pf.on = true;
+                pf.render_number = 1;
+                ped_world.add_frame(pf);
+
+                let mut car_actor = ParityWorldActor::new(
+                    cid,
+                    PED_ACTOR_TRAFFIC_CAR,
+                    cruiser_state.pos,
+                    cruiser_state.dir,
+                );
+                car_actor.velocity = cruiser_state.velocity;
+                car_actor.speed = cspeed;
+                car_actor.chces_me_sejmout_hit = in_danger;
+                ped_world.actors.push(car_actor);
+
+                let mut gen = TrafficGenerator::new();
+                gen.t_horn = if horn_active { 500 } else { 0 };
+                let mut elem = TrafficElement::new();
+                elem.active = true;
+                elem.frame_id = Some(ped_fid);
+                elem.pos = ped_vec;
+                let (sy, cy) = wrap_angle(finite_or_zero(pyaw)).sin_cos();
+                elem.dir = PedVec3::new(sy, 0.0, cy);
+                elem.target = ped_vec + elem.dir * 5.0;
+                elem.machine_idx = gen.add_element(0);
+                elem.tick(dt_ms.max(16), 0, &mut gen, &mut ped_world);
+
+                let jumped_aside =
+                    (ANIM_USKOK_RIGHT_FRONT..=ANIM_USKOK_BACK_RIGHT + 1).contains(&elem.anim_next);
+                if jumped_aside || in_danger {
+                    elem.set_panic(cruiser_state.pos, &mut ped_world);
+                    if elem.fleeing || jumped_aside {
+                        dodge_count += 1;
+                        if !panic_origins.contains(&cpos) {
+                            panic_origins.push(cpos);
+                        }
+                    }
+                }
+            }
+        }
+
+        for origin in panic_origins {
+            self.gameplay_tick
+                .city_tick
+                .trigger_pedestrian_panic(origin, 14.0);
+        }
+        #[cfg(test)]
+        {
+            response.traffic_eval.last_ped_dodges = dodge_count;
+        }
+        let _ = dodge_count;
     }
 
     fn move_patrol_officer(
@@ -1243,17 +1771,16 @@ impl MissionLoadSession {
     /// and otherwise steers along per-officer cached `WebPath` waypoints refreshed
     /// behind a [`PATROL_REPATH_COOLDOWN_MS`] cooldown and capped at
     /// [`MAX_PATROL_WEB_SEARCHES_PER_TICK`] full A* searches per tick.
-    #[allow(clippy::too_many_arguments)]
-    fn step_patrol_officer_once(
-        &mut self,
-        officer: HostileCombatant,
-        player: PlayerMotion,
-        side: Vec3,
-        door: Option<[f32; 3]>,
-        dt_ms: u32,
-        officer_paths: &mut BTreeMap<u32, PatrolOfficerPathCache>,
-        web_searches_this_tick: &mut usize,
-    ) {
+    fn step_patrol_officer_once(&mut self, step_ctx: PatrolOfficerStep<'_>) {
+        let PatrolOfficerStep {
+            officer,
+            player,
+            side,
+            door,
+            dt_ms,
+            officer_paths,
+            web_searches_this_tick,
+        } = step_ctx;
         let (goal, hold) = if let Some(door) = door {
             (Vec3::from_array(door), 0.25)
         } else {
@@ -1372,6 +1899,22 @@ impl MissionLoadSession {
                     .hostile_ai
                     .update_shooter_pos_only(officer.id, moved.pos);
             }
+        } else if let Some(detour_wp) =
+            compute_officer_detour_waypoint(officer.pos, goal_arr, &self.collision)
+        {
+            let wp_delta = Vec3::new(
+                detour_wp[0] - officer.pos[0],
+                0.0,
+                detour_wp[2] - officer.pos[2],
+            );
+            let step = wp_delta.length().clamp(0.0, 4.1 * dt_ms as f32 * 0.001);
+            if step > 0.0 {
+                let desired = Vec3::from_array(officer.pos) + wp_delta.normalize_or_zero() * step;
+                let moved = self.resolve_session_npc_move(officer.pos, desired.to_array());
+                self.gameplay_tick
+                    .hostile_ai
+                    .update_shooter_pos_only(officer.id, moved.pos);
+            }
         } else {
             self.move_patrol_officer(officer, player, side, door, dt_ms);
         }
@@ -1404,15 +1947,15 @@ impl MissionLoadSession {
                         .copied()
                     {
                         let side = if seat == 0 { Vec3::NEG_X } else { Vec3::X };
-                        self.step_patrol_officer_once(
+                        self.step_patrol_officer_once(PatrolOfficerStep {
                             officer,
                             player,
                             side,
-                            None,
+                            door: None,
                             dt_ms,
-                            &mut response.officer_paths,
-                            &mut web_searches_this_tick,
-                        );
+                            officer_paths: &mut response.officer_paths,
+                            web_searches_this_tick: &mut web_searches_this_tick,
+                        });
                     }
                 }
                 continue;
@@ -1470,15 +2013,15 @@ impl MissionLoadSession {
                         continue;
                     }
                     let goal = if return_to_car { Some(door) } else { None };
-                    self.step_patrol_officer_once(
+                    self.step_patrol_officer_once(PatrolOfficerStep {
                         officer,
                         player,
-                        right * side,
-                        goal,
+                        side: right * side,
+                        door: goal,
                         dt_ms,
-                        &mut response.officer_paths,
-                        &mut web_searches_this_tick,
-                    );
+                        officer_paths: &mut response.officer_paths,
+                        web_searches_this_tick: &mut web_searches_this_tick,
+                    });
                 } else if patrol.crew[seat] == Occupant::OnFoot {
                     patrol.crew[seat] = Occupant::Defeated;
                 } else if let Occupant::Seated(health) = patrol.crew[seat] {
@@ -1575,19 +2118,152 @@ impl MissionLoadSession {
             travel_cap = travel_cap.min(gap + lead * dt);
         }
 
-        // Match a slower vehicle's spacing. The traffic snapshot is also
-        // used by every ambient driver this frame, including oncoming cars.
-        for (i, (pos, _)) in others.iter().enumerate() {
+        // Match a slower vehicle's spacing and evaluate VC6 `AngleTo2` +
+        // `C_car::ChcesMeSejmout` swept front danger zone against live traffic.
+        let car_id = car
+            .car_actor
+            .map_or(car.frame.0.saturating_add(1), |a| a.identity());
+        let mut cruiser_parity = ParityCarState::new(car_id, car.frame.0, "poli");
+        cruiser_parity.pos = PedVec3::new(car.pos[0], car.pos[1], car.pos[2]);
+        cruiser_parity.dir = PedVec3::new(along[0], 0.0, along[2]);
+        cruiser_parity.speed = speed.max(1.0);
+        cruiser_parity.police_car = true;
+        cruiser_parity.chces_me_sejmout_radius_sq = 12.0 * 12.0;
+
+        let mut traffic_yields = 0usize;
+        let mut last_approach_angle = 0.0_f32;
+        let mut other_positions: Vec<SledVec3> = Vec::with_capacity(others.len());
+        for (i, (pos, other_dir)) in others.iter().enumerate() {
             if index == i {
                 continue;
             }
+            if pos.iter().all(|v| v.is_finite()) {
+                other_positions.push(SledVec3::new(pos[0], pos[1], pos[2]));
+            }
             let delta = Vec3::from_array(*pos) - origin;
             let ahead = delta.dot(fwd);
-            if delta.y.abs() < 2.5 && ahead > 0.25 && delta.dot(right).abs() < 2.05 {
+            let approach_angle = sled_angle_to_2(
+                SledVec2::new(along[0], along[2]),
+                SledVec2::new(finite_or_zero(other_dir[0]), finite_or_zero(other_dir[2])),
+            );
+            let in_swept_zone =
+                cruiser_parity.chces_me_sejmout(PedVec3::new(pos[0], pos[1], pos[2]), 1.0);
+            let same_lane_blocking =
+                delta.y.abs() < 2.5 && ahead > 0.25 && delta.dot(right).abs() < 2.05;
+            let oncoming_hazard = in_swept_zone
+                && delta.y.abs() < 2.5
+                && approach_angle.abs() > 2.35
+                && ahead > 0.25
+                && ahead < 9.0
+                && delta.dot(right).abs() < 2.35;
+            if same_lane_blocking || oncoming_hazard {
                 let gap = (ahead - 4.4).max(0.0);
                 travel_cap = travel_cap.min(gap);
                 cruise = cruise.min(gap * 1.9);
+                traffic_yields += 1;
+                last_approach_angle = approach_angle;
             }
+        }
+
+        // Live VC6 `C_sledovacka::Tick` evaluation for pursuer-vs-traffic horn,
+        // proximity braking, and chase timer synchronization.
+        let pursuer_sled = &mut response.pursuer_sled;
+        let traffic_eval = &mut response.traffic_eval;
+        let parity = &mut response.parity;
+        if !pursuer_sled.elements.iter().any(|e| e.car_id == car_id) {
+            pursuer_sled.elements.push(SledElement {
+                car_id,
+                driver: SledDriver {
+                    car_id,
+                    path: vec![
+                        SledCarNode {
+                            pos0: SledVec3::new(car.pos[0], car.pos[1], car.pos[2]),
+                            ..SledCarNode::default()
+                        },
+                        SledCarNode {
+                            pos0: SledVec3::new(target.pos[0], target.pos[1], target.pos[2]),
+                            ..SledCarNode::default()
+                        },
+                    ],
+                    next_node: 1,
+                    power_factor: 1.0,
+                    end_speed: 1000.0,
+                    mode: DRIVER_MODE_CHASE,
+                    ..SledDriver::default()
+                },
+                chased: Some(1),
+                target: Some(1),
+                target_pos: SledVec3::new(target.pos[0], target.pos[1], target.pos[2]),
+                flags: SLEDF_STRAIGHT | SLEDF_ROBERTEK,
+                status: SLED_STATUS_RUNNING,
+                vole_mode: VOLE_TARGET,
+                timer: 0,
+                timer2: 0,
+                blocking_car: None,
+                limit: 30_000.0,
+                limit2: 100_000.0,
+                horn_time: 0,
+            });
+        }
+        let mut sled_cars = BTreeMap::new();
+        let c_vec = SledVec3::new(car.pos[0], car.pos[1], car.pos[2]);
+        let c_dir = SledVec3::new(along[0], 0.0, along[2]);
+        sled_cars.insert(
+            car_id,
+            SledCarState {
+                id: car_id,
+                act_state: SLED_ACTSTATE_ACTIVE,
+                pos: c_vec,
+                world_pos: c_vec,
+                velocity: c_dir.scale(speed),
+                model_dir: c_dir,
+                ai_pos_front: c_vec + c_dir.scale(2.0),
+                ai_pos_rear: c_vec - c_dir.scale(2.0),
+                speed,
+                siren: false,
+                ..SledCarState::default()
+            },
+        );
+        let mut sled_actors = BTreeMap::new();
+        let t_vec = SledVec3::new(target.pos[0], target.pos[1], target.pos[2]);
+        sled_actors.insert(
+            1,
+            SledActorSnapshot {
+                id: 1,
+                actor_type: SLED_ACTOR_PLAYER,
+                pos: t_vec,
+                world_pos: t_vec,
+                car_id: None,
+            },
+        );
+        let mut sled_world = PursuitSledWorld {
+            cars: sled_cars,
+            actors: sled_actors,
+            traffic_positions: other_positions,
+            collision: &self.collision,
+            roads: net,
+            prng: parity.prng_state.max(1),
+        };
+        let dt_ms_u32 = (finite_or_zero(dt).max(0.0) * 1000.0).round() as u32;
+        pursuer_sled.tick(&mut sled_world, dt_ms_u32.max(1));
+        parity.prng_state = sled_world.prng;
+        if let Some(sc) = sled_world.cars.get(&car_id) {
+            traffic_eval.last_pursuer_horn = sc.horn;
+            traffic_eval.last_sled_brake = sc.brake >= 0.99;
+        }
+        let vole = pursuer_sled.get_vole_mode(car_id);
+        if vole != 0 {
+            parity.last_vole_mode = vole;
+        }
+        parity.last_devaaateee_timer = pursuer_sled.devaaateee_zas_nezna_cas(car_id);
+        #[cfg(test)]
+        {
+            traffic_eval.last_traffic_yields = traffic_yields;
+            traffic_eval.last_approach_angle_rad = last_approach_angle;
+        }
+        let _ = (traffic_yields, last_approach_angle);
+        if traffic_eval.last_sled_brake && player_gap <= stand_off + 0.2 && !target.fleeing() {
+            cruise = cruise.min(STOPPED_MPS);
         }
         // On a one-way street the pull-over point may be reachable only
         // from our current end. No successor exists beyond the goal.
@@ -2881,6 +3557,101 @@ mod tests {
         s.disable_police_response();
         assert!(s.gameplay_tick.police_patrols.officer_paths.is_empty());
         assert_eq!(s.gameplay_tick.police_patrols.patrol_web_searches_total, 0);
+        close(s);
+    }
+
+    #[test]
+    fn pursuit_live_wires_traffic_car_takeover_pedestrian_avoidance_and_sledovacka() {
+        let f = fixture("pursuit-traffic-parity-bridge");
+        let (mut s, scene, _) = open_gameplay_test_session(&f);
+        let net = streets();
+        let (player, _) = spawn_dummy_actor(&mut s, scene, 2, [0.0, 0.0, 40.0], [0.0, 0.0, 1.0]);
+        s.game_inline.set_player(Some(player));
+
+        let mut police_car = car_state(&net, 1, 3, 10.0);
+        police_car.speed_mps = 8.0;
+        let _police_frame = pooled_car(&mut s, scene, police_car, true);
+
+        // Place a live ambient pedestrian directly ahead of the moving police cruiser.
+        let (ped_gen, ped_frame) =
+            spawn_dummy_actor(&mut s, scene, 27, [1.75, 0.0, 16.0], [0.0, 0.0, -1.0]);
+        s.gameplay_tick
+            .city_tick
+            .pedestrians
+            .push(city_tick::ActivePedestrianState {
+                generator: ped_gen,
+                element_index: 0,
+                frame: ped_frame,
+                origin: [1.75, 0.0, 16.0],
+                waypoints: vec![[1.75, 0.0, 16.0], [1.75, 0.0, 22.0]],
+                waypoint_idx: 0,
+                pos: [1.75, 0.0, 16.0],
+                yaw: std::f32::consts::PI,
+                speed_mps: 1.4,
+                is_walking_anim: true,
+                defeated: false,
+                hit_anim_ms: 0,
+            });
+
+        s.gameplay_tick
+            .police
+            .restore_from_save(PoliceTier::Arrest.as_u8(), 1.0);
+        s.update_police_response([0.0, 0.0, 40.0], 50);
+
+        // 1. `TrafficCar::hulaaaaa_muf` claimed the eligible cruiser and
+        //    `TrafficElement::tick` + `CarState::chces_me_sejmout` triggered pedestrian dodge/panic.
+        assert_eq!(
+            s.gameplay_tick
+                .police_patrols
+                .traffic_eval
+                .last_takeover_count,
+            1
+        );
+        assert!(
+            s.gameplay_tick.police_patrols.traffic_eval.last_ped_dodges >= 1,
+            "pedestrian in front of moving pursuit cruiser must dodge via TrafficElement"
+        );
+        assert!(
+            !s.gameplay_tick.city_tick.pedestrian_panics.is_empty(),
+            "dodging pedestrian must enter live city panic state"
+        );
+
+        // 2. `drive_patrol_car` evaluates `game_actors_misc::angle_to_2`,
+        //    `CarState::chces_me_sejmout`, and `Sledovacka::tick` against oncoming traffic.
+        let mut car = s.gameplay_tick.city_tick.traffic_cars[0].clone();
+        let oncoming = [
+            (car.pos, car.dir),
+            ([car.pos[0], car.pos[1], car.pos[2] + 6.0], [0.0, 0.0, -1.0]),
+        ];
+        let step = s.drive_patrol_car(&mut car, 0, &oncoming, false, 0.05);
+        assert!(step.is_some());
+        assert!(
+            s.gameplay_tick.police_patrols.traffic_eval.last_traffic_yields >= 1,
+            "pursuer must yield to blocking/oncoming traffic car"
+        );
+        assert!(
+            s.gameplay_tick
+                .police_patrols
+                .traffic_eval
+                .last_approach_angle_rad
+                .abs()
+                > 2.0,
+            "AngleTo2 must measure opposing heading for oncoming car"
+        );
+        assert_eq!(
+            s.gameplay_tick.police_patrols.parity.last_vole_mode,
+            VOLE_TARGET
+        );
+
+        // 3. `TrafficElement::obejdi_tu_picovinu` computes a finite lateral detour waypoint.
+        let detour = compute_officer_detour_waypoint([0.0, 0.0, 0.0], [0.0, 0.0, 8.0], &s.collision)
+            .expect("lateral detour waypoint");
+        assert!(detour.iter().all(|v| v.is_finite()));
+        assert!(detour[0].abs() > 0.5);
+
+        // 4. Clean teardown releases parity traffic cars & sled state with zero leaks.
+        s.disable_police_response();
+        assert!(s.gameplay_tick.police_patrols.pursuer_sled.elements.is_empty());
         close(s);
     }
 }

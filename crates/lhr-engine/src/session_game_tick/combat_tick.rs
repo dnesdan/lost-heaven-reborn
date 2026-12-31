@@ -1,7 +1,594 @@
-//! Combat target synchronization, gunshot/melee hit reconciliation, hostile visuals, and dropped weapons.
+//! Combat target synchronization, gunshot/melee hit reconciliation, hostile visuals,
+//! live VC6 `AiEntity` combat posture/target evaluation, and dropped weapons.
 #![forbid(unsafe_code)]
 
+use lhr_decomp_parity::{ai_entity_core, vc6_ai_pathweb_parity};
+
 use super::*;
+
+/// Synthetic `ai_entity_core::ActorId` representing Tommy during hostile combat ticks.
+const COMBAT_ENTITY_PLAYER_ID: u32 = 0x7fff_fffe;
+
+/// Compact input bundle for live VC6 `ai_entity_core::AiEntity` hostile evaluation.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct HostileCombatEvalInput {
+    pub(super) hostile_id: u32,
+    pub(super) is_police: bool,
+    pub(super) world_pos: [f32; 3],
+    pub(super) frame_dir: [f32; 3],
+    pub(super) player_pos: [f32; 3],
+    pub(super) health: i32,
+    pub(super) alerted: bool,
+    pub(super) crouching: bool,
+    pub(super) took_damage: bool,
+    pub(super) damage_taken: f32,
+    pub(super) weapon_item_id: u16,
+    pub(super) now_ms: u32,
+}
+
+/// Live hostile state-switching, posture, and target-line evaluation produced by
+/// `lhr_decomp_parity::ai_entity_core::AiEntity` and `vc6_ai_pathweb_parity::dot_product`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct HostileEntityCombatEval {
+    pub(super) ai_state: u32,
+    pub(super) fight_target: Option<u32>,
+    pub(super) can_safe_shoot: bool,
+    pub(super) facing_player_dot: f32,
+    pub(super) posture_crouching: bool,
+    pub(super) weapon_armed: bool,
+    pub(super) weapon_best_range: f32,
+    pub(super) friendly_in_fire_line: bool,
+}
+
+/// Evaluates front-facing hit alignment via VC6 `vc6_ai_pathweb_parity::dot_product` (`0x00523370`).
+pub(super) fn hostile_facing_target_dot(
+    frame_dir: [f32; 3],
+    from_pos: [f32; 3],
+    to_pos: [f32; 3],
+) -> f32 {
+    let dir = vc6_ai_pathweb_parity::Vec3::new(
+        finite_or_zero(frame_dir[0]),
+        0.0,
+        finite_or_zero(frame_dir[2]),
+    );
+    let to_target = vc6_ai_pathweb_parity::Vec3::new(
+        finite_or_zero(to_pos[0] - from_pos[0]),
+        0.0,
+        finite_or_zero(to_pos[2] - from_pos[2]),
+    );
+    finite_or_zero(vc6_ai_pathweb_parity::dot_product(dir, to_target))
+}
+
+/// Minimal pure-std `ai_entity_core::AiWorldContext` adapter for live hostile combat ticks.
+struct CombatEntityWorld {
+    game_time_ms: u32,
+    player_id: ai_entity_core::ActorId,
+    actors: Vec<(ai_entity_core::ActorId, u32, ai_entity_core::Vec3)>,
+    in_fire_line_events: Vec<ai_entity_core::ActorId>,
+}
+
+impl CombatEntityWorld {
+    fn new(
+        game_time_ms: u32,
+        player_pos: [f32; 3],
+        siblings: &[(u32, [f32; 3])],
+    ) -> Self {
+        let player_id = ai_entity_core::ActorId(COMBAT_ENTITY_PLAYER_ID);
+        let mut actors = Vec::with_capacity(siblings.len() + 1);
+        actors.push((
+            player_id,
+            ai_entity_core::ACTOR_PLAYER,
+            ai_entity_core::Vec3::new(
+                finite_or_zero(player_pos[0]),
+                finite_or_zero(player_pos[1]),
+                finite_or_zero(player_pos[2]),
+            ),
+        ));
+        for &(sid, pos) in siblings {
+            actors.push((
+                ai_entity_core::ActorId(sid),
+                ai_entity_core::ACTOR_ENTITY,
+                ai_entity_core::Vec3::new(
+                    finite_or_zero(pos[0]),
+                    finite_or_zero(pos[1]),
+                    finite_or_zero(pos[2]),
+                ),
+            ));
+        }
+        Self {
+            game_time_ms,
+            player_id,
+            actors,
+            in_fire_line_events: Vec::new(),
+        }
+    }
+}
+
+impl ai_entity_core::AiWorldContext for CombatEntityWorld {
+    fn game_time(&self) -> u32 {
+        self.game_time_ms
+    }
+    fn player_id(&self) -> Option<ai_entity_core::ActorId> {
+        Some(self.player_id)
+    }
+    fn actor_type(&self, id: ai_entity_core::ActorId) -> Option<u32> {
+        self.actors
+            .iter()
+            .find(|(aid, _, _)| *aid == id)
+            .map(|(_, ty, _)| *ty)
+    }
+    fn actor_has_frame(&self, id: ai_entity_core::ActorId) -> bool {
+        self.actors.iter().any(|(aid, _, _)| *aid == id)
+    }
+    fn actor_alive(&self, id: ai_entity_core::ActorId) -> bool {
+        self.actors.iter().any(|(aid, _, _)| *aid == id)
+    }
+    fn actor_ready(&self, id: ai_entity_core::ActorId) -> bool {
+        self.actors.iter().any(|(aid, _, _)| *aid == id)
+    }
+    fn actor_crouching(&self, _id: ai_entity_core::ActorId) -> bool {
+        false
+    }
+    fn actor_vehicle_action(&self, _id: ai_entity_core::ActorId) -> u32 {
+        0
+    }
+    fn actor_world_pos(&self, id: ai_entity_core::ActorId) -> Option<ai_entity_core::Vec3> {
+        self.actors
+            .iter()
+            .find(|(aid, _, _)| *aid == id)
+            .map(|(_, _, pos)| *pos)
+    }
+    fn actor_world_dir(&self, _id: ai_entity_core::ActorId) -> Option<ai_entity_core::Vec3> {
+        Some(ai_entity_core::Vec3::FORWARD)
+    }
+    fn actor_neck_pos(&self, _id: ai_entity_core::ActorId) -> Option<ai_entity_core::Vec3> {
+        None
+    }
+    fn actor_velocity(&self, _id: ai_entity_core::ActorId) -> ai_entity_core::Vec3 {
+        ai_entity_core::Vec3::ZERO
+    }
+    fn actor_car(&self, _id: ai_entity_core::ActorId) -> Option<ai_entity_core::ActorId> {
+        None
+    }
+    fn actor_has_weapon_in_hand(&self, _id: ai_entity_core::ActorId) -> bool {
+        true
+    }
+    fn actor_blob(
+        &self,
+        _id: ai_entity_core::ActorId,
+        _back: usize,
+    ) -> Option<ai_entity_core::AiBlob> {
+        None
+    }
+    fn find_actor_by_name(&self, _name: &str) -> Option<ai_entity_core::ActorId> {
+        None
+    }
+    fn active_actor_ids(&self) -> Vec<ai_entity_core::ActorId> {
+        self.actors.iter().map(|(id, _, _)| *id).collect()
+    }
+
+    fn car_speed(&self, _car: ai_entity_core::ActorId) -> f32 {
+        0.0
+    }
+    fn car_num_seats(&self, _car: ai_entity_core::ActorId) -> u32 {
+        0
+    }
+    fn car_seat_owner(
+        &self,
+        _car: ai_entity_core::ActorId,
+        _seat: u32,
+    ) -> Option<ai_entity_core::ActorId> {
+        None
+    }
+    fn car_is_window_open(&self, _car: ai_entity_core::ActorId, _seat: u32) -> bool {
+        false
+    }
+    fn car_open_window(&mut self, _car: ai_entity_core::ActorId, _seat: u32, _open: bool) {}
+    fn car_model_right(&self, _car: ai_entity_core::ActorId) -> ai_entity_core::Vec3 {
+        ai_entity_core::Vec3::new(1.0, 0.0, 0.0)
+    }
+    fn car_seat_is_left(&self, _car: ai_entity_core::ActorId, seat: u32) -> bool {
+        (seat & 1) == 0
+    }
+    fn car_tank_pos(&self, _car: ai_entity_core::ActorId) -> ai_entity_core::Vec3 {
+        ai_entity_core::Vec3::ZERO
+    }
+    fn car_is_usable(&self, _car: ai_entity_core::ActorId, _mask: u32) -> bool {
+        false
+    }
+    fn car_placement(
+        &self,
+        _car: ai_entity_core::ActorId,
+        _seat: u32,
+    ) -> Option<(ai_entity_core::Vec3, ai_entity_core::Vec3)> {
+        None
+    }
+    fn rail_in_stop(&self, _rail: ai_entity_core::ActorId) -> bool {
+        false
+    }
+    fn rail_outer_entry(
+        &self,
+        _rail: ai_entity_core::ActorId,
+        _seat: i32,
+    ) -> Option<(ai_entity_core::Vec3, ai_entity_core::Vec3)> {
+        None
+    }
+    fn rail_lock(&mut self, _rail: ai_entity_core::ActorId) {}
+    fn rail_unlock(&mut self, _rail: ai_entity_core::ActorId) {}
+    fn set_salina_v_kine(&mut self, _on: bool) {}
+    fn door_state(&self, _door: ai_entity_core::ActorId) -> u32 {
+        ai_entity_core::DOOR_STATE_CLOSED
+    }
+    fn door_set_state(
+        &mut self,
+        _door: ai_entity_core::ActorId,
+        _state: u32,
+        _user: ai_entity_core::ActorId,
+    ) {
+    }
+
+    fn test_line_h(
+        &self,
+        _from: ai_entity_core::Vec3,
+        _delta: ai_entity_core::Vec3,
+    ) -> Option<ai_entity_core::LineHit> {
+        None
+    }
+    fn test_line_h_dynamic(
+        &self,
+        _from: ai_entity_core::Vec3,
+        _delta: ai_entity_core::Vec3,
+    ) -> bool {
+        false
+    }
+    fn test_sphere_b(
+        &self,
+        _from: ai_entity_core::Vec3,
+        _delta: ai_entity_core::Vec3,
+        _radius: f32,
+    ) -> bool {
+        false
+    }
+    fn find_way_shortest(
+        &mut self,
+        _from: ai_entity_core::Vec3,
+        _to: ai_entity_core::Vec3,
+        _way_mode: u32,
+        _rerouted: bool,
+    ) -> Option<ai_entity_core::AiPath> {
+        None
+    }
+    fn find_way_runaway(
+        &mut self,
+        _threat: ai_entity_core::Vec3,
+        _from: ai_entity_core::Vec3,
+        _dist: f32,
+        _way_mode: u32,
+        _rerouted: bool,
+    ) -> Option<ai_entity_core::AiPath> {
+        None
+    }
+    fn find_way_corner_near(
+        &mut self,
+        _from: ai_entity_core::Vec3,
+        _threat: ai_entity_core::Vec3,
+        _way_mode: u32,
+        _rerouted: bool,
+    ) -> Option<(ai_entity_core::AiPath, ai_entity_core::AiCornerHideInfo)> {
+        None
+    }
+    fn find_way_forward(
+        &mut self,
+        _from: ai_entity_core::Vec3,
+        _to: ai_entity_core::Vec3,
+        _end_dist_sq: f32,
+        _way_mode: u32,
+        _rerouted: bool,
+    ) -> Option<ai_entity_core::AiPath> {
+        None
+    }
+    fn find_way_search(
+        &mut self,
+        _from: ai_entity_core::Vec3,
+        _center: ai_entity_core::Vec3,
+        _max_center_dist_sq: f32,
+        _way_mode: u32,
+        _rerouted: bool,
+    ) -> Option<ai_entity_core::AiPath> {
+        None
+    }
+    fn corner_query(
+        &self,
+        _corner: ai_entity_core::CornerId,
+    ) -> Option<ai_entity_core::CornerSnapshot> {
+        None
+    }
+    fn corner_claim(
+        &mut self,
+        _corner: ai_entity_core::CornerId,
+        _user: ai_entity_core::ActorId,
+        _now: u32,
+    ) {
+    }
+    fn has_corner_vis_hide(
+        &self,
+        _corner: ai_entity_core::CornerId,
+        _threat: ai_entity_core::Vec3,
+        _crouching: bool,
+    ) -> Option<(ai_entity_core::Vec3, ai_entity_core::Vec3, u32)> {
+        None
+    }
+
+    fn follow_add_follower(
+        &mut self,
+        _follower: ai_entity_core::ActorId,
+        _target: ai_entity_core::ActorId,
+    ) {
+    }
+    fn follow_del_follower(&mut self, _target: ai_entity_core::ActorId) {}
+    fn follow_must_leave(&self, _entity: ai_entity_core::ActorId) -> bool {
+        false
+    }
+    fn follow_must_enter(&self, _entity: ai_entity_core::ActorId) -> bool {
+        false
+    }
+    fn follow_can_follow(&self, _target: ai_entity_core::ActorId) -> bool {
+        false
+    }
+    fn follow_get_car_seat(
+        &self,
+        _entity: ai_entity_core::ActorId,
+        _target: ai_entity_core::ActorId,
+    ) -> i32 {
+        -1
+    }
+    fn follow_event(&mut self, _ev: u32, _entity: ai_entity_core::ActorId) {}
+
+    fn group_under_attack(
+        &mut self,
+        _group_id: u32,
+        _victim: ai_entity_core::ActorId,
+        _attacker: Option<ai_entity_core::ActorId>,
+        _weight: f32,
+    ) {
+    }
+    fn group_get_sniff(
+        &mut self,
+        _group_id: u32,
+        _entity: ai_entity_core::ActorId,
+        _target: ai_entity_core::ActorId,
+    ) {
+    }
+    fn groups_lock_until(&mut self, _until: u32) {}
+
+    fn police_action_by_id(&self, _action_id: u32) -> Option<ai_entity_core::PoliceActionSnapshot> {
+        None
+    }
+    fn police_action_for_entity(
+        &self,
+        _entity: ai_entity_core::ActorId,
+    ) -> Option<ai_entity_core::PoliceActionSnapshot> {
+        None
+    }
+    fn police_restart_action(&mut self, _action_id: u32) {}
+    fn police_set_action_flag(&mut self, _action_id: u32, _flag: u32) {}
+    fn police_invalidate_actor(&mut self, _act: ai_entity_core::ActorId) {}
+    fn police_escalate_kill(&mut self, _suspect: ai_entity_core::ActorId) {}
+    fn police_escalate_arrest(&mut self, _suspect: ai_entity_core::ActorId) {}
+    fn police_warn_driver(
+        &mut self,
+        _target: ai_entity_core::ActorId,
+        _officer: ai_entity_core::ActorId,
+    ) {
+    }
+    fn police_is_busting(&self, _target: ai_entity_core::ActorId) -> bool {
+        false
+    }
+    fn police_report_call(&mut self, _suspect: ai_entity_core::ActorId) {}
+    fn police_arrest_begin(
+        &mut self,
+        _officer: ai_entity_core::ActorId,
+        _target: ai_entity_core::ActorId,
+    ) {
+    }
+    fn police_arrest_end(
+        &mut self,
+        _officer: ai_entity_core::ActorId,
+        _target: ai_entity_core::ActorId,
+        _is_fine: bool,
+    ) {
+    }
+    fn police_whistle_alert(
+        &mut self,
+        _target: ai_entity_core::ActorId,
+        _pos: ai_entity_core::Vec3,
+        _radius: f32,
+    ) {
+    }
+
+    fn telephones(&self) -> Vec<ai_entity_core::Vec3> {
+        Vec::new()
+    }
+    fn find_child_frame(
+        &self,
+        _actor: ai_entity_core::ActorId,
+        _name: &str,
+    ) -> Option<ai_entity_core::FrameId> {
+        None
+    }
+    fn register_using_object(&mut self, _obj: ai_entity_core::UsingObject) {}
+    fn emit_entity_event(
+        &mut self,
+        target: ai_entity_core::ActorId,
+        _sender: ai_entity_core::ActorId,
+        event_id: u32,
+    ) {
+        if event_id == ai_entity_core::ENTITY_EVENT_IN_FIRE_LINE {
+            self.in_fire_line_events.push(target);
+        }
+    }
+    fn death_human_talk(&mut self, _entity: ai_entity_core::ActorId) {}
+    fn target_drop_weapon(&mut self, _target: ai_entity_core::ActorId) {}
+    fn target_set_pose(
+        &mut self,
+        _target: ai_entity_core::ActorId,
+        _pos: ai_entity_core::Vec3,
+        _dir: ai_entity_core::Vec3,
+    ) {
+    }
+    fn target_play_anim(&mut self, _target: ai_entity_core::ActorId, _anim: &str) -> u32 {
+        0
+    }
+    fn score_add(&mut self, _delta: i32) {}
+}
+
+/// Evaluates VC6 `ai_entity_core::AiEntity` combat state switching, weapon
+/// selection/range, friendly-fire target line (`can_safe_shoot`), and facing
+/// dot product (`vc6_ai_pathweb_parity::dot_product`) for a live hostile tick.
+pub(super) fn evaluate_hostile_entity_combat_state(
+    input: HostileCombatEvalInput,
+    siblings: &[(u32, [f32; 3])],
+) -> HostileEntityCombatEval {
+    let facing_player_dot =
+        hostile_facing_target_dot(input.frame_dir, input.world_pos, input.player_pos);
+    let mut world = CombatEntityWorld::new(input.now_ms, input.player_pos, siblings);
+    let player_id = ai_entity_core::ActorId(COMBAT_ENTITY_PLAYER_ID);
+
+    let mut entity = ai_entity_core::AiEntity::new();
+    entity.id = ai_entity_core::ActorId(input.hostile_id);
+    entity.faction = if input.is_police {
+        ai_entity_core::ENTITY_FACTION_POLICE
+    } else {
+        ai_entity_core::ENTITY_FACTION_MAFIOSO
+    };
+    entity.pos = ai_entity_core::Vec3::new(
+        finite_or_zero(input.world_pos[0]),
+        finite_or_zero(input.world_pos[1]),
+        finite_or_zero(input.world_pos[2]),
+    );
+    entity.dir = ai_entity_core::Vec3::new(
+        finite_or_zero(input.frame_dir[0]),
+        0.0,
+        finite_or_zero(input.frame_dir[2]),
+    );
+    entity.crouching = input.crouching;
+
+    let spec = crate::combat_gameplay::weapon_spec_for_item_id(input.weapon_item_id);
+    let (weapon_kind, item_flags) = match spec.kind {
+        crate::combat_gameplay::MafiaWeaponKind::Pistol => (
+            ai_entity_core::WEAPON_KIND_PISTOL,
+            ai_entity_core::ITEMF_WEAPON,
+        ),
+        crate::combat_gameplay::MafiaWeaponKind::Smg => (
+            ai_entity_core::WEAPON_KIND_SMG,
+            ai_entity_core::ITEMF_WEAPON,
+        ),
+        crate::combat_gameplay::MafiaWeaponKind::Shotgun
+        | crate::combat_gameplay::MafiaWeaponKind::Rifle => (
+            ai_entity_core::WEAPON_KIND_RIFLE,
+            ai_entity_core::ITEMF_WEAPON,
+        ),
+        crate::combat_gameplay::MafiaWeaponKind::Melee
+        | crate::combat_gameplay::MafiaWeaponKind::Thrown => (
+            ai_entity_core::WEAPON_KIND_FISTS,
+            ai_entity_core::ITEMF_MELEE,
+        ),
+    };
+    let item_id_u32 = u32::from(input.weapon_item_id);
+    entity.inventory.register_item_def(ai_entity_core::ItemDef {
+        id: item_id_u32,
+        flags: item_flags,
+        kind: weapon_kind,
+        min_range: 0.0,
+        best_range: (spec.range_m * 0.5).max(4.0),
+        range: spec.range_m,
+        accuracy: (spec.spread_rad * 100.0).max(0.5),
+        ..ai_entity_core::ItemDef::default()
+    });
+    entity.inventory.right_hand = ai_entity_core::GameItem {
+        id: item_id_u32,
+        clip_out: 0,
+        ammo_loaded: spec.mag_size.max(1) as i32,
+        ammo_spare: spec.max_reserve as i32,
+    };
+    entity.weapon_kind = weapon_kind;
+    entity.weapon_get_info();
+    entity.weapon_choose(&world);
+
+    let (anger, fear) = if input.alerted || input.took_damage {
+        let anger_val = if input.took_damage { 0.95 } else { 0.80 };
+        let fear_val = if input.health <= 10 && !input.is_police {
+            1.10
+        } else if input.health <= 30 {
+            0.35
+        } else {
+            0.15
+        };
+        (anger_val, fear_val)
+    } else {
+        (0.0, 0.0)
+    };
+
+    entity.logs.entries.push(ai_entity_core::AiCharacterLog {
+        character: player_id,
+        relation: ai_entity_core::LOGREL_ENEMY,
+        anger,
+        fear,
+        seen_time: input.now_ms,
+        ..ai_entity_core::AiCharacterLog::default()
+    });
+
+    for (slot_idx, &(sid, _)) in siblings
+        .iter()
+        .take(ai_entity_core::VISLOG_ENTRIES)
+        .enumerate()
+    {
+        let sibling_id = ai_entity_core::ActorId(sid);
+        entity.vis_logs.entries[slot_idx] = ai_entity_core::AiVisEntry {
+            actor: Some(sibling_id),
+            ..ai_entity_core::AiVisEntry::default()
+        };
+        entity.logs.entries.push(ai_entity_core::AiCharacterLog {
+            character: sibling_id,
+            relation: ai_entity_core::LOGREL_FRIEND,
+            ..ai_entity_core::AiCharacterLog::default()
+        });
+    }
+
+    if input.took_damage {
+        entity.event(
+            player_id,
+            ai_entity_core::ENTITY_EVENT_ATTACKED,
+            ai_entity_core::EventData::Damage(finite_or_zero(input.damage_taken).max(1.0)),
+            &mut world,
+        );
+    }
+
+    entity.state_switcher(&mut world);
+    if input.is_police && (input.alerted || input.took_damage) {
+        entity.force_ai(
+            ai_entity_core::ENTITY_STATE_POLICE,
+            ai_entity_core::ENTITY_SUB_POLICE_FIGHT as u32,
+            0,
+            0.0,
+            &mut world,
+        );
+    }
+
+    let can_safe_shoot = entity.can_safe_shoot(player_id, false, false, &mut world);
+    let friendly_in_fire_line = !world.in_fire_line_events.is_empty();
+
+    HostileEntityCombatEval {
+        ai_state: entity.ai_state,
+        fight_target: entity.fight_target.map(|id| id.0),
+        can_safe_shoot,
+        facing_player_dot,
+        posture_crouching: entity.crouching,
+        weapon_armed: entity.weapon_is_armed(),
+        weapon_best_range: finite_or_zero(entity.weapon_get_best_range()),
+        friendly_in_fire_line,
+    }
+}
 
 impl MissionLoadSession {
     /// Ground all newly registered `campaign_chapter` and `mise14_parnik` hostiles onto
@@ -237,6 +824,28 @@ impl MissionLoadSession {
                 ));
             }
         } else {
+            let dealt_damage = shooter.health.saturating_sub(new_hp).max(1) as f32;
+            let _ = evaluate_hostile_entity_combat_state(
+                HostileCombatEvalInput {
+                    hostile_id: shooter_id,
+                    is_police: pursuit::is_police_officer(shooter_id),
+                    world_pos: shooter.pos,
+                    frame_dir: [
+                        player_pos[0] - shooter.pos[0],
+                        0.0,
+                        player_pos[2] - shooter.pos[2],
+                    ],
+                    player_pos,
+                    health: new_hp,
+                    alerted: true,
+                    crouching: shooter.crouching,
+                    took_damage: true,
+                    damage_taken: dealt_damage,
+                    weapon_item_id: crate::combat_gameplay::GAMEITEM_COLT_1911,
+                    now_ms: self.gameplay_tick.elapsed_ms as u32,
+                },
+                &[],
+            );
             self.gameplay_tick
                 .hostile_ai
                 .update_shooter_pos(shooter_id, shooter.pos, new_hp);
@@ -1533,9 +2142,49 @@ impl MissionLoadSession {
             {
                 let ground_y = self.query_ground_height(pos);
                 let world_pos = [flush_pc24(pos[0]), ground_y, flush_pc24(pos[2])];
-                let to_player_x = player_pos[0] - world_pos[0];
-                let to_player_z = player_pos[2] - world_pos[2];
-                let hit_from_front = frame_dir[0] * to_player_x + frame_dir[2] * to_player_z >= 0.0;
+                let (prev_health, weapon_item_id) = {
+                    let b = &self.gameplay_tick.hostile_visuals[idx];
+                    (
+                        b.last_health,
+                        b.weapon_item_id
+                            .unwrap_or(crate::combat_gameplay::GAMEITEM_COLT_1911),
+                    )
+                };
+                let siblings: Vec<(u32, [f32; 3])> = shooters
+                    .iter()
+                    .filter(|s| s.id != hostile_id)
+                    .take(ai_entity_core::VISLOG_ENTRIES)
+                    .map(|s| (s.id, s.pos))
+                    .collect();
+                let took_damage = health < prev_health;
+                let damage_taken = prev_health.saturating_sub(health).max(0) as f32;
+                let combat_eval = evaluate_hostile_entity_combat_state(
+                    HostileCombatEvalInput {
+                        hostile_id,
+                        is_police: pursuit::is_police_officer(hostile_id),
+                        world_pos,
+                        frame_dir,
+                        player_pos,
+                        health,
+                        alerted,
+                        crouching,
+                        took_damage,
+                        damage_taken,
+                        weapon_item_id,
+                        now_ms: self.gameplay_tick.elapsed_ms as u32,
+                    },
+                    &siblings,
+                );
+                let hit_from_front = combat_eval.facing_player_dot >= 0.0;
+                let posture_crouching = combat_eval.posture_crouching;
+                let in_combat_state = matches!(
+                    combat_eval.ai_state,
+                    ai_entity_core::ENTITY_STATE_FIGHT | ai_entity_core::ENTITY_STATE_POLICE
+                ) && combat_eval.fight_target.is_some();
+                let can_fire_anim = combat_eval.can_safe_shoot
+                    && !combat_eval.friendly_in_fire_line
+                    && combat_eval.weapon_armed
+                    && combat_eval.weapon_best_range > 0.0;
                 let (anim_key, instant, run_direction) = {
                     let b = &mut self.gameplay_tick.hostile_visuals[idx];
                     if was_defeated {
@@ -1547,7 +2196,7 @@ impl MissionLoadSession {
                         b.fire_anim_ms = 0;
                     }
                     b.defeated = false;
-                    b.last_crouching = crouching;
+                    b.last_crouching = posture_crouching;
                     b.hit_anim_ms = b.hit_anim_ms.saturating_sub(dt_ms);
                     b.fire_anim_ms = b.fire_anim_ms.saturating_sub(dt_ms);
                     if shots_fired > b.last_shots_fired {
@@ -1556,7 +2205,7 @@ impl MissionLoadSession {
                     } else if shots_fired < b.last_shots_fired {
                         b.last_shots_fired = shots_fired;
                     }
-                    if health < b.last_health {
+                    if took_damage {
                         b.hit_anim_ms = HOSTILE_HIT_ANIM_DURATION_MS;
                         b.last_hit_zone = last_shot_zone;
                         b.last_hit_from_front = hit_from_front;
@@ -1577,29 +2226,29 @@ impl MissionLoadSession {
                         HumanAnimKey::new_crouched(
                             HumanWeaponStance::Pistol,
                             HumanLocomotionKind::HitReaction,
-                            crouching,
+                            posture_crouching,
                         )
-                    } else if b.fire_anim_ms > 0 {
+                    } else if b.fire_anim_ms > 0 && can_fire_anim {
                         HumanAnimKey::new_crouched(
                             HumanWeaponStance::Pistol,
                             HumanLocomotionKind::Firing,
-                            crouching,
+                            posture_crouching,
                         )
                     } else if run_direction.is_some() {
                         HumanAnimKey::new(HumanWeaponStance::Unarmed, HumanLocomotionKind::Run)
                     } else if pursuit::is_patrol_officer(hostile_id) && !alerted {
                         HumanAnimKey::new(HumanWeaponStance::Unarmed, HumanLocomotionKind::Idle)
-                    } else if alerted {
+                    } else if alerted || in_combat_state {
                         HumanAnimKey::new_crouched(
                             HumanWeaponStance::Pistol,
                             HumanLocomotionKind::AlertAim,
-                            crouching,
+                            posture_crouching,
                         )
                     } else {
                         HumanAnimKey::new_crouched(
                             HumanWeaponStance::Pistol,
                             HumanLocomotionKind::Idle,
-                            crouching,
+                            posture_crouching,
                         )
                     };
                     (key, was_defeated, run_direction)
@@ -1629,10 +2278,8 @@ impl MissionLoadSession {
                     b.fire_anim_ms = 0;
                     b.hit_anim_ms = 0;
                     if !was_defeated || b.death_anim_code.is_none() {
-                        let to_player_x = player_pos[0] - b.last_pos[0];
-                        let to_player_z = player_pos[2] - b.last_pos[2];
                         let from_front =
-                            frame_dir[0] * to_player_x + frame_dir[2] * to_player_z >= 0.0;
+                            hostile_facing_target_dot(frame_dir, b.last_pos, player_pos) >= 0.0;
                         b.last_hit_zone = last_shot_zone;
                         b.last_hit_from_front = from_front;
                         b.death_anim_code = Some(crate::human_anim_blender::death_anim_id_for_hit(
@@ -1831,5 +2478,178 @@ impl MissionLoadSession {
         } else {
             crate::combat_gameplay::GAMEITEM_COLT_1911
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{open_gameplay_test_session, spawn_dummy_actor, TestFixture};
+    use super::*;
+    use crate::combat_gameplay::{HostileCombatant, GAMEITEM_COLT_1911, GAMEITEM_THOMPSON_1928};
+    use crate::mission_load_session::MissionOwnedCounts;
+
+    #[test]
+    fn hostile_facing_target_dot_uses_vc6_dot_product_sign() {
+        let front = hostile_facing_target_dot([0.0, 0.0, 1.0], [0.0, 0.0, 0.0], [0.0, 0.0, 8.0]);
+        assert!(front > 0.0);
+        let back = hostile_facing_target_dot([0.0, 0.0, 1.0], [0.0, 0.0, 0.0], [0.0, 0.0, -8.0]);
+        assert!(back < 0.0);
+        let side = hostile_facing_target_dot([0.0, 0.0, 1.0], [0.0, 0.0, 0.0], [5.0, 0.0, 0.0]);
+        assert!(side.abs() < 1e-6);
+    }
+
+    #[test]
+    fn hostile_entity_combat_bridge_switches_states_and_checks_fire_line() {
+        let calm = evaluate_hostile_entity_combat_state(
+            HostileCombatEvalInput {
+                hostile_id: 1,
+                is_police: false,
+                world_pos: [0.0, 0.0, 10.0],
+                frame_dir: [0.0, 0.0, -1.0],
+                player_pos: [0.0, 0.0, 0.0],
+                health: 100,
+                alerted: false,
+                crouching: false,
+                took_damage: false,
+                damage_taken: 0.0,
+                weapon_item_id: GAMEITEM_COLT_1911,
+                now_ms: 1_000,
+            },
+            &[],
+        );
+        assert_eq!(calm.ai_state, ai_entity_core::ENTITY_STATE_SCRIPT);
+        assert!(calm.facing_player_dot > 0.0);
+        assert!(calm.can_safe_shoot);
+        assert!(calm.weapon_armed);
+
+        let fighting = evaluate_hostile_entity_combat_state(
+            HostileCombatEvalInput {
+                hostile_id: 2,
+                is_police: false,
+                world_pos: [0.0, 0.0, 10.0],
+                frame_dir: [0.0, 0.0, -1.0],
+                player_pos: [0.0, 0.0, 0.0],
+                health: 75,
+                alerted: true,
+                crouching: true,
+                took_damage: true,
+                damage_taken: 25.0,
+                weapon_item_id: GAMEITEM_THOMPSON_1928,
+                now_ms: 2_000,
+            },
+            &[],
+        );
+        assert_eq!(fighting.ai_state, ai_entity_core::ENTITY_STATE_FIGHT);
+        assert_eq!(fighting.fight_target, Some(COMBAT_ENTITY_PLAYER_ID));
+        assert!(fighting.posture_crouching);
+        assert!(fighting.can_safe_shoot);
+        assert!(!fighting.friendly_in_fire_line);
+
+        // Friendly sibling standing directly between hostile and player blocks safe fire line.
+        let blocked = evaluate_hostile_entity_combat_state(
+            HostileCombatEvalInput {
+                hostile_id: 2,
+                is_police: false,
+                world_pos: [0.0, 0.0, 10.0],
+                frame_dir: [0.0, 0.0, -1.0],
+                player_pos: [0.0, 0.0, 0.0],
+                health: 75,
+                alerted: true,
+                crouching: false,
+                took_damage: false,
+                damage_taken: 0.0,
+                weapon_item_id: GAMEITEM_COLT_1911,
+                now_ms: 2_500,
+            },
+            &[(3, [0.0, 0.0, 5.0])],
+        );
+        assert!(!blocked.can_safe_shoot);
+        assert!(blocked.friendly_in_fire_line);
+
+        // Critically wounded mafioso shifts into VC6 panic state (`fear > anger`).
+        let panicking = evaluate_hostile_entity_combat_state(
+            HostileCombatEvalInput {
+                hostile_id: 4,
+                is_police: false,
+                world_pos: [0.0, 0.0, 10.0],
+                frame_dir: [0.0, 0.0, -1.0],
+                player_pos: [0.0, 0.0, 0.0],
+                health: 8,
+                alerted: true,
+                crouching: false,
+                took_damage: false,
+                damage_taken: 0.0,
+                weapon_item_id: GAMEITEM_COLT_1911,
+                now_ms: 3_000,
+            },
+            &[],
+        );
+        assert_eq!(panicking.ai_state, ai_entity_core::ENTITY_STATE_PANIC);
+    }
+
+    #[test]
+    fn live_hostile_visual_sync_runs_ai_entity_and_dot_product_with_zero_leaks() {
+        let fixture = TestFixture::new("combat-tick-ai-entity-bridge");
+        let (mut session, scene, _) = open_gameplay_test_session(&fixture);
+        let (player, player_frame) =
+            spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        session.game_inline.set_player(Some(player));
+        let primary_sector = session
+            .arena
+            .scene_primary_sector(scene)
+            .ok()
+            .map(|s| s.frame());
+
+        let (enemy_actor, enemy_frame) =
+            spawn_dummy_actor(&mut session, scene, 27, [0.0, 0.0, 8.0], [0.0, 0.0, -1.0]);
+        let mut shooter = HostileCombatant::new(11, [0.0, 0.0, 8.0], 80);
+        shooter.alerted = true;
+        shooter.crouching = true;
+        assert!(session.gameplay_tick.hostile_ai.register_shooter(shooter));
+        session
+            .gameplay_tick
+            .hostile_visuals
+            .push(HostileVisualBinding {
+                hostile_id: 11,
+                actor: Some(enemy_actor),
+                frame: enemy_frame,
+                owned_model: None,
+                blender: HumanAnimBlender::new(),
+                saved_frame: None,
+                saved_orig_pos_dir: None,
+                hit_anim_ms: 0,
+                fire_anim_ms: 0,
+                defeated: false,
+                last_health: 100,
+                last_shots_fired: 0,
+                last_pos: [0.0, 0.0, 8.0],
+                weapon_drop_spawned: false,
+                weapon_item_id: Some(GAMEITEM_COLT_1911),
+                death_anim_code: None,
+                last_hit_zone: crate::combat_gameplay::HitZone::Body,
+                last_hit_from_front: false,
+                last_crouching: false,
+            });
+
+        session
+            .sync_and_tick_hostile_visuals(
+                primary_sector,
+                Some(player),
+                Some(player_frame),
+                [0.0, 0.0, 0.0],
+                16,
+            )
+            .unwrap();
+        let binding = &session.gameplay_tick.hostile_visuals[0];
+        assert!(binding.last_hit_from_front);
+        assert!(binding.last_crouching);
+        assert!(binding.hit_anim_ms > 0);
+
+        session.release_gameplay_tick_host().unwrap();
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
     }
 }
