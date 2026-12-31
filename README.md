@@ -14,10 +14,13 @@ jízda*, the Autodrom racing championship, or *Autoencyklopedie*.
 
 - **Story campaign.** Retail `scene2.bin` scripts drive objectives, detectors,
   cutscene recordings (`.rep`), failure states, and mission transitions across
-  all 20 story chapters (70 retail `A1.dta` scenes), with mid-mission save/load
-  and autosaves. Automated interactive playthrough tests cover Chapters 1, 2, 3,
-  6, 8, and 20; all remaining 14 chapters plus `TUTORIAL`, `EXTREME`, and all 5
-  Freeride variants pass 30-tick live retail E2E boot and zero-leak checks.
+  all 20 story chapters (70 retail `A1.dta` scenes), with mid-mission save/load,
+  autosaves, and retail PC `Game.exe` `.sav` profile (1,052B) + `.000`–`.599`
+  slot header import/export. Automated full-objective playthrough tests cover
+  Chapters 1, 2, 3, 6, 8, and 20; all 46/46 scenes across the remaining 14
+  chapters pass interactive progression + binary save/reload + zero-leak retail
+  E2E verification (`retail_chapters_progression.rs`), and `TUTORIAL`, `EXTREME`,
+  and all 5 Freeride variants pass 30-tick live retail E2E checks.
 - **City, driving, and combat.** Drive across Lost Heaven with 6-DOF vehicle
   handling, optional manual transmission, fuel consumption, crash deformation,
   2-stage cracked glass, dynamic trams and drawbridges, ambient traffic and
@@ -33,19 +36,22 @@ jízda*, the Autodrom racing championship, or *Autoencyklopedie*.
   All 37 retail `.ogg` music tracks and PCM WAV effects decode natively in pure
   Rust; compressed `.bik` and Indeo `.avi` FMVs require optional `ffmpeg` on
   `PATH`.
-- **Known limits.** Linux/macOS gamepad and DirectInput steering-wheel hardware
-  (`IJoy.dll`; Windows XInput gamepad + rumble is live), standalone `Setup.exe`
-  UI, and binary `Game.exe` savegame compatibility are not implemented. See
-  [Coverage](COVERAGE.md) for the full breakdown of live paths vs. remaining
-  gaps.
+- **Known limits.** Linux/macOS native OS steering-wheel hardware bridges
+  (the full 87/87 VC6 `IJoy.dll` joystick/wheel/FFB engine is live-wired with
+  Windows XInput + rumble), standalone `Setup.exe` UI, multi-light/cascaded
+  shadow parity, and arbitrary retail `Game.exe` mid-mission VM heap dumps
+  (beyond `.sav` profiles and `.000`–`.599` slot headers) are not implemented.
+  See [Coverage](COVERAGE.md) for the full breakdown of live paths vs.
+  remaining gaps.
 
 ## How to read the evidence
 
 Distinguish **source-ported function counts** (Rust ports tracked against
 [`mafia-re`](https://github.com/Marvisak/mafia-re) in the dashboard below,
-including standalone contract ports in `lhr-decomp-parity` not yet wired into
-live play) from **live-wired runtime execution** (interactive gameplay and
-end-to-end retail tests). See [Coverage](COVERAGE.md),
+with **38/58** `lhr-decomp-parity` modules directly live-called by
+`lhr-engine`/`lhr-app`, 13 re-exported contract modules, and 7 standalone
+contract-only ports) from **live-wired runtime execution** (interactive
+gameplay and end-to-end retail tests). See [Coverage](COVERAGE.md),
 [Reconstruction goals](docs/GOALS.md), [Progress notes](docs/PROGRESS.md), and
 [Screenshots](docs/screenshots/README.md).
 
@@ -70,9 +76,9 @@ The cards count each binary's own functions, without the C runtime linked into i
 
 Note: PS2 `SLUS_206.71` supplies linker naming evidence only, without function coverage. Installer/bootstrap helpers (`DrvMgt.dll`, `INet.dll`, `IJoy.dll`, codecs) are unmeasured boundaries, not zero ports.
 
-Script VM: 398 base + 121 entity opcodes decoded; executing frontier advances with the probe (all 328 observed retail scene2.bin opcodes dispatched across 70 retail A1.dta scenes; 6/20 story chapters + all 5/5 Freeride variants E2E-tested on retail data; some opcodes remain host-approximated or deferred).
+Script VM: 398 base + 121 entity opcodes decoded; executing frontier advances with the probe (all 328 observed retail scene2.bin opcodes dispatched across 70 retail A1.dta scenes; 6/20 chapters full playthrough + 46/46 Ch. 4–5/7/9–19 scenes interactive progression & save/reload E2E + 5/5 Freeride variants verified on retail data; some opcodes remain host-approximated or deferred).
 
-Gap: Denominators use audited mafia-re (2a0d9f5, --nolib) own-function counts (no CRT or external libraries). All 4,511 named VC6-matched functions across Game.exe (3,400/3,400), LS3DF.dll (1,072/1,072), rw_data.dll (26/26), and Czech Setup.exe (13/13) are ported and unit-tested; remaining denominator slots are compiler-generated thunks/templates/inline helpers. rw_data.dll has 24 behavior ports + 38 construction-covered helpers (62/62). IJoy.dll (97 own functions: DirectInput joystick/wheel/FFB) is not yet ported. 2,043 contract-tier entries reside in lhr-decomp-parity (standalone behavioral ports distinct from live-wired runtime paths).
+Gap: Denominators use audited mafia-re (2a0d9f5, --nolib) own-function counts (no CRT or external libraries). All 4,511 named VC6-matched functions across Game.exe (3,400/3,400), LS3DF.dll (1,072/1,072), rw_data.dll (26/26), and Czech Setup.exe (13/13) are ported and unit-tested; remaining denominator slots are compiler-generated thunks/templates/inline helpers. rw_data.dll has 24 behavior ports + 38 construction-covered helpers (62/62). All 87/87 named VC6 IJoy.dll functions (DirectInput joystick/wheel/FFB) are ported in lhr-decomp-parity::vc6_ijoy_parity and live-wired into lhr-app::host_gamepad (remaining 10 of 97 own slots are CRT/thunk glue). Across lhr-decomp-parity's 58 modules, 38 are directly live-called from lhr-engine/lhr-app, 13 are re-exported contract modules, and 7 remain standalone contract-only ports.
 
 <!-- rewrite-progress:end -->
 

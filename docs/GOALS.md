@@ -10,11 +10,11 @@ drive both interactive play and automated tests.
 | Area | What to exercise | What still needs separate evidence |
 | --- | --- | --- |
 | First mission | Start a new game, escape the pursuers, deliver the passengers, transition to Chapter 2, and verify failure and retry. | Interactive runs across all supported platforms. |
-| Story | Execute original `scene2.bin` scripts, `.rep` cutscenes, and in-window FMVs across all 20 chapters, intermezzos, Training, and Extreme, carrying player state and vehicles across scenes. | End-to-end retail playthroughs for Chapters 4–5, 7, and 9–19. |
+| Story | Execute original `scene2.bin` scripts, `.rep` cutscenes, and in-window FMVs across all 20 chapters, intermezzos, Training, and Extreme, carrying player state and vehicles across scenes. | Full multi-minute objective playthroughs for Chapters 4–5, 7, and 9–19 (all 46/46 scenes pass interactive progression + save/reload E2E). |
 | Freeride | Choose a preset, drive with traffic, trams, drawbridges, police pursuits, city services, and radio, then exit, restart, and close cleanly. | Native menu ownership, all setup flags, and remaining native actor init paths. |
 | Racing | Start on the installed Autodrom grid, run timed laps against 3D rivals, verify win/loss handling, and continue the story or championship. | Side-by-side driver and vehicle physics comparison with the original. |
 | Presentation | Render scenes, characters, HUD, menus, shadows, reflections, weather, and audio/video cleanly across Vulkan, Direct3D 12, and Metal without leaks. | Multi-light shadow parity and pixel/audio comparisons across hardware; external `ffmpeg` dependency for compressed FMVs. |
-| Persistence | Save, load, delete, and cross-mission reload via the slot/autosave browser while preserving VM state, world state, vehicles, options, keybindings, and profiles. | Compatibility with binary `Game.exe` savegames (currently out of scope). |
+| Persistence | Save, load, delete, and cross-mission reload via the slot/autosave browser while preserving VM state, world state, vehicles, options, keybindings, and profiles, plus retail `Game.exe` `.sav` profile (1,052B) and `.000`–`.599` slot codec. | Full binary cross-loading of arbitrary retail `Game.exe` mid-mission actor/VM heap dumps. |
 | Lifecycle | Repeat scene transitions, retries, menu returns, and shutdown with balanced owner counts and zero leaks. | Long play sessions and fault injection outside tested paths. |
 
 ## Script ownership

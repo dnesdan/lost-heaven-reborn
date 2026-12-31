@@ -13,32 +13,38 @@ retail intermezzos, plus `TUTORIAL` and `EXTREME`) are owned natively by
 `zero_leaks=true`).
 
 Exact per-binary function counts against audited `mafia-re` (`2a0d9f5`,
-`--nolib`) own-function totals — now covering **100% (4,511 / 4,511)** of all
+`--nolib`) own-function totals — covering **100% (4,511 / 4,511)** of all
 named VC6-matched functions across `Game.exe` (`3,648/4,573`), `LS3DF.dll`
-(`1,179/1,361`), `rw_data.dll` (`24+38/62`), and Czech `Setup.exe` (`14/17`) —
-are generated into [README.md#rewrite-progress](../README.md#rewrite-progress)
-and detailed alongside live-wired runtime status in
-[COVERAGE.md](../COVERAGE.md) (`IJoy.dll` is not yet ported). Detailed
+(`1,179/1,361`), `rw_data.dll` (`24+38/62`), and Czech `Setup.exe` (`14/17`),
+plus **87 / 87** named VC6 `IJoy.dll` functions in `vc6_ijoy_parity` live-wired
+into `host_gamepad.rs` — are generated into
+[README.md#rewrite-progress](../README.md#rewrite-progress) and detailed
+alongside live-wired runtime status (**38/58** `lhr-decomp-parity` modules
+directly live-called from `lhr-engine`/`lhr-app`, **13** re-exported contract
+modules, **7** contract-only ports) in [COVERAGE.md](../COVERAGE.md). Detailed
 milestone and commit history lives in `git log`.
 
 | Area | Current capability |
 | --- | --- |
 | **Architecture** | 9-crate acyclic workspace (`lhr-assets`, `lhr-math-native`, `lhr-script-vm`, `lhr-ls3df`, `lhr-ui-hud`, `lhr-render`, `lhr-decomp-parity`, `lhr-engine`, `lhr-app`); cached `.dta` archive loading; structured typed error enums; native Windows, macOS, and Linux (X11 + Wayland) windowing. |
 | **Rendering** | `wgpu` renderer with persistent GPU mesh residency, GPU skeletal skinning, up to 64 dynamic lights, directional sun shadow maps with alpha-cutout support, arbitrary-plane reflections, up to 8 world-space projectors, environment-map reflections, per-sector fog, animated textured particles, cracked/shattering glass, and ground decals. |
-| **Simulation & AI** | 4-wheel raycast suspension, native drivetrain/clutch/gearbox/Ackermann steering, 6-DOF vehicle dynamics, crash vertex deformation, punctured tires, dynamic tram/drawbridge collisions, 3D ray-capsule combat across all 15 weapons, melee, 3-tier police pursuit with roadblocks, and `WebPath`/`clusters.seg` tactical AI. |
+| **Simulation & AI** | 4-wheel raycast suspension, native drivetrain/clutch/gearbox/Ackermann steering, 6-DOF vehicle dynamics, crash vertex deformation, punctured tires, dynamic tram/drawbridge collisions, 3D ray-capsule combat across all 15 weapons, melee, 3-tier police pursuit with roadblocks, `WebPath`/`clusters.seg` tactical AI, and **38/58** `lhr-decomp-parity` modules live-wired across vehicle, railway, physics, AI, police, cutscene, racing, and `IJoy.dll` (`87/87`) input paths. |
 | **Campaign & Freeride** | 100% retail `MISE01`–`MISE20` `scene2.bin` VM opcodes (`328/328` + `199`), all 27 actor classes, native `.rep` in-engine cutscenes with facial lip-sync, all 19 Freeride Extreme challenges, 3-race Grand Prix Championship, Carcyclopedia, and city services (gas stations, Salieri's Garage, Yellow Pete's Gunshop, taxi, Lucas Bertone). |
-| **UI / HUD** | Native `.mnu`-anchored GPU UI widgets across all 95 retail `.mnu` files, batched GPU 2D HUD with responsive 1080p–4K/ultrawide scaling, retail dial/compass/radar assets, 19-row Czech Options, interactive 19-action keyboard/mouse rebinding, profile management, and encrypted binary mid-mission saves + disk autosaves. |
+| **UI / HUD** | Native `.mnu`-anchored GPU UI widgets across all 95 retail `.mnu` files, batched GPU 2D HUD with responsive 1080p–4K/ultrawide scaling, retail dial/compass/radar assets, 19-row Czech Options, interactive 19-action keyboard/mouse rebinding, profile management, encrypted binary mid-mission saves + disk autosaves, and exact retail PC `Game.exe` `.sav` (1,052B) profile + `.000`–`.599` slot header/import/export codec (`binary_savegame::retail_game_exe`). |
 | **Audio & Video** | Pure-Rust `lewton` Ogg Vorbis decoding for all 37 retail music tracks, pure-Rust PCM WAV dubbing and per-vehicle/ambient SFX with 3D spatial panning/Doppler/reverb, pure-Rust uncompressed RIFF/AVI playback, and optional external `ffmpeg` streaming for compressed `.bik`/`.avi` FMVs. |
-| **Safety** | Crate-wide `#![forbid(unsafe_code)]` on 7 of 9 crates; all remaining `unsafe`/`asm!` isolated to `lhr-math-native` (PC24/x87 numeric backend) and `crates/lhr-app/src/host_local_time.rs` (local-time FFI); production `.unwrap()` paths replaced with explicit error handling. |
-| **Verification** | Automated synthetic + retail E2E smoke harness, 70-scene `A1.dta` VM suite, deterministic binary parser fuzz suites, 120-tick headless benchmark, golden-pixel HUD regression test, and `scripts/rust_boundaries.py` regression checks. |
+| **Safety & Quality** | Crate-wide `#![forbid(unsafe_code)]` on 7 of 9 crates; all remaining `unsafe`/`asm!` isolated to `lhr-math-native` (PC24/x87 numeric backend) and `lhr-app` OS FFI (`host_local_time.rs`, Windows XInput `host_gamepad.rs`); **0 warnings** on `cargo clippy --workspace --all-targets --locked -- -D warnings`; major production monoliths decomposed and core production `.unwrap()` paths replaced with explicit error handling. |
+| **Verification** | **8,756** passing workspace unit/integration tests (`cargo test --workspace --locked`), 70-scene `A1.dta` VM suite, 46-scene Ch. 4–19 interactive progression + binary save/reload E2E suite (`retail_chapters_progression.rs`), 6 full-playthrough campaign E2E suites, 5/5 Freeride retail E2E tests, deterministic binary parser fuzz suites, 120-tick headless benchmark, golden-pixel HUD regression test, and `scripts/rust_boundaries.py` checks. |
 
 **Remaining long-term native parity work** (detailed in [GOALS](GOALS.md) and
-[COVERAGE](../COVERAGE.md)): end-to-end installed-data interactive playthrough
-verification across Chapters 4–5, 7, and 9–19, retiring remaining host gameplay
-helpers toward full native actor `GameInit`/tick parity, multi-light/cascaded
-D3D8 shadow parity, binary cross-compatibility with arbitrary retail `Game.exe`
-mid-mission VM/script save snapshots, and macOS/Linux interactive audio and
-input verification (including native Wayland runtime checks).
+[COVERAGE](../COVERAGE.md)): full multi-minute objective playthrough E2E runs
+for Chapters 4–5, 7, and 9–19 (all 46 scenes already pass interactive
+progression + save/reload E2E), retiring remaining host gameplay helpers and
+the 7 standalone contract-only `lhr-decomp-parity` modules toward full native
+ownership, multi-light/cascaded D3D8 shadow parity, full binary
+cross-compatibility with arbitrary retail `Game.exe` mid-mission VM/actor heap
+dumps (beyond `.sav` profiles and `.000`–`.599` slot headers), native
+Linux/macOS evdev/HID steering-wheel hardware bridge for `vc6_ijoy_parity`, and
+macOS/Linux interactive audio/input verification.
 
 The live function rewrite dashboard is generated into [README.md](../README.md)
 by `scripts/rewrite_progress.py`. Full commit history lives in `git log`; the
