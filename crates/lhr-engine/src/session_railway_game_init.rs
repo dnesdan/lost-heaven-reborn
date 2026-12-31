@@ -773,48 +773,144 @@ impl RailHumanAnimBackend for SessionRailHumanAnimBackend<'_> {
     }
 }
 
+struct RailwayInitContext {
+    scene: SceneKey,
+    actor: ActorReferenceId,
+    actor_frame_ref: FrameReferenceId,
+    actor_frame: FrameKey,
+    actor_pos: [f32; 3],
+    actor_dir_raw: [f32; 3],
+    norm_dir: [f32; 3],
+    num_wagons: usize,
+    is_metro: bool,
+    model_basename: Vec<u8>,
+    vehicle_name_str: String,
+    wagon_frames: Vec<Option<FrameKey>>,
+    main_wm: SMatrix,
+}
+
+struct RailwayWagonSpawnResult {
+    wagon_angles: Vec<f32>,
+    wagon_frames: Vec<Option<FrameKey>>,
+    wagon_pos: Vec<[f32; 3]>,
+    wagon_dirs: Vec<[f32; 3]>,
+}
+
+struct RailwayGeometryInitResult {
+    main_bvol: MeshBoundVolume,
+    seat_rows: usize,
+    door_frames: usize,
+    window_frames: usize,
+}
+
 impl MissionLoadSession {
     /// GAME `0x48a390` `C_railway::GameInit` over this session's actors, arena,
     /// driver, collision grid, navigation web, road network, sound table, model
     /// cache, weather system, and HUD radar.
-    #[allow(clippy::too_many_lines)]
     pub fn railway_game_init_in_session(
         &mut self,
         scene: SceneKey,
         actor: ActorReferenceId,
     ) -> Result<RailwayGameInitSessionReport, String> {
         // Pre-validate actor and frame liveness before mutating state.
-        let (actor_frame_ref, actor_frame) = {
-            let world = &self
-                .loader
-                .as_ref()
-                .ok_or("C_railway::GameInit: no loaded mission actors")?
-                .content
-                .actors
-                .world;
-            let rlw = world
-                .railway(actor)
-                .map_err(|error| format!("C_railway::GameInit: {error:?}"))?;
-            if rlw.runtime().is_some() {
-                return Err(format!(
-                    "C_railway::GameInit: actor {actor:?} already initialized"
-                ));
-            }
-            world.base_game_init_admission(&self.arena, actor)?;
-            let frame_ref = world
-                .state(actor)
-                .map_err(|error| format!("C_railway::GameInit actor state: {error:?}"))?
-                .frame
-                .ok_or("C_railway::GameInit: missing actor frame")?;
-            let frame = FrameKey(frame_ref.identity());
-            if self.arena.lookup_reference(frame) != frame_ref || self.arena.frame(frame).is_err() {
-                return Err(format!(
-                    "C_railway::GameInit: actor frame {frame_ref:?} is not live"
-                ));
-            }
-            (frame_ref, frame)
-        };
+        let (actor_frame_ref, actor_frame) = self.railway_init_validate_actor(actor)?;
 
+        // 1-2. Base C_actor::GameInit, runtime init, and metro/tram detection.
+        let mut ctx =
+            self.railway_init_base_and_identity(scene, actor, actor_frame_ref, actor_frame)?;
+
+        // 3. Allocate wagon arrays and spawn wagon models (`C_railway.cpp:2043-2098`).
+        let wagons = self.railway_init_spawn_wagons(&ctx)?;
+        ctx.wagon_frames = wagons.wagon_frames.clone();
+
+        // 4. Kinematics & sounds (`C_railway.cpp:2099-2140`).
+        self.railway_init_kinematics_and_sounds(&ctx, wagons)?;
+
+        // 5. Dynamic collisions (main car + wagons) & HUD radar (`C_railway.cpp:2141-2211`).
+        let dyn_colls_inserted = self.railway_init_dynamic_collisions(&mut ctx)?;
+
+        // 6. Place on rail navigation web (`C_railway.cpp:2212-2221`).
+        let placed_on_web = self.railway_init_place_on_web(&ctx)?;
+
+        // 7. Bound volume, center_z, inv_inertia, Enumerate, seats, entries, glass (`C_railway.cpp:2222-2237`).
+        let geom = self.railway_init_geometry_and_glass(&ctx)?;
+
+        // Native C_railway::GameInit generates inner/outer using-object records
+        // via GenEntries(); AddOuterEntries/AddInnerEntries run later when the
+        // train stops at a station.
+        let using_objects_added = 0usize;
+
+        // 8. Night-mission interior point lights (`C_railway.cpp:2238-2288`).
+        self.railway_init_night_lights(&ctx, &geom.main_bvol)?;
+
+        // 9. Driver at `"ridic"` dummy (`C_railway.cpp:2289-2327`).
+        self.railway_init_driver(&ctx)?;
+
+        // 10. Seated passengers from nearby `C_traffic_generator` (`C_railway.cpp:2328-2420`).
+        self.railway_init_passengers(&ctx)?;
+
+        // 11. Semaphore discovery along the rail loop (`C_railway.cpp:2421-2500`).
+        self.railway_discover_semaphores(actor)?;
+
+        // 12. Bound volume, global registration, and static rain_dummy (`C_railway.cpp:2501-2504`).
+        let (rlw_state, rain_dummies_overwritten) =
+            self.railway_init_finalize_globals_and_rain_dummy(&ctx)?;
+
+        Ok(RailwayGameInitSessionReport {
+            actor,
+            wagon_count: ctx.num_wagons,
+            seat_rows: geom.seat_rows,
+            door_frames: geom.door_frames,
+            window_frames: geom.window_frames,
+            dyn_colls_inserted,
+            using_objects_added,
+            placed_on_web,
+            rlw_state,
+            rain_dummies_overwritten,
+        })
+    }
+
+    fn railway_init_validate_actor(
+        &self,
+        actor: ActorReferenceId,
+    ) -> Result<(FrameReferenceId, FrameKey), String> {
+        let world = &self
+            .loader
+            .as_ref()
+            .ok_or("C_railway::GameInit: no loaded mission actors")?
+            .content
+            .actors
+            .world;
+        let rlw = world
+            .railway(actor)
+            .map_err(|error| format!("C_railway::GameInit: {error:?}"))?;
+        if rlw.runtime().is_some() {
+            return Err(format!(
+                "C_railway::GameInit: actor {actor:?} already initialized"
+            ));
+        }
+        world.base_game_init_admission(&self.arena, actor)?;
+        let frame_ref = world
+            .state(actor)
+            .map_err(|error| format!("C_railway::GameInit actor state: {error:?}"))?
+            .frame
+            .ok_or("C_railway::GameInit: missing actor frame")?;
+        let frame = FrameKey(frame_ref.identity());
+        if self.arena.lookup_reference(frame) != frame_ref || self.arena.frame(frame).is_err() {
+            return Err(format!(
+                "C_railway::GameInit: actor frame {frame_ref:?} is not live"
+            ));
+        }
+        Ok((frame_ref, frame))
+    }
+
+    fn railway_init_base_and_identity(
+        &mut self,
+        scene: SceneKey,
+        actor: ActorReferenceId,
+        actor_frame_ref: FrameReferenceId,
+        actor_frame: FrameKey,
+    ) -> Result<RailwayInitContext, String> {
         // 1. Base C_actor::GameInit & global salina_v_kine reset (`C_railway.cpp:2030-2032`).
         self.railway_globals.salina_v_kine = false;
         self.loader
@@ -876,94 +972,74 @@ impl MissionLoadSession {
                 None => &vehicle_name,
             })
             .into_owned();
+        let norm_dir = {
+            let n = vec_normalize(actor_dir_raw);
+            if vector_length(n) > 0.0 {
+                n
+            } else {
+                [0.0, 0.0, 1.0]
+            }
+        };
 
-        // 3. Allocate wagon arrays and spawn wagon models (`C_railway.cpp:2043-2098`).
+        Ok(RailwayInitContext {
+            scene,
+            actor,
+            actor_frame_ref,
+            actor_frame,
+            actor_pos,
+            actor_dir_raw,
+            norm_dir,
+            num_wagons,
+            is_metro,
+            model_basename,
+            vehicle_name_str,
+            wagon_frames: Vec::new(),
+            main_wm: SMatrix::identity(),
+        })
+    }
+
+    fn railway_init_spawn_wagons(
+        &mut self,
+        ctx: &RailwayInitContext,
+    ) -> Result<RailwayWagonSpawnResult, String> {
         // Pre-size `rt.wagon_frames` so every acquired wagon frame is tracked immediately
         // for leak-free cleanup by `release_railways_host` on partial failure.
-        let mut wagon_angles = vec![0.0_f32; num_wagons + 1];
+        let mut wagon_angles = vec![0.0_f32; ctx.num_wagons + 1];
         wagon_angles[0] = self.railway_rnd_unit()? * core::f32::consts::PI;
-        let mut wagon_frames: Vec<Option<FrameKey>> = vec![None; num_wagons];
-        let mut wagon_pos: Vec<[f32; 3]> = vec![[0.0; 3]; num_wagons];
-        let mut wagon_dirs: Vec<[f32; 3]> = vec![[0.0, 0.0, 1.0]; num_wagons];
-        if let Some(rt) = self
-            .loader
-            .as_mut()
-            .ok_or("C_railway: no loaded mission actors")?
-            .content
-            .actors
-            .world
-            .railway_mut(actor)
-            .map_err(|error| format!("C_railway::GameInit railway_mut: {error:?}"))?
-            .runtime_mut()
-        {
-            rt.wagon_frames = vec![None; num_wagons];
-        }
+        let mut wagon_frames: Vec<Option<FrameKey>> = vec![None; ctx.num_wagons];
+        let mut wagon_pos: Vec<[f32; 3]> = vec![[0.0; 3]; ctx.num_wagons];
+        let mut wagon_dirs: Vec<[f32; 3]> = vec![[0.0, 0.0, 1.0]; ctx.num_wagons];
+        self.railway_runtime_mut(ctx.actor)?.wagon_frames = vec![None; ctx.num_wagons];
 
-        let has_primary_sector = self.arena.scene_primary_sector(scene).is_ok();
+        let has_primary_sector = self.arena.scene_primary_sector(ctx.scene).is_ok();
 
-        for i in 0..num_wagons {
+        for i in 0..ctx.num_wagons {
             wagon_angles[i + 1] = self.railway_rnd_unit()? * core::f32::consts::PI;
-            let mut wframe = if !model_basename.is_empty() {
-                frm_act_buff_get_model(&mut self.frame_actor_buffer, &model_basename)
+            let wframe = if !ctx.model_basename.is_empty() {
+                let label = format!("wagon {i}");
+                self.railway_acquire_model(ctx.scene, &ctx.model_basename, &label)?
             } else {
                 None
             };
-            if wframe.is_none() && !model_basename.is_empty() {
-                let model = self
-                    .driver
-                    .create_model_frame(&mut self.arena, &self.resources, scene)
-                    .map_err(|error| {
-                        format!("C_railway::GameInit CreateFrame(wagon {i}): {error:?}")
-                    })?;
-                let open_res = self.caches.open_static_model(
-                    &mut self.arena,
-                    &self.installation,
-                    model,
-                    &model_basename,
-                    &mut self.cache_memory,
-                );
-                match open_res {
-                    Ok(0) => {
-                        wframe = Some(model.root());
-                    }
-                    Ok(_) | Err(_) => {
-                        self.arena.release(model.root()).map_err(|error| {
-                            format!("C_railway::GameInit release failed wagon {i}: {error:?}")
-                        })?;
-                    }
-                }
-            }
             if let Some(wf) = wframe {
                 wagon_frames[i] = Some(wf);
-                if let Some(rt) = self
-                    .loader
-                    .as_mut()
-                    .ok_or("C_railway: no loaded mission actors")?
-                    .content
-                    .actors
-                    .world
-                    .railway_mut(actor)
-                    .map_err(|error| format!("C_railway::GameInit railway_mut: {error:?}"))?
-                    .runtime_mut()
-                {
-                    rt.wagon_frames[i] = Some(wf);
-                }
+                self.railway_runtime_mut(ctx.actor)?.wagon_frames[i] = Some(wf);
                 wagon_pos[i] = [
-                    actor_pos[0],
-                    actor_pos[1] + ((i + 1) * 5) as f32,
-                    actor_pos[2],
+                    ctx.actor_pos[0],
+                    ctx.actor_pos[1] + ((i + 1) * 5) as f32,
+                    ctx.actor_pos[2],
                 ];
-                wagon_dirs[i] = actor_dir_raw;
+                wagon_dirs[i] = ctx.actor_dir_raw;
                 self.arena
-                    .set_frame_position(wf, actor_pos)
+                    .set_frame_position(wf, ctx.actor_pos)
                     .map_err(|error| format!("C_railway::GameInit wagon[{i}] SetPos: {error:?}"))?;
                 self.arena
-                    .set_frame_direction(wf, actor_dir_raw, 0.0)
+                    .set_frame_direction(wf, ctx.actor_dir_raw, 0.0)
                     .map_err(|error| format!("C_railway::GameInit wagon[{i}] SetDir: {error:?}"))?;
                 self.arena
                     .update_frame(wf)
                     .map_err(|error| format!("C_railway::GameInit wagon[{i}] Update: {error:?}"))?;
-                let wname = format!("{vehicle_name_str}_vagon{i}");
+                let wname = format!("{}_vagon{i}", ctx.vehicle_name_str);
                 self.arena
                     .set_frame_name(wf, Some(wname.as_bytes()))
                     .map_err(|error| {
@@ -971,14 +1047,14 @@ impl MissionLoadSession {
                     })?;
                 if has_primary_sector {
                     self.arena
-                        .scene_set_frame_sector(scene, wf)
+                        .scene_set_frame_sector(ctx.scene, wf)
                         .map_err(|error| {
                             format!("C_railway::GameInit wagon[{i}] SetFrameSector: {error:?}")
                         })?;
                 }
                 let record = self
                     .arena
-                    .create_actor_data_record(Some(actor))
+                    .create_actor_data_record(Some(ctx.actor))
                     .map_err(|error| {
                         format!("C_railway::GameInit wagon[{i}] actor slot: {error:?}")
                     })?;
@@ -989,48 +1065,42 @@ impl MissionLoadSession {
             }
         }
 
-        // 4. Kinematics & sounds (`C_railway.cpp:2099-2140`).
-        let norm_dir = {
-            let n = vec_normalize(actor_dir_raw);
-            if vector_length(n) > 0.0 {
-                n
-            } else {
-                [0.0, 0.0, 1.0]
-            }
-        };
+        Ok(RailwayWagonSpawnResult {
+            wagon_angles,
+            wagon_frames,
+            wagon_pos,
+            wagon_dirs,
+        })
+    }
+
+    fn railway_init_kinematics_and_sounds(
+        &mut self,
+        ctx: &RailwayInitContext,
+        wagons: RailwayWagonSpawnResult,
+    ) -> Result<(), String> {
         let sound_ids: [i32; 3] = [
-            if is_metro { 0x9d } else { 0x9e },
-            if is_metro { 0x123 } else { 0xa0 },
+            if ctx.is_metro { 0x9d } else { 0x9e },
+            if ctx.is_metro { 0x123 } else { 0xa0 },
             0xa1,
         ];
 
         {
-            let rt = self
-                .loader
-                .as_mut()
-                .ok_or("C_railway: no loaded mission actors")?
-                .content
-                .actors
-                .world
-                .railway_mut(actor)
-                .map_err(|error| format!("C_railway::GameInit railway_mut: {error:?}"))?
-                .runtime_mut()
-                .ok_or("C_railway::GameInit: missing runtime")?;
-            rt.metro = is_metro;
+            let rt = self.railway_runtime_mut(ctx.actor)?;
+            rt.metro = ctx.is_metro;
             rt.node_dir = [0.0; 3];
-            rt.wagon_angles = wagon_angles;
-            rt.pos_deltas = vec![[0.0; 3]; num_wagons + 1];
-            rt.dir_deltas = vec![[0.0; 3]; num_wagons + 1];
-            rt.wagon_frames = wagon_frames.clone();
-            rt.wagon_pos = wagon_pos;
-            rt.wagon_dirs = wagon_dirs;
+            rt.wagon_angles = wagons.wagon_angles;
+            rt.pos_deltas = vec![[0.0; 3]; ctx.num_wagons + 1];
+            rt.dir_deltas = vec![[0.0; 3]; ctx.num_wagons + 1];
+            rt.wagon_frames = wagons.wagon_frames;
+            rt.wagon_pos = wagons.wagon_pos;
+            rt.wagon_dirs = wagons.wagon_dirs;
             rt.drive_speed = 0.0;
             rt.safe_speed = rt.max_speed;
             rt.state_time = 10_000;
-            rt.back_dist = (num_wagons + 1) as f32 * rt.wagon_length + 30.0;
-            rt.dir = norm_dir;
-            rt.front_pos = vec_add(actor_pos, vec_scale(norm_dir, rt.vehicle_length * 0.5));
-            rt.back_pos = vec_sub(actor_pos, vec_scale(norm_dir, rt.vehicle_length * 0.5));
+            rt.back_dist = (ctx.num_wagons + 1) as f32 * rt.wagon_length + 30.0;
+            rt.dir = ctx.norm_dir;
+            rt.front_pos = vec_add(ctx.actor_pos, vec_scale(ctx.norm_dir, rt.vehicle_length * 0.5));
+            rt.back_pos = vec_sub(ctx.actor_pos, vec_scale(ctx.norm_dir, rt.vehicle_length * 0.5));
             rt.back_nodes.clear();
             rt.forward_nodes.clear();
             rt.sound_ids = sound_ids;
@@ -1039,11 +1109,11 @@ impl MissionLoadSession {
 
         if self.arena.host_sound_backend().is_ok() {
             for (slot, &sid) in sound_ids.iter().enumerate() {
-                let mut snd = self.railway_pop_buffered_sound(actor, slot as i32);
+                let mut snd = self.railway_pop_buffered_sound(ctx.actor, slot as i32);
                 if snd.is_none() {
                     let created = self
                         .driver
-                        .create_sound_frame(&mut self.arena, &self.resources, scene)
+                        .create_sound_frame(&mut self.arena, &self.resources, ctx.scene)
                         .map_err(|failure| {
                             let mut detail = format!(
                                 "C_railway::GameInit CreateFrame(FRAME_SOUND[{slot}]): {:?}",
@@ -1068,22 +1138,10 @@ impl MissionLoadSession {
                     }
                 }
                 if let Some(sound) = snd {
-                    if let Some(rt) = self
-                        .loader
-                        .as_mut()
-                        .ok_or("C_railway: no loaded mission actors")?
-                        .content
-                        .actors
-                        .world
-                        .railway_mut(actor)
-                        .map_err(|error| format!("C_railway::GameInit railway_mut: {error:?}"))?
-                        .runtime_mut()
-                    {
-                        rt.sounds[slot] = Some(sound);
-                    }
+                    self.railway_runtime_mut(ctx.actor)?.sounds[slot] = Some(sound);
                     self.railway_set_sound_loop(sound, false)?;
                     self.arena
-                        .link_frame(sound.frame(), Some(actor_frame), 0)
+                        .link_frame(sound.frame(), Some(ctx.actor_frame), 0)
                         .map_err(|error| {
                             format!("C_railway::GameInit sound[{slot}] LinkTo: {error:?}")
                         })?;
@@ -1094,7 +1152,7 @@ impl MissionLoadSession {
             let engine = self
                 .loader
                 .as_ref()
-                .and_then(|l| l.content.actors.world.railway(actor).ok())
+                .and_then(|l| l.content.actors.world.railway(ctx.actor).ok())
                 .and_then(|r| r.runtime())
                 .and_then(|rt| rt.sounds[RAILSND_ENGINE]);
             if let Some(engine) = engine {
@@ -1104,33 +1162,34 @@ impl MissionLoadSession {
         }
 
         let mut engine_to_turn_on: Option<SoundKey> = None;
-        {
-            let rt = self
-                .loader
-                .as_mut()
-                .ok_or("C_railway: no loaded mission actors")?
-                .content
-                .actors
-                .world
-                .railway_mut(actor)
-                .map_err(|error| format!("C_railway::GameInit railway_mut: {error:?}"))?
-                .runtime_mut()
-                .ok_or("C_railway::GameInit: missing runtime")?;
-            rt.set_rlw_state(RLW_DRIVE, |sound| {
+        self.railway_runtime_mut(ctx.actor)?
+            .set_rlw_state(RLW_DRIVE, |sound| {
                 engine_to_turn_on = Some(sound);
             });
-        }
         if let Some(engine) = engine_to_turn_on {
             self.railway_set_sound_on(engine, true)?;
         }
+        Ok(())
+    }
 
-        // 5. Dynamic collisions (main car + wagons) & HUD radar (`C_railway.cpp:2141-2211`).
-        let mut inv_matrices: Vec<SMatrix> = vec![SMatrix::identity(); num_wagons + 1];
-        let mut dyn_colls_inserted = 0usize;
+    fn railway_init_dynamic_collisions(
+        &mut self,
+        ctx: &mut RailwayInitContext,
+    ) -> Result<usize, String> {
+        let mut dyn_colls_inserted = self.railway_init_main_collision(ctx)?;
+        dyn_colls_inserted += self.railway_init_wagon_collisions(ctx)?;
+        Ok(dyn_colls_inserted)
+    }
+
+    fn railway_init_main_collision(
+        &mut self,
+        ctx: &mut RailwayInitContext,
+    ) -> Result<usize, String> {
+        let mut inv_matrices: Vec<SMatrix> = vec![SMatrix::identity(); ctx.num_wagons + 1];
 
         let coll_frame = find_child_frame(
             &self.arena,
-            actor_frame,
+            ctx.actor_frame,
             Some(b"DUMMY_COL"),
             ENUMF_DUMMY,
             MAX_LOOKUP_VISITS,
@@ -1140,19 +1199,22 @@ impl MissionLoadSession {
         let main_wm = {
             let wm = self
                 .arena
-                .world_matrix(actor_frame)
+                .world_matrix(ctx.actor_frame)
                 .map_err(|error| format!("C_railway::GameInit main GetMatrix: {error:?}"))?;
             SMatrix {
                 elements: wm.elements,
             }
         };
+        ctx.main_wm = main_wm;
 
         let mut coll_matrix = SMatrix::identity();
-        let mut coll0 =
-            DynamicCollisionObject::zeroed(DynamicCollisionKey::Actor { actor, slot: 0 });
+        let mut coll0 = DynamicCollisionObject::zeroed(DynamicCollisionKey::Actor {
+            actor: ctx.actor,
+            slot: 0,
+        });
         coll0.kind = DYNCOLL_OBB;
-        coll0.frame = Some(actor_frame_ref);
-        coll0.owner = Some(actor);
+        coll0.frame = Some(ctx.actor_frame_ref);
+        coll0.owner = Some(ctx.actor);
         coll0.flags = DYNCOLLF_RAIL;
         if let Some(cf) = coll_frame {
             let cf_wm = self
@@ -1202,22 +1264,25 @@ impl MissionLoadSession {
                 .arena
                 .frame_world_position(cf)
                 .map_err(|error| format!("C_railway::GameInit DUMMY_COL GetWorldPos: {error:?}"))?;
-            coll0.matrix = Some(DynamicCollisionMatrix::RailwayCollMatrix { actor, index: 0 });
+            coll0.matrix = Some(DynamicCollisionMatrix::RailwayCollMatrix {
+                actor: ctx.actor,
+                index: 0,
+            });
         } else {
             let bvol = self
                 .arena
-                .hr_bound_volume(actor_frame)
+                .hr_bound_volume(ctx.actor_frame)
                 .unwrap_or(MeshBoundVolume::CONSTRUCTOR);
             let ext = self
                 .arena
                 .graph
-                .frame_world_scale(actor_frame)
+                .frame_world_scale(ctx.actor_frame)
                 .map_err(|error| format!("C_railway::GameInit main GetWorldScale: {error:?}"))?;
             let mx = ext[0].max(ext[1].max(ext[2]));
             coll0.bbox = bvol.bbox;
             coll0.sphere_radius = mx * bvol.radius;
             coll0.sphere_pos = vec_mul_matrix(bvol.center, &main_wm);
-            coll0.matrix = Some(DynamicCollisionMatrix::FrameWorld(actor_frame_ref));
+            coll0.matrix = Some(DynamicCollisionMatrix::FrameWorld(ctx.actor_frame_ref));
             inv_matrices[0] = main_wm
                 .inverse()
                 .map(|(inv, _)| inv)
@@ -1226,59 +1291,45 @@ impl MissionLoadSession {
         // Track each collision object and inverse matrix on `rt` immediately as it is
         // inserted so a later wagon failure leaves earlier collisions/radar blips tracked.
         {
-            let rt = self
-                .loader
-                .as_mut()
-                .ok_or("C_railway: no loaded mission actors")?
-                .content
-                .actors
-                .world
-                .railway_mut(actor)
-                .map_err(|error| format!("C_railway::GameInit railway_mut: {error:?}"))?
-                .runtime_mut()
-                .ok_or("C_railway::GameInit: missing runtime")?;
+            let rt = self.railway_runtime_mut(ctx.actor)?;
             rt.coll_frame = coll_frame;
             rt.coll_matrix = coll_matrix;
             rt.colls.clear();
             rt.inv_matrices = inv_matrices;
-            rt.dyn_colls = vec![Vec::new(); num_wagons + 1];
+            rt.dyn_colls = vec![Vec::new(); ctx.num_wagons + 1];
         }
 
-        coll0.inv_matrix = Some(DynamicCollisionMatrix::RailwayInvMatrix { actor, index: 0 });
+        coll0.inv_matrix = Some(DynamicCollisionMatrix::RailwayInvMatrix {
+            actor: ctx.actor,
+            index: 0,
+        });
         self.collision
             .dyn_insert(&mut coll0)
             .map_err(|error| format!("C_railway::GameInit DynInsert(colls[0]): {error:?}"))?;
-        if !is_metro {
+        if !ctx.is_metro {
             if let Some(indicators) = self.indicators.as_mut() {
                 indicators.radar_add_object(Some(coll0.key()), RAILWAY_RADAR_COLOR);
             }
         }
-        if coll0.in_cell() {
-            dyn_colls_inserted += 1;
-        }
-        if let Some(rt) = self
-            .loader
-            .as_mut()
-            .ok_or("C_railway: no loaded mission actors")?
-            .content
-            .actors
-            .world
-            .railway_mut(actor)
-            .map_err(|error| format!("C_railway::GameInit railway_mut: {error:?}"))?
-            .runtime_mut()
-        {
-            rt.colls.push(coll0);
-        }
+        let inserted = usize::from(coll0.in_cell());
+        self.railway_runtime_mut(ctx.actor)?.colls.push(coll0);
+        Ok(inserted)
+    }
 
-        for i in 1..=num_wagons {
+    fn railway_init_wagon_collisions(
+        &mut self,
+        ctx: &RailwayInitContext,
+    ) -> Result<usize, String> {
+        let mut dyn_colls_inserted = 0usize;
+        for i in 1..=ctx.num_wagons {
             let mut coll = DynamicCollisionObject::zeroed(DynamicCollisionKey::Actor {
-                actor,
+                actor: ctx.actor,
                 slot: i as u32,
             });
             coll.kind = DYNCOLL_OBB;
-            coll.owner = Some(actor);
+            coll.owner = Some(ctx.actor);
             coll.flags = DYNCOLLF_RAIL;
-            if let Some(wf) = wagon_frames[i - 1] {
+            if let Some(wf) = ctx.wagon_frames[i - 1] {
                 let wref = self.arena.lookup_reference(wf);
                 coll.frame = Some(wref);
                 let bvol = self
@@ -1292,7 +1343,7 @@ impl MissionLoadSession {
                 coll.bbox = bvol.bbox;
                 coll.sphere_radius = mx * bvol.radius;
                 // Preserves exact native `bvol.bsphere.pos * frame->GetMatrix()` (`C_railway.cpp:2201`).
-                coll.sphere_pos = vec_mul_matrix(bvol.center, &main_wm);
+                coll.sphere_pos = vec_mul_matrix(bvol.center, &ctx.main_wm);
                 coll.matrix = Some(DynamicCollisionMatrix::FrameWorld(wref));
                 let w_wm = self.arena.world_matrix(wf).map_err(|error| {
                     format!("C_railway::GameInit wagon[{i}] GetMatrix: {error:?}")
@@ -1304,25 +1355,15 @@ impl MissionLoadSession {
                     .inverse()
                     .map(|(inv, _)| inv)
                     .unwrap_or_else(|_| SMatrix::identity());
-                if let Some(rt) = self
-                    .loader
-                    .as_mut()
-                    .ok_or("C_railway: no loaded mission actors")?
-                    .content
-                    .actors
-                    .world
-                    .railway_mut(actor)
-                    .map_err(|error| format!("C_railway::GameInit railway_mut: {error:?}"))?
-                    .runtime_mut()
-                {
-                    rt.inv_matrices[i] = w_inv;
-                }
-                coll.inv_matrix =
-                    Some(DynamicCollisionMatrix::RailwayInvMatrix { actor, index: i });
+                self.railway_runtime_mut(ctx.actor)?.inv_matrices[i] = w_inv;
+                coll.inv_matrix = Some(DynamicCollisionMatrix::RailwayInvMatrix {
+                    actor: ctx.actor,
+                    index: i,
+                });
                 self.collision.dyn_insert(&mut coll).map_err(|error| {
                     format!("C_railway::GameInit DynInsert(colls[{i}]): {error:?}")
                 })?;
-                if !is_metro {
+                if !ctx.is_metro {
                     if let Some(indicators) = self.indicators.as_mut() {
                         indicators.radar_add_object(Some(coll.key()), RAILWAY_RADAR_COLOR);
                     }
@@ -1331,27 +1372,17 @@ impl MissionLoadSession {
                     dyn_colls_inserted += 1;
                 }
             }
-            if let Some(rt) = self
-                .loader
-                .as_mut()
-                .ok_or("C_railway: no loaded mission actors")?
-                .content
-                .actors
-                .world
-                .railway_mut(actor)
-                .map_err(|error| format!("C_railway::GameInit railway_mut: {error:?}"))?
-                .runtime_mut()
-            {
-                rt.colls.push(coll);
-            }
+            self.railway_runtime_mut(ctx.actor)?.colls.push(coll);
         }
+        Ok(dyn_colls_inserted)
+    }
 
-        // 6. Place on rail navigation web (`C_railway.cpp:2212-2221`).
+    fn railway_init_place_on_web(&mut self, ctx: &RailwayInitContext) -> Result<bool, String> {
         let mut placed_on_web = false;
         let car_matrices: Vec<SMatrix> = {
-            let mut mats = Vec::with_capacity(num_wagons + 1);
-            mats.push(main_wm);
-            for wf in &wagon_frames {
+            let mut mats = Vec::with_capacity(ctx.num_wagons + 1);
+            mats.push(ctx.main_wm);
+            for wf in &ctx.wagon_frames {
                 let m = match wf {
                     Some(f) => self
                         .arena
@@ -1368,13 +1399,13 @@ impl MissionLoadSession {
         };
         let frame_dir = self
             .arena
-            .frame_local_direction(actor_frame)
-            .unwrap_or(norm_dir);
+            .frame_local_direction(ctx.actor_frame)
+            .unwrap_or(ctx.norm_dir);
         let phase_x = self.game_inline.semaphore_phase_x().max(0) as usize;
         let phase_z = self.game_inline.semaphore_phase_z().max(0) as usize;
 
         if let Some(web) = self.navigation.web_path() {
-            let near = web.get_near_node(actor_pos, -1.0, WEBF_RAIL | WEBF_STOP)?;
+            let near = web.get_near_node(ctx.actor_pos, -1.0, WEBF_RAIL | WEBF_STOP)?;
             if near >= 0 {
                 let rt = self
                     .loader
@@ -1383,7 +1414,7 @@ impl MissionLoadSession {
                     .content
                     .actors
                     .world
-                    .railway_mut(actor)
+                    .railway_mut(ctx.actor)
                     .map_err(|error| format!("C_railway::GameInit railway_mut: {error:?}"))?
                     .runtime_mut()
                     .ok_or("C_railway::GameInit: missing runtime")?;
@@ -1413,29 +1444,35 @@ impl MissionLoadSession {
                     .content
                     .actors
                     .world
-                    .state_mut_inner(actor)
+                    .state_mut_inner(ctx.actor)
                     .map_err(|error| format!("C_railway::GameInit state_mut: {error:?}"))?;
                 world_state.set_pos(new_pos);
                 world_state.set_dir(new_dir);
                 placed_on_web = true;
             }
         }
+        Ok(placed_on_web)
+    }
 
-        // 7. Bound volume, center_z, inv_inertia, Enumerate, seats, entries, glass (`C_railway.cpp:2222-2237`).
+    fn railway_init_geometry_and_glass(
+        &mut self,
+        ctx: &RailwayInitContext,
+    ) -> Result<RailwayGeometryInitResult, String> {
         let main_bvol = self
             .arena
-            .hr_bound_volume(actor_frame)
+            .hr_bound_volume(ctx.actor_frame)
             .unwrap_or(MeshBoundVolume::CONSTRUCTOR);
         let center_z = (main_bvol.bbox[1][2] - main_bvol.bbox[0][2]) * 0.5 + main_bvol.bbox[0][2];
         let mean_extent = ((main_bvol.bbox[1][0] - main_bvol.bbox[0][0])
             + (main_bvol.bbox[1][1] - main_bvol.bbox[0][1])
             + (main_bvol.bbox[1][2] - main_bvol.bbox[0][2]))
             / 3.0;
-        let wagon_frame_refs: Vec<FrameReferenceId> = wagon_frames
+        let wagon_frame_refs: Vec<FrameReferenceId> = ctx
+            .wagon_frames
             .iter()
             .map(|wf| match wf {
                 Some(f) => self.arena.lookup_reference(*f),
-                None => actor_frame_ref,
+                None => ctx.actor_frame_ref,
             })
             .collect();
 
@@ -1447,7 +1484,7 @@ impl MissionLoadSession {
                 .content
                 .actors
                 .world
-                .railway_mut(actor)
+                .railway_mut(ctx.actor)
                 .map_err(|error| format!("C_railway::GameInit railway_mut: {error:?}"))?
                 .runtime_mut()
                 .ok_or("C_railway::GameInit: missing runtime")?;
@@ -1458,9 +1495,9 @@ impl MissionLoadSession {
             } else {
                 0.0
             };
-            rt.enumerate(actor, actor_frame, &mut self.arena, &mut self.collision)?;
-            rt.seats.init(num_wagons as u32);
-            rt.gen_entries(actor, actor_frame_ref, &wagon_frame_refs);
+            rt.enumerate(ctx.actor, ctx.actor_frame, &mut self.arena, &mut self.collision)?;
+            rt.seats.init(ctx.num_wagons as u32);
+            rt.gen_entries(ctx.actor, ctx.actor_frame_ref, &wagon_frame_refs);
             let mut glass_backend = SessionRailGlassBackend {
                 arena: &mut self.arena,
                 installation: &self.installation,
@@ -1476,437 +1513,283 @@ impl MissionLoadSession {
             )
         };
 
-        // Native C_railway::GameInit generates inner/outer using-object records
-        // via GenEntries(); AddOuterEntries/AddInnerEntries run later when the
-        // train stops at a station.
-        let using_objects_added = 0usize;
-
-        debustize_frame(&mut self.arena, Some(actor_frame))?;
-        for wf in wagon_frames.iter().flatten() {
+        debustize_frame(&mut self.arena, Some(ctx.actor_frame))?;
+        for wf in ctx.wagon_frames.iter().flatten() {
             debustize_frame(&mut self.arena, Some(*wf))?;
         }
 
-        // 8. Night-mission interior point lights (`C_railway.cpp:2238-2288`).
-        if self.game_inline.night_mission() {
-            if let Ok(primary_sector) = self.arena.scene_primary_sector(scene) {
-                let mut lp = [
-                    (main_bvol.bbox[0][0] + main_bvol.bbox[1][0]) * 0.5,
-                    (main_bvol.bbox[0][1] + main_bvol.bbox[1][1]) * 0.5,
-                    (main_bvol.bbox[0][2] + main_bvol.bbox[1][2]) * 0.5,
-                ];
-                if !is_metro {
-                    lp[1] -= 0.5;
-                }
-                let mut light_parents = Vec::with_capacity(num_wagons + 1);
-                light_parents.push(actor_frame);
-                for wf in wagon_frames.iter().flatten() {
-                    light_parents.push(*wf);
-                }
-                for parent in light_parents {
-                    let light = self
-                        .driver
-                        .create_light_frame(&mut self.arena, &self.resources, scene)
-                        .map_err(|error| {
-                            format!("C_railway::GameInit CreateFrame(FRAME_LIGHT): {error:?}")
-                        })?;
-                    let setup = (|| -> Result<(), String> {
-                        self.arena
-                            .set_frame_position(light, lp)
-                            .map_err(|error| format!("C_railway light SetPos: {error:?}"))?;
-                        self.arena
-                            .graph
-                            .set_light_type(light, I3DLIGHT_POINT)
-                            .map_err(|error| format!("C_railway light SetLightType: {error:?}"))?;
-                        self.arena
-                            .graph
-                            .set_light_diffuse(light, [0.839, 0.757, 0.588])
-                            .map_err(|error| format!("C_railway light SetDiffuse: {error:?}"))?;
-                        self.arena
-                            .graph
-                            .set_light_diffuse_power(light, 3.0)
-                            .map_err(|error| {
-                                format!("C_railway light SetDiffusePower: {error:?}")
-                            })?;
-                        self.arena
-                            .graph
-                            .set_light_range(light, 1.0, 10.0)
-                            .map_err(|error| format!("C_railway light SetRange: {error:?}"))?;
-                        self.arena
-                            .graph
-                            .set_light_mode(light, LIGHTMODE_VERTEX)
-                            .map_err(|error| format!("C_railway light SetMode: {error:?}"))?;
-                        self.arena
-                            .set_frame_on(light, 1)
-                            .map_err(|error| format!("C_railway light SetOn: {error:?}"))?;
-                        self.arena
-                            .link_frame(light, Some(parent), 0)
-                            .map_err(|error| format!("C_railway light LinkTo: {error:?}"))?;
-                        self.arena
-                            .update_frame(light)
-                            .map_err(|error| format!("C_railway light Update: {error:?}"))?;
-                        self.arena
-                            .sector_add_light(primary_sector, light)
-                            .map_err(|error| format!("C_railway light AddLight: {error:?}"))?;
-                        Ok(())
-                    })();
-                    if let Err(error) = setup {
-                        let _ = self.arena.link_frame(light, None, 0);
-                        let _ = self.arena.release(light);
-                        return Err(error);
-                    }
-                    if let Some(rt) = self
-                        .loader
-                        .as_mut()
-                        .ok_or("C_railway: no loaded mission actors")?
-                        .content
-                        .actors
-                        .world
-                        .railway_mut(actor)
-                        .map_err(|error| format!("C_railway::GameInit railway_mut: {error:?}"))?
-                        .runtime_mut()
-                    {
-                        rt.lights.push(RailLight {
-                            pos: lp,
-                            rot: SQuat {
-                                wxyz: [1.0, 0.0, 0.0, 0.0],
-                            },
-                            frame: light,
-                            parent,
-                        });
-                    }
-                }
-            }
-        }
+        Ok(RailwayGeometryInitResult {
+            main_bvol,
+            seat_rows,
+            door_frames,
+            window_frames,
+        })
+    }
 
-        // 9. Driver at `"ridic"` dummy (`C_railway.cpp:2289-2327`).
+    fn railway_init_night_lights(
+        &mut self,
+        ctx: &RailwayInitContext,
+        main_bvol: &MeshBoundVolume,
+    ) -> Result<(), String> {
+        if !self.game_inline.night_mission() {
+            return Ok(());
+        }
+        let Ok(primary_sector) = self.arena.scene_primary_sector(ctx.scene) else {
+            return Ok(());
+        };
+        let mut lp = [
+            (main_bvol.bbox[0][0] + main_bvol.bbox[1][0]) * 0.5,
+            (main_bvol.bbox[0][1] + main_bvol.bbox[1][1]) * 0.5,
+            (main_bvol.bbox[0][2] + main_bvol.bbox[1][2]) * 0.5,
+        ];
+        if !ctx.is_metro {
+            lp[1] -= 0.5;
+        }
+        let mut light_parents = Vec::with_capacity(ctx.num_wagons + 1);
+        light_parents.push(ctx.actor_frame);
+        for wf in ctx.wagon_frames.iter().flatten() {
+            light_parents.push(*wf);
+        }
+        for parent in light_parents {
+            let light = self
+                .driver
+                .create_light_frame(&mut self.arena, &self.resources, ctx.scene)
+                .map_err(|error| {
+                    format!("C_railway::GameInit CreateFrame(FRAME_LIGHT): {error:?}")
+                })?;
+            let setup = (|| -> Result<(), String> {
+                self.arena
+                    .set_frame_position(light, lp)
+                    .map_err(|error| format!("C_railway light SetPos: {error:?}"))?;
+                self.arena
+                    .graph
+                    .set_light_type(light, I3DLIGHT_POINT)
+                    .map_err(|error| format!("C_railway light SetLightType: {error:?}"))?;
+                self.arena
+                    .graph
+                    .set_light_diffuse(light, [0.839, 0.757, 0.588])
+                    .map_err(|error| format!("C_railway light SetDiffuse: {error:?}"))?;
+                self.arena
+                    .graph
+                    .set_light_diffuse_power(light, 3.0)
+                    .map_err(|error| format!("C_railway light SetDiffusePower: {error:?}"))?;
+                self.arena
+                    .graph
+                    .set_light_range(light, 1.0, 10.0)
+                    .map_err(|error| format!("C_railway light SetRange: {error:?}"))?;
+                self.arena
+                    .graph
+                    .set_light_mode(light, LIGHTMODE_VERTEX)
+                    .map_err(|error| format!("C_railway light SetMode: {error:?}"))?;
+                self.arena
+                    .set_frame_on(light, 1)
+                    .map_err(|error| format!("C_railway light SetOn: {error:?}"))?;
+                self.arena
+                    .link_frame(light, Some(parent), 0)
+                    .map_err(|error| format!("C_railway light LinkTo: {error:?}"))?;
+                self.arena
+                    .update_frame(light)
+                    .map_err(|error| format!("C_railway light Update: {error:?}"))?;
+                self.arena
+                    .sector_add_light(primary_sector, light)
+                    .map_err(|error| format!("C_railway light AddLight: {error:?}"))?;
+                Ok(())
+            })();
+            if let Err(error) = setup {
+                let _ = self.arena.link_frame(light, None, 0);
+                let _ = self.arena.release(light);
+                return Err(error);
+            }
+            self.railway_runtime_mut(ctx.actor)?.lights.push(RailLight {
+                pos: lp,
+                rot: SQuat {
+                    wxyz: [1.0, 0.0, 0.0, 0.0],
+                },
+                frame: light,
+                parent,
+            });
+        }
+        Ok(())
+    }
+
+    fn railway_init_driver(&mut self, ctx: &RailwayInitContext) -> Result<(), String> {
         let driver_seat = find_child_frame(
             &self.arena,
-            actor_frame,
+            ctx.actor_frame,
             Some(b"ridic"),
             ENUMF_DUMMY,
             MAX_LOOKUP_VISITS,
         )
         .map_err(|error| format!("C_railway::GameInit FindChildFrame(ridic): {error:?}"))?;
-        if let Some(seat) = driver_seat {
-            let mut driver_model =
-                frm_act_buff_get_model(&mut self.frame_actor_buffer, b"pumpar01.I3D");
-            if driver_model.is_none() {
-                let created = self
-                    .driver
-                    .create_model_frame(&mut self.arena, &self.resources, scene)
-                    .map_err(|error| {
-                        format!("C_railway::GameInit CreateFrame(driver): {error:?}")
-                    })?;
-                match self.caches.open_static_model(
-                    &mut self.arena,
-                    &self.installation,
-                    created,
-                    b"pumpar01.I3D",
-                    &mut self.cache_memory,
-                ) {
-                    Ok(0) => driver_model = Some(created.root()),
-                    Ok(_) | Err(_) => {
-                        self.arena.release(created.root()).map_err(|error| {
-                            format!("C_railway::GameInit release failed driver: {error:?}")
-                        })?;
-                    }
-                }
-            }
-            if let Some(model) = driver_model {
-                let setup_driver = (|| -> Result<(), String> {
-                    let seat_pos = self
-                        .arena
-                        .frame_local_position(seat)
-                        .map_err(|error| format!("C_railway driver seat GetPos: {error:?}"))?;
-                    let seat_rot = self
-                        .arena
-                        .graph
-                        .frame_rotation(seat)
-                        .map_err(|error| format!("C_railway driver seat GetRot: {error:?}"))?;
-                    self.arena
-                        .link_frame(model, Some(actor_frame), 0)
-                        .map_err(|error| format!("C_railway driver LinkTo: {error:?}"))?;
-                    self.arena
-                        .set_frame_position(model, seat_pos)
-                        .map_err(|error| format!("C_railway driver SetPos: {error:?}"))?;
-                    self.arena
-                        .graph
-                        .assign_rotation(model, seat_rot)
-                        .map_err(|error| format!("C_railway driver SetRot: {error:?}"))?;
-                    self.arena
-                        .update_frame(model)
-                        .map_err(|error| format!("C_railway driver Update: {error:?}"))?;
-                    self.railway_hide_target_children(model)?;
-                    Ok(())
-                })();
-                if let Err(error) = setup_driver {
-                    let _ = self.arena.link_frame(model, None, 0);
-                    let _ = self.arena.release(model);
-                    return Err(error);
-                }
-
-                let mut driver = RailHuman::new();
-                driver.frame_model = Some(model);
-                driver.should_keep_sitting = -1;
-                driver.wagon_index = 0;
-                driver.state = RH_DRIVER;
-                driver.anim_container = Some(init_model_machine(Some(model.0)));
-                driver.animation_number = -1;
-                driver.new_animation_number = RANIM_SALINDRIVER;
-                let mut anim_backend = SessionRailHumanAnimBackend {
-                    model: ModelKey(model),
-                    arena: &mut self.arena,
-                    caches: &mut self.caches,
-                    cache_memory: &mut self.cache_memory,
-                    installation: &self.installation,
-                    ls3df_loading_anim: &mut self.ls3df_loading_anim,
-                    host_message_pump: &mut self.host_message_pump,
-                    animation_tracks: &mut self.animation_tracks,
-                };
-                let _ = driver.set_anim(1, &mut anim_backend);
-                if let Some(rt) = self
-                    .loader
-                    .as_mut()
-                    .ok_or("C_railway: no loaded mission actors")?
-                    .content
-                    .actors
-                    .world
-                    .railway_mut(actor)
-                    .map_err(|error| format!("C_railway::GameInit railway_mut: {error:?}"))?
-                    .runtime_mut()
-                {
-                    rt.driver = driver;
-                    rt.driver_in_persons = true;
-                }
-            }
+        let Some(seat) = driver_seat else {
+            return Ok(());
+        };
+        let Some(model) = self.railway_acquire_model(ctx.scene, b"pumpar01.I3D", "driver")? else {
+            return Ok(());
+        };
+        let setup_driver = (|| -> Result<(), String> {
+            let seat_pos = self
+                .arena
+                .frame_local_position(seat)
+                .map_err(|error| format!("C_railway driver seat GetPos: {error:?}"))?;
+            let seat_rot = self
+                .arena
+                .graph
+                .frame_rotation(seat)
+                .map_err(|error| format!("C_railway driver seat GetRot: {error:?}"))?;
+            self.arena
+                .link_frame(model, Some(ctx.actor_frame), 0)
+                .map_err(|error| format!("C_railway driver LinkTo: {error:?}"))?;
+            self.arena
+                .set_frame_position(model, seat_pos)
+                .map_err(|error| format!("C_railway driver SetPos: {error:?}"))?;
+            self.arena
+                .graph
+                .assign_rotation(model, seat_rot)
+                .map_err(|error| format!("C_railway driver SetRot: {error:?}"))?;
+            self.arena
+                .update_frame(model)
+                .map_err(|error| format!("C_railway driver Update: {error:?}"))?;
+            self.railway_hide_target_children(model)?;
+            Ok(())
+        })();
+        if let Err(error) = setup_driver {
+            let _ = self.arena.link_frame(model, None, 0);
+            let _ = self.arena.release(model);
+            return Err(error);
         }
 
-        // 10. Seated passengers from nearby `C_traffic_generator` (`C_railway.cpp:2328-2420`).
-        let generator_models = self.railway_collect_nearby_generator_models(actor_pos);
-        if !generator_models.is_empty() {
-            let hit_y = {
-                let world = &self
-                    .loader
-                    .as_ref()
-                    .ok_or("C_railway: no loaded mission actors")?
-                    .content
-                    .actors
-                    .world;
-                let rt = world
-                    .railway(actor)
-                    .map_err(|error| format!("C_railway::GameInit railway: {error:?}"))?
-                    .runtime()
-                    .ok_or("C_railway::GameInit: missing runtime")?;
-                if let Some(car0_colls) = rt.dyn_colls.first() {
-                    let mut resolver = RailwayFloorResolver { actor, rt };
-                    self.collision
-                        .test_line_in_vehicle(
-                            car0_colls,
-                            [0.0, 0.8, 0.0],
-                            [0.0, -1.6, 0.0],
-                            DYNCOLLF_UPPER,
-                            &mut resolver,
-                        )
-                        .ok()
-                        .flatten()
-                        .map_or(0.0, |hit| hit.pos[1])
-                } else {
-                    0.0
-                }
+        let mut driver = RailHuman::new();
+        driver.frame_model = Some(model);
+        driver.should_keep_sitting = -1;
+        driver.wagon_index = 0;
+        driver.state = RH_DRIVER;
+        driver.anim_container = Some(init_model_machine(Some(model.0)));
+        driver.animation_number = -1;
+        driver.new_animation_number = RANIM_SALINDRIVER;
+        let mut anim_backend = SessionRailHumanAnimBackend {
+            model: ModelKey(model),
+            arena: &mut self.arena,
+            caches: &mut self.caches,
+            cache_memory: &mut self.cache_memory,
+            installation: &self.installation,
+            ls3df_loading_anim: &mut self.ls3df_loading_anim,
+            host_message_pump: &mut self.host_message_pump,
+            animation_tracks: &mut self.animation_tracks,
+        };
+        let _ = driver.set_anim(1, &mut anim_backend);
+        let rt = self.railway_runtime_mut(ctx.actor)?;
+        rt.driver = driver;
+        rt.driver_in_persons = true;
+        Ok(())
+    }
+
+    fn railway_init_passengers(&mut self, ctx: &RailwayInitContext) -> Result<(), String> {
+        let generator_models = self.railway_collect_nearby_generator_models(ctx.actor_pos);
+        if generator_models.is_empty() {
+            return Ok(());
+        }
+
+        let hit_y = {
+            let world = &self
+                .loader
+                .as_ref()
+                .ok_or("C_railway: no loaded mission actors")?
+                .content
+                .actors
+                .world;
+            let rt = world
+                .railway(ctx.actor)
+                .map_err(|error| format!("C_railway::GameInit railway: {error:?}"))?
+                .runtime()
+                .ok_or("C_railway::GameInit: missing runtime")?;
+            if let Some(car0_colls) = rt.dyn_colls.first() {
+                let mut resolver = RailwayFloorResolver {
+                    actor: ctx.actor,
+                    rt,
+                };
+                self.collision
+                    .test_line_in_vehicle(
+                        car0_colls,
+                        [0.0, 0.8, 0.0],
+                        [0.0, -1.6, 0.0],
+                        DYNCOLLF_UPPER,
+                        &mut resolver,
+                    )
+                    .ok()
+                    .flatten()
+                    .map_or(0.0, |hit| hit.pos[1])
+            } else {
+                0.0
+            }
+        };
+
+        let r1 = self.railway_rnd_raw()?;
+        let r2 = self.railway_rnd_raw()?;
+        let count = (rnd_mod(r1, ctx.num_wagons as i32) + 1) * rnd_mod(r2, 5) + 3;
+        let num_models = generator_models.len() as i32;
+
+        for _ in 0..count.max(0) {
+            let r_mdl = self.railway_rnd_raw()?;
+            let model_idx = rnd_mod(r_mdl, num_models) as usize;
+            let model_name = &generator_models[model_idx];
+
+            let Some(mdl) = self.railway_acquire_model(ctx.scene, model_name, "passenger")? else {
+                continue;
             };
 
-            let r1 = self.railway_rnd_raw()?;
-            let r2 = self.railway_rnd_raw()?;
-            let count = (rnd_mod(r1, num_wagons as i32) + 1) * rnd_mod(r2, 5) + 3;
-            let num_models = generator_models.len() as i32;
-
-            for _ in 0..count.max(0) {
-                let r_mdl = self.railway_rnd_raw()?;
-                let model_idx = rnd_mod(r_mdl, num_models) as usize;
-                let model_name = &generator_models[model_idx];
-
-                let mut mdl = frm_act_buff_get_model(&mut self.frame_actor_buffer, model_name);
-                if mdl.is_none() {
-                    let created = self
-                        .driver
-                        .create_model_frame(&mut self.arena, &self.resources, scene)
-                        .map_err(|error| {
-                            format!("C_railway::GameInit CreateFrame(passenger): {error:?}")
-                        })?;
-                    match self.caches.open_static_model(
-                        &mut self.arena,
-                        &self.installation,
-                        created,
-                        model_name,
-                        &mut self.cache_memory,
-                    ) {
-                        Ok(0) => mdl = Some(created.root()),
-                        Ok(_) | Err(_) => {
-                            self.arena.release(created.root()).map_err(|error| {
-                                format!("C_railway::GameInit release failed passenger: {error:?}")
-                            })?;
-                        }
-                    }
+            match self.railway_init_single_passenger(ctx, mdl, hit_y) {
+                Ok(Some(person)) => {
+                    self.railway_runtime_mut(ctx.actor)?.persons.push(person);
                 }
-                let Some(mdl) = mdl else {
-                    continue;
-                };
-
-                let setup_passenger = (|| -> Result<Option<RailHuman>, String> {
-                    // Skip police/gangster/special models via `"back1"` property (`C_railway.cpp:2362-2376`).
-                    if let Some(back) = find_child_frame(
-                        &self.arena,
-                        mdl,
-                        Some(b"back1"),
-                        ENUMF_ALL,
-                        MAX_LOOKUP_VISITS,
-                    )
-                    .map_err(|error| {
-                        format!("C_railway passenger FindChildFrame(back1): {error:?}")
-                    })? {
-                        let prop = self.arena.frame_property_or_empty(back).map_err(|error| {
-                            format!("C_railway passenger GetProperty: {error:?}")
-                        })?;
-                        if should_skip_passenger_model_property(prop) {
-                            return Ok(None);
-                        }
-                    }
-
-                    // Preserve the exact PC CRT RNG stream: native draws `rnd(200) + 5`
-                    // before `FindFreeSeat` (`C_railway.cpp:2379`), then overwrites it
-                    // with `rnd(5) + 3` if seated (`C_railway.cpp:2385`).
-                    let _ = self.railway_rnd_raw()?;
-                    let r_wag = self.railway_rnd_raw()?;
-                    let wagon_index = rnd_mod(r_wag, (num_wagons + 1) as i32) as u32;
-
-                    let seat_alloc = {
-                        let rt = self
-                            .loader
-                            .as_mut()
-                            .ok_or("C_railway: no loaded mission actors")?
-                            .content
-                            .actors
-                            .world
-                            .railway_mut(actor)
-                            .map_err(|error| format!("C_railway::GameInit railway_mut: {error:?}"))?
-                            .runtime_mut()
-                            .ok_or("C_railway::GameInit: missing runtime")?;
-                        let seat = rt.seats.find_free_seat(
-                            &mut self.railway_globals.seat_counter,
-                            wagon_index,
-                            None,
-                            0.0,
-                        );
-                        if seat != RSEAT_NONE {
-                            let person_idx = rt.persons.len();
-                            rt.seats
-                                .reserve_seat(seat, SeatOccupant::Passenger(person_idx));
-                            let sp = rt.seats.get_seat_pos(seat);
-                            let sd = rt.seats.get_seat_dir(seat);
-                            let parent = if wagon_index > 0 {
-                                rt.wagon_frames
-                                    .get((wagon_index - 1) as usize)
-                                    .copied()
-                                    .flatten()
-                                    .unwrap_or(actor_frame)
-                            } else {
-                                actor_frame
-                            };
-                            Some((seat, sp, sd, parent))
-                        } else {
-                            None
-                        }
-                    };
-
-                    let Some((seat, mut sp, sd, parent)) = seat_alloc else {
-                        return Ok(None);
-                    };
-
-                    let mut person = RailHuman::new();
-                    person.frame_model = Some(mdl);
-                    person.wagon_index = wagon_index;
-                    person.seat_index = seat as i32;
-                    let r_sit2 = self.railway_rnd_raw()?;
-                    person.should_keep_sitting = rnd_mod(r_sit2, 5) + 3;
-                    person.state = RH_SITTING;
-
-                    sp[0] = if sp[0] < 0.0 { -0.5 } else { 0.5 };
-                    sp[1] = hit_y;
-                    self.arena
-                        .link_frame(mdl, Some(parent), 0)
-                        .map_err(|error| format!("C_railway passenger LinkTo: {error:?}"))?;
-                    self.arena
-                        .set_frame_position(mdl, sp)
-                        .map_err(|error| format!("C_railway passenger SetPos: {error:?}"))?;
-                    self.arena
-                        .set_frame_direction(mdl, sd, 0.0)
-                        .map_err(|error| format!("C_railway passenger SetDir: {error:?}"))?;
-                    self.arena
-                        .update_frame(mdl)
-                        .map_err(|error| format!("C_railway passenger Update: {error:?}"))?;
-                    self.railway_hide_target_children(mdl)?;
-
-                    person.anim_container = Some(init_model_machine(Some(mdl.0)));
-                    person.animation_number = -1;
-                    if person.is_woman(&self.arena)? {
-                        let r_w = self.railway_rnd_raw()?;
-                        person.new_animation_number = RANIM_ZEN_SALSEZ + rnd_mod(r_w, 2);
-                    } else {
-                        person.new_animation_number = RANIM_SED;
-                    }
-                    let mut anim_backend = SessionRailHumanAnimBackend {
-                        model: ModelKey(mdl),
-                        arena: &mut self.arena,
-                        caches: &mut self.caches,
-                        cache_memory: &mut self.cache_memory,
-                        installation: &self.installation,
-                        ls3df_loading_anim: &mut self.ls3df_loading_anim,
-                        host_message_pump: &mut self.host_message_pump,
-                        animation_tracks: &mut self.animation_tracks,
-                    };
-                    let _ = person.set_anim(500, &mut anim_backend);
-                    Ok(Some(person))
-                })();
-
-                match setup_passenger {
-                    Ok(Some(person)) => {
-                        if let Some(rt) = self
-                            .loader
-                            .as_mut()
-                            .ok_or("C_railway: no loaded mission actors")?
-                            .content
-                            .actors
-                            .world
-                            .railway_mut(actor)
-                            .map_err(|error| format!("C_railway::GameInit railway_mut: {error:?}"))?
-                            .runtime_mut()
-                        {
-                            rt.persons.push(person);
-                        }
-                    }
-                    Ok(None) => {
-                        self.arena.release(mdl).map_err(|error| {
-                            format!("C_railway passenger release skipped/unseated model: {error:?}")
-                        })?;
-                    }
-                    Err(error) => {
-                        let _ = self.arena.link_frame(mdl, None, 0);
-                        let _ = self.arena.release(mdl);
-                        return Err(error);
-                    }
+                Ok(None) => {
+                    self.arena.release(mdl).map_err(|error| {
+                        format!("C_railway passenger release skipped/unseated model: {error:?}")
+                    })?;
+                }
+                Err(error) => {
+                    let _ = self.arena.link_frame(mdl, None, 0);
+                    let _ = self.arena.release(mdl);
+                    return Err(error);
                 }
             }
         }
+        Ok(())
+    }
 
-        // 11. Semaphore discovery along the rail loop (`C_railway.cpp:2421-2500`).
-        self.railway_discover_semaphores(actor)?;
+    fn railway_init_single_passenger(
+        &mut self,
+        ctx: &RailwayInitContext,
+        mdl: FrameKey,
+        hit_y: f32,
+    ) -> Result<Option<RailHuman>, String> {
+        // Skip police/gangster/special models via `"back1"` property (`C_railway.cpp:2362-2376`).
+        if let Some(back) = find_child_frame(
+            &self.arena,
+            mdl,
+            Some(b"back1"),
+            ENUMF_ALL,
+            MAX_LOOKUP_VISITS,
+        )
+        .map_err(|error| format!("C_railway passenger FindChildFrame(back1): {error:?}"))?
+        {
+            let prop = self
+                .arena
+                .frame_property_or_empty(back)
+                .map_err(|error| format!("C_railway passenger GetProperty: {error:?}"))?;
+            if should_skip_passenger_model_property(prop) {
+                return Ok(None);
+            }
+        }
 
-        // 12. Bound volume, global registration, and static rain_dummy (`C_railway.cpp:2501-2504`).
-        let final_bound = self
-            .arena
-            .hr_bound_volume(actor_frame)
-            .unwrap_or(MeshBoundVolume::CONSTRUCTOR);
-        let rlw_state = {
+        // Preserve the exact PC CRT RNG stream: native draws `rnd(200) + 5`
+        // before `FindFreeSeat` (`C_railway.cpp:2379`), then overwrites it
+        // with `rnd(5) + 3` if seated (`C_railway.cpp:2385`).
+        let _ = self.railway_rnd_raw()?;
+        let r_wag = self.railway_rnd_raw()?;
+        let wagon_index = rnd_mod(r_wag, (ctx.num_wagons + 1) as i32) as u32;
+
+        let seat_alloc = {
             let rt = self
                 .loader
                 .as_mut()
@@ -1914,15 +1797,102 @@ impl MissionLoadSession {
                 .content
                 .actors
                 .world
-                .railway_mut(actor)
+                .railway_mut(ctx.actor)
                 .map_err(|error| format!("C_railway::GameInit railway_mut: {error:?}"))?
                 .runtime_mut()
                 .ok_or("C_railway::GameInit: missing runtime")?;
+            let seat = rt.seats.find_free_seat(
+                &mut self.railway_globals.seat_counter,
+                wagon_index,
+                None,
+                0.0,
+            );
+            if seat != RSEAT_NONE {
+                let person_idx = rt.persons.len();
+                rt.seats
+                    .reserve_seat(seat, SeatOccupant::Passenger(person_idx));
+                let sp = rt.seats.get_seat_pos(seat);
+                let sd = rt.seats.get_seat_dir(seat);
+                let parent = if wagon_index > 0 {
+                    rt.wagon_frames
+                        .get((wagon_index - 1) as usize)
+                        .copied()
+                        .flatten()
+                        .unwrap_or(ctx.actor_frame)
+                } else {
+                    ctx.actor_frame
+                };
+                Some((seat, sp, sd, parent))
+            } else {
+                None
+            }
+        };
+
+        let Some((seat, mut sp, sd, parent)) = seat_alloc else {
+            return Ok(None);
+        };
+
+        let mut person = RailHuman::new();
+        person.frame_model = Some(mdl);
+        person.wagon_index = wagon_index;
+        person.seat_index = seat as i32;
+        let r_sit2 = self.railway_rnd_raw()?;
+        person.should_keep_sitting = rnd_mod(r_sit2, 5) + 3;
+        person.state = RH_SITTING;
+
+        sp[0] = if sp[0] < 0.0 { -0.5 } else { 0.5 };
+        sp[1] = hit_y;
+        self.arena
+            .link_frame(mdl, Some(parent), 0)
+            .map_err(|error| format!("C_railway passenger LinkTo: {error:?}"))?;
+        self.arena
+            .set_frame_position(mdl, sp)
+            .map_err(|error| format!("C_railway passenger SetPos: {error:?}"))?;
+        self.arena
+            .set_frame_direction(mdl, sd, 0.0)
+            .map_err(|error| format!("C_railway passenger SetDir: {error:?}"))?;
+        self.arena
+            .update_frame(mdl)
+            .map_err(|error| format!("C_railway passenger Update: {error:?}"))?;
+        self.railway_hide_target_children(mdl)?;
+
+        person.anim_container = Some(init_model_machine(Some(mdl.0)));
+        person.animation_number = -1;
+        if person.is_woman(&self.arena)? {
+            let r_w = self.railway_rnd_raw()?;
+            person.new_animation_number = RANIM_ZEN_SALSEZ + rnd_mod(r_w, 2);
+        } else {
+            person.new_animation_number = RANIM_SED;
+        }
+        let mut anim_backend = SessionRailHumanAnimBackend {
+            model: ModelKey(mdl),
+            arena: &mut self.arena,
+            caches: &mut self.caches,
+            cache_memory: &mut self.cache_memory,
+            installation: &self.installation,
+            ls3df_loading_anim: &mut self.ls3df_loading_anim,
+            host_message_pump: &mut self.host_message_pump,
+            animation_tracks: &mut self.animation_tracks,
+        };
+        let _ = person.set_anim(500, &mut anim_backend);
+        Ok(Some(person))
+    }
+
+    fn railway_init_finalize_globals_and_rain_dummy(
+        &mut self,
+        ctx: &RailwayInitContext,
+    ) -> Result<(u32, usize), String> {
+        let final_bound = self
+            .arena
+            .hr_bound_volume(ctx.actor_frame)
+            .unwrap_or(MeshBoundVolume::CONSTRUCTOR);
+        let rlw_state = {
+            let rt = self.railway_runtime_mut(ctx.actor)?;
             rt.bound = final_bound;
             rt.rlw_state
         };
 
-        self.railway_globals.rlws.push(actor);
+        self.railway_globals.rlws.push(ctx.actor);
 
         // Native overwrites static `rain_dummy` on every railway without
         // releasing the prior dummy. On the host, remove from weather and
@@ -1930,7 +1900,7 @@ impl MissionLoadSession {
         let mut rain_dummies_overwritten = 0usize;
         if let Some(prev_dummy) = self.railway_globals.rain_dummy.take() {
             let _ = self.arena.link_frame(prev_dummy, None, 0);
-            let _ = self.arena.weather_del_dummy(scene, prev_dummy);
+            let _ = self.arena.weather_del_dummy(ctx.scene, prev_dummy);
             self.arena.release(prev_dummy).map_err(|error| {
                 format!("C_railway::GameInit release overwritten rain_dummy: {error:?}")
             })?;
@@ -1938,24 +1908,59 @@ impl MissionLoadSession {
         }
         let rain_dummy = self
             .driver
-            .create_dummy_frame(&mut self.arena, &self.resources, scene)
+            .create_dummy_frame(&mut self.arena, &self.resources, ctx.scene)
             .map_err(|error| {
                 format!("C_railway::GameInit CreateFrame(FRAME_DUMMY rain_dummy): {error:?}")
             })?;
         self.railway_globals.rain_dummy = Some(rain_dummy);
 
-        Ok(RailwayGameInitSessionReport {
-            actor,
-            wagon_count: num_wagons,
-            seat_rows,
-            door_frames,
-            window_frames,
-            dyn_colls_inserted,
-            using_objects_added,
-            placed_on_web,
-            rlw_state,
-            rain_dummies_overwritten,
-        })
+        Ok((rlw_state, rain_dummies_overwritten))
+    }
+
+    fn railway_acquire_model(
+        &mut self,
+        scene: SceneKey,
+        model_name: &[u8],
+        label: &str,
+    ) -> Result<Option<FrameKey>, String> {
+        if let Some(frame) = frm_act_buff_get_model(&mut self.frame_actor_buffer, model_name) {
+            return Ok(Some(frame));
+        }
+        let created = self
+            .driver
+            .create_model_frame(&mut self.arena, &self.resources, scene)
+            .map_err(|error| format!("C_railway::GameInit CreateFrame({label}): {error:?}"))?;
+        match self.caches.open_static_model(
+            &mut self.arena,
+            &self.installation,
+            created,
+            model_name,
+            &mut self.cache_memory,
+        ) {
+            Ok(0) => Ok(Some(created.root())),
+            Ok(_) | Err(_) => {
+                self.arena.release(created.root()).map_err(|error| {
+                    format!("C_railway::GameInit release failed {label}: {error:?}")
+                })?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn railway_runtime_mut(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<&mut RailwayRuntimeState, String> {
+        self.loader
+            .as_mut()
+            .ok_or("C_railway: no loaded mission actors")?
+            .content
+            .actors
+            .world
+            .railway_mut(actor)
+            .map_err(|error| format!("C_railway::GameInit railway_mut: {error:?}"))?
+            .runtime_mut()
+            .ok_or_else(|| "C_railway::GameInit: missing runtime".to_string())
     }
 
     /// GAME `0x48cfa0` `C_railway::GameDone` over this session's owners,

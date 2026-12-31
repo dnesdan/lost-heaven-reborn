@@ -107,6 +107,71 @@ pub fn hud_quad_to_render_mesh(quad: &HudQuad) -> lhr_render::Mesh {
     }
 }
 
+struct HudOverlayQuadCtx<'a> {
+    telemetry: &'a LiveHudTelemetry,
+    layout: &'a HudLayout,
+    viewport: [u32; 2],
+    w: f32,
+    h: f32,
+    quads: Vec<HudQuad>,
+}
+
+impl HudOverlayQuadCtx<'_> {
+    #[inline]
+    fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [u8; 4]) {
+        push_rect_quad(
+            &mut self.quads,
+            self.w,
+            self.h,
+            x,
+            y,
+            w,
+            h,
+            rgba_u8_to_f32(color),
+        );
+    }
+
+    #[inline]
+    fn diamond(&mut self, cx: f32, cy: f32, half_radius: f32, color: [u8; 4]) {
+        push_diamond_quad(
+            &mut self.quads,
+            self.w,
+            self.h,
+            cx,
+            cy,
+            half_radius,
+            rgba_u8_to_f32(color),
+        );
+    }
+
+    #[inline]
+    fn segment(&mut self, p0: [f32; 2], p1: [f32; 2], thickness: f32, color: [u8; 4]) {
+        push_segment_quad(
+            &mut self.quads,
+            self.w,
+            self.h,
+            p0,
+            p1,
+            thickness,
+            rgba_u8_to_f32(color),
+        );
+    }
+
+    #[inline]
+    fn polygon_disc(&mut self, cx: f32, cy: f32, radius: f32, segments: usize, color: [u8; 4]) {
+        push_polygon_disc_quads(
+            &mut self.quads,
+            self.w,
+            self.h,
+            cx,
+            cy,
+            radius,
+            segments,
+            rgba_u8_to_f32(color),
+        );
+    }
+}
+
 /// Build solid-color screen-space HUD quads with finite NDC and pixel
 /// coordinates for GPU overlay rendering.
 pub fn build_hud_overlay_vertices(
@@ -117,324 +182,304 @@ pub fn build_hud_overlay_vertices(
         return Vec::new();
     }
     let layout = HudLayout::for_telemetry(viewport[0], viewport[1], telemetry);
-    let w = viewport[0] as f32;
-    let h = viewport[1] as f32;
-    let mut quads = Vec::with_capacity(96);
+    let mut ctx = HudOverlayQuadCtx {
+        telemetry,
+        layout: &layout,
+        viewport,
+        w: viewport[0] as f32,
+        h: viewport[1] as f32,
+        quads: Vec::with_capacity(96),
+    };
 
     if telemetry.credits_screen.is_some() {
-        let pad_x = (w * 0.06).clamp(4.0, 64.0);
-        let pad_y = (h * 0.05).clamp(4.0, 48.0);
-        let cw = (w - 2.0 * pad_x).max(1.0);
-        let ch = (h - 2.0 * pad_y).max(1.0);
-        push_rect_quad(
-            &mut quads,
-            w,
-            h,
-            0.0,
-            0.0,
-            w,
-            h,
-            rgba_u8_to_f32(COL_MODAL_SCRIM),
-        );
-        push_rect_quad(
-            &mut quads,
-            w,
-            h,
-            pad_x,
-            pad_y,
-            cw,
-            ch,
-            rgba_u8_to_f32(COL_BRASS_HIGHLIGHT),
-        );
-        let bw = (2.0 * layout.scale).max(1.0);
-        push_rect_quad(
-            &mut quads,
-            w,
-            h,
-            pad_x + bw,
-            pad_y + bw,
-            (cw - 2.0 * bw).max(1.0),
-            (ch - 2.0 * bw).max(1.0),
-            rgba_u8_to_f32(COL_MODAL_BG),
-        );
-        return quads;
+        push_credits_screen_quads(&mut ctx);
+        return ctx.quads;
     }
 
     if telemetry.carcyclopedia.is_some() {
-        let geom = carcyclopedia_plate_geometry(viewport[0], viewport[1]);
-        let bw = (2.0 * geom.scale).max(1.0);
-        push_rect_quad(
-            &mut quads,
-            w,
-            h,
-            geom.x,
-            geom.y,
-            geom.w,
-            geom.h,
-            rgba_u8_to_f32(COL_BRASS_OUTER),
-        );
-        push_rect_quad(
-            &mut quads,
-            w,
-            h,
-            geom.x + bw,
-            geom.y + bw,
-            (geom.w - 2.0 * bw).max(1.0),
-            (geom.h - 2.0 * bw).max(1.0),
-            rgba_u8_to_f32(COL_PARCHMENT_BG),
-        );
-        return quads;
+        push_carcyclopedia_quads(&mut ctx);
+        return ctx.quads;
     }
 
     // 1. Top-left circular brass-rimmed mini-radar.
-    push_polygon_disc_quads(
-        &mut quads,
-        w,
-        h,
+    push_radar_quads(&mut ctx);
+
+    // 2. Bottom-left health & status card.
+    push_health_card_quads(&mut ctx);
+
+    // 3. Bottom-right analog speedometer dial for the driver.
+    if telemetry.show_vehicle_instruments() {
+        push_speedometer_quads(&mut ctx);
+    }
+
+    // 4. Bottom-center gold-bordered subtitle bar (only when subtitle_text is non-empty).
+    push_subtitle_bar_quads(&mut ctx);
+
+    // 5. Top-right compact Mission Objective card (only when objective_text is non-empty).
+    push_objective_card_quads(&mut ctx);
+
+    // 6. Top-center 1930s Police alert badge (Speeding / Wanted).
+    push_police_alert_quads(&mut ctx);
+
+    // 7. Bottom-left dark-amber weapon / holster & ammo card.
+    push_weapon_card_quads(&mut ctx);
+
+    // 8. Top-center 1930s crimson/gold mission banner (when mission_banner is non-empty).
+    push_mission_banner_quads(&mut ctx);
+
+    // 10. Centered 1930s modal overlay (scene selector, options submenu, or pause menu).
+    push_modal_overlay_quads(&mut ctx);
+
+    ctx.quads
+}
+
+fn push_credits_screen_quads(ctx: &mut HudOverlayQuadCtx<'_>) {
+    let w = ctx.w;
+    let h = ctx.h;
+    let pad_x = (w * 0.06).clamp(4.0, 64.0);
+    let pad_y = (h * 0.05).clamp(4.0, 48.0);
+    let cw = (w - 2.0 * pad_x).max(1.0);
+    let ch = (h - 2.0 * pad_y).max(1.0);
+    ctx.rect(0.0, 0.0, w, h, COL_MODAL_SCRIM);
+    ctx.rect(pad_x, pad_y, cw, ch, COL_BRASS_HIGHLIGHT);
+    let bw = (2.0 * ctx.layout.scale).max(1.0);
+    ctx.rect(
+        pad_x + bw,
+        pad_y + bw,
+        (cw - 2.0 * bw).max(1.0),
+        (ch - 2.0 * bw).max(1.0),
+        COL_MODAL_BG,
+    );
+}
+
+fn push_carcyclopedia_quads(ctx: &mut HudOverlayQuadCtx<'_>) {
+    let geom = carcyclopedia_plate_geometry(ctx.viewport[0], ctx.viewport[1]);
+    let bw = (2.0 * geom.scale).max(1.0);
+    ctx.rect(geom.x, geom.y, geom.w, geom.h, COL_BRASS_OUTER);
+    ctx.rect(
+        geom.x + bw,
+        geom.y + bw,
+        (geom.w - 2.0 * bw).max(1.0),
+        (geom.h - 2.0 * bw).max(1.0),
+        COL_PARCHMENT_BG,
+    );
+}
+
+fn push_radar_quads(ctx: &mut HudOverlayQuadCtx<'_>) {
+    let layout = ctx.layout;
+    ctx.polygon_disc(
         layout.radar_cx,
         layout.radar_cy,
         layout.radar_outer_r,
         16,
-        rgba_u8_to_f32(COL_BRASS_OUTER),
+        COL_BRASS_OUTER,
     );
-    push_polygon_disc_quads(
-        &mut quads,
-        w,
-        h,
+    ctx.polygon_disc(
         layout.radar_cx,
         layout.radar_cy,
         layout.radar_inner_r,
         16,
-        rgba_u8_to_f32(COL_RADAR_DISC),
+        COL_RADAR_DISC,
     );
     // Subtle crosshairs.
     let cross_t = (1.0 * layout.scale).max(0.75);
-    push_rect_quad(
-        &mut quads,
-        w,
-        h,
+    ctx.rect(
         layout.radar_cx - layout.radar_inner_r + 2.0 * layout.scale,
         layout.radar_cy - cross_t * 0.5,
         (layout.radar_inner_r - 2.0 * layout.scale).max(1.0) * 2.0,
         cross_t,
-        rgba_u8_to_f32(COL_RADAR_CROSSHAIR),
+        COL_RADAR_CROSSHAIR,
     );
-    push_rect_quad(
-        &mut quads,
-        w,
-        h,
+    ctx.rect(
         layout.radar_cx - cross_t * 0.5,
         layout.radar_cy - layout.radar_inner_r + 2.0 * layout.scale,
         cross_t,
         (layout.radar_inner_r - 2.0 * layout.scale).max(1.0) * 2.0,
-        rgba_u8_to_f32(COL_RADAR_CROSSHAIR),
+        COL_RADAR_CROSSHAIR,
     );
     // North marker rotated by player yaw.
-    let yaw = sanitize_finite(telemetry.player_yaw_rad);
+    let yaw = sanitize_finite(ctx.telemetry.player_yaw_rad);
     let (sy, cy) = yaw.sin_cos();
     let north_r = layout.radar_outer_r;
     let nx = layout.radar_cx + (-sy) * north_r;
     let ny = layout.radar_cy + (-cy) * north_r;
     let n_half = (3.5 * layout.scale).max(1.0);
-    push_rect_quad(
-        &mut quads,
-        w,
-        h,
+    ctx.rect(
         nx - n_half,
         ny - n_half,
         n_half * 2.0,
         n_half * 2.0,
-        rgba_u8_to_f32(COL_CRIMSON_BRIGHT),
+        COL_CRIMSON_BRIGHT,
     );
+
+    push_radar_traffic_blips(ctx, yaw);
+    push_radar_entity_blips(ctx, yaw);
+
+    let w = ctx.w;
+    let h = ctx.h;
+    objectives::draw_compass(ctx.layout, ctx.telemetry, |tip, end, radius, color| {
+        push_segment_quad(
+            &mut ctx.quads,
+            w,
+            h,
+            tip,
+            end,
+            2.0 * radius,
+            rgba_u8_to_f32(color),
+        );
+    });
+    // Player chevron at center (two angled segments forming upward '^').
+    let chev_len = (7.0 * layout.scale).max(2.0);
+    let chev_w = (2.0 * layout.scale).max(0.9);
+    ctx.segment(
+        [layout.radar_cx, layout.radar_cy - chev_len * 0.7],
+        [
+            layout.radar_cx - chev_len * 0.65,
+            layout.radar_cy + chev_len * 0.55,
+        ],
+        chev_w,
+        COL_IVORY_BRIGHT,
+    );
+    ctx.segment(
+        [layout.radar_cx, layout.radar_cy - chev_len * 0.7],
+        [
+            layout.radar_cx + chev_len * 0.65,
+            layout.radar_cy + chev_len * 0.55,
+        ],
+        chev_w,
+        COL_IVORY_BRIGHT,
+    );
+}
+
+fn push_radar_traffic_blips(ctx: &mut HudOverlayQuadCtx<'_>, yaw: f32) {
+    let layout = ctx.layout;
+    let telemetry = ctx.telemetry;
     // Ambient living-city traffic & railway tram blips (drawn under mission cars, clipped inside radar circle).
     let traffic_half = (1.8 * layout.scale).max(0.8);
     let tram_half = (2.5 * layout.scale).max(1.1);
     let blip_half = (2.6 * layout.scale).max(1.0);
     for blip in &telemetry.traffic_blips {
-        if let Some([ox, oy]) = world_to_radar_offset(
+        let Some([ox, oy]) = world_to_radar_offset(
             telemetry.player_pos,
             yaw,
             blip.world_xz,
             RADAR_WORLD_RANGE_METERS,
             layout.radar_inner_r,
             layout.scale,
-        ) {
-            let bx = layout.radar_cx + ox;
-            let by = layout.radar_cy + oy;
-            match blip.kind {
-                RadarBlipKind::TrafficCar => {
-                    push_rect_quad(
-                        &mut quads,
-                        w,
-                        h,
-                        bx - traffic_half,
-                        by - traffic_half,
-                        traffic_half * 2.0,
-                        traffic_half * 2.0,
-                        rgba_u8_to_f32(COL_RADAR_TRAFFIC_AMBER),
-                    );
-                }
-                RadarBlipKind::MissionCar => {
-                    push_rect_quad(
-                        &mut quads,
-                        w,
-                        h,
-                        bx - blip_half,
-                        by - blip_half,
-                        blip_half * 2.0,
-                        blip_half * 2.0,
-                        rgba_u8_to_f32(COL_RADAR_CAR_GOLD),
-                    );
-                }
-                RadarBlipKind::RailwayTram => {
-                    push_diamond_quad(
-                        &mut quads,
-                        w,
-                        h,
-                        bx,
-                        by,
-                        tram_half + (0.9 * layout.scale).max(0.5),
-                        rgba_u8_to_f32(COL_RADAR_TRAM_BORDER),
-                    );
-                    push_diamond_quad(
-                        &mut quads,
-                        w,
-                        h,
-                        bx,
-                        by,
-                        tram_half,
-                        rgba_u8_to_f32(COL_RADAR_TRAM_STEEL_BLUE),
-                    );
-                }
-                RadarBlipKind::Objective => {
-                    let obj_half = (3.4 * layout.scale).max(1.4);
-                    push_diamond_quad(
-                        &mut quads,
-                        w,
-                        h,
-                        bx,
-                        by,
-                        obj_half + (1.0 * layout.scale).max(0.6),
-                        rgba_u8_to_f32(COL_RADAR_OBJECTIVE_BORDER),
-                    );
-                    push_diamond_quad(
-                        &mut quads,
-                        w,
-                        h,
-                        bx,
-                        by,
-                        obj_half,
-                        rgba_u8_to_f32(COL_RADAR_OBJECTIVE_GOLD),
-                    );
-                }
-                RadarBlipKind::Pursuer => {
-                    let pulse = if (telemetry.fps_or_tick / 10).is_multiple_of(2) {
-                        1.2
-                    } else {
-                        0.9
-                    };
-                    let ring_half = (3.6 * layout.scale * pulse).max(1.5);
-                    let dot_half = (2.8 * layout.scale).max(1.1);
-                    push_rect_quad(
-                        &mut quads,
-                        w,
-                        h,
-                        bx - ring_half,
-                        by - ring_half,
-                        ring_half * 2.0,
-                        ring_half * 2.0,
-                        rgba_u8_to_f32(COL_RADAR_PURSUER_RING),
-                    );
-                    push_rect_quad(
-                        &mut quads,
-                        w,
-                        h,
-                        bx - dot_half,
-                        by - dot_half,
-                        dot_half * 2.0,
-                        dot_half * 2.0,
-                        rgba_u8_to_f32(COL_RADAR_PURSUER_CRIMSON),
-                    );
-                }
-                RadarBlipKind::GasStation => {
-                    let svc_half = (3.0 * layout.scale).max(1.2);
-                    push_diamond_quad(
-                        &mut quads,
-                        w,
-                        h,
-                        bx,
-                        by,
-                        svc_half + (0.9 * layout.scale).max(0.5),
-                        rgba_u8_to_f32(COL_RADAR_SERVICE_BORDER),
-                    );
-                    push_diamond_quad(
-                        &mut quads,
-                        w,
-                        h,
-                        bx,
-                        by,
-                        svc_half,
-                        rgba_u8_to_f32(COL_RADAR_GAS_STATION_GREEN),
-                    );
-                }
-                RadarBlipKind::Garage => {
-                    let svc_half = (2.8 * layout.scale).max(1.2);
-                    let border_half = svc_half + (0.9 * layout.scale).max(0.5);
-                    push_rect_quad(
-                        &mut quads,
-                        w,
-                        h,
-                        bx - border_half,
-                        by - border_half,
-                        border_half * 2.0,
-                        border_half * 2.0,
-                        rgba_u8_to_f32(COL_RADAR_SERVICE_BORDER),
-                    );
-                    push_rect_quad(
-                        &mut quads,
-                        w,
-                        h,
-                        bx - svc_half,
-                        by - svc_half,
-                        svc_half * 2.0,
-                        svc_half * 2.0,
-                        rgba_u8_to_f32(COL_RADAR_GARAGE_BLUE),
-                    );
-                }
-                RadarBlipKind::Gunshop => {
-                    let svc_half = (3.1 * layout.scale).max(1.3);
-                    push_diamond_quad(
-                        &mut quads,
-                        w,
-                        h,
-                        bx,
-                        by,
-                        svc_half + (0.9 * layout.scale).max(0.5),
-                        rgba_u8_to_f32(COL_RADAR_SERVICE_BORDER),
-                    );
-                    push_diamond_quad(
-                        &mut quads,
-                        w,
-                        h,
-                        bx,
-                        by,
-                        svc_half,
-                        rgba_u8_to_f32(COL_RADAR_GUNSHOP_CRIMSON),
-                    );
-                    push_diamond_quad(
-                        &mut quads,
-                        w,
-                        h,
-                        bx,
-                        by,
-                        (svc_half * 0.42).max(0.6),
-                        rgba_u8_to_f32(COL_RADAR_OBJECTIVE_GOLD),
-                    );
-                }
+        ) else {
+            continue;
+        };
+        let bx = layout.radar_cx + ox;
+        let by = layout.radar_cy + oy;
+        match blip.kind {
+            RadarBlipKind::TrafficCar => {
+                ctx.rect(
+                    bx - traffic_half,
+                    by - traffic_half,
+                    traffic_half * 2.0,
+                    traffic_half * 2.0,
+                    COL_RADAR_TRAFFIC_AMBER,
+                );
+            }
+            RadarBlipKind::MissionCar => {
+                ctx.rect(
+                    bx - blip_half,
+                    by - blip_half,
+                    blip_half * 2.0,
+                    blip_half * 2.0,
+                    COL_RADAR_CAR_GOLD,
+                );
+            }
+            RadarBlipKind::RailwayTram => {
+                ctx.diamond(
+                    bx,
+                    by,
+                    tram_half + (0.9 * layout.scale).max(0.5),
+                    COL_RADAR_TRAM_BORDER,
+                );
+                ctx.diamond(bx, by, tram_half, COL_RADAR_TRAM_STEEL_BLUE);
+            }
+            RadarBlipKind::Objective => {
+                let obj_half = (3.4 * layout.scale).max(1.4);
+                ctx.diamond(
+                    bx,
+                    by,
+                    obj_half + (1.0 * layout.scale).max(0.6),
+                    COL_RADAR_OBJECTIVE_BORDER,
+                );
+                ctx.diamond(bx, by, obj_half, COL_RADAR_OBJECTIVE_GOLD);
+            }
+            RadarBlipKind::Pursuer => {
+                let pulse = if (telemetry.fps_or_tick / 10).is_multiple_of(2) {
+                    1.2
+                } else {
+                    0.9
+                };
+                let ring_half = (3.6 * layout.scale * pulse).max(1.5);
+                let dot_half = (2.8 * layout.scale).max(1.1);
+                ctx.rect(
+                    bx - ring_half,
+                    by - ring_half,
+                    ring_half * 2.0,
+                    ring_half * 2.0,
+                    COL_RADAR_PURSUER_RING,
+                );
+                ctx.rect(
+                    bx - dot_half,
+                    by - dot_half,
+                    dot_half * 2.0,
+                    dot_half * 2.0,
+                    COL_RADAR_PURSUER_CRIMSON,
+                );
+            }
+            RadarBlipKind::GasStation => {
+                let svc_half = (3.0 * layout.scale).max(1.2);
+                ctx.diamond(
+                    bx,
+                    by,
+                    svc_half + (0.9 * layout.scale).max(0.5),
+                    COL_RADAR_SERVICE_BORDER,
+                );
+                ctx.diamond(bx, by, svc_half, COL_RADAR_GAS_STATION_GREEN);
+            }
+            RadarBlipKind::Garage => {
+                let svc_half = (2.8 * layout.scale).max(1.2);
+                let border_half = svc_half + (0.9 * layout.scale).max(0.5);
+                ctx.rect(
+                    bx - border_half,
+                    by - border_half,
+                    border_half * 2.0,
+                    border_half * 2.0,
+                    COL_RADAR_SERVICE_BORDER,
+                );
+                ctx.rect(
+                    bx - svc_half,
+                    by - svc_half,
+                    svc_half * 2.0,
+                    svc_half * 2.0,
+                    COL_RADAR_GARAGE_BLUE,
+                );
+            }
+            RadarBlipKind::Gunshop => {
+                let svc_half = (3.1 * layout.scale).max(1.3);
+                ctx.diamond(
+                    bx,
+                    by,
+                    svc_half + (0.9 * layout.scale).max(0.5),
+                    COL_RADAR_SERVICE_BORDER,
+                );
+                ctx.diamond(bx, by, svc_half, COL_RADAR_GUNSHOP_CRIMSON);
+                ctx.diamond(bx, by, (svc_half * 0.42).max(0.6), COL_RADAR_OBJECTIVE_GOLD);
             }
         }
     }
+}
+
+fn push_radar_entity_blips(ctx: &mut HudOverlayQuadCtx<'_>, yaw: f32) {
+    let layout = ctx.layout;
+    let telemetry = ctx.telemetry;
     // Radar mission car blips (clipped strictly inside radar circle).
+    let blip_half = (2.6 * layout.scale).max(1.0);
     for (idx, &car_xz) in telemetry.radar_cars.iter().enumerate() {
         if let Some([ox, oy]) = world_to_radar_offset(
             telemetry.player_pos,
@@ -449,15 +494,12 @@ pub fn build_hud_overlay_vertices(
             } else {
                 COL_RADAR_CAR_GOLD
             };
-            push_rect_quad(
-                &mut quads,
-                w,
-                h,
+            ctx.rect(
                 layout.radar_cx + ox - blip_half,
                 layout.radar_cy + oy - blip_half,
                 blip_half * 2.0,
                 blip_half * 2.0,
-                rgba_u8_to_f32(color),
+                color,
             );
         }
     }
@@ -474,24 +516,13 @@ pub fn build_hud_overlay_vertices(
         ) {
             let bx = layout.radar_cx + ox;
             let by = layout.radar_cy + oy;
-            push_diamond_quad(
-                &mut quads,
-                w,
-                h,
+            ctx.diamond(
                 bx,
                 by,
                 hostile_half + (0.9 * layout.scale).max(0.5),
-                rgba_u8_to_f32([18, 4, 4, 235]),
+                [18, 4, 4, 235],
             );
-            push_diamond_quad(
-                &mut quads,
-                w,
-                h,
-                bx,
-                by,
-                hostile_half,
-                rgba_u8_to_f32(COL_RADAR_HOSTILE_CRIMSON),
-            );
+            ctx.diamond(bx, by, hostile_half, COL_RADAR_HOSTILE_CRIMSON);
         }
     }
     // Nearby wall Medkit bright emerald green cross blip.
@@ -508,504 +539,363 @@ pub fn build_hud_overlay_vertices(
             let by = layout.radar_cy + oy;
             let arm = (3.6 * layout.scale).max(1.4);
             let thick = (1.6 * layout.scale).max(0.8);
-            push_rect_quad(
-                &mut quads,
-                w,
-                h,
+            ctx.rect(
                 bx - arm,
                 by - thick * 0.5,
                 arm * 2.0,
                 thick,
-                rgba_u8_to_f32(COL_RADAR_MEDKIT_EMERALD),
+                COL_RADAR_MEDKIT_EMERALD,
             );
-            push_rect_quad(
-                &mut quads,
-                w,
-                h,
+            ctx.rect(
                 bx - thick * 0.5,
                 by - arm,
                 thick,
                 arm * 2.0,
-                rgba_u8_to_f32(COL_RADAR_MEDKIT_EMERALD),
+                COL_RADAR_MEDKIT_EMERALD,
             );
         }
     }
-    objectives::draw_compass(&layout, telemetry, |tip, end, radius, color| {
-        push_segment_quad(
-            &mut quads,
-            w,
-            h,
-            tip,
-            end,
-            2.0 * radius,
-            rgba_u8_to_f32(color),
-        );
-    });
-    // Player chevron at center (two angled segments forming upward '^').
-    let chev_len = (7.0 * layout.scale).max(2.0);
-    let chev_w = (2.0 * layout.scale).max(0.9);
-    push_segment_quad(
-        &mut quads,
-        w,
-        h,
-        [layout.radar_cx, layout.radar_cy - chev_len * 0.7],
-        [
-            layout.radar_cx - chev_len * 0.65,
-            layout.radar_cy + chev_len * 0.55,
-        ],
-        chev_w,
-        rgba_u8_to_f32(COL_IVORY_BRIGHT),
-    );
-    push_segment_quad(
-        &mut quads,
-        w,
-        h,
-        [layout.radar_cx, layout.radar_cy - chev_len * 0.7],
-        [
-            layout.radar_cx + chev_len * 0.65,
-            layout.radar_cy + chev_len * 0.55,
-        ],
-        chev_w,
-        rgba_u8_to_f32(COL_IVORY_BRIGHT),
-    );
+}
 
-    // 2. Bottom-left health & status card.
+fn push_health_card_quads(ctx: &mut HudOverlayQuadCtx<'_>) {
+    let layout = ctx.layout;
     let bw = (2.0 * layout.scale).max(1.0);
-    push_rect_quad(
-        &mut quads,
-        w,
-        h,
+    ctx.rect(
         layout.card_x,
         layout.card_y,
         layout.card_w,
         layout.card_h,
-        rgba_u8_to_f32(COL_BRASS_OUTER),
+        COL_BRASS_OUTER,
     );
-    push_rect_quad(
-        &mut quads,
-        w,
-        h,
+    ctx.rect(
         layout.card_x + bw,
         layout.card_y + bw,
         (layout.card_w - 2.0 * bw).max(1.0),
         (layout.card_h - 2.0 * bw).max(1.0),
-        rgba_u8_to_f32(COL_PANEL_BG),
+        COL_PANEL_BG,
     );
     // Health bar track.
-    push_rect_quad(
-        &mut quads,
-        w,
-        h,
+    ctx.rect(
         layout.bar_x,
         layout.bar_y,
         layout.bar_w,
         layout.bar_h,
-        rgba_u8_to_f32(COL_PANEL_RECESS),
+        COL_PANEL_RECESS,
     );
-    let health_frac = health_fraction(telemetry.health, telemetry.max_health);
+    let health_frac = health_fraction(ctx.telemetry.health, ctx.telemetry.max_health);
     if health_frac > 0.0 {
         let fill_w = (layout.bar_w * health_frac).max(1.0);
-        push_rect_quad(
-            &mut quads,
-            w,
-            h,
+        ctx.rect(
             layout.bar_x,
             layout.bar_y,
             fill_w,
             layout.bar_h,
-            rgba_u8_to_f32(health_bar_color(health_frac)),
+            health_bar_color(health_frac),
         );
     }
+}
 
-    // 3. Bottom-right analog speedometer dial for the driver.
-    if telemetry.show_vehicle_instruments() {
-        push_polygon_disc_quads(
-            &mut quads,
-            w,
-            h,
-            layout.speedo_cx,
-            layout.speedo_cy,
-            layout.speedo_outer_r,
-            20,
-            rgba_u8_to_f32(COL_BRASS_OUTER),
-        );
-        push_polygon_disc_quads(
-            &mut quads,
-            w,
-            h,
-            layout.speedo_cx,
-            layout.speedo_cy,
-            layout.speedo_inner_r,
-            20,
-            rgba_u8_to_f32(COL_DIAL_FACE),
-        );
-        // 13 major tick marks (0..=120).
-        for step in 0..=12 {
-            let t = step as f32 / 12.0;
-            let angle = dial_angle_for_norm(t);
-            let (dx, dy) = dial_dir(angle);
-            let r_out = layout.speedo_inner_r - 2.5 * layout.scale;
-            let r_in = layout.speedo_inner_r - 9.5 * layout.scale;
-            let color = if step >= 10 {
-                COL_CRIMSON_BRIGHT
-            } else {
-                COL_IVORY
-            };
-            push_segment_quad(
-                &mut quads,
-                w,
-                h,
-                [layout.speedo_cx + dx * r_in, layout.speedo_cy + dy * r_in],
-                [layout.speedo_cx + dx * r_out, layout.speedo_cy + dy * r_out],
-                (1.6 * layout.scale).max(0.8),
-                rgba_u8_to_f32(color),
-            );
-        }
-        // Redline arc segments (75%..100%).
-        let redline_color = if sanitize_unit(telemetry.car_rpm_norm) > 0.78 {
+fn push_speedometer_quads(ctx: &mut HudOverlayQuadCtx<'_>) {
+    let layout = ctx.layout;
+    let telemetry = ctx.telemetry;
+    ctx.polygon_disc(
+        layout.speedo_cx,
+        layout.speedo_cy,
+        layout.speedo_outer_r,
+        20,
+        COL_BRASS_OUTER,
+    );
+    ctx.polygon_disc(
+        layout.speedo_cx,
+        layout.speedo_cy,
+        layout.speedo_inner_r,
+        20,
+        COL_DIAL_FACE,
+    );
+    // 13 major tick marks (0..=120).
+    for step in 0..=12 {
+        let t = step as f32 / 12.0;
+        let angle = dial_angle_for_norm(t);
+        let (dx, dy) = dial_dir(angle);
+        let r_out = layout.speedo_inner_r - 2.5 * layout.scale;
+        let r_in = layout.speedo_inner_r - 9.5 * layout.scale;
+        let color = if step >= 10 {
             COL_CRIMSON_BRIGHT
         } else {
-            COL_CRIMSON
+            COL_IVORY
         };
-        let r_arc = layout.speedo_inner_r - 4.0 * layout.scale;
-        for seg in 0..6 {
-            let t0 = 0.75 + 0.25 * (seg as f32 / 6.0);
-            let t1 = 0.75 + 0.25 * ((seg + 1) as f32 / 6.0);
-            let (x0, y0) = dial_dir(dial_angle_for_norm(t0));
-            let (x1, y1) = dial_dir(dial_angle_for_norm(t1));
-            push_segment_quad(
-                &mut quads,
-                w,
-                h,
-                [layout.speedo_cx + x0 * r_arc, layout.speedo_cy + y0 * r_arc],
-                [layout.speedo_cx + x1 * r_arc, layout.speedo_cy + y1 * r_arc],
-                (2.4 * layout.scale).max(1.0),
-                rgba_u8_to_f32(redline_color),
-            );
-        }
-        // Crimson speedometer needle.
-        let speed_norm = speed_dial_norm(telemetry.speed_kmh, telemetry.speedometer_mph);
-        let needle_angle = dial_angle_for_norm(speed_norm);
-        let (nx, ny) = dial_dir(needle_angle);
-        let tip_r = layout.speedo_inner_r - 11.0 * layout.scale;
-        let tail_r = 9.0 * layout.scale;
-        push_segment_quad(
-            &mut quads,
-            w,
-            h,
-            [
-                layout.speedo_cx - nx * tail_r,
-                layout.speedo_cy - ny * tail_r,
-            ],
-            [layout.speedo_cx + nx * tip_r, layout.speedo_cy + ny * tip_r],
-            (2.8 * layout.scale).max(1.0),
-            rgba_u8_to_f32(COL_CRIMSON_BRIGHT),
-        );
-        // Brass center cap.
-        let cap_r = (4.5 * layout.scale).max(1.5);
-        push_rect_quad(
-            &mut quads,
-            w,
-            h,
-            layout.speedo_cx - cap_r,
-            layout.speedo_cy - cap_r,
-            cap_r * 2.0,
-            cap_r * 2.0,
-            rgba_u8_to_f32(COL_BRASS_HIGHLIGHT),
-        );
-        // Gear badge frame.
-        let gb_w = (20.0 * layout.scale).max(5.0);
-        let gb_h = (14.0 * layout.scale).max(4.0);
-        push_rect_quad(
-            &mut quads,
-            w,
-            h,
-            layout.speedo_cx - gb_w * 0.5,
-            layout.speedo_cy + 14.0 * layout.scale,
-            gb_w,
-            gb_h,
-            rgba_u8_to_f32(COL_BRASS_SHADOW),
+        ctx.segment(
+            [layout.speedo_cx + dx * r_in, layout.speedo_cy + dy * r_in],
+            [layout.speedo_cx + dx * r_out, layout.speedo_cy + dy * r_out],
+            (1.6 * layout.scale).max(0.8),
+            color,
         );
     }
-
-    // 4. Bottom-center gold-bordered subtitle bar (only when subtitle_text is non-empty).
-    if let Some(sub_rect) = subtitle_bar_geometry(viewport[0], viewport[1], &layout, telemetry) {
-        let sb_bw = (1.5 * layout.scale).max(1.0);
-        push_rect_quad(
-            &mut quads,
-            w,
-            h,
-            sub_rect.x,
-            sub_rect.y,
-            sub_rect.w,
-            sub_rect.h,
-            rgba_u8_to_f32(COL_BRASS_OUTER),
-        );
-        push_rect_quad(
-            &mut quads,
-            w,
-            h,
-            sub_rect.x + sb_bw,
-            sub_rect.y + sb_bw,
-            (sub_rect.w - 2.0 * sb_bw).max(1.0),
-            (sub_rect.h - 2.0 * sb_bw).max(1.0),
-            rgba_u8_to_f32(COL_SUBTITLE_BG),
+    // Redline arc segments (75%..100%).
+    let redline_color = if sanitize_unit(telemetry.car_rpm_norm) > 0.78 {
+        COL_CRIMSON_BRIGHT
+    } else {
+        COL_CRIMSON
+    };
+    let r_arc = layout.speedo_inner_r - 4.0 * layout.scale;
+    for seg in 0..6 {
+        let t0 = 0.75 + 0.25 * (seg as f32 / 6.0);
+        let t1 = 0.75 + 0.25 * ((seg + 1) as f32 / 6.0);
+        let (x0, y0) = dial_dir(dial_angle_for_norm(t0));
+        let (x1, y1) = dial_dir(dial_angle_for_norm(t1));
+        ctx.segment(
+            [layout.speedo_cx + x0 * r_arc, layout.speedo_cy + y0 * r_arc],
+            [layout.speedo_cx + x1 * r_arc, layout.speedo_cy + y1 * r_arc],
+            (2.4 * layout.scale).max(1.0),
+            redline_color,
         );
     }
+    // Crimson speedometer needle.
+    let speed_norm = speed_dial_norm(telemetry.speed_kmh, telemetry.speedometer_mph);
+    let needle_angle = dial_angle_for_norm(speed_norm);
+    let (nx, ny) = dial_dir(needle_angle);
+    let tip_r = layout.speedo_inner_r - 11.0 * layout.scale;
+    let tail_r = 9.0 * layout.scale;
+    ctx.segment(
+        [
+            layout.speedo_cx - nx * tail_r,
+            layout.speedo_cy - ny * tail_r,
+        ],
+        [layout.speedo_cx + nx * tip_r, layout.speedo_cy + ny * tip_r],
+        (2.8 * layout.scale).max(1.0),
+        COL_CRIMSON_BRIGHT,
+    );
+    // Brass center cap.
+    let cap_r = (4.5 * layout.scale).max(1.5);
+    ctx.rect(
+        layout.speedo_cx - cap_r,
+        layout.speedo_cy - cap_r,
+        cap_r * 2.0,
+        cap_r * 2.0,
+        COL_BRASS_HIGHLIGHT,
+    );
+    // Gear badge frame.
+    let gb_w = (20.0 * layout.scale).max(5.0);
+    let gb_h = (14.0 * layout.scale).max(4.0);
+    ctx.rect(
+        layout.speedo_cx - gb_w * 0.5,
+        layout.speedo_cy + 14.0 * layout.scale,
+        gb_w,
+        gb_h,
+        COL_BRASS_SHADOW,
+    );
+}
 
-    // 5. Top-right compact Mission Objective card (only when objective_text is non-empty).
-    if let Some(obj_rect) =
-        objective_card_geometry(viewport[0], viewport[1], &layout, telemetry, None)
-    {
-        let obj_bw = (1.5 * layout.scale).max(1.0);
-        push_rect_quad(
-            &mut quads,
-            w,
-            h,
-            obj_rect.x,
-            obj_rect.y,
-            obj_rect.w,
-            obj_rect.h,
-            rgba_u8_to_f32(COL_BRASS_OUTER),
+fn push_subtitle_bar_quads(ctx: &mut HudOverlayQuadCtx<'_>) {
+    let Some(sub_rect) =
+        subtitle_bar_geometry(ctx.viewport[0], ctx.viewport[1], ctx.layout, ctx.telemetry)
+    else {
+        return;
+    };
+    let sb_bw = (1.5 * ctx.layout.scale).max(1.0);
+    ctx.rect(
+        sub_rect.x,
+        sub_rect.y,
+        sub_rect.w,
+        sub_rect.h,
+        COL_BRASS_OUTER,
+    );
+    ctx.rect(
+        sub_rect.x + sb_bw,
+        sub_rect.y + sb_bw,
+        (sub_rect.w - 2.0 * sb_bw).max(1.0),
+        (sub_rect.h - 2.0 * sb_bw).max(1.0),
+        COL_SUBTITLE_BG,
+    );
+}
+
+fn push_objective_card_quads(ctx: &mut HudOverlayQuadCtx<'_>) {
+    let Some(obj_rect) = objective_card_geometry(
+        ctx.viewport[0],
+        ctx.viewport[1],
+        ctx.layout,
+        ctx.telemetry,
+        None,
+    ) else {
+        return;
+    };
+    let scale = ctx.layout.scale;
+    let obj_bw = (1.5 * scale).max(1.0);
+    ctx.rect(
+        obj_rect.x,
+        obj_rect.y,
+        obj_rect.w,
+        obj_rect.h,
+        COL_BRASS_OUTER,
+    );
+    ctx.rect(
+        obj_rect.x + obj_bw,
+        obj_rect.y + obj_bw,
+        (obj_rect.w - 2.0 * obj_bw).max(1.0),
+        (obj_rect.h - 2.0 * obj_bw).max(1.0),
+        COL_PANEL_BG,
+    );
+    let rule_y = obj_rect.y + obj_rect.header_h;
+    if rule_y + 1.0 < obj_rect.y + obj_rect.h {
+        ctx.rect(
+            obj_rect.x + (8.0 * scale).max(2.0),
+            rule_y,
+            (obj_rect.w - (16.0 * scale).max(4.0)).max(1.0),
+            (1.0 * scale).max(0.8),
+            COL_BRASS_SHADOW,
         );
-        push_rect_quad(
-            &mut quads,
-            w,
-            h,
-            obj_rect.x + obj_bw,
-            obj_rect.y + obj_bw,
-            (obj_rect.w - 2.0 * obj_bw).max(1.0),
-            (obj_rect.h - 2.0 * obj_bw).max(1.0),
-            rgba_u8_to_f32(COL_PANEL_BG),
-        );
-        let rule_y = obj_rect.y + obj_rect.header_h;
-        if rule_y + 1.0 < obj_rect.y + obj_rect.h {
-            push_rect_quad(
-                &mut quads,
-                w,
-                h,
-                obj_rect.x + (8.0 * layout.scale).max(2.0),
-                rule_y,
-                (obj_rect.w - (16.0 * layout.scale).max(4.0)).max(1.0),
-                (1.0 * layout.scale).max(0.8),
-                rgba_u8_to_f32(COL_BRASS_SHADOW),
-            );
-        }
     }
+}
 
-    // 6. Top-center 1930s Police alert badge (Speeding / Wanted).
-    if let Some(pol_rect) = police_alert_geometry(viewport[0], viewport[1], &layout, telemetry) {
-        let pol_bw = (1.5 * layout.scale).max(1.0);
-        let (border_col, bg_col) = match pol_rect.kind {
-            PoliceAlertKind::Wanted => (COL_BRASS_HIGHLIGHT, COL_POLICE_NAVY_WANTED_BG),
-            PoliceAlertKind::Speeding | PoliceAlertKind::None => {
-                (COL_BRASS_OUTER, COL_POLICE_NAVY_BG)
-            }
+fn push_police_alert_quads(ctx: &mut HudOverlayQuadCtx<'_>) {
+    let Some(pol_rect) =
+        police_alert_geometry(ctx.viewport[0], ctx.viewport[1], ctx.layout, ctx.telemetry)
+    else {
+        return;
+    };
+    let pol_bw = (1.5 * ctx.layout.scale).max(1.0);
+    let (border_col, bg_col) = match pol_rect.kind {
+        PoliceAlertKind::Wanted => (COL_BRASS_HIGHLIGHT, COL_POLICE_NAVY_WANTED_BG),
+        PoliceAlertKind::Speeding | PoliceAlertKind::None => (COL_BRASS_OUTER, COL_POLICE_NAVY_BG),
+    };
+    ctx.rect(pol_rect.x, pol_rect.y, pol_rect.w, pol_rect.h, border_col);
+    ctx.rect(
+        pol_rect.x + pol_bw,
+        pol_rect.y + pol_bw,
+        (pol_rect.w - 2.0 * pol_bw).max(1.0),
+        (pol_rect.h - 2.0 * pol_bw).max(1.0),
+        bg_col,
+    );
+    ctx.rect(
+        pol_rect.bar_x,
+        pol_rect.bar_y,
+        pol_rect.bar_w,
+        pol_rect.bar_h,
+        COL_PANEL_RECESS,
+    );
+    if pol_rect.progress > 0.0 {
+        let fill_w = (pol_rect.bar_w * pol_rect.progress).max(1.0);
+        let siren_flip = (ctx.telemetry.fps_or_tick / 12).is_multiple_of(2);
+        let (first_col, second_col) = if siren_flip {
+            (COL_POLICE_SIREN_RED, COL_POLICE_SIREN_BLUE)
+        } else {
+            (COL_POLICE_SIREN_BLUE, COL_POLICE_SIREN_RED)
         };
-        push_rect_quad(
-            &mut quads,
-            w,
-            h,
-            pol_rect.x,
-            pol_rect.y,
-            pol_rect.w,
-            pol_rect.h,
-            rgba_u8_to_f32(border_col),
-        );
-        push_rect_quad(
-            &mut quads,
-            w,
-            h,
-            pol_rect.x + pol_bw,
-            pol_rect.y + pol_bw,
-            (pol_rect.w - 2.0 * pol_bw).max(1.0),
-            (pol_rect.h - 2.0 * pol_bw).max(1.0),
-            rgba_u8_to_f32(bg_col),
-        );
-        push_rect_quad(
-            &mut quads,
-            w,
-            h,
+        let split_w = fill_w * 0.5;
+        ctx.rect(
             pol_rect.bar_x,
             pol_rect.bar_y,
-            pol_rect.bar_w,
+            split_w.max(0.5),
             pol_rect.bar_h,
-            rgba_u8_to_f32(COL_PANEL_RECESS),
+            first_col,
         );
-        if pol_rect.progress > 0.0 {
-            let fill_w = (pol_rect.bar_w * pol_rect.progress).max(1.0);
-            let siren_flip = (telemetry.fps_or_tick / 12).is_multiple_of(2);
-            let (first_col, second_col) = if siren_flip {
-                (COL_POLICE_SIREN_RED, COL_POLICE_SIREN_BLUE)
-            } else {
-                (COL_POLICE_SIREN_BLUE, COL_POLICE_SIREN_RED)
-            };
-            let split_w = fill_w * 0.5;
-            push_rect_quad(
-                &mut quads,
-                w,
-                h,
-                pol_rect.bar_x,
+        if fill_w > split_w {
+            ctx.rect(
+                pol_rect.bar_x + split_w,
                 pol_rect.bar_y,
-                split_w.max(0.5),
+                (fill_w - split_w).max(0.5),
                 pol_rect.bar_h,
-                rgba_u8_to_f32(first_col),
+                second_col,
             );
-            if fill_w > split_w {
-                push_rect_quad(
-                    &mut quads,
-                    w,
-                    h,
-                    pol_rect.bar_x + split_w,
-                    pol_rect.bar_y,
-                    (fill_w - split_w).max(0.5),
-                    pol_rect.bar_h,
-                    rgba_u8_to_f32(second_col),
-                );
-            }
         }
     }
+}
 
-    // 7. Bottom-left dark-amber weapon / holster & ammo card.
-    if let Some(wpn_rect) = weapon_card_geometry(viewport[0], viewport[1], &layout, telemetry) {
-        let wpn_bw = (1.5 * layout.scale).max(1.0);
-        push_rect_quad(
-            &mut quads,
-            w,
-            h,
-            wpn_rect.x,
-            wpn_rect.y,
-            wpn_rect.w,
-            wpn_rect.h,
-            rgba_u8_to_f32(COL_BRASS_OUTER),
-        );
-        push_rect_quad(
-            &mut quads,
-            w,
-            h,
-            wpn_rect.x + wpn_bw,
-            wpn_rect.y + wpn_bw,
-            (wpn_rect.w - 2.0 * wpn_bw).max(1.0),
-            (wpn_rect.h - 2.0 * wpn_bw).max(1.0),
-            rgba_u8_to_f32(COL_WEAPON_PANEL_BG),
-        );
-        let stripe_col = if wpn_rect.holstered {
-            COL_WEAPON_AMBER_ACCENT
-        } else if matches!(telemetry.weapon_ammo, Some((0, _))) {
-            COL_CRIMSON_BRIGHT
-        } else {
-            COL_BRASS_HIGHLIGHT
-        };
-        push_rect_quad(
-            &mut quads,
-            w,
-            h,
-            wpn_rect.x + wpn_bw + (2.0 * layout.scale).max(1.0),
-            wpn_rect.y + wpn_bw + (2.0 * layout.scale).max(1.0),
-            (3.0 * layout.scale).max(1.0),
-            (wpn_rect.h - 2.0 * wpn_bw - (4.0 * layout.scale).max(2.0)).max(1.0),
-            rgba_u8_to_f32(stripe_col),
-        );
-    }
+fn push_weapon_card_quads(ctx: &mut HudOverlayQuadCtx<'_>) {
+    let Some(wpn_rect) =
+        weapon_card_geometry(ctx.viewport[0], ctx.viewport[1], ctx.layout, ctx.telemetry)
+    else {
+        return;
+    };
+    let scale = ctx.layout.scale;
+    let wpn_bw = (1.5 * scale).max(1.0);
+    ctx.rect(
+        wpn_rect.x,
+        wpn_rect.y,
+        wpn_rect.w,
+        wpn_rect.h,
+        COL_BRASS_OUTER,
+    );
+    ctx.rect(
+        wpn_rect.x + wpn_bw,
+        wpn_rect.y + wpn_bw,
+        (wpn_rect.w - 2.0 * wpn_bw).max(1.0),
+        (wpn_rect.h - 2.0 * wpn_bw).max(1.0),
+        COL_WEAPON_PANEL_BG,
+    );
+    let stripe_col = if wpn_rect.holstered {
+        COL_WEAPON_AMBER_ACCENT
+    } else if matches!(ctx.telemetry.weapon_ammo, Some((0, _))) {
+        COL_CRIMSON_BRIGHT
+    } else {
+        COL_BRASS_HIGHLIGHT
+    };
+    ctx.rect(
+        wpn_rect.x + wpn_bw + (2.0 * scale).max(1.0),
+        wpn_rect.y + wpn_bw + (2.0 * scale).max(1.0),
+        (3.0 * scale).max(1.0),
+        (wpn_rect.h - 2.0 * wpn_bw - (4.0 * scale).max(2.0)).max(1.0),
+        stripe_col,
+    );
+}
 
-    // 8. Top-center 1930s crimson/gold mission banner (when mission_banner is non-empty).
-    if let Some(banner) = mission_banner_geometry(viewport[0], viewport[1], &layout, telemetry) {
-        let bn_bw = (1.8 * layout.scale).max(1.0);
-        push_rect_quad(
-            &mut quads,
-            w,
-            h,
-            banner.x,
-            banner.y,
-            banner.w,
-            banner.h,
-            rgba_u8_to_f32(COL_BRASS_HIGHLIGHT),
-        );
-        push_rect_quad(
-            &mut quads,
-            w,
-            h,
-            banner.x + bn_bw,
-            banner.y + bn_bw,
-            (banner.w - 2.0 * bn_bw).max(1.0),
-            (banner.h - 2.0 * bn_bw).max(1.0),
-            rgba_u8_to_f32(COL_MISSION_BANNER_BG),
-        );
-    }
+fn push_mission_banner_quads(ctx: &mut HudOverlayQuadCtx<'_>) {
+    let Some(banner) =
+        mission_banner_geometry(ctx.viewport[0], ctx.viewport[1], ctx.layout, ctx.telemetry)
+    else {
+        return;
+    };
+    let bn_bw = (1.8 * ctx.layout.scale).max(1.0);
+    ctx.rect(
+        banner.x,
+        banner.y,
+        banner.w,
+        banner.h,
+        COL_BRASS_HIGHLIGHT,
+    );
+    ctx.rect(
+        banner.x + bn_bw,
+        banner.y + bn_bw,
+        (banner.w - 2.0 * bn_bw).max(1.0),
+        (banner.h - 2.0 * bn_bw).max(1.0),
+        COL_MISSION_BANNER_BG,
+    );
+}
 
-    // 10. Centered 1930s modal overlay (scene selector, options submenu, or pause menu).
+fn push_modal_overlay_quads(ctx: &mut HudOverlayQuadCtx<'_>) {
+    let telemetry = ctx.telemetry;
+    let [vw, vh] = ctx.viewport;
     let active_modal = telemetry
         .scene_selector
         .as_ref()
         .map(|s| {
-            modal_menu_geometry(
-                viewport[0],
-                viewport[1],
-                &s.title,
-                &s.items,
-                s.selected_index,
-                &s.footer_hint,
-            )
+            modal_menu_geometry(vw, vh, &s.title, &s.items, s.selected_index, &s.footer_hint)
         })
         .or_else(|| {
             telemetry.options_menu.as_ref().map(|o| {
-                modal_menu_geometry(
-                    viewport[0],
-                    viewport[1],
-                    &o.title,
-                    &o.items,
-                    o.selected_index,
-                    &o.footer_hint,
-                )
+                modal_menu_geometry(vw, vh, &o.title, &o.items, o.selected_index, &o.footer_hint)
             })
         })
         .or_else(|| {
             telemetry.pause_menu.as_ref().map(|p| {
-                modal_menu_geometry(
-                    viewport[0],
-                    viewport[1],
-                    &p.title,
-                    &p.items,
-                    p.selected_index,
-                    &p.footer_hint,
-                )
+                modal_menu_geometry(vw, vh, &p.title, &p.items, p.selected_index, &p.footer_hint)
             })
         });
-    if let Some(modal) = active_modal {
-        push_rect_quad(
-            &mut quads,
-            w,
-            h,
-            0.0,
-            0.0,
-            w,
-            h,
-            rgba_u8_to_f32(COL_MODAL_SCRIM),
-        );
-        let mbw = (2.0 * modal.scale).max(1.0);
-        push_rect_quad(
-            &mut quads,
-            w,
-            h,
-            modal.x,
-            modal.y,
-            modal.w,
-            modal.h,
-            rgba_u8_to_f32(COL_BRASS_HIGHLIGHT),
-        );
-        push_rect_quad(
-            &mut quads,
-            w,
-            h,
-            modal.x + mbw,
-            modal.y + mbw,
-            (modal.w - 2.0 * mbw).max(1.0),
-            (modal.h - 2.0 * mbw).max(1.0),
-            rgba_u8_to_f32(COL_MODAL_BG),
-        );
-    }
-
-    quads
+    let Some(modal) = active_modal else {
+        return;
+    };
+    let w = ctx.w;
+    let h = ctx.h;
+    ctx.rect(0.0, 0.0, w, h, COL_MODAL_SCRIM);
+    let mbw = (2.0 * modal.scale).max(1.0);
+    ctx.rect(modal.x, modal.y, modal.w, modal.h, COL_BRASS_HIGHLIGHT);
+    ctx.rect(
+        modal.x + mbw,
+        modal.y + mbw,
+        (modal.w - 2.0 * mbw).max(1.0),
+        (modal.h - 2.0 * mbw).max(1.0),
+        COL_MODAL_BG,
+    );
 }
 
 /// Push all GPU overlay quads for `telemetry` into an existing

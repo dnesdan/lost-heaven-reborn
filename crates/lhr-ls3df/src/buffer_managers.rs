@@ -260,7 +260,9 @@ impl ManagerTree {
     }
     // Promote the requested child. Native rotations do not compare payloads.
     fn rotate(&mut self, n: usize, side: usize) {
-        let pivot = self.nodes[n].child[side].unwrap();
+        let Some(pivot) = self.nodes[n].child[side] else {
+            return;
+        };
         let middle = self.nodes[pivot].child[1 - side];
         self.nodes[n].child[side] = middle;
         if let Some(m) = middle {
@@ -288,7 +290,9 @@ impl ManagerTree {
             if !self.nodes[p].red {
                 break;
             }
-            let g = self.nodes[p].parent.unwrap();
+            let Some(g) = self.nodes[p].parent else {
+                break;
+            };
             let s = usize::from(self.nodes[g].child[1] == Some(p));
             let uncle = self.nodes[g].child[1 - s];
             if self.red(uncle) {
@@ -301,8 +305,12 @@ impl ManagerTree {
                     n = p;
                     self.rotate(n, 1 - s);
                 }
-                let p = self.nodes[n].parent.unwrap();
-                let g = self.nodes[p].parent.unwrap();
+                let Some(p) = self.nodes[n].parent else {
+                    break;
+                };
+                let Some(g) = self.nodes[p].parent else {
+                    break;
+                };
                 self.nodes[p].red = false;
                 self.nodes[g].red = true;
                 self.rotate(g, s);
@@ -311,14 +319,12 @@ impl ManagerTree {
         self.paint(self.root, false);
     }
     fn erase(&mut self, key: BufferKey) {
-        let z = self
-            .nodes
-            .iter()
-            .position(|n| n.live && n.key == key)
-            .unwrap();
+        let Some(z) = self.nodes.iter().position(|n| n.live && n.key == key) else {
+            return;
+        };
         let mut y = z;
-        if self.nodes[z].child.iter().all(Option::is_some) {
-            y = self.nodes[z].child[1].unwrap();
+        if let (Some(_), Some(right)) = (self.nodes[z].child[0], self.nodes[z].child[1]) {
+            y = right;
             while let Some(left) = self.nodes[y].child[0] {
                 y = left;
             }
@@ -339,20 +345,24 @@ impl ManagerTree {
                 parent = self.nodes[y].parent;
                 self.replace(y, x);
                 self.nodes[y].child[1] = self.nodes[z].child[1];
-                let r = self.nodes[y].child[1].unwrap();
-                self.nodes[r].parent = Some(y);
+                if let Some(r) = self.nodes[y].child[1] {
+                    self.nodes[r].parent = Some(y);
+                }
             }
             self.replace(z, Some(y));
             self.nodes[y].child[0] = self.nodes[z].child[0];
-            let l = self.nodes[y].child[0].unwrap();
-            self.nodes[l].parent = Some(y);
+            if let Some(l) = self.nodes[y].child[0] {
+                self.nodes[l].parent = Some(y);
+            }
             self.nodes[y].red = self.nodes[z].red;
         }
         self.nodes[z].live = false;
         if !was_red {
             let mut x = x;
             while x != self.root && !self.red(x) {
-                let p = parent.unwrap();
+                let Some(p) = parent else {
+                    break;
+                };
                 let side = usize::from(self.nodes[p].child[1] == x);
                 let mut sibling = self.nodes[p].child[1 - side];
                 if self.red(sibling) {
@@ -369,7 +379,9 @@ impl ManagerTree {
                     if !self.red(self.child(sibling, 1 - side)) {
                         self.paint(self.child(sibling, side), false);
                         self.paint(sibling, true);
-                        self.rotate(sibling.unwrap(), side);
+                        if let Some(s) = sibling {
+                            self.rotate(s, side);
+                        }
                         sibling = self.nodes[p].child[1 - side];
                     }
                     self.paint(sibling, self.nodes[p].red);
@@ -698,12 +710,13 @@ impl BufferManagers {
     }
     fn insert_free(&mut self, buffer: BufferKey, key: BlockKey) -> Result<(), BufferError> {
         let size = self.block(key)?.count;
-        let position = self
-            .buffer(buffer)?
-            .free_blocks
-            .iter()
-            .position(|k| self.block(*k).unwrap().count > size)
-            .unwrap_or(self.buffer(buffer)?.free_blocks.len());
+        let mut position = self.buffer(buffer)?.free_blocks.len();
+        for (i, &k) in self.buffer(buffer)?.free_blocks.iter().enumerate() {
+            if self.block(k)?.count > size {
+                position = i;
+                break;
+            }
+        }
         self.buffer_mut(buffer)?.free_blocks.insert(position, key);
         Ok(())
     }
@@ -720,11 +733,13 @@ impl BufferManagers {
         if buffer.kind() != owner.kind() {
             return Err(BufferError::WrongKind.into());
         }
-        let chosen = self
-            .buffer(buffer)?
-            .free_blocks
-            .iter()
-            .position(|k| self.block(*k).unwrap().count >= count);
+        let mut chosen = None;
+        for (i, &k) in self.buffer(buffer)?.free_blocks.iter().enumerate() {
+            if self.block(k)?.count >= count {
+                chosen = Some(i);
+                break;
+            }
+        }
         let Some(position) = chosen else {
             return Ok(None);
         };
@@ -947,7 +962,10 @@ impl BufferManagers {
         if key.kind() == BufferKind::Index {
             self.call(backend.recompute_vram())?;
         }
-        let graphics = self.buffer(key)?.graphics.unwrap();
+        let graphics = self
+            .buffer(key)?
+            .graphics
+            .ok_or(BufferError::InvalidLockState)?;
         let data = self.call(backend.lock(graphics, (usage & 0x200) << 4))?;
         self.buffer_mut(key)?.data = Some(data);
         if data.0 == 0 {
@@ -1006,7 +1024,7 @@ impl BufferManagers {
                 let buffer = self.buffer(key)?;
                 let compatible = buffer.usage == usage
                     && buffer.num_free >= count
-                    && vertex.is_none_or(|v| buffer.vertex.unwrap().fvf == v.fvf);
+                    && vertex.is_none_or(|v| buffer.vertex.is_some_and(|bv| bv.fvf == v.fvf));
                 if compatible {
                     if let Some(base) = self.allocate_at(key, owner, count, backend)? {
                         self.publish(owner, key, base)?;
@@ -1074,11 +1092,13 @@ impl BufferManagers {
         backend: &mut B,
     ) -> Result<bool, OperationError<B::Error>> {
         self.available()?;
-        let position = self
-            .buffer(key)?
-            .used_blocks
-            .iter()
-            .position(|b| self.block(*b).unwrap().base == base);
+        let mut position = None;
+        for (i, &b) in self.buffer(key)?.used_blocks.iter().enumerate() {
+            if self.block(b)?.base == base {
+                position = Some(i);
+                break;
+            }
+        }
         let Some(position) = position else {
             return Ok(false);
         };
@@ -1097,21 +1117,17 @@ impl BufferManagers {
         let mut count = size;
         let mut joined = 0;
         loop {
-            let neighbor =
-                self.buffer(key)?
-                    .free_blocks
-                    .iter()
-                    .enumerate()
-                    .find_map(|(index, k)| {
-                        let other = self.block(*k).unwrap();
-                        if other.base == start + count {
-                            Some((index, *k, 1))
-                        } else if other.base + other.count == start {
-                            Some((index, *k, 2))
-                        } else {
-                            None
-                        }
-                    });
+            let mut neighbor = None;
+            for (index, &k) in self.buffer(key)?.free_blocks.iter().enumerate() {
+                let other = self.block(k)?;
+                if other.base == start + count {
+                    neighbor = Some((index, k, 1));
+                    break;
+                } else if other.base + other.count == start {
+                    neighbor = Some((index, k, 2));
+                    break;
+                }
+            }
             let Some((index, neighbor, direction)) = neighbor else {
                 break;
             };
@@ -1258,7 +1274,10 @@ impl BufferManagers {
                 self.call(backend.unlock(graphics))?;
             }
             self.buffer_mut(key)?.data = None;
-            let index = self.buffer(key)?.lock_index.unwrap();
+            let index = self
+                .buffer(key)?
+                .lock_index
+                .ok_or(BufferError::InvalidLockState)?;
             let moved = *self
                 .locked(key.kind())
                 .last()
@@ -1286,10 +1305,18 @@ impl BufferManagers {
     ) -> Result<(), OperationError<B::Error>> {
         self.available()?;
         loop {
-            let chosen = self.order(kind).iter().copied().find(|k| {
-                !unused_only
-                    || self.buffer(*k).unwrap().num_free == self.buffer(*k).unwrap().capacity
-            });
+            let mut chosen = None;
+            for &k in self.order(kind) {
+                if !unused_only {
+                    chosen = Some(k);
+                    break;
+                }
+                let buffer = self.buffer(k)?;
+                if buffer.num_free == buffer.capacity {
+                    chosen = Some(k);
+                    break;
+                }
+            }
             let Some(key) = chosen else { break };
             if !unused_only
                 && (!self.buffer(key)?.used_blocks.is_empty()

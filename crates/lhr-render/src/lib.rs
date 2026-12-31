@@ -769,828 +769,63 @@ impl Renderer {
             msaa_x4_formats,
             depth_msaa_x4,
         } = gpu;
-        let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: None,
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: std::num::NonZeroU64::new(80),
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 6,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 7,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
-                            resident::GpuDrawInstance,
-                        >()
-                            as u64),
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 8,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: std::num::NonZeroU64::new(128),
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 9,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
-                            projectors::ProjectorsUniform,
-                        >()
-                            as u64),
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 10,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 11,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let planar_fallback_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Planar reflection fallback 1x1"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &planar_fallback_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &[0u8, 0, 0, 255],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4),
-                rows_per_image: Some(1),
-            },
-            planar_fallback_texture.size(),
-        );
-        let planar_fallback_view = planar_fallback_texture.create_view(&Default::default());
-        let planar_reflection_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("Planar reflection sampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            ..Default::default()
-        });
-        let shadow_fallback_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Sun shadow map fallback 1x1"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let shadow_fallback_view = shadow_fallback_texture.create_view(&Default::default());
-        {
-            let mut init_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Initialize fallback shadow depth"),
-            });
-            let _pass = init_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Clear fallback shadow depth"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &shadow_fallback_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            drop(_pass);
-            queue.submit(Some(init_encoder.finish()));
-        }
-        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("Sun shadow comparison sampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            compare: Some(wgpu::CompareFunction::LessEqual),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            ..Default::default()
-        });
-        let shadow_camera_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("Sun shadow camera layout"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::VERTEX,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 7,
-                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
-                                resident::GpuDrawInstance,
-                            >(
-                            )
-                                as u64),
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 8,
-                        visibility: wgpu::ShaderStages::VERTEX,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: std::num::NonZeroU64::new(128),
-                        },
-                        count: None,
-                    },
-                ],
-            });
-        let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: None,
-            contents: bytemuck::cast_slice(&Mat4::IDENTITY.to_cols_array()),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let lab_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Engine Lab presentation uniform"),
-            size: std::mem::size_of::<lab_environment::LabUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let zero_lights = world_fx::DynamicLightsStorage::default();
-        let dynamic_lights_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Dynamic world lights"),
-            contents: bytemuck::bytes_of(&zero_lights),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        });
-        let zero_dynamic_lights_buffer =
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Zero dynamic lights"),
-                contents: bytemuck::bytes_of(&zero_lights),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-        let identity_draw_instance_buffer =
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Identity draw instance storage"),
-                contents: bytemuck::bytes_of(&resident::GpuDrawInstance::IDENTITY),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-        let identity_bone_palette_buffer =
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Identity bone palette storage"),
-                contents: bytemuck::bytes_of(&resident::GpuBoneMatrixPair::IDENTITY),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-        let resident_instances_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Resident draw instances storage"),
-            size: (resident::INITIAL_RESIDENT_INSTANCES_CAPACITY
-                * std::mem::size_of::<resident::GpuDrawInstance>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let resident_bones_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Resident bone matrices storage"),
-            size: (resident::INITIAL_RESIDENT_BONES_CAPACITY
-                * std::mem::size_of::<resident::GpuBoneMatrixPair>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let zero_projectors = projectors::ProjectorsUniform::default();
-        let projectors_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Scene projectors uniform"),
-            contents: bytemuck::bytes_of(&zero_projectors),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let zero_projectors_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Zero scene projectors uniform"),
-            contents: bytemuck::bytes_of(&zero_projectors),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let (projector_atlas_texture, projector_atlas_view, projector_sampler) =
-            projectors::create_projector_atlas(&device, &queue);
-        let camera_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &camera_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: camera_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: lab_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: dynamic_lights_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&planar_fallback_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&planar_reflection_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&shadow_fallback_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: identity_draw_instance_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: identity_bone_palette_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: projectors_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: wgpu::BindingResource::TextureView(&projector_atlas_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 11,
-                    resource: wgpu::BindingResource::Sampler(&projector_sampler),
-                },
-            ],
-        });
-        let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: None,
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let default_env_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Default env map 1x1 white"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &default_env_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &[255u8, 255, 255, 255],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4),
-                rows_per_image: Some(1),
-            },
-            default_env_texture.size(),
-        );
-        let default_env_view = default_env_texture.create_view(&Default::default());
-        let default_env_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("Default env map sampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            ..Default::default()
-        });
-        let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Original material parameters"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let default_material_uniform =
-            material::MaterialParametersUniform::from_material(RenderMaterial::Legacy);
-        let default_material_buffer =
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Default material uniform"),
-                contents: bytemuck::bytes_of(&default_material_uniform),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-        let default_material_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Default material bind group"),
-            layout: &material_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: default_material_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&default_env_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&default_env_sampler),
-                },
-            ],
-        });
+        let layouts = create_bind_group_layouts(&device);
+        let fallbacks = create_default_fallback_resources(&device, &queue, &layouts.material);
+        let buffers = create_shared_gpu_buffers(&device, &queue);
+        let (camera_group, overlay_group) =
+            create_primary_camera_bind_groups(&device, &layouts.camera, &fallbacks, &buffers);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: None,
             source: wgpu::ShaderSource::Wgsl(include_str!("scene.wgsl").into()),
         });
-        let shadow_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("Sun shadow pipeline layout"),
-                bind_group_layouts: &[&shadow_camera_layout],
-                push_constant_ranges: &[],
-            });
-        let shadow_depth_stencil = Some(wgpu::DepthStencilState {
-            format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: true,
-            depth_compare: wgpu::CompareFunction::LessEqual,
-            stencil: Default::default(),
-            bias: wgpu::DepthBiasState {
-                constant: 2,
-                slope_scale: 1.5,
-                clamp: 0.0,
-            },
-        });
-        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Sun shadow depth pass"),
-            layout: Some(&shadow_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_shadow"),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: 20,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3],
-                }],
-                compilation_options: Default::default(),
-            },
-            fragment: None,
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: shadow_depth_stencil.clone(),
-            multisample: Default::default(),
-            multiview: None,
-            cache: None,
-        });
-        let shadow_skinned_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("Sun shadow skinned depth pass"),
-                layout: Some(&shadow_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_shadow_skinned"),
-                    buffers: &[
-                        wgpu::VertexBufferLayout {
-                            array_stride: 20,
-                            step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &wgpu::vertex_attr_array![0 => Float32x3],
-                        },
-                        wgpu::VertexBufferLayout {
-                            array_stride: std::mem::size_of::<resident::SkinWeightVertex>() as u64,
-                            step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &wgpu::vertex_attr_array![5 => Uint16x2, 6 => Float32],
-                        },
-                    ],
-                    compilation_options: Default::default(),
-                },
-                fragment: None,
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: shadow_depth_stencil.clone(),
-                multisample: Default::default(),
-                multiview: None,
-                cache: None,
-            });
-        let shadow_cutout_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("Sun shadow cutout pipeline layout"),
-                bind_group_layouts: &[&shadow_camera_layout, &texture_layout, &material_layout],
-                push_constant_ranges: &[],
-            });
-        let shadow_cutout_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("Sun shadow alpha cutout pass"),
-                layout: Some(&shadow_cutout_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_shadow_cutout"),
-                    buffers: &[wgpu::VertexBufferLayout {
-                        array_stride: 20,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2],
-                    }],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_shadow_cutout"),
-                    targets: &[],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: shadow_depth_stencil.clone(),
-                multisample: Default::default(),
-                multiview: None,
-                cache: None,
-            });
-        let shadow_cutout_skinned_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("Sun shadow alpha cutout skinned pass"),
-                layout: Some(&shadow_cutout_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_shadow_cutout_skinned"),
-                    buffers: &[
-                        wgpu::VertexBufferLayout {
-                            array_stride: 20,
-                            step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2],
-                        },
-                        wgpu::VertexBufferLayout {
-                            array_stride: std::mem::size_of::<resident::SkinWeightVertex>() as u64,
-                            step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &wgpu::vertex_attr_array![5 => Uint16x2, 6 => Float32],
-                        },
-                    ],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_shadow_cutout"),
-                    targets: &[],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: shadow_depth_stencil,
-                multisample: Default::default(),
-                multiview: None,
-                cache: None,
-            });
-        let (pipeline, backdrop_pipeline, inspection_cutout_pipeline) =
-            build_scene_pipelines(&device, &shader, &camera_layout, &texture_layout, format, 1);
-        let original_pipelines = build_original_pipelines(
+        let shadow_pipelines = build_shadow_pipelines(&device, &shader, &layouts);
+        let (pipeline, backdrop_pipeline, inspection_cutout_pipeline) = build_scene_pipelines(
             &device,
             &shader,
-            &camera_layout,
-            &texture_layout,
-            &material_layout,
+            &layouts.camera,
+            &layouts.texture,
             format,
             1,
         );
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &[&camera_layout, &texture_layout],
-            push_constant_ranges: &[],
-        });
-        let overlay_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: None,
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vertex"),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: 20,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x2],
-                }],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some(if format.is_srgb() {
-                    "fragment"
-                } else {
-                    "fragment_overlay_unorm"
-                }),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview: None,
-            cache: None,
-        });
+        let original_pipelines = build_original_pipelines(
+            &device,
+            &shader,
+            &layouts.camera,
+            &layouts.texture,
+            &layouts.material,
+            format,
+            1,
+        );
+        let overlay_pipeline = build_overlay_pipeline(&device, &shader, &layouts, format);
         let ordered_screen_pipeline = ordered_screen::pipeline(
             &device,
             format,
-            &camera_layout,
-            &texture_layout,
-            &material_layout,
+            &layouts.camera,
+            &layouts.texture,
+            &layouts.material,
         );
-        let overlay_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Screen projection"),
-            contents: bytemuck::cast_slice(&Mat4::IDENTITY.to_cols_array()),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let overlay_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &camera_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: overlay_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: lab_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: zero_dynamic_lights_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&planar_fallback_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&planar_reflection_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&shadow_fallback_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: identity_draw_instance_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: identity_bone_palette_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: zero_projectors_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: wgpu::BindingResource::TextureView(&projector_atlas_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 11,
-                    resource: wgpu::BindingResource::Sampler(&projector_sampler),
-                },
-            ],
-        });
-        let world_fx =
-            world_fx::WorldFxGpu::new(&device, &shader, &camera_layout, &texture_layout, format, 1);
-        let hud_batch = ordered_screen::HudBatchGpu::new(&device, &queue, &texture_layout, format);
-        let weather_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Engine Lab precipitation layout"),
-            bind_group_layouts: &[&camera_layout],
-            push_constant_ranges: &[],
-        });
-        let lab_weather_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Engine Lab screen-space precipitation preview"),
-            layout: Some(&weather_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vertex_weather"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fragment_weather"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview: None,
-            cache: None,
-        });
-        let scene_passes = create_scene_pass_resources(
+        let world_fx = world_fx::WorldFxGpu::new(
             &device,
-            &shadow_camera_layout,
-            &camera_layout,
-            &dynamic_lights_buffer,
-            &zero_dynamic_lights_buffer,
-            &planar_fallback_view,
-            &planar_reflection_sampler,
-            &shadow_fallback_view,
-            &shadow_sampler,
-            &identity_draw_instance_buffer,
-            &identity_bone_palette_buffer,
-            &projectors_buffer,
-            &zero_projectors_buffer,
-            &projector_atlas_view,
-            &projector_sampler,
+            &shader,
+            &layouts.camera,
+            &layouts.texture,
+            format,
+            1,
         );
-        let resident_passes = create_scene_pass_resources(
-            &device,
-            &shadow_camera_layout,
-            &camera_layout,
-            &dynamic_lights_buffer,
-            &zero_dynamic_lights_buffer,
-            &planar_fallback_view,
-            &planar_reflection_sampler,
-            &shadow_fallback_view,
-            &shadow_sampler,
-            &resident_instances_buffer,
-            &resident_bones_buffer,
-            &projectors_buffer,
-            &zero_projectors_buffer,
-            &projector_atlas_view,
-            &projector_sampler,
-        );
+        let hud_batch =
+            ordered_screen::HudBatchGpu::new(&device, &queue, &layouts.texture, format);
+        let lab_weather_pipeline =
+            build_lab_weather_pipeline(&device, &shader, &layouts.camera, format);
+        let (scene_passes, resident_passes) =
+            create_initial_pass_resources(&device, &layouts, &fallbacks, &buffers);
         let mut materials = MaterialCache::new();
         let draws = upload_meshes(
             &device,
             &queue,
-            &texture_layout,
-            &material_layout,
-            &default_env_view,
-            &default_env_sampler,
+            &layouts.texture,
+            &layouts.material,
+            &fallbacks.default_env_view,
+            &fallbacks.default_env_sampler,
             linear,
             1,
             true,
@@ -1608,47 +843,47 @@ impl Renderer {
             inspection_alpha_cutout: false,
             overlay_pipeline,
             ordered_screen_pipeline,
-            overlay_buffer,
+            overlay_buffer: buffers.overlay_buffer,
             overlay_group,
-            camera_layout,
-            shadow_camera_layout,
-            camera_buffer,
+            camera_layout: layouts.camera,
+            shadow_camera_layout: layouts.shadow_camera,
+            camera_buffer: buffers.camera_buffer,
             camera_group,
-            lab_buffer,
-            dynamic_lights_buffer,
-            zero_dynamic_lights_buffer,
-            identity_draw_instance_buffer,
-            identity_bone_palette_buffer,
-            default_material_buffer,
-            default_material_group,
-            default_env_view,
-            default_env_sampler,
-            projectors_buffer,
-            zero_projectors_buffer,
-            projector_atlas_texture,
-            projector_atlas_view,
-            projector_sampler,
+            lab_buffer: buffers.lab_buffer,
+            dynamic_lights_buffer: buffers.dynamic_lights_buffer,
+            zero_dynamic_lights_buffer: buffers.zero_dynamic_lights_buffer,
+            identity_draw_instance_buffer: buffers.identity_draw_instance_buffer,
+            identity_bone_palette_buffer: buffers.identity_bone_palette_buffer,
+            default_material_buffer: fallbacks.default_material_buffer,
+            default_material_group: fallbacks.default_material_group,
+            default_env_view: fallbacks.default_env_view,
+            default_env_sampler: fallbacks.default_env_sampler,
+            projectors_buffer: buffers.projectors_buffer,
+            zero_projectors_buffer: buffers.zero_projectors_buffer,
+            projector_atlas_texture: buffers.projector_atlas_texture,
+            projector_atlas_view: buffers.projector_atlas_view,
+            projector_sampler: buffers.projector_sampler,
             projector_atlas_sources: std::array::from_fn(|_| Weak::new()),
             planar_reflection: PlanarReflectionConfig::default(),
-            planar_fallback_view,
-            planar_reflection_sampler,
+            planar_fallback_view: fallbacks.planar_fallback_view,
+            planar_reflection_sampler: fallbacks.planar_reflection_sampler,
             planar_target: RefCell::new(None),
             shadow_map: ShadowMapConfig::default(),
-            shadow_fallback_view,
-            shadow_sampler,
-            shadow_pipeline,
-            shadow_cutout_pipeline,
-            shadow_skinned_pipeline,
-            shadow_cutout_skinned_pipeline,
+            shadow_fallback_view: fallbacks.shadow_fallback_view,
+            shadow_sampler: fallbacks.shadow_sampler,
+            shadow_pipeline: shadow_pipelines.shadow,
+            shadow_cutout_pipeline: shadow_pipelines.shadow_cutout,
+            shadow_skinned_pipeline: shadow_pipelines.shadow_skinned,
+            shadow_cutout_skinned_pipeline: shadow_pipelines.shadow_cutout_skinned,
             shadow_target: RefCell::new(None),
             scene_passes,
             resident_passes: RefCell::new(resident_passes),
             resident_meshes: Vec::new(),
             resident_free_list: Vec::new(),
             resident_live_count: 0,
-            resident_instances_buffer: RefCell::new(resident_instances_buffer),
+            resident_instances_buffer: RefCell::new(buffers.resident_instances_buffer),
             resident_instances_capacity: Cell::new(resident::INITIAL_RESIDENT_INSTANCES_CAPACITY),
-            resident_bones_buffer: RefCell::new(resident_bones_buffer),
+            resident_bones_buffer: RefCell::new(buffers.resident_bones_buffer),
             resident_bones_capacity: Cell::new(resident::INITIAL_RESIDENT_BONES_CAPACITY),
             target_generation: Cell::new(1),
             world_fx,
@@ -1660,8 +895,8 @@ impl Renderer {
             lab_model_transform: Mat4::IDENTITY,
             lab_hidden_draws: Default::default(),
             draws,
-            texture_layout,
-            material_layout,
+            texture_layout: layouts.texture,
+            material_layout: layouts.material,
             original_pipelines,
             original_skinned_pipelines: RefCell::new(HashMap::new()),
             linear,
@@ -2700,6 +1935,873 @@ fn create_material_sampler(
         },
         ..Default::default()
     })
+}
+
+struct BindGroupLayouts {
+    camera: wgpu::BindGroupLayout,
+    shadow_camera: wgpu::BindGroupLayout,
+    texture: wgpu::BindGroupLayout,
+    material: wgpu::BindGroupLayout,
+}
+
+fn create_camera_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: std::num::NonZeroU64::new(80),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 7,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: std::num::NonZeroU64::new(
+                        std::mem::size_of::<resident::GpuDrawInstance>() as u64,
+                    ),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 8,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: std::num::NonZeroU64::new(128),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 9,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: std::num::NonZeroU64::new(
+                        std::mem::size_of::<projectors::ProjectorsUniform>() as u64,
+                    ),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 10,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 11,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    })
+}
+
+fn create_bind_group_layouts(device: &wgpu::Device) -> BindGroupLayouts {
+    let camera = create_camera_bind_group_layout(device);
+    let shadow_camera = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("Sun shadow camera layout"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 7,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: std::num::NonZeroU64::new(
+                        std::mem::size_of::<resident::GpuDrawInstance>() as u64,
+                    ),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 8,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: std::num::NonZeroU64::new(128),
+                },
+                count: None,
+            },
+        ],
+    });
+    let texture = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let material = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("Original material parameters"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    BindGroupLayouts {
+        camera,
+        shadow_camera,
+        texture,
+        material,
+    }
+}
+
+struct DefaultFallbackResources {
+    planar_fallback_view: wgpu::TextureView,
+    planar_reflection_sampler: wgpu::Sampler,
+    shadow_fallback_view: wgpu::TextureView,
+    shadow_sampler: wgpu::Sampler,
+    default_env_view: wgpu::TextureView,
+    default_env_sampler: wgpu::Sampler,
+    default_material_buffer: wgpu::Buffer,
+    default_material_group: wgpu::BindGroup,
+}
+
+fn create_1x1_rgba_texture_view(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    rgba: [u8; 4],
+) -> wgpu::TextureView {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4),
+            rows_per_image: Some(1),
+        },
+        texture.size(),
+    );
+    texture.create_view(&Default::default())
+}
+
+fn create_default_fallback_resources(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    material_layout: &wgpu::BindGroupLayout,
+) -> DefaultFallbackResources {
+    let planar_fallback_view =
+        create_1x1_rgba_texture_view(device, queue, "Planar reflection fallback 1x1", [0, 0, 0, 255]);
+    let planar_reflection_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("Planar reflection sampler"),
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        ..Default::default()
+    });
+    let shadow_fallback_texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Sun shadow map fallback 1x1"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let shadow_fallback_view = shadow_fallback_texture.create_view(&Default::default());
+    {
+        let mut init_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Initialize fallback shadow depth"),
+        });
+        let _pass = init_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Clear fallback shadow depth"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &shadow_fallback_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        drop(_pass);
+        queue.submit(Some(init_encoder.finish()));
+    }
+    let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("Sun shadow comparison sampler"),
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        compare: Some(wgpu::CompareFunction::LessEqual),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        ..Default::default()
+    });
+    let default_env_view = create_1x1_rgba_texture_view(
+        device,
+        queue,
+        "Default env map 1x1 white",
+        [255, 255, 255, 255],
+    );
+    let default_env_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("Default env map sampler"),
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::FilterMode::Nearest,
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        ..Default::default()
+    });
+    let default_material_uniform =
+        material::MaterialParametersUniform::from_material(RenderMaterial::Legacy);
+    let default_material_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("Default material uniform"),
+        contents: bytemuck::bytes_of(&default_material_uniform),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let default_material_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Default material bind group"),
+        layout: material_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: default_material_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&default_env_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(&default_env_sampler),
+            },
+        ],
+    });
+    DefaultFallbackResources {
+        planar_fallback_view,
+        planar_reflection_sampler,
+        shadow_fallback_view,
+        shadow_sampler,
+        default_env_view,
+        default_env_sampler,
+        default_material_buffer,
+        default_material_group,
+    }
+}
+
+struct SharedGpuBuffers {
+    camera_buffer: wgpu::Buffer,
+    lab_buffer: wgpu::Buffer,
+    overlay_buffer: wgpu::Buffer,
+    dynamic_lights_buffer: wgpu::Buffer,
+    zero_dynamic_lights_buffer: wgpu::Buffer,
+    identity_draw_instance_buffer: wgpu::Buffer,
+    identity_bone_palette_buffer: wgpu::Buffer,
+    resident_instances_buffer: wgpu::Buffer,
+    resident_bones_buffer: wgpu::Buffer,
+    projectors_buffer: wgpu::Buffer,
+    zero_projectors_buffer: wgpu::Buffer,
+    projector_atlas_texture: wgpu::Texture,
+    projector_atlas_view: wgpu::TextureView,
+    projector_sampler: wgpu::Sampler,
+}
+
+fn create_shared_gpu_buffers(device: &wgpu::Device, queue: &wgpu::Queue) -> SharedGpuBuffers {
+    let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        contents: bytemuck::cast_slice(&Mat4::IDENTITY.to_cols_array()),
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    });
+    let lab_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Engine Lab presentation uniform"),
+        size: std::mem::size_of::<lab_environment::LabUniform>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let overlay_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("Screen projection"),
+        contents: bytemuck::cast_slice(&Mat4::IDENTITY.to_cols_array()),
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    });
+    let zero_lights = world_fx::DynamicLightsStorage::default();
+    let dynamic_lights_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("Dynamic world lights"),
+        contents: bytemuck::bytes_of(&zero_lights),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+    });
+    let zero_dynamic_lights_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("Zero dynamic lights"),
+        contents: bytemuck::bytes_of(&zero_lights),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let identity_draw_instance_buffer =
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Identity draw instance storage"),
+            contents: bytemuck::bytes_of(&resident::GpuDrawInstance::IDENTITY),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+    let identity_bone_palette_buffer =
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Identity bone palette storage"),
+            contents: bytemuck::bytes_of(&resident::GpuBoneMatrixPair::IDENTITY),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+    let resident_instances_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Resident draw instances storage"),
+        size: (resident::INITIAL_RESIDENT_INSTANCES_CAPACITY
+            * std::mem::size_of::<resident::GpuDrawInstance>()) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let resident_bones_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Resident bone matrices storage"),
+        size: (resident::INITIAL_RESIDENT_BONES_CAPACITY
+            * std::mem::size_of::<resident::GpuBoneMatrixPair>()) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let zero_projectors = projectors::ProjectorsUniform::default();
+    let projectors_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("Scene projectors uniform"),
+        contents: bytemuck::bytes_of(&zero_projectors),
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    });
+    let zero_projectors_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("Zero scene projectors uniform"),
+        contents: bytemuck::bytes_of(&zero_projectors),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let (projector_atlas_texture, projector_atlas_view, projector_sampler) =
+        projectors::create_projector_atlas(device, queue);
+    SharedGpuBuffers {
+        camera_buffer,
+        lab_buffer,
+        overlay_buffer,
+        dynamic_lights_buffer,
+        zero_dynamic_lights_buffer,
+        identity_draw_instance_buffer,
+        identity_bone_palette_buffer,
+        resident_instances_buffer,
+        resident_bones_buffer,
+        projectors_buffer,
+        zero_projectors_buffer,
+        projector_atlas_texture,
+        projector_atlas_view,
+        projector_sampler,
+    }
+}
+
+fn create_primary_camera_bind_groups(
+    device: &wgpu::Device,
+    camera_layout: &wgpu::BindGroupLayout,
+    fallbacks: &DefaultFallbackResources,
+    buffers: &SharedGpuBuffers,
+) -> (wgpu::BindGroup, wgpu::BindGroup) {
+    let build_group =
+        |camera_buf: &wgpu::Buffer, lights_buf: &wgpu::Buffer, projectors_buf: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: camera_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: camera_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: buffers.lab_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: lights_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(
+                            &fallbacks.planar_fallback_view,
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Sampler(
+                            &fallbacks.planar_reflection_sampler,
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(
+                            &fallbacks.shadow_fallback_view,
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::Sampler(&fallbacks.shadow_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: buffers.identity_draw_instance_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: buffers.identity_bone_palette_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: projectors_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: wgpu::BindingResource::TextureView(&buffers.projector_atlas_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: wgpu::BindingResource::Sampler(&buffers.projector_sampler),
+                    },
+                ],
+            })
+        };
+    let camera_group = build_group(
+        &buffers.camera_buffer,
+        &buffers.dynamic_lights_buffer,
+        &buffers.projectors_buffer,
+    );
+    let overlay_group = build_group(
+        &buffers.overlay_buffer,
+        &buffers.zero_dynamic_lights_buffer,
+        &buffers.zero_projectors_buffer,
+    );
+    (camera_group, overlay_group)
+}
+
+struct ShadowPipelines {
+    shadow: wgpu::RenderPipeline,
+    shadow_skinned: wgpu::RenderPipeline,
+    shadow_cutout: wgpu::RenderPipeline,
+    shadow_cutout_skinned: wgpu::RenderPipeline,
+}
+
+fn build_shadow_pipelines(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    layouts: &BindGroupLayouts,
+) -> ShadowPipelines {
+    let shadow_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("Sun shadow pipeline layout"),
+        bind_group_layouts: &[&layouts.shadow_camera],
+        push_constant_ranges: &[],
+    });
+    let shadow_depth_stencil = Some(wgpu::DepthStencilState {
+        format: wgpu::TextureFormat::Depth32Float,
+        depth_write_enabled: true,
+        depth_compare: wgpu::CompareFunction::LessEqual,
+        stencil: Default::default(),
+        bias: wgpu::DepthBiasState {
+            constant: 2,
+            slope_scale: 1.5,
+            clamp: 0.0,
+        },
+    });
+    let shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("Sun shadow depth pass"),
+        layout: Some(&shadow_pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_shadow"),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: 20,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+            }],
+            compilation_options: Default::default(),
+        },
+        fragment: None,
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: shadow_depth_stencil.clone(),
+        multisample: Default::default(),
+        multiview: None,
+        cache: None,
+    });
+    let shadow_skinned = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("Sun shadow skinned depth pass"),
+        layout: Some(&shadow_pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_shadow_skinned"),
+            buffers: &[
+                wgpu::VertexBufferLayout {
+                    array_stride: 20,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+                },
+                wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<resident::SkinWeightVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![5 => Uint16x2, 6 => Float32],
+                },
+            ],
+            compilation_options: Default::default(),
+        },
+        fragment: None,
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: shadow_depth_stencil.clone(),
+        multisample: Default::default(),
+        multiview: None,
+        cache: None,
+    });
+    let shadow_cutout_pipeline_layout =
+        device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Sun shadow cutout pipeline layout"),
+            bind_group_layouts: &[&layouts.shadow_camera, &layouts.texture, &layouts.material],
+            push_constant_ranges: &[],
+        });
+    let shadow_cutout = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("Sun shadow alpha cutout pass"),
+        layout: Some(&shadow_cutout_pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_shadow_cutout"),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: 20,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2],
+            }],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_shadow_cutout"),
+            targets: &[],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: shadow_depth_stencil.clone(),
+        multisample: Default::default(),
+        multiview: None,
+        cache: None,
+    });
+    let shadow_cutout_skinned = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("Sun shadow alpha cutout skinned pass"),
+        layout: Some(&shadow_cutout_pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_shadow_cutout_skinned"),
+            buffers: &[
+                wgpu::VertexBufferLayout {
+                    array_stride: 20,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2],
+                },
+                wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<resident::SkinWeightVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![5 => Uint16x2, 6 => Float32],
+                },
+            ],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_shadow_cutout"),
+            targets: &[],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: shadow_depth_stencil,
+        multisample: Default::default(),
+        multiview: None,
+        cache: None,
+    });
+    ShadowPipelines {
+        shadow,
+        shadow_skinned,
+        shadow_cutout,
+        shadow_cutout_skinned,
+    }
+}
+
+fn build_overlay_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    layouts: &BindGroupLayouts,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[&layouts.camera, &layouts.texture],
+        push_constant_ranges: &[],
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: None,
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vertex"),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: 20,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x2],
+            }],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(if format.is_srgb() {
+                "fragment"
+            } else {
+                "fragment_overlay_unorm"
+            }),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview: None,
+        cache: None,
+    })
+}
+
+fn build_lab_weather_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    camera_layout: &wgpu::BindGroupLayout,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let weather_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("Engine Lab precipitation layout"),
+        bind_group_layouts: &[camera_layout],
+        push_constant_ranges: &[],
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("Engine Lab screen-space precipitation preview"),
+        layout: Some(&weather_layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vertex_weather"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fragment_weather"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview: None,
+        cache: None,
+    })
+}
+
+fn create_initial_pass_resources(
+    device: &wgpu::Device,
+    layouts: &BindGroupLayouts,
+    fallbacks: &DefaultFallbackResources,
+    buffers: &SharedGpuBuffers,
+) -> (ScenePassResources, ScenePassResources) {
+    let scene_passes = create_scene_pass_resources(
+        device,
+        &layouts.shadow_camera,
+        &layouts.camera,
+        &buffers.dynamic_lights_buffer,
+        &buffers.zero_dynamic_lights_buffer,
+        &fallbacks.planar_fallback_view,
+        &fallbacks.planar_reflection_sampler,
+        &fallbacks.shadow_fallback_view,
+        &fallbacks.shadow_sampler,
+        &buffers.identity_draw_instance_buffer,
+        &buffers.identity_bone_palette_buffer,
+        &buffers.projectors_buffer,
+        &buffers.zero_projectors_buffer,
+        &buffers.projector_atlas_view,
+        &buffers.projector_sampler,
+    );
+    let resident_passes = create_scene_pass_resources(
+        device,
+        &layouts.shadow_camera,
+        &layouts.camera,
+        &buffers.dynamic_lights_buffer,
+        &buffers.zero_dynamic_lights_buffer,
+        &fallbacks.planar_fallback_view,
+        &fallbacks.planar_reflection_sampler,
+        &fallbacks.shadow_fallback_view,
+        &fallbacks.shadow_sampler,
+        &buffers.resident_instances_buffer,
+        &buffers.resident_bones_buffer,
+        &buffers.projectors_buffer,
+        &buffers.zero_projectors_buffer,
+        &buffers.projector_atlas_view,
+        &buffers.projector_sampler,
+    );
+    (scene_passes, resident_passes)
 }
 
 fn build_scene_pipelines(
