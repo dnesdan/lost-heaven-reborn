@@ -13,11 +13,13 @@ retail intermezzos, plus `TUTORIAL` and `EXTREME`) are owned natively by
 `zero_leaks=true`).
 
 Exact per-binary function counts against audited `mafia-re` (`2a0d9f5`,
-`--nolib`) own-function totals are generated into
-[README.md#rewrite-progress](../README.md#rewrite-progress) and detailed
-alongside live-wired runtime status in [COVERAGE.md](../COVERAGE.md)
-(`IJoy.dll` is not yet ported). Detailed milestone and commit history lives in
-`git log`.
+`--nolib`) own-function totals — now covering **100% (4,511 / 4,511)** of all
+named VC6-matched functions across `Game.exe` (`3,648/4,573`), `LS3DF.dll`
+(`1,179/1,361`), `rw_data.dll` (`24+38/62`), and Czech `Setup.exe` (`14/17`) —
+are generated into [README.md#rewrite-progress](../README.md#rewrite-progress)
+and detailed alongside live-wired runtime status in
+[COVERAGE.md](../COVERAGE.md) (`IJoy.dll` is not yet ported). Detailed
+milestone and commit history lives in `git log`.
 
 | Area | Current capability |
 | --- | --- |

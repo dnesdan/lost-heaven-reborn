@@ -2795,6 +2795,73 @@ impl AiPoliceAction {
                 | POLICEACT_F_CHECK_EVEN_SEAT;
             self.seat_reset_time = game_time.saturating_add(3000);
         }
+
+        if !self.tick_members_status(suspect_id, world) {
+            return;
+        }
+        if let Some(car_id) = self.car {
+            if !self.tick_car_occupancy_and_usability(car_id, time, world) {
+                return;
+            }
+        }
+        if let Some(car_id) = self.car {
+            if self.state != POLICEACT_ENDED
+                && !self.tick_car_chase_dispatch(car_id, suspect_id, world)
+            {
+                return;
+            }
+        }
+
+        self.panove_cekam_vas_na_wc_sesynchronizujem_si_cas(time, world);
+
+        let suspect_car_now = world.actors.get(&suspect_id).and_then(|a| a.car);
+        let mut must_enter = true;
+        if self.suspect_car.matches(suspect_car_now) {
+            must_enter = false;
+        }
+        if suspect_car_now.is_none() && self.on_foot {
+            must_enter = false;
+        }
+
+        if !self.tick_pursuit_timeouts(suspect_id, suspect_car_now, must_enter, world) {
+            return;
+        }
+
+        match self.state {
+            POLICEACT_KILL_CAR | POLICEACT_FINE_CAR | POLICEACT_ARREST_CAR => {
+                if self.state == POLICEACT_KILL_CAR && self.block_way_time < game_time {
+                    world.roadblock_requests.push(suspect_id);
+                }
+                if let Some(car_id) = self.car {
+                    let substate = self.substate;
+                    match substate {
+                        POLICEACT_SUB_FOOT => {
+                            self.tick_car_foot_substate(car_id, suspect_id, suspect_car_now, world);
+                        }
+                        POLICEACT_SUB_CAR
+                            if !self.tick_car_chase_status(car_id, suspect_id, world) =>
+                        {
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                if self.block_way_time < game_time {
+                    self.touch_member_logs(suspect_id, world);
+                }
+            }
+            POLICEACT_KILL_FOOT | POLICEACT_FINE_FOOT | POLICEACT_ARREST_FOOT
+                if self.block_way_time < game_time =>
+            {
+                self.touch_member_logs(suspect_id, world);
+            }
+            _ => {}
+        }
+    }
+
+    /// Scans action members for kicking state and removes dead officers.
+    /// Returns `false` if no members remain and the action finished.
+    fn tick_members_status(&mut self, suspect_id: ActorId, world: &mut PoliceWorld) -> bool {
         self.flags &= !POLICEACT_F_KICKING;
         let mut i = self.members.len();
         while i > 0 {
@@ -2822,254 +2889,283 @@ impl AiPoliceAction {
                         }
                     }
                     world.finished_actions.push(self.id);
-                    return;
+                    return false;
                 }
             }
         }
+        true
+    }
 
-        if let Some(car_id) = self.car {
-            let mut outside = self.members.len() as i32;
-            let mut owner_in = false;
-            let owner0 = world.cars.get(&car_id).and_then(|c| c.owner0);
-            for &member_id in self.members.iter().rev() {
-                if let Some(m) = world.actors.get(&member_id) {
-                    if m.ai_substate == ENTITY_SUB_POLICE_RIDE && m.car == Some(car_id) {
-                        outside -= 1;
-                        if Some(member_id) == owner0 {
-                            owner_in = true;
-                        }
+    /// Checks whether all officers are aboard/idle in the squad car and whether the car
+    /// has become unusable. Returns `false` if `tick` should return early.
+    fn tick_car_occupancy_and_usability(
+        &mut self,
+        car_id: ActorId,
+        time: u32,
+        world: &mut PoliceWorld,
+    ) -> bool {
+        let mut outside = self.members.len() as i32;
+        let mut owner_in = false;
+        let owner0 = world.cars.get(&car_id).and_then(|c| c.owner0);
+        for &member_id in self.members.iter().rev() {
+            if let Some(m) = world.actors.get(&member_id) {
+                if m.ai_substate == ENTITY_SUB_POLICE_RIDE && m.car == Some(car_id) {
+                    outside -= 1;
+                    if Some(member_id) == owner0 {
+                        owner_in = true;
                     }
-                    if m.ai_substate == ENTITY_SUB_POLICE_IDLE {
-                        outside -= 1;
-                        if Some(member_id) == owner0 {
-                            owner_in = true;
-                        }
+                }
+                if m.ai_substate == ENTITY_SUB_POLICE_IDLE {
+                    outside -= 1;
+                    if Some(member_id) == owner0 {
+                        owner_in = true;
                     }
                 }
             }
-            if outside == 0 && owner_in {
-                world.change_tables_history.push(true);
-                world.sled_removed.push(car_id);
-                world.coll_frames_removed.push(car_id);
-                let reclaimed = world.cars.get(&car_id).is_some_and(|c| c.traffic_reclaims);
-                if reclaimed {
-                    return;
-                }
-                let speed = world.cars.get(&car_id).map_or(0.0, |c| c.speed);
-                if speed.is_finite() && speed < 1.0 {
-                    if let Some(c) = world.cars.get_mut(&car_id) {
-                        c.police_car = false;
-                    }
-                    self.zbav_se_auta_smrdi(false, world);
-                }
-                return;
+        }
+        if outside == 0 && owner_in {
+            world.change_tables_history.push(true);
+            world.sled_removed.push(car_id);
+            world.coll_frames_removed.push(car_id);
+            let reclaimed = world.cars.get(&car_id).is_some_and(|c| c.traffic_reclaims);
+            if reclaimed {
+                return false;
             }
-            let (wheels_ok, order_ok, car_speed) = match world.cars.get(&car_id) {
-                Some(c) => (
-                    c.is_usable(CARUSABLE_WHEELS),
-                    c.is_usable(CARUSABLE_ORDER),
-                    c.speed,
-                ),
-                None => (false, false, 0.0),
-            };
-            if wheels_ok {
-                self.unusable_time = 0;
-            } else {
-                self.unusable_time = self.unusable_time.saturating_add(time);
-            }
-            if !order_ok {
-                self.unusable_time = 20_000;
-            }
-            if self.unusable_time > 10_000 {
-                world.sled_removed.push(car_id);
+            let speed = world.cars.get(&car_id).map_or(0.0, |c| c.speed);
+            if speed.is_finite() && speed < 1.0 {
                 if let Some(c) = world.cars.get_mut(&car_id) {
-                    c.siren = false;
+                    c.police_car = false;
                 }
-                if car_speed.is_finite() && car_speed < 0.5 {
-                    self.event_vsem(
-                        None,
-                        ENTITY_EVENT_POLICE_GET_OUT,
-                        PoliceEventData::None,
-                        world,
-                    );
-                }
-                let empty_car = self
-                    .members
-                    .iter()
-                    .all(|&mid| world.actors.get(&mid).is_none_or(|a| a.car != Some(car_id)));
-                if empty_car {
-                    self.car = None;
-                    match self.state {
-                        POLICEACT_KILL_CAR => {
-                            self.state = POLICEACT_KILL_FOOT;
-                            self.substate = POLICEACT_SUB_FOOT;
-                        }
-                        POLICEACT_FINE_CAR => {
-                            self.state = POLICEACT_FINE_FOOT;
-                            self.substate = POLICEACT_SUB_FOOT;
-                        }
-                        POLICEACT_ARREST_CAR => {
-                            self.state = POLICEACT_ARREST_FOOT;
-                            self.substate = POLICEACT_SUB_FOOT;
-                        }
-                        POLICEACT_ENDED => {
-                            self.hosi_koncime(None, false, world);
-                            return;
-                        }
-                        _ => {}
+                self.zbav_se_auta_smrdi(false, world);
+            }
+            return false;
+        }
+        let (wheels_ok, order_ok, car_speed) = match world.cars.get(&car_id) {
+            Some(c) => (
+                c.is_usable(CARUSABLE_WHEELS),
+                c.is_usable(CARUSABLE_ORDER),
+                c.speed,
+            ),
+            None => (false, false, 0.0),
+        };
+        if wheels_ok {
+            self.unusable_time = 0;
+        } else {
+            self.unusable_time = self.unusable_time.saturating_add(time);
+        }
+        if !order_ok {
+            self.unusable_time = 20_000;
+        }
+        if self.unusable_time > 10_000 {
+            world.sled_removed.push(car_id);
+            if let Some(c) = world.cars.get_mut(&car_id) {
+                c.siren = false;
+            }
+            if car_speed.is_finite() && car_speed < 0.5 {
+                self.event_vsem(
+                    None,
+                    ENTITY_EVENT_POLICE_GET_OUT,
+                    PoliceEventData::None,
+                    world,
+                );
+            }
+            let empty_car = self
+                .members
+                .iter()
+                .all(|&mid| world.actors.get(&mid).is_none_or(|a| a.car != Some(car_id)));
+            if empty_car {
+                self.car = None;
+                match self.state {
+                    POLICEACT_KILL_CAR => {
+                        self.state = POLICEACT_KILL_FOOT;
+                        self.substate = POLICEACT_SUB_FOOT;
                     }
+                    POLICEACT_FINE_CAR => {
+                        self.state = POLICEACT_FINE_FOOT;
+                        self.substate = POLICEACT_SUB_FOOT;
+                    }
+                    POLICEACT_ARREST_CAR => {
+                        self.state = POLICEACT_ARREST_FOOT;
+                        self.substate = POLICEACT_SUB_FOOT;
+                    }
+                    POLICEACT_ENDED => {
+                        self.hosi_koncime(None, false, world);
+                        return false;
+                    }
+                    _ => {}
                 }
             }
         }
+        true
+    }
 
-        if let Some(car_id) = self.car {
-            if self.state != POLICEACT_ENDED {
-                let vole = world.cars.get(&car_id).map_or(0, |c| c.vole_mode);
-                let human_car = world.actors.get(&suspect_id).and_then(|a| a.car);
-                if !self.suspect_car.matches(human_car) {
-                    if self.substate == POLICEACT_SUB_CAR {
-                        if self.last_pos_time > 0 {
-                            if vole == 1 || vole == 3 {
-                                world.change_tables_history.push(false);
-                                world.sled_removed.push(car_id);
-                                world.sled_hunts.push(CarHuntCall {
-                                    car: car_id,
-                                    target: None,
-                                    flags: 0,
-                                    hunt_time: 0,
-                                    pos: self.last_pos,
-                                    speed_factor: world.speed_factor,
-                                });
-                            }
-                        } else {
-                            world.change_tables_history.push(true);
-                            world.sled_removed.push(car_id);
-                            if let Some(c) = world.cars.get_mut(&car_id) {
-                                c.siren = false;
-                            }
-                            self.hosi_koncime(None, false, world);
-                            return;
-                        }
-                    }
-                } else if vole != 0 {
-                    if (2..=4).contains(&vole) {
-                        let (hunt_flags, hunt_time) = match self.state {
-                            POLICEACT_KILL_CAR => (SLEDF_BOKOVKA, 60),
-                            POLICEACT_FINE_CAR => (SLEDF_ZPET_NI_KROK, 15),
-                            POLICEACT_ARREST_CAR => (SLEDF_ROBERTEK, 30),
-                            _ => (0, 15),
-                        };
-                        if let Some(c) = world.cars.get_mut(&car_id) {
-                            c.siren = true;
-                        }
-                        world.change_tables_history.push(true);
+    fn start_car_hunt(
+        &self,
+        car_id: ActorId,
+        suspect_id: ActorId,
+        hunt_times: [u32; 3],
+        remove_coll: bool,
+        world: &mut PoliceWorld,
+    ) {
+        let (hunt_flags, hunt_time) = match self.state {
+            POLICEACT_KILL_CAR => (SLEDF_BOKOVKA, hunt_times[0]),
+            POLICEACT_FINE_CAR => (SLEDF_ZPET_NI_KROK, hunt_times[1]),
+            POLICEACT_ARREST_CAR => (SLEDF_ROBERTEK, hunt_times[2]),
+            _ => (0, 15),
+        };
+        if let Some(c) = world.cars.get_mut(&car_id) {
+            c.siren = true;
+        }
+        world.change_tables_history.push(true);
+        world.sled_removed.push(car_id);
+        world.sled_hunts.push(CarHuntCall {
+            car: car_id,
+            target: Some(suspect_id),
+            flags: hunt_flags,
+            hunt_time,
+            pos: Vec3::ZERO,
+            speed_factor: world.speed_factor,
+        });
+        if remove_coll {
+            world.coll_frames_removed.push(car_id);
+        }
+    }
+
+    /// Dispatches or updates `C_sledovacka` chase orders for the squad car.
+    /// Returns `false` if the action ended because the suspect vehicle was lost.
+    fn tick_car_chase_dispatch(
+        &mut self,
+        car_id: ActorId,
+        suspect_id: ActorId,
+        world: &mut PoliceWorld,
+    ) -> bool {
+        let vole = world.cars.get(&car_id).map_or(0, |c| c.vole_mode);
+        let human_car = world.actors.get(&suspect_id).and_then(|a| a.car);
+        if !self.suspect_car.matches(human_car) {
+            if self.substate == POLICEACT_SUB_CAR {
+                if self.last_pos_time > 0 {
+                    if vole == 1 || vole == 3 {
+                        world.change_tables_history.push(false);
                         world.sled_removed.push(car_id);
                         world.sled_hunts.push(CarHuntCall {
                             car: car_id,
-                            target: Some(suspect_id),
-                            flags: hunt_flags,
-                            hunt_time,
-                            pos: Vec3::ZERO,
+                            target: None,
+                            flags: 0,
+                            hunt_time: 0,
+                            pos: self.last_pos,
                             speed_factor: world.speed_factor,
                         });
                     }
-                } else if self.substate != POLICEACT_SUB_FOOT {
-                    let (hunt_flags, hunt_time) = match self.state {
-                        POLICEACT_KILL_CAR => (SLEDF_BOKOVKA, 40),
-                        POLICEACT_FINE_CAR => (SLEDF_ZPET_NI_KROK, 15),
-                        POLICEACT_ARREST_CAR => (SLEDF_ROBERTEK, 23),
-                        _ => (0, 15),
-                    };
-                    if let Some(c) = world.cars.get_mut(&car_id) {
-                        c.siren = true;
-                    }
+                } else {
                     world.change_tables_history.push(true);
                     world.sled_removed.push(car_id);
-                    world.sled_hunts.push(CarHuntCall {
-                        car: car_id,
-                        target: Some(suspect_id),
-                        flags: hunt_flags,
-                        hunt_time,
-                        pos: Vec3::ZERO,
-                        speed_factor: world.speed_factor,
-                    });
-                    world.coll_frames_removed.push(car_id);
+                    if let Some(c) = world.cars.get_mut(&car_id) {
+                        c.siren = false;
+                    }
+                    self.hosi_koncime(None, false, world);
+                    return false;
+                }
+            }
+        } else if vole != 0 {
+            if (2..=4).contains(&vole) {
+                self.start_car_hunt(car_id, suspect_id, [60, 15, 30], false, world);
+            }
+        } else if self.substate != POLICEACT_SUB_FOOT {
+            self.start_car_hunt(car_id, suspect_id, [40, 15, 23], true, world);
+        }
+        true
+    }
+
+    fn emit_for_distant_members(
+        &self,
+        origin: Vec3,
+        max_dist_sq: f32,
+        force: bool,
+        event: u32,
+        world: &mut PoliceWorld,
+    ) {
+        for &member_id in &self.members {
+            if world.actor_pos(member_id).diff(origin).square() > max_dist_sq || force {
+                world.emit_event(member_id, None, event, PoliceEventData::None);
+            }
+        }
+    }
+
+    /// District reporting and lost-sight timeout for `KILL_CAR` / `ARREST_CAR` in car substate.
+    /// Returns `false` if the action ended.
+    fn tick_car_chase_timeout(
+        &mut self,
+        suspect_id: ActorId,
+        must_enter: bool,
+        world: &mut PoliceWorld,
+    ) -> bool {
+        let game_time = world.game_time;
+        if self.seen_time > 40_000 && !world.is_district_wanted(suspect_id) {
+            world.report_to_district(suspect_id);
+        }
+        if game_time.wrapping_sub(self.last_seen) > 30_000 {
+            if let Some(car_id) = self.car {
+                let dist2 = world
+                    .car_pos(car_id)
+                    .diff(world.actor_pos(suspect_id))
+                    .square();
+                if dist2 > 150.0 * 150.0 {
+                    self.hosi_koncime(None, false, world);
+                    return false;
+                }
+                if dist2 > 20.0 * 20.0 || must_enter {
+                    if !world.is_district_wanted(suspect_id) {
+                        world.report_to_district(suspect_id);
+                    }
+                    self.hosi_koncime(None, false, world);
+                    return false;
                 }
             }
         }
+        true
+    }
 
-        self.panove_cekam_vas_na_wc_sesynchronizujem_si_cas(time, world);
-
-        let suspect_car_now = world.actors.get(&suspect_id).and_then(|a| a.car);
-        let mut must_enter = true;
-        if self.suspect_car.matches(suspect_car_now) {
-            must_enter = false;
-        }
-        if suspect_car_now.is_none() && self.on_foot {
-            must_enter = false;
-        }
-
+    /// Handles per-state visibility timeouts, phone calls, district reporting,
+    /// fine-to-arrest speed escalation, and far-officer dismissal.
+    /// Returns `false` if the action ended.
+    fn tick_pursuit_timeouts(
+        &mut self,
+        suspect_id: ActorId,
+        suspect_car_now: Option<ActorId>,
+        must_enter: bool,
+        world: &mut PoliceWorld,
+    ) -> bool {
+        let game_time = world.game_time;
         match self.state {
             POLICEACT_KILL_CAR => {
                 if self.substate == POLICEACT_SUB_CAR {
-                    if self.seen_time > 40_000 && !world.is_district_wanted(suspect_id) {
-                        world.report_to_district(suspect_id);
-                    }
-                    if game_time.wrapping_sub(self.last_seen) > 30_000 {
-                        if let Some(car_id) = self.car {
-                            let dist2 = world
-                                .car_pos(car_id)
-                                .diff(world.actor_pos(suspect_id))
-                                .square();
-                            if dist2 > 150.0 * 150.0 {
-                                self.hosi_koncime(None, false, world);
-                                return;
-                            }
-                            if dist2 > 20.0 * 20.0 || must_enter {
-                                if !world.is_district_wanted(suspect_id) {
-                                    world.report_to_district(suspect_id);
-                                }
-                                self.hosi_koncime(None, false, world);
-                                return;
-                            }
-                        }
-                    }
-                } else {
-                    let dt = game_time.wrapping_sub(self.last_seen);
-                    if !world.is_district_wanted(suspect_id)
-                        && dt > 10_000
-                        && self.next_call_time < game_time
-                    {
-                        self.try_call_police_phone(suspect_id, true, true, must_enter, world);
-                    }
-                    if dt > 40_000 {
-                        let human_pos = world.actor_pos(suspect_id);
-                        for &member_id in &self.members {
-                            let dist2 = world.actor_pos(member_id).diff(human_pos).square();
-                            if dist2 > 20.0 * 20.0 || must_enter {
-                                world.emit_event(
-                                    member_id,
-                                    None,
-                                    ENTITY_EVENT_POLICE_NOCAR,
-                                    PoliceEventData::None,
-                                );
-                            }
-                        }
-                    }
-                    if dt > 5_000 {
-                        let human_pos = world.actor_pos(suspect_id);
-                        for &member_id in &self.members {
-                            let dist2 = world.actor_pos(member_id).diff(human_pos).square();
-                            if dist2 > 200.0 * 200.0 {
-                                world.emit_event(
-                                    member_id,
-                                    None,
-                                    ENTITY_EVENT_POLICE_NOCAR,
-                                    PoliceEventData::None,
-                                );
-                            }
-                        }
-                    }
+                    return self.tick_car_chase_timeout(suspect_id, must_enter, world);
+                }
+                let dt = game_time.wrapping_sub(self.last_seen);
+                if !world.is_district_wanted(suspect_id)
+                    && dt > 10_000
+                    && self.next_call_time < game_time
+                {
+                    self.try_call_police_phone(suspect_id, true, true, must_enter, world);
+                }
+                let human_pos = world.actor_pos(suspect_id);
+                if dt > 40_000 {
+                    self.emit_for_distant_members(
+                        human_pos,
+                        20.0 * 20.0,
+                        must_enter,
+                        ENTITY_EVENT_POLICE_NOCAR,
+                        world,
+                    );
+                }
+                if dt > 5_000 {
+                    self.emit_for_distant_members(
+                        human_pos,
+                        200.0 * 200.0,
+                        false,
+                        ENTITY_EVENT_POLICE_NOCAR,
+                        world,
+                    );
                 }
             }
             POLICEACT_FINE_CAR => {
@@ -3099,102 +3195,62 @@ impl AiPoliceAction {
                                 .square();
                             if dist2 > 150.0 * 150.0 {
                                 self.hosi_koncime(None, false, world);
-                                return;
+                                return false;
                             }
                         }
                     }
                 } else {
                     let dt = game_time.wrapping_sub(self.last_seen);
+                    let human_pos = world.actor_pos(suspect_id);
                     if dt > 15_000 {
-                        let human_pos = world.actor_pos(suspect_id);
-                        for &member_id in &self.members {
-                            let dist2 = world.actor_pos(member_id).diff(human_pos).square();
-                            if dist2 > 20.0 * 20.0 || must_enter {
-                                world.emit_event(
-                                    member_id,
-                                    None,
-                                    ENTITY_EVENT_POLICE_NOCAR,
-                                    PoliceEventData::None,
-                                );
-                            }
-                        }
+                        self.emit_for_distant_members(
+                            human_pos,
+                            20.0 * 20.0,
+                            must_enter,
+                            ENTITY_EVENT_POLICE_NOCAR,
+                            world,
+                        );
                     }
                     if dt > 5_000 {
-                        let human_pos = world.actor_pos(suspect_id);
-                        for &member_id in &self.members {
-                            let dist2 = world.actor_pos(member_id).diff(human_pos).square();
-                            if dist2 > 200.0 * 200.0 {
-                                world.emit_event(
-                                    member_id,
-                                    None,
-                                    ENTITY_EVENT_POLICE_NOCAR,
-                                    PoliceEventData::None,
-                                );
-                            }
-                        }
+                        self.emit_for_distant_members(
+                            human_pos,
+                            200.0 * 200.0,
+                            false,
+                            ENTITY_EVENT_POLICE_NOCAR,
+                            world,
+                        );
                     }
                 }
             }
             POLICEACT_ARREST_CAR => {
                 if self.substate == POLICEACT_SUB_CAR {
-                    if self.seen_time > 40_000 && !world.is_district_wanted(suspect_id) {
-                        world.report_to_district(suspect_id);
-                    }
-                    if game_time.wrapping_sub(self.last_seen) > 30_000 {
-                        if let Some(car_id) = self.car {
-                            let dist2 = world
-                                .car_pos(car_id)
-                                .diff(world.actor_pos(suspect_id))
-                                .square();
-                            if dist2 > 150.0 * 150.0 {
-                                self.hosi_koncime(None, false, world);
-                                return;
-                            }
-                            if dist2 > 20.0 * 20.0 || must_enter {
-                                if !world.is_district_wanted(suspect_id) {
-                                    world.report_to_district(suspect_id);
-                                }
-                                self.hosi_koncime(None, false, world);
-                                return;
-                            }
-                        }
-                    }
-                } else {
-                    let elapsed = game_time.wrapping_sub(self.last_seen);
-                    if !world.is_district_wanted(suspect_id)
-                        && elapsed > 10_000
-                        && self.next_call_time < game_time
-                    {
-                        self.try_call_police_phone(suspect_id, true, true, must_enter, world);
-                    }
-                    if elapsed > 5_000 {
-                        let human_pos = world.actor_pos(suspect_id);
-                        for &member_id in &self.members {
-                            if world.actor_pos(member_id).diff(human_pos).square() > 200.0 * 200.0 {
-                                world.emit_event(
-                                    member_id,
-                                    None,
-                                    ENTITY_EVENT_POLICE_NOCAR,
-                                    PoliceEventData::None,
-                                );
-                            }
-                        }
-                    }
-                    if elapsed > 30_000 {
-                        let human_pos = world.actor_pos(suspect_id);
-                        for &member_id in &self.members {
-                            if world.actor_pos(member_id).diff(human_pos).square() > 20.0 * 20.0
-                                || must_enter
-                            {
-                                world.emit_event(
-                                    member_id,
-                                    None,
-                                    ENTITY_EVENT_POLICE_NOCAR,
-                                    PoliceEventData::None,
-                                );
-                            }
-                        }
-                    }
+                    return self.tick_car_chase_timeout(suspect_id, must_enter, world);
+                }
+                let elapsed = game_time.wrapping_sub(self.last_seen);
+                if !world.is_district_wanted(suspect_id)
+                    && elapsed > 10_000
+                    && self.next_call_time < game_time
+                {
+                    self.try_call_police_phone(suspect_id, true, true, must_enter, world);
+                }
+                let human_pos = world.actor_pos(suspect_id);
+                if elapsed > 5_000 {
+                    self.emit_for_distant_members(
+                        human_pos,
+                        200.0 * 200.0,
+                        false,
+                        ENTITY_EVENT_POLICE_NOCAR,
+                        world,
+                    );
+                }
+                if elapsed > 30_000 {
+                    self.emit_for_distant_members(
+                        human_pos,
+                        20.0 * 20.0,
+                        must_enter,
+                        ENTITY_EVENT_POLICE_NOCAR,
+                        world,
+                    );
                 }
             }
             POLICEACT_KILL_FOOT => {
@@ -3204,33 +3260,24 @@ impl AiPoliceAction {
                     world.report_to_district(suspect_id);
                 }
                 let elapsed = game_time.wrapping_sub(self.last_seen);
+                let human_pos = world.actor_pos(suspect_id);
                 if elapsed > 40_000 {
-                    let human_pos = world.actor_pos(suspect_id);
-                    for &member_id in &self.members {
-                        if world.actor_pos(member_id).diff(human_pos).square() > 20.0 * 20.0
-                            || must_enter
-                        {
-                            world.emit_event(
-                                member_id,
-                                None,
-                                ENTITY_EVENT_POLICE_LEAVE,
-                                PoliceEventData::None,
-                            );
-                        }
-                    }
+                    self.emit_for_distant_members(
+                        human_pos,
+                        20.0 * 20.0,
+                        must_enter,
+                        ENTITY_EVENT_POLICE_LEAVE,
+                        world,
+                    );
                 }
                 if elapsed > 5_000 {
-                    let human_pos = world.actor_pos(suspect_id);
-                    for &member_id in &self.members {
-                        if world.actor_pos(member_id).diff(human_pos).square() > 200.0 * 200.0 {
-                            world.emit_event(
-                                member_id,
-                                None,
-                                ENTITY_EVENT_POLICE_LEAVE,
-                                PoliceEventData::None,
-                            );
-                        }
-                    }
+                    self.emit_for_distant_members(
+                        human_pos,
+                        200.0 * 200.0,
+                        false,
+                        ENTITY_EVENT_POLICE_LEAVE,
+                        world,
+                    );
                 }
                 if !world.is_district_wanted(suspect_id)
                     && elapsed > 10_000
@@ -3241,33 +3288,24 @@ impl AiPoliceAction {
             }
             POLICEACT_FINE_FOOT => {
                 let elapsed = game_time.wrapping_sub(self.last_seen);
+                let human_pos = world.actor_pos(suspect_id);
                 if elapsed > 15_000 {
-                    let human_pos = world.actor_pos(suspect_id);
-                    for &member_id in &self.members {
-                        if world.actor_pos(member_id).diff(human_pos).square() > 20.0 * 20.0
-                            || must_enter
-                        {
-                            world.emit_event(
-                                member_id,
-                                None,
-                                ENTITY_EVENT_POLICE_LEAVE,
-                                PoliceEventData::None,
-                            );
-                        }
-                    }
+                    self.emit_for_distant_members(
+                        human_pos,
+                        20.0 * 20.0,
+                        must_enter,
+                        ENTITY_EVENT_POLICE_LEAVE,
+                        world,
+                    );
                 }
                 if elapsed > 5_000 {
-                    let human_pos = world.actor_pos(suspect_id);
-                    for &member_id in &self.members {
-                        if world.actor_pos(member_id).diff(human_pos).square() > 200.0 * 200.0 {
-                            world.emit_event(
-                                member_id,
-                                None,
-                                ENTITY_EVENT_POLICE_LEAVE,
-                                PoliceEventData::None,
-                            );
-                        }
-                    }
+                    self.emit_for_distant_members(
+                        human_pos,
+                        200.0 * 200.0,
+                        false,
+                        ENTITY_EVENT_POLICE_LEAVE,
+                        world,
+                    );
                 }
             }
             POLICEACT_ARREST_FOOT => {
@@ -3278,244 +3316,193 @@ impl AiPoliceAction {
                 {
                     self.try_call_police_phone(suspect_id, true, false, must_enter, world);
                 }
+                let human_pos = world.actor_pos(suspect_id);
                 if elapsed > 30_000 {
-                    let human_pos = world.actor_pos(suspect_id);
-                    for &member_id in &self.members {
-                        if world.actor_pos(member_id).diff(human_pos).square() > 20.0 * 20.0
-                            || must_enter
-                        {
-                            world.emit_event(
-                                member_id,
-                                None,
-                                ENTITY_EVENT_POLICE_LEAVE,
-                                PoliceEventData::None,
-                            );
-                        }
-                    }
+                    self.emit_for_distant_members(
+                        human_pos,
+                        20.0 * 20.0,
+                        must_enter,
+                        ENTITY_EVENT_POLICE_LEAVE,
+                        world,
+                    );
                 }
                 if elapsed > 5_000 {
-                    let human_pos = world.actor_pos(suspect_id);
-                    for &member_id in &self.members {
-                        if world.actor_pos(member_id).diff(human_pos).square() > 200.0 * 200.0 {
-                            world.emit_event(
-                                member_id,
-                                None,
-                                ENTITY_EVENT_POLICE_LEAVE,
-                                PoliceEventData::None,
-                            );
-                        }
-                    }
+                    self.emit_for_distant_members(
+                        human_pos,
+                        200.0 * 200.0,
+                        false,
+                        ENTITY_EVENT_POLICE_LEAVE,
+                        world,
+                    );
                 }
             }
             POLICEACT_ENDED => {
-                let cam_pos = world.camera_pos;
-                for &member_id in &self.members {
-                    if world.actor_pos(member_id).diff(cam_pos).square() > 200.0 * 200.0 {
+                self.emit_for_distant_members(
+                    world.camera_pos,
+                    200.0 * 200.0,
+                    false,
+                    ENTITY_EVENT_POLICE_LEAVE,
+                    world,
+                );
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Coordinates boarding the squad car to resume a chase or dismounting to pursue on foot.
+    fn tick_car_foot_substate(
+        &mut self,
+        car_id: ActorId,
+        suspect_id: ActorId,
+        suspect_car_now: Option<ActorId>,
+        world: &mut PoliceWorld,
+    ) {
+        let car_pos = world.car_pos(car_id);
+        let human_pos = world.actor_pos(suspect_id);
+        let dist = human_pos.diff(car_pos).square();
+        let suspect_speed = match suspect_car_now.and_then(|cid| world.cars.get(&cid)) {
+            Some(hc) => match hc.actor_type {
+                ACTOR_CAR => hc.speed,
+                ACTOR_RAILWAY => hc.drive_speed,
+                _ => hc.velocity.magnitude(),
+            },
+            None => 0.0,
+        };
+        let should_board = (suspect_car_now.is_some()
+            && suspect_speed.is_finite()
+            && suspect_speed > 1.4)
+            || dist > 80.0 * 80.0;
+        if should_board {
+            let mut aborted_for_ride = false;
+            let mut outside = 0usize;
+            let members = self.members.clone();
+            for member_id in members {
+                let (m_type, m_sub, m_car, m_pos) = match world.actors.get(&member_id) {
+                    Some(a) => (a.actor_type, a.ai_substate, a.car, a.pos),
+                    None => continue,
+                };
+                if m_type == ACTOR_ENTITY {
+                    if m_sub == ENTITY_SUB_POLICE_RIDE {
+                        aborted_for_ride = true;
+                        break;
+                    }
+                    if m_car != Some(car_id) {
+                        outside += 1;
+                    }
+                    let human_dist = human_pos.diff(m_pos).square();
+                    let car_dist = car_pos.diff(m_pos).square();
+                    if human_dist > car_dist || human_dist > 50.0 * 50.0 {
                         world.emit_event(
                             member_id,
                             None,
-                            ENTITY_EVENT_POLICE_LEAVE,
+                            ENTITY_EVENT_POLICE_TO_CAR,
                             PoliceEventData::None,
                         );
                     }
                 }
             }
+            if !aborted_for_ride && outside == 0 {
+                self.start_car_hunt(car_id, suspect_id, [60, 15, 30], true, world);
+                self.substate = POLICEACT_SUB_CAR;
+            }
+        } else {
+            let members = self.members.clone();
+            for member_id in members {
+                let (m_type, m_sub, m_car) = match world.actors.get(&member_id) {
+                    Some(a) => (a.actor_type, a.ai_substate, a.car),
+                    None => continue,
+                };
+                if m_type == ACTOR_ENTITY {
+                    if m_sub == ENTITY_SUB_POLICE_RIDE {
+                        break;
+                    }
+                    if let Some(mc_id) = m_car {
+                        if let Some(mc) = world.cars.get(&mc_id) {
+                            if mc.actor_type == ACTOR_CAR && mc.speed.is_finite() && mc.speed < 0.5
+                            {
+                                world.emit_event(
+                                    member_id,
+                                    None,
+                                    ENTITY_EVENT_POLICE_GET_OUT,
+                                    PoliceEventData::None,
+                                );
+                            }
+                        }
+                    } else if m_sub == ENTITY_SUB_POLICE_TO_CAR {
+                        let c_speed = world.cars.get(&car_id).map_or(0.0, |c| c.speed);
+                        if c_speed.is_finite() && c_speed < 0.5 {
+                            self.event_vsem(
+                                None,
+                                ENTITY_EVENT_POLICE_GET_OUT,
+                                PoliceEventData::None,
+                                world,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn dismount_from_chase_car(&mut self, car_id: ActorId, world: &mut PoliceWorld) {
+        world.coll_frames_added.push((car_id, 10.0));
+        world.change_tables_history.push(true);
+        world.sled_removed.push(car_id);
+        if let Some(c) = world.cars.get_mut(&car_id) {
+            c.siren = false;
+            c.must_steal = true;
+        }
+        self.event_vsem(
+            None,
+            ENTITY_EVENT_POLICE_GET_OUT,
+            PoliceEventData::None,
+            world,
+        );
+        self.substate = POLICEACT_SUB_FOOT;
+    }
+
+    /// Evaluates active `C_sledovacka` chase completion/failure status.
+    /// Returns `false` if the chase failed and the action ended.
+    fn tick_car_chase_status(
+        &mut self,
+        car_id: ActorId,
+        suspect_id: ActorId,
+        world: &mut PoliceWorld,
+    ) -> bool {
+        let (status, c_speed) = match world.cars.get(&car_id) {
+            Some(c) => (c.sled_status, c.speed),
+            None => (SLED_STATUS_RUNNING, 0.0),
+        };
+        match status {
+            SLED_STATUS_DONE if c_speed.is_finite() && c_speed < 0.5 => {
+                self.dismount_from_chase_car(car_id, world);
+            }
+            SLED_STATUS_FAILED => {
+                world.change_tables_history.push(true);
+                world.sled_removed.push(car_id);
+                if let Some(c) = world.cars.get_mut(&car_id) {
+                    c.siren = false;
+                }
+                self.hosi_koncime(None, false, world);
+                return false;
+            }
+            SLED_STATUS_DRIVER_DEAD | SLED_STATUS_NO_ENERGY
+                if c_speed.is_finite() && c_speed < 0.5 =>
+            {
+                self.dismount_from_chase_car(car_id, world);
+                world.roadblock_requests.push(suspect_id);
+            }
             _ => {}
         }
+        true
+    }
 
-        match self.state {
-            POLICEACT_KILL_CAR | POLICEACT_FINE_CAR | POLICEACT_ARREST_CAR => {
-                if self.state == POLICEACT_KILL_CAR && self.block_way_time < game_time {
-                    world.roadblock_requests.push(suspect_id);
-                }
-                if let Some(car_id) = self.car {
-                    match self.substate {
-                        POLICEACT_SUB_FOOT => {
-                            let car_pos = world.car_pos(car_id);
-                            let human_pos = world.actor_pos(suspect_id);
-                            let dist = human_pos.diff(car_pos).square();
-                            let suspect_speed =
-                                match suspect_car_now.and_then(|cid| world.cars.get(&cid)) {
-                                    Some(hc) => match hc.actor_type {
-                                        ACTOR_CAR => hc.speed,
-                                        ACTOR_RAILWAY => hc.drive_speed,
-                                        _ => hc.velocity.magnitude(),
-                                    },
-                                    None => 0.0,
-                                };
-                            let should_board = (suspect_car_now.is_some()
-                                && suspect_speed.is_finite()
-                                && suspect_speed > 1.4)
-                                || dist > 80.0 * 80.0;
-                            let mut aborted_for_ride = false;
-                            if should_board {
-                                let mut outside = 0usize;
-                                let members = self.members.clone();
-                                for member_id in members {
-                                    let (m_type, m_sub, m_car, m_pos) =
-                                        match world.actors.get(&member_id) {
-                                            Some(a) => (a.actor_type, a.ai_substate, a.car, a.pos),
-                                            None => continue,
-                                        };
-                                    if m_type == ACTOR_ENTITY {
-                                        if m_sub == ENTITY_SUB_POLICE_RIDE {
-                                            aborted_for_ride = true;
-                                            break;
-                                        }
-                                        if m_car != Some(car_id) {
-                                            outside += 1;
-                                        }
-                                        let human_dist = human_pos.diff(m_pos).square();
-                                        let car_dist = car_pos.diff(m_pos).square();
-                                        if human_dist > car_dist || human_dist > 50.0 * 50.0 {
-                                            world.emit_event(
-                                                member_id,
-                                                None,
-                                                ENTITY_EVENT_POLICE_TO_CAR,
-                                                PoliceEventData::None,
-                                            );
-                                        }
-                                    }
-                                }
-                                if !aborted_for_ride && outside == 0 {
-                                    let (hunt_flags, hunt_time) = match self.state {
-                                        POLICEACT_KILL_CAR => (SLEDF_BOKOVKA, 60),
-                                        POLICEACT_FINE_CAR => (SLEDF_ZPET_NI_KROK, 15),
-                                        POLICEACT_ARREST_CAR => (SLEDF_ROBERTEK, 30),
-                                        _ => (0, 15),
-                                    };
-                                    if let Some(c) = world.cars.get_mut(&car_id) {
-                                        c.siren = true;
-                                    }
-                                    world.change_tables_history.push(true);
-                                    world.sled_removed.push(car_id);
-                                    world.sled_hunts.push(CarHuntCall {
-                                        car: car_id,
-                                        target: Some(suspect_id),
-                                        flags: hunt_flags,
-                                        hunt_time,
-                                        pos: Vec3::ZERO,
-                                        speed_factor: world.speed_factor,
-                                    });
-                                    world.coll_frames_removed.push(car_id);
-                                    self.substate = POLICEACT_SUB_CAR;
-                                }
-                            } else {
-                                let members = self.members.clone();
-                                for member_id in members {
-                                    let (m_type, m_sub, m_car) = match world.actors.get(&member_id)
-                                    {
-                                        Some(a) => (a.actor_type, a.ai_substate, a.car),
-                                        None => continue,
-                                    };
-                                    if m_type == ACTOR_ENTITY {
-                                        if m_sub == ENTITY_SUB_POLICE_RIDE {
-                                            break;
-                                        }
-                                        if let Some(mc_id) = m_car {
-                                            if let Some(mc) = world.cars.get(&mc_id) {
-                                                if mc.actor_type == ACTOR_CAR
-                                                    && mc.speed.is_finite()
-                                                    && mc.speed < 0.5
-                                                {
-                                                    world.emit_event(
-                                                        member_id,
-                                                        None,
-                                                        ENTITY_EVENT_POLICE_GET_OUT,
-                                                        PoliceEventData::None,
-                                                    );
-                                                }
-                                            }
-                                        } else if m_sub == ENTITY_SUB_POLICE_TO_CAR {
-                                            let c_speed =
-                                                world.cars.get(&car_id).map_or(0.0, |c| c.speed);
-                                            if c_speed.is_finite() && c_speed < 0.5 {
-                                                self.event_vsem(
-                                                    None,
-                                                    ENTITY_EVENT_POLICE_GET_OUT,
-                                                    PoliceEventData::None,
-                                                    world,
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        POLICEACT_SUB_CAR => {
-                            let (status, c_speed) = match world.cars.get(&car_id) {
-                                Some(c) => (c.sled_status, c.speed),
-                                None => (SLED_STATUS_RUNNING, 0.0),
-                            };
-                            match status {
-                                SLED_STATUS_DONE if c_speed.is_finite() && c_speed < 0.5 => {
-                                    world.coll_frames_added.push((car_id, 10.0));
-                                    world.change_tables_history.push(true);
-                                    world.sled_removed.push(car_id);
-                                    if let Some(c) = world.cars.get_mut(&car_id) {
-                                        c.siren = false;
-                                        c.must_steal = true;
-                                    }
-                                    self.event_vsem(
-                                        None,
-                                        ENTITY_EVENT_POLICE_GET_OUT,
-                                        PoliceEventData::None,
-                                        world,
-                                    );
-                                    self.substate = POLICEACT_SUB_FOOT;
-                                }
-                                SLED_STATUS_FAILED => {
-                                    world.change_tables_history.push(true);
-                                    world.sled_removed.push(car_id);
-                                    if let Some(c) = world.cars.get_mut(&car_id) {
-                                        c.siren = false;
-                                    }
-                                    self.hosi_koncime(None, false, world);
-                                    return;
-                                }
-                                SLED_STATUS_DRIVER_DEAD | SLED_STATUS_NO_ENERGY
-                                    if c_speed.is_finite() && c_speed < 0.5 =>
-                                {
-                                    world.coll_frames_added.push((car_id, 10.0));
-                                    world.change_tables_history.push(true);
-                                    world.sled_removed.push(car_id);
-                                    if let Some(c) = world.cars.get_mut(&car_id) {
-                                        c.siren = false;
-                                        c.must_steal = true;
-                                    }
-                                    self.event_vsem(
-                                        None,
-                                        ENTITY_EVENT_POLICE_GET_OUT,
-                                        PoliceEventData::None,
-                                        world,
-                                    );
-                                    self.substate = POLICEACT_SUB_FOOT;
-                                    world.roadblock_requests.push(suspect_id);
-                                }
-                                _ => {}
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if self.block_way_time < game_time {
-                    for &member_id in &self.members {
-                        if let Some(a) = world.actors.get_mut(&member_id) {
-                            a.log_touches.push(suspect_id);
-                        }
-                    }
-                }
+    fn touch_member_logs(&self, suspect_id: ActorId, world: &mut PoliceWorld) {
+        for &member_id in &self.members {
+            if let Some(a) = world.actors.get_mut(&member_id) {
+                a.log_touches.push(suspect_id);
             }
-            POLICEACT_KILL_FOOT | POLICEACT_FINE_FOOT | POLICEACT_ARREST_FOOT
-                if self.block_way_time < game_time =>
-            {
-                for &member_id in &self.members {
-                    if let Some(a) = world.actors.get_mut(&member_id) {
-                        a.log_touches.push(suspect_id);
-                    }
-                }
-            }
-            _ => {}
         }
     }
 }

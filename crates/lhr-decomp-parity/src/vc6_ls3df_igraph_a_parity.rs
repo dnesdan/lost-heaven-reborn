@@ -3976,10 +3976,12 @@ mod tests {
     #[test]
     fn init_fullscreen_and_accessors_and_close() {
         let mut g = IGraphCore::new();
-        let mut host = MockHost::default();
 
         // Missing DX 8.1 -> UNSUPPORTED
-        host.has_dx81 = false;
+        let mut host = MockHost {
+            has_dx81: false,
+            ..Default::default()
+        };
         assert_eq!(g.init(&mut host, None), I3DERR_UNSUPPORTED);
         assert!(!g.is_init());
         host.has_dx81 = true;

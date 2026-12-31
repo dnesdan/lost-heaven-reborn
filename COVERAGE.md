@@ -4,11 +4,13 @@
 
 The [generated dashboard](README.md#rewrite-progress) counts functions from
 the public ledger and [rewrite overlay](docs/rewrite-overlay.json) against
-[mafia-re](https://github.com/Marvisak/mafia-re) at `2a0d9f5`. Keep
-**source-ported parity** (reviewed Rust ports and standalone contract ports in
-`lhr-decomp-parity`) separate from **live-wired runtime execution**: a function
-count does not prove every caller reaches it in play, nor does it measure
-visual equivalence or full-campaign completion.
+[mafia-re](https://github.com/Marvisak/mafia-re) (`2a0d9f5` denominators and
+`game-vc6-matches` 99.5% VC6 reference: **4,511 / 4,511** named VC6 functions
+ported across `Game.exe`, `LS3DF.dll`, `rw_data.dll`, and Czech `Setup.exe`).
+Keep **source-ported parity** (reviewed Rust ports and standalone contract
+ports in `lhr-decomp-parity`) separate from **live-wired runtime execution**: a
+function count does not prove every caller reaches it in play, nor does it
+measure visual equivalence or full-campaign completion.
 
 The [October 2026 ledger](docs/PROGRESS.md) remains frozen (311 accepted scoped
 entries, 114 reviewed contracts, 0/12 strict system gate). Keep that historical

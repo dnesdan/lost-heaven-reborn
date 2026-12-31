@@ -3803,7 +3803,8 @@ impl EntityCore {
         host.tick_ghost(self.actor_id, now);
         self.tick_scales(time);
 
-        match self.ai_state {
+        let ai_state = self.ai_state;
+        match ai_state {
             ENTITY_STATE_SCRIPT => match self.ai_substate {
                 0 => {
                     self.senses_tick(host);
@@ -3941,29 +3942,27 @@ impl EntityCore {
                             self.action_manager.new_job(job);
                         }
                     }
-                    ENTITY_SUB_HOSTILE_HOSTILE => {
+                    ENTITY_SUB_HOSTILE_HOSTILE
                         if !matches!(
                             self.action_manager.get_base_job(),
                             Some(EntityAction {
                                 action_type: AIACTION_HOSTILECOVERAGE,
                                 ..
                             })
-                        ) {
-                            let job = self.action_manager.make_action(
-                                AIACTION_HOSTILECOVERAGE,
-                                0,
-                                ActionPayload::HostileCoverage { interval: 4000 },
-                            );
-                            self.action_manager.new_job(job);
-                        }
+                        ) =>
+                    {
+                        let job = self.action_manager.make_action(
+                            AIACTION_HOSTILECOVERAGE,
+                            0,
+                            ActionPayload::HostileCoverage { interval: 4000 },
+                        );
+                        self.action_manager.new_job(job);
                     }
                     _ => {}
                 }
             }
-            ENTITY_STATE_POLICE => {
-                if self.ai_police_state(time, host) {
-                    return;
-                }
+            ENTITY_STATE_POLICE if self.ai_police_state(time, host) => {
+                return;
             }
             _ => {}
         }
@@ -5168,11 +5167,9 @@ impl EntityCore {
                             }
                         }
                     }
-                    1 => {
-                        if !host.human_look_to(self.actor_id, self.walk_target, time) {
-                            self.command_state = 2;
-                            host.do_breath(self.actor_id);
-                        }
+                    1 if !host.human_look_to(self.actor_id, self.walk_target, time) => {
+                        self.command_state = 2;
+                        host.do_breath(self.actor_id);
                     }
                     _ => {}
                 }

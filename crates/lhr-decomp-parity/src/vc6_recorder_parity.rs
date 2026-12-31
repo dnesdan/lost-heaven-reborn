@@ -1788,10 +1788,7 @@ impl CutsceneRecorder {
             return;
         }
         if rec.ended == 0 {
-            loop {
-                let Some(next_off) = rec.next else {
-                    break;
-                };
+            while let Some(next_off) = rec.next {
                 let (next_time, next_type) = {
                     let Some(block) = rec.first_block.as_deref() else {
                         break;

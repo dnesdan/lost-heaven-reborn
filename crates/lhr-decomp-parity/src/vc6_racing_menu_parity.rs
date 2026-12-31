@@ -1632,14 +1632,13 @@ impl GmSelectOpponents {
             .racing
             .current_circuit()
             .map_or(0, |c| c.racer_count);
-        let mut id = SELECTOPPONENTS_ITEM;
-        for _ in 0..racers.saturating_sub(1) {
+        for offset in 0..racers.saturating_sub(1) {
+            let id = SELECTOPPONENTS_ITEM + offset;
             self.menu.add_component_below(
                 id,
                 id + 1,
                 LayoutAdjust::new(1, SELECTOPPONENTS_OK, SELECTOPPONENTS_CANCEL, 0),
             );
-            id += 1;
         }
         self.cars = [0; 10];
         let limit = (racers as usize).min(self.cars.len());
@@ -1729,7 +1728,6 @@ impl GmSingleRaceSecond {
             .unwrap_or_default();
 
         if let Some((first, rest)) = best_times.split_first() {
-            let mut n = 2u32;
             self.menu.set_dword(SINGLERACESECOND_TIMES, 1);
             self.menu.set_dword(SINGLERACESECOND_TIME_VALUES, first.time);
             let label = format!(
@@ -1749,21 +1747,27 @@ impl GmSingleRaceSecond {
                 is_human,
             );
 
-            let mut id_number = SINGLERACESECOND_TIMES;
-            let mut id_name = SINGLERACESECOND_TIME_NAMES;
-            let mut id_time = SINGLERACESECOND_TIME_VALUES;
-            for bt in rest {
-                self.menu
-                    .add_component_below(id_number, id_number + 1, LayoutAdjust::none());
-                self.menu
-                    .add_component_below(id_name, id_name + 1, LayoutAdjust::none());
-                self.menu
-                    .add_component_below(id_time, id_time + 1, LayoutAdjust::none());
-                id_number += 1;
-                id_name += 1;
-                id_time += 1;
-                self.menu.set_dword(id_number, n);
-                n += 1;
+            for (i, bt) in rest.iter().enumerate() {
+                let offset = i as u32;
+                let id_number = SINGLERACESECOND_TIMES + offset + 1;
+                let id_name = SINGLERACESECOND_TIME_NAMES + offset + 1;
+                let id_time = SINGLERACESECOND_TIME_VALUES + offset + 1;
+                self.menu.add_component_below(
+                    SINGLERACESECOND_TIMES + offset,
+                    id_number,
+                    LayoutAdjust::none(),
+                );
+                self.menu.add_component_below(
+                    SINGLERACESECOND_TIME_NAMES + offset,
+                    id_name,
+                    LayoutAdjust::none(),
+                );
+                self.menu.add_component_below(
+                    SINGLERACESECOND_TIME_VALUES + offset,
+                    id_time,
+                    LayoutAdjust::none(),
+                );
+                self.menu.set_dword(id_number, offset + 2);
                 self.menu.set_dword(id_time, bt.time);
                 let row_label = format!("{}/{}", bt.name, env.car_db.get_car_name(bt.name_index));
                 self.menu.set_text(id_name, &row_label);
@@ -1776,9 +1780,7 @@ impl GmSingleRaceSecond {
             self.menu.set_hidden(SINGLERACESECOND_TIME_VALUES, false);
         }
 
-        let mut place = 1u32;
-        self.menu.set_dword(SINGLERACESECOND_COMPETITORS, place);
-        place += 1;
+        self.menu.set_dword(SINGLERACESECOND_COMPETITORS, 1);
         let human_label = format!(
             "{}/{}",
             env.racing.human_opponent.name,
@@ -1787,18 +1789,21 @@ impl GmSingleRaceSecond {
         self.menu
             .set_text(SINGLERACESECOND_COMPETITOR_NAMES, &human_label);
 
-        let mut id_number = SINGLERACESECOND_COMPETITORS;
-        let mut id_name = SINGLERACESECOND_COMPETITOR_NAMES;
         let opp_count = env.racing.champ_opponents.len();
-        for _ in 0..opp_count {
+        for i in 0..opp_count {
+            let offset = i as u32;
+            self.menu.add_component_below(
+                SINGLERACESECOND_COMPETITORS + offset,
+                SINGLERACESECOND_COMPETITORS + offset + 1,
+                LayoutAdjust::none(),
+            );
+            self.menu.add_component_below(
+                SINGLERACESECOND_COMPETITOR_NAMES + offset,
+                SINGLERACESECOND_COMPETITOR_NAMES + offset + 1,
+                LayoutAdjust::none(),
+            );
             self.menu
-                .add_component_below(id_number, id_number + 1, LayoutAdjust::none());
-            self.menu
-                .add_component_below(id_name, id_name + 1, LayoutAdjust::none());
-            id_number += 1;
-            id_name += 1;
-            self.menu.set_dword(id_number, place);
-            place += 1;
+                .set_dword(SINGLERACESECOND_COMPETITORS + offset + 1, offset + 2);
         }
         for (i, opponent) in env.racing.champ_opponents.iter().enumerate() {
             let opp_label = format!(
@@ -2491,7 +2496,6 @@ impl GmChampionshipRace {
             .unwrap_or_default();
 
         if let Some((first, rest)) = best_times.split_first() {
-            let mut n = 2u32;
             self.menu.set_dword(CHAMPIONSHIPRACE_TIMES, 1);
             self.menu.set_dword(CHAMPIONSHIPRACE_TIME_VALUES, first.time);
             let label = format!(
@@ -2511,21 +2515,27 @@ impl GmChampionshipRace {
                 is_human,
             );
 
-            let mut id = CHAMPIONSHIPRACE_TIMES;
-            let mut id_name = CHAMPIONSHIPRACE_TIME_NAMES;
-            let mut id_time = CHAMPIONSHIPRACE_TIME_VALUES;
-            for bt in rest {
-                self.menu
-                    .add_component_below(id, id + 1, LayoutAdjust::none());
-                self.menu
-                    .add_component_below(id_name, id_name + 1, LayoutAdjust::none());
-                self.menu
-                    .add_component_below(id_time, id_time + 1, LayoutAdjust::none());
-                id += 1;
-                id_name += 1;
-                id_time += 1;
-                self.menu.set_dword(id, n);
-                n += 1;
+            for (i, bt) in rest.iter().enumerate() {
+                let offset = i as u32;
+                let id = CHAMPIONSHIPRACE_TIMES + offset + 1;
+                let id_name = CHAMPIONSHIPRACE_TIME_NAMES + offset + 1;
+                let id_time = CHAMPIONSHIPRACE_TIME_VALUES + offset + 1;
+                self.menu.add_component_below(
+                    CHAMPIONSHIPRACE_TIMES + offset,
+                    id,
+                    LayoutAdjust::none(),
+                );
+                self.menu.add_component_below(
+                    CHAMPIONSHIPRACE_TIME_NAMES + offset,
+                    id_name,
+                    LayoutAdjust::none(),
+                );
+                self.menu.add_component_below(
+                    CHAMPIONSHIPRACE_TIME_VALUES + offset,
+                    id_time,
+                    LayoutAdjust::none(),
+                );
+                self.menu.set_dword(id, offset + 2);
                 self.menu.set_dword(id_time, bt.time);
                 let row_label = format!("{}/{}", bt.name, env.car_db.get_car_name(bt.name_index));
                 self.menu.set_text(id_name, &row_label);
@@ -2545,7 +2555,6 @@ impl GmChampionshipRace {
 
         match champ_snapshot {
             Some((opponent_count, results)) if opponent_count > 0 => {
-                let mut number = 2u32;
                 self.menu.set_dword(CHAMPIONSHIPRACE_COMPETITORS, 1);
                 for i in 0..opponent_count {
                     self.menu.add_component_below(
@@ -2564,8 +2573,7 @@ impl GmChampionshipRace {
                         LayoutAdjust::none(),
                     );
                     self.menu
-                        .set_dword(CHAMPIONSHIPRACE_COMPETITORS + i + 1, number);
-                    number += 1;
+                        .set_dword(CHAMPIONSHIPRACE_COMPETITORS + i + 1, i + 2);
                 }
                 for j in 0..=opponent_count {
                     let Some(res) = results.get(j as usize) else {

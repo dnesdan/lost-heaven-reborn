@@ -2101,12 +2101,10 @@ impl DogActor {
                                 self.enemy_timer.reset(4000);
                                 self.return_from_attack_ai(env);
                             }
-                            1 => {
-                                if !self.update_path(enemy_pos, env) {
-                                    self.enemy_id = None;
-                                    self.enemy_timer.reset(4000);
-                                    self.return_from_attack_ai(env);
-                                }
+                            1 if !self.update_path(enemy_pos, env) => {
+                                self.enemy_id = None;
+                                self.enemy_timer.reset(4000);
+                                self.return_from_attack_ai(env);
                             }
                             _ => {}
                         }
@@ -2571,9 +2569,7 @@ impl DogActor {
     }
 
     fn release_sounds(&mut self) {
-        for slot in &mut self.sounds {
-            *slot = None;
-        }
+        self.sounds.fill(None);
     }
 
     fn get_sound_mut(&mut self, i: usize, env: &DogEnv) -> Option<&mut DogSoundSlot> {
@@ -3253,14 +3249,12 @@ pub fn dog_notify_callback(
                     }
                 }
             }
-            DOG_NOTE_BARK => {
-                if dog.get_sound_not_playing(2, env) {
-                    dog.init_sound(2, env);
-                    if let Some(s) = dog.get_sound_mut(2, env) {
-                        s.looping = false;
-                        s.playing = true;
-                        s.play_count = s.play_count.saturating_add(1);
-                    }
+            DOG_NOTE_BARK if dog.get_sound_not_playing(2, env) => {
+                dog.init_sound(2, env);
+                if let Some(s) = dog.get_sound_mut(2, env) {
+                    s.looping = false;
+                    s.playing = true;
+                    s.play_count = s.play_count.saturating_add(1);
                 }
             }
             _ => {}

@@ -2730,7 +2730,7 @@ impl RailHuman {
         };
         if let Some(bf) = world.frames.get(&back) {
             let prop = bf.property.as_bytes();
-            if prop.len() > 3 && prop[0].to_ascii_uppercase() == b'B' {
+            if prop.len() > 3 && prop[0].eq_ignore_ascii_case(&b'B') {
                 return true;
             }
         }
@@ -3662,12 +3662,10 @@ impl RailwayCore {
                     }
                 }
 
-                let mut ray_cursor = 0usize;
-                for _ in 0..MAX_WALK_STEPS {
+                for ray_cursor in 0..MAX_WALK_STEPS {
                     let Some(&hit_fid) = world.col_hierarchy_hits.get(ray_cursor) else {
                         break;
                     };
-                    ray_cursor += 1;
 
                     let win_idx = self.glass.windows.iter().position(|w| {
                         w.wagon_num == wagon && w.state != RWINDOW_BROKEN && w.frame == hit_fid
@@ -4119,12 +4117,11 @@ impl RailwayCore {
         let gen_models: Option<Vec<String>> = world
             .actors
             .values()
-            .filter(|a| {
+            .rfind(|a| {
                 a.actor_type == ACTOR_TRAFFIC_GENERATOR
                     && (a.pos - self.base.pos).magnitude() < 1_000_000.0
                     && !a.traffic_models.is_empty()
             })
-            .next_back()
             .map(|a| a.traffic_models.clone());
 
         if let Some(models) = gen_models {
@@ -4335,14 +4332,12 @@ impl RailwayCore {
         self.dir_deltas.clear();
         self.wagon_angles.clear();
 
-        for wf_opt in self.wagon_frames.drain(..) {
-            if let Some(wfid) = wf_opt {
-                if let Some(wf) = world.frames.get_mut(&wfid) {
-                    wf.actor_id = None;
-                }
-                world.link_frame(wfid, None);
-                world.stored_models.push(wfid);
+        for wfid in self.wagon_frames.drain(..).flatten() {
+            if let Some(wf) = world.frames.get_mut(&wfid) {
+                wf.actor_id = None;
             }
+            world.link_frame(wfid, None);
+            world.stored_models.push(wfid);
         }
         self.wagon_pos.clear();
         self.wagon_dirs.clear();
@@ -4500,16 +4495,16 @@ impl RailwayCore {
                 if traffic {
                     let (dist, stop_type) = self.must_stop(world);
                     match stop_type {
-                        WEBF_STOP => {
-                            if self.state_time > 2000 && dist > 0.0 && self.brake_dist >= dist {
-                                self.safe_speed = 0.0;
-                                self.set_rlw_state(RLW_STOP_SLOW, world);
-                            }
+                        WEBF_STOP
+                            if self.state_time > 2000
+                                && dist > 0.0
+                                && self.brake_dist >= dist =>
+                        {
+                            self.safe_speed = 0.0;
+                            self.set_rlw_state(RLW_STOP_SLOW, world);
                         }
-                        WEBF_SEMAPHORE => {
-                            if dist > 0.0 {
-                                self.set_rlw_state(RLW_SIGNAL_SLOW, world);
-                            }
+                        WEBF_SEMAPHORE if dist > 0.0 => {
+                            self.set_rlw_state(RLW_SIGNAL_SLOW, world);
                         }
                         _ => {}
                     }

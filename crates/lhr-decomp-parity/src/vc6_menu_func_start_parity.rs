@@ -3094,14 +3094,14 @@ impl GmGarageEndOfMission {
         };
         env.car_db.load_details();
         let count = items.len().saturating_sub(discard.len());
-        let mut id = GARAGEENDOFMISSION_ITEM;
-        for _ in 1..count {
+        for id in GARAGEENDOFMISSION_ITEM
+            ..GARAGEENDOFMISSION_ITEM + count.saturating_sub(1) as u32
+        {
             self.menu.pridej_component_pod(
                 id,
                 id + 1,
                 LayoutAdjust::new(GARAGEENDOFMISSION_WINDOW, 0, 0, 0),
             );
-            id += 1;
         }
         let mut shown = 0u32;
         for (j, item) in items.iter().enumerate() {

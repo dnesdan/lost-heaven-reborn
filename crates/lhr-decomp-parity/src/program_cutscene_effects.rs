@@ -1737,11 +1737,533 @@ impl Program {
         true
     }
 
+    const ZERO_PARAM_COMMANDS: &[i32] = &[
+        CMD_RETURN,
+        CMD_END,
+        CMD_DETECTOR_WAITFORHIT,
+        CMD_PROGRAM_STORAGE,
+        CMD_RECCLEAR,
+        CMD_RECWAITFOREND,
+        CMD_RECUNLOAD,
+        CMD_TIMEROFF,
+        CMD_CLEARDIFFERENCES,
+        CMD_BLOCK_END,
+        CMD_DIALOG_END,
+        CMD_GARAGE_GENERATECARS,
+        CMD_GARAGE_RELEASECARS,
+        CMD_GARAGE_CARMANAGER,
+        CMD_GUNSHOP_MENU,
+        CMD_CAMERA_UNLOCK,
+        CMD_FUCKINGBOX_RECOMPILE,
+        CMD_MISSION_OBJECTIVESCLEAR,
+        CMD_USE_LIGHTCACHE,
+        CMD_GARAGE_ADDLASTSTOLEN,
+        CMD_GARAGE_SHOW,
+        CMD_WEATHER_RESET,
+        CMD_ENEMY_BLOCK,
+        CMD_ENEMY_UNBLOCK,
+        CMD_RACING_AUTOINVISIBLE,
+        CMD_NOANIMPRELOAD,
+        CMD_CITYMUSIC_OFF,
+        CMD_CITYMUSIC_ON,
+        CMD_CITYCACHING_TICK,
+        CMD_ACTORLIGHTNESSON,
+        CMD_DETECTOR_CREATEDYNCOLL,
+        CMD_DETECTOR_ERASEDYNCOLL,
+        CMD_SUBTITLE,
+        CMD_PLAY_AVI_INTRO,
+        CMD_CARTRIDGE_INVALIDATE,
+        CMD_FREERIDE_TRAFFSETUP,
+        CMD_M7_ZASTAVZKURVENEPOLISE,
+        CMD_DAN_INTERNAL_1,
+        CMD_DAN_INTERNAL_2,
+    ];
+
+    const ONE_INT_COMMANDS: &[i32] = &[
+        CMD_DIM_FLT,
+        CMD_DIM_FRM,
+        CMD_DIM_ACT,
+        CMD_CALL,
+        CMD_STOPSOUND,
+        CMD_SETCOMPASS,
+        CMD_COMMANDBLOCK,
+        CMD_AIRPLANE_START2,
+        CMD_EVENT_USE_CB,
+        CMD_GAME_NIGHTMISSION,
+        CMD_GETMISSIONNUMBER,
+        CMD_GARAGE_ADDCAR,
+        CMD_GARAGE_DELCAR,
+        CMD_PLAYER_LOCKCONTROLS,
+        CMD_PERSON_STOPANIM,
+        CMD_ENEMY_FORCESCRIPT,
+        CMD_DISABLECOLLS,
+        CMD_STOPPARTICLE,
+        CMD_HUMAN_HOLSTER,
+        CMD_CAMERA_LOCK,
+        CMD_SETMISSIONNAMEID,
+        CMD_MODEL_STOPANIM,
+        CMD_MODEL_DESTROY,
+        CMD_HUMAN_DEATH,
+        CMD_HUMAN_ERASEAB,
+        CMD_HUMAN_CREATEAB,
+        CMD_CAR_FORCESTOP,
+        CMD_INVENTORY_PUSH,
+        CMD_INVENTORY_POP,
+        CMD_FUCKINGBOX_MOVE,
+        CMD_MISSION_OBJECTIVES,
+        CMD_MISSION_OBJECTIVESREMOVE,
+        CMD_RACING_MISSION6_START,
+        CMD_CAR_EXPLOSION,
+        CMD_CAR_REMOVE_DRIVER,
+        CMD_SETMODELTOCAR,
+        CMD_STREAM_PLAY,
+        CMD_STREAM_PAUSE,
+        CMD_STREAM_STOP,
+        CMD_STREAM_DESTROY,
+        CMD_HUMAN_FORCEFALL,
+        CMD_DESTROY_PHYSICALOBJECT,
+        CMD_GETTICKTIME,
+        CMD_GETGAMETIME,
+        CMD_GETACTIVEPLAYER,
+        CMD_SETCITYTRAFFICVISIBLE,
+        CMD_CHARACTER_PUSH,
+        CMD_CHARACTER_POP,
+        CMD_CONSOLE_ADDTEXT,
+        CMD_ACTOR_DELETE,
+        CMD_HUMAN_RESET,
+        CMD_HUMAN_STOPTALK,
+        CMD_CARDAMAGEVISIBLE,
+        CMD_SUBTITLE_ADD,
+        CMD_MATH_COS,
+        CMD_MATH_SIN,
+        CMD_MATH_ACOS,
+        CMD_MATH_ASIN,
+        CMD_MATH_ATAN,
+        CMD_MATH_ABS,
+        CMD_VECT_NORMALIZE,
+        CMD_VECT_INVERSE,
+        CMD_MATRIX_ZERO,
+        CMD_MATRIX_IDENTITY,
+        CMD_MATRIX_INVERSE,
+        CMD_QUAT_INVERSE,
+        CMD_QUAT_NORMALIZE,
+        CMD_VLVP,
+        CMD_ACTORUPDATEPLACEMENT,
+        CMD_POLICEITCHFORPLAYER,
+        CMD_SETNULLACTOR,
+        CMD_SETNULLFRAME,
+        CMD_SETFREERIDE,
+        CMD_ENABLEMAP,
+        CMD_CAR_CALM,
+        CMD_GETACTIVECAMERA,
+        CMD_PM_SHOWSYMBOL,
+        CMD_PM_SHOWPROGRESS,
+        CMD_PM_SETPROGRESS,
+        CMD_SETFILMMUSIC,
+        CMD_FLOATREG_PUSH,
+        CMD_FLOATREG_POP,
+        CMD_WEATHER_PREPAREBUFFER,
+        CMD_HUMAN_CANDIE,
+        CMD_VERSION_IS_GERMANY,
+        CMD_VERSION_IS_EDITOR,
+        CMD_GARAGE_NEZAHAZUJ,
+        CMD_CAMERA_GETFOV,
+        CMD_FREERIDE_SCOREON,
+        CMD_FREERIDE_SCOREGET,
+        CMD_TAXIDRIVER_ENABLE,
+        CMD_HUMAN_RETURNTOTRAFF,
+        CMD_TIMER_GETINTERVAL,
+        CMD_TIMER_SETINTERVAL,
+        CMD_HUMAN_WAITTOREADY,
+        CMD_ACTOR_ADDDORICI,
+        CMD_CAR_REPAIR,
+        CMD_NPC_SHUTUP,
+        CMD_INVENTORY_CLEAR,
+        CMD_GETLASTSAVENUM,
+        CMD_CAR_SETAXIS,
+        CMD_ISVALIDTAXIPASSENGER,
+    ];
+
+    const TWO_INT_COMMANDS: &[i32] = &[
+        CMD_RND,
+        CMD_FRM_SETON,
+        CMD_FRM_SETON1,
+        CMD_FRM_ISON,
+        CMD_FRM_LINKTO,
+        CMD_PLAYSOUNDEX,
+        CMD_GETSOUNDTIME,
+        CMD_DETECTOR_SETSIGNAL,
+        CMD_SETLMLEVEL,
+        CMD_DOOR_LOCK,
+        CMD_DOOR_OPEN,
+        CMD_DOOR_ENABLEUS,
+        CMD_GETCARDAMAGE,
+        CMD_HUMAN_DELWEAPON,
+        CMD_HUMAN_ACTIVATEWEAPON,
+        CMD_HUMAN_ANYWEAPONINHAND,
+        CMD_HUMAN_ANYWEAPONININVENTORY,
+        CMD_HUMAN_GETITEMINRHAND,
+        CMD_DIALOG_BEGIN,
+        CMD_DIALOG_CAMSWITCH,
+        CMD_HUMAN_SET8SLOT,
+        CMD_HUMAN_GETOWNER,
+        CMD_CAR_SETDESTROYMOTOR,
+        CMD_ACTOR_SETDIR,
+        CMD_ACTOR_SETPOS,
+        CMD_ACTOR_SETPLACEMENT,
+        CMD_SETTIMEOUTEVENT,
+        CMD_SETPLAYERFIREEVENT,
+        CMD_SETPLAYERHORNEVENT,
+        CMD_WINGMAN_DELINDICATOR,
+        CMD_CAR_ENABLEUS,
+        CMD_ISCARUSABLE,
+        CMD_AIRPLANE_ISDESTROYED,
+        CMD_HUMAN_RETURNFROMPANIC,
+        CMD_CAR_GETSPEED,
+        CMD_CAR_BREAKMOTOR,
+        CMD_HUMAN_THROWITEM,
+        CMD_FUCKINGBOX_GETNUMBOX,
+        CMD_FUCKINGBOX_GETNUMDEST,
+        CMD_WAGON_SETEVENT,
+        CMD_WAGON_GETLASTNODE,
+        CMD_CAR_SETSPECCOLL,
+        CMD_CAR_GETSPECCOLL,
+        CMD_HUMAN_FROMCAR,
+        CMD_GETENEMYAISTATE,
+        CMD_GET_PM_CRASHTIME,
+        CMD_GET_PM_FIRETIME,
+        CMD_GET_PM_NUMPREDATORS,
+        CMD_GET_PM_HUMANSTATE,
+        CMD_STREAM_CONNECT,
+        CMD_STREAM_SETLOOP,
+        CMD_STREAM_SETPOS,
+        CMD_STREAM_GETPOS,
+        CMD_SETTANKHITCOUNT,
+        CMD_SETNOANIMHIT,
+        CMD_CARLIGHT_MAIN,
+        CMD_CARLIGHT_LIGHT,
+        CMD_CARLIGHT_INDIC_L,
+        CMD_CARLIGHT_INDIC_R,
+        CMD_CARLIGHT_INDIC_OFF,
+        CMD_CAR_MUSTSTEAL,
+        CMD_GARAGE_CANSTEAL,
+        CMD_CAR_INWATER,
+        CMD_SHOWCARDAMAGE,
+        CMD_HUMAN_HAVEBODY,
+        CMD_GETACTORFRAME,
+        CMD_IFPLAYERSTEALCAR,
+        CMD_INTRO_SUBTITLE_ADD,
+        CMD_FRM_GETDIR,
+        CMD_FRM_SETDIR,
+        CMD_FRM_GETPOS,
+        CMD_FRM_SETPOS,
+        CMD_FRM_GETSCALE,
+        CMD_FRM_SETSCALE,
+        CMD_FRM_GETROT,
+        CMD_FRM_SETROT,
+        CMD_FRM_GETWORLDDIR,
+        CMD_FRM_GETWORLDPOS,
+        CMD_FRM_GETWORLDSCALE,
+        CMD_FRM_GETWORLDROT,
+        CMD_FRM_GETLOCALMATRIX,
+        CMD_FRM_GETWORLDMATRIX,
+        CMD_VECT_COPY,
+        CMD_VECT_MUL_VECT,
+        CMD_VECT_MUL_QUAT,
+        CMD_VECT_MUL_MATRIX,
+        CMD_VECT_ADD_VECT,
+        CMD_VECT_SUB_VECT,
+        CMD_VECT_CROSS,
+        CMD_VECT_MAGNITUDE,
+        CMD_MATRIX_COPY,
+        CMD_MATRIX_MUL,
+        CMD_QUAT_COPY,
+        CMD_QUAT_GETROTMATRIX,
+        CMD_QUAT_ADD,
+        CMD_QUAT_SUB,
+        CMD_QUAT_MUL_QUAT,
+        CMD_QUAT_ROTBYMATRIX,
+        CMD_GETFRAMEFROMACTOR,
+        CMD_SETPLAYERWFALLEVENT,
+        CMD_CAR_INVISIBLE,
+        CMD_CAR_SWITCHSHOWENERGY,
+        CMD_FRAMEISTELEPHONE,
+        CMD_BRIDGE_SHUTDOWN,
+        CMD_FRM_GETPARENT,
+        CMD_SOUND_GETVOLUME,
+        CMD_RACING_CHANGE_MODEL,
+        CMD_CAR_LOCK,
+        CMD_CAR_LOCK_ALL,
+        CMD_GETFILMMUSIC,
+        CMD_HUMAN_GETSEATIDX,
+        CMD_AIRPLANESHOWDAMAGE,
+        CMD_CAR_GETSEATCOUNT,
+        CMD_FRM_SETALPHA,
+        CMD_CAR_UNBREAKABLE,
+        CMD_DOOR_GETSTATE,
+        CMD_CAR_GETMAXLEVELS,
+        CMD_CAR_GETACTLEVEL,
+        CMD_FRM_GETNUMCHILDREN,
+        CMD_GETCARLINENUMFROMTABLE,
+        CMD_ENEMY_GETHOSTILESTATE,
+        CMD_HUMAN_SHUTUP,
+        CMD_PUMPER_CANWORK,
+        CMD_HUMAN_GETACTANIMID,
+    ];
+
+    const THREE_INT_COMMANDS: &[i32] = &[
+        CMD_HUMAN_CANADDWEAPON,
+        CMD_HUMAN_ISWEAPON,
+        CMD_HUMAN_FORCE_SETTOCAR,
+        CMD_WINGMAN_SETINDICATOR,
+        CMD_GETANGLEACTORTOACTOR,
+        CMD_ACTOR_DUPLICATE,
+        CMD_GET_REMOTE_FLOAT,
+        CMD_GET_REMOTE_FRAME,
+        CMD_GET_REMOTE_ACTOR,
+        CMD_SET_REMOTE_FLOAT,
+        CMD_SET_REMOTE_FRAME,
+        CMD_SET_REMOTE_ACTOR,
+        CMD_VECT_ANGLETO,
+        CMD_VECT_ANGLETO_2D,
+        CMD_QUAT_MAKE,
+        CMD_QUAT_SETDIR,
+        CMD_QUAT_EXTRACT,
+        CMD_QUAT_DOT,
+        CMD_COMPAREACTORS,
+        CMD_COMPAREFRAMES,
+        CMD_ISPOINTINSECTOR,
+        CMD_ISPOINTINAREA,
+        CMD_HUMAN_ENTERTOTRUCK,
+        CMD_PHOBJ_IMPULS,
+        CMD_CAR_DISABLE_UO,
+        CMD_POCZKURVENYCHBEDENCAR,
+    ];
+
+    const FOUR_INT_COMMANDS: &[i32] = &[
+        CMD_TIMERON,
+        CMD_HUMAN_ADDWEAPON,
+        CMD_RACING_MISSION6_INIT,
+        CMD_QUAT_SLERP,
+    ];
+
     /// Port of `C_program::DecodeParams` (`Game.exe` RVA `0x61c70`).
     ///
     /// Decodes the parameter list for `ins.command` according to the full 398-command grammar.
     pub fn decode_params(&self, params: &str, ins: &mut Instruction) -> bool {
         let p = Self::extrude_params(params);
+
+        // Fast-path parameterless and fixed-arity integer opcode families.
+        if Self::ZERO_PARAM_COMMANDS.contains(&ins.command) {
+            ins.params = InstructionParams::None;
+            return true;
+        }
+        if let Some(arity) = Self::fixed_int_arity(ins.command) {
+            return Self::decode_fixed_int_params(ins, &p, arity);
+        }
+
+        // Dispatch specialized opcode families.
+        match ins.command {
+            // Control flow, labels, blocks, and script expressions
+            CMD_EVENT
+            | CMD_BLOCK_BEGIN
+            | CMD_LET
+            | CMD_GOTO
+            | CMD_GOSUB
+            | CMD_IF
+            | CMD_IFFLTINRANGE
+            | CMD_DETECTOR_ISSIGNAL
+            | CMD_LABEL => Self::decode_control_flow_params(ins, &p),
+
+            // Variable-arity / defaulted integer lists and special integer encodings
+            CMD_POLICEMANAGER_ON => {
+                Self::decode_defaulted_int_params(ins, &p, 0, &[TEXT_ARRESTED, 0])
+            }
+            CMD_DETECTOR_WAITFORUSE => Self::decode_defaulted_int_params(ins, &p, 0, &[0, 0]),
+            CMD_HUMAN_LOOKTOACTOR | CMD_HUMAN_LOOKTOFRAME => {
+                Self::decode_defaulted_int_params(ins, &p, 1, &[0, -1, 0])
+            }
+            CMD_EMITPARTICLE => Self::decode_defaulted_int_params(ins, &p, 2, &[0, 0, -1]),
+            CMD_HUMAN_SETFIRETARGET => Self::decode_defaulted_int_params(ins, &p, 1, &[0, -1]),
+            CMD_AUTOSAVEGAME | CMD_AUTOSAVEGAMEFULL | CMD_ZATMYSE => {
+                Self::decode_defaulted_int_params(ins, &p, 1, &[0, 500])
+            }
+            CMD_GARAGE_ADDCARIDX => Self::decode_defaulted_int_params(ins, &p, 1, &[0, 0, 0]),
+            CMD_POLICEMANAGER_FORCEARREST => {
+                Self::decode_defaulted_int_params(ins, &p, 2, &[0, 0, 0])
+            }
+            CMD_GETACTORSDIST => Self::decode_defaulted_int_params(ins, &p, 3, &[0, 0, 0, 0]),
+            CMD_HUMAN_UNLINKFROMHAND => {
+                Self::decode_defaulted_int_params(ins, &p, 2, &[0, 0, 0, 0, 0])
+            }
+            CMD_CREATEWEAPONFROMFRAME => {
+                Self::decode_defaulted_int_params(ins, &p, 2, &[0, 0, 0, 0])
+            }
+            CMD_GET_PM_STATE | CMD_GROUP_DISBAND | CMD_HUMAN_HAVEBOX | CMD_HUMAN_TALK => {
+                Self::decode_special_int_params(ins, &p)
+            }
+
+            // Operands, floats, vectors, fades, and mixed int/float parameters
+            CMD_WAIT
+            | CMD_SETMISSIONNUMBER
+            | CMD_CAMERA_SETFOV
+            | CMD_FREERIDE_SCORESET
+            | CMD_FREERIDE_SCOREADD
+            | CMD_POLICE_SPEED_FACTOR => Self::decode_operand_params(ins, &p),
+            CMD_VECT_MUL_SCL
+            | CMD_VECT_ROTATE_2D
+            | CMD_QUAT_MUL_SCL
+            | CMD_SOUND_SETVOLUME
+            | CMD_CAR_SETACTLEVEL
+            | CMD_FRM_GETCHILD => Self::decode_reg_operand_params(ins, &p),
+            CMD_CAR_SETPROJECTOR
+            | CMD_VECT_SET
+            | CMD_SETAIPRIORITY
+            | CMD_EXPLOSION
+            | CMD_POLICEMANAGER_SETSPEED
+            | CMD_CAMERA_SETRANGE
+            | CMD_PLAYSOUNDSTOP
+            | CMD_DETECTOR_INRANGE
+            | CMD_DOOR_SETOPENPOSE
+            | CMD_CAR_SETSPEED
+            | CMD_SOUNDFADE
+            | CMD_STREAM_FADEVOL
+            | CMD_CREATE_PHYSICALOBJECT
+            | CMD_GRABER_SETFOCUS
+            | CMD_CAMERA_SETSWING
+            | CMD_POLICE_SUPPORT
+            | CMD_AIRPLANE_START
+            | CMD_CAR_SETDOOROPEN
+            | CMD_HUMAN_THROWGRENADE => Self::decode_float_and_mixed_params(ins, &p),
+
+            // Quoted names, script text, sounds, events, and mission transitions
+            CMD_MODEL_PLAYANIM
+            | CMD_MODEL_CREATE
+            | CMD_HUMAN_CHANGEMODEL
+            | CMD_FUCKINGBOX_ADD
+            | CMD_FUCKINGBOX_ADD_DEST
+            | CMD_STREAM_CREATE => Self::decode_name_params(ins, &p, true),
+            CMD_FINDFRAME | CMD_FINDACTOR | CMD_RECADDACTOR => {
+                Self::decode_name_params(ins, &p, false)
+            }
+            CMD_CALLSUBROUTINE
+            | CMD_RECLOAD
+            | CMD_RECLOADFULL
+            | CMD_LOADCOLLTREE
+            | CMD_PRELOADMODEL
+            | CMD_LOADDIFFERENCES
+            | CMD_POLICEMANAGER_ADD
+            | CMD_POLICEMANAGER_DEL
+            | CMD_SETTRAFFSECTORSND => Self::decode_quoted_text_params(ins, &p),
+            CMD_PLAYSOUND
+            | CMD_SETEVENT
+            | CMD_SETNPCKILLEVENT
+            | CMD_ENDOFMISSION
+            | CMD_CHANGE_MISSION
+            | CMD_COMPAREOWNERWITHEX
+            | CMD_GARAGE_ENABLESTEAL
+            | CMD_FREERIDE_ENABLECAR => Self::decode_sound_event_mission_params(ins, &p),
+
+            // Character & enemy animation commands
+            CMD_PERSON_PLAYANIM | CMD_HUMAN_CHANGEANIM | CMD_ENEMY_CHANGEANIM => {
+                Self::decode_animation_params(ins, &p)
+            }
+
+            // Named enum lookups and actor/weather properties
+            CMD_ACT_SETSTATE
+            | CMD_CTRL_READ
+            | CMD_CTRL_READEX
+            | CMD_FINDNEARACTOR
+            | CMD_HUMAN_LINKTOHAND
+            | CMD_HUMAN_SETPROPERTY
+            | CMD_HUMAN_GETPROPERTY => Self::decode_property_and_lookup_params(ins, &p),
+            CMD_WEATHER_SETPARAM => Self::decode_weather_set_param(ins, &p),
+
+            _ => false,
+        }
+    }
+
+    fn fixed_int_arity(cmd: i32) -> Option<usize> {
+        if Self::ONE_INT_COMMANDS.contains(&cmd) {
+            Some(1)
+        } else if Self::TWO_INT_COMMANDS.contains(&cmd) {
+            Some(2)
+        } else if Self::THREE_INT_COMMANDS.contains(&cmd) {
+            Some(3)
+        } else if Self::FOUR_INT_COMMANDS.contains(&cmd) {
+            Some(4)
+        } else if cmd == CMD_COLL_TESTLINE {
+            Some(5)
+        } else {
+            None
+        }
+    }
+
+    fn decode_fixed_int_params(ins: &mut Instruction, p: &[&str], count: usize) -> bool {
+        if p.len() != count {
+            return false;
+        }
+        ins.params = InstructionParams::Ints(p.iter().map(|&s| c_atoi(s)).collect());
+        true
+    }
+
+    fn decode_defaulted_int_params(
+        ins: &mut Instruction,
+        p: &[&str],
+        min_args: usize,
+        defaults: &[i32],
+    ) -> bool {
+        let num = p.len();
+        if num < min_args || num > defaults.len() {
+            return false;
+        }
+        let mut values = defaults.to_vec();
+        for (slot, &arg) in values.iter_mut().zip(p.iter()) {
+            *slot = c_atoi(arg);
+        }
+        ins.params = InstructionParams::Ints(values);
+        true
+    }
+
+    fn decode_special_int_params(ins: &mut Instruction, p: &[&str]) -> bool {
+        let num = p.len();
+        match ins.command {
+            CMD_GET_PM_STATE => {
+                if num == 3 {
+                    let v0 = c_atoi(p[0]);
+                    let v1 = c_atoi(p[1]);
+                    let bit = c_atoi(p[2]).clamp(0, 12);
+                    ins.params = InstructionParams::Ints(vec![v0, v1, 1 << bit]);
+                    return true;
+                }
+            }
+            CMD_GROUP_DISBAND => {
+                if num == 1 {
+                    ins.params = InstructionParams::Ints(vec![c_atoi(p[0]), 0, 0]);
+                    return true;
+                }
+            }
+            CMD_HUMAN_HAVEBOX => {
+                // Preserves original Game.exe quirk: third value reads p[1] again when num == 3.
+                if num == 2 || num == 3 {
+                    let v0 = c_atoi(p[0]);
+                    let v1 = c_atoi(p[1]);
+                    let v2 = if num == 2 { -1 } else { c_atoi(p[1]) };
+                    ins.params = InstructionParams::Ints(vec![v0, v1, v2]);
+                    return true;
+                }
+            }
+            CMD_HUMAN_TALK if num == 2 || num == 3 => {
+                let v2 = if num == 3 { c_atoi(p[2]) } else { 0 };
+                ins.params = InstructionParams::Ints(vec![c_atoi(p[0]), c_atoi(p[1]), v2, -1]);
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn decode_control_flow_params(ins: &mut Instruction, p: &[&str]) -> bool {
         let num = p.len();
         match ins.command {
             CMD_EVENT => {
@@ -1782,182 +2304,6 @@ impl Program {
                     return true;
                 }
             }
-            CMD_DIM_FLT
-            | CMD_DIM_FRM
-            | CMD_DIM_ACT
-            | CMD_CALL
-            | CMD_STOPSOUND
-            | CMD_SETCOMPASS
-            | CMD_COMMANDBLOCK
-            | CMD_AIRPLANE_START2
-            | CMD_EVENT_USE_CB
-            | CMD_GAME_NIGHTMISSION
-            | CMD_GETMISSIONNUMBER
-            | CMD_GARAGE_ADDCAR
-            | CMD_GARAGE_DELCAR
-            | CMD_PLAYER_LOCKCONTROLS
-            | CMD_PERSON_STOPANIM
-            | CMD_ENEMY_FORCESCRIPT
-            | CMD_DISABLECOLLS
-            | CMD_STOPPARTICLE
-            | CMD_HUMAN_HOLSTER
-            | CMD_CAMERA_LOCK
-            | CMD_SETMISSIONNAMEID
-            | CMD_MODEL_STOPANIM
-            | CMD_MODEL_DESTROY
-            | CMD_HUMAN_DEATH
-            | CMD_HUMAN_ERASEAB
-            | CMD_HUMAN_CREATEAB
-            | CMD_CAR_FORCESTOP
-            | CMD_INVENTORY_PUSH
-            | CMD_INVENTORY_POP
-            | CMD_FUCKINGBOX_MOVE
-            | CMD_MISSION_OBJECTIVES
-            | CMD_MISSION_OBJECTIVESREMOVE
-            | CMD_RACING_MISSION6_START
-            | CMD_CAR_EXPLOSION
-            | CMD_CAR_REMOVE_DRIVER
-            | CMD_SETMODELTOCAR
-            | CMD_STREAM_PLAY
-            | CMD_STREAM_PAUSE
-            | CMD_STREAM_STOP
-            | CMD_STREAM_DESTROY
-            | CMD_HUMAN_FORCEFALL
-            | CMD_DESTROY_PHYSICALOBJECT
-            | CMD_GETTICKTIME
-            | CMD_GETGAMETIME
-            | CMD_GETACTIVEPLAYER
-            | CMD_SETCITYTRAFFICVISIBLE
-            | CMD_CHARACTER_PUSH
-            | CMD_CHARACTER_POP
-            | CMD_CONSOLE_ADDTEXT
-            | CMD_ACTOR_DELETE
-            | CMD_HUMAN_RESET
-            | CMD_HUMAN_STOPTALK
-            | CMD_CARDAMAGEVISIBLE
-            | CMD_SUBTITLE_ADD
-            | CMD_MATH_COS
-            | CMD_MATH_SIN
-            | CMD_MATH_ACOS
-            | CMD_MATH_ASIN
-            | CMD_MATH_ATAN
-            | CMD_MATH_ABS
-            | CMD_VECT_NORMALIZE
-            | CMD_VECT_INVERSE
-            | CMD_MATRIX_ZERO
-            | CMD_MATRIX_IDENTITY
-            | CMD_MATRIX_INVERSE
-            | CMD_QUAT_INVERSE
-            | CMD_QUAT_NORMALIZE
-            | CMD_VLVP
-            | CMD_ACTORUPDATEPLACEMENT
-            | CMD_POLICEITCHFORPLAYER
-            | CMD_SETNULLACTOR
-            | CMD_SETNULLFRAME
-            | CMD_SETFREERIDE
-            | CMD_ENABLEMAP
-            | CMD_CAR_CALM
-            | CMD_GETACTIVECAMERA
-            | CMD_PM_SHOWSYMBOL
-            | CMD_PM_SHOWPROGRESS
-            | CMD_PM_SETPROGRESS
-            | CMD_SETFILMMUSIC
-            | CMD_FLOATREG_PUSH
-            | CMD_FLOATREG_POP
-            | CMD_WEATHER_PREPAREBUFFER
-            | CMD_HUMAN_CANDIE
-            | CMD_VERSION_IS_GERMANY
-            | CMD_VERSION_IS_EDITOR
-            | CMD_GARAGE_NEZAHAZUJ
-            | CMD_CAMERA_GETFOV
-            | CMD_FREERIDE_SCOREON
-            | CMD_FREERIDE_SCOREGET
-            | CMD_TAXIDRIVER_ENABLE
-            | CMD_HUMAN_RETURNTOTRAFF
-            | CMD_TIMER_GETINTERVAL
-            | CMD_TIMER_SETINTERVAL
-            | CMD_HUMAN_WAITTOREADY
-            | CMD_ACTOR_ADDDORICI
-            | CMD_CAR_REPAIR
-            | CMD_NPC_SHUTUP
-            | CMD_INVENTORY_CLEAR
-            | CMD_GETLASTSAVENUM
-            | CMD_CAR_SETAXIS
-            | CMD_ISVALIDTAXIPASSENGER => {
-                if num == 1 {
-                    ins.params = InstructionParams::Ints(vec![c_atoi(p[0])]);
-                    return true;
-                }
-            }
-            CMD_POLICEMANAGER_ON => {
-                if num <= 2 {
-                    let v0 = if num > 0 { c_atoi(p[0]) } else { TEXT_ARRESTED };
-                    let v1 = if num > 1 { c_atoi(p[1]) } else { 0 };
-                    ins.params = InstructionParams::Ints(vec![v0, v1]);
-                    return true;
-                }
-            }
-            CMD_RETURN
-            | CMD_END
-            | CMD_DETECTOR_WAITFORHIT
-            | CMD_PROGRAM_STORAGE
-            | CMD_RECCLEAR
-            | CMD_RECWAITFOREND
-            | CMD_RECUNLOAD
-            | CMD_TIMEROFF
-            | CMD_CLEARDIFFERENCES
-            | CMD_BLOCK_END
-            | CMD_DIALOG_END
-            | CMD_GARAGE_GENERATECARS
-            | CMD_GARAGE_RELEASECARS
-            | CMD_GARAGE_CARMANAGER
-            | CMD_GUNSHOP_MENU
-            | CMD_CAMERA_UNLOCK
-            | CMD_FUCKINGBOX_RECOMPILE
-            | CMD_MISSION_OBJECTIVESCLEAR
-            | CMD_USE_LIGHTCACHE
-            | CMD_GARAGE_ADDLASTSTOLEN
-            | CMD_GARAGE_SHOW
-            | CMD_WEATHER_RESET
-            | CMD_ENEMY_BLOCK
-            | CMD_ENEMY_UNBLOCK
-            | CMD_RACING_AUTOINVISIBLE
-            | CMD_NOANIMPRELOAD
-            | CMD_CITYMUSIC_OFF
-            | CMD_CITYMUSIC_ON
-            | CMD_CITYCACHING_TICK
-            | CMD_ACTORLIGHTNESSON
-            | CMD_DETECTOR_CREATEDYNCOLL
-            | CMD_DETECTOR_ERASEDYNCOLL
-            | CMD_SUBTITLE
-            | CMD_PLAY_AVI_INTRO
-            | CMD_CARTRIDGE_INVALIDATE
-            | CMD_FREERIDE_TRAFFSETUP
-            | CMD_M7_ZASTAVZKURVENEPOLISE
-            | CMD_DAN_INTERNAL_1
-            | CMD_DAN_INTERNAL_2 => {
-                ins.params = InstructionParams::None;
-                return true;
-            }
-            CMD_DETECTOR_WAITFORUSE => {
-                if num <= 2 {
-                    let v0 = if num > 0 { c_atoi(p[0]) } else { 0 };
-                    let v1 = if num > 1 { c_atoi(p[1]) } else { 0 };
-                    ins.params = InstructionParams::Ints(vec![v0, v1]);
-                    return true;
-                }
-            }
-            CMD_CAR_SETPROJECTOR | CMD_VECT_SET => {
-                if num == 4 {
-                    ins.params = InstructionParams::Vector(VectorParams {
-                        reg: c_atoi(p[0]),
-                        x: c_atof(p[1]),
-                        y: c_atof(p[2]),
-                        z: c_atof(p[3]),
-                    });
-                    return true;
-                }
-            }
             CMD_LET => {
                 if num == 1 {
                     if Self::decode_let(ins, p[0]) {
@@ -1980,21 +2326,6 @@ impl Program {
                     return true;
                 }
             }
-            CMD_WAIT
-            | CMD_SETMISSIONNUMBER
-            | CMD_CAMERA_SETFOV
-            | CMD_FREERIDE_SCORESET
-            | CMD_FREERIDE_SCOREADD
-            | CMD_POLICE_SPEED_FACTOR => {
-                if num == 1 {
-                    let mut op = Operand::default();
-                    if Self::decode_operand(p[0], &mut op.reg, &mut op.value) {
-                        ins.params = InstructionParams::Operand(op);
-                        return true;
-                    }
-                    ins.params = InstructionParams::None;
-                }
-            }
             CMD_IF => {
                 if num == 3 && p[1].len() < LABEL_SIZE && p[2].len() < LABEL_SIZE {
                     if Self::decode_if(ins, p[0]) {
@@ -2005,247 +2336,6 @@ impl Program {
                         return true;
                     }
                     ins.params = InstructionParams::None;
-                }
-            }
-            CMD_HUMAN_LOOKTOACTOR | CMD_HUMAN_LOOKTOFRAME => {
-                if (1..=3).contains(&num) {
-                    let v0 = c_atoi(p[0]);
-                    let v1 = if num > 1 { c_atoi(p[1]) } else { -1 };
-                    let v2 = if num > 2 { c_atoi(p[2]) } else { 0 };
-                    ins.params = InstructionParams::Ints(vec![v0, v1, v2]);
-                    return true;
-                }
-            }
-            CMD_EMITPARTICLE => {
-                if num == 2 || num == 3 {
-                    let v0 = c_atoi(p[0]);
-                    let v1 = c_atoi(p[1]);
-                    let v2 = if num > 2 { c_atoi(p[2]) } else { -1 };
-                    ins.params = InstructionParams::Ints(vec![v0, v1, v2]);
-                    return true;
-                }
-            }
-            CMD_GET_PM_STATE => {
-                if num == 3 {
-                    let v0 = c_atoi(p[0]);
-                    let v1 = c_atoi(p[1]);
-                    let bit = c_atoi(p[2]).clamp(0, 12);
-                    ins.params = InstructionParams::Ints(vec![v0, v1, 1 << bit]);
-                    return true;
-                }
-            }
-            CMD_HUMAN_SETFIRETARGET => {
-                if num == 1 || num == 2 {
-                    let v0 = c_atoi(p[0]);
-                    let v1 = if num == 2 { c_atoi(p[1]) } else { -1 };
-                    ins.params = InstructionParams::Ints(vec![v0, v1]);
-                    return true;
-                }
-            }
-            CMD_GROUP_DISBAND => {
-                if num == 1 {
-                    ins.params = InstructionParams::Ints(vec![c_atoi(p[0]), 0, 0]);
-                    return true;
-                }
-            }
-            CMD_AUTOSAVEGAME | CMD_AUTOSAVEGAMEFULL | CMD_ZATMYSE => {
-                if num == 1 || num == 2 {
-                    let v0 = c_atoi(p[0]);
-                    let v1 = if num == 2 { c_atoi(p[1]) } else { 500 };
-                    ins.params = InstructionParams::Ints(vec![v0, v1]);
-                    return true;
-                }
-            }
-            CMD_RND
-            | CMD_FRM_SETON
-            | CMD_FRM_SETON1
-            | CMD_FRM_ISON
-            | CMD_FRM_LINKTO
-            | CMD_PLAYSOUNDEX
-            | CMD_GETSOUNDTIME
-            | CMD_DETECTOR_SETSIGNAL
-            | CMD_SETLMLEVEL
-            | CMD_DOOR_LOCK
-            | CMD_DOOR_OPEN
-            | CMD_DOOR_ENABLEUS
-            | CMD_GETCARDAMAGE
-            | CMD_HUMAN_DELWEAPON
-            | CMD_HUMAN_ACTIVATEWEAPON
-            | CMD_HUMAN_ANYWEAPONINHAND
-            | CMD_HUMAN_ANYWEAPONININVENTORY
-            | CMD_HUMAN_GETITEMINRHAND
-            | CMD_DIALOG_BEGIN
-            | CMD_DIALOG_CAMSWITCH
-            | CMD_HUMAN_SET8SLOT
-            | CMD_HUMAN_GETOWNER
-            | CMD_CAR_SETDESTROYMOTOR
-            | CMD_ACTOR_SETDIR
-            | CMD_ACTOR_SETPOS
-            | CMD_ACTOR_SETPLACEMENT
-            | CMD_SETTIMEOUTEVENT
-            | CMD_SETPLAYERFIREEVENT
-            | CMD_SETPLAYERHORNEVENT
-            | CMD_WINGMAN_DELINDICATOR
-            | CMD_CAR_ENABLEUS
-            | CMD_ISCARUSABLE
-            | CMD_AIRPLANE_ISDESTROYED
-            | CMD_HUMAN_RETURNFROMPANIC
-            | CMD_CAR_GETSPEED
-            | CMD_CAR_BREAKMOTOR
-            | CMD_HUMAN_THROWITEM
-            | CMD_FUCKINGBOX_GETNUMBOX
-            | CMD_FUCKINGBOX_GETNUMDEST
-            | CMD_WAGON_SETEVENT
-            | CMD_WAGON_GETLASTNODE
-            | CMD_CAR_SETSPECCOLL
-            | CMD_CAR_GETSPECCOLL
-            | CMD_HUMAN_FROMCAR
-            | CMD_GETENEMYAISTATE
-            | CMD_GET_PM_CRASHTIME
-            | CMD_GET_PM_FIRETIME
-            | CMD_GET_PM_NUMPREDATORS
-            | CMD_GET_PM_HUMANSTATE
-            | CMD_STREAM_CONNECT
-            | CMD_STREAM_SETLOOP
-            | CMD_STREAM_SETPOS
-            | CMD_STREAM_GETPOS
-            | CMD_SETTANKHITCOUNT
-            | CMD_SETNOANIMHIT
-            | CMD_CARLIGHT_MAIN
-            | CMD_CARLIGHT_LIGHT
-            | CMD_CARLIGHT_INDIC_L
-            | CMD_CARLIGHT_INDIC_R
-            | CMD_CARLIGHT_INDIC_OFF
-            | CMD_CAR_MUSTSTEAL
-            | CMD_GARAGE_CANSTEAL
-            | CMD_CAR_INWATER
-            | CMD_SHOWCARDAMAGE
-            | CMD_HUMAN_HAVEBODY
-            | CMD_GETACTORFRAME
-            | CMD_IFPLAYERSTEALCAR
-            | CMD_INTRO_SUBTITLE_ADD
-            | CMD_FRM_GETDIR
-            | CMD_FRM_SETDIR
-            | CMD_FRM_GETPOS
-            | CMD_FRM_SETPOS
-            | CMD_FRM_GETSCALE
-            | CMD_FRM_SETSCALE
-            | CMD_FRM_GETROT
-            | CMD_FRM_SETROT
-            | CMD_FRM_GETWORLDDIR
-            | CMD_FRM_GETWORLDPOS
-            | CMD_FRM_GETWORLDSCALE
-            | CMD_FRM_GETWORLDROT
-            | CMD_FRM_GETLOCALMATRIX
-            | CMD_FRM_GETWORLDMATRIX
-            | CMD_VECT_COPY
-            | CMD_VECT_MUL_VECT
-            | CMD_VECT_MUL_QUAT
-            | CMD_VECT_MUL_MATRIX
-            | CMD_VECT_ADD_VECT
-            | CMD_VECT_SUB_VECT
-            | CMD_VECT_CROSS
-            | CMD_VECT_MAGNITUDE
-            | CMD_MATRIX_COPY
-            | CMD_MATRIX_MUL
-            | CMD_QUAT_COPY
-            | CMD_QUAT_GETROTMATRIX
-            | CMD_QUAT_ADD
-            | CMD_QUAT_SUB
-            | CMD_QUAT_MUL_QUAT
-            | CMD_QUAT_ROTBYMATRIX
-            | CMD_GETFRAMEFROMACTOR
-            | CMD_SETPLAYERWFALLEVENT
-            | CMD_CAR_INVISIBLE
-            | CMD_CAR_SWITCHSHOWENERGY
-            | CMD_FRAMEISTELEPHONE
-            | CMD_BRIDGE_SHUTDOWN
-            | CMD_FRM_GETPARENT
-            | CMD_SOUND_GETVOLUME
-            | CMD_RACING_CHANGE_MODEL
-            | CMD_CAR_LOCK
-            | CMD_CAR_LOCK_ALL
-            | CMD_GETFILMMUSIC
-            | CMD_HUMAN_GETSEATIDX
-            | CMD_AIRPLANESHOWDAMAGE
-            | CMD_CAR_GETSEATCOUNT
-            | CMD_FRM_SETALPHA
-            | CMD_CAR_UNBREAKABLE
-            | CMD_DOOR_GETSTATE
-            | CMD_CAR_GETMAXLEVELS
-            | CMD_CAR_GETACTLEVEL
-            | CMD_FRM_GETNUMCHILDREN
-            | CMD_GETCARLINENUMFROMTABLE
-            | CMD_ENEMY_GETHOSTILESTATE
-            | CMD_HUMAN_SHUTUP
-            | CMD_PUMPER_CANWORK
-            | CMD_HUMAN_GETACTANIMID => {
-                if num == 2 {
-                    ins.params = InstructionParams::Ints(vec![c_atoi(p[0]), c_atoi(p[1])]);
-                    return true;
-                }
-            }
-            CMD_HUMAN_HAVEBOX => {
-                // Preserves original Game.exe quirk: third value reads p[1] again when num == 3.
-                if num == 2 || num == 3 {
-                    let v0 = c_atoi(p[0]);
-                    let v1 = c_atoi(p[1]);
-                    let v2 = if num == 2 { -1 } else { c_atoi(p[1]) };
-                    ins.params = InstructionParams::Ints(vec![v0, v1, v2]);
-                    return true;
-                }
-            }
-            CMD_PERSON_PLAYANIM => {
-                if (2..6).contains(&num) {
-                    let Some(anim) = Self::extrude_string(p[1]) else {
-                        return false;
-                    };
-                    let reg = c_atoi(p[0]);
-                    let result_reg = if num > 2 { c_atoi(p[2]) } else { -1 };
-                    let simple = num > 3 && p[3].eq_ignore_ascii_case("SIMPLE");
-                    let load_track = if num > 4 { c_atoi(p[4]) != 0 } else { true };
-                    ins.params = InstructionParams::PlayAnim(PlayAnimParams {
-                        anim: anim.to_string(),
-                        result_reg,
-                        simple,
-                        reg,
-                        load_track,
-                    });
-                    return true;
-                }
-            }
-            CMD_MODEL_PLAYANIM
-            | CMD_MODEL_CREATE
-            | CMD_HUMAN_CHANGEMODEL
-            | CMD_FUCKINGBOX_ADD
-            | CMD_FUCKINGBOX_ADD_DEST
-            | CMD_STREAM_CREATE => {
-                if num == 2 {
-                    let Some(name) = Self::extrude_string(p[1]) else {
-                        return false;
-                    };
-                    ins.params = InstructionParams::Name(NameParams {
-                        reg: c_atoi(p[0]),
-                        name: name.to_string(),
-                    });
-                    return true;
-                }
-            }
-            CMD_FINDFRAME | CMD_FINDACTOR | CMD_RECADDACTOR => {
-                if num == 1 || num == 2 {
-                    let name = if num == 2 {
-                        let Some(extracted) = Self::extrude_string(p[1]) else {
-                            return false;
-                        };
-                        extracted.to_string()
-                    } else {
-                        String::new()
-                    };
-                    ins.params = InstructionParams::Name(NameParams {
-                        reg: c_atoi(p[0]),
-                        name,
-                    });
-                    return true;
                 }
             }
             CMD_IFFLTINRANGE => {
@@ -2259,6 +2349,190 @@ impl Program {
                     return true;
                 }
             }
+            CMD_DETECTOR_ISSIGNAL => {
+                if num == 3 && p[1].len() < LABEL_SIZE && p[2].len() < LABEL_SIZE {
+                    ins.params = InstructionParams::Signal(SignalParams {
+                        reg: c_atoi(p[0]),
+                        label1: p[1].to_string(),
+                        label2: p[2].to_string(),
+                    });
+                    return true;
+                }
+            }
+            CMD_LABEL if num == 1 => {
+                ins.params = InstructionParams::Text(p[0].to_string());
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn decode_operand_params(ins: &mut Instruction, p: &[&str]) -> bool {
+        if p.len() != 1 {
+            return false;
+        }
+        let mut op = Operand::default();
+        if Self::decode_operand(p[0], &mut op.reg, &mut op.value) {
+            ins.params = InstructionParams::Operand(op);
+            return true;
+        }
+        ins.params = InstructionParams::None;
+        false
+    }
+
+    fn decode_reg_operand_params(ins: &mut Instruction, p: &[&str]) -> bool {
+        if p.len() != 2 {
+            return false;
+        }
+        let mut value_reg = -1;
+        let mut value = 0.0f32;
+        if !Self::decode_operand(p[1], &mut value_reg, &mut value) {
+            return false;
+        }
+        ins.params = InstructionParams::RegOperand(RegOperandParams {
+            reg: c_atoi(p[0]),
+            value_reg,
+            value,
+        });
+        true
+    }
+
+    fn decode_float_and_mixed_params(ins: &mut Instruction, p: &[&str]) -> bool {
+        let num = p.len();
+        match ins.command {
+            CMD_CAR_SETPROJECTOR | CMD_VECT_SET => {
+                if num == 4 {
+                    ins.params = InstructionParams::Vector(VectorParams {
+                        reg: c_atoi(p[0]),
+                        x: c_atof(p[1]),
+                        y: c_atof(p[2]),
+                        z: c_atof(p[3]),
+                    });
+                    return true;
+                }
+            }
+            CMD_SETAIPRIORITY => {
+                if num == 1 {
+                    ins.params = InstructionParams::Float1(c_atof(p[0]));
+                    return true;
+                }
+            }
+            CMD_EXPLOSION | CMD_POLICEMANAGER_SETSPEED | CMD_CAMERA_SETRANGE => {
+                if num == 2 {
+                    ins.params = InstructionParams::Floats2(c_atof(p[0]), c_atof(p[1]));
+                    return true;
+                }
+            }
+            CMD_PLAYSOUNDSTOP => {
+                if num == 1 || num == 2 {
+                    let mut v2 = 0.0f32;
+                    if num == 2 {
+                        v2 = c_atoi(p[1]) as f32;
+                        if v2 > 1.0 {
+                            v2 = 1.0 / v2;
+                        }
+                    }
+                    ins.params = InstructionParams::IntFloat(IntFloatParams {
+                        value1: c_atoi(p[0]),
+                        value2: v2,
+                    });
+                    return true;
+                }
+            }
+            CMD_DETECTOR_INRANGE | CMD_DOOR_SETOPENPOSE | CMD_CAR_SETSPEED => {
+                if num == 2 {
+                    ins.params = InstructionParams::IntFloat(IntFloatParams {
+                        value1: c_atoi(p[0]),
+                        value2: c_atoi(p[1]) as f32,
+                    });
+                    return true;
+                }
+            }
+            CMD_SOUNDFADE
+            | CMD_STREAM_FADEVOL
+            | CMD_CREATE_PHYSICALOBJECT
+            | CMD_GRABER_SETFOCUS => {
+                if num == 4 {
+                    ins.params = InstructionParams::Fade(FadeParams {
+                        value1: c_atoi(p[0]),
+                        value2: c_atoi(p[1]),
+                        value3: c_atof(p[2]),
+                        value4: c_atof(p[3]),
+                    });
+                    return true;
+                }
+            }
+            CMD_CAMERA_SETSWING | CMD_POLICE_SUPPORT => {
+                if num == 3 {
+                    ins.params = InstructionParams::FloatInt(FloatIntParams {
+                        value1: c_atoi(p[0]),
+                        value: c_atof(p[1]),
+                        value2: c_atoi(p[2]),
+                    });
+                    return true;
+                }
+            }
+            CMD_AIRPLANE_START | CMD_CAR_SETDOOROPEN => {
+                if num == 3 {
+                    ins.params = InstructionParams::FloatInt(FloatIntParams {
+                        value1: c_atoi(p[0]),
+                        value2: c_atoi(p[1]),
+                        value: c_atof(p[2]),
+                    });
+                    return true;
+                }
+            }
+            CMD_HUMAN_THROWGRENADE if num == 3 => {
+                ins.params = InstructionParams::Grenade(GrenadeParams {
+                    reg: c_atoi(p[0]),
+                    value1: c_atof(p[1]),
+                    value2: c_atof(p[2]),
+                });
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn decode_name_params(ins: &mut Instruction, p: &[&str], name_required: bool) -> bool {
+        let num = p.len();
+        let valid_len = if name_required {
+            num == 2
+        } else {
+            num == 1 || num == 2
+        };
+        if !valid_len {
+            return false;
+        }
+        let name = if num == 2 {
+            let Some(extracted) = Self::extrude_string(p[1]) else {
+                return false;
+            };
+            extracted.to_string()
+        } else {
+            String::new()
+        };
+        ins.params = InstructionParams::Name(NameParams {
+            reg: c_atoi(p[0]),
+            name,
+        });
+        true
+    }
+
+    fn decode_quoted_text_params(ins: &mut Instruction, p: &[&str]) -> bool {
+        if p.len() != 1 {
+            return false;
+        }
+        let name = Self::extrude_string(p[0]).unwrap_or("unknown");
+        ins.params = InstructionParams::Text(name.to_string());
+        true
+    }
+
+    fn decode_sound_event_mission_params(ins: &mut Instruction, p: &[&str]) -> bool {
+        let num = p.len();
+        match ins.command {
             CMD_PLAYSOUND => {
                 if (4..=6).contains(&num) {
                     let Some(name) = Self::extrude_string(p[0]) else {
@@ -2286,38 +2560,6 @@ impl Program {
                     return true;
                 }
             }
-            CMD_ACT_SETSTATE => {
-                if num == 2 {
-                    let state = if p[1].eq_ignore_ascii_case("ACTIVE") {
-                        ACT_STATE_ACTIVE
-                    } else if p[1].eq_ignore_ascii_case("INACTIVE") {
-                        ACT_STATE_INACTIVE
-                    } else {
-                        ACT_STATE_NONE
-                    };
-                    ins.params = InstructionParams::Ints(vec![c_atoi(p[0]), state]);
-                    return true;
-                }
-            }
-            CMD_GARAGE_ADDCARIDX => {
-                if (1..=3).contains(&num) {
-                    let v0 = c_atoi(p[0]);
-                    let v1 = if num > 1 { c_atoi(p[1]) } else { 0 };
-                    let v2 = if num > 2 { c_atoi(p[2]) } else { 0 };
-                    ins.params = InstructionParams::Ints(vec![v0, v1, v2]);
-                    return true;
-                }
-            }
-            CMD_DETECTOR_ISSIGNAL => {
-                if num == 3 && p[1].len() < LABEL_SIZE && p[2].len() < LABEL_SIZE {
-                    ins.params = InstructionParams::Signal(SignalParams {
-                        reg: c_atoi(p[0]),
-                        label1: p[1].to_string(),
-                        label2: p[2].to_string(),
-                    });
-                    return true;
-                }
-            }
             CMD_SETEVENT => {
                 if num == 3 && p[2].len() <= 15 {
                     ins.params = InstructionParams::Event(EventParams {
@@ -2338,6 +2580,141 @@ impl Program {
                         value2: c_atoi(p[1]),
                         name: name.to_string(),
                     });
+                    return true;
+                }
+            }
+            CMD_ENDOFMISSION => {
+                if num == 2 || num == 3 {
+                    let name = if num == 3 {
+                        let Some(extracted) = Self::extrude_string(p[2]) else {
+                            return false;
+                        };
+                        extracted.to_string()
+                    } else {
+                        String::new()
+                    };
+                    ins.params = InstructionParams::Event(EventParams {
+                        value1: c_atoi(p[0]),
+                        value2: c_atoi(p[1]),
+                        name,
+                    });
+                    return true;
+                }
+            }
+            CMD_CHANGE_MISSION => {
+                if num == 3 {
+                    let (Some(n1), Some(n2)) =
+                        (Self::extrude_string(p[0]), Self::extrude_string(p[1]))
+                    else {
+                        return false;
+                    };
+                    ins.params = InstructionParams::ChangeMission(ChangeMissionParams {
+                        name1: n1.to_string(),
+                        name2: n2.to_string(),
+                        value: c_atof(p[2]),
+                    });
+                    return true;
+                }
+            }
+            CMD_COMPAREOWNERWITHEX => {
+                if num == 4 && p[2].len() <= 15 && p[3].len() <= 15 {
+                    ins.params = InstructionParams::CompareOwner(CompareOwnerParams {
+                        value1: c_atoi(p[0]),
+                        value2: c_atoi(p[1]),
+                        name1: p[2].to_string(),
+                        name2: p[3].to_string(),
+                    });
+                    return true;
+                }
+            }
+            CMD_GARAGE_ENABLESTEAL | CMD_FREERIDE_ENABLECAR if num == 1 => {
+                let ch = p[0]
+                    .as_bytes()
+                    .first()
+                    .copied()
+                    .unwrap_or(0)
+                    .to_ascii_uppercase();
+                ins.params = InstructionParams::UpperChar(ch);
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn decode_animation_params(ins: &mut Instruction, p: &[&str]) -> bool {
+        let num = p.len();
+        match ins.command {
+            CMD_PERSON_PLAYANIM => {
+                if (2..6).contains(&num) {
+                    let Some(anim) = Self::extrude_string(p[1]) else {
+                        return false;
+                    };
+                    let reg = c_atoi(p[0]);
+                    let result_reg = if num > 2 { c_atoi(p[2]) } else { -1 };
+                    let simple = num > 3 && p[3].eq_ignore_ascii_case("SIMPLE");
+                    let load_track = if num > 4 { c_atoi(p[4]) != 0 } else { true };
+                    ins.params = InstructionParams::PlayAnim(PlayAnimParams {
+                        anim: anim.to_string(),
+                        result_reg,
+                        simple,
+                        reg,
+                        load_track,
+                    });
+                    return true;
+                }
+            }
+            CMD_HUMAN_CHANGEANIM => {
+                if num == 2 || num == 3 {
+                    let Some(anim1) = Self::extrude_string(p[1]) else {
+                        return false;
+                    };
+                    let anim2 = if num == 3 {
+                        Self::extrude_string(p[2]).unwrap_or("").to_string()
+                    } else {
+                        String::new()
+                    };
+                    ins.params = InstructionParams::ChangeAnim(ChangeAnimParams {
+                        reg: c_atoi(p[0]),
+                        anim1: anim1.to_string(),
+                        anim2,
+                    });
+                    return true;
+                }
+            }
+            CMD_ENEMY_CHANGEANIM if num == 1 || num == 2 => {
+                let Some(anim1) = Self::extrude_string(p[0]) else {
+                    return false;
+                };
+                let anim2 = if num == 2 {
+                    Self::extrude_string(p[1]).unwrap_or("").to_string()
+                } else {
+                    String::new()
+                };
+                ins.params = InstructionParams::EnemyChangeAnim(EnemyChangeAnimParams {
+                    anim1: anim1.to_string(),
+                    anim2,
+                });
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn decode_property_and_lookup_params(ins: &mut Instruction, p: &[&str]) -> bool {
+        let num = p.len();
+        match ins.command {
+            CMD_ACT_SETSTATE => {
+                if num == 2 {
+                    let state = if p[1].eq_ignore_ascii_case("ACTIVE") {
+                        ACT_STATE_ACTIVE
+                    } else if p[1].eq_ignore_ascii_case("INACTIVE") {
+                        ACT_STATE_INACTIVE
+                    } else {
+                        ACT_STATE_NONE
+                    };
+                    ins.params = InstructionParams::Ints(vec![c_atoi(p[0]), state]);
                     return true;
                 }
             }
@@ -2368,230 +2745,6 @@ impl Program {
                     return true;
                 }
             }
-            CMD_ENDOFMISSION => {
-                if num == 2 || num == 3 {
-                    let name = if num == 3 {
-                        let Some(extracted) = Self::extrude_string(p[2]) else {
-                            return false;
-                        };
-                        extracted.to_string()
-                    } else {
-                        String::new()
-                    };
-                    ins.params = InstructionParams::Event(EventParams {
-                        value1: c_atoi(p[0]),
-                        value2: c_atoi(p[1]),
-                        name,
-                    });
-                    return true;
-                }
-            }
-            CMD_POLICEMANAGER_FORCEARREST => {
-                if num == 2 || num == 3 {
-                    let v2 = if num == 3 { c_atoi(p[2]) } else { 0 };
-                    ins.params = InstructionParams::Ints(vec![c_atoi(p[0]), c_atoi(p[1]), v2]);
-                    return true;
-                }
-            }
-            CMD_HUMAN_CANADDWEAPON
-            | CMD_HUMAN_ISWEAPON
-            | CMD_HUMAN_FORCE_SETTOCAR
-            | CMD_WINGMAN_SETINDICATOR
-            | CMD_GETANGLEACTORTOACTOR
-            | CMD_ACTOR_DUPLICATE
-            | CMD_GET_REMOTE_FLOAT
-            | CMD_GET_REMOTE_FRAME
-            | CMD_GET_REMOTE_ACTOR
-            | CMD_SET_REMOTE_FLOAT
-            | CMD_SET_REMOTE_FRAME
-            | CMD_SET_REMOTE_ACTOR
-            | CMD_VECT_ANGLETO
-            | CMD_VECT_ANGLETO_2D
-            | CMD_QUAT_MAKE
-            | CMD_QUAT_SETDIR
-            | CMD_QUAT_EXTRACT
-            | CMD_QUAT_DOT
-            | CMD_COMPAREACTORS
-            | CMD_COMPAREFRAMES
-            | CMD_ISPOINTINSECTOR
-            | CMD_ISPOINTINAREA
-            | CMD_HUMAN_ENTERTOTRUCK
-            | CMD_PHOBJ_IMPULS
-            | CMD_CAR_DISABLE_UO
-            | CMD_POCZKURVENYCHBEDENCAR => {
-                if num == 3 {
-                    ins.params =
-                        InstructionParams::Ints(vec![c_atoi(p[0]), c_atoi(p[1]), c_atoi(p[2])]);
-                    return true;
-                }
-            }
-            CMD_PLAYSOUNDSTOP => {
-                if num == 1 || num == 2 {
-                    let mut v2 = 0.0f32;
-                    if num == 2 {
-                        v2 = c_atoi(p[1]) as f32;
-                        if v2 > 1.0 {
-                            v2 = 1.0 / v2;
-                        }
-                    }
-                    ins.params = InstructionParams::IntFloat(IntFloatParams {
-                        value1: c_atoi(p[0]),
-                        value2: v2,
-                    });
-                    return true;
-                }
-            }
-            CMD_DETECTOR_INRANGE | CMD_DOOR_SETOPENPOSE | CMD_CAR_SETSPEED => {
-                if num == 2 {
-                    ins.params = InstructionParams::IntFloat(IntFloatParams {
-                        value1: c_atoi(p[0]),
-                        value2: c_atoi(p[1]) as f32,
-                    });
-                    return true;
-                }
-            }
-            CMD_LABEL => {
-                if num == 1 {
-                    ins.params = InstructionParams::Text(p[0].to_string());
-                    return true;
-                }
-            }
-            CMD_CALLSUBROUTINE
-            | CMD_RECLOAD
-            | CMD_RECLOADFULL
-            | CMD_LOADCOLLTREE
-            | CMD_PRELOADMODEL
-            | CMD_LOADDIFFERENCES
-            | CMD_POLICEMANAGER_ADD
-            | CMD_POLICEMANAGER_DEL
-            | CMD_SETTRAFFSECTORSND => {
-                if num == 1 {
-                    let name = Self::extrude_string(p[0]).unwrap_or("unknown");
-                    ins.params = InstructionParams::Text(name.to_string());
-                    return true;
-                }
-            }
-            CMD_SOUNDFADE
-            | CMD_STREAM_FADEVOL
-            | CMD_CREATE_PHYSICALOBJECT
-            | CMD_GRABER_SETFOCUS => {
-                if num == 4 {
-                    ins.params = InstructionParams::Fade(FadeParams {
-                        value1: c_atoi(p[0]),
-                        value2: c_atoi(p[1]),
-                        value3: c_atof(p[2]),
-                        value4: c_atof(p[3]),
-                    });
-                    return true;
-                }
-            }
-            CMD_EXPLOSION | CMD_POLICEMANAGER_SETSPEED | CMD_CAMERA_SETRANGE => {
-                if num == 2 {
-                    ins.params = InstructionParams::Floats2(c_atof(p[0]), c_atof(p[1]));
-                    return true;
-                }
-            }
-            CMD_HUMAN_TALK => {
-                if num == 2 || num == 3 {
-                    let v2 = if num == 3 { c_atoi(p[2]) } else { 0 };
-                    ins.params = InstructionParams::Ints(vec![c_atoi(p[0]), c_atoi(p[1]), v2, -1]);
-                    return true;
-                }
-            }
-            CMD_GETACTORSDIST => {
-                if num == 3 || num == 4 {
-                    let v3 = if num == 4 { c_atoi(p[3]) } else { 0 };
-                    ins.params =
-                        InstructionParams::Ints(vec![c_atoi(p[0]), c_atoi(p[1]), c_atoi(p[2]), v3]);
-                    return true;
-                }
-            }
-            CMD_TIMERON | CMD_HUMAN_ADDWEAPON | CMD_RACING_MISSION6_INIT | CMD_QUAT_SLERP => {
-                if num == 4 {
-                    ins.params = InstructionParams::Ints(vec![
-                        c_atoi(p[0]),
-                        c_atoi(p[1]),
-                        c_atoi(p[2]),
-                        c_atoi(p[3]),
-                    ]);
-                    return true;
-                }
-            }
-            CMD_CHANGE_MISSION => {
-                if num == 3 {
-                    if let (Some(n1), Some(n2)) =
-                        (Self::extrude_string(p[0]), Self::extrude_string(p[1]))
-                    {
-                        ins.params = InstructionParams::ChangeMission(ChangeMissionParams {
-                            name1: n1.to_string(),
-                            name2: n2.to_string(),
-                            value: c_atof(p[2]),
-                        });
-                        return true;
-                    }
-                }
-            }
-            CMD_CAMERA_SETSWING | CMD_POLICE_SUPPORT => {
-                if num == 3 {
-                    ins.params = InstructionParams::FloatInt(FloatIntParams {
-                        value1: c_atoi(p[0]),
-                        value: c_atof(p[1]),
-                        value2: c_atoi(p[2]),
-                    });
-                    return true;
-                }
-            }
-            CMD_AIRPLANE_START | CMD_CAR_SETDOOROPEN => {
-                if num == 3 {
-                    ins.params = InstructionParams::FloatInt(FloatIntParams {
-                        value1: c_atoi(p[0]),
-                        value2: c_atoi(p[1]),
-                        value: c_atof(p[2]),
-                    });
-                    return true;
-                }
-            }
-            CMD_SETAIPRIORITY => {
-                if num == 1 {
-                    ins.params = InstructionParams::Float1(c_atof(p[0]));
-                    return true;
-                }
-            }
-            CMD_HUMAN_CHANGEANIM => {
-                if num == 2 || num == 3 {
-                    let Some(anim1) = Self::extrude_string(p[1]) else {
-                        return false;
-                    };
-                    let anim2 = if num == 3 {
-                        Self::extrude_string(p[2]).unwrap_or("").to_string()
-                    } else {
-                        String::new()
-                    };
-                    ins.params = InstructionParams::ChangeAnim(ChangeAnimParams {
-                        reg: c_atoi(p[0]),
-                        anim1: anim1.to_string(),
-                        anim2,
-                    });
-                    return true;
-                }
-            }
-            CMD_ENEMY_CHANGEANIM => {
-                if num == 1 || num == 2 {
-                    let Some(anim1) = Self::extrude_string(p[0]) else {
-                        return false;
-                    };
-                    let anim2 = if num == 2 {
-                        Self::extrude_string(p[1]).unwrap_or("").to_string()
-                    } else {
-                        String::new()
-                    };
-                    ins.params = InstructionParams::EnemyChangeAnim(EnemyChangeAnimParams {
-                        anim1: anim1.to_string(),
-                        anim2,
-                    });
-                    return true;
-                }
-            }
             CMD_HUMAN_LINKTOHAND => {
                 if (2..5).contains(&num) {
                     let v0 = c_atoi(p[0]);
@@ -2607,38 +2760,6 @@ impl Program {
                         0
                     };
                     ins.params = InstructionParams::Ints(vec![v0, v1, v2, v3]);
-                    return true;
-                }
-            }
-            CMD_HUMAN_UNLINKFROMHAND => {
-                if (2..6).contains(&num) {
-                    let v0 = c_atoi(p[0]);
-                    let v1 = c_atoi(p[1]);
-                    let v2 = if num > 2 { c_atoi(p[2]) } else { 0 };
-                    let v3 = if num > 3 { c_atoi(p[3]) } else { 0 };
-                    let v4 = if num > 4 { c_atoi(p[4]) } else { 0 };
-                    ins.params = InstructionParams::Ints(vec![v0, v1, v2, v3, v4]);
-                    return true;
-                }
-            }
-            CMD_CREATEWEAPONFROMFRAME => {
-                if (2..5).contains(&num) {
-                    let v0 = c_atoi(p[0]);
-                    let v1 = c_atoi(p[1]);
-                    let v2 = if num > 2 { c_atoi(p[2]) } else { 0 };
-                    let v3 = if num > 3 { c_atoi(p[3]) } else { 0 };
-                    ins.params = InstructionParams::Ints(vec![v0, v1, v2, v3]);
-                    return true;
-                }
-            }
-            CMD_COMPAREOWNERWITHEX => {
-                if num == 4 && p[2].len() <= 15 && p[3].len() <= 15 {
-                    ins.params = InstructionParams::CompareOwner(CompareOwnerParams {
-                        value1: c_atoi(p[0]),
-                        value2: c_atoi(p[1]),
-                        name1: p[2].to_string(),
-                        name2: p[3].to_string(),
-                    });
                     return true;
                 }
             }
@@ -2662,102 +2783,54 @@ impl Program {
                     return true;
                 }
             }
-            CMD_HUMAN_GETPROPERTY => {
-                if num == 3 {
-                    let prop = lookup_human_property(p[2]);
-                    if prop < 0 {
-                        return false;
-                    }
-                    ins.params = InstructionParams::Ints(vec![c_atoi(p[0]), c_atoi(p[1]), prop]);
-                    return true;
+            CMD_HUMAN_GETPROPERTY if num == 3 => {
+                let prop = lookup_human_property(p[2]);
+                if prop < 0 {
+                    return false;
                 }
-            }
-            CMD_WEATHER_SETPARAM => {
-                if num == 2 {
-                    let param = lookup_weather_property(p[0]);
-                    let mut value_reg = -1;
-                    match param {
-                        WEATHER_ON | WEATHER_SECTORS | WEATHER_DUMMIES | WEATHER_COLORH
-                        | WEATHER_COLORL | WEATHER_MAX_CNT | WEATHER_MODE => {
-                            let mut val = 0i32;
-                            if !Self::decode_operand_int(p[1], &mut value_reg, &mut val) {
-                                return false;
-                            }
-                            ins.params = InstructionParams::Weather(WeatherParams {
-                                value: WeatherValue::Int(val),
-                                param,
-                                value_reg,
-                            });
-                            return true;
-                        }
-                        WEATHER_SPEED | WEATHER_LEN | WEATHER_WIDTH | WEATHER_MAX_DIST
-                        | WEATHER_MAX_HEIGHT | WEATHER_DIR_X | WEATHER_DIR_Y | WEATHER_DIR_Z => {
-                            let mut val = 0.0f32;
-                            if !Self::decode_operand(p[1], &mut value_reg, &mut val) {
-                                return false;
-                            }
-                            ins.params = InstructionParams::Weather(WeatherParams {
-                                value: WeatherValue::Float(val),
-                                param,
-                                value_reg,
-                            });
-                            return true;
-                        }
-                        _ => return false,
-                    }
-                }
-            }
-            CMD_GARAGE_ENABLESTEAL | CMD_FREERIDE_ENABLECAR => {
-                if num == 1 {
-                    let ch = p[0]
-                        .as_bytes()
-                        .first()
-                        .copied()
-                        .unwrap_or(0)
-                        .to_ascii_uppercase();
-                    ins.params = InstructionParams::UpperChar(ch);
-                    return true;
-                }
-            }
-            CMD_VECT_MUL_SCL | CMD_VECT_ROTATE_2D | CMD_QUAT_MUL_SCL | CMD_SOUND_SETVOLUME
-            | CMD_CAR_SETACTLEVEL | CMD_FRM_GETCHILD => {
-                if num == 2 {
-                    let mut value_reg = -1;
-                    let mut value = 0.0f32;
-                    if !Self::decode_operand(p[1], &mut value_reg, &mut value) {
-                        return false;
-                    }
-                    ins.params = InstructionParams::RegOperand(RegOperandParams {
-                        reg: c_atoi(p[0]),
-                        value_reg,
-                        value,
-                    });
-                    return true;
-                }
-            }
-            CMD_COLL_TESTLINE => {
-                if num == 5 {
-                    ins.params = InstructionParams::Ints(vec![
-                        c_atoi(p[0]),
-                        c_atoi(p[1]),
-                        c_atoi(p[2]),
-                        c_atoi(p[3]),
-                        c_atoi(p[4]),
-                    ]);
-                    return true;
-                }
-            }
-            CMD_HUMAN_THROWGRENADE if num == 3 => {
-                ins.params = InstructionParams::Grenade(GrenadeParams {
-                    reg: c_atoi(p[0]),
-                    value1: c_atof(p[1]),
-                    value2: c_atof(p[2]),
-                });
+                ins.params = InstructionParams::Ints(vec![c_atoi(p[0]), c_atoi(p[1]), prop]);
                 return true;
             }
             _ => {}
         }
         false
+    }
+
+    fn decode_weather_set_param(ins: &mut Instruction, p: &[&str]) -> bool {
+        if p.len() != 2 {
+            return false;
+        }
+        let param = lookup_weather_property(p[0]);
+        let mut value_reg = -1;
+        match param {
+            WEATHER_ON | WEATHER_SECTORS | WEATHER_DUMMIES | WEATHER_COLORH | WEATHER_COLORL
+            | WEATHER_MAX_CNT | WEATHER_MODE => {
+                let mut val = 0i32;
+                if !Self::decode_operand_int(p[1], &mut value_reg, &mut val) {
+                    return false;
+                }
+                ins.params = InstructionParams::Weather(WeatherParams {
+                    value: WeatherValue::Int(val),
+                    param,
+                    value_reg,
+                });
+                true
+            }
+            WEATHER_SPEED | WEATHER_LEN | WEATHER_WIDTH | WEATHER_MAX_DIST
+            | WEATHER_MAX_HEIGHT | WEATHER_DIR_X | WEATHER_DIR_Y | WEATHER_DIR_Z => {
+                let mut val = 0.0f32;
+                if !Self::decode_operand(p[1], &mut value_reg, &mut val) {
+                    return false;
+                }
+                ins.params = InstructionParams::Weather(WeatherParams {
+                    value: WeatherValue::Float(val),
+                    param,
+                    value_reg,
+                });
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Matches a script line prefix against the 398-entry command table (`C_program::DecodeInstruction`).

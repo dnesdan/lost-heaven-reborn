@@ -1535,18 +1535,16 @@ impl CarCore {
                 self.act_state = ACTSTATE_ACTIVE;
             }
 
-            HIT_FIRE => {
-                if (self.detail_flags & VEHDETAIL_DAMAGE) != 0 {
-                    self.motor_energy -= f - (self.motor_absorb_pct * 0.01) * f;
-                    if self.motor_energy < 0.1 {
-                        self.motor_energy = 0.0;
-                    }
-                    self.car_energy -= f - (self.car_absorb_pct * 0.01) * f;
-                    if self.car_energy < 0.1 {
-                        self.car_energy = 0.0;
-                    }
-                    self.act_state = ACTSTATE_ACTIVE;
+            HIT_FIRE if (self.detail_flags & VEHDETAIL_DAMAGE) != 0 => {
+                self.motor_energy -= f - (self.motor_absorb_pct * 0.01) * f;
+                if self.motor_energy < 0.1 {
+                    self.motor_energy = 0.0;
                 }
+                self.car_energy -= f - (self.car_absorb_pct * 0.01) * f;
+                if self.car_energy < 0.1 {
+                    self.car_energy = 0.0;
+                }
+                self.act_state = ACTSTATE_ACTIVE;
             }
 
             _ => {}
@@ -2302,6 +2300,8 @@ mod tests {
         }
     }
 
+    type RecordedActorCollision = (ActorId, ActorId, Vec3, Vec3, Vec3, f32, Option<FrameId>);
+
     #[derive(Debug)]
     struct MockWorldHost {
         brakes: Vec<f32>,
@@ -2331,7 +2331,7 @@ mod tests {
         frame_local_pos: HashMap<FrameId, Vec3>,
         camera_pos: Vec3,
         forwarded_hits: Vec<(ActorId, i32, f32, Option<FrameId>)>,
-        actor_collisions: Vec<(ActorId, ActorId, Vec3, Vec3, Vec3, f32, Option<FrameId>)>,
+        actor_collisions: Vec<RecordedActorCollision>,
         actor_types: HashMap<ActorId, i32>,
         actor_speeds: HashMap<ActorId, Vec3>,
         car_velocities: HashMap<ActorId, Vec3>,

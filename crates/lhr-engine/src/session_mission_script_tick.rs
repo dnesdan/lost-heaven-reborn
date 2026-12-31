@@ -691,11 +691,717 @@ struct LiveScriptProgramEffects<'a> {
     m62_bridge: Option<m62_setpieces::SharedM62LookupBridge>,
 }
 
+/// Exhaustive storage-only [`RuntimeEffect`] variants matching
+/// `SessionProgramEffects` that require no live gameplay side effects.
+macro_rules! storage_only_effects {
+    () => {
+        RuntimeEffect::AllocateWorkingSource(_)
+            | RuntimeEffect::ReleaseWorkingSource
+            | RuntimeEffect::AllocateScalar
+            | RuntimeEffect::ConvertScalar
+            | RuntimeEffect::AllocateName
+            | RuntimeEffect::ConvertNameRegister
+            | RuntimeEffect::ReleaseName(_)
+            | RuntimeEffect::AllocatePair
+            | RuntimeEffect::ConvertPair(_)
+            | RuntimeEffect::ReleasePair(_)
+            | RuntimeEffect::AllocateQuad
+            | RuntimeEffect::ConvertQuad(_)
+            | RuntimeEffect::ReleaseQuad(_)
+            | RuntimeEffect::AllocateActState
+            | RuntimeEffect::ConvertActStateActor
+            | RuntimeEffect::ConvertActState
+            | RuntimeEffect::ReleaseActState(_)
+            | RuntimeEffect::AllocateBlock
+            | RuntimeEffect::ReleaseBlock(_)
+            | RuntimeEffect::AllocateIfFlt
+            | RuntimeEffect::ConvertIfFlt(_)
+            | RuntimeEffect::ReleaseIfFlt(_)
+            | RuntimeEffect::AllocateEvent
+            | RuntimeEffect::ConvertEventId
+            | RuntimeEffect::ConvertEventExtra
+            | RuntimeEffect::ReleaseEvent(_)
+            | RuntimeEffect::AllocateSetEvent
+            | RuntimeEffect::ConvertSetEventRegister
+            | RuntimeEffect::ConvertSetEventId
+            | RuntimeEffect::ReleaseSetEvent(_)
+            | RuntimeEffect::AllocateDetectorSignal
+            | RuntimeEffect::ConvertDetectorSignalRegister
+            | RuntimeEffect::ReleaseDetectorSignal(_)
+            | RuntimeEffect::AllocateGetActorsDist
+            | RuntimeEffect::ConvertGetActorsDist(_)
+            | RuntimeEffect::AllocateHumanProperty
+            | RuntimeEffect::ConvertHumanProperty(_)
+            | RuntimeEffect::ReleaseHumanProperty(_)
+            | RuntimeEffect::ReleaseGetActorsDist(_)
+            | RuntimeEffect::AllocateHumanTalk
+            | RuntimeEffect::ConvertHumanTalk(_)
+            | RuntimeEffect::ReleaseHumanTalk(_)
+            | RuntimeEffect::AllocateEndOfMission
+            | RuntimeEffect::ConvertEndOfMission(_)
+            | RuntimeEffect::ReleaseEndOfMission(_)
+            | RuntimeEffect::AllocateChangeMission
+            | RuntimeEffect::ReleaseChangeMission(_)
+            | RuntimeEffect::AllocateRemaining(_)
+            | RuntimeEffect::ConvertRemaining(_)
+            | RuntimeEffect::ReleaseRemaining(_)
+            | RuntimeEffect::AllocateFlow
+            | RuntimeEffect::ConvertFlowOperand(_)
+            | RuntimeEffect::ReleaseFlow(_)
+            | RuntimeEffect::AllocateRecords(_)
+            | RuntimeEffect::ReleaseOldRecordBacking
+            | RuntimeEffect::ReleaseScalar(_)
+            | RuntimeEffect::ReleaseActors
+            | RuntimeEffect::ReleaseFrames
+            | RuntimeEffect::AllocateActors(_)
+            | RuntimeEffect::AllocateFrames(_)
+            | RuntimeEffect::AllocateFloats(_)
+            | RuntimeEffect::ReleaseFloats
+    };
+}
+
 impl LiveScriptProgramEffects<'_> {
     fn hud(&mut self) -> Result<&mut crate::indicators::IndicatorsState, String> {
         self.indicators
             .as_deref_mut()
             .ok_or_else(|| "session mafiaIndicators unavailable".to_string())
+    }
+
+    fn write_float_register(fields: &mut RuntimeView<'_>, register: usize, value: f32) {
+        if let Some(bank) = fields.floats.as_mut() {
+            if let Some(slot) = bank.get_mut(register) {
+                *slot = value;
+            }
+        }
+    }
+
+    fn decode_bounded_lossy(bytes: &[u8], len: usize) -> String {
+        let n = len.min(bytes.len());
+        String::from_utf8_lossy(&bytes[..n]).into_owned()
+    }
+
+    fn upsert_entity_look_target(
+        &mut self,
+        actor: ActorReferenceId,
+        target: Option<ScriptLookTarget>,
+    ) {
+        if let Some(existing) = self
+            .collectors
+            .entity_look_targets
+            .iter_mut()
+            .find(|(a, _)| *a == actor)
+        {
+            existing.1 = target;
+        } else {
+            push_capped(&mut self.collectors.entity_look_targets, (actor, target));
+        }
+    }
+
+    fn reject_world_required_effect(effect: RuntimeEffect) -> Result<(), String> {
+        use RuntimeEffect::*;
+        match effect {
+            EntityAction { .. } => Err("entity action requires the mission world".into()),
+            MissionStack(_) => Err("script stack requires the mission world".into()),
+            SceneObject(_) => Err("script object requires the mission world".into()),
+            Presentation(_) => Err("script presentation requires the mission world".into()),
+            UseLightCache => Err("light cache requires the mission world".into()),
+            SetCityTrafficVisible(_) => {
+                Err("traffic visibility requires the mission world".into())
+            }
+            DetectorWaitForUse { .. } => Err("detector use requires the mission world".into()),
+            FrameSetPos { .. } => Err("FRM_SETPOS requires the mission world".into()),
+            ChangeMission { .. } => Err("mission transition requires the mission world".into()),
+            LoadDifferences { path, path_len } => Err(format!(
+                "LOADDIFFERENCES {:?} requires a live detector session",
+                String::from_utf8_lossy(&path[..usize::from(path_len).min(path.len())])
+            )),
+            Vehicle(_) => Err("script vehicle requires the mission world".into()),
+            _ => Err("unexpected effect routed to world-required handler".into()),
+        }
+    }
+
+    fn handle_stream_effect(
+        &mut self,
+        fields: &mut RuntimeView<'_>,
+        effect: RuntimeEffect,
+    ) -> Result<(), String> {
+        use RuntimeEffect::*;
+        match effect {
+            PlayStream(handle) => {
+                self.game
+                    .play_script_stream(handle, fields.command_location(None))?;
+            }
+            CreateStream {
+                register,
+                name,
+                name_len,
+            } => {
+                let show_id = self.game.create_ishow(0, false, 1.0);
+                Self::write_float_register(fields, register, show_id as f32);
+                let len = (name_len as usize).min(name.len());
+                self.game.open_ishow(&name[..len], show_id);
+            }
+            PauseStream(handle) => {
+                self.game.stream_pause(handle);
+            }
+            StopStream(handle) => {
+                self.game.stream_stop(handle);
+            }
+            DestroyStream(handle) => {
+                self.game.destroy_ishow(handle);
+            }
+            FadeStream {
+                handle,
+                from_bits,
+                to_bits,
+                time_ms,
+            } => {
+                self.game.ishow_fade(
+                    handle,
+                    f32::from_bits(from_bits),
+                    f32::from_bits(to_bits),
+                    time_ms,
+                    1.0,
+                );
+            }
+            LoopStream { handle, looping } => {
+                self.game.ishow_loop(handle, looping);
+            }
+            _ => return Err("unexpected effect routed to stream handler".into()),
+        }
+        Ok(())
+    }
+
+    fn handle_hud_and_timer_effect(
+        &mut self,
+        fields: &mut RuntimeView<'_>,
+        effect: RuntimeEffect,
+    ) -> Result<(), String> {
+        use RuntimeEffect::*;
+        match effect {
+            TimerOn(hour, minute, second, interval) => {
+                super::script_timer::start(
+                    self.game,
+                    self.indicators.as_deref_mut(),
+                    hour,
+                    minute,
+                    second,
+                    interval,
+                )?;
+            }
+            TimerOff => {
+                self.game.timer_off();
+                self.hud()?.remove_flags(crate::indicators::INDF_TIMER);
+            }
+            TimerGetInterval(register) => {
+                let hud = self.hud()?;
+                let value = if hud.is_shown(crate::indicators::INDF_TIMER) {
+                    hud.timer_get_interval() as f32
+                } else {
+                    0.0
+                };
+                Self::write_float_register(fields, register, value);
+            }
+            TimerSetInterval(interval) => {
+                let hud = self.hud()?;
+                if hud.is_shown(crate::indicators::INDF_TIMER) {
+                    hud.timer_set_interval(interval);
+                }
+            }
+            HudFadeInOut(on, time) => self.hud()?.fade_in_out(on, time, 0),
+            HudPlayerLives(lives) => self.hud()?.player_set_lives(lives),
+            HudWingmanName(slot, name) => self.hud()?.player_set_wingman_name(slot, name),
+            HudWingmanLives(slot, lives) => self.hud()?.player_set_wingman_lives(slot, lives),
+            HudAddFlags(flags) => self.hud()?.add_flags(flags),
+            HudEnableMap(on) => {
+                self.hud()?.map_enable(on);
+            }
+            PmShowSymbol(symbol) => {
+                if !self.police.active() {
+                    let hud = self.hud()?;
+                    match symbol {
+                        1..=4 => {
+                            hud.add_flags(crate::indicators::INDF_SYMBOL);
+                            hud.set_symbol(symbol as u32, 1.0);
+                        }
+                        5..=8 => {
+                            hud.add_flags(crate::indicators::INDF_SYMBOL);
+                            hud.set_symbol((symbol - 4) as u32, 0.4);
+                        }
+                        _ => {
+                            hud.remove_flags(crate::indicators::INDF_SYMBOL);
+                        }
+                    }
+                }
+            }
+            PmShowProgress(on) => {
+                if !self.police.active() {
+                    let hud = self.hud()?;
+                    if on {
+                        hud.add_flags(crate::indicators::INDF_PROGRESS);
+                    } else {
+                        hud.remove_flags(crate::indicators::INDF_PROGRESS);
+                    }
+                }
+            }
+            PmSetProgress(progress_bits) => {
+                if !self.police.active() {
+                    self.hud()?.set_progress(f32::from_bits(progress_bits));
+                }
+            }
+            SetCompass { enabled, target } => {
+                self.presentation
+                    .set_compass(self.indicators.as_deref_mut(), enabled, target)?;
+            }
+            _ => return Err("unexpected effect routed to HUD/timer handler".into()),
+        }
+        Ok(())
+    }
+
+    fn handle_freeride_score_effect(
+        &mut self,
+        fields: &mut RuntimeView<'_>,
+        effect: RuntimeEffect,
+    ) -> Result<(), String> {
+        use RuntimeEffect::*;
+        match effect {
+            FreerideScoreOn(on) => {
+                let hud = self
+                    .indicators
+                    .as_deref_mut()
+                    .ok_or_else(|| "session mafiaIndicators unavailable".to_string())?;
+                crate::game_housekeeping::score_set_on(
+                    self.game.score_mut(),
+                    on,
+                    &mut IndicatorsBonusSink(hud),
+                );
+            }
+            FreerideScoreSet(value) => {
+                let hud = self
+                    .indicators
+                    .as_deref_mut()
+                    .ok_or_else(|| "session mafiaIndicators unavailable".to_string())?;
+                crate::game_housekeeping::score_set(
+                    self.game.score_mut(),
+                    value,
+                    &mut IndicatorsBonusSink(hud),
+                );
+            }
+            FreerideScoreGet(register) => {
+                let score = self.game.score().get_score() as f32;
+                Self::write_float_register(fields, register, score);
+            }
+            FreerideScoreAdd(delta) => {
+                let hud = self
+                    .indicators
+                    .as_deref_mut()
+                    .ok_or_else(|| "session mafiaIndicators unavailable".to_string())?;
+                let next = self.game.score().get_score().wrapping_add(delta);
+                crate::game_housekeeping::score_set(
+                    self.game.score_mut(),
+                    next,
+                    &mut IndicatorsBonusSink(hud),
+                );
+            }
+            _ => return Err("unexpected effect routed to freeride score handler".into()),
+        }
+        Ok(())
+    }
+
+    fn handle_police_effect(
+        &mut self,
+        fields: &mut RuntimeView<'_>,
+        effect: RuntimeEffect,
+    ) -> Result<(), String> {
+        use RuntimeEffect::*;
+        match effect {
+            PoliceManagerOn {
+                arrest_text,
+                unknown2,
+            } => {
+                self.police.apply_set_active(true, arrest_text, unknown2);
+            }
+            PoliceManagerAdd { human, car } => {
+                self.police.add_person(human, car);
+                if let Some(car_id) = car {
+                    self.police.drive_car(human, car_id);
+                }
+            }
+            PoliceManagerDel(human) => {
+                self.police.del_person(human);
+            }
+            PoliceManagerSetSpeed {
+                limit_bits,
+                arrest_bits,
+            } => {
+                self.police
+                    .apply_set_speed(f32::from_bits(limit_bits), f32::from_bits(arrest_bits));
+            }
+            GetPoliceHumanStatusBit {
+                human,
+                float_register,
+                mask,
+            } => {
+                if self.police.human_status_for_human(human) & mask != 0 {
+                    Self::write_float_register(fields, float_register, 1.0);
+                }
+            }
+            GetPoliceCrashTime {
+                human,
+                float_register,
+            } => {
+                let time = self.police.crash_time_for_human(human) as f32;
+                Self::write_float_register(fields, float_register, time);
+            }
+            GetPoliceFireTime {
+                human,
+                float_register,
+            } => {
+                let time = self.police.fire_time_for_human(human) as f32;
+                Self::write_float_register(fields, float_register, time);
+            }
+            GetPoliceHumanState {
+                human,
+                float_register,
+            } => {
+                let state = self.police.status_for_human(human) as f32;
+                Self::write_float_register(fields, float_register, state);
+            }
+            _ => return Err("unexpected effect routed to police handler".into()),
+        }
+        Ok(())
+    }
+
+    fn handle_mission_and_game_effect(
+        &mut self,
+        fields: &mut RuntimeView<'_>,
+        effect: RuntimeEffect,
+    ) -> Result<(), String> {
+        use RuntimeEffect::*;
+        match effect {
+            SetNightMission(value) => self.game.set_night_mission(value),
+            DisableAnimPreload => self.game.set_anim_preload(false),
+            RegisterEvent(kind, actor, event) => {
+                self.game.register_script_event(kind, actor, event)
+            }
+            AutoSaveGame {
+                slot,
+                full,
+                message,
+            } => {
+                if self.game.save_game_from_script(slot, full, message) {
+                    let kind = if full {
+                        "autosavegamefull"
+                    } else {
+                        "autosavegame"
+                    };
+                    self.collectors.pending_disk_autosave = Some(format!("{kind}:{slot}"));
+                }
+            }
+            ClearDifferences => {
+                self.game.set_clear_diff_data();
+            }
+            CityMusicPaused(paused) => {
+                self.game.set_city_music_paused(paused);
+            }
+            MissionObjectivesAdd(id) => self.game.mission_objectives_add(id as u32),
+            MissionObjectivesRemove(id) => self.game.mission_objectives_remove(id as u32),
+            MissionObjectivesClear => self.game.mission_objectives_clear(),
+            IntroSubtitleAdd(first, second) => self.game.mission_intro_subtitle_add(first, second),
+            SubtitleAdd(id) => self.game.mission_subtitle_add(id),
+            SetMissionNameId(id) => {
+                self.game.autosave_state.mission_name_id = id;
+            }
+            GetActivePlayer(register) => {
+                let player = self.game.get_player();
+                if let Some(bank) = fields.actors.as_mut() {
+                    if let Some(slot) = bank.get_mut(register) {
+                        *slot = player.map_or(
+                            crate::original_program::RuntimeReferenceSlot::Empty,
+                            crate::original_program::RuntimeReferenceSlot::Reference,
+                        );
+                    }
+                }
+            }
+            WeatherPrepareBuffer(value) => {
+                self.game.set_weather_buffer(value);
+            }
+            GetLastSaveNum(register) => {
+                let num = self.game.autosave_state.savegame.number as f32;
+                Self::write_float_register(fields, register, num);
+            }
+            InventoryWritten(actor) => {
+                if self.game.get_player() == Some(actor) {
+                    self.vehicles.gameplay.bind_player_inventory(actor);
+                }
+            }
+            RacingMission6Init {
+                laps,
+                opponents,
+                circuit,
+                car_id,
+            } => {
+                self.vehicles
+                    .gameplay
+                    .script_race
+                    .configure(laps, opponents, circuit, car_id)?;
+            }
+            GetMissionNumber(register) => {
+                let number = self.mission_counters.get_mission_number() as f32;
+                Self::write_float_register(fields, register, number);
+            }
+            SetMissionNumber(number) => {
+                self.mission_counters.set_mission_number(number);
+            }
+            EndOfMission {
+                status, text_id, ..
+            } => {
+                self.collectors.mission_ended = true;
+                self.collectors.mission_end_status = Some((status, text_id));
+                self.vehicles
+                    .gameplay
+                    .finish_script_mission(self.game, status != 0);
+            }
+            DebugText { text, len, .. } => {
+                push_capped(
+                    &mut self.collectors.debug_messages,
+                    Self::decode_bounded_lossy(&text, len as usize),
+                );
+            }
+            ModelStopAnim(frame) => {
+                self.presentation.remove_animation_model(frame)?;
+                push_capped(&mut self.collectors.stopped_model_anims, frame);
+            }
+            _ => return Err("unexpected effect routed to mission/game handler".into()),
+        }
+        Ok(())
+    }
+
+    fn handle_entity_and_human_effect(&mut self, effect: RuntimeEffect) -> Result<(), String> {
+        use RuntimeEffect::*;
+        match effect {
+            HumanSet8Slot { human, enabled } => {
+                if let Some(existing) = self
+                    .collectors
+                    .human_8slot_overrides
+                    .iter_mut()
+                    .find(|(id, _)| *id == human)
+                {
+                    existing.1 = enabled;
+                } else {
+                    push_capped(&mut self.collectors.human_8slot_overrides, (human, enabled));
+                }
+            }
+            HumanTalk {
+                actor, speech_id, ..
+            } => {
+                push_capped(&mut self.collectors.staged_speech_ids, (actor, speech_id));
+            }
+            EntityMove {
+                actor,
+                node_id,
+                run,
+            } => {
+                if let Some(existing) = self
+                    .collectors
+                    .entity_moves
+                    .iter_mut()
+                    .find(|(a, _, _)| *a == actor)
+                {
+                    existing.1 = node_id;
+                    existing.2 = run;
+                } else {
+                    push_capped(&mut self.collectors.entity_moves, (actor, node_id, run));
+                }
+            }
+            EntityLockState {
+                actor,
+                state,
+                substate,
+                lock_mode,
+                ..
+            } => {
+                push_capped(
+                    &mut self.collectors.entity_lock_states,
+                    (actor, state, substate, lock_mode),
+                );
+                self.collectors
+                    .pending_entity_locks
+                    .push((actor, state, substate, lock_mode == 2));
+            }
+            EntityLookTo { actor, target } => {
+                self.upsert_entity_look_target(actor, target);
+                if target.is_none() {
+                    return Err("unresolved LOOKTO target".into());
+                }
+            }
+            EntityMoveToCar {
+                actor,
+                car,
+                seat,
+                run,
+            } => {
+                if let Some(existing) = self
+                    .collectors
+                    .entity_car_moves
+                    .iter_mut()
+                    .find(|(a, _, _, _)| *a == actor)
+                {
+                    existing.1 = car;
+                    existing.2 = seat;
+                    existing.3 = run;
+                } else {
+                    push_capped(
+                        &mut self.collectors.entity_car_moves,
+                        (actor, car, seat, run),
+                    );
+                }
+            }
+            HumanCanDie { actor, can_die } => {
+                if let Some(existing) = self
+                    .collectors
+                    .human_can_die
+                    .iter_mut()
+                    .find(|(a, _)| *a == actor)
+                {
+                    existing.1 = can_die;
+                } else {
+                    push_capped(&mut self.collectors.human_can_die, (actor, can_die));
+                }
+            }
+            HumanLookToActor { actor, target } => {
+                let look_target = target.map(ScriptLookTarget::Actor);
+                self.upsert_entity_look_target(actor, look_target);
+                if let Some(t) = target {
+                    self.collectors.pending_look_orientations.push((actor, t));
+                }
+            }
+            _ => return Err("unexpected effect routed to entity/human handler".into()),
+        }
+        Ok(())
+    }
+
+    fn handle_cutscene_and_dialog_effect(
+        &mut self,
+        fields: RuntimeView<'_>,
+        effect: RuntimeEffect,
+    ) -> Result<(), String> {
+        use RuntimeEffect::*;
+        match effect {
+            Film(command) => self.vehicles.gameplay.cutscene_host.execute_film(
+                command,
+                fields,
+                self.game,
+                self.objects.game_lists,
+                self.vehicles.installation,
+            )?,
+            PlayAviIntro => {
+                self.collectors.pending_play_video = Some("intro".to_string());
+            }
+            RecClear => {
+                push_cutscene_command(
+                    &mut self.collectors.pending_cutscene_commands,
+                    CutsceneScriptCommand::Clear,
+                );
+            }
+            RecAddActor {
+                actor,
+                name,
+                name_len,
+            } => {
+                let name = Self::decode_bounded_lossy(&name, name_len as usize);
+                push_cutscene_command(
+                    &mut self.collectors.pending_cutscene_commands,
+                    CutsceneScriptCommand::AddActor { actor, name },
+                );
+            }
+            RecLoad { name, name_len } => {
+                let name = Self::decode_bounded_lossy(&name, name_len as usize);
+                push_cutscene_command(
+                    &mut self.collectors.pending_cutscene_commands,
+                    CutsceneScriptCommand::Load { name },
+                );
+                self.collectors.cutscene_playing_flag = true;
+            }
+            RecLoadFull { name, name_len } => {
+                let name = Self::decode_bounded_lossy(&name, name_len as usize);
+                push_cutscene_command(
+                    &mut self.collectors.pending_cutscene_commands,
+                    CutsceneScriptCommand::LoadFull { name },
+                );
+                self.collectors.cutscene_playing_flag = true;
+            }
+            RecUnload => {
+                push_cutscene_command(
+                    &mut self.collectors.pending_cutscene_commands,
+                    CutsceneScriptCommand::Unload,
+                );
+                self.collectors.cutscene_playing_flag = false;
+            }
+            DialogBegin {
+                left_actor,
+                right_actor,
+                raw,
+            } => {
+                push_cutscene_command(
+                    &mut self.collectors.pending_cutscene_commands,
+                    CutsceneScriptCommand::DialogBegin {
+                        left_actor,
+                        right_actor,
+                        raw,
+                    },
+                );
+            }
+            DialogEnd => {
+                push_cutscene_command(
+                    &mut self.collectors.pending_cutscene_commands,
+                    CutsceneScriptCommand::DialogEnd,
+                );
+            }
+            DialogCamSwitch { actor, mode } => {
+                push_cutscene_command(
+                    &mut self.collectors.pending_cutscene_commands,
+                    CutsceneScriptCommand::DialogCamSwitch { actor, mode },
+                );
+            }
+            _ => return Err("unexpected effect routed to cutscene/dialog handler".into()),
+        }
+        Ok(())
+    }
+
+    fn handle_m59_effect(
+        &mut self,
+        fields: &mut RuntimeView<'_>,
+        effect: RuntimeEffect,
+    ) -> Result<(), String> {
+        let mut m59 = self.collectors.m59_refs();
+        m59_effects::handle_m59_effect(
+            fields,
+            effect,
+            &mut m59,
+            &mut self.presentation,
+            &mut self.vehicles,
+            self.game,
+            self.police,
+            self.ai_police,
+            &mut self.actions,
+            self.indicators.as_deref_mut(),
+        )?;
+        Ok(())
+    }
+
+    fn handle_m62_effect(&mut self, effect: RuntimeEffect) -> Result<(), String> {
+        m62_setpieces::handle_m62_effect(
+            effect,
+            &mut self.collectors.m62,
+            &mut self.collectors.pending_m62,
+            self.m62_bridge.as_ref(),
+            &mut self.vehicles,
+            self.game,
+            self.ai_police,
+            self.indicators.as_deref_mut(),
+        )?;
+        Ok(())
     }
 }
 
@@ -1203,235 +1909,90 @@ impl RuntimeBackend for LiveScriptProgramEffects<'_> {
     ) -> Result<(), String> {
         use RuntimeEffect::*;
         match effect {
-            EntityAction { .. } => return Err("entity action requires the mission world".into()),
-            MissionStack(_) => return Err("script stack requires the mission world".into()),
-            SceneObject(_) => return Err("script object requires the mission world".into()),
-            Presentation(_) => return Err("script presentation requires the mission world".into()),
-            SetNightMission(value) => self.game.set_night_mission(value),
-            DisableAnimPreload => self.game.set_anim_preload(false),
-            UseLightCache => return Err("light cache requires the mission world".into()),
-            SetCityTrafficVisible(_) => {
-                return Err("traffic visibility requires the mission world".into())
-            }
-            TimerOn(hour, minute, second, interval) => {
-                super::script_timer::start(
-                    self.game,
-                    self.indicators.as_deref_mut(),
-                    hour,
-                    minute,
-                    second,
-                    interval,
-                )?;
-            }
-            RegisterEvent(kind, actor, event) => {
-                self.game.register_script_event(kind, actor, event)
-            }
-            PlayStream(handle) => {
-                self.game
-                    .play_script_stream(handle, fields.command_location(None))?;
-            }
-            CreateStream {
-                register,
-                name,
-                name_len,
-            } => {
-                let show_id = self.game.create_ishow(0, false, 1.0);
-                if let Some(bank) = fields.floats.as_mut() {
-                    if let Some(slot) = bank.get_mut(register) {
-                        *slot = show_id as f32;
-                    }
-                }
-                let len = (name_len as usize).min(name.len());
-                self.game.open_ishow(&name[..len], show_id);
-            }
-            PauseStream(handle) => {
-                self.game.stream_pause(handle);
-            }
-            StopStream(handle) => {
-                self.game.stream_stop(handle);
-            }
-            DestroyStream(handle) => {
-                self.game.destroy_ishow(handle);
-            }
-            FadeStream {
-                handle,
-                from_bits,
-                to_bits,
-                time_ms,
-            } => {
-                self.game.ishow_fade(
-                    handle,
-                    f32::from_bits(from_bits),
-                    f32::from_bits(to_bits),
-                    time_ms,
-                    1.0,
-                );
-            }
-            LoopStream { handle, looping } => {
-                self.game.ishow_loop(handle, looping);
-            }
-            Film(command) => self.vehicles.gameplay.cutscene_host.execute_film(
-                command,
-                fields,
-                self.game,
-                self.objects.game_lists,
-                self.vehicles.installation,
-            )?,
-            AutoSaveGame {
-                slot,
-                full,
-                message,
-            } => {
-                if self.game.save_game_from_script(slot, full, message) {
-                    let kind = if full {
-                        "autosavegamefull"
-                    } else {
-                        "autosavegame"
-                    };
-                    self.collectors.pending_disk_autosave = Some(format!("{kind}:{slot}"));
-                }
-            }
-            PoliceManagerOn {
-                arrest_text,
-                unknown2,
-            } => {
-                self.police.apply_set_active(true, arrest_text, unknown2);
-            }
-            TimerOff => {
-                self.game.timer_off();
-                self.hud()?.remove_flags(crate::indicators::INDF_TIMER);
-            }
-            ClearDifferences => {
-                self.game.set_clear_diff_data();
-            }
-            CityMusicPaused(paused) => {
-                self.game.set_city_music_paused(paused);
-            }
-            MissionObjectivesAdd(id) => self.game.mission_objectives_add(id as u32),
-            MissionObjectivesRemove(id) => self.game.mission_objectives_remove(id as u32),
-            MissionObjectivesClear => self.game.mission_objectives_clear(),
-            IntroSubtitleAdd(first, second) => self.game.mission_intro_subtitle_add(first, second),
-            SubtitleAdd(id) => self.game.mission_subtitle_add(id),
-            HudFadeInOut(on, time) => self.hud()?.fade_in_out(on, time, 0),
-            HudPlayerLives(lives) => self.hud()?.player_set_lives(lives),
-            HudWingmanName(slot, name) => self.hud()?.player_set_wingman_name(slot, name),
-            HudWingmanLives(slot, lives) => self.hud()?.player_set_wingman_lives(slot, lives),
-            HudAddFlags(flags) => self.hud()?.add_flags(flags),
-            PoliceManagerAdd { human, car } => {
-                self.police.add_person(human, car);
-                if let Some(car_id) = car {
-                    self.police.drive_car(human, car_id);
-                }
-            }
-            PoliceManagerDel(human) => {
-                self.police.del_person(human);
-            }
-            PoliceManagerSetSpeed {
-                limit_bits,
-                arrest_bits,
-            } => {
-                self.police
-                    .apply_set_speed(f32::from_bits(limit_bits), f32::from_bits(arrest_bits));
-            }
-            GetPoliceHumanStatusBit {
-                human,
-                float_register,
-                mask,
-            } => {
-                if self.police.human_status_for_human(human) & mask != 0 {
-                    if let Some(bank) = fields.floats.as_mut() {
-                        if let Some(slot) = bank.get_mut(float_register) {
-                            *slot = 1.0;
-                        }
-                    }
-                }
-            }
-            GetPoliceCrashTime {
-                human,
-                float_register,
-            } => {
-                let time = self.police.crash_time_for_human(human) as f32;
-                if let Some(bank) = fields.floats.as_mut() {
-                    if let Some(slot) = bank.get_mut(float_register) {
-                        *slot = time;
-                    }
-                }
-            }
-            GetPoliceFireTime {
-                human,
-                float_register,
-            } => {
-                let time = self.police.fire_time_for_human(human) as f32;
-                if let Some(bank) = fields.floats.as_mut() {
-                    if let Some(slot) = bank.get_mut(float_register) {
-                        *slot = time;
-                    }
-                }
-            }
-            GetPoliceHumanState {
-                human,
-                float_register,
-            } => {
-                let state = self.police.status_for_human(human) as f32;
-                if let Some(bank) = fields.floats.as_mut() {
-                    if let Some(slot) = bank.get_mut(float_register) {
-                        *slot = state;
-                    }
-                }
-            }
-            SetMissionNameId(id) => {
-                self.game.autosave_state.mission_name_id = id;
-            }
-            GetActivePlayer(register) => {
-                let player = self.game.get_player();
-                if let Some(bank) = fields.actors.as_mut() {
-                    if let Some(slot) = bank.get_mut(register) {
-                        *slot = player.map_or(
-                            crate::original_program::RuntimeReferenceSlot::Empty,
-                            crate::original_program::RuntimeReferenceSlot::Reference,
-                        );
-                    }
-                }
-            }
-            HudEnableMap(on) => {
-                self.hud()?.map_enable(on);
-            }
-            PmShowSymbol(symbol) => {
-                if !self.police.active() {
-                    let hud = self.hud()?;
-                    match symbol {
-                        1..=4 => {
-                            hud.add_flags(crate::indicators::INDF_SYMBOL);
-                            hud.set_symbol(symbol as u32, 1.0);
-                        }
-                        5..=8 => {
-                            hud.add_flags(crate::indicators::INDF_SYMBOL);
-                            hud.set_symbol((symbol - 4) as u32, 0.4);
-                        }
-                        _ => {
-                            hud.remove_flags(crate::indicators::INDF_SYMBOL);
-                        }
-                    }
-                }
-            }
-            PmShowProgress(on) => {
-                if !self.police.active() {
-                    let hud = self.hud()?;
-                    if on {
-                        hud.add_flags(crate::indicators::INDF_PROGRESS);
-                    } else {
-                        hud.remove_flags(crate::indicators::INDF_PROGRESS);
-                    }
-                }
-            }
-            PmSetProgress(progress_bits) => {
-                if !self.police.active() {
-                    self.hud()?.set_progress(f32::from_bits(progress_bits));
-                }
-            }
-            WeatherPrepareBuffer(value) => {
-                self.game.set_weather_buffer(value);
-            }
+            effect @ (EntityAction { .. }
+            | MissionStack(_)
+            | SceneObject(_)
+            | Presentation(_)
+            | UseLightCache
+            | SetCityTrafficVisible(_)
+            | DetectorWaitForUse { .. }
+            | FrameSetPos { .. }
+            | ChangeMission { .. }
+            | LoadDifferences { .. }
+            | Vehicle(_)) => Self::reject_world_required_effect(effect),
+            effect @ (PlayStream(_)
+            | CreateStream { .. }
+            | PauseStream(_)
+            | StopStream(_)
+            | DestroyStream(_)
+            | FadeStream { .. }
+            | LoopStream { .. }) => self.handle_stream_effect(&mut fields, effect),
+            effect @ (TimerOn(..)
+            | TimerOff
+            | TimerGetInterval(_)
+            | TimerSetInterval(_)
+            | HudFadeInOut(..)
+            | HudPlayerLives(_)
+            | HudWingmanName(..)
+            | HudWingmanLives(..)
+            | HudAddFlags(_)
+            | HudEnableMap(_)
+            | PmShowSymbol(_)
+            | PmShowProgress(_)
+            | PmSetProgress(_)
+            | SetCompass { .. }) => self.handle_hud_and_timer_effect(&mut fields, effect),
+            effect @ (FreerideScoreOn(_)
+            | FreerideScoreSet(_)
+            | FreerideScoreGet(_)
+            | FreerideScoreAdd(_)) => self.handle_freeride_score_effect(&mut fields, effect),
+            effect @ (PoliceManagerOn { .. }
+            | PoliceManagerAdd { .. }
+            | PoliceManagerDel(_)
+            | PoliceManagerSetSpeed { .. }
+            | GetPoliceHumanStatusBit { .. }
+            | GetPoliceCrashTime { .. }
+            | GetPoliceFireTime { .. }
+            | GetPoliceHumanState { .. }) => self.handle_police_effect(&mut fields, effect),
+            effect @ (SetNightMission(_)
+            | DisableAnimPreload
+            | RegisterEvent(..)
+            | AutoSaveGame { .. }
+            | ClearDifferences
+            | CityMusicPaused(_)
+            | MissionObjectivesAdd(_)
+            | MissionObjectivesRemove(_)
+            | MissionObjectivesClear
+            | IntroSubtitleAdd(..)
+            | SubtitleAdd(_)
+            | SetMissionNameId(_)
+            | GetActivePlayer(_)
+            | WeatherPrepareBuffer(_)
+            | GetLastSaveNum(_)
+            | InventoryWritten(_)
+            | RacingMission6Init { .. }
+            | GetMissionNumber(_)
+            | SetMissionNumber(_)
+            | EndOfMission { .. }
+            | DebugText { .. }
+            | ModelStopAnim(_)) => self.handle_mission_and_game_effect(&mut fields, effect),
+            effect @ (HumanSet8Slot { .. }
+            | HumanTalk { .. }
+            | EntityMove { .. }
+            | EntityLockState { .. }
+            | EntityLookTo { .. }
+            | EntityMoveToCar { .. }
+            | HumanCanDie { .. }
+            | HumanLookToActor { .. }) => self.handle_entity_and_human_effect(effect),
+            effect @ (Film(_)
+            | PlayAviIntro
+            | RecClear
+            | RecAddActor { .. }
+            | RecLoad { .. }
+            | RecLoadFull { .. }
+            | RecUnload
+            | DialogBegin { .. }
+            | DialogEnd
+            | DialogCamSwitch { .. }) => self.handle_cutscene_and_dialog_effect(fields, effect),
             effect @ (WeatherReset
             | WeatherSetParam { .. }
             | CarUnbreakable { .. }
@@ -1462,423 +2023,13 @@ impl RuntimeBackend for LiveScriptProgramEffects<'_> {
             | EntityGroupAdd { .. }
             | EntityGroupAddCar { .. }
             | EntityGroupChcipniHajzle { .. }
-            | ConsoleAddText(_)) => {
-                let mut m59 = self.collectors.m59_refs();
-                m59_effects::handle_m59_effect(
-                    &mut fields,
-                    effect,
-                    &mut m59,
-                    &mut self.presentation,
-                    &mut self.vehicles,
-                    self.game,
-                    self.police,
-                    self.ai_police,
-                    &mut self.actions,
-                    self.indicators.as_deref_mut(),
-                )?;
-            }
-            FreerideScoreOn(on) => {
-                let hud = self
-                    .indicators
-                    .as_deref_mut()
-                    .ok_or_else(|| "session mafiaIndicators unavailable".to_string())?;
-                crate::game_housekeeping::score_set_on(
-                    self.game.score_mut(),
-                    on,
-                    &mut IndicatorsBonusSink(hud),
-                );
-            }
-            FreerideScoreSet(value) => {
-                let hud = self
-                    .indicators
-                    .as_deref_mut()
-                    .ok_or_else(|| "session mafiaIndicators unavailable".to_string())?;
-                crate::game_housekeeping::score_set(
-                    self.game.score_mut(),
-                    value,
-                    &mut IndicatorsBonusSink(hud),
-                );
-            }
-            FreerideScoreGet(register) => {
-                let score = self.game.score().get_score() as f32;
-                if let Some(bank) = fields.floats.as_mut() {
-                    if let Some(slot) = bank.get_mut(register) {
-                        *slot = score;
-                    }
-                }
-            }
-            FreerideScoreAdd(delta) => {
-                let hud = self
-                    .indicators
-                    .as_deref_mut()
-                    .ok_or_else(|| "session mafiaIndicators unavailable".to_string())?;
-                let next = self.game.score().get_score().wrapping_add(delta);
-                crate::game_housekeeping::score_set(
-                    self.game.score_mut(),
-                    next,
-                    &mut IndicatorsBonusSink(hud),
-                );
-            }
-            TimerGetInterval(register) => {
-                let hud = self.hud()?;
-                let value = if hud.is_shown(crate::indicators::INDF_TIMER) {
-                    hud.timer_get_interval() as f32
-                } else {
-                    0.0
-                };
-                if let Some(bank) = fields.floats.as_mut() {
-                    if let Some(slot) = bank.get_mut(register) {
-                        *slot = value;
-                    }
-                }
-            }
-            TimerSetInterval(interval) => {
-                let hud = self.hud()?;
-                if hud.is_shown(crate::indicators::INDF_TIMER) {
-                    hud.timer_set_interval(interval);
-                }
-            }
-            GetLastSaveNum(register) => {
-                let num = self.game.autosave_state.savegame.number as f32;
-                if let Some(bank) = fields.floats.as_mut() {
-                    if let Some(slot) = bank.get_mut(register) {
-                        *slot = num;
-                    }
-                }
-            }
-            DetectorWaitForUse { .. } => {
-                return Err("detector use requires the mission world".into())
-            }
-            InventoryWritten(actor) => {
-                if self.game.get_player() == Some(actor) {
-                    self.vehicles.gameplay.bind_player_inventory(actor);
-                }
-            }
-            HumanSet8Slot { human, enabled } => {
-                if let Some(existing) = self
-                    .collectors
-                    .human_8slot_overrides
-                    .iter_mut()
-                    .find(|(id, _)| *id == human)
-                {
-                    existing.1 = enabled;
-                } else {
-                    push_capped(&mut self.collectors.human_8slot_overrides, (human, enabled));
-                }
-            }
-            RacingMission6Init {
-                laps,
-                opponents,
-                circuit,
-                car_id,
-            } => {
-                self.vehicles
-                    .gameplay
-                    .script_race
-                    .configure(laps, opponents, circuit, car_id)?;
-            }
-            GetMissionNumber(register) => {
-                if let Some(bank) = fields.floats.as_mut() {
-                    if let Some(slot) = bank.get_mut(register) {
-                        *slot = self.mission_counters.get_mission_number() as f32;
-                    }
-                }
-            }
-            SetMissionNumber(number) => {
-                self.mission_counters.set_mission_number(number);
-            }
-            FrameSetPos { .. } => return Err("FRM_SETPOS requires the mission world".into()),
-            EndOfMission {
-                status, text_id, ..
-            } => {
-                self.collectors.mission_ended = true;
-                self.collectors.mission_end_status = Some((status, text_id));
-                self.vehicles
-                    .gameplay
-                    .finish_script_mission(self.game, status != 0);
-            }
-            ChangeMission { .. } => {
-                return Err("mission transition requires the mission world".into())
-            }
-            LoadDifferences { path, path_len } => {
-                return Err(format!(
-                    "LOADDIFFERENCES {:?} requires a live detector session",
-                    String::from_utf8_lossy(&path[..usize::from(path_len).min(path.len())])
-                ))
-            }
-            HumanTalk {
-                actor, speech_id, ..
-            } => {
-                push_capped(&mut self.collectors.staged_speech_ids, (actor, speech_id));
-            }
-            SetCompass { enabled, target } => {
-                self.presentation
-                    .set_compass(self.indicators.as_deref_mut(), enabled, target)?;
-            }
-            DebugText { text, len, .. } => {
-                let n = (len as usize).min(text.len());
-                push_capped(
-                    &mut self.collectors.debug_messages,
-                    String::from_utf8_lossy(&text[..n]).into_owned(),
-                );
-            }
-            ModelStopAnim(frame) => {
-                self.presentation.remove_animation_model(frame)?;
-                push_capped(&mut self.collectors.stopped_model_anims, frame);
-            }
-            EntityMove {
-                actor,
-                node_id,
-                run,
-            } => {
-                if let Some(existing) = self
-                    .collectors
-                    .entity_moves
-                    .iter_mut()
-                    .find(|(a, _, _)| *a == actor)
-                {
-                    existing.1 = node_id;
-                    existing.2 = run;
-                } else {
-                    push_capped(&mut self.collectors.entity_moves, (actor, node_id, run));
-                }
-            }
-            EntityLockState {
-                actor,
-                state,
-                substate,
-                lock_mode,
-                ..
-            } => {
-                push_capped(
-                    &mut self.collectors.entity_lock_states,
-                    (actor, state, substate, lock_mode),
-                );
-                self.collectors
-                    .pending_entity_locks
-                    .push((actor, state, substate, lock_mode == 2));
-            }
-            EntityLookTo { actor, target } => {
-                if let Some(existing) = self
-                    .collectors
-                    .entity_look_targets
-                    .iter_mut()
-                    .find(|(a, _)| *a == actor)
-                {
-                    existing.1 = target;
-                } else {
-                    push_capped(&mut self.collectors.entity_look_targets, (actor, target));
-                }
-                if target.is_none() {
-                    return Err("unresolved LOOKTO target".into());
-                }
-            }
-            EntityMoveToCar {
-                actor,
-                car,
-                seat,
-                run,
-            } => {
-                if let Some(existing) = self
-                    .collectors
-                    .entity_car_moves
-                    .iter_mut()
-                    .find(|(a, _, _, _)| *a == actor)
-                {
-                    existing.1 = car;
-                    existing.2 = seat;
-                    existing.3 = run;
-                } else {
-                    push_capped(
-                        &mut self.collectors.entity_car_moves,
-                        (actor, car, seat, run),
-                    );
-                }
-            }
-            HumanCanDie { actor, can_die } => {
-                if let Some(existing) = self
-                    .collectors
-                    .human_can_die
-                    .iter_mut()
-                    .find(|(a, _)| *a == actor)
-                {
-                    existing.1 = can_die;
-                } else {
-                    push_capped(&mut self.collectors.human_can_die, (actor, can_die));
-                }
-            }
-            HumanLookToActor { actor, target } => {
-                let look_target = target.map(ScriptLookTarget::Actor);
-                if let Some(existing) = self
-                    .collectors
-                    .entity_look_targets
-                    .iter_mut()
-                    .find(|(a, _)| *a == actor)
-                {
-                    existing.1 = look_target;
-                } else {
-                    push_capped(
-                        &mut self.collectors.entity_look_targets,
-                        (actor, look_target),
-                    );
-                }
-                if let Some(t) = target {
-                    self.collectors.pending_look_orientations.push((actor, t));
-                }
-            }
-            Vehicle(_) => return Err("script vehicle requires the mission world".into()),
-            PlayAviIntro => {
-                self.collectors.pending_play_video = Some("intro".to_string());
-            }
-            RecClear => {
-                push_cutscene_command(
-                    &mut self.collectors.pending_cutscene_commands,
-                    CutsceneScriptCommand::Clear,
-                );
-            }
-            RecAddActor {
-                actor,
-                name,
-                name_len,
-            } => {
-                let n = (name_len as usize).min(name.len());
-                let name = String::from_utf8_lossy(&name[..n]).into_owned();
-                push_cutscene_command(
-                    &mut self.collectors.pending_cutscene_commands,
-                    CutsceneScriptCommand::AddActor { actor, name },
-                );
-            }
-            RecLoad { name, name_len } => {
-                let n = (name_len as usize).min(name.len());
-                let name = String::from_utf8_lossy(&name[..n]).into_owned();
-                push_cutscene_command(
-                    &mut self.collectors.pending_cutscene_commands,
-                    CutsceneScriptCommand::Load { name },
-                );
-                self.collectors.cutscene_playing_flag = true;
-            }
-            RecLoadFull { name, name_len } => {
-                let n = (name_len as usize).min(name.len());
-                let name = String::from_utf8_lossy(&name[..n]).into_owned();
-                push_cutscene_command(
-                    &mut self.collectors.pending_cutscene_commands,
-                    CutsceneScriptCommand::LoadFull { name },
-                );
-                self.collectors.cutscene_playing_flag = true;
-            }
-            RecUnload => {
-                push_cutscene_command(
-                    &mut self.collectors.pending_cutscene_commands,
-                    CutsceneScriptCommand::Unload,
-                );
-                self.collectors.cutscene_playing_flag = false;
-            }
-            DialogBegin {
-                left_actor,
-                right_actor,
-                raw,
-            } => {
-                push_cutscene_command(
-                    &mut self.collectors.pending_cutscene_commands,
-                    CutsceneScriptCommand::DialogBegin {
-                        left_actor,
-                        right_actor,
-                        raw,
-                    },
-                );
-            }
-            DialogEnd => {
-                push_cutscene_command(
-                    &mut self.collectors.pending_cutscene_commands,
-                    CutsceneScriptCommand::DialogEnd,
-                );
-            }
-            DialogCamSwitch { actor, mode } => {
-                push_cutscene_command(
-                    &mut self.collectors.pending_cutscene_commands,
-                    CutsceneScriptCommand::DialogCamSwitch { actor, mode },
-                );
-            }
+            | ConsoleAddText(_)) => self.handle_m59_effect(&mut fields, effect),
             effect @ (SetpieceOp { .. }
             | SetNpcKillEvent { .. }
             | RemoteRegisterWrite { .. }
-            | PhObjImpuls { .. }) => {
-                m62_setpieces::handle_m62_effect(
-                    effect,
-                    &mut self.collectors.m62,
-                    &mut self.collectors.pending_m62,
-                    self.m62_bridge.as_ref(),
-                    &mut self.vehicles,
-                    self.game,
-                    self.ai_police,
-                    self.indicators.as_deref_mut(),
-                )?;
-            }
-            // Exhaustive storage-only list matching `SessionProgramEffects`.
-            AllocateWorkingSource(_)
-            | ReleaseWorkingSource
-            | AllocateScalar
-            | ConvertScalar
-            | AllocateName
-            | ConvertNameRegister
-            | ReleaseName(_)
-            | AllocatePair
-            | ConvertPair(_)
-            | ReleasePair(_)
-            | AllocateQuad
-            | ConvertQuad(_)
-            | ReleaseQuad(_)
-            | AllocateActState
-            | ConvertActStateActor
-            | ConvertActState
-            | ReleaseActState(_)
-            | AllocateBlock
-            | ReleaseBlock(_)
-            | AllocateIfFlt
-            | ConvertIfFlt(_)
-            | ReleaseIfFlt(_)
-            | AllocateEvent
-            | ConvertEventId
-            | ConvertEventExtra
-            | ReleaseEvent(_)
-            | AllocateSetEvent
-            | ConvertSetEventRegister
-            | ConvertSetEventId
-            | ReleaseSetEvent(_)
-            | AllocateDetectorSignal
-            | ConvertDetectorSignalRegister
-            | ReleaseDetectorSignal(_)
-            | AllocateGetActorsDist
-            | ConvertGetActorsDist(_)
-            | AllocateHumanProperty
-            | ConvertHumanProperty(_)
-            | ReleaseHumanProperty(_)
-            | ReleaseGetActorsDist(_)
-            | AllocateHumanTalk
-            | ConvertHumanTalk(_)
-            | ReleaseHumanTalk(_)
-            | AllocateEndOfMission
-            | ConvertEndOfMission(_)
-            | ReleaseEndOfMission(_)
-            | AllocateChangeMission
-            | ReleaseChangeMission(_)
-            | AllocateRemaining(_)
-            | ConvertRemaining(_)
-            | ReleaseRemaining(_)
-            | AllocateFlow
-            | ConvertFlowOperand(_)
-            | ReleaseFlow(_)
-            | AllocateRecords(_)
-            | ReleaseOldRecordBacking
-            | ReleaseScalar(_)
-            | ReleaseActors
-            | ReleaseFrames
-            | AllocateActors(_)
-            | AllocateFrames(_)
-            | AllocateFloats(_)
-            | ReleaseFloats => {}
+            | PhObjImpuls { .. }) => self.handle_m62_effect(effect),
+            storage_only_effects!() => Ok(()),
         }
-        Ok(())
     }
 }
 

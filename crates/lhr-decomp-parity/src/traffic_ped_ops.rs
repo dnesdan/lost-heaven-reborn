@@ -1730,6 +1730,12 @@ pub struct PedHitParams {
     pub hit_damage: f32,
 }
 
+enum PedAvoidOutcome {
+    Clear,
+    Blocked,
+    AbortTick,
+}
+
 impl Default for TrafficElement {
     fn default() -> Self {
         Self::new()
@@ -2282,7 +2288,6 @@ impl TrafficElement {
             }
             return;
         }
-
         if self.dead {
             if self.dist > self.max_dist * self.max_dist {
                 self.deactivate(self_idx, gen, world);
@@ -2291,109 +2296,16 @@ impl TrafficElement {
         }
 
         if self.fall_speed > 0.0 {
-            let tt = time_ms as f32 * 0.001;
-            self.fall_speed += 8.9 * tt;
-            let dy = self.fall_speed * tt;
-            if let Some((hit_pos, mat)) = world.test_ground(self.pos, -dy) {
-                if mat == MAT_WATER_DEATH {
-                    if world.particles_option >= OPTION_MEDIUM {
-                        world.splash_particles.push(hit_pos);
-                    }
-                    if world.game_sounds_option >= OPTION_MEDIUM
-                        && (world.camera_pos - self.pos).square() < 900.0
-                    {
-                        world.splash_sounds.push(hit_pos);
-                    }
-                    self.pos.y -= dy;
-                } else {
-                    self.fall_speed = -1.0;
-                    self.pos.y = hit_pos.y;
-                    self.no_ground_count = 0;
-                }
-            } else {
-                self.pos.y -= dy;
-            }
-            self.update_model(world);
-            if let Some(frm) = world.find_frame_mut(fid) {
-                frm.tick_count = frm.tick_count.saturating_add(1);
-            }
-            if let Some(midx) = self.machine_idx {
-                if let Some(m) = gen.anims.get_mut(midx) {
-                    if m.active {
-                        m.tick(time_ms);
-                    }
-                }
-            }
-            if self.fall_speed > 50.0 {
-                self.deactivate(self_idx, gen, world);
-            }
+            self.tick_falling(time_ms, fid, self_idx, gen, world);
             return;
         }
-
         if self.hit_wait {
-            if let Some(midx) = self.machine_idx {
-                if let Some(m) = gen.anims.get_mut(midx) {
-                    if m.active {
-                        m.tick(time_ms);
-                    }
-                }
-            }
-            if let Some(frm) = world.find_frame_mut(fid) {
-                frm.tick_count = frm.tick_count.saturating_add(1);
-            }
-            if self.wait_time > 0 {
-                self.wait_time = self.wait_time.saturating_sub(dt_ms).max(0);
-                return;
-            }
-            self.hit_wait = false;
-            for a in &world.actors {
-                if a.actor_type == ACTOR_CAR
-                    && a.act_state != ACTSTATE_NONE
-                    && (a.pos - self.pos).square() < 16.0
-                {
-                    self.hit_wait = true;
-                    break;
-                }
-            }
-            if self.hit_wait {
-                self.wait_time = world.rng.rnd_int(200) + 500;
-            } else {
-                self.anim_after = 0;
-                self.anim_next = ANIM_TRAFFIC_PANIKA_LEH_NAHORU;
-                self.set_anim(&mut gen.anims, world);
-            }
-            if self.dist > self.max_dist * self.max_dist {
-                self.deactivate(self_idx, gen, world);
-            }
+            self.tick_hit_wait(time_ms, fid, self_idx, gen, world);
             return;
         }
-
-        // Run over by a slow car after losing collision
-        if !self.in_coll && self.energy > 0.0 {
-            if let Some(hc_id) = self.hit_car_id {
-                if let Some(hc) = world.find_actor(hc_id) {
-                    let owner = hc.driver_owner_id;
-                    if hc.speed < 10.0 && (self.pos - hc.pos).square() < 4.0 {
-                        self.anim_next = ANIM_TRAFFIC_PANIKA_LEH_STATIV;
-                        if let Some(midx) = self.machine_idx {
-                            if let Some(m) = gen.anims.get_mut(midx) {
-                                m.prev_track = -1;
-                                m.track = -1;
-                            }
-                        }
-                        self.coll_wait = 2;
-                        self.set_anim(&mut gen.anims, world);
-                        self.hit_wait = true;
-                        self.wait_time = 1000;
-                        if world.shvestky_active {
-                            world.next_na_sracky_calls.push(owner);
-                        }
-                        return;
-                    }
-                }
-            }
+        if !self.in_coll && self.energy > 0.0 && self.try_start_slow_car_hit(gen, world) {
+            return;
         }
-
         if self.waving {
             if !world.shvestky_active {
                 return;
@@ -2423,6 +2335,186 @@ impl TrafficElement {
         if self.keep_alive > 0 {
             self.keep_alive -= 1;
         }
+        if !self.tick_visibility_and_fade(time_ms, fid, self_idx, gen, world) {
+            return;
+        }
+        if !self.tick_animation(time_ms, fid, gen, world) {
+            return;
+        }
+        if self.fleeing && !self.tick_fleeing(dt_ms, gen, world) {
+            return;
+        }
+        if self.energy < 0.0 {
+            return;
+        }
+
+        let fms = time_ms as f32;
+        let t = fms * 0.001;
+        if (self.neck_reset || self.look_at_frame.is_some()) && self.has_neck_pose {
+            self.tick_neck_look_at(fms, fid, world);
+        }
+        if self.try_dodge_approaching_car(gen, world) {
+            return;
+        }
+        if self.wait_time > 0 {
+            self.anim_next = ANIM_BREATH01A;
+            self.wait_time = self.wait_time.saturating_sub(dt_ms).max(0);
+            return;
+        }
+        if self.line_walk && !self.tick_line_walk(t, world) {
+            return;
+        }
+        if self.turning && !self.tick_turning(t) {
+            return;
+        }
+        if !self.tick_ground_probe(dt_ms, gen, world) {
+            return;
+        }
+        if !self.line_walk
+            && !self.turning
+            && !self.tick_navigation(t, dt_ms, self_idx, gen, world)
+        {
+            return;
+        }
+
+        self.update_model(world);
+    }
+
+    fn tick_falling(
+        &mut self,
+        time_ms: u32,
+        fid: u32,
+        self_idx: usize,
+        gen: &mut TrafficGenerator,
+        world: &mut PedestrianWorld,
+    ) {
+        let tt = time_ms as f32 * 0.001;
+        self.fall_speed += 8.9 * tt;
+        let dy = self.fall_speed * tt;
+        if let Some((hit_pos, mat)) = world.test_ground(self.pos, -dy) {
+            if mat == MAT_WATER_DEATH {
+                if world.particles_option >= OPTION_MEDIUM {
+                    world.splash_particles.push(hit_pos);
+                }
+                if world.game_sounds_option >= OPTION_MEDIUM
+                    && (world.camera_pos - self.pos).square() < 900.0
+                {
+                    world.splash_sounds.push(hit_pos);
+                }
+                self.pos.y -= dy;
+            } else {
+                self.fall_speed = -1.0;
+                self.pos.y = hit_pos.y;
+                self.no_ground_count = 0;
+            }
+        } else {
+            self.pos.y -= dy;
+        }
+        self.update_model(world);
+        if let Some(frm) = world.find_frame_mut(fid) {
+            frm.tick_count = frm.tick_count.saturating_add(1);
+        }
+        if let Some(midx) = self.machine_idx {
+            if let Some(m) = gen.anims.get_mut(midx) {
+                if m.active {
+                    m.tick(time_ms);
+                }
+            }
+        }
+        if self.fall_speed > 50.0 {
+            self.deactivate(self_idx, gen, world);
+        }
+    }
+
+    fn tick_hit_wait(
+        &mut self,
+        time_ms: u32,
+        fid: u32,
+        self_idx: usize,
+        gen: &mut TrafficGenerator,
+        world: &mut PedestrianWorld,
+    ) {
+        let dt_ms = time_ms.min(i32::MAX as u32) as i32;
+        if let Some(midx) = self.machine_idx {
+            if let Some(m) = gen.anims.get_mut(midx) {
+                if m.active {
+                    m.tick(time_ms);
+                }
+            }
+        }
+        if let Some(frm) = world.find_frame_mut(fid) {
+            frm.tick_count = frm.tick_count.saturating_add(1);
+        }
+        if self.wait_time > 0 {
+            self.wait_time = self.wait_time.saturating_sub(dt_ms).max(0);
+            return;
+        }
+        self.hit_wait = false;
+        for a in &world.actors {
+            if a.actor_type == ACTOR_CAR
+                && a.act_state != ACTSTATE_NONE
+                && (a.pos - self.pos).square() < 16.0
+            {
+                self.hit_wait = true;
+                break;
+            }
+        }
+        if self.hit_wait {
+            self.wait_time = world.rng.rnd_int(200) + 500;
+        } else {
+            self.anim_after = 0;
+            self.anim_next = ANIM_TRAFFIC_PANIKA_LEH_NAHORU;
+            self.set_anim(&mut gen.anims, world);
+        }
+        if self.dist > self.max_dist * self.max_dist {
+            self.deactivate(self_idx, gen, world);
+        }
+    }
+
+    /// Run over by a slow car after losing collision; returns `true` when triggered.
+    fn try_start_slow_car_hit(
+        &mut self,
+        gen: &mut TrafficGenerator,
+        world: &mut PedestrianWorld,
+    ) -> bool {
+        let Some(hc_id) = self.hit_car_id else {
+            return false;
+        };
+        let Some(hc) = world.find_actor(hc_id) else {
+            return false;
+        };
+        let owner = hc.driver_owner_id;
+        if !(hc.speed < 10.0 && (self.pos - hc.pos).square() < 4.0) {
+            return false;
+        }
+        self.anim_next = ANIM_TRAFFIC_PANIKA_LEH_STATIV;
+        if let Some(midx) = self.machine_idx {
+            if let Some(m) = gen.anims.get_mut(midx) {
+                m.prev_track = -1;
+                m.track = -1;
+            }
+        }
+        self.coll_wait = 2;
+        self.set_anim(&mut gen.anims, world);
+        self.hit_wait = true;
+        self.wait_time = 1000;
+        if world.shvestky_active {
+            world.next_na_sracky_calls.push(owner);
+        }
+        true
+    }
+
+    /// Updates alpha fade, visibility timer, and distance culling.
+    /// Returns `false` if the pedestrian was deactivated.
+    fn tick_visibility_and_fade(
+        &mut self,
+        time_ms: u32,
+        fid: u32,
+        self_idx: usize,
+        gen: &mut TrafficGenerator,
+        world: &mut PedestrianWorld,
+    ) -> bool {
+        let dt_ms = time_ms.min(i32::MAX as u32) as i32;
         if self.alpha_dir != 0 {
             self.alpha += self.alpha_dir as f32 * time_ms as f32 * 0.001;
             if self.alpha > 1.0 {
@@ -2432,7 +2524,7 @@ impl TrafficElement {
                 self.alpha = 0.0;
                 self.alpha_dir = 0;
                 self.deactivate(self_idx, gen, world);
-                return;
+                return false;
             }
             self.set_alpha(self.alpha, world);
         }
@@ -2450,7 +2542,7 @@ impl TrafficElement {
             && self.invisible_time > 10_000
         {
             self.deactivate(self_idx, gen, world);
-            return;
+            return false;
         }
         if self.alpha_dir >= 0 && self.keep_alive == 0 && self.dist > self.max_dist * self.max_dist
         {
@@ -2458,15 +2550,26 @@ impl TrafficElement {
                 self.alpha_dir = -1;
             } else {
                 self.deactivate(self_idx, gen, world);
-                return;
+                return false;
             }
         }
+        true
+    }
 
+    /// Advances animation machine, track collision, frame tick, and one-shot animation timer.
+    /// Returns `false` if `tick` should return early.
+    fn tick_animation(
+        &mut self,
+        time_ms: u32,
+        fid: u32,
+        gen: &mut TrafficGenerator,
+        world: &mut PedestrianWorld,
+    ) -> bool {
+        let dt_ms = time_ms.min(i32::MAX as u32) as i32;
         if self.anim_next != self.anim {
             self.set_anim(&mut gen.anims, world);
         }
 
-        // Animation machine tick & track collision
         let mut has_track = false;
         if let Some(midx) = self.machine_idx {
             if let Some(m) = gen.anims.get_mut(midx) {
@@ -2487,7 +2590,7 @@ impl TrafficElement {
                     if (r & ANIMTICK_END) != 0 {
                         if self.anim_after == 0 {
                             self.end_of_anim(world);
-                            return;
+                            return false;
                         }
                         self.anim_next = self.anim_after;
                         self.anim_after = 0;
@@ -2508,122 +2611,130 @@ impl TrafficElement {
 
         if has_track {
             self.update_model(world);
-            return;
+            return false;
         }
 
         if self.anim_once {
             self.anim_time = self.anim_time.saturating_sub(dt_ms);
-            if self.anim_time > 0 {
-                return;
+            if self.anim_time <= 0 {
+                self.end_of_anim(world);
             }
-            self.end_of_anim(world);
-            return;
+            return false;
         }
 
-        if self.fleeing {
-            let d2 = (gen.last_panic - self.pos).square();
-            if self.mega_panic == 0 {
-                if d2 < 625.0 && world.rng.rnd_int(100) == 0 {
-                    let posture = (world.rng.rnd_int(3) + 1) as u8;
-                    self.set_mega_panic(posture, &mut gen.anims, world);
-                }
-                if self.mega_panic == 0 && world.rng.rnd_int(100) == 0 {
-                    if world.rng.rnd_int(10) == 0 {
-                        let vid = world.rng.rnd_int(4) + VOICE_PANIC_B3;
-                        gen.element_new_scream(
-                            self.voice as usize,
-                            vid,
-                            self.pos,
-                            ScreamRange::new(1.0, 45.0, 0.3, 0.3),
-                            world,
-                        );
-                    } else {
-                        let vid = world.rng.rnd_int(4) + VOICE_PANIC_42;
-                        gen.element_new_scream(
-                            self.voice as usize,
-                            vid,
-                            self.pos,
-                            ScreamRange::new(1.0, 55.0, 0.3, 0.3),
-                            world,
-                        );
-                    }
-                }
+        true
+    }
+
+    /// Updates panic / mega-panic state while fleeing.
+    /// Returns `false` if mega-panic holds the pedestrian in place for this tick.
+    fn tick_fleeing(
+        &mut self,
+        dt_ms: i32,
+        gen: &mut TrafficGenerator,
+        world: &mut PedestrianWorld,
+    ) -> bool {
+        let d2 = (gen.last_panic - self.pos).square();
+        if self.mega_panic == 0 {
+            if d2 < 625.0 && world.rng.rnd_int(100) == 0 {
+                let posture = (world.rng.rnd_int(3) + 1) as u8;
+                self.set_mega_panic(posture, &mut gen.anims, world);
             }
-            self.panic_time = self.panic_time.saturating_sub(dt_ms);
-            if self.panic_time <= 0 || d2 > 2500.0 {
-                self.fleeing = false;
-                self.running = false;
-            }
-            if self.mega_panic != 0 {
-                if !self.fleeing {
-                    match self.mega_panic {
-                        1 => self.anim_next = ANIM_TRAFFIC_PANIKA_DREP_NAHORU,
-                        2 => self.anim_next = ANIM_TRAFFIC_PANIKA_NA4_NAHORU,
-                        3 => self.anim_next = ANIM_TRAFFIC_PANIKA_LEH_NAHORU,
-                        _ => {}
-                    }
+            if self.mega_panic == 0 && world.rng.rnd_int(100) == 0 {
+                if world.rng.rnd_int(10) == 0 {
+                    let vid = world.rng.rnd_int(4) + VOICE_PANIC_B3;
+                    gen.element_new_scream(
+                        self.voice as usize,
+                        vid,
+                        self.pos,
+                        ScreamRange::new(1.0, 45.0, 0.3, 0.3),
+                        world,
+                    );
+                } else {
+                    let vid = world.rng.rnd_int(4) + VOICE_PANIC_42;
+                    gen.element_new_scream(
+                        self.voice as usize,
+                        vid,
+                        self.pos,
+                        ScreamRange::new(1.0, 55.0, 0.3, 0.3),
+                        world,
+                    );
                 }
-                return;
             }
         }
-
-        if self.energy < 0.0 {
-            return;
+        self.panic_time = self.panic_time.saturating_sub(dt_ms);
+        if self.panic_time <= 0 || d2 > 2500.0 {
+            self.fleeing = false;
+            self.running = false;
         }
-
-        let fms = time_ms as f32;
-        let t = fms * 0.001;
-
-        // Neck look-at interpolation
-        if (self.neck_reset || self.look_at_frame.is_some()) && self.has_neck_pose {
-            let mut look = Vec3::UNIT_Z;
-            if let Some(target_fid) = self.look_at_frame {
-                if let Some(tf) = world.find_frame(target_fid) {
-                    let target_pos = tf.world_pos();
-                    if let Some(my_frm) = world.find_frame(fid) {
-                        let mut m = my_frm.matrix;
-                        m.m[3][0] = 0.0;
-                        m.m[3][1] = 0.0;
-                        m.m[3][2] = 0.0;
-                        let inv = m.inverse();
-                        look = (target_pos - (my_frm.world_pos() + my_frm.neck_pos))
-                            .rotate_by_matrix(&inv);
-                    }
+        if self.mega_panic != 0 {
+            if !self.fleeing {
+                match self.mega_panic {
+                    1 => self.anim_next = ANIM_TRAFFIC_PANIKA_DREP_NAHORU,
+                    2 => self.anim_next = ANIM_TRAFFIC_PANIKA_NA4_NAHORU,
+                    3 => self.anim_next = ANIM_TRAFFIC_PANIKA_LEH_NAHORU,
+                    _ => {}
                 }
             }
-            let cur = world
-                .find_frame(fid)
-                .map(|f| f.neck_pose_dir)
-                .unwrap_or(Vec3::UNIT_Z);
-            let mut turn = true;
-            let mut ang = cur.angle_to(look);
+            return false;
+        }
+        true
+    }
+
+    /// Interpolates neck look-at direction toward `look_at_frame` or back to forward.
+    fn tick_neck_look_at(&mut self, fms: f32, fid: u32, world: &mut PedestrianWorld) {
+        let mut look = Vec3::UNIT_Z;
+        if let Some(target_fid) = self.look_at_frame {
+            if let Some(tf) = world.find_frame(target_fid) {
+                let target_pos = tf.world_pos();
+                if let Some(my_frm) = world.find_frame(fid) {
+                    let mut m = my_frm.matrix;
+                    m.m[3][0] = 0.0;
+                    m.m[3][1] = 0.0;
+                    m.m[3][2] = 0.0;
+                    let inv = m.inverse();
+                    look = (target_pos - (my_frm.world_pos() + my_frm.neck_pos))
+                        .rotate_by_matrix(&inv);
+                }
+            }
+        }
+        let cur = world
+            .find_frame(fid)
+            .map(|f| f.neck_pose_dir)
+            .unwrap_or(Vec3::UNIT_Z);
+        let mut turn = true;
+        let mut ang = cur.angle_to(look);
+        if ang < 0.1 {
+            if let Some(frm) = world.find_frame_mut(fid) {
+                frm.neck_pose_dir = look.normalized();
+            }
+            self.neck_reset = false;
+            turn = false;
+        }
+        if look.angle_to(Vec3::UNIT_Z) > 1.3 {
+            look = Vec3::UNIT_Z;
+            self.look_at_frame = None;
+            self.neck_reset = true;
+            ang = cur.angle_to(look);
             if ang < 0.1 {
-                if let Some(frm) = world.find_frame_mut(fid) {
-                    frm.neck_pose_dir = look.normalized();
-                }
-                self.neck_reset = false;
                 turn = false;
             }
-            if look.angle_to(Vec3::UNIT_Z) > 1.3 {
-                look = Vec3::UNIT_Z;
-                self.look_at_frame = None;
-                self.neck_reset = true;
-                ang = cur.angle_to(look);
-                if ang < 0.1 {
-                    turn = false;
-                }
-            }
-            if turn && ang > MRG_ZERO {
-                let f = (fms * (PI / 1000.0) / ang).clamp(0.0, 1.0);
-                let g = 1.0 - f;
-                let blended = (cur.normalized() * g + look.normalized() * f).normalized();
-                if let Some(frm) = world.find_frame_mut(fid) {
-                    frm.neck_pose_dir = blended;
-                }
+        }
+        if turn && ang > MRG_ZERO {
+            let f = (fms * (PI / 1000.0) / ang).clamp(0.0, 1.0);
+            let g = 1.0 - f;
+            let blended = (cur.normalized() * g + look.normalized() * f).normalized();
+            if let Some(frm) = world.find_frame_mut(fid) {
+                frm.neck_pose_dir = blended;
             }
         }
+    }
 
-        // Approaching car dodge (`ChcesMeSejmout`)
+    /// Approaching car dodge (`ChcesMeSejmout`); returns `true` if a jump-aside started.
+    fn try_dodge_approaching_car(
+        &mut self,
+        gen: &mut TrafficGenerator,
+        world: &mut PedestrianWorld,
+    ) -> bool {
         let mut near_car: Option<(Vec3, Vec3)> = None;
         for a in world.actors.iter().rev() {
             if a.actor_type == ACTOR_CAR && a.chces_me_sejmout_hit {
@@ -2667,376 +2778,435 @@ impl TrafficElement {
             .and_then(|idx| gen.anims.get(idx))
             .map(|m| m.track == -1 && m.prev_track == -1)
             .unwrap_or(true);
-        if let Some((car_pos, cd)) = near_car {
-            if no_active_track && !self.anim_once {
-                let ca = self.dir.angle_to(cd);
-                if ca < FRAC_PI_4 {
-                    self.anim_next = ANIM_USKOK_LEFT_BACK;
-                } else if ca > 3.0 * FRAC_PI_4 {
-                    self.anim_next = ANIM_USKOK_RIGHT_FRONT;
-                } else if angle_to2(Vec2::new(self.dir.x, self.dir.z), Vec2::new(cd.x, cd.z)) > 0.0
-                {
-                    self.anim_next = ANIM_USKOK_BACK_RIGHT;
-                } else {
-                    self.anim_next = ANIM_USKOK_FRONT_LEFT;
+        let Some((car_pos, cd)) = near_car else {
+            return false;
+        };
+        if !no_active_track || self.anim_once {
+            return false;
+        }
+        let ca = self.dir.angle_to(cd);
+        if ca < FRAC_PI_4 {
+            self.anim_next = ANIM_USKOK_LEFT_BACK;
+        } else if ca > 3.0 * FRAC_PI_4 {
+            self.anim_next = ANIM_USKOK_RIGHT_FRONT;
+        } else if angle_to2(Vec2::new(self.dir.x, self.dir.z), Vec2::new(cd.x, cd.z)) > 0.0 {
+            self.anim_next = ANIM_USKOK_BACK_RIGHT;
+        } else {
+            self.anim_next = ANIM_USKOK_FRONT_LEFT;
+        }
+        let pp = Vec2::new(self.pos.x, self.pos.z);
+        let cp2 = Vec2::new(car_pos.x, car_pos.z);
+        let mut side = Vec2::new(-cd.z, cd.x);
+        side.normalize();
+        if side.dot(pp) - cp2.dot(side) < 0.0 {
+            self.anim_next += 1;
+        }
+        if self.anim != self.anim_next {
+            self.set_anim(&mut gen.anims, world);
+        }
+        let vid = world.rng.rnd_int(6) + VOICE_JUMP_ASIDE;
+        gen.element_new_scream(
+            self.voice as usize,
+            vid,
+            self.pos,
+            ScreamRange::new(5.0, 40.0, 0.5, 0.4),
+            world,
+        );
+        true
+    }
+
+    /// Advances sidestepping off the path centerline; returns `false` when finished and waiting.
+    fn tick_line_walk(&mut self, t: f32, world: &mut PedestrianWorld) -> bool {
+        self.anim_next = ANIM_STRAFL1;
+        if let (Some(na), Some(nb)) = (
+            world.web_path.nodes.get(self.prev_node),
+            world.web_path.nodes.get(self.node),
+        ) {
+            let mut seg = nb.pos - na.pos;
+            seg.normalize();
+            let mv = Vec3::new(-self.dir.z, 0.0, self.dir.x) * t;
+            let np = mv + self.pos;
+            let dl = np.distance_to_line(na.pos, seg);
+            self.pos = np;
+            if dl > self.node_width {
+                self.line_walk = false;
+                self.wait_time = world.rng.rnd_int(500) + 500;
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Rotates at a crossing until aligned perpendicular to target; returns `false` when aligned.
+    fn tick_turning(&mut self, t: f32) -> bool {
+        let a = angle_to2(
+            Vec2::new(-(self.target.z - self.pos.z), self.target.x - self.pos.x),
+            Vec2::new(self.dir.x, self.dir.z),
+        );
+        let mut lim = t * 3.0;
+        if a.abs() <= lim || a.abs() < 0.01 {
+            self.wait_time = 10_000;
+            return false;
+        }
+        if a > 0.0 {
+            self.anim_next = ANIM_RIGHT1;
+            lim = -lim;
+        } else {
+            self.anim_next = ANIM_LEFT1;
+        }
+        rotate_dir(&mut self.dir, lim);
+        true
+    }
+
+    /// Periodic ground probe; returns `false` if waiting for a fast oncoming car off-sidewalk.
+    fn tick_ground_probe(
+        &mut self,
+        dt_ms: i32,
+        gen: &mut TrafficGenerator,
+        world: &mut PedestrianWorld,
+    ) -> bool {
+        self.ground_timer = self.ground_timer.saturating_sub(dt_ms);
+        if self.ground_timer >= 0 {
+            return true;
+        }
+        self.ground_timer = world.rng.rnd_int(100) + 100;
+        let from = Vec3::new(self.pos.x, self.pos.y + 1.0, self.pos.z);
+        if let Some((hp, mat)) = world.test_ground(from, -2.5) {
+            self.pos = hp;
+            self.on_sidewalk = mat == MAT_SIDEWALK;
+            if mat == MAT_WATER_DEATH {
+                self.fall_speed = 0.5;
+                self.no_ground_count = 0;
+            } else if !self.on_sidewalk {
+                for a in world.actors.iter().rev() {
+                    if a.actor_type == ACTOR_TRAFFIC_CAR {
+                        if let Some((_, cspeed)) = a.possible_coll_hit_car {
+                            if cspeed > 5.0 {
+                                self.wait_time = 3000;
+                                return false;
+                            }
+                        }
+                    }
                 }
-                let pp = Vec2::new(self.pos.x, self.pos.z);
-                let cp2 = Vec2::new(car_pos.x, car_pos.z);
-                let mut side = Vec2::new(-cd.z, cd.x);
-                side.normalize();
-                if side.dot(pp) - cp2.dot(side) < 0.0 {
-                    self.anim_next += 1;
+                self.no_ground_count = 0;
+            } else {
+                self.no_ground_count = 0;
+            }
+        } else {
+            self.no_ground_count += 1;
+            if self.no_ground_count > 3 {
+                self.fall_speed = 0.1;
+                self.anim_next = ANIM_PLACHTENI;
+                self.set_anim(&mut gen.anims, world);
+            }
+        }
+        true
+    }
+
+    fn reverse_current_segment(&mut self, world: &PedestrianWorld) {
+        std::mem::swap(&mut self.node, &mut self.prev_node);
+        if let Some(wn) = world.web_path.nodes.get(self.node) {
+            self.target = wn.pos;
+            self.node_width = wn.width_m();
+        }
+    }
+
+    /// Steers along the current web-path segment, applies obstacle/car/pedestrian avoidance,
+    /// advances position, and updates the greeting timer. Returns `false` on early tick exit.
+    fn tick_navigation(
+        &mut self,
+        t: f32,
+        dt_ms: i32,
+        self_idx: usize,
+        gen: &mut TrafficGenerator,
+        world: &mut PedestrianWorld,
+    ) -> bool {
+        let mut spd = (if self.running { 4.0 } else { 1.4 }) * t * self.scale;
+        let mut d = self.target - self.pos;
+        let tol = if self.num_way > -1 {
+            0.3
+        } else {
+            self.node_width
+        };
+        if tol * tol > d.square() {
+            let is_crossing = world
+                .web_path
+                .nodes
+                .get(self.node)
+                .map(|n| (n.flags & WEBF_CROSSING) != 0)
+                .unwrap_or(false);
+            if self.generator_id.is_some()
+                && is_crossing
+                && !is_police_kind(self.model_type[2])
+                && self.model_type[2] != TRAFFIC_KIND_MAFIOSO
+            {
+                self.turning = true;
+                return false;
+            }
+            if !self.set_new_node(gen, world) {
+                self.deactivate(self_idx, gen, world);
+            }
+            return false;
+        }
+
+        d.normalize();
+        let mut lim = t * 3.0;
+        let ang = angle_to2(Vec2::new(d.x, d.z), Vec2::new(self.dir.x, self.dir.z));
+        let aang = ang.abs();
+        if aang <= lim || aang < 0.01 {
+            self.dir = Vec3::new(d.x, 0.0, d.z).normalized();
+        } else if ang > 0.0 {
+            lim = -lim;
+            self.anim_next = ANIM_RIGHT1;
+            rotate_dir(&mut self.dir, lim);
+        } else {
+            self.anim_next = ANIM_LEFT1;
+            rotate_dir(&mut self.dir, lim);
+        }
+
+        if aang < 1.0 {
+            self.velocity = (d * spd).normalized() * (self.scale * 5.0);
+            let actors_snapshot = world.actors.clone();
+            let mut skip_ped_avoid = false;
+
+            match self.avoid_actors_and_railways(&actors_snapshot, gen, world) {
+                PedAvoidOutcome::AbortTick => return false,
+                PedAvoidOutcome::Blocked => {
+                    spd = 0.0;
+                    skip_ped_avoid = true;
                 }
-                if self.anim != self.anim_next {
-                    self.set_anim(&mut gen.anims, world);
+                PedAvoidOutcome::Clear => {}
+            }
+
+            if !skip_ped_avoid {
+                match self.avoid_nearby_cars(&actors_snapshot, aang, gen, world) {
+                    PedAvoidOutcome::AbortTick => return false,
+                    PedAvoidOutcome::Blocked => {
+                        spd = 0.0;
+                        skip_ped_avoid = true;
+                    }
+                    PedAvoidOutcome::Clear => {}
                 }
-                let vid = world.rng.rnd_int(6) + VOICE_JUMP_ASIDE;
-                gen.element_new_scream(
-                    self.voice as usize,
-                    vid,
-                    self.pos,
-                    ScreamRange::new(5.0, 40.0, 0.5, 0.4),
-                    world,
-                );
-                return;
+            }
+
+            if !skip_ped_avoid && self.avoid_nearby_pedestrians(d, t, self_idx, gen, world) {
+                spd = 0.0;
+            }
+
+            self.pos += d * spd;
+            self.anim_next = if self.running { ANIM_RUN1 } else { ANIM_WALK1 };
+            if self.greet_timer > 0 {
+                self.greet_timer = self.greet_timer.saturating_sub(dt_ms);
+            } else {
+                self.greet_timer = world.rng.rnd_int(100) + 1500;
+                if world.rng.rnd_int(10) == 0 {
+                    self.karle_hoj(gen, world);
+                }
             }
         }
 
-        if self.wait_time > 0 {
-            self.anim_next = ANIM_BREATH01A;
-            self.wait_time = self.wait_time.saturating_sub(dt_ms).max(0);
-            return;
-        }
+        true
+    }
 
-        if self.line_walk {
-            self.anim_next = ANIM_STRAFL1;
+    fn avoid_actors_and_railways(
+        &mut self,
+        actors: &[WorldActor],
+        gen: &mut TrafficGenerator,
+        world: &mut PedestrianWorld,
+    ) -> PedAvoidOutcome {
+        let probe_x = self.dir.x * 0.5 + self.pos.x;
+        let probe_z = self.dir.z * 0.5 + self.pos.z;
+
+        for a in actors.iter().rev() {
+            if a.act_state != ACTSTATE_ACTIVE {
+                continue;
+            }
+            if a.actor_type == ACTOR_PLAYER || a.actor_type == ACTOR_ENTITY {
+                let dx = probe_x - a.pos.x;
+                let dz = probe_z - a.pos.z;
+                let pd2 = dz * dz + dx * dx;
+                if pd2 >= 0.25 {
+                    continue;
+                }
+                if self.fleeing {
+                    if self.mega_panic != 0 {
+                        return PedAvoidOutcome::Clear;
+                    }
+                    let posture = (world.rng.rnd_int(3) + 1) as u8;
+                    self.set_mega_panic(posture, &mut gen.anims, world);
+                    return PedAvoidOutcome::AbortTick;
+                }
+                if self.look_at_frame.is_none() {
+                    self.look_at_frame = a.neck_frame_id;
+                }
+                if pd2 < 0.09 && self.detour {
+                    self.num_way = 0;
+                    self.detour = false;
+                    self.set_new_node(gen, world);
+                }
+                if pd2 < 0.04 && self.obejdi_tu_picovinu(Some(a.actor_type), gen, world) {
+                    return PedAvoidOutcome::Clear;
+                }
+                if self.detour {
+                    self.num_way = 0;
+                    self.detour = false;
+                    self.set_new_node(gen, world);
+                }
+                self.wait_time = 1000;
+                if !self.greeted {
+                    self.may_greet = false;
+                    if world.rng.rnd_int(10) == 0 {
+                        let vid = if world.rng.rnd_int(3) == 0 {
+                            world.rng.rnd_int(7) + VOICE_BLOCKED_C1
+                        } else {
+                            world.rng.rnd_int(2) + VOICE_BLOCKED_A8
+                        };
+                        gen.element_new_scream(
+                            self.voice as usize,
+                            vid,
+                            self.pos,
+                            ScreamRange::new(1.0, 25.0, 0.4, 0.3),
+                            world,
+                        );
+                    }
+                }
+                return PedAvoidOutcome::Blocked;
+            } else if a.actor_type == ACTOR_RAILWAY && !a.is_metro {
+                let rv = Vec3::new(probe_x - a.pos.x, 0.0, probe_z - a.pos.z);
+                if rv.x * rv.x + rv.z * rv.z >= 25.0 {
+                    continue;
+                }
+                let to_target = self.target - self.pos;
+                if rv.angle_to(to_target) <= FRAC_PI_2 {
+                    continue;
+                }
+                if self.fleeing {
+                    if self.mega_panic == 0 {
+                        let posture = (world.rng.rnd_int(3) + 1) as u8;
+                        self.set_mega_panic(posture, &mut gen.anims, world);
+                        return PedAvoidOutcome::AbortTick;
+                    }
+                    continue;
+                }
+                self.wait_time = 0;
+                self.reverse_current_segment(world);
+            }
+        }
+        PedAvoidOutcome::Clear
+    }
+
+    fn avoid_nearby_cars(
+        &mut self,
+        actors: &[WorldActor],
+        aang: f32,
+        gen: &mut TrafficGenerator,
+        world: &mut PedestrianWorld,
+    ) -> PedAvoidOutcome {
+        for a in actors.iter().rev() {
+            if a.act_state == ACTSTATE_NONE || a.actor_type != ACTOR_CAR {
+                continue;
+            }
+            if self.car_id == Some(a.id) {
+                continue;
+            }
+            let d3 = a.pos - self.pos;
+            if d3.square() >= 9.0 {
+                continue;
+            }
+            let cdir = a.dir.normalized();
+            if !(d3.angle_to(cdir) < 1.5 && aang < 0.5) {
+                continue;
+            }
+            if !a.hierarchy_coll_hit {
+                continue;
+            }
+            self.hit_car_id = None;
+            if self.fleeing && self.mega_panic == 0 {
+                let posture = (world.rng.rnd_int(3) + 1) as u8;
+                self.set_mega_panic(posture, &mut gen.anims, world);
+                return PedAvoidOutcome::AbortTick;
+            }
+            let mut blocked = false;
+            if !is_police_kind(self.model_type[2]) {
+                self.wait_time = 1000;
+                blocked = true;
+                if !self.greeted {
+                    self.may_greet = false;
+                    if (a.driver_owner_id.is_some() || a.seat0_mass != 0.0)
+                        && world.rng.rnd_int(10) == 0
+                    {
+                        let vid = world.rng.rnd_int(7) + VOICE_BLOCKED_C1;
+                        gen.element_new_scream(
+                            self.voice as usize,
+                            vid,
+                            self.pos,
+                            ScreamRange::new(1.0, 25.0, 0.4, 0.3),
+                            world,
+                        );
+                    }
+                }
+            }
+            // Matches original Game.exe verbatim (`mafia-re/game/ai/C_person_traffic.cpp:2816-2818`):
+            // the original binary checks `!= TRAFFIC_KIND_POLICE_D` (where `== 3` would be the police pair).
+            if world.rng.rnd_int(3) == 0
+                || self.model_type[2] == TRAFFIC_KIND_POLICE_B
+                || self.model_type[2] != TRAFFIC_KIND_POLICE_D
+            {
+                self.wait_time = 0;
+                self.reverse_current_segment(world);
+            }
+            return if blocked {
+                PedAvoidOutcome::Blocked
+            } else {
+                PedAvoidOutcome::Clear
+            };
+        }
+        PedAvoidOutcome::Clear
+    }
+
+    /// Avoids pedestrians directly ahead or nearby; returns `true` if forward speed should be zeroed.
+    fn avoid_nearby_pedestrians(
+        &mut self,
+        d: Vec3,
+        t: f32,
+        self_idx: usize,
+        gen: &mut TrafficGenerator,
+        world: &mut PedestrianWorld,
+    ) -> bool {
+        let ahead_coll = gen.is_near_element_before_for(self_idx, self);
+        if ahead_coll.is_some() {
+            let is_crossing = world
+                .web_path
+                .nodes
+                .get(self.node)
+                .map(|n| (n.flags & WEBF_CROSSING) != 0)
+                .unwrap_or(false);
+            if is_crossing {
+                self.reverse_current_segment(world);
+                return false;
+            }
+            self.line_walk = true;
+            return true;
+        }
+        if let Some(other_idx) = gen.is_possible_coll_elem_for(self_idx, self) {
+            if self.look_at_frame.is_none() {
+                if let Some(ofid) = gen.elements.get(other_idx).and_then(|o| o.frame_id) {
+                    self.look_at_frame = world.find_frame(ofid).and_then(|f| f.neck_frame_id);
+                }
+            }
+            let side = Vec3::new(-d.z * (t * 0.5), 0.0, d.x * (t * 0.5));
             if let (Some(na), Some(nb)) = (
                 world.web_path.nodes.get(self.prev_node),
                 world.web_path.nodes.get(self.node),
             ) {
-                let mut seg = nb.pos - na.pos;
-                seg.normalize();
-                let mv = Vec3::new(-self.dir.z, 0.0, self.dir.x) * t;
-                let np = mv + self.pos;
-                let dl = np.distance_to_line(na.pos, seg);
-                self.pos = np;
-                if dl > self.node_width {
-                    self.line_walk = false;
-                    self.wait_time = world.rng.rnd_int(500) + 500;
-                    return;
+                let seg = (nb.pos - na.pos).normalized();
+                let np = self.pos + side;
+                if np.distance_to_line(na.pos, seg) <= self.node_width {
+                    self.pos = np;
                 }
             }
         }
-
-        if self.turning {
-            let a = angle_to2(
-                Vec2::new(-(self.target.z - self.pos.z), self.target.x - self.pos.x),
-                Vec2::new(self.dir.x, self.dir.z),
-            );
-            let mut lim = t * 3.0;
-            if a.abs() <= lim || a.abs() < 0.01 {
-                self.wait_time = 10_000;
-                return;
-            }
-            if a > 0.0 {
-                self.anim_next = ANIM_RIGHT1;
-                lim = -lim;
-            } else {
-                self.anim_next = ANIM_LEFT1;
-            }
-            rotate_dir(&mut self.dir, lim);
-        }
-
-        // Periodic ground probe
-        self.ground_timer = self.ground_timer.saturating_sub(dt_ms);
-        if self.ground_timer < 0 {
-            self.ground_timer = world.rng.rnd_int(100) + 100;
-            let from = Vec3::new(self.pos.x, self.pos.y + 1.0, self.pos.z);
-            if let Some((hp, mat)) = world.test_ground(from, -2.5) {
-                self.pos = hp;
-                self.on_sidewalk = mat == MAT_SIDEWALK;
-                if mat == MAT_WATER_DEATH {
-                    self.fall_speed = 0.5;
-                    self.no_ground_count = 0;
-                } else if !self.on_sidewalk {
-                    for a in world.actors.iter().rev() {
-                        if a.actor_type == ACTOR_TRAFFIC_CAR {
-                            if let Some((_, cspeed)) = a.possible_coll_hit_car {
-                                if cspeed > 5.0 {
-                                    self.wait_time = 3000;
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                    self.no_ground_count = 0;
-                } else {
-                    self.no_ground_count = 0;
-                }
-            } else {
-                self.no_ground_count += 1;
-                if self.no_ground_count > 3 {
-                    self.fall_speed = 0.1;
-                    self.anim_next = ANIM_PLACHTENI;
-                    self.set_anim(&mut gen.anims, world);
-                }
-            }
-        }
-
-        if !self.line_walk && !self.turning {
-            let mut spd = (if self.running { 4.0 } else { 1.4 }) * t * self.scale;
-            let mut d = self.target - self.pos;
-            let tol = if self.num_way > -1 {
-                0.3
-            } else {
-                self.node_width
-            };
-            if tol * tol > d.square() {
-                let is_crossing = world
-                    .web_path
-                    .nodes
-                    .get(self.node)
-                    .map(|n| (n.flags & WEBF_CROSSING) != 0)
-                    .unwrap_or(false);
-                if self.generator_id.is_some()
-                    && is_crossing
-                    && !is_police_kind(self.model_type[2])
-                    && self.model_type[2] != TRAFFIC_KIND_MAFIOSO
-                {
-                    self.turning = true;
-                    return;
-                }
-                if !self.set_new_node(gen, world) {
-                    self.deactivate(self_idx, gen, world);
-                }
-                return;
-            }
-
-            d.normalize();
-            let mut lim = t * 3.0;
-            let ang = angle_to2(Vec2::new(d.x, d.z), Vec2::new(self.dir.x, self.dir.z));
-            let aang = ang.abs();
-            if aang <= lim || aang < 0.01 {
-                self.dir = Vec3::new(d.x, 0.0, d.z).normalized();
-            } else if ang > 0.0 {
-                lim = -lim;
-                self.anim_next = ANIM_RIGHT1;
-                rotate_dir(&mut self.dir, lim);
-            } else {
-                self.anim_next = ANIM_LEFT1;
-                rotate_dir(&mut self.dir, lim);
-            }
-
-            if aang < 1.0 {
-                self.velocity = (d * spd).normalized() * (self.scale * 5.0);
-                let probe_x = self.dir.x * 0.5 + self.pos.x;
-                let probe_z = self.dir.z * 0.5 + self.pos.z;
-                let mut skip_ped_avoid = false;
-
-                let actors_snapshot = world.actors.clone();
-                for a in actors_snapshot.iter().rev() {
-                    if a.act_state != ACTSTATE_ACTIVE {
-                        continue;
-                    }
-                    if a.actor_type == ACTOR_PLAYER || a.actor_type == ACTOR_ENTITY {
-                        let dx = probe_x - a.pos.x;
-                        let dz = probe_z - a.pos.z;
-                        let pd2 = dz * dz + dx * dx;
-                        if pd2 >= 0.25 {
-                            continue;
-                        }
-                        if self.fleeing {
-                            if self.mega_panic != 0 {
-                                break;
-                            }
-                            let posture = (world.rng.rnd_int(3) + 1) as u8;
-                            self.set_mega_panic(posture, &mut gen.anims, world);
-                            return;
-                        }
-                        if self.look_at_frame.is_none() {
-                            self.look_at_frame = a.neck_frame_id;
-                        }
-                        if pd2 < 0.09 && self.detour {
-                            self.num_way = 0;
-                            self.detour = false;
-                            self.set_new_node(gen, world);
-                        }
-                        if pd2 < 0.04 && self.obejdi_tu_picovinu(Some(a.actor_type), gen, world) {
-                            break;
-                        }
-                        if self.detour {
-                            self.num_way = 0;
-                            self.detour = false;
-                            self.set_new_node(gen, world);
-                        }
-                        self.wait_time = 1000;
-                        spd = 0.0;
-                        if !self.greeted {
-                            self.may_greet = false;
-                            if world.rng.rnd_int(10) == 0 {
-                                let vid = if world.rng.rnd_int(3) == 0 {
-                                    world.rng.rnd_int(7) + VOICE_BLOCKED_C1
-                                } else {
-                                    world.rng.rnd_int(2) + VOICE_BLOCKED_A8
-                                };
-                                gen.element_new_scream(
-                                    self.voice as usize,
-                                    vid,
-                                    self.pos,
-                                    ScreamRange::new(1.0, 25.0, 0.4, 0.3),
-                                    world,
-                                );
-                            }
-                        }
-                        skip_ped_avoid = true;
-                        break;
-                    } else if a.actor_type == ACTOR_RAILWAY && !a.is_metro {
-                        let rv = Vec3::new(probe_x - a.pos.x, 0.0, probe_z - a.pos.z);
-                        if rv.x * rv.x + rv.z * rv.z >= 25.0 {
-                            continue;
-                        }
-                        let to_target = self.target - self.pos;
-                        if rv.angle_to(to_target) <= FRAC_PI_2 {
-                            continue;
-                        }
-                        if self.fleeing {
-                            if self.mega_panic == 0 {
-                                let posture = (world.rng.rnd_int(3) + 1) as u8;
-                                self.set_mega_panic(posture, &mut gen.anims, world);
-                                return;
-                            }
-                            continue;
-                        }
-                        self.wait_time = 0;
-                        std::mem::swap(&mut self.node, &mut self.prev_node);
-                        if let Some(wn) = world.web_path.nodes.get(self.node) {
-                            self.target = wn.pos;
-                            self.node_width = wn.width_m();
-                        }
-                    }
-                }
-
-                if !skip_ped_avoid {
-                    for a in actors_snapshot.iter().rev() {
-                        if a.act_state == ACTSTATE_NONE || a.actor_type != ACTOR_CAR {
-                            continue;
-                        }
-                        if self.car_id == Some(a.id) {
-                            continue;
-                        }
-                        let d3 = a.pos - self.pos;
-                        if d3.square() >= 9.0 {
-                            continue;
-                        }
-                        let cdir = a.dir.normalized();
-                        if !(d3.angle_to(cdir) < 1.5 && aang < 0.5) {
-                            continue;
-                        }
-                        if !a.hierarchy_coll_hit {
-                            continue;
-                        }
-                        self.hit_car_id = None;
-                        if self.fleeing && self.mega_panic == 0 {
-                            let posture = (world.rng.rnd_int(3) + 1) as u8;
-                            self.set_mega_panic(posture, &mut gen.anims, world);
-                            return;
-                        }
-                        let mut blocked = false;
-                        if !is_police_kind(self.model_type[2]) {
-                            self.wait_time = 1000;
-                            spd = 0.0;
-                            blocked = true;
-                            if !self.greeted {
-                                self.may_greet = false;
-                                if (a.driver_owner_id.is_some() || a.seat0_mass != 0.0)
-                                    && world.rng.rnd_int(10) == 0
-                                {
-                                    let vid = world.rng.rnd_int(7) + VOICE_BLOCKED_C1;
-                                    gen.element_new_scream(
-                                        self.voice as usize,
-                                        vid,
-                                        self.pos,
-                                        ScreamRange::new(1.0, 25.0, 0.4, 0.3),
-                                        world,
-                                    );
-                                }
-                            }
-                        }
-                        // Matches original Game.exe verbatim (`mafia-re/game/ai/C_person_traffic.cpp:2816-2818`):
-                        // the original binary checks `!= TRAFFIC_KIND_POLICE_D` (where `== 3` would be the police pair).
-                        if world.rng.rnd_int(3) == 0
-                            || self.model_type[2] == TRAFFIC_KIND_POLICE_B
-                            || self.model_type[2] != TRAFFIC_KIND_POLICE_D
-                        {
-                            self.wait_time = 0;
-                            std::mem::swap(&mut self.node, &mut self.prev_node);
-                            if let Some(wn) = world.web_path.nodes.get(self.node) {
-                                self.target = wn.pos;
-                                self.node_width = wn.width_m();
-                            }
-                        }
-                        if blocked {
-                            skip_ped_avoid = true;
-                        }
-                        break;
-                    }
-                }
-
-                if !skip_ped_avoid {
-                    let ahead_coll = gen.is_near_element_before_for(self_idx, self);
-                    if ahead_coll.is_some() {
-                        let is_crossing = world
-                            .web_path
-                            .nodes
-                            .get(self.node)
-                            .map(|n| (n.flags & WEBF_CROSSING) != 0)
-                            .unwrap_or(false);
-                        if is_crossing {
-                            std::mem::swap(&mut self.node, &mut self.prev_node);
-                            if let Some(wn) = world.web_path.nodes.get(self.node) {
-                                self.target = wn.pos;
-                                self.node_width = wn.width_m();
-                            }
-                        } else {
-                            self.line_walk = true;
-                            spd = 0.0;
-                        }
-                    } else if let Some(other_idx) = gen.is_possible_coll_elem_for(self_idx, self) {
-                        if self.look_at_frame.is_none() {
-                            if let Some(ofid) = gen.elements.get(other_idx).and_then(|o| o.frame_id)
-                            {
-                                self.look_at_frame =
-                                    world.find_frame(ofid).and_then(|f| f.neck_frame_id);
-                            }
-                        }
-                        let side = Vec3::new(-d.z * (t * 0.5), 0.0, d.x * (t * 0.5));
-                        if let (Some(na), Some(nb)) = (
-                            world.web_path.nodes.get(self.prev_node),
-                            world.web_path.nodes.get(self.node),
-                        ) {
-                            let seg = (nb.pos - na.pos).normalized();
-                            let np = self.pos + side;
-                            if np.distance_to_line(na.pos, seg) <= self.node_width {
-                                self.pos = np;
-                            }
-                        }
-                    }
-                }
-
-                self.pos += d * spd;
-                self.anim_next = if self.running { ANIM_RUN1 } else { ANIM_WALK1 };
-                if self.greet_timer > 0 {
-                    self.greet_timer = self.greet_timer.saturating_sub(dt_ms);
-                } else {
-                    self.greet_timer = world.rng.rnd_int(100) + 1500;
-                    if world.rng.rnd_int(10) == 0 {
-                        self.karle_hoj(gen, world);
-                    }
-                }
-            }
-        }
-
-        self.update_model(world);
+        false
     }
 
     /// Port of `C_traffic_element::UpdateModel` (`Game.exe` RVA `0x564f0`, VA `0x004564f0`).

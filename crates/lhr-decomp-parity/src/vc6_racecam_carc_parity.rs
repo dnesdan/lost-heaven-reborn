@@ -135,9 +135,13 @@ impl Vec3 {
             z: self.z * s,
         }
     }
+}
+
+impl std::ops::Add for Vec3 {
+    type Output = Self;
 
     #[inline]
-    pub fn add(self, rhs: Self) -> Self {
+    fn add(self, rhs: Self) -> Self {
         Self {
             x: self.x + rhs.x,
             y: self.y + rhs.y,
@@ -725,21 +729,12 @@ impl GmCarcyclopedia {
             host.update_frame(turntable);
         }
         if let (Some(autosalon), Some(autosalon2)) = (self.autosalon, self.autosalon2) {
-            if self.zoom < 0.0 {
-                self.zoom = 0.0;
-            }
-            if self.zoom > 1.0 {
-                self.zoom = 1.0;
-            }
+            self.zoom = self.zoom.clamp(0.0, 1.0);
             let z = self.zoom;
-            let pos = host
-                .get_world_pos(autosalon)
-                .scale(z)
-                .add(host.get_world_pos(autosalon2).scale(1.0 - z));
-            let dir = host
-                .get_world_dir(autosalon)
-                .scale(z)
-                .add(host.get_world_dir(autosalon2).scale(1.0 - z));
+            let pos = host.get_world_pos(autosalon).scale(z)
+                + host.get_world_pos(autosalon2).scale(1.0 - z);
+            let dir = host.get_world_dir(autosalon).scale(z)
+                + host.get_world_dir(autosalon2).scale(1.0 - z);
             host.active_camera_set_pos(pos);
             host.active_camera_set_dir(dir, 0.0);
             host.active_camera_update();

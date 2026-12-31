@@ -1909,7 +1909,7 @@ impl BridgeActor {
                     world.parnik[i].speed = 5.0;
                     speed = 5.0;
                 }
-                pos = speed / world.uzly_dist[route][node] * pos;
+                pos *= speed / world.uzly_dist[route][node];
             }
             world.parnik[i].node = node as i32;
             world.parnik[i].pos = pos;

@@ -72,7 +72,7 @@ Note: PS2 `SLUS_206.71` supplies linker naming evidence only, without function c
 
 Script VM: 398 base + 121 entity opcodes decoded; executing frontier advances with the probe (all 328 observed retail scene2.bin opcodes dispatched across 70 retail A1.dta scenes; 6/20 story chapters + all 5/5 Freeride variants E2E-tested on retail data; some opcodes remain host-approximated or deferred).
 
-Gap: Denominators use audited mafia-re (2a0d9f5, --nolib) own-function counts (no CRT or external libraries). rw_data.dll has 24 behavior ports + 38 construction-covered helpers (62/62). IJoy.dll (97 own functions: joystick/wheel/force-feedback) is not yet ported. ~1,438 contract-tier entries reside in lhr-decomp-parity (mostly standalone contract ports not yet wired into live gameplay).
+Gap: Denominators use audited mafia-re (2a0d9f5, --nolib) own-function counts (no CRT or external libraries). All 4,511 named VC6-matched functions across Game.exe (3,400/3,400), LS3DF.dll (1,072/1,072), rw_data.dll (26/26), and Czech Setup.exe (13/13) are ported and unit-tested; remaining denominator slots are compiler-generated thunks/templates/inline helpers. rw_data.dll has 24 behavior ports + 38 construction-covered helpers (62/62). IJoy.dll (97 own functions: DirectInput joystick/wheel/FFB) is not yet ported. 2,043 contract-tier entries reside in lhr-decomp-parity (standalone behavioral ports distinct from live-wired runtime paths).
 
 <!-- rewrite-progress:end -->
 

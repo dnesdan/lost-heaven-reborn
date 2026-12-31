@@ -1795,7 +1795,10 @@ impl PumperCore {
                     return;
                 };
                 let delta = host.active_camera_world_pos() - host.frame_world_pos(frm);
-                if !(delta.magnitude() > PUMPER_PANIC_RECOVERY_DIST) {
+                if !matches!(
+                    delta.magnitude().partial_cmp(&PUMPER_PANIC_RECOVERY_DIST),
+                    Some(std::cmp::Ordering::Greater)
+                ) {
                     return;
                 }
                 let bvol = host.frame_hr_bound_volume(frm);

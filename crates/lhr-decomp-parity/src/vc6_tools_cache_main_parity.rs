@@ -1043,7 +1043,7 @@ fn wildcard_match_ci(pattern: &[char], text: &[char]) -> bool {
 
     while t < text.len() {
         if p < pattern.len()
-            && (pattern[p] == '?' || pattern[p].to_ascii_lowercase() == text[t].to_ascii_lowercase())
+            && (pattern[p] == '?' || pattern[p].eq_ignore_ascii_case(&text[t]))
         {
             p += 1;
             t += 1;
