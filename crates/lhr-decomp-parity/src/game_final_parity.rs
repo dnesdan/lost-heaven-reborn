@@ -741,7 +741,7 @@ pub struct EffectDef {
     pub parts: Vec<EffectPartDef>,
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ParticleSubpart {
     pub duration: i32,
     pub duration_range: i32,
@@ -758,7 +758,46 @@ pub struct ParticleSubpart {
     pub gravity: f32,
 }
 
+impl Default for ParticleSubpart {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ParticleSubpart {
+    /// VC6 `S_particle_subpart::S_particle_subpart()` (`game/mission/C_ParticleType.h`).
+    pub fn new() -> Self {
+        Self {
+            duration: 0,
+            duration_range: 0,
+            flags: 1,
+            dir: Vec3::ZERO,
+            dir_spread: Vec3::ZERO,
+            rot_speed: Vec3::ZERO,
+            scale: Vec3::new(1.0, 1.0, 1.0),
+            scale_range: Vec3::ZERO,
+            transparency: 0.0,
+            transparency_range: 0.0,
+            speed_change: 0.0,
+            speed_change_range: 0.0,
+            gravity: 9.8,
+        }
+    }
+
+    /// VC6 `S_particle_subpart::Reset()` (`game/mission/C_ParticleType.h`).
+    pub fn reset(&mut self) {
+        self.duration = 0;
+        self.duration_range = 0;
+        self.flags = 1;
+        self.scale = Vec3::new(1.0, 1.0, 1.0);
+        self.scale_range = Vec3::ZERO;
+        self.transparency = 0.0;
+        self.transparency_range = 0.0;
+        self.speed_change = 0.0;
+        self.speed_change_range = 0.0;
+        self.gravity = 9.8;
+    }
+
     pub fn set_values(
         &mut self,
         duration: i32,
@@ -870,7 +909,7 @@ impl ParticleType {
     ) {
         self.parent_frame_id = parent_frame_id;
         self.visual_frame_id = visual_frame_id;
-        self.frame_ref_count = self.frame_ref_count.saturating_add(1);
+        self.frame_ref_count = 1;
         self.offset = part.offset;
         self.offset_spread = part.offset_spread;
         self.burst = part.burst;
@@ -908,13 +947,40 @@ impl ParticleType {
         self.wait = -1;
     }
 
+    /// VC6 `C_ParticleType::Reset()` (`Game.exe` `0x44c200`, `game/mission/C_ParticleType.cpp`).
     pub fn reset(&mut self) {
         self.parent_frame_id = None;
         self.visual_frame_id = 0;
         self.frame_ref_count = 0;
         self.subparts.clear();
+        self.scale = Vec3::new(1.0, 1.0, 1.0);
+        self.flags = 0;
+        self.burst = 0;
+        self.rate = 0.0;
+        self.rate_fall = 0.0;
+        self.start_rate = 0.0;
+        self.interval = 0.0;
+        self.fall_delay = 0;
+        self.fall_interval = 0.0;
+        self.forever = false;
+        self.emit_time = 0;
         self.wait = 0;
         self.run_time = 0;
+        self.repeats = 0;
+        self.restart_delay = 0;
+        self.speed = 0.0;
+        self.speed_spread = 0.0;
+        self.scale_spread = Vec3::ZERO;
+    }
+
+    /// Resets this part and returns all of its subparts back to `particle_subparts`
+    /// (`C_ParticleType::Reset`, `Game.exe` `0x44c200`).
+    pub fn reset_into_pool(&mut self, particle_subparts: &mut Vec<ParticleSubpart>) {
+        for mut sp in self.subparts.drain(..) {
+            sp.reset();
+            particle_subparts.push(sp);
+        }
+        self.reset();
     }
 }
 
@@ -955,15 +1021,26 @@ impl ParticleEmitter {
         self.types.clear();
     }
 
+    /// VC6 `C_ParticleEmitter::Reset()` (`Game.exe` `0x448610`, `game/mission/C_ParticleEmitter.cpp`).
     pub fn reset(&mut self) {
         self.parent_frame_id = None;
-        self.pos = Vec3::ZERO;
-        self.dir = Vec3::ZERO;
         self.local_pos = false;
         self.local_dir = false;
-        self.offset = Vec3::ZERO;
-        self.offset_spread = Vec3::ZERO;
         self.types.clear();
+    }
+
+    /// Resets this emitter and returns all of its types and subparts back to the free pools
+    /// (`C_ParticleEmitter::Reset`, `Game.exe` `0x448610`).
+    pub fn reset_into_pools(
+        &mut self,
+        particle_parts: &mut Vec<ParticleType>,
+        particle_subparts: &mut Vec<ParticleSubpart>,
+    ) {
+        for mut t in self.types.drain(..) {
+            t.reset_into_pool(particle_subparts);
+            particle_parts.push(t);
+        }
+        self.reset();
     }
 }
 
@@ -985,7 +1062,7 @@ pub trait EffectModelHost {
     fn release_model(&mut self, model_handle: u32);
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct EffectsManager {
     pub effects: Vec<Option<EffectDef>>,
     pub particle_emitters: Vec<ParticleEmitter>,
@@ -997,9 +1074,26 @@ pub struct EffectsManager {
     pub next_emitter_id: u16,
 }
 
+impl Default for EffectsManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl EffectsManager {
+    /// VC6 `C_effects::C_effects()` (`Game.exe` `0x449080`): initializes `last_guid = -1`
+    /// so the first created particle receives GUID `0`.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            effects: Vec::new(),
+            particle_emitters: Vec::new(),
+            particle_parts: Vec::new(),
+            particle_subparts: Vec::new(),
+            in_use: Vec::new(),
+            static_emitters: Vec::new(),
+            last_guid: -1,
+            next_emitter_id: 0,
+        }
     }
 
     fn populate_emitter_types(
@@ -1011,7 +1105,7 @@ impl EffectsManager {
         host: &mut dyn EffectModelHost,
     ) -> Option<Vec<ParticleType>> {
         let part_count = effect.parts.len().min(MAX_EFFECT_PARTS);
-        let mut staged_types = Vec::new();
+        let mut staged_types: Vec<ParticleType> = Vec::new();
         staged_types.try_reserve_exact(part_count).ok()?;
 
         for part in effect.parts.iter().take(part_count) {
@@ -1023,15 +1117,20 @@ impl EffectsManager {
                     continue;
                 }
             }
+            // Match VC6 evaluation order: FindChildFrame runs before checking subparts.size() && f.
+            let visual_frame = host.find_visual_child(model_handle, &part.frame);
             if part.subparts.is_empty() {
                 continue;
             }
-            let Some(visual_frame) = host.find_visual_child(model_handle, &part.frame) else {
+            let Some(visual_frame) = visual_frame else {
                 continue;
             };
             host.add_frame_to_scene(visual_frame);
             let mut ptype = self.particle_parts.pop().unwrap_or_default();
-            ptype.subparts.clear();
+            for mut sp in ptype.subparts.drain(..) {
+                sp.reset();
+                self.particle_subparts.push(sp);
+            }
             ptype.init(parent_frame_id, visual_frame, part);
             ptype.flags = part.flags;
             ptype.scale = part.scale;
@@ -1046,6 +1145,12 @@ impl EffectsManager {
 
             let sub_count = part.subparts.len().min(MAX_EFFECT_SUBPARTS);
             if ptype.subparts.try_reserve_exact(sub_count).is_err() {
+                ptype.reset_into_pool(&mut self.particle_subparts);
+                self.particle_parts.push(ptype);
+                for mut staged in staged_types.drain(..) {
+                    staged.reset_into_pool(&mut self.particle_subparts);
+                    self.particle_parts.push(staged);
+                }
                 return None;
             }
             for sub in part.subparts.iter().take(sub_count) {
@@ -1069,11 +1174,13 @@ impl EffectsManager {
         Some(staged_types)
     }
 
-    /// Faithful port of `C_effects::CreateParticle(C_effect *, ...)` (`game/mission/C_effects.cpp`).
+    /// Faithful port of `C_effects::CreateParticle(C_effect *, ...)` (`Game.exe` `0x4496e0`,
+    /// `game/mission/C_effects.cpp`).
     ///
     /// Loads the effect's model through `host`, builds an emitter (reusing pooled emitters,
     /// parts, and subparts when available), filters parts by `variant` when both are positive,
-    /// registers the emitter in `in_use` with the next GUID, and returns that GUID (or `-1`).
+    /// rolls back and recycles an empty emitter, registers the emitter in `in_use` with the
+    /// next GUID (`++last_guid`, starting at `0`), and returns that GUID (or `-1`).
     pub fn create_particle(
         &mut self,
         effect: Option<&EffectDef>,
@@ -1106,18 +1213,23 @@ impl EffectsManager {
             self.populate_emitter_types(e, Some(variant), parent_frame_id, model_handle, host);
         let Some(types) = staged_types else {
             host.release_model(model_handle);
-            emitter.reset();
+            emitter.reset_into_pools(&mut self.particle_parts, &mut self.particle_subparts);
             self.particle_emitters.push(emitter);
             return -1;
         };
         emitter.types = types;
         if emitter.types.is_empty() {
             host.release_model(model_handle);
-            emitter.reset();
+            emitter.reset_into_pools(&mut self.particle_parts, &mut self.particle_subparts);
             self.particle_emitters.push(emitter);
             return -1;
         }
-        let next_guid = self.last_guid.checked_add(1).unwrap_or(1);
+        let Some(next_guid) = self.last_guid.checked_add(1) else {
+            host.release_model(model_handle);
+            emitter.reset_into_pools(&mut self.particle_parts, &mut self.particle_subparts);
+            self.particle_emitters.push(emitter);
+            return -1;
+        };
         self.last_guid = next_guid;
         self.in_use.push(ParticleInUse {
             emitter,
@@ -1127,10 +1239,28 @@ impl EffectsManager {
         next_guid
     }
 
-    /// Faithful port of `C_effects::CreateSParticle` (`game/mission/C_effects.cpp`).
+    /// Faithful port of `C_effects::DestroyParticle` (`Game.exe` `0x44a240`,
+    /// `game/mission/C_effects.cpp`): locates `guid` in `in_use`, resets its emitter
+    /// (recycling all types and subparts into the free pools), pushes the emitter back to
+    /// `particle_emitters`, and removes the entry from `in_use`.
+    pub fn destroy_particle(&mut self, guid: i32) -> bool {
+        let Ok(index) = self.in_use.binary_search_by_key(&guid, |p| p.guid) else {
+            return false;
+        };
+        let mut entry = self.in_use.remove(index);
+        entry
+            .emitter
+            .reset_into_pools(&mut self.particle_parts, &mut self.particle_subparts);
+        self.particle_emitters.push(entry.emitter);
+        true
+    }
+
+    /// Faithful port of `C_effects::CreateSParticle` (`Game.exe` `0x44a3a0`,
+    /// `game/mission/C_effects.cpp`).
     ///
     /// Instantiates a static emitter at `matrix.row(3)` pointing along `matrix.row(1)`
-    /// for the indexed effect definition and stores it in `static_emitters`.
+    /// for the indexed effect definition and stores it in `static_emitters`, or recycles
+    /// an empty emitter back to `particle_emitters`.
     pub fn create_s_particle(
         &mut self,
         effect_index: i32,
@@ -1172,7 +1302,7 @@ impl EffectsManager {
         }
         if emitter.types.is_empty() {
             host.release_model(model_handle);
-            emitter.reset();
+            emitter.reset_into_pools(&mut self.particle_parts, &mut self.particle_subparts);
             self.particle_emitters.push(emitter);
         } else {
             self.static_emitters.push(emitter);
@@ -5164,7 +5294,7 @@ mod tests {
             fail_open: false,
         };
 
-        // Variant 1 filters out part 2 (variant 2.0).
+        // Variant 1 filters out part 2 (variant 2.0). First GUID is 0 (last_guid starts at -1).
         let guid = mgr.create_particle(
             Some(&eff),
             Vec3::new(1.0, 2.0, 3.0),
@@ -5173,7 +5303,7 @@ mod tests {
             Some(7),
             &mut host,
         );
-        assert_eq!(guid, 1);
+        assert_eq!(guid, 0);
         assert_eq!(mgr.in_use.len(), 1);
         assert_eq!(mgr.in_use[0].emitter.types.len(), 1);
         assert!(mgr.in_use[0].emitter.types[0].forever);
@@ -5195,6 +5325,114 @@ mod tests {
         assert_eq!(mgr.static_emitters[0].types.len(), 2);
         assert_eq!(mgr.static_emitters[0].pos, Vec3::new(10.0, 0.0, -4.0));
         assert_eq!(mgr.particle_emitters.len(), 0); // Reused pooled emitter!
+    }
+
+    #[test]
+    fn effects_vc6_pool_reuse_rollback_and_guid_semantics() {
+        // ParticleSubpart defaults & reset match VC6 S_particle_subpart.
+        let mut sp = ParticleSubpart::default();
+        assert_eq!(sp.flags, 1);
+        assert_eq!(sp.scale, Vec3::new(1.0, 1.0, 1.0));
+        approx(sp.gravity, 9.8, 1e-6);
+        sp.duration = 750;
+        sp.flags = 0x22;
+        sp.scale = Vec3::new(3.0, 4.0, 5.0);
+        sp.gravity = 1.5;
+        sp.reset();
+        assert_eq!(sp.duration, 0);
+        assert_eq!(sp.flags, 1);
+        assert_eq!(sp.scale, Vec3::new(1.0, 1.0, 1.0));
+        approx(sp.gravity, 9.8, 1e-6);
+
+        let mut mgr = EffectsManager::new();
+        assert_eq!(mgr.last_guid, -1);
+
+        let eff = sample_effect();
+        mgr.effects.push(Some(eff.clone()));
+        let mut host = MockEffectHost {
+            opened: Vec::new(),
+            added_frames: Vec::new(),
+            released: Vec::new(),
+            fail_open: false,
+        };
+
+        // Variant 0 bypasses positive part variants -> both parts (and their 2 subparts) active.
+        let g0 = mgr.create_particle(Some(&eff), Vec3::ZERO, UP, 0, Some(5), &mut host);
+        assert_eq!(g0, 0);
+        assert_eq!(mgr.in_use[0].emitter.types.len(), 2);
+        assert_eq!(mgr.in_use[0].emitter.types[0].frame_ref_count, 1);
+        assert_eq!(mgr.in_use[0].emitter.types[1].frame_ref_count, 1);
+        assert_eq!(host.added_frames, vec![101, 102]);
+
+        // Mutate stale fields on active types before destroying to verify full VC6 Reset().
+        mgr.in_use[0].emitter.types[0].emit_time = 777;
+        mgr.in_use[0].emitter.types[0].speed = 99.0;
+        mgr.in_use[0].emitter.types[0].flags = 0x1f;
+        assert!(mgr.destroy_particle(g0));
+        assert!(mgr.in_use.is_empty());
+        assert_eq!(mgr.particle_emitters.len(), 1);
+        assert_eq!(mgr.particle_parts.len(), 2);
+        assert_eq!(mgr.particle_subparts.len(), 2);
+        // Pooled ParticleType fields were fully cleared by Reset().
+        assert_eq!(mgr.particle_parts[0].emit_time, 0);
+        assert_eq!(mgr.particle_parts[0].flags, 0);
+        assert_eq!(mgr.particle_parts[0].speed, 0.0);
+        assert_eq!(mgr.particle_parts[0].scale, Vec3::new(1.0, 1.0, 1.0));
+        assert_eq!(mgr.particle_parts[0].frame_ref_count, 0);
+        assert_eq!(mgr.particle_subparts[0].flags, 1);
+        approx(mgr.particle_subparts[0].gravity, 9.8, 1e-6);
+
+        // Recreate with variant 0: must consume from all 3 pools (LIFO).
+        let g1 = mgr.create_particle(Some(&eff), Vec3::ZERO, UP, 0, Some(6), &mut host);
+        assert_eq!(g1, 1);
+        assert!(mgr.particle_emitters.is_empty());
+        assert!(mgr.particle_parts.is_empty());
+        assert!(mgr.particle_subparts.is_empty());
+        assert_eq!(mgr.in_use[0].emitter.types[0].frame_ref_count, 1);
+        assert_eq!(mgr.in_use[0].emitter.types[0].emit_time, 0);
+
+        // Exact float variant inequality: part.variant = 1.0 + f32::EPSILON must NOT match variant = 1.
+        let mut near_eff = eff.clone();
+        near_eff.parts.truncate(1);
+        near_eff.parts[0].variant = 1.0 + f32::EPSILON;
+        let g_near = mgr.create_particle(Some(&near_eff), Vec3::ZERO, UP, 1, None, &mut host);
+        assert_eq!(g_near, -1);
+        assert_eq!(mgr.particle_emitters.len(), 1);
+        assert_eq!(mgr.last_guid, 1);
+
+        // Model open failure leaves pools, last_guid, and next_emitter_id untouched.
+        let next_id_before = mgr.next_emitter_id;
+        host.fail_open = true;
+        assert_eq!(
+            mgr.create_particle(Some(&eff), Vec3::ZERO, UP, 0, None, &mut host),
+            -1
+        );
+        assert_eq!(mgr.particle_emitters.len(), 1);
+        assert_eq!(mgr.next_emitter_id, next_id_before);
+        assert_eq!(mgr.last_guid, 1);
+        host.fail_open = false;
+
+        // CreateSParticle empty-emitter rollback when visual child is missing releases model and recycles emitter.
+        let mut missing_eff = eff.clone();
+        missing_eff.parts[0].frame = "nonexistent_quad".to_string();
+        missing_eff.parts[1].subparts.clear();
+        mgr.effects.push(Some(missing_eff));
+        let released_before = host.released.len();
+        mgr.create_s_particle(1, &Mat4::identity(), None, &mut host);
+        assert!(mgr.static_emitters.is_empty());
+        assert_eq!(host.released.len(), released_before + 1);
+        assert_eq!(mgr.particle_emitters.len(), 1);
+
+        // GUID overflow at i32::MAX rolls back emitter, parts, and subparts to pools without colliding.
+        mgr.last_guid = i32::MAX;
+        let parts_before = mgr.particle_parts.len();
+        let subs_before = mgr.particle_subparts.len();
+        let g_ovf = mgr.create_particle(Some(&eff), Vec3::ZERO, UP, 0, None, &mut host);
+        assert_eq!(g_ovf, -1);
+        assert_eq!(mgr.last_guid, i32::MAX);
+        assert_eq!(mgr.particle_emitters.len(), 1);
+        assert_eq!(mgr.particle_parts.len(), parts_before + 2);
+        assert_eq!(mgr.particle_subparts.len(), subs_before + 2);
     }
 
     // 5. C_PhThing::MoveWheel

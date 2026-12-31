@@ -41,5 +41,6 @@ pub mod player_pumper_using;
 pub mod program_cutscene_effects;
 pub mod setup_czech_parity;
 pub mod traffic_ped_ops;
+pub mod vc6_vehicle_car_parity;
 pub mod vehicle_effects_sounds;
 pub mod vehicle_runtime_ops;

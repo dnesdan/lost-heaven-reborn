@@ -9,7 +9,7 @@
 //! - `game/vehicles/C_turnout.cpp` (4 functions)
 //! - `game/vehicles/C_wagon.cpp` (1 function)
 //! - `game/vehicles/VE_BreakageGlass.cpp` & `.h` (7 functions)
-//! - `game/vehicles/VE_Debris.cpp` (2 functions)
+//! - `game/vehicles/VE_Debris.cpp` (3 functions)
 //! - `game/ui/C_racing_optimal_path.cpp` (1 function)
 //! - `game/ui/console.cpp` (5 functions)
 //! - `game/ui/g_loadsave.cpp` (1 function)
@@ -156,6 +156,8 @@ pub const MAX_RAIL_WINDOWS: usize = 1024;
 pub const MAX_GLASS_POOL: usize = 2048;
 pub const MAX_GLASS_FACES: usize = 200;
 pub const MAX_CUT_ITERATIONS: usize = 512;
+pub const MAX_DEBRIS_BATCH: usize = 4096;
+pub const MAX_DEBRIS: usize = 16384;
 pub const MAX_FLASH_BATCH: usize = 4096;
 pub const MAX_FLASHES: usize = 16384;
 pub const MAX_CONSOLE_TICK_STEPS: usize = 4096;
@@ -218,14 +220,30 @@ impl Vec3 {
         self.dot(self).sqrt()
     }
 
+    /// Exact `S_vector::Normalize` from `I3d_math.h` with non-finite guard.
     pub fn normalize(&mut self) {
-        let len = self.magnitude();
-        if len.is_finite() && len > MRG_ZERO {
-            let inv = 1.0 / len;
-            self.x *= inv;
-            self.y *= inv;
-            self.z *= inv;
+        let sq = self.dot(*self);
+        if !sq.is_finite() {
+            *self = Self::new(0.0, 1.0, 0.0);
+            return;
         }
+        if (sq - 1.0).abs() < MRG_ZERO {
+            return;
+        }
+        if sq < MRG_ZERO {
+            if self.x != 0.0 {
+                self.x = if self.x < 0.0 { -1.0 } else { 1.0 };
+            } else if self.z != 0.0 {
+                self.z = if self.z < 0.0 { -1.0 } else { 1.0 };
+            } else {
+                self.y = if self.y < 0.0 { -1.0 } else { 1.0 };
+            }
+            return;
+        }
+        let inv = 1.0 / sq.sqrt();
+        self.x *= inv;
+        self.y *= inv;
+        self.z *= inv;
     }
 
     pub fn normalized(mut self) -> Self {
@@ -640,6 +658,7 @@ pub struct SceneFrame {
     pub children: Vec<FrameId>,
     pub mesh: Option<MeshId>,
     pub sector_assigned: bool,
+    pub sector_pos: Option<Vec3>,
     pub debustized: bool,
     pub vertices_updated: bool,
     pub update_count: u32,
@@ -664,6 +683,7 @@ impl Default for SceneFrame {
             children: Vec::new(),
             mesh: None,
             sector_assigned: false,
+            sector_pos: None,
             debustized: false,
             vertices_updated: false,
             update_count: 0,
@@ -704,7 +724,10 @@ pub struct SceneStore {
     pub played_sounds: Vec<SoundEvent>,
     pub ground_plane_y: Option<f32>,
     pub ground_plane_normal: Vec3,
+    pub active_camera_dir: Vec3,
     pub fail_texture_load: bool,
+    pub fail_visual_create: bool,
+    pub fail_debris_prepare: bool,
 }
 
 impl Default for SceneStore {
@@ -724,7 +747,10 @@ impl SceneStore {
             played_sounds: Vec::new(),
             ground_plane_y: None,
             ground_plane_normal: Vec3::new(0.0, 1.0, 0.0),
+            active_camera_dir: Vec3::new(0.0, 0.0, 1.0),
             fail_texture_load: false,
+            fail_visual_create: false,
+            fail_debris_prepare: false,
         };
         let root = store.create_frame("PrimarySector", FRAME_NULL, 0);
         store.primary_sector = Some(root);
@@ -744,6 +770,13 @@ impl SceneStore {
 
     pub fn create_visual_object(&mut self, name: &str) -> FrameId {
         self.create_frame(name, FRAME_VISUAL, I3D_VISUAL_OBJECT)
+    }
+
+    pub fn try_create_visual_object(&mut self, name: &str) -> Option<FrameId> {
+        if self.fail_visual_create {
+            return None;
+        }
+        Some(self.create_visual_object(name))
     }
 
     pub fn create_material(&mut self) -> MaterialId {
@@ -927,6 +960,16 @@ impl SceneStore {
     pub fn set_frame_sector(&mut self, frame: FrameId) {
         if let Some(f) = self.frames.get_mut(frame) {
             f.sector_assigned = true;
+        }
+    }
+
+    /// `I3D_scene::SetFrameSectorPos` — assigns a frame's sector from an explicit world position.
+    pub fn set_frame_sector_pos(&mut self, frame: FrameId, pos: Vec3) {
+        if let Some(f) = self.frames.get_mut(frame) {
+            f.sector_assigned = true;
+            if pos.is_finite() {
+                f.sector_pos = Some(pos);
+            }
         }
     }
 
@@ -2580,7 +2623,7 @@ impl BreakPlainGlass {
 }
 
 // ===========================================================================
-// GROUP 5: Explosion Debris & Flashes (game/vehicles/VE_Debris.cpp - 2 fns)
+// GROUP 5: Explosion Debris & Flashes (game/vehicles/VE_Debris.cpp - 3 fns)
 // ===========================================================================
 
 /// Debris particle (`S_DEBRIS`, `VE_Debris.h`).
@@ -2629,6 +2672,86 @@ pub struct DebrisSystem {
 }
 
 impl DebrisSystem {
+    /// `C_Debris::GenerateDebris` (`Game.exe` `0x565060`, `VE_Debris.cpp:101`).
+    ///
+    /// Spawns `num` tumbling triangle debris pieces at `pos`, facing opposite
+    /// the active camera direction, with alternating `roll_speed` sign
+    /// (`11.309733 * (rand/32767 + 0.7)` vs `-11.309733 * (rand/32767 - 0.7)`),
+    /// velocity lateral spread using the original `32766.0` divisor, and early
+    /// return if visual frame creation or `prepare_object` fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_debris(
+        &mut self,
+        pos: Vec3,
+        num: i32,
+        size: f32,
+        speed: f32,
+        time: f32,
+        color: Option<Vec3>,
+        scene: &mut SceneStore,
+        rng: &mut MsvcRng,
+    ) {
+        if num <= 0 || !pos.is_finite() || !speed.is_finite() || !time.is_finite() {
+            return;
+        }
+        let count = (num as usize).min(MAX_DEBRIS_BATCH);
+        let mut side = true;
+        for _ in 0..count {
+            if self.debris.len() >= MAX_DEBRIS {
+                break;
+            }
+            let Some(frame) = scene.try_create_visual_object("Debris") else {
+                return;
+            };
+            if let Some(f) = scene.frames.get_mut(frame) {
+                f.debustized = true;
+            }
+            let piece_size = (rng.next_rand() as f32 * (0.3 / 32767.0) + 0.7) * size;
+            if !self.prepare_object(frame, piece_size, color, scene) {
+                return;
+            }
+            scene.set_frame_pos(frame, pos);
+            let cam_dir = scene.active_camera_dir;
+            scene.set_frame_dir(frame, cam_dir.scale(-1.0), 0.0);
+            let world_pos = scene
+                .frames
+                .get(frame)
+                .map(|f| f.matrix.row_vec3(3))
+                .unwrap_or(pos);
+            scene.set_frame_sector_pos(frame, world_pos);
+            scene.set_frame_on(frame, true);
+            scene.update_frame(frame);
+
+            let mut roll_speed = if side {
+                11.309733_f32 * (rng.next_rand() as f32 / 32767.0 + 0.7)
+            } else {
+                -11.309733_f32 * (rng.next_rand() as f32 / 32767.0 - 0.7)
+            };
+            if !roll_speed.is_finite() {
+                roll_speed = 0.0;
+            }
+            side = !side;
+
+            let vx = (rng.next_rand() as f32 * (2.0 / 32766.0) - 1.0) * speed;
+            let vz = (rng.next_rand() as f32 * (2.0 / 32766.0) - 1.0) * speed;
+            let mut velocity = Vec3::new(vx, 1.0, vz);
+            velocity.normalize();
+            let rand_unit = rng.next_rand() as f32 / 32767.0;
+            velocity = velocity.scale((rand_unit * 0.3 + 0.7) * time);
+            if !velocity.is_finite() {
+                velocity = Vec3::ZERO;
+            }
+
+            self.debris.push(DebrisPiece {
+                frame: Some(frame),
+                velocity,
+                roll: 0.0,
+                roll_speed,
+                alive: true,
+            });
+        }
+    }
+
     /// `C_Debris::GenerateFlash` (`Game.exe` RVA `0x165720`, `VE_Debris.cpp:151`).
     pub fn generate_flash(&mut self, init: &FlashInit, rng: &mut MsvcRng) {
         if init.count <= 0
@@ -2693,7 +2816,7 @@ impl DebrisSystem {
             let speed = speed_factor * speed_range + init.speed_min;
             head_speed = head_speed.scale(speed);
 
-            let life_time = ((rng.next_rand() % 100) as f32 * 0.01) * time_range + init.time_min;
+            let life_time = init.time_min + (rng.next_rand() % 100) as f32 * time_range * 0.01;
             if !head.is_finite() || !head_speed.is_finite() || !life_time.is_finite() {
                 continue;
             }
@@ -2720,7 +2843,7 @@ impl DebrisSystem {
         color: Option<Vec3>,
         scene: &mut SceneStore,
     ) -> bool {
-        if !size.is_finite() || obj >= scene.frames.len() {
+        if scene.fail_debris_prepare || !size.is_finite() || obj >= scene.frames.len() {
             return false;
         }
         let mat_color = match color {
@@ -4030,6 +4153,117 @@ mod tests {
         let mid2 = scene.frames[obj2].mesh.unwrap();
         let mat2 = scene.meshes[mid2].lods[0].fgroups[0].material.unwrap();
         assert_eq!(scene.materials[mat2].diffuse, Vec3::new(0.1, 0.1, 0.1));
+    }
+
+    #[test]
+    fn debris_generate_debris_and_flash_vc6_parity() {
+        let mut scene = SceneStore::new();
+        scene.active_camera_dir = Vec3::new(0.0, 0.0, -1.0);
+        let mut debris = DebrisSystem::default();
+        let mut rng = MsvcRng::new(42);
+        let mut ref_rng = MsvcRng::new(42);
+
+        let pos = Vec3::new(10.0, 2.5, -4.0);
+        let size = 0.6_f32;
+        let speed = 3.0_f32;
+        let time = 5.0_f32;
+        let color = Some(Vec3::new(0.5, 0.4, 0.3));
+        debris.generate_debris(pos, 2, size, speed, time, color, &mut scene, &mut rng);
+        assert_eq!(debris.debris.len(), 2);
+
+        // Verify exact VC6 RNG consumption, roll_speed (11.309733f + alternating +/-0.7f),
+        // velocity divisor (32766.0f), SetFrameSectorPos, debustize, and -camera_dir.
+        for (idx, piece) in debris.debris.iter().enumerate() {
+            assert!(piece.alive);
+            assert_eq!(piece.roll, 0.0);
+            let fid = piece.frame.expect("debris frame created");
+            let frame = &scene.frames[fid];
+            assert!(frame.debustized);
+            assert!(frame.on);
+            assert!(frame.sector_assigned);
+            assert_eq!(frame.sector_pos, Some(pos));
+            assert_eq!(frame.pos, pos);
+            assert_eq!(frame.dir, Vec3::new(0.0, 0.0, 1.0)); // -active_camera_dir
+            assert!(frame.update_count >= 1);
+
+            let expected_size = (ref_rng.next_rand() as f32 * (0.3 / 32767.0) + 0.7) * size;
+            let mid = frame.mesh.expect("debris mesh attached");
+            assert!((scene.meshes[mid].lods[0].vertices[0].pos.y - expected_size).abs() < 1e-5);
+            let expected_roll_speed = if idx == 0 {
+                11.309733_f32 * (ref_rng.next_rand() as f32 / 32767.0 + 0.7)
+            } else {
+                -11.309733_f32 * (ref_rng.next_rand() as f32 / 32767.0 - 0.7)
+            };
+            assert!((piece.roll_speed - expected_roll_speed).abs() < 1e-5);
+
+            let vx = (ref_rng.next_rand() as f32 * (2.0 / 32766.0) - 1.0) * speed;
+            let vz = (ref_rng.next_rand() as f32 * (2.0 / 32766.0) - 1.0) * speed;
+            let mut expected_vel = Vec3::new(vx, 1.0, vz);
+            expected_vel.normalize();
+            let rand_unit = ref_rng.next_rand() as f32 / 32767.0;
+            expected_vel = expected_vel.scale((rand_unit * 0.3 + 0.7) * time);
+            assert!((piece.velocity.x - expected_vel.x).abs() < 1e-5);
+            assert!((piece.velocity.y - expected_vel.y).abs() < 1e-5);
+            assert!((piece.velocity.z - expected_vel.z).abs() < 1e-5);
+        }
+
+        // Early return on null visual frame creation: spawns nothing and consumes no RNG.
+        let mut fail_scene = SceneStore::new();
+        fail_scene.fail_visual_create = true;
+        let mut fail_debris = DebrisSystem::default();
+        let mut rng_null = MsvcRng::new(7);
+        fail_debris.generate_debris(pos, 5, size, speed, time, None, &mut fail_scene, &mut rng_null);
+        assert!(fail_debris.debris.is_empty());
+        assert_eq!(rng_null, MsvcRng::new(7));
+
+        // Early return on PrepareObject failure: stops at first piece without pushing.
+        let mut prep_fail_scene = SceneStore::new();
+        prep_fail_scene.fail_debris_prepare = true;
+        let mut prep_fail_debris = DebrisSystem::default();
+        let frames_before = prep_fail_scene.frames.len();
+        prep_fail_debris.generate_debris(
+            pos,
+            4,
+            size,
+            speed,
+            time,
+            None,
+            &mut prep_fail_scene,
+            &mut rng_null,
+        );
+        assert!(prep_fail_debris.debris.is_empty());
+        assert_eq!(prep_fail_scene.frames.len(), frames_before + 1);
+
+        // GenerateFlash VC6 parity:
+        // - |dir.*| < 0.001 zeroed, zero dir normalizes to (0,1,0) via LS3DF Normalize
+        // - integer division `(rand() % 100 / 100) == 0` forces speed == speed_min
+        // - None drift produces Vec3::ZERO
+        let mut flash_sys = DebrisSystem::default();
+        let mut rng_f = MsvcRng::new(17);
+        flash_sys.generate_flash(
+            &FlashInit {
+                count: 2,
+                pos: Vec3::new(1.0, 2.0, 3.0),
+                drift: None,
+                dir: Vec3::new(0.0005, -0.0002, 0.0001), // all < 0.001 -> zeroed
+                dir_spread: 0.5,
+                pos_spread: 0.5,
+                speed_min: 6.5,
+                speed_max: 25.0,
+                time_min: 0.1,
+                time_max: 0.5,
+            },
+            &mut rng_f,
+        );
+        assert_eq!(flash_sys.flashes.len(), 2);
+        for f in &flash_sys.flashes {
+            assert_eq!(f.head, Vec3::new(1.0, 2.0, 3.0));
+            assert_eq!(f.tail, Vec3::new(1.0, 2.0, 3.0));
+            assert_eq!(f.drift, Vec3::ZERO);
+            // Zero dir -> LS3DF Normalize produces (0, 1, 0), scaled by speed_min = 6.5.
+            assert_eq!(f.head_speed, Vec3::new(0.0, 6.5, 0.0));
+            assert_eq!(f.tail_speed, Vec3::new(0.0, 6.5, 0.0));
+        }
     }
 
     #[test]

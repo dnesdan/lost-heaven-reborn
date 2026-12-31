@@ -4798,10 +4798,7 @@ impl Effects {
             if part.frame.is_empty() {
                 continue;
             }
-            if variant > 0
-                && part.variant > 0.0
-                && (part.variant - (variant as f32)).abs() > f32::EPSILON
-            {
+            if variant > 0 && part.variant > 0.0 && (variant as f32) != part.variant {
                 continue;
             }
             if !part.subparts.is_empty() && host.has_visual_frame(&e.model, &part.frame) {
@@ -5877,5 +5874,49 @@ mod tests {
         assert_eq!(g_overflow, -1);
         assert_eq!(fx.in_use.len(), count_before);
         assert_eq!(fx.last_guid, i32::MAX);
+    }
+
+    #[test]
+    fn effects_vc6_pool_reuse_exact_variant_and_empty_rollback() {
+        let mut fx = Effects::new();
+        fx.load(&build_sample_effects_tbl());
+        let mut host = EffectsHost::new();
+        host.register_model("smoke.i3d", &["puff_vis"]);
+        assert!(fx.mission_start());
+
+        // Create and destroy one emitter -> populates all three free pools.
+        let g0 = fx.create_particle(0, Vec3::ZERO, Vec3::UP, 2, None, &mut host);
+        assert_eq!(g0, 0);
+        fx.destroy_particle(g0);
+        assert_eq!(fx.pools.particle_emitters.len(), 1);
+        assert_eq!(fx.pools.particle_parts.len(), 1);
+        assert_eq!(fx.pools.particle_subparts.len(), 1);
+
+        // Recreate consumes from all three pools.
+        let g1 = fx.create_particle(0, Vec3::ZERO, Vec3::UP, 2, None, &mut host);
+        assert_eq!(g1, 1);
+        assert!(fx.pools.particle_emitters.is_empty());
+        assert!(fx.pools.particle_parts.is_empty());
+        assert!(fx.pools.particle_subparts.is_empty());
+
+        // Exact float comparison for variant != part.variant (VC6 semantics).
+        fx.effects[0].parts[0].variant = 1.0 + f32::EPSILON;
+        assert_eq!(
+            fx.create_particle(0, Vec3::ZERO, Vec3::UP, 1, None, &mut host),
+            -1
+        );
+        // Empty emitter rolled back into particle_emitters, GUID unchanged.
+        assert_eq!(fx.pools.particle_emitters.len(), 1);
+        assert_eq!(fx.last_guid, 1);
+
+        // Missing visual child rolls back empty emitter as well.
+        fx.effects[0].parts[0].variant = 0.0;
+        fx.effects[0].parts[0].frame = "missing_frame".to_string();
+        assert_eq!(
+            fx.create_particle(0, Vec3::ZERO, Vec3::UP, 0, None, &mut host),
+            -1
+        );
+        assert_eq!(fx.pools.particle_emitters.len(), 1);
+        assert_eq!(fx.last_guid, 1);
     }
 }

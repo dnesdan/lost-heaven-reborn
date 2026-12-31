@@ -15,10 +15,10 @@ use std::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 // ============================================================================
 
 /// Engine zero tolerance (`MRG_ZERO` in `ls3df.h`).
-pub const MRG_ZERO: f32 = 1e-6;
+pub const MRG_ZERO: f32 = 1e-8;
 
-/// Quaternion near-identity cosine threshold (`1.0 - MRG_ZERO`).
-const QUAT_ONE_LIMIT: f32 = 1.0 - MRG_ZERO;
+/// Denominator clamp in `C_PhThing::CollisionCount` (`C_PhThings.cpp:860`).
+const COLLISION_DENOM_MIN: f32 = 1e-6;
 
 /// Actor type identifiers (`C_actor.h`).
 pub const ACTOR_CAR: i32 = 4;
@@ -501,7 +501,7 @@ impl Quat {
 
     /// Exact `S_quat::RotationMatrix` from `I3d_math.cpp`.
     pub fn rotation_matrix(self) -> Mat4 {
-        if !self.s.is_finite() || self.s.abs() >= QUAT_ONE_LIMIT {
+        if !self.s.is_finite() || self.s.abs() >= 1.0 {
             return Mat4::IDENTITY;
         }
         let x2 = self.v.x + self.v.x;
@@ -1215,7 +1215,7 @@ impl PhThing {
         len *= step.angle_to(Vec3::new(0.0, -1.0, 0.0)).cos();
         let reach = self.radius + self.radius + self.contact_reach + len;
         let down = Vec3::new(0.0, -1.0, 0.0) * reach;
-        let from = self.pos;
+        let from = old_pos;
         let mut hitpos = Vec3::ZERO;
         let mut car = false;
         if let Some(hit) = world.test_line_v(from, down, self.coll.id, DYNCOLLF_UPPER) {
@@ -1579,8 +1579,8 @@ impl PhThing {
         if vn < 0.0 {
             let e = (-self.bounce) * vn;
             let mut d = a_norm.cross(r).dot(contact.normal) + inv_w;
-            if !d.is_finite() || d.abs() < MRG_ZERO {
-                d = MRG_ZERO;
+            if !d.is_finite() || d.abs() < COLLISION_DENOM_MIN {
+                d = COLLISION_DENOM_MIN;
             }
             let j = e / d;
             let imp = contact.normal * j;
@@ -3204,6 +3204,160 @@ mod tests {
         assert!((t2.velocity.y - 5.0).abs() < 1e-5);
         // Offset point produces non-zero spin
         assert!(t2.rot_velocity.magnitude() > 0.0);
+    }
+
+    #[test]
+    fn phthing_hit_and_collision_count_vc6_parity() {
+        // 1. HIT_EXPLOSION exact off-center spin offsets for BOTH dot > 0 and dot <= 0 signs.
+        // Setup: identity matrices, inv_inertia = (1, 1, 1), weight = 2.0,
+        // dir_x = (1,0,0), dir_y = (0,1,0), v1 (along) = (0,0,1).
+        // Case A: impulse along (+1, +1, +1)/sqrt(3) * 10 => all three dots > 0:
+        //   r = +0.025 * dir_y - 0.06 * v1 - 0.04 * dir_x = (-0.04, 0.025, -0.06)
+        let mut t_pos = PhThing::new();
+        t_pos.weight = 2.0;
+        t_pos.center = Vec3::new(1.0, 1.0, 1.0);
+        t_pos.inv_inertia = Vec3::new(1.0, 1.0, 1.0);
+        t_pos.still_time = 1234;
+        t_pos.rest_time = 0.5;
+        t_pos.act_state = ACTSTATE_INACTIVE;
+        assert!(t_pos.hit(PhHitEvent {
+            hit_type: HIT_EXPLOSION,
+            along: Vec3::UNIT_Z,
+            point: Vec3::ZERO,
+            force: 10.0,
+            ..PhHitEvent::default()
+        }));
+        assert_eq!(t_pos.act_state, ACTSTATE_ACTIVE);
+        assert_eq!(t_pos.still_time, 0);
+        assert_eq!(t_pos.rest_time, 0.0);
+        let imp_pos = Vec3::new(1.0, 1.0, 1.0).normalized() * 10.0;
+        let expected_vel_pos = imp_pos * 0.5;
+        let r_pos = Vec3::new(-0.04, 0.025, -0.06);
+        let expected_rot_pos = -(r_pos.cross(imp_pos));
+        assert!((t_pos.velocity - expected_vel_pos).magnitude() < 1e-5);
+        assert!((t_pos.rot_velocity - expected_rot_pos).magnitude() < 1e-5);
+
+        // Case B: impulse along (-1, -1, -1)/sqrt(3) * 10 => all three dots <= 0:
+        //   r = -0.025 * dir_y + 0.06 * v1 + 0.04 * dir_x = (+0.04, -0.025, +0.06)
+        let mut t_neg = PhThing::new();
+        t_neg.weight = 2.0;
+        t_neg.center = Vec3::new(-1.0, -1.0, -1.0);
+        t_neg.inv_inertia = Vec3::new(1.0, 1.0, 1.0);
+        assert!(t_neg.hit(PhHitEvent {
+            hit_type: HIT_EXPLOSION,
+            along: Vec3::UNIT_Z,
+            point: Vec3::ZERO,
+            force: 10.0,
+            ..PhHitEvent::default()
+        }));
+        let imp_neg = Vec3::new(-1.0, -1.0, -1.0).normalized() * 10.0;
+        let r_neg = Vec3::new(0.04, -0.025, 0.06);
+        let expected_rot_neg = -(r_neg.cross(imp_neg));
+        assert!((t_neg.velocity - imp_neg * 0.5).magnitude() < 1e-5);
+        assert!((t_neg.rot_velocity - expected_rot_neg).magnitude() < 1e-5);
+
+        // Case C: small non-zero direction (sq = 5e-7, between 1e-8 and 1e-6) must
+        // normalize accurately under LS3DF MRG_ZERO = 1e-8f.
+        let mut t_small = PhThing::new();
+        t_small.weight = 1.0;
+        assert!(t_small.hit(PhHitEvent {
+            hit_type: HIT_SHOT,
+            along: Vec3::new(0.0005, 0.0005, 0.0),
+            point: Vec3::ZERO,
+            force: 4.0,
+            ..PhHitEvent::default()
+        }));
+        let expected_diag = (2.0_f32).sqrt(); // 4.0 * 0.5 / sqrt(2)
+        assert!((t_small.velocity.x - expected_diag).abs() < 1e-5);
+        assert!((t_small.velocity.y - expected_diag).abs() < 1e-5);
+
+        // Case D: unknown hit type wakes actor & resets timers without applying impulse.
+        let mut t_unk = PhThing::new();
+        t_unk.act_state = ACTSTATE_INACTIVE;
+        t_unk.still_time = 99;
+        t_unk.rest_time = 0.4;
+        assert!(t_unk.hit(PhHitEvent {
+            hit_type: 99,
+            along: Vec3::UNIT_X,
+            point: Vec3::ZERO,
+            force: 100.0,
+            ..PhHitEvent::default()
+        }));
+        assert_eq!(t_unk.act_state, ACTSTATE_ACTIVE);
+        assert_eq!(t_unk.still_time, 0);
+        assert_eq!(t_unk.rest_time, 0.0);
+        assert_eq!(t_unk.velocity, Vec3::ZERO);
+
+        // 2. CollisionCount: separating contact (vn >= 0) is a no-op.
+        let mut t_sep = PhThing::new();
+        t_sep.weight = 2.0;
+        t_sep.velocity = Vec3::new(1.0, 2.0, 0.0);
+        let mut vel = t_sep.velocity;
+        let mut rvel = Vec3::ZERO;
+        t_sep.collision_count(
+            &mut vel,
+            &mut rvel,
+            CollisionContact {
+                normal: Vec3::UNIT_Y,
+                point: Vec3::new(0.0, -0.5, 0.0),
+                time: 0.016,
+                index: 2,
+                actor_id: None,
+            },
+        );
+        assert_eq!(vel, t_sep.velocity);
+        assert_eq!(rvel, Vec3::ZERO);
+        assert_eq!(t_sep.hit_impulse, 0.0);
+
+        // 3. CollisionCount: denominator |d| < 1e-6 clamped to 1e-6 (C_PhThings.cpp:860)
+        // and friction cap gravity * friction * weight * 3.0.
+        let mut t_clamp = PhThing::new();
+        t_clamp.weight = 1e8; // inv_w = 1e-8 < 1e-6
+        t_clamp.inv_inertia = Vec3::ZERO; // rotational term = 0 => d = 1e-8 -> clamped to 1e-6
+        t_clamp.bounce = 1.0;
+        t_clamp.friction = 0.0;
+        t_clamp.velocity = Vec3::new(0.0, -2.0, 0.0);
+        let mut vel_c = t_clamp.velocity;
+        let mut rvel_c = Vec3::ZERO;
+        t_clamp.collision_count(
+            &mut vel_c,
+            &mut rvel_c,
+            CollisionContact {
+                normal: Vec3::UNIT_Y,
+                point: Vec3::ZERO,
+                time: 0.016,
+                index: 1,
+                actor_id: None,
+            },
+        );
+        // e = 2.0, d = 1e-6 => j = 2e6, vel.y += 2e6 * 1e-8 = 0.02 => -1.98
+        assert!((t_clamp.hit_impulse - 2e6).abs() < 1.0);
+        assert!((vel_c.y - (-1.98)).abs() < 1e-5);
+
+        // 4. CollisionCount: friction cap `gravity * friction * weight * 3.0`.
+        let mut t_cap = PhThing::new();
+        t_cap.weight = 1.0;
+        t_cap.gravity = 10.0;
+        t_cap.inv_inertia = Vec3::ZERO;
+        t_cap.bounce = 1.0;
+        t_cap.friction = 0.5; // cap = 10 * 0.5 * 1 * 3 = 15.0
+        t_cap.velocity = Vec3::new(100.0, -100.0, 0.0); // mag = 100, uncapped fr = 100 * 0.5 * sin(135deg) = 35.355 > 15
+        let mut vel_f = t_cap.velocity;
+        let mut rvel_f = Vec3::ZERO;
+        t_cap.collision_count(
+            &mut vel_f,
+            &mut rvel_f,
+            CollisionContact {
+                normal: Vec3::UNIT_Y,
+                point: Vec3::ZERO,
+                time: 0.016,
+                index: 4,
+                actor_id: None,
+            },
+        );
+        // Tangential slide is along (-1, 0, 0) scaled by cap=15.0 => vel_f.x = 100 - 15 = 85
+        assert!((vel_f.x - 85.0).abs() < 1e-4);
+        assert!((vel_f.y - 0.0).abs() < 1e-4);
     }
 
     #[test]
