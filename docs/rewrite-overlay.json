@@ -34623,6 +34623,978 @@
       "symbol": "lhr_decomp_parity::vc6_vehicle_car_parity::CarExCore::duplicate_from",
       "tier": "contract",
       "evidence": "VC6-matched game/vehicles/C_car_ex.cpp:241 C_car_ex::DuplicateFrom + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x868c0",
+      "va": "0x4868c0",
+      "name": "C_railway::Init",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::RailwayCore::init",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_railway.cpp:1066 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x88140",
+      "va": "0x488140",
+      "name": "C_railway::AI",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::RailwayCore::ai",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_railway.cpp:1403 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x894d0",
+      "va": "0x4894d0",
+      "name": "C_railway::Update",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::RailwayCore::update",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_railway.cpp:1886 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x8a390",
+      "va": "0x48a390",
+      "name": "C_railway::GameInit",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::RailwayCore::game_init",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_railway.cpp:2070 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x8cfa0",
+      "va": "0x48cfa0",
+      "name": "C_railway::GameDone",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::RailwayCore::game_done",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_railway.cpp:2560 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x8d530",
+      "va": "0x48d530",
+      "name": "C_railway::Collision",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::RailwayCore::collision",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_railway.cpp:2671 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x8d890",
+      "va": "0x48d890",
+      "name": "C_railway::IsPossibleColl",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::RailwayCore::is_possible_coll",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_railway.cpp:2740 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x90b40",
+      "va": "0x490b40",
+      "name": "C_railway::Hit",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::RailwayCore::hit",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_railway.cpp:3237 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x93a00",
+      "va": "0x493a00",
+      "name": "cbEnumDummies",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::cb_enum_dummies",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_railway.cpp:3828 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x94590",
+      "va": "0x494590",
+      "name": "cbEnumDummiesVagons",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::cb_enum_dummies_vagons",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_railway.cpp:3982 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x94cc0",
+      "va": "0x494cc0",
+      "name": "cbEnumDestroy",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::cb_enum_destroy",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_railway.cpp:4063 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x96e50",
+      "va": "0x496e50",
+      "name": "C_railway::SaveGameSave",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::RailwayCore::save_game_save",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_railway.cpp:4742 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x96f80",
+      "va": "0x496f80",
+      "name": "C_railway::SaveGameLoad",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::RailwayCore::save_game_load",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_railway.cpp:4766 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x98180",
+      "va": "0x498180",
+      "name": "C_railway::GetBoundPoints2D",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::RailwayCore::get_bound_points_2d",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_railway.cpp:4988 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x98a80",
+      "va": "0x498a80",
+      "name": "C_railway::GetActorSpeed",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::RailwayCore::get_actor_speed",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_railway.cpp:5157 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7c760",
+      "va": "0x47c760",
+      "name": "C_turnout::Init",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::TurnoutCore::init",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_turnout.cpp:45 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xbc4a0",
+      "va": "0x4bc4a0",
+      "name": "C_turnout::SaveData",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::TurnoutCore::save_data",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_turnout.cpp:54 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xbc830",
+      "va": "0x4bc830",
+      "name": "C_turnout::DuplicateFrom",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::TurnoutCore::duplicate_from",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_turnout.cpp:89 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xbc8c0",
+      "va": "0x4bc8c0",
+      "name": "C_turnout::GameInit",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::TurnoutCore::game_init",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_turnout.cpp:107 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xbcd40",
+      "va": "0x4bcd40",
+      "name": "C_turnout::GameDone",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::TurnoutCore::game_done",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_turnout.cpp:184 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xbce10",
+      "va": "0x4bce10",
+      "name": "C_turnout::AI",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::TurnoutCore::ai",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_turnout.cpp:208 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xbcfe0",
+      "va": "0x4bcfe0",
+      "name": "C_turnout::Update",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::TurnoutCore::update",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_turnout.cpp:263 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xbd470",
+      "va": "0x4bd470",
+      "name": "C_turnout::SaveGameLoad",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::TurnoutCore::save_game_load",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_turnout.cpp:352 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x393a0",
+      "va": "0x4393a0",
+      "name": "C_wagon::Init",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::WagonCore::init",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_wagon.cpp:50 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x43860",
+      "va": "0x443860",
+      "name": "C_wagon::DuplicateFrom",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::WagonCore::duplicate_from",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_wagon.cpp:178 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xf1cf0",
+      "va": "0x4f1cf0",
+      "name": "C_wagon::SaveGameSave",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::WagonCore::save_game_save",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_wagon.cpp:78 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xf3520",
+      "va": "0x4f3520",
+      "name": "C_wagon::AI",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::WagonCore::ai",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_wagon.cpp:458 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xf48f0",
+      "va": "0x4f48f0",
+      "name": "C_wagon::Update",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::WagonCore::update",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_wagon.cpp:641 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xf4d70",
+      "va": "0x4f4d70",
+      "name": "C_wagon::GameInit",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::WagonCore::game_init",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_wagon.cpp:698 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1966a0",
+      "va": "0x5966a0",
+      "name": "C_rail_generator::SaveData",
+      "symbol": "lhr_decomp_parity::vc6_railway_wagon_parity::RailGeneratorCore::save_data",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_rail_generator.cpp:65 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x9580",
+      "va": "0x409580",
+      "name": "C_airplane::SaveData",
+      "symbol": "lhr_decomp_parity::vc6_airplane_physics_parity::Airplane::save_data",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_airplane.cpp:77 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x97c0",
+      "va": "0x4097c0",
+      "name": "C_airplane::LoadData",
+      "symbol": "lhr_decomp_parity::vc6_airplane_physics_parity::Airplane::load_data",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_airplane.cpp:101 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x9a40",
+      "va": "0x409a40",
+      "name": "C_airplane::DuplicateFrom",
+      "symbol": "lhr_decomp_parity::vc6_airplane_physics_parity::Airplane::duplicate_from",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_airplane.cpp:124 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x9b00",
+      "va": "0x409b00",
+      "name": "C_airplane::GameInit",
+      "symbol": "lhr_decomp_parity::vc6_airplane_physics_parity::Airplane::game_init",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_airplane.cpp:144 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xa800",
+      "va": "0x40a800",
+      "name": "C_airplane::GameDone",
+      "symbol": "lhr_decomp_parity::vc6_airplane_physics_parity::Airplane::game_done",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_airplane.cpp:250 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xbc10",
+      "va": "0x40bc10",
+      "name": "C_airplane::AI",
+      "symbol": "lhr_decomp_parity::vc6_airplane_physics_parity::Airplane::ai",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_airplane.cpp:467 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xbec0",
+      "va": "0x40bec0",
+      "name": "C_airplane::Update",
+      "symbol": "lhr_decomp_parity::vc6_airplane_physics_parity::Airplane::update",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_airplane.cpp:512 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xc880",
+      "va": "0x40c880",
+      "name": "C_airplane::Hit",
+      "symbol": "lhr_decomp_parity::vc6_airplane_physics_parity::Airplane::hit",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_airplane.cpp:629 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xd700",
+      "va": "0x40d700",
+      "name": "C_airplane::SaveGameSave",
+      "symbol": "lhr_decomp_parity::vc6_airplane_physics_parity::Airplane::save_game_save",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_airplane.cpp:829 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xd830",
+      "va": "0x40d830",
+      "name": "C_airplane::SaveGameLoad",
+      "symbol": "lhr_decomp_parity::vc6_airplane_physics_parity::Airplane::save_game_load",
+      "tier": "contract",
+      "evidence": "VC6-matched game/vehicles/C_airplane.cpp:855 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x31be0",
+      "va": "0x431be0",
+      "name": "C_crash_obj::AI",
+      "symbol": "lhr_decomp_parity::vc6_airplane_physics_parity::CrashObj::ai",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_crash_obj.cpp:267 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x320a0",
+      "va": "0x4320a0",
+      "name": "C_crash_obj::SaveGameGetSize",
+      "symbol": "lhr_decomp_parity::vc6_airplane_physics_parity::CrashObj::save_game_get_size",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_crash_obj.cpp:346 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x320b0",
+      "va": "0x4320b0",
+      "name": "C_crash_obj::SaveGameSave",
+      "symbol": "lhr_decomp_parity::vc6_airplane_physics_parity::CrashObj::save_game_save",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_crash_obj.cpp:352 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x320d0",
+      "va": "0x4320d0",
+      "name": "C_crash_obj::SaveGameLoad",
+      "symbol": "lhr_decomp_parity::vc6_airplane_physics_parity::CrashObj::save_game_load",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_crash_obj.cpp:358 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x32460",
+      "va": "0x432460",
+      "name": "C_crash_obj::GameInit",
+      "symbol": "lhr_decomp_parity::vc6_airplane_physics_parity::CrashObj::game_init",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_crash_obj.cpp:492 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x324c0",
+      "va": "0x4324c0",
+      "name": "C_crash_obj::Collision",
+      "symbol": "lhr_decomp_parity::vc6_airplane_physics_parity::CrashObj::collision",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_crash_obj.cpp:513 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x325f0",
+      "va": "0x4325f0",
+      "name": "C_crash_obj::Hit",
+      "symbol": "lhr_decomp_parity::vc6_airplane_physics_parity::CrashObj::hit",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_crash_obj.cpp:530 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x32870",
+      "va": "0x432870",
+      "name": "C_crash_obj::GetMaterialID",
+      "symbol": "lhr_decomp_parity::vc6_airplane_physics_parity::CrashObj::get_material_id",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_crash_obj.h:54 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x32090",
+      "va": "0x432090",
+      "name": "C_public_physics::Update",
+      "symbol": "lhr_decomp_parity::vc6_airplane_physics_parity::PublicPhysics::update",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_public_physics.cpp:32 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x43650",
+      "va": "0x443650",
+      "name": "C_public_physics::AI",
+      "symbol": "lhr_decomp_parity::vc6_airplane_physics_parity::PublicPhysics::ai",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_public_physics.cpp:26 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x43850",
+      "va": "0x443850",
+      "name": "C_public_physics::Init",
+      "symbol": "lhr_decomp_parity::vc6_airplane_physics_parity::PublicPhysics::init",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_public_physics.cpp:44 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7c3f0",
+      "va": "0x47c3f0",
+      "name": "C_public_physics::GameInit",
+      "symbol": "lhr_decomp_parity::vc6_airplane_physics_parity::PublicPhysics::game_init",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_public_physics.cpp:58 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7c4f0",
+      "va": "0x47c4f0",
+      "name": "C_public_physics::Collision",
+      "symbol": "lhr_decomp_parity::vc6_airplane_physics_parity::PublicPhysics::collision",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_public_physics.cpp:94 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7c500",
+      "va": "0x47c500",
+      "name": "C_public_physics::Hit",
+      "symbol": "lhr_decomp_parity::vc6_airplane_physics_parity::PublicPhysics::hit",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_public_physics.cpp:101 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x603b0",
+      "va": "0x4603b0",
+      "name": "C_PhThing::SaveGameGetSize",
+      "symbol": "lhr_decomp_parity::vc6_airplane_physics_parity::PhThing::save_game_get_size",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_PhThings.cpp:1124 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x603c0",
+      "va": "0x4603c0",
+      "name": "C_PhThing::SaveGameSave",
+      "symbol": "lhr_decomp_parity::vc6_airplane_physics_parity::PhThing::save_game_save",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_PhThings.cpp:1131 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x605a0",
+      "va": "0x4605a0",
+      "name": "C_PhThing::SaveGameLoad",
+      "symbol": "lhr_decomp_parity::vc6_airplane_physics_parity::PhThing::save_game_load",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_PhThings.cpp:1167 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x43b30",
+      "va": "0x443b30",
+      "name": "C_DropOut::Init",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::DropOutActor::init",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_DropOut.cpp:53 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x43d80",
+      "va": "0x443d80",
+      "name": "C_DropOut::AI",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::DropOutActor::ai",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_DropOut.cpp:96 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x43da0",
+      "va": "0x443da0",
+      "name": "C_DropOut::Update",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::DropOutActor::update",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_DropOut.cpp:105 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x43f60",
+      "va": "0x443f60",
+      "name": "C_DropOut::Collision",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::DropOutActor::collision",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_DropOut.cpp:181 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x43fa0",
+      "va": "0x443fa0",
+      "name": "C_DropOut::Hit",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::DropOutActor::hit",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_DropOut.cpp:192 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x442a0",
+      "va": "0x4442a0",
+      "name": "C_DropOut::AddToCutscene",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::DropOutActor::add_to_cutscene",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_DropOut.cpp:233 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x442c0",
+      "va": "0x4442c0",
+      "name": "C_DropOut::RecordKey",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::DropOutActor::record_key",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_DropOut.cpp:243 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x18e3f0",
+      "va": "0x58e3f0",
+      "name": "C_scatter::Init",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::ScatterActor::init",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_scatter.cpp:29 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x18e420",
+      "va": "0x58e420",
+      "name": "C_scatter::SaveData",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::ScatterActor::save_data",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_scatter.cpp:40 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x18e470",
+      "va": "0x58e470",
+      "name": "C_scatter::LoadData",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::ScatterActor::load_data",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_scatter.cpp:48 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x18e550",
+      "va": "0x58e550",
+      "name": "C_scatter::DuplicateFrom",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::ScatterActor::duplicate_from",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_scatter.cpp:56 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x18e590",
+      "va": "0x58e590",
+      "name": "C_scatter::GameInit",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::ScatterActor::game_init",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_scatter.cpp:69 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x18e9d0",
+      "va": "0x58e9d0",
+      "name": "C_scatter::GameDone",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::ScatterActor::game_done",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_scatter.cpp:149 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x18ead0",
+      "va": "0x58ead0",
+      "name": "C_scatter::AI",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::ScatterActor::ai",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_scatter.cpp:186 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x167720",
+      "va": "0x567720",
+      "name": "C_box_new::GameDone",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::BoxNewActor::game_done",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_box_new.cpp:77 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x167ab0",
+      "va": "0x567ab0",
+      "name": "C_box_new::SaveData",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::BoxNewActor::save_data",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_box_new.cpp:128 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x167c20",
+      "va": "0x567c20",
+      "name": "C_box_new::DuplicateFrom",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::BoxNewActor::duplicate_from",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_box_new.cpp:146 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x167c80",
+      "va": "0x567c80",
+      "name": "C_box_new::Collision",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::BoxNewActor::collision",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_box_new.cpp:159 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x167ca0",
+      "va": "0x567ca0",
+      "name": "C_box_new::Hit",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::BoxNewActor::hit",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_box_new.cpp:167 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x30830",
+      "va": "0x430830",
+      "name": "C_smoke_trail::Init",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::SmokeTrailActor::init",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_smoke_trail.cpp:25 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xaa310",
+      "va": "0x4aa310",
+      "name": "C_smoke_trail::AI",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::SmokeTrailActor::ai",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_smoke_trail.cpp:34 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xaa380",
+      "va": "0x4aa380",
+      "name": "C_smoke_trail::Update",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::SmokeTrailActor::update",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_smoke_trail.cpp:45 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xaa3a0",
+      "va": "0x4aa3a0",
+      "name": "C_smoke_trail::GameInit",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::SmokeTrailActor::game_init",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_smoke_trail.cpp:60 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xaa400",
+      "va": "0x4aa400",
+      "name": "C_smoke_trail::GameDone",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::SmokeTrailActor::game_done",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_smoke_trail.cpp:71 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13480",
+      "va": "0x413480",
+      "name": "C_bottle::SaveGameSave",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::BottleActor::save_game_save",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_bottle.cpp:215 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13560",
+      "va": "0x413560",
+      "name": "C_bottle::SaveGameLoad",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::BottleActor::save_game_load",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_bottle.cpp:239 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13840",
+      "va": "0x413840",
+      "name": "C_bottle::Collision",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::BottleActor::collision",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_bottle.cpp:277 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x30850",
+      "va": "0x430850",
+      "name": "C_cartridge::AI",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::CartridgeActor::ai",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_cartridge.cpp:40 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x30a70",
+      "va": "0x430a70",
+      "name": "C_cartridge::GameInit",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::CartridgeActor::game_init",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_cartridge.cpp:90 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x43660",
+      "va": "0x443660",
+      "name": "C_drop_in_weapon::Update",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::DropInWeaponActor::update",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_drop_in_weapon.cpp:32 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x436c0",
+      "va": "0x4436c0",
+      "name": "C_drop_in_weapon::ChangeState",
+      "symbol": "lhr_decomp_parity::vc6_world_fx_actors_parity::DropInWeaponActor::change_state",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_drop_in_weapon.cpp:51 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7c780",
+      "va": "0x47c780",
+      "name": "C_pumper::SaveData",
+      "symbol": "lhr_decomp_parity::vc6_misc_actors_ff_parity::PumperCore::save_data",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_pumper.cpp:90 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7ca60",
+      "va": "0x47ca60",
+      "name": "C_pumper::DuplicateFrom",
+      "symbol": "lhr_decomp_parity::vc6_misc_actors_ff_parity::PumperCore::duplicate_from",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_pumper.cpp:118 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7e6e0",
+      "va": "0x47e6e0",
+      "name": "C_pumper::GameDone",
+      "symbol": "lhr_decomp_parity::vc6_misc_actors_ff_parity::PumperCore::game_done",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_pumper.cpp:380 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7ea30",
+      "va": "0x47ea30",
+      "name": "C_pumper::AI",
+      "symbol": "lhr_decomp_parity::vc6_misc_actors_ff_parity::PumperCore::ai",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_pumper.cpp:466 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7f560",
+      "va": "0x47f560",
+      "name": "C_pumper::Update",
+      "symbol": "lhr_decomp_parity::vc6_misc_actors_ff_parity::PumperCore::update",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_pumper.cpp:647 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x809c0",
+      "va": "0x4809c0",
+      "name": "pumper_notify_callback",
+      "symbol": "lhr_decomp_parity::vc6_misc_actors_ff_parity::pumper_notify_callback",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_pumper.cpp:1026 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x166f90",
+      "va": "0x566f90",
+      "name": "C_actor_shot::Init",
+      "symbol": "lhr_decomp_parity::vc6_misc_actors_ff_parity::ActorShotCore::init",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_actor_shot.cpp:51 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x166fd0",
+      "va": "0x566fd0",
+      "name": "C_actor_shot::Update",
+      "symbol": "lhr_decomp_parity::vc6_misc_actors_ff_parity::ActorShotCore::update",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_actor_shot.cpp:65 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x167330",
+      "va": "0x567330",
+      "name": "C_actor_shot::GameInit",
+      "symbol": "lhr_decomp_parity::vc6_misc_actors_ff_parity::ActorShotCore::game_init",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_actor_shot.cpp:104 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1673f0",
+      "va": "0x5673f0",
+      "name": "C_actor_shot::GameDone",
+      "symbol": "lhr_decomp_parity::vc6_misc_actors_ff_parity::ActorShotCore::game_done",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_actor_shot.cpp:123 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x458b0",
+      "va": "0x4458b0",
+      "name": "C_irenka::AI",
+      "symbol": "lhr_decomp_parity::vc6_misc_actors_ff_parity::IrenkaCore::ai",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_irenka.cpp:25 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x458c0",
+      "va": "0x4458c0",
+      "name": "C_irenka::GameInit",
+      "symbol": "lhr_decomp_parity::vc6_misc_actors_ff_parity::IrenkaCore::game_init",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_irenka.cpp:33 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x45b70",
+      "va": "0x445b70",
+      "name": "C_irenka::GameDone",
+      "symbol": "lhr_decomp_parity::vc6_misc_actors_ff_parity::IrenkaCore::game_done",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_irenka.cpp:74 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x4f40",
+      "va": "0x404f40",
+      "name": "C_actor::PlayRecord",
+      "symbol": "lhr_decomp_parity::vc6_misc_actors_ff_parity::ActorCutsceneCore::play_record",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_actor.cpp:687 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x54c0",
+      "va": "0x4054c0",
+      "name": "C_actor::PlaceAtTime",
+      "symbol": "lhr_decomp_parity::vc6_misc_actors_ff_parity::ActorCutsceneCore::place_at_time",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/C_actor.cpp:775 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x16afd0",
+      "va": "0x56afd0",
+      "name": "C_clock::GameDone",
+      "symbol": "lhr_decomp_parity::vc6_misc_actors_ff_parity::ClockCore::game_done",
+      "tier": "contract",
+      "evidence": "VC6-matched game/actors/c_clock.cpp:70 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x44530",
+      "va": "0x444530",
+      "name": "C_ff_manager::S_constant_effect::Update",
+      "symbol": "lhr_decomp_parity::vc6_misc_actors_ff_parity::FfConstantEffect::update",
+      "tier": "contract",
+      "evidence": "VC6-matched game/input/C_ff_manager.cpp:62 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x44550",
+      "va": "0x444550",
+      "name": "C_ff_manager::S_ramp_effect::Update",
+      "symbol": "lhr_decomp_parity::vc6_misc_actors_ff_parity::FfRampEffect::update",
+      "tier": "contract",
+      "evidence": "VC6-matched game/input/C_ff_manager.cpp:69 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x445e0",
+      "va": "0x4445e0",
+      "name": "C_ff_manager::S_periodic_effect::Update",
+      "symbol": "lhr_decomp_parity::vc6_misc_actors_ff_parity::FfPeriodicEffect::update",
+      "tier": "contract",
+      "evidence": "VC6-matched game/input/C_ff_manager.cpp:90 + unit test"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x44610",
+      "va": "0x444610",
+      "name": "C_ff_manager::S_condition_effect::Update",
+      "symbol": "lhr_decomp_parity::vc6_misc_actors_ff_parity::FfConditionEffect::update",
+      "tier": "contract",
+      "evidence": "VC6-matched game/input/C_ff_manager.cpp:97 + unit test"
     }
   ],
   "vm": {
