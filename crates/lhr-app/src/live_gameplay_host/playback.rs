@@ -828,6 +828,10 @@ impl Playback {
         self.bridge.set_spatial_sources(SpatialAudioSources {
             listener_pos: report.camera_pos,
             listener_right: cam_right,
+            traffic_horn_pos: session
+                .gameplay_tick_state()
+                .city_tick
+                .honking_traffic_car_pos(report.camera_pos),
             nearest_traffic_pos,
             nearest_tram_pos,
             pursuer_pos,

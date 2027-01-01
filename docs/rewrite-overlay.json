@@ -39893,7 +39893,7 @@
   "vm": {
     "decoded_base": 398,
     "decoded_entity": 121,
-    "executing_frontier": "all 328 observed retail scene2.bin opcodes dispatched across 70 retail A1.dta scenes; 6/20 chapters full playthrough + 46/46 Ch. 4–5/7/9–19 scenes interactive progression & save/reload E2E + 5/5 Freeride variants verified on retail data; some opcodes remain host-approximated or deferred",
-    "note": "All 328 observed retail scene2.bin opcodes are dispatched across 70 retail A1.dta scenes; 6/20 story chapters pass full objective playthrough E2E tests, all 46/46 scenes across Chapters 4–5, 7, and 9–19 pass interactive progression + binary save/reload + zero-leak E2E tests, and all 5/5 Freeride variants pass retail E2E tests; some opcodes remain host-approximated or deferred."
+    "executing_frontier": "all 328 observed retail scene2.bin opcodes dispatched across 70 retail A1.dta scenes; 6/20 chapters full playthrough + 46 individual Ch. 4–5/7/9–19 scene probes including camera-only starts + 5/5 Freeride variants verified on retail data; some opcodes remain host-approximated or deferred",
+    "note": "All 328 observed retail scene2.bin opcodes are dispatched across 70 retail A1.dta scenes; 6/20 story chapters pass full objective playthrough E2E tests, 46 scenes across Chapters 4–5, 7, and 9–19 have individual probes including camera-only starts, and all 5/5 Freeride variants pass retail E2E tests; some opcodes remain host-approximated or deferred."
   }
 }

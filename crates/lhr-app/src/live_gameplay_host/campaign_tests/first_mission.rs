@@ -10,6 +10,24 @@ use lhr_engine::actor_world::{ACTSTATE_ACTIVE, ACTSTATE_INACTIVE, ACTSTATE_NONE}
 use lhr_engine::session_hud_overlay::{telemetry_from_session, RadarBlipKind};
 const STEP_MS: u32 = 60;
 
+// As in the window, each simulated step must advance the logical mixer
+// clock. A drawbridge waits for its start sound before raising. Without
+// this, a ship request during the intro can block the road indefinitely.
+fn tick_taxi(
+    scene: &mut MissionLoadSession,
+    input: &GameplayInputState,
+) -> Result<GameTickReport, String> {
+    const FRAMES: usize = (STEP_MS * INTERACTIVE_AUDIO_SAMPLE_RATE / 1000) as usize;
+    const _: () = assert!((STEP_MS * INTERACTIVE_AUDIO_SAMPLE_RATE).is_multiple_of(1000));
+    let report = scene.tick_gameplay(STEP_MS, input)?;
+    let mut stereo = [0.0; FRAMES * 2];
+    scene
+        .audio()
+        .mix_stereo(INTERACTIVE_AUDIO_SAMPLE_RATE, &mut stereo)
+        .map_err(|why| format!("MISE01 audio tick: {why}"))?;
+    Ok(report)
+}
+
 fn check_scripts(s: &MissionLoadSession) -> Result<(), String> {
     let state = s.gameplay_tick_state();
     let vm = &state.mission_scripts;
@@ -55,7 +73,7 @@ fn start_taxi(mode: Recordings) -> Result<(MissionLoadSession, [f32; 3]), String
                 });
             }
         }
-        let tick = scene.tick_gameplay(STEP_MS, &GameplayInputState::default())?;
+        let tick = tick_taxi(&mut scene, &GameplayInputState::default())?;
         check_scripts(&scene)?;
         let state = scene.gameplay_tick_state();
         assert_eq!(state.mission_scripts.mission_end_status, None);
@@ -137,7 +155,7 @@ fn drive_to_salieri(mode: Recordings) -> Result<(), String> {
         } else {
             driver.input(&scene, pos)
         };
-        let report = scene.tick_gameplay(STEP_MS, &input)?;
+        let report = tick_taxi(&mut scene, &input)?;
         pos = report.player_pos;
         check_scripts(&scene)?;
         let state = scene.gameplay_tick_state();
@@ -271,7 +289,7 @@ fn installed_campaign_vm_loses_if_the_driver_abandons_the_taxi() -> Result<(), S
     // Stay parked past the three rollover checks before leaving. The taxi
     // must remain usable without requiring throttle or a speed override.
     for _ in 0..208 {
-        scene.tick_gameplay(STEP_MS, &GameplayInputState::default())?;
+        tick_taxi(&mut scene, &GameplayInputState::default())?;
         check_scripts(&scene)?;
         assert_eq!(
             scene
@@ -283,8 +301,8 @@ fn installed_campaign_vm_loses_if_the_driver_abandons_the_taxi() -> Result<(), S
     }
     let mut warned = false;
     for frame in 0..400 {
-        scene.tick_gameplay(
-            STEP_MS,
+        tick_taxi(
+            &mut scene,
             &GameplayInputState {
                 enter_exit_car_pressed: frame == 0,
                 ..Default::default()

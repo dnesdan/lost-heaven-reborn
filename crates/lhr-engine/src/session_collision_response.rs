@@ -70,6 +70,16 @@ const VEHICLE_HEAD_ON_STOP_THRESHOLD: f32 = 0.88;
 const VEHICLE_REBOUND_THRESHOLD_MPS: f32 = 10.0;
 /// Maximum bumper rebound speed (`m/s`).
 const VEHICLE_MAX_REBOUND_MPS: f32 = 2.0;
+/// Maximum closing speed (`m/s`) used in rigid-body impulse calculations to guard against overflow.
+const MAX_IMPACT_CLOSING_SPEED_MPS: f32 = 60.0;
+/// Smooth upper bound on single-impact rotational yaw spin delta (`rad/s`).
+const MAX_IMPACT_YAW_DELTA_RPS: f32 = 7.5;
+/// Coulomb sliding friction coefficient for fender-on-fender vehicle side-swipes.
+const IMPACT_TANGENTIAL_FRICTION_MU: f32 = 0.18;
+/// Maximum clamped lever-arm radius (`m`) for the driven mover chassis.
+const MAX_MOVER_LEVER_ARM_M: f32 = 4.5;
+/// Maximum clamped lever-arm radius (`m`) for dynamic obstacles (including long trams).
+const MAX_OTHER_LEVER_ARM_M: f32 = 32.0;
 
 /// Vertical ground-ray envelope matching `session_game_tick` (`pos.y + 1.2` down `4.2 m`).
 const GROUND_RAY_UP_M: f32 = 1.2;
@@ -97,9 +107,18 @@ pub struct VehicleCollisionResolution {
     pub hit_wall: bool,
     pub hit_curb: bool,
     pub hit_traffic: bool,
-    /// Vehicle that removed the most longitudinal speed, independently
+    /// Vehicle with the highest normal approach speed, independently
     /// of the strongest wall/curb impact reported for the player's chassis.
     pub vehicle_contact: Option<VehicleContact>,
+    /// Normal of that same pair, even when a wall produced a louder impact.
+    pub vehicle_normal_xz: Option<[f32; 2]>,
+    /// Relative inward speed of this pair only, excluding rubbing and walls.
+    pub vehicle_closing_mps: f32,
+    /// Lateral speed removed by an actual side impact, independent of braking.
+    pub lateral_loss_mps: f32,
+    /// Relative approach to a tram or raised bridge. The chassis damage
+    /// stage combines this with the speed drop from the same impact.
+    pub obstacle_closing_mps: f32,
     pub impact_intensity: f32,
     /// Outward horizontal contact normal in world XZ pointing away from the
     /// struck obstacle toward the player vehicle (inward crush direction).
@@ -160,6 +179,9 @@ struct TrafficSeparation {
     push_xz: [f32; 2],
     closing_speed_mps: f32,
     contact: VehicleContact,
+    contact_normal: [f32; 2],
+    contact_closing: f32,
+    longitudinal_loss: f32,
     impact_normal_xz: [f32; 2],
     impact_point_xz: [f32; 2],
 }
@@ -378,7 +400,7 @@ fn consider_circle_wall_hit(
         return;
     };
     let approach_rate = -dot2(move_dir, normal_xz);
-    if approach_rate <= 0.02 {
+    if approach_rate <= 1e-4 {
         return;
     }
     let to_start = [start_xz[0] - hit.point[0], start_xz[1] - hit.point[2]];
@@ -538,7 +560,7 @@ pub fn resolve_on_foot_move(
     resolve_human_move(collision, cur_pos, desired_pos, radius_m, true)
 }
 
-fn resolve_human_move(
+pub(super) fn resolve_human_move(
     collision: &GameCollision,
     cur_pos: [f32; 3],
     desired_pos: [f32; 3],
@@ -687,7 +709,7 @@ fn consider_vehicle_wall_hit(
         return;
     };
     let approach_rate = -dot2(move_dir, normal_xz);
-    if approach_rate <= 0.02 {
+    if approach_rate <= 1e-4 {
         return;
     }
     let support = obb_support_radius_xz(normal_xz, fwd, right, half_length, half_width)
@@ -1068,6 +1090,83 @@ impl From<&ActiveTrafficCarState> for MovingCar {
     }
 }
 
+/// Drivers following a path can only slow along that path. The freely
+/// steered chassis can exchange an impulse in any direction and must also
+/// stay outside the other hulls contacted in the same sweep.
+pub(super) enum ContactSweep {
+    Path,
+    Free(Vec<ContactPlane>),
+}
+
+pub(super) struct ContactPlane {
+    frame: Option<FrameKey>,
+    normal: [f32; 2],
+    speed: f32,
+}
+
+impl ContactSweep {
+    fn prefers(&self, loss: f32, closing: f32, prior: f32, prior_closing: f32) -> bool {
+        match self {
+            Self::Path => (loss, closing) > (prior, prior_closing),
+            Self::Free(_) => (closing, loss) > (prior_closing, prior),
+        }
+    }
+
+    fn static_plane(&mut self, normal: [f32; 2]) {
+        if let Self::Free(planes) = self {
+            planes.push(ContactPlane {
+                frame: None,
+                normal,
+                speed: 0.,
+            });
+        }
+    }
+
+    /// The loudest impact can be another vehicle. Keep wall and curb
+    /// response tied to the actual static surface throughout the sweep.
+    pub(super) fn static_impact(&self, velocity: [f32; 2]) -> Option<([f32; 2], f32)> {
+        let Self::Free(planes) = self else {
+            return None;
+        };
+        planes
+            .iter()
+            .filter(|plane| plane.frame.is_none())
+            .map(|plane| (plane.normal, (-dot2(velocity, plane.normal)).max(0.)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
+    pub(super) fn update_lane(&mut self, car: &ActiveTrafficCarState) {
+        let Self::Free(planes) = self else { return };
+        let axis = normalize2([car.dir[0], car.dir[2]]).unwrap_or([0., 1.]);
+        for plane in planes.iter_mut().filter(|p| p.frame == Some(car.frame)) {
+            plane.speed = car.speed_mps * dot2(axis, plane.normal);
+        }
+    }
+
+    /// Keep a single restitution/damage owner. Other contacts only remove
+    /// residual inward motion. Revisit oblique planes after each projection.
+    pub(super) fn separate(&self, yaw: f32, speed: &mut f32, slip: &mut f32) {
+        let Self::Free(planes) = self else { return };
+        let (forward, right) = forward_and_right_from_yaw(yaw);
+        for _ in 0..4 {
+            let mut corrected = false;
+            for plane in planes {
+                let nf = dot2(plane.normal, forward);
+                let nr = dot2(plane.normal, right);
+                let closing = plane.speed - *speed * nf - *slip * nr;
+                if closing > 1e-5 {
+                    *speed = (*speed + closing * nf).clamp(-60., 90.);
+                    *slip = (*slip + closing * nr).clamp(-35., 35.);
+                    corrected = true;
+                }
+            }
+            if !corrected {
+                break;
+            }
+        }
+    }
+}
+
 /// Path-following racers keep their wheels on the circuit. They use the
 /// same hulls, identity exclusions and relative impulse as a free driver,
 /// but shorten their move along the path instead of applying a world push.
@@ -1078,11 +1177,13 @@ pub(super) fn racing_car_contact(mover: MovingCar, cars: &[MovingCar]) -> Option
         fwd,
         [fwd[1], -fwd[0]],
         mover.speed_mps,
+        0.0,
         VEHICLE_DEFAULT_HALF_WIDTH_M,
         VEHICLE_DEFAULT_HALF_LENGTH_M,
         cars.iter().copied(),
         mover.car_actor,
         Some(mover.frame),
+        &mut ContactSweep::Path,
     )
     .map(|hit| hit.contact)
 }
@@ -1093,11 +1194,13 @@ fn resolve_traffic_car_collisions(
     fwd: [f32; 2],
     right: [f32; 2],
     speed_mps: f32,
+    lateral_mps: f32,
     half_width: f32,
     half_length: f32,
     traffic_cars: impl Iterator<Item = MovingCar>,
     player_car_actor: Option<ActorReferenceId>,
     player_car_frame: Option<FrameKey>,
+    sweep: &mut ContactSweep,
 ) -> Option<TrafficSeparation> {
     let travel_dir = if speed_mps < 0.0 {
         [flush_pc24(-fwd[0]), flush_pc24(-fwd[1])]
@@ -1106,12 +1209,15 @@ fn resolve_traffic_car_collisions(
     };
     let fallback_sep = [flush_pc24(-travel_dir[0]), flush_pc24(-travel_dir[1])];
     let player_vel = [
-        flush_pc24(fwd[0] * speed_mps),
-        flush_pc24(fwd[1] * speed_mps),
+        flush_pc24(fwd[0] * speed_mps + right[0] * lateral_mps),
+        flush_pc24(fwd[1] * speed_mps + right[1] * lateral_mps),
     ];
 
     let mut pos_xz = [cand_pos[0], cand_pos[2]];
     let mut contact: Option<VehicleContact> = None;
+    let mut contact_normal = fallback_sep;
+    let mut contact_closing = 0.0;
+    let mut longitudinal_loss = 0.0_f32;
     let mut max_closing = 0.0_f32;
     let mut best_normal_xz = fallback_sep;
     let mut best_point_xz = pos_xz;
@@ -1183,7 +1289,19 @@ fn resolve_traffic_car_collisions(
             ]);
             // A glancing scrape may supply the loudest effect, but cannot
             // transfer another car's impulse to the wrong frame.
-            if contact.is_none_or(|hit| loss > hit.speed_loss_mps) {
+            longitudinal_loss = longitudinal_loss.max(loss);
+            if let ContactSweep::Free(planes) = sweep {
+                planes.push(ContactPlane {
+                    frame: Some(traffic.frame),
+                    normal: sep_normal,
+                    speed: dot2(traffic_vel, sep_normal),
+                });
+            }
+            if contact.is_none_or(|hit| {
+                sweep.prefers(loss, normal_closing, hit.speed_loss_mps, contact_closing)
+            }) {
+                contact_normal = sep_normal;
+                contact_closing = normal_closing;
                 contact = Some(VehicleContact {
                     frame: traffic.frame,
                     point,
@@ -1205,6 +1323,9 @@ fn resolve_traffic_car_collisions(
         ],
         closing_speed_mps: flush_pc24(max_closing),
         contact: contact?,
+        contact_normal,
+        contact_closing,
+        longitudinal_loss,
         impact_normal_xz: best_normal_xz,
         impact_point_xz: best_point_xz,
     })
@@ -1268,11 +1389,13 @@ pub fn resolve_vehicle_move(
         desired_pos,
         yaw_rad,
         speed_mps,
+        0.0,
         half_width_m,
         half_length_m,
         traffic_cars.iter().map(MovingCar::from),
         player_car_actor,
         player_car_frame,
+        &mut ContactSweep::Free(Vec::new()),
     )
 }
 
@@ -1283,11 +1406,13 @@ fn resolve_vehicle_move_against(
     desired_pos: [f32; 3],
     yaw_rad: f32,
     speed_mps: f32,
+    lateral_mps: f32,
     half_width_m: f32,
     half_length_m: f32,
     traffic_cars: impl Iterator<Item = MovingCar> + Clone,
     player_car_actor: Option<ActorReferenceId>,
     player_car_frame: Option<FrameKey>,
+    sweep: &mut ContactSweep,
 ) -> VehicleCollisionResolution {
     let cur = flush_vec3(cur_pos);
     let desired = flush_vec3(desired_pos);
@@ -1322,11 +1447,13 @@ fn resolve_vehicle_move_against(
             flush_vec3(next),
             yaw_rad,
             speed,
+            lateral_mps,
             half_width_m,
             half_length_m,
             traffic_cars.clone(),
             player_car_actor,
             player_car_frame,
+            sweep,
         );
         if steps == 1 {
             return step;
@@ -1339,11 +1466,17 @@ fn resolve_vehicle_move_against(
         result.hit_curb |= step.hit_curb;
         result.hit_traffic |= step.hit_traffic;
         if let Some(contact) = step.vehicle_contact {
-            if result
-                .vehicle_contact
-                .is_none_or(|prior| contact.speed_loss_mps > prior.speed_loss_mps)
-            {
+            if result.vehicle_contact.is_none_or(|prior| {
+                sweep.prefers(
+                    contact.speed_loss_mps,
+                    step.vehicle_closing_mps,
+                    prior.speed_loss_mps,
+                    result.vehicle_closing_mps,
+                )
+            }) {
                 result.vehicle_contact = Some(contact);
+                result.vehicle_normal_xz = step.vehicle_normal_xz;
+                result.vehicle_closing_mps = step.vehicle_closing_mps;
             }
         }
         if step.impact_intensity >= result.impact_intensity {
@@ -1358,9 +1491,7 @@ fn resolve_vehicle_move_against(
         }
         // A purely lateral separation leaves the rest of the forward
         // motion available. A closing bumper contact blocks that path.
-        if step
-            .vehicle_contact
-            .is_some_and(|hit| hit.speed_loss_mps > 0.0)
+        if (step.hit_traffic && step.adjusted_speed_mps.abs() < speed.abs())
             || step.adjusted_speed_mps * speed <= 0.0
         {
             break;
@@ -1376,11 +1507,13 @@ fn resolve_vehicle_substep(
     desired: [f32; 3],
     yaw_rad: f32,
     speed: f32,
+    lateral_mps: f32,
     half_width_m: f32,
     half_length_m: f32,
     traffic_cars: impl Iterator<Item = MovingCar> + Clone,
     player_car_actor: Option<ActorReferenceId>,
     player_car_frame: Option<FrameKey>,
+    sweep: &mut ContactSweep,
 ) -> VehicleCollisionResolution {
     let half_w = if half_width_m.is_finite() && half_width_m >= 0.2 {
         half_width_m.min(4.0)
@@ -1410,6 +1543,13 @@ fn resolve_vehicle_substep(
     let mut hit_curb = false;
     let mut vehicle_contact = None;
     let mut max_head_on = 0.0_f32;
+    let mut vehicle_normal_xz = None;
+    let mut vehicle_closing_mps = 0.;
+    let mut traffic_speed_loss = 0.0_f32;
+    let velocity = [
+        fwd[0] * speed + right[0] * lateral_mps,
+        fwd[1] * speed + right[1] * lateral_mps,
+    ];
     let mut max_closing_speed = 0.0_f32;
     let mut best_impact_normal_xz: Option<[f32; 2]> = None;
     let mut best_impact_point: Option<[f32; 3]> = None;
@@ -1422,11 +1562,12 @@ fn resolve_vehicle_substep(
             sweep_vehicle_static_walls(collision, cur, disp_xz, fwd, right, half_w, half_l)
         {
             hit_wall = true;
+            sweep.static_plane(wall_hit.normal_xz);
             let wall_head_on = (-dot2(travel_dir, wall_hit.normal_xz)).clamp(0.0, 1.0);
             if wall_head_on > max_head_on {
                 max_head_on = wall_head_on;
             }
-            let wall_closing = speed.abs() * wall_head_on.max(0.15);
+            let wall_closing = (-dot2(velocity, wall_hit.normal_xz)).max(speed.abs() * 0.15);
             if best_impact_normal_xz.is_none() || wall_closing >= max_closing_speed {
                 max_closing_speed = wall_closing;
                 best_impact_normal_xz = Some(wall_hit.normal_xz);
@@ -1454,10 +1595,18 @@ fn resolve_vehicle_substep(
                     half_w,
                     half_l,
                 ) {
+                    sweep.static_plane(second_hit.normal_xz);
                     let slide_dir = [slide[0] / slide_len, slide[1] / slide_len];
                     let second_head_on = (-dot2(travel_dir, second_hit.normal_xz)).clamp(0.0, 1.0);
                     if second_head_on > max_head_on {
                         max_head_on = second_head_on;
+                    }
+                    let slide_velocity = project_onto_wall_tangent(velocity, wall_hit.normal_xz);
+                    let second_closing = (-dot2(slide_velocity, second_hit.normal_xz)).max(0.0);
+                    if second_closing >= max_closing_speed {
+                        max_closing_speed = second_closing;
+                        best_impact_normal_xz = Some(second_hit.normal_xz);
+                        best_impact_point = Some(second_hit.hit_point);
                     }
                     [
                         flush_pc24(contact[0] + slide_dir[0] * second_hit.safe_dist),
@@ -1480,6 +1629,7 @@ fn resolve_vehicle_substep(
         resolve_vehicle_curb(collision, cur, cand_xz, fwd, right, half_w, half_l)
     {
         hit_curb = true;
+        sweep.static_plane(curb_normal);
         let curb_head_on = (-dot2(travel_dir, curb_normal)).clamp(0.0, 1.0);
         if curb_head_on > max_head_on {
             max_head_on = curb_head_on;
@@ -1518,13 +1668,18 @@ fn resolve_vehicle_substep(
             fwd,
             right,
             speed,
+            lateral_mps,
             half_w,
             half_l,
             traffic_cars.clone(),
             player_car_actor,
             player_car_frame,
+            sweep,
         ) {
             vehicle_contact = Some(mid_sep.contact);
+            vehicle_normal_xz = Some(mid_sep.contact_normal);
+            vehicle_closing_mps = mid_sep.contact_closing;
+            traffic_speed_loss = mid_sep.longitudinal_loss;
             pushed_xz = [
                 flush_pc24(mid_pos[0] + mid_sep.push_xz[0]),
                 flush_pc24(mid_pos[2] + mid_sep.push_xz[1]),
@@ -1548,14 +1703,26 @@ fn resolve_vehicle_substep(
         fwd,
         right,
         speed,
+        lateral_mps,
         half_w,
         half_l,
         traffic_cars,
         player_car_actor,
         player_car_frame,
+        sweep,
     ) {
-        if vehicle_contact.is_none_or(|hit| sep.contact.speed_loss_mps > hit.speed_loss_mps) {
+        traffic_speed_loss = traffic_speed_loss.max(sep.longitudinal_loss);
+        if vehicle_contact.is_none_or(|hit| {
+            sweep.prefers(
+                sep.contact.speed_loss_mps,
+                sep.contact_closing,
+                hit.speed_loss_mps,
+                vehicle_closing_mps,
+            )
+        }) {
             vehicle_contact = Some(sep.contact);
+            vehicle_normal_xz = Some(sep.contact_normal);
+            vehicle_closing_mps = sep.contact_closing;
         }
         pushed_xz = [
             flush_pc24(cand_pos[0] + sep.push_xz[0]),
@@ -1586,6 +1753,7 @@ fn resolve_vehicle_substep(
                 sweep_vehicle_static_walls(collision, cur, push_disp, fwd, right, half_w, half_l)
             {
                 hit_wall = true;
+                sweep.static_plane(wall_hit.normal_xz);
                 let dir = [push_disp[0] / push_len, push_disp[1] / push_len];
                 [
                     flush_pc24(cur[0] + dir[0] * wall_hit.safe_dist),
@@ -1597,10 +1765,11 @@ fn resolve_vehicle_substep(
         } else {
             pushed_xz
         };
-        if let Some((curb_pos, _)) =
+        if let Some((curb_pos, curb_normal)) =
             resolve_vehicle_curb(collision, cur, final_xz, fwd, right, half_w, half_l)
         {
             hit_curb = true;
+            sweep.static_plane(curb_normal);
             let (still_curb, _) = ground_is_high_curb(collision, curb_pos[0], cur[1], curb_pos[2]);
             cand_pos = if still_curb { cur } else { curb_pos };
         } else {
@@ -1617,7 +1786,6 @@ fn resolve_vehicle_substep(
         speed
     };
     let adjusted_speed_mps = if static_speed.signum() == speed.signum() {
-        let traffic_speed_loss = vehicle_contact.map_or(0.0, |hit| hit.speed_loss_mps);
         let available = (speed.abs() - traffic_speed_loss).max(0.0);
         flush_pc24(speed.signum() * static_speed.abs().min(available))
     } else {
@@ -1637,6 +1805,10 @@ fn resolve_vehicle_substep(
         hit_curb,
         hit_traffic,
         vehicle_contact,
+        vehicle_normal_xz,
+        vehicle_closing_mps,
+        lateral_loss_mps: 0.0,
+        obstacle_closing_mps: 0.0,
         impact_intensity,
         impact_normal_xz: best_impact_normal_xz,
         impact_point: best_impact_point,
@@ -1653,9 +1825,20 @@ fn cross_yaw_2d(r: [f32; 2], f: [f32; 2]) -> f32 {
     flush_pc24(r[1] * f[0] - r[0] * f[1])
 }
 
+fn clamp_lever_arm_2d(r: [f32; 2], max_len: f32) -> [f32; 2] {
+    let rx = flush_pc24(r[0]);
+    let rz = flush_pc24(r[1]);
+    let len_sq = rx * rx + rz * rz;
+    if !len_sq.is_finite() || len_sq <= max_len * max_len {
+        return [rx, rz];
+    }
+    let scale = max_len / len_sq.sqrt();
+    [flush_pc24(rx * scale), flush_pc24(rz * scale)]
+}
+
 /// Compute mass-weighted rigid-body linear momentum conservation and off-center
-/// yaw spin impulse (enabling PIT maneuvers, T-bone spins, and immovable heavy
-/// tram/drawbridge collisions) for a horizontal 2D vehicle impact.
+/// yaw spin impulse (enabling PIT maneuvers, T-bone spins, physical side-swipes,
+/// and immovable heavy tram/drawbridge collisions) for a horizontal 2D vehicle impact.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_vehicle_impact_impulse(
     mover_pos: [f32; 2],
@@ -1665,6 +1848,29 @@ pub fn compute_vehicle_impact_impulse(
     other_vel: [f32; 2],
     contact_point: [f32; 2],
     normal: [f32; 2],
+) -> VehicleImpactImpulse {
+    solve_impact(
+        mover_pos,
+        mover_vel,
+        mover_mass_kg,
+        other,
+        other_vel,
+        contact_point,
+        normal,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_impact(
+    mover_pos: [f32; 2],
+    mover_vel: [f32; 2],
+    mover_mass_kg: f32,
+    other: &DynamicObstacleObb,
+    other_vel: [f32; 2],
+    contact_point: [f32; 2],
+    normal: [f32; 2],
+    lane: Option<[f32; 2]>,
 ) -> VehicleImpactImpulse {
     let m_pos = [flush_pc24(mover_pos[0]), flush_pc24(mover_pos[1])];
     let m_vel = [flush_pc24(mover_vel[0]), flush_pc24(mover_vel[1])];
@@ -1692,13 +1898,14 @@ pub fn compute_vehicle_impact_impulse(
         flush_pc24(m_vel[0] - o_vel[0]),
         flush_pc24(m_vel[1] - o_vel[1]),
     ];
-    let closing_speed = (-dot2(rel_vel, n)).max(0.0);
-    if closing_speed <= 1e-5 {
+    let raw_closing = (-dot2(rel_vel, n)).max(0.0);
+    if !raw_closing.is_finite() || raw_closing <= 1e-5 {
         return VehicleImpactImpulse {
             obstacle_id: other.id,
             ..Default::default()
         };
     }
+    let closing_speed = raw_closing.min(MAX_IMPACT_CLOSING_SPEED_MPS);
 
     let m1 = if mover_mass_kg.is_finite() && mover_mass_kg > 0.0 {
         mover_mass_kg.clamp(150.0, 200_000.0)
@@ -1713,19 +1920,21 @@ pub fn compute_vehicle_impact_impulse(
         / 3.0;
     let inv_i1 = 1.0 / i1.max(1.0);
 
+    let ohx = if other.half_extents[0].is_finite() && other.half_extents[0] > 0.1 {
+        other.half_extents[0].clamp(0.2, 12.0)
+    } else {
+        VEHICLE_DEFAULT_HALF_WIDTH_M
+    };
+    let ohz = if other.half_extents[2].is_finite() && other.half_extents[2] > 0.1 {
+        other.half_extents[2].clamp(0.3, 25.0)
+    } else {
+        VEHICLE_DEFAULT_HALF_LENGTH_M
+    };
+    let max_r2 = (ohx.hypot(ohz) + 1.0).min(MAX_OTHER_LEVER_ARM_M);
+
     let (inv_m2, inv_i2, restitution) =
         if other.movable && other.mass_kg.is_finite() && other.mass_kg > 0.0 {
             let m2 = other.mass_kg.clamp(150.0, 200_000.0);
-            let ohx = if other.half_extents[0].is_finite() && other.half_extents[0] > 0.1 {
-                other.half_extents[0].clamp(0.2, 12.0)
-            } else {
-                VEHICLE_DEFAULT_HALF_WIDTH_M
-            };
-            let ohz = if other.half_extents[2].is_finite() && other.half_extents[2] > 0.1 {
-                other.half_extents[2].clamp(0.3, 25.0)
-            } else {
-                VEHICLE_DEFAULT_HALF_LENGTH_M
-            };
             let i2 = m2 * (ohx * ohx + ohz * ohz) / 3.0;
             (1.0 / m2, 1.0 / i2.max(1.0), 0.22_f32)
         } else {
@@ -1733,30 +1942,94 @@ pub fn compute_vehicle_impact_impulse(
             (0.0, 0.0, 0.15_f32)
         };
 
-    let r1 = [
-        flush_pc24(contact[0] - m_pos[0]),
-        flush_pc24(contact[1] - m_pos[1]),
-    ];
-    let r2 = [
-        flush_pc24(contact[0] - o_pos[0]),
-        flush_pc24(contact[1] - o_pos[1]),
-    ];
+    let r1 = clamp_lever_arm_2d(
+        [contact[0] - m_pos[0], contact[1] - m_pos[1]],
+        MAX_MOVER_LEVER_ARM_M,
+    );
+    let r2 = clamp_lever_arm_2d([contact[0] - o_pos[0], contact[1] - o_pos[1]], max_r2);
     let r1_cross_n = cross_yaw_2d(r1, n);
     let r2_cross_n = cross_yaw_2d(r2, n);
 
-    let denom =
+    if let Some(axis) = lane {
+        // The lane owner can only move forward and cannot rotate. Solve for
+        // separation at the centers (the host advances them before turning),
+        // then let the contact lever arm spin the free chassis.
+        let tangent = [-n[1], n[0]];
+        let along_n = dot2(axis, n);
+        let along_t = dot2(axis, tangent);
+        let speed = dot2(axis, o_vel).max(0.);
+        let separation = (1. + restitution) * closing_speed;
+        let normal_impulse = |jt: f32| {
+            let jn = (separation - jt * along_t * along_n * inv_m2)
+                / (inv_m1 + inv_m2 * along_n * along_n);
+            let dv = -(jn * along_n + jt * along_t) * inv_m2;
+            if dv < -speed {
+                // A head-on hit can stop the lane car, but cannot reverse it.
+                ((separation - speed * along_n) / inv_m1, -speed)
+            } else {
+                (jn, dv)
+            }
+        };
+        let (jn, dv) = normal_impulse(0.);
+        let slip = dot2(rel_vel, tangent) - dv * along_t;
+        let limit = IMPACT_TANGENTIAL_FRICTION_MU * jn;
+        let jt = (-slip / (inv_m1 + inv_m2 * along_t * along_t)).clamp(-limit, limit);
+        // Friction can also change the lane car's normal component.
+        let (jn, dv) = normal_impulse(jt);
+        let impulse = [jn * n[0] + jt * tangent[0], jn * n[1] + jt * tangent[1]];
+        return VehicleImpactImpulse {
+            mover_vel_delta_xz: impulse.map(|v| flush_pc24(v * inv_m1)),
+            mover_yaw_delta: flush_pc24(
+                (cross_yaw_2d(r1, impulse) * inv_i1)
+                    .clamp(-MAX_IMPACT_YAW_DELTA_RPS, MAX_IMPACT_YAW_DELTA_RPS),
+            ),
+            other_vel_delta_xz: axis.map(|v| flush_pc24(v * dv)),
+            other_yaw_delta: 0.,
+            closing_speed_mps: closing_speed,
+            obstacle_id: other.id,
+        };
+    }
+
+    let denom_n =
         inv_m1 + inv_m2 + (r1_cross_n * r1_cross_n) * inv_i1 + (r2_cross_n * r2_cross_n) * inv_i2;
-    let j = (1.0 + restitution) * closing_speed / denom.max(1e-8);
-    let j_vec = [j * n[0], j * n[1]];
+    let j_n = (1.0 + restitution) * closing_speed / denom_n.max(1e-8);
+    let mut j_vec = [j_n * n[0], j_n * n[1]];
+    let mut tau1 = r1_cross_n * j_n;
+    let mut tau2 = -r2_cross_n * j_n;
+
+    // Coulomb sliding friction impulse along contact tangent during glancing side-swipes
+    // (preserves exact linear momentum conservation `m1 * dv1 + m2 * dv2 == 0`).
+    let tangent = [flush_pc24(-n[1]), flush_pc24(n[0])];
+    let rel_t =
+        dot2(rel_vel, tangent).clamp(-MAX_IMPACT_CLOSING_SPEED_MPS, MAX_IMPACT_CLOSING_SPEED_MPS);
+    if rel_t.abs() > 1e-4 {
+        let r1_cross_t = cross_yaw_2d(r1, tangent);
+        let r2_cross_t = cross_yaw_2d(r2, tangent);
+        let denom_t = inv_m1
+            + inv_m2
+            + (r1_cross_t * r1_cross_t) * inv_i1
+            + (r2_cross_t * r2_cross_t) * inv_i2;
+        let max_jt = IMPACT_TANGENTIAL_FRICTION_MU * j_n;
+        let j_t = (-rel_t / denom_t.max(1e-8)).clamp(-max_jt, max_jt);
+        j_vec[0] += j_t * tangent[0];
+        j_vec[1] += j_t * tangent[1];
+        tau1 += r1_cross_t * j_t;
+        tau2 -= r2_cross_t * j_t;
+    }
+
+    let mover_yaw_delta =
+        (tau1 * inv_i1).clamp(-MAX_IMPACT_YAW_DELTA_RPS, MAX_IMPACT_YAW_DELTA_RPS);
+    let other_yaw_delta =
+        (tau2 * inv_i2).clamp(-MAX_IMPACT_YAW_DELTA_RPS, MAX_IMPACT_YAW_DELTA_RPS);
 
     VehicleImpactImpulse {
         mover_vel_delta_xz: [flush_pc24(j_vec[0] * inv_m1), flush_pc24(j_vec[1] * inv_m1)],
-        mover_yaw_delta: flush_pc24((r1_cross_n * j) * inv_i1),
+        mover_yaw_delta: flush_pc24(mover_yaw_delta),
         other_vel_delta_xz: [
             flush_pc24(-j_vec[0] * inv_m2),
             flush_pc24(-j_vec[1] * inv_m2),
         ],
-        other_yaw_delta: flush_pc24((-r2_cross_n * j) * inv_i2),
+        other_yaw_delta: flush_pc24(other_yaw_delta),
         closing_speed_mps: flush_pc24(closing_speed),
         obstacle_id: other.id,
     }
@@ -1836,6 +2109,56 @@ fn estimate_obb_contact_point_2d(
     }
 }
 
+/// Host response for an ordinary lane-following car. The road controller owns
+/// its lateral position and heading, so only longitudinal momentum can transfer
+/// to the lane. The free vehicle retains both velocity components and yaw.
+pub(super) fn exchange_traffic_impulse(
+    car: &mut ActiveTrafficCarState,
+    pos: [f32; 3],
+    yaw: f32,
+    vel: [f32; 2],
+    mass: f32,
+    normal: [f32; 2],
+) -> VehicleImpactImpulse {
+    let (forward, right) = forward_and_right_from_yaw(yaw);
+    let axis = normalize2([car.dir[0], car.dir[2]]).unwrap_or([0., 1.]);
+    let center = [pos[0], pos[2]];
+    let contact = estimate_obb_contact_point_2d(
+        center,
+        forward,
+        right,
+        VEHICLE_DEFAULT_HALF_LENGTH_M,
+        VEHICLE_DEFAULT_HALF_WIDTH_M,
+        [car.pos[0], car.pos[2]],
+        axis,
+        [axis[1], -axis[0]],
+        TRAFFIC_CAR_HALF_LENGTH_M,
+        TRAFFIC_CAR_HALF_WIDTH_M,
+        normal,
+    );
+    let other = DynamicObstacleObb {
+        center: car.pos,
+        half_extents: [TRAFFIC_CAR_HALF_WIDTH_M, 0.9, TRAFFIC_CAR_HALF_LENGTH_M],
+        yaw: axis[0].atan2(axis[1]),
+        vel_xz: [axis[0] * car.speed_mps, axis[1] * car.speed_mps],
+        mass_kg: 1200.,
+        movable: true,
+        id: car.frame.0,
+    };
+    let impulse = solve_impact(
+        center,
+        vel,
+        mass,
+        &other,
+        other.vel_xz,
+        contact,
+        normal,
+        Some(axis),
+    );
+    car.speed_mps = flush_pc24((car.speed_mps + dot2(axis, impulse.other_vel_delta_xz)).max(0.0));
+    impulse
+}
+
 /// Resolve a driven vehicle's proposed move against dynamic 3D OBB obstacles
 /// (`C_railway` trams, raised `C_bridge` leaves/barriers, and dynamic vehicles),
 /// returning the separated world position and strongest mass-weighted impact
@@ -1849,6 +2172,48 @@ pub fn resolve_vehicle_against_dynamic_obstacles(
     mass_kg: f32,
     obstacles: &[DynamicObstacleObb],
 ) -> ([f32; 3], Option<VehicleImpactImpulse>) {
+    let (forward, _) = forward_and_right_from_yaw(yaw);
+    let (pos, hit) = resolve_dynamic_motion(
+        current_pos,
+        proposed_pos,
+        yaw,
+        half_extents,
+        [forward[0] * speed_mps, forward[1] * speed_mps],
+        mass_kg,
+        obstacles,
+    );
+    (pos, hit.map(|contact| contact.impulse))
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct DynamicContact {
+    pub(super) impulse: VehicleImpactImpulse,
+    normal: [f32; 2],
+    point: [f32; 3],
+}
+
+impl DynamicContact {
+    pub(super) fn record(self, coll: &mut VehicleCollisionResolution) {
+        coll.obstacle_closing_mps = self.impulse.closing_speed_mps;
+        let intensity = (coll.obstacle_closing_mps / IMPACT_MAX_SPEED_MPS).clamp(0., 1.);
+        if intensity > coll.impact_intensity {
+            coll.impact_intensity = intensity;
+            coll.impact_normal_xz = Some(self.normal);
+            coll.impact_point = Some(self.point);
+        }
+    }
+}
+
+/// Live driving supplies velocity independently of positional corrections.
+pub(super) fn resolve_dynamic_motion(
+    current_pos: [f32; 3],
+    proposed_pos: [f32; 3],
+    yaw: f32,
+    half_extents: [f32; 3],
+    mover_vel: [f32; 2],
+    mass_kg: f32,
+    obstacles: &[DynamicObstacleObb],
+) -> ([f32; 3], Option<DynamicContact>) {
     let cur = flush_vec3(current_pos);
     let prop = flush_vec3(proposed_pos);
     if obstacles.is_empty() {
@@ -1871,16 +2236,9 @@ pub fn resolve_vehicle_against_dynamic_obstacles(
         VEHICLE_DEFAULT_HALF_LENGTH_M
     };
 
-    let speed = flush_pc24(speed_mps);
     let (fwd, right) = forward_and_right_from_yaw(yaw);
-    let travel_dir = if speed < 0.0 {
-        [flush_pc24(-fwd[0]), flush_pc24(-fwd[1])]
-    } else {
-        fwd
-    };
-    let fallback_sep = [flush_pc24(-travel_dir[0]), flush_pc24(-travel_dir[1])];
-    let mover_vel = [flush_pc24(fwd[0] * speed), flush_pc24(fwd[1] * speed)];
-
+    let travel_dir = normalize2(mover_vel).unwrap_or(fwd);
+    let fallback_sep = [-travel_dir[0], -travel_dir[1]];
     let dx = prop[0] - cur[0];
     let dy = prop[1] - cur[1];
     let dz = prop[2] - cur[2];
@@ -1888,7 +2246,7 @@ pub fn resolve_vehicle_against_dynamic_obstacles(
     let steps = ((horiz_dist / VEHICLE_SUBSTEP_M).ceil() as usize).clamp(1, MAX_VEHICLE_SUBSTEPS);
 
     let mut resolved = cur;
-    let mut best_impulse: Option<VehicleImpactImpulse> = None;
+    let mut best_contact: Option<DynamicContact> = None;
 
     for s in 1..=steps {
         let t = s as f32 / steps as f32;
@@ -1959,8 +2317,14 @@ pub fn resolve_vehicle_against_dynamic_obstacles(
                     contact_point,
                     sep_normal,
                 );
-                if best_impulse.is_none_or(|prev| imp.closing_speed_mps > prev.closing_speed_mps) {
-                    best_impulse = Some(imp);
+                if best_contact
+                    .is_none_or(|prev| imp.closing_speed_mps > prev.impulse.closing_speed_mps)
+                {
+                    best_contact = Some(DynamicContact {
+                        impulse: imp,
+                        normal: sep_normal,
+                        point: flush_vec3([contact_point[0], cand[1] + 0.60, contact_point[1]]),
+                    });
                 }
             }
         }
@@ -1971,7 +2335,7 @@ pub fn resolve_vehicle_against_dynamic_obstacles(
         }
     }
 
-    (flush_vec3(resolved), best_impulse)
+    (flush_vec3(resolved), best_contact)
 }
 
 // ============================================================================
@@ -2018,6 +2382,27 @@ impl MissionLoadSession {
         car_actor: ActorReferenceId,
         car_frame: FrameKey,
     ) -> VehicleCollisionResolution {
+        self.resolve_vehicle_sweep(
+            cur_pos,
+            desired_pos,
+            yaw_rad,
+            speed_mps,
+            car_actor,
+            car_frame,
+            &mut ContactSweep::Path,
+        )
+    }
+
+    pub(super) fn resolve_vehicle_sweep(
+        &mut self,
+        cur_pos: [f32; 3],
+        desired_pos: [f32; 3],
+        yaw_rad: f32,
+        speed_mps: f32,
+        car_actor: ActorReferenceId,
+        car_frame: FrameKey,
+        sweep: &mut ContactSweep,
+    ) -> VehicleCollisionResolution {
         let controlled = self.controlled_collision_cars();
         // Dedicated cruisers have no traffic actor. Read the actual world
         // transform of each model, even after it has become a wreck.
@@ -2040,6 +2425,11 @@ impl MissionLoadSession {
             desired_pos,
             yaw_rad,
             speed_mps,
+            if self.gameplay_tick.in_car == Some(car_actor) && !self.player_is_passenger() {
+                flush_pc24(self.gameplay_tick.vehicle_drive.lateral_slip_mps)
+            } else {
+                0.0
+            },
             VEHICLE_DEFAULT_HALF_WIDTH_M,
             VEHICLE_DEFAULT_HALF_LENGTH_M,
             self.gameplay_tick
@@ -2062,6 +2452,7 @@ impl MissionLoadSession {
                 }),
             Some(car_actor),
             Some(car_frame),
+            sweep,
         )
     }
 }
@@ -2658,11 +3049,13 @@ mod tests {
                 [0.0, 0.0, 2.8],
                 0.0,
                 35.0,
+                0.0,
                 VEHICLE_DEFAULT_HALF_WIDTH_M,
                 VEHICLE_DEFAULT_HALF_LENGTH_M,
                 cars.into_iter(),
                 None,
                 None,
+                &mut ContactSweep::Free(Vec::new()),
             );
             let hit = result.vehicle_contact.unwrap();
             assert_eq!(hit.frame, rival.frame);
@@ -2670,6 +3063,87 @@ mod tests {
             assert_eq!(result.adjusted_speed_mps, 27.0);
             assert_eq!(result.impact_point, Some(hit.point));
             assert!(result.pos[2] < 0.91);
+        }
+    }
+
+    #[test]
+    fn path_drivers_keep_bumper_damage_when_a_faster_car_hits_the_side() {
+        let mover = MovingCar {
+            frame: FrameKey(1),
+            car_actor: None,
+            pos: [0.; 3],
+            dir: [0., 0., 1.],
+            speed_mps: 10.,
+        };
+        let front = MovingCar {
+            frame: FrameKey(2),
+            pos: [0., 0., 4.05],
+            speed_mps: 5.,
+            ..mover
+        };
+        let side = MovingCar {
+            frame: FrameKey(3),
+            pos: [2.85, 0., 0.],
+            dir: [-1., 0., 0.],
+            speed_mps: 12.,
+            ..mover
+        };
+        for cars in [[front, side], [side, front]] {
+            let hit = racing_car_contact(mover, &cars).unwrap();
+            assert_eq!(hit.frame, front.frame);
+            assert_eq!(hit.speed_loss_mps, 5.);
+            let scripted = resolve_vehicle_move_against(
+                &GameCollision::default(),
+                [0., 0., -0.1],
+                [0.; 3],
+                0.,
+                10.,
+                0.,
+                VEHICLE_DEFAULT_HALF_WIDTH_M,
+                VEHICLE_DEFAULT_HALF_LENGTH_M,
+                cars.into_iter(),
+                None,
+                None,
+                &mut ContactSweep::Path,
+            );
+            assert_eq!(scripted.vehicle_contact.unwrap().frame, front.frame);
+            assert_eq!(scripted.adjusted_speed_mps, 5.);
+        }
+    }
+
+    #[test]
+    fn side_impact_keeps_its_owner_while_a_slow_bumper_contact_limits_forward_motion() {
+        let front = MovingCar {
+            frame: FrameKey(1),
+            car_actor: None,
+            pos: [0., 0., 4.2],
+            dir: [0., 0., 1.],
+            speed_mps: 3.9,
+        };
+        let side = MovingCar {
+            frame: FrameKey(2),
+            pos: [1.9, 0., 0.],
+            speed_mps: 0.,
+            ..front
+        };
+        for cars in [[front, side], [side, front]] {
+            let hit = resolve_vehicle_move_against(
+                &GameCollision::default(),
+                [0.; 3],
+                [0.264, 0., 0.132],
+                0.,
+                4.,
+                8.,
+                VEHICLE_DEFAULT_HALF_WIDTH_M,
+                VEHICLE_DEFAULT_HALF_LENGTH_M,
+                cars.into_iter(),
+                None,
+                None,
+                &mut ContactSweep::Free(Vec::new()),
+            );
+            assert_eq!(hit.vehicle_contact.unwrap().frame, side.frame);
+            assert_eq!(hit.vehicle_closing_mps, 8.);
+            assert!((hit.adjusted_speed_mps - 3.9).abs() < 1e-4);
         }
     }
 
@@ -3239,5 +3713,354 @@ mod tests {
             "resolved off-center PIT must induce target yaw spin, got {}",
             rpit.other_yaw_delta
         );
+    }
+
+    #[test]
+    fn side_impacts_use_world_velocity_even_when_longitudinal_speed_is_zero() {
+        let mut target = dummy_traffic_car(27, None, [2.0, 0.0, 0.0], [0., 0., 1.], 4.);
+        for speed in [0., 3.] {
+            target.speed_mps = 4.0;
+            let obstacle = DynamicObstacleObb {
+                center: target.pos,
+                half_extents: [0.85, 0.9, 2.05],
+                yaw: 0.,
+                vel_xz: [0., 4.],
+                mass_kg: 1200.,
+                movable: true,
+                id: 27,
+            };
+            let velocity = [8., speed];
+            let (_, dynamic) = resolve_dynamic_motion(
+                [0.; 3],
+                [0.6, 0., 0.],
+                0.,
+                [0.85, 0.9, 2.05],
+                velocity,
+                1200.,
+                &[obstacle],
+            );
+            let mut telemetry = VehicleCollisionResolution::default();
+            dynamic.unwrap().record(&mut telemetry);
+            assert_eq!(telemetry.obstacle_closing_mps, 8.);
+            assert_eq!(telemetry.impact_normal_xz, Some([-1., 0.]));
+            let point = telemetry.impact_point.unwrap();
+            assert!(point[0] > 0.85 && point[2].abs() < 0.01);
+            assert_eq!(telemetry.impact_intensity, 8. / IMPACT_MAX_SPEED_MPS);
+            let hit = resolve_vehicle_move_against(
+                &GameCollision::default(),
+                [0.; 3],
+                [0.6, 0., 0.],
+                0.,
+                speed,
+                8.,
+                0.85,
+                2.05,
+                std::iter::once(MovingCar::from(&target)),
+                None,
+                None,
+                &mut ContactSweep::Free(Vec::new()),
+            );
+            assert!(hit.hit_traffic);
+            assert!((hit.impact_intensity * IMPACT_MAX_SPEED_MPS - 8.).abs() < 1e-4);
+            let before = target.speed_mps;
+            let response = exchange_traffic_impulse(
+                &mut target,
+                hit.pos,
+                0.,
+                velocity,
+                1200.,
+                hit.vehicle_normal_xz.unwrap(),
+            );
+            assert_eq!(response.closing_speed_mps, 8.);
+            let after = velocity[0] + response.mover_vel_delta_xz[0];
+            assert!((after + 8. * 0.22).abs() < 1e-4);
+            assert_eq!(response.other_vel_delta_xz[0], 0.);
+            assert_eq!(response.other_yaw_delta, 0.);
+            let next = resolve_vehicle_move_against(
+                &GameCollision::default(),
+                hit.pos,
+                [hit.pos[0] + after * 0.033, 0., hit.pos[2]],
+                0.,
+                speed + response.mover_vel_delta_xz[1],
+                after,
+                0.85,
+                2.05,
+                std::iter::once(MovingCar::from(&target)),
+                None,
+                None,
+                &mut ContactSweep::Free(Vec::new()),
+            );
+            assert!(!next.hit_traffic);
+            assert!(target.speed_mps < before);
+            assert!((target.speed_mps - before + response.mover_vel_delta_xz[1]).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn lane_contact_separates_even_when_a_head_on_impact_stops_the_target() {
+        for dir in [[0., 0., -1.], [0.6, 0., -0.8]] {
+            let mut car = dummy_traffic_car(27, None, [0., 0., 4.], dir, 1.);
+            let hit = exchange_traffic_impulse(&mut car, [0.; 3], 0., [2., 14.], 1200., [0., -1.]);
+            assert_eq!(car.speed_mps, 0.);
+            assert!(14. + hit.mover_vel_delta_xz[1] < 0.);
+        }
+    }
+
+    #[test]
+    fn low_angle_glancing_wall_scrape_retains_speed_without_sticking_or_clipping() {
+        let mut tris = Vec::new();
+        tris.extend_from_slice(&flat_ground_tris(0.0));
+        // Long straight building wall along `x = 2.0`, outward normal `[-1, 0, 0]`.
+        tris.extend_from_slice(&make_quad_tris(
+            [2.0, 0.0, -30.0],
+            [2.0, 4.0, -30.0],
+            [2.0, 4.0, 30.0],
+            [2.0, 0.0, 30.0],
+            [-1.0, 0.0, 0.0],
+        ));
+        let collision = build_test_collision(&tris);
+
+        // Test both ultra-shallow (1 deg) and shallow (10 deg) glancing scrapes,
+        // starting 15 cm clear of the wall so the car approaches, contacts, and glides.
+        for angle_deg in [1.0_f32, 10.0_f32] {
+            let yaw = angle_deg.to_radians();
+            let (s, c) = yaw.sin_cos();
+            let corner_extent =
+                s.abs() * VEHICLE_DEFAULT_HALF_LENGTH_M + c.abs() * VEHICLE_DEFAULT_HALF_WIDTH_M;
+            let speed = 16.0_f32;
+            let mut pos = [2.0 - corner_extent - 0.15, 0.0, -5.0];
+            let mut cur_speed = speed;
+            let mut hit_count = 0usize;
+
+            for _ in 0..20 {
+                let dt = 0.05;
+                let desired = [
+                    pos[0] + s * cur_speed * dt,
+                    pos[1],
+                    pos[2] + c * cur_speed * dt,
+                ];
+                let res = resolve_vehicle_move(
+                    &collision,
+                    pos,
+                    desired,
+                    yaw,
+                    cur_speed,
+                    VEHICLE_DEFAULT_HALF_WIDTH_M,
+                    VEHICLE_DEFAULT_HALF_LENGTH_M,
+                    &[],
+                    None,
+                    None,
+                );
+                assert!(res.pos.iter().all(|v| v.is_finite()));
+                assert!(res.adjusted_speed_mps.is_finite());
+                assert!(res.impact_intensity.is_finite());
+                // Leading right corner X must never penetrate past `x = 2.0`.
+                let corner_x = res.pos[0]
+                    + s.abs() * VEHICLE_DEFAULT_HALF_LENGTH_M
+                    + c.abs() * VEHICLE_DEFAULT_HALF_WIDTH_M;
+                assert!(
+                    corner_x <= 2.0 + 1e-3,
+                    "angle={angle_deg} deg clipped wall: corner_x={corner_x}, pos={:?}",
+                    res.pos
+                );
+                if res.hit_wall {
+                    hit_count += 1;
+                    let n = res.impact_normal_xz.expect("wall scrape must emit normal");
+                    let pt = res
+                        .impact_point
+                        .expect("wall scrape must emit contact point");
+                    assert!(n.iter().all(|v| v.is_finite()));
+                    assert!(pt.iter().all(|v| v.is_finite()));
+                    assert!(n[0] < -0.95, "expected -X wall normal, got {n:?}");
+                    assert!(
+                        res.adjusted_speed_mps > cur_speed * 0.85,
+                        "shallow {angle_deg} deg scrape should keep tangential speed: {} vs {}",
+                        res.adjusted_speed_mps,
+                        cur_speed
+                    );
+                }
+                pos = res.pos;
+                cur_speed = res.adjusted_speed_mps.max(12.0);
+            }
+            assert!(
+                hit_count > 0,
+                "angle={angle_deg} deg scrape must register wall contact"
+            );
+            assert!(
+                pos[2] > 5.0,
+                "angle={angle_deg} deg scrape must glide along wall without sticking: z={}",
+                pos[2]
+            );
+        }
+    }
+
+    #[test]
+    fn high_speed_head_on_wall_impact_produces_damped_rebound_and_telemetry() {
+        let collision = wall_at_five();
+        let run = || {
+            resolve_vehicle_move(
+                &collision,
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 5.5],
+                0.0,
+                20.0,
+                VEHICLE_DEFAULT_HALF_WIDTH_M,
+                VEHICLE_DEFAULT_HALF_LENGTH_M,
+                &[],
+                None,
+                None,
+            )
+        };
+        let res = run();
+        // Determinism check: identical call must yield bit-identical resolution.
+        assert_eq!(res, run());
+
+        assert!(res.hit_wall);
+        assert!(res.pos.iter().all(|v| v.is_finite()));
+        assert!(
+            res.pos[2] + VEHICLE_DEFAULT_HALF_LENGTH_M <= 5.0 + 1e-3,
+            "front bumper clipped through head-on wall: {:?}",
+            res.pos
+        );
+        // Crisp damped bumper rebound (strictly negative, bounded by VEHICLE_MAX_REBOUND_MPS).
+        assert!(
+            res.adjusted_speed_mps < -0.5 && res.adjusted_speed_mps >= -VEHICLE_MAX_REBOUND_MPS,
+            "expected damped head-on bumper rebound, got {}",
+            res.adjusted_speed_mps
+        );
+        assert!(
+            (res.impact_intensity - 1.0).abs() < 1e-4,
+            "20 m/s head-on impact must saturate impact_intensity to 1.0, got {}",
+            res.impact_intensity
+        );
+        let normal = res.impact_normal_xz.expect("head-on wall must emit normal");
+        let point = res
+            .impact_point
+            .expect("head-on wall must emit impact_point");
+        assert!(normal.iter().all(|v| v.is_finite()));
+        assert!(point.iter().all(|v| v.is_finite()));
+        assert!(normal[1] < -0.99, "expected -Z wall normal, got {normal:?}");
+        assert!(
+            (point[2] - 5.0).abs() < 1e-2,
+            "impact_point should lie on z=5 wall, got {point:?}"
+        );
+    }
+
+    #[test]
+    fn off_center_sideswipe_and_extreme_inputs_produce_bounded_deterministic_yaw_spin() {
+        let target = DynamicObstacleObb {
+            center: [0.0, 0.9, 0.0],
+            half_extents: [
+                VEHICLE_DEFAULT_HALF_WIDTH_M,
+                0.9,
+                VEHICLE_DEFAULT_HALF_LENGTH_M,
+            ],
+            yaw: 0.0,
+            vel_xz: [0.0, 6.0],
+            mass_kg: 1350.0,
+            movable: true,
+            id: 99,
+        };
+
+        // Side-swipe overtaking target along +Z while cutting in laterally (+X):
+        // compare small lever arm (z = -0.5) vs large lever arm (z = -1.6) and low vs high closing speed.
+        let small_arm = compute_vehicle_impact_impulse(
+            [-1.8, -0.5],
+            [5.0, 15.0],
+            1200.0,
+            &target,
+            [0.0, 6.0],
+            [-0.85, -0.5],
+            [-1.0, 0.0],
+        );
+        let large_arm = compute_vehicle_impact_impulse(
+            [-1.8, -1.6],
+            [5.0, 15.0],
+            1200.0,
+            &target,
+            [0.0, 6.0],
+            [-0.85, -1.6],
+            [-1.0, 0.0],
+        );
+        let faster_close = compute_vehicle_impact_impulse(
+            [-1.8, -1.6],
+            [11.0, 15.0],
+            1200.0,
+            &target,
+            [0.0, 6.0],
+            [-0.85, -1.6],
+            [-1.0, 0.0],
+        );
+        // Determinism check.
+        assert_eq!(
+            large_arm,
+            compute_vehicle_impact_impulse(
+                [-1.8, -1.6],
+                [5.0, 15.0],
+                1200.0,
+                &target,
+                [0.0, 6.0],
+                [-0.85, -1.6],
+                [-1.0, 0.0],
+            )
+        );
+        // Larger lever arm and faster closing speed produce stronger yaw spin.
+        assert!(
+            large_arm.other_yaw_delta.abs() > small_arm.other_yaw_delta.abs() + 0.3,
+            "larger lever arm must spin harder: large={}, small={}",
+            large_arm.other_yaw_delta,
+            small_arm.other_yaw_delta
+        );
+        assert!(
+            faster_close.other_yaw_delta.abs() > large_arm.other_yaw_delta.abs() + 0.5,
+            "higher closing speed must spin harder: fast={}, slow={}",
+            faster_close.other_yaw_delta,
+            large_arm.other_yaw_delta
+        );
+        // Tangential friction drags target slightly forward (+Z) and slows mover along Z,
+        // while preserving exact 2D linear momentum conservation.
+        assert!(large_arm.other_vel_delta_xz[1] > 0.05);
+        assert!(large_arm.mover_vel_delta_xz[1] < -0.05);
+        let px =
+            1200.0 * large_arm.mover_vel_delta_xz[0] + 1350.0 * large_arm.other_vel_delta_xz[0];
+        let pz =
+            1200.0 * large_arm.mover_vel_delta_xz[1] + 1350.0 * large_arm.other_vel_delta_xz[1];
+        assert!(
+            px.abs() < 1e-2 && pz.abs() < 1e-2,
+            "linear momentum must remain conserved with tangential friction: ({px}, {pz})"
+        );
+
+        // Extreme closing speed & far-out contact point remain smoothly bounded & finite.
+        let extreme = compute_vehicle_impact_impulse(
+            [-1.8, -1.6],
+            [500.0, 200.0],
+            1200.0,
+            &target,
+            [0.0, 0.0],
+            [-500.0, -500.0],
+            [-1.0, 0.0],
+        );
+        assert!(extreme.mover_yaw_delta.is_finite());
+        assert!(extreme.other_yaw_delta.is_finite());
+        assert!(extreme.mover_yaw_delta.abs() <= MAX_IMPACT_YAW_DELTA_RPS + 1e-4);
+        assert!(extreme.other_yaw_delta.abs() <= MAX_IMPACT_YAW_DELTA_RPS + 1e-4);
+        assert!(extreme.mover_vel_delta_xz.iter().all(|v| v.is_finite()));
+        assert!(extreme.other_vel_delta_xz.iter().all(|v| v.is_finite()));
+
+        // NaN / Inf inputs never propagate non-finite values.
+        let nan_imp = compute_vehicle_impact_impulse(
+            [f32::NAN, f32::INFINITY],
+            [f32::NEG_INFINITY, f32::NAN],
+            f32::NAN,
+            &target,
+            [f32::NAN, 0.0],
+            [f32::INFINITY, f32::NAN],
+            [f32::NAN, 1.0],
+        );
+        assert!(nan_imp.mover_vel_delta_xz.iter().all(|v| v.is_finite()));
+        assert!(nan_imp.other_vel_delta_xz.iter().all(|v| v.is_finite()));
+        assert!(nan_imp.mover_yaw_delta.is_finite());
+        assert!(nan_imp.other_yaw_delta.is_finite());
+        assert!(nan_imp.closing_speed_mps.is_finite());
     }
 }

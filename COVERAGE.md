@@ -38,23 +38,35 @@ and [campaign_tests.rs](crates/lhr-app/src/live_gameplay_host/campaign_tests.rs)
 | Chapter 6 | Reach Fairplay, win after saving/reloading, lose, retry, return the Phaeton, and continue to Chapter 7; lockpick detection | City and race checks are separate; automated driver sends steering/pedals to the 5-lap race |
 | Chapter 8 | Carry health and inventory through hotel and church, heal, fight reinforcements, return, and trigger next interlude; bomb failure | Interior encounters use checkpoint setups; door motion and collision precede entry |
 | Chapter 20 | Leave apartment, visit gunsmith, enter gallery, fight guards, recover ammo, trigger both final encounters, and finish credits | Entrance uses gameplay inputs; later test positions at detectors/firing spots, skips middle recordings, and plays the ending in full |
-| Ch. 4–5, 7, 9–19 (46/46 scenes) + `TUTORIAL` + `EXTREME` | All 46 retail scenes across Chapters 4–5, 7, and 9–19 (13 briefings, 20 core action scenes, 13 secondary scenes) pass interactive progression, encrypted binary save/reload round-trip, post-restore stability, 0 runtime frontiers, and `zero_leaks=true` teardown, plus a 120-tick deep driving/full-auto combat/objective pass on Freeride and 6 flagship chapters (`mise04-mesto`, `mise05-mesto`, `MISE10-LETISTE`, `MISE15-PRISTAV`, `mise18-pristav`, `mise19-banka`) ([retail_chapters_progression.rs](crates/lhr-engine/tests/retail_chapters_progression.rs)); `TUTORIAL` + `EXTREME` pass 30-tick live boot & teardown ([retail_all_chapters_m63.rs](crates/lhr-engine/tests/retail_all_chapters_m63.rs)) | Interactive progression + save/reload + deep driving/combat harness exercises real retail scripts and controls on every scene, but does not replace full multi-minute end-to-end objective completion playthroughs like Ch. 1, 2, 3, 6, 8, and 20 |
+| Ch. 4–5, 7, 9–19 (46 scenes) + `TUTORIAL` + `EXTREME` | [Progression probes](crates/lhr-engine/tests/retail_chapters_progression.rs) exercise 13 briefings, 20 action scenes and 13 secondary scenes, with save/reload in the 20 action scenes. [Objective probes](crates/lhr-engine/tests/retail_objectives/main.rs) exercise binary slots across the 46 scenes. [Tutorial and Extreme](crates/lhr-engine/tests/retail_all_chapters_m63.rs) have 30-tick boot and teardown checks. | Cold starts may have only a camera. Completing the objectives and transferring state across each entire chapter remains open. |
 | Freeride (5/5 variants) | `freeride`, `freeridenoc`, `freekrajina`, `freekrajinanoc`, `freeitaly` spawn Tommy + `TomyhoAuto` via `FreerideSetup`/`FreerideSetupAfter`, survive 30 ticks (`!game_over`), and tear down cleanly (`zero_leaks=true`) | Interactive Czech `GM_FreeRide` setup modal wired in main menu; does not replace manual long-session play |
 
 **Scene count reconciliation:** Retail `A1.dta` contains **70 scenes** (63
 story scenes across 20 chapters + 4 intermezzos + `fmv konec` + `TUTORIAL` +
-`EXTREME`), plus **5 Freeride maps**. All 70 retail `A1.dta` scenes pass
-script compilation (3,606 scripts, 95,612 instructions, 0 unsupported opcodes),
+`EXTREME`), plus **5 Freeride maps**. The audit across 70 retail `A1.dta` scenes covers
+3,606 scripts (95,612 emitted instructions, 0 unsupported opcodes),
 actor instantiation, 5-tick boot, and zero-leak teardown in
 [retail_all_chapters_m63.rs](crates/lhr-engine/tests/retail_all_chapters_m63.rs).
-End-to-end full-objective playthrough tests cover **6/20 story chapters** (Ch. 1, 2,
-3, 6, 8, 20), all **46/46 scenes across the remaining 14/20 story chapters** (Ch. 4–5,
-7, 9–19) pass interactive progression + encrypted binary save/reload + zero-leak E2E
-verification in
-[retail_chapters_progression.rs](crates/lhr-engine/tests/retail_chapters_progression.rs),
-and `TUTORIAL`, `EXTREME`, and all **5/5 Freeride variants** pass 30-tick live
-gameplay + zero-leak retail E2E tests; `Game.exe` has not been run as a side-by-side
-oracle for these routes.
+Full-objective tests cover **6/20 story chapters** (1, 2, 3, 6, 8 and 20).
+The other 14 chapters have individual scene checks. `TUTORIAL`, `EXTREME`
+and all five Freeride variants have 30-tick gameplay and teardown checks.
+These routes have no side-by-side comparison against `Game.exe`.
+
+[Objective probes](crates/lhr-engine/tests/retail_objectives/main.rs) check
+46 scenes individually. Only the Chapter 7 transfer to Sarah carries the
+previous session forward. The tests check selected objectives, inputs, actor
+counts and teardown. In 21 scenes the selected player has a live actor and
+frame. The other 25 start with a free camera. Their displacement measures
+camera movement only. All 46 slot checks change health before loading and
+exercise 20 subsequent ticks in the same session. Chapter 17 tests an explicitly equipped rifle
+in the briefing and rejects an unarmed scope request in the prison.
+Four compile interruptions are tracked separately from gameplay failures
+(one detector in `MISE05-SALIERY`, two entities in `MISE10-LETISTE` and
+one entity in `mise15-mesto`). These checks do not establish full chapter completion.
+
+Traffic braking, driver patience, pedestrian detours and the grip and collision
+adjustments are host simulations. Ordinary traffic remains lane-constrained.
+The ambient horn uses an installed sound when available.
 
 Notes on retail data edge cases observed during checks:
 - In Chapter 1, the tested installation lacks scene/diff programs for four
@@ -69,7 +81,7 @@ Notes on retail data edge cases observed during checks:
 | Area | Available in the Rust host | Known gaps and further work |
 | --- | --- | --- |
 | Assets and animation | Archive and loose-file loading, all 95 retail `.mnu` layouts, particle definitions, GPU skeletal skinning, 5DS animations, rifle stance, directional deaths, `.rep` cutscenes with 3D audio and facial morphs, parser fuzz tests | More derived actor formats, full scale-track parity, exact animation event timing |
-| Movement and combat | Static/dynamic collision, waypoint navigation (`vc6_ai_pathweb_parity`), 15-weapon arsenal with Mosin-Nagant scope, vertical aiming, cover-using tactical AI, melee block/heavy strikes, drowning, ledge vaulting, panic/fleeing, 100% retail `MISE01`–`MISE20` opcodes | Full multi-minute objective playthroughs for Chapters 4–5, 7, and 9–19 (all 46 scenes pass interactive progression + save/reload E2E); rigid-body contact parity; item physics |
+| Movement and combat | Static/dynamic collision, waypoint navigation (`vc6_ai_pathweb_parity`), 15-weapon arsenal with Mosin-Nagant scope, vertical aiming, cover-using tactical AI, melee block/heavy strikes, drowning, ledge vaulting, panic/fleeing, 100% retail `MISE01`–`MISE20` opcodes | Full multi-minute objective playthroughs for Chapters 4–5, 7, and 9–19 (46 individual scenes covered); rigid-body contact parity; item physics |
 | Vehicles and police | 4-wheel raycast suspension, drivetrain/clutch/gearbox/Ackermann steering, VC6 live-wired car/damage/debris/railway/bridge/gunshot/explosion parity, crash deformation, 6-DOF drift/slopes/rollover, fuel stall, cracked glass, tram/drawbridge collisions, manual transmission, Autodrom racing + championship, 3-tier police with spike strips, Freeride services | Traffic lane changes, multi-unit officer coordination, side-by-side original tire/suspension curve comparison |
 | Graphics and UI | `wgpu` renderer (Vulkan/DX12/Metal), dynamic lights, sun shadows, planar water and mirror reflections, headlight projectors, environment maps, fog, decals, roof-occluded rain, lensflares, Czech menus/HUD, Options/Controls, Profiles | Multi-light/cascaded shadow parity, pixel-level comparison with the original renderer, standalone `Setup.exe` UI not wired |
 | Input, audio, and video | Keyboard and mouse with interactive rebinding, full 87/87 VC6 `IJoy.dll` joystick/wheel/FFB engine (`vc6_ijoy_parity`) live-wired with Windows XInput + rumble force feedback, native Wayland/X11, pure-Rust `.ogg` music, WAV streaming, uncompressed AVI, DTA-backed FMV video resolution, spatial 3D voice-overs with lip-sync, vehicle/world SFX, surface footsteps, Doppler/reverb, 14-track city radio | Native OS DirectInput/evdev/HID steering-wheel hardware bridge for Linux/macOS (the `IJoy.dll` state machine and software backend are live-wired); compressed `.bik`/Indeo `.avi` FMVs require external `ffmpeg` on `PATH`; macOS/Linux interactive audio/input verification |

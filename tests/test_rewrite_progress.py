@@ -634,8 +634,11 @@ class RewriteProgressTests(unittest.TestCase):
         # 0x4a9990 (C_actor::GetRendered, differential dup of 0xa9990) and
         # 0x47220 (C_actor::SetFromMission, contract dup of 0x147220), and
         # moved 0x7ad40 (I3D_face_group::GetMaterial) from Game.exe to LS3DF.dll.
+        # Reviewed overlay delta from af093fd through 7ea49c1. These five
+        # batches add contract entries only, with no new differential credit.
+        vehicle_to_menu_contracts = 20 + 108 + 118 + 100 + 208
         self.assertEqual(game["stubs"], 0)
-        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 + 3 + 4 + 4 + 16 + 9 + 1 + 5 - 3 - 2 + 189 + 287 + 390 + 412 + 559 + 15 + 3 - 3,
+        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 + 3 + 4 + 4 + 16 + 9 + 1 + 5 - 3 - 2 + 189 + 287 + 390 + 412 + 559 + 15 + 3 - 3 + vehicle_to_menu_contracts,
                          "Game.exe port count must match the reviewed overlay entries")
         # C_car::IsCarUsable (0x29850) now checks live wheel contacts.
         # The old constant-result comparison does not verify that contract.
@@ -829,7 +832,8 @@ class RewriteProgressTests(unittest.TestCase):
         # (33 IShow/IGraph/CTextureRenderer/free, 31 scene/visual/XSBTree,
         # 31 mesh/list/ISound/dtors) -> 100% non-STL mafia-re LS3DF parity.
         self.assertEqual(ls3df["stubs"], 0)
-        self.assertEqual(ls3df["ported"], 145 + 887 + 95 + 1)
+        # 3174b12 adds 51 graphics and video contracts.
+        self.assertEqual(ls3df["ported"], 145 + 887 + 95 + 1 + 51)
         self.assertEqual(ls3df["verified"], 145 + 458)
         setup = next(card for card in cards if card["name"] == "Setup.exe (supplied configuration)")
         self.assertEqual(setup["total"], 17)

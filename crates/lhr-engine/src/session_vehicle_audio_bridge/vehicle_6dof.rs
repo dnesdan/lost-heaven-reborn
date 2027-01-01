@@ -1573,20 +1573,23 @@ fn step_suspension_and_steering(
     ));
 }
 
-/// Stage 5b: handbrake drift, Ackermann & oversteer yaw rate, and 2D lateral slip.
+/// Stage 5b: handbrake drift, Ackermann & RWD oversteer yaw rate, counter-steer
+/// self-alignment, and 2D lateral slip.
 #[allow(clippy::too_many_arguments)]
 fn step_tire_traction_and_drift(
     state: &mut VehicleDriveState,
     params: &VehicleDriveParams,
     next_speed: f32,
     wheelbase: f32,
+    engine_throttle: f32,
     handbrake: bool,
     tires_on_ground: bool,
     surface_grip: f32,
     slope_cos: f32,
     dt: f32,
 ) -> TractionDriftStep {
-    // Handbrake drift slip ramps up when handbrake is pulled while cornering at speed.
+    // Handbrake drift slip ramps up when handbrake is pulled while cornering at speed,
+    // and decays smoothly on release so rear grip returns progressively without snapping.
     let drifting = tires_on_ground
         && handbrake
         && next_speed.abs() > 2.5
@@ -1596,8 +1599,14 @@ fn step_tire_traction_and_drift(
     } else {
         0.0
     };
-    let drift_rate = if drifting { 5.5 } else { 4.0 };
+    let drift_rate = if drifting { 5.5 } else { 4.2 };
     state.drift_slip = move_toward(state.drift_slip, drift_target, drift_rate * dt);
+
+    let effective_hb_slip = if handbrake {
+        state.drift_slip.max(0.65)
+    } else {
+        state.drift_slip
+    };
 
     let yaw_boost = 1.0 + (params.handbrake_yaw_boost - 1.0).max(0.0) * state.drift_slip;
     let ackermann_yaw = if tires_on_ground {
@@ -1606,22 +1615,62 @@ fn step_tire_traction_and_drift(
         0.0
     };
 
-    // Oversteer yaw kick when drifting under handbrake or sliding laterally on low grip.
+    // 1930s RWD throttle-on oversteer factor on wet / cobblestone / dirt surfaces.
+    let low_grip_factor = ((0.95 - surface_grip) / 0.55).clamp(0.0, 1.0);
+    let rwd_throttle_load =
+        if tires_on_ground && !handbrake && next_speed > 4.5 && engine_throttle > 0.15 {
+            ((engine_throttle - 0.15) / 0.85).clamp(0.0, 1.0) * low_grip_factor
+        } else {
+            0.0
+        };
+
+    let base_lat_grip = 8.5 * surface_grip * slope_cos;
+    let hb_grip_scale = 1.0 - 0.72 * effective_hb_slip;
+    let power_grip_scale = 1.0 - 0.18 * rwd_throttle_load;
+    let lat_grip_budget = base_lat_grip * hb_grip_scale * power_grip_scale;
+
+    // Oversteer yaw kick when drifting under handbrake or pushing RWD throttle past
+    // rear tire traction on wet/cobble/dirt surfaces.
     if drifting {
         let oversteer_kick =
             state.front_steer_rad.signum() * state.drift_slip * (1.2 / surface_grip.max(0.4)) * dt;
         state.yaw_vel_rps = flush_normal((state.yaw_vel_rps + oversteer_kick).clamp(-8.0, 8.0));
+    } else if rwd_throttle_load > 0.0 && state.front_steer_rad.abs() > 0.05 {
+        let preview_lat = (next_speed * ackermann_yaw).abs();
+        if preview_lat > lat_grip_budget {
+            let excess =
+                ((preview_lat - lat_grip_budget) / lat_grip_budget.max(1.0)).clamp(0.0, 1.5);
+            let rwd_kick = state.front_steer_rad.signum() * rwd_throttle_load * excess * 1.15 * dt;
+            let next_yaw_vel = state.yaw_vel_rps + rwd_kick;
+            // Smoothly cap RWD oversteer contribution so cars stay controllable and never spin out.
+            if next_yaw_vel.abs() <= 2.4 || next_yaw_vel.abs() < state.yaw_vel_rps.abs() {
+                state.yaw_vel_rps = flush_normal(next_yaw_vel.clamp(-8.0, 8.0));
+            }
+        }
     }
+
+    // Counter-steering (steering opposite to residual yaw spin or into the tail swing)
+    // and lifting throttle enhance tire self-aligning recovery without overshoot/oscillation.
+    let counter_steer_yaw = state.front_steer_rad * state.yaw_vel_rps < -1e-4;
+    let counter_steer_slip = state.front_steer_rad * state.lateral_slip_mps > 1e-4;
+    let counter_steer_strength =
+        if tires_on_ground && !handbrake && (counter_steer_yaw || counter_steer_slip) {
+            (state.front_steer_rad.abs() / params.steer_max_slow_rad.max(0.15)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    let throttle_lift_recovery = tires_on_ground && !handbrake && engine_throttle < 0.08;
 
     // Damp residual yaw spin velocity via tire self-aligning torque × surface_grip.
     let yaw_damp_rate = if state.airborne {
         0.35
     } else if state.flipped {
         4.5
-    } else if handbrake {
-        2.0 * surface_grip
     } else {
-        5.2 * surface_grip
+        let base_damp = (5.2 - 3.2 * effective_hb_slip) * surface_grip;
+        let counter_boost = 1.0 + 0.75 * counter_steer_strength;
+        let lift_boost = if throttle_lift_recovery { 1.22 } else { 1.0 };
+        base_damp * counter_boost * lift_boost
     };
     let yaw_decay = (-yaw_damp_rate * dt).exp();
     state.yaw_vel_rps = flush_normal(state.yaw_vel_rps * yaw_decay);
@@ -1634,25 +1683,17 @@ fn step_tire_traction_and_drift(
 
     // 2D lateral drift velocity (`lateral_slip_mps`):
     // Excess lateral centripetal demand beyond tire grip budget kicks the tail outward;
-    // tire cornering stiffness × `surface_grip` (reduced under handbrake) damps slip.
+    // tire cornering stiffness × `surface_grip` (blended smoothly by `effective_hb_slip`
+    // and aided by counter-steering self-alignment) damps slip without oscillation.
     if !state.lateral_slip_mps.is_finite() {
         state.lateral_slip_mps = 0.0;
     }
     if tires_on_ground {
-        let base_lat_grip = 8.5 * surface_grip * slope_cos;
-        let lat_grip_budget = if handbrake {
-            base_lat_grip * 0.28
-        } else {
-            base_lat_grip
-        };
         let demanded_lat = (next_speed * yaw_rate_rad_s).clamp(-22.0, 22.0);
         let supported_lat = demanded_lat.clamp(-lat_grip_budget, lat_grip_budget);
         let slip_drive = -(demanded_lat - supported_lat);
-        let cornering_stiffness = if handbrake {
-            2.1 * surface_grip
-        } else {
-            7.8 * surface_grip
-        };
+        let base_stiffness = (7.8 - 5.7 * effective_hb_slip) * surface_grip;
+        let cornering_stiffness = base_stiffness * (1.0 + 0.35 * counter_steer_strength);
         let next_lat =
             (state.lateral_slip_mps + slip_drive * dt) * (-cornering_stiffness * dt).exp();
         state.lateral_slip_mps = flush_normal(next_lat.clamp(-30.0, 30.0));
@@ -1784,6 +1825,17 @@ pub fn step_vehicle_drive_6dof(
     env: VehicleDrive6DofInput,
     dt_s: f32,
 ) -> VehicleDriveStepOutput {
+    step_vehicle_drive_with_limit(state, params, input, env, dt_s, None)
+}
+
+pub(crate) fn step_vehicle_drive_with_limit(
+    state: &mut VehicleDriveState,
+    params: &VehicleDriveParams,
+    input: VehicleDriveInput,
+    env: VehicleDrive6DofInput,
+    dt_s: f32,
+    forward_limit: Option<f32>,
+) -> VehicleDriveStepOutput {
     let throttle = clamp01(input.throttle);
     let brake = clamp01(input.brake);
     let handbrake = input.handbrake;
@@ -1901,11 +1953,21 @@ pub fn step_vehicle_drive_6dof(
     );
 
     step_suspension_and_steering(state, params, steer_input, drive.next_speed, dt);
+    let applied_throttle = if tires_on_ground
+        && !fuel_empty
+        && drive.wheel_drive_force * drive.drive_sign > 0.0
+        && forward_limit.is_none_or(|limit| drive.next_speed < limit)
+    {
+        drive.drive_sign * drive.engine_throttle
+    } else {
+        0.0
+    };
     let traction = step_tire_traction_and_drift(
         state,
         params,
         drive.next_speed,
         wheelbase,
+        applied_throttle.abs(),
         handbrake,
         tires_on_ground,
         surface_grip,
@@ -1943,8 +2005,10 @@ pub fn step_vehicle_drive_6dof(
     } else {
         0.0
     };
-    let corner_skid = if tires_on_ground && traction.lat_accel_mps2.abs() > 5.5 {
-        ((traction.lat_accel_mps2.abs() - 5.5) / 6.0).clamp(0.0, 1.0) * speed_skid_scale
+    let corner_skid_thresh = 5.5 * surface_grip.clamp(0.55, 1.0);
+    let corner_skid = if tires_on_ground && traction.lat_accel_mps2.abs() > corner_skid_thresh {
+        ((traction.lat_accel_mps2.abs() - corner_skid_thresh) / 6.0).clamp(0.0, 1.0)
+            * speed_skid_scale
     } else {
         0.0
     };
@@ -1972,14 +2036,7 @@ pub fn step_vehicle_drive_6dof(
 
     VehicleDriveStepOutput {
         speed_mps: state.speed_mps,
-        applied_throttle: if tires_on_ground
-            && !fuel_empty
-            && drive.wheel_drive_force * drive.drive_sign > 0.0
-        {
-            drive.drive_sign * drive.engine_throttle
-        } else {
-            0.0
-        },
+        applied_throttle,
         speed_kmh: flush_normal(state.speed_mps.abs() * 3.6),
         yaw_rate_rad_s: traction.yaw_rate_rad_s,
         gear: state.gear,
@@ -2146,5 +2203,212 @@ pub fn wheel_local_rotation_quat(steer_rad: f32, spin_rad: f32) -> SQuat {
         SQuat {
             wxyz: [1.0, 0.0, 0.0, 0.0],
         }
+    }
+}
+
+#[cfg(test)]
+mod drift_tests {
+    use super::*;
+
+    #[test]
+    fn neutral_revving_does_not_drive_the_rear_tires() {
+        let params = VehicleDriveParams::bolt_taxi_defaults();
+        let corner = |throttle| {
+            let mut state = VehicleDriveState::new(&params);
+            state.speed_mps = 15.;
+            state.front_steer_rad = 0.25;
+            let out = step_vehicle_drive_6dof(
+                &mut state,
+                &params,
+                VehicleDriveInput {
+                    manual_transmission: true,
+                    steer: 0.9,
+                    throttle,
+                    ..Default::default()
+                },
+                VehicleDrive6DofInput {
+                    surface_grip: 0.5,
+                    ..Default::default()
+                },
+                0.033,
+            );
+            assert_eq!(out.gear, 0);
+            assert_eq!(out.applied_throttle, 0.);
+            (out.lateral_slip_mps, out.yaw_rate_rad_s)
+        };
+        assert_eq!(corner(0.), corner(1.));
+    }
+
+    #[test]
+    fn dry_asphalt_vs_wet_cobblestone_and_dirt_lateral_slip_progression() {
+        let params = VehicleDriveParams::bolt_taxi_defaults();
+        let dt = 1.0 / 60.0;
+        let hard_corner = VehicleDriveInput {
+            throttle: 0.85,
+            steer: 0.85,
+            ..VehicleDriveInput::default()
+        };
+
+        let grips = [
+            SURFACE_GRIP_ASPHALT,
+            SURFACE_GRIP_COBBLE,
+            SURFACE_GRIP_COBBLE * SURFACE_GRIP_WET_MULTIPLIER,
+            SURFACE_GRIP_DIRT * SURFACE_GRIP_WET_MULTIPLIER,
+        ];
+        let mut max_slips = [0.0_f32; 4];
+        let mut max_yaws = [0.0_f32; 4];
+
+        for (idx, &grip) in grips.iter().enumerate() {
+            let mut state = VehicleDriveState::new(&params);
+            state.gear = 2;
+            state.speed_mps = 15.0;
+            let env = VehicleDrive6DofInput {
+                surface_grip: grip,
+                ..VehicleDrive6DofInput::default()
+            };
+            for _ in 0..45 {
+                state.speed_mps = 15.0;
+                let out = step_vehicle_drive_6dof(&mut state, &params, hard_corner, env, dt);
+                assert!(out.lateral_slip_mps.is_finite());
+                assert!(out.yaw_rate_rad_s.is_finite());
+                assert!(out.skid_intensity.is_finite());
+                assert!(!out.flipped, "normal hard cornering must never flip car");
+                max_slips[idx] = max_slips[idx].max(out.lateral_slip_mps.abs());
+                max_yaws[idx] = max_yaws[idx].max(out.yaw_rate_rad_s.abs());
+            }
+        }
+
+        // Strict monotonic increase in lateral drift slip as surface grip drops:
+        // dry asphalt < dry cobble < wet cobble < wet dirt.
+        assert!(
+            max_slips[1] > max_slips[0] + 0.15,
+            "dry cobble must slip more than dry asphalt: {:?}",
+            max_slips
+        );
+        assert!(
+            max_slips[2] > max_slips[1] + 0.35,
+            "wet cobble must slip noticeably more than dry cobble: {:?}",
+            max_slips
+        );
+        assert!(
+            max_slips[3] > max_slips[2] + 0.5,
+            "wet dirt must slip more than wet cobble: {:?}",
+            max_slips
+        );
+        // Wet cobblestone RWD drift stays controllable and bounded (never spinning out wildly).
+        assert!(
+            max_yaws[2] < 4.5,
+            "wet cobblestone cornering yaw rate must stay controllable: {}",
+            max_yaws[2]
+        );
+    }
+
+    #[test]
+    fn handbrake_power_slide_recovers_smoothly_on_counter_steer_and_throttle_lift() {
+        let params = VehicleDriveParams::bolt_taxi_defaults();
+        let dt = 1.0 / 60.0;
+        let wet_cobble = VehicleDrive6DofInput {
+            surface_grip: SURFACE_GRIP_COBBLE * SURFACE_GRIP_WET_MULTIPLIER,
+            ..VehicleDrive6DofInput::default()
+        };
+
+        // Initiate a right-hand handbrake power-slide on wet cobblestone.
+        let mut init_state = VehicleDriveState::new(&params);
+        init_state.gear = 2;
+        init_state.speed_mps = 16.0;
+        let hb_slide = VehicleDriveInput {
+            throttle: 0.0,
+            handbrake: true,
+            steer: 1.0,
+            ..VehicleDriveInput::default()
+        };
+        for _ in 0..24 {
+            init_state.speed_mps = 16.0;
+            step_vehicle_drive_6dof(&mut init_state, &params, hb_slide, wet_cobble, dt);
+        }
+        assert!(
+            init_state.lateral_slip_mps < -1.5 && init_state.yaw_vel_rps > 0.35,
+            "expected pronounced right-turn power slide: slip={}, yaw_vel={}",
+            init_state.lateral_slip_mps,
+            init_state.yaw_vel_rps
+        );
+
+        // Path A: Lift throttle & center steering -> smooth monotonic self-alignment with zero oscillation.
+        let mut lift_state = init_state.clone();
+        let lift_input = VehicleDriveInput::default();
+        let mut prev_yaw = lift_state.yaw_vel_rps;
+        let mut prev_slip = lift_state.lateral_slip_mps.abs();
+        for _ in 0..90 {
+            let out = step_vehicle_drive_6dof(&mut lift_state, &params, lift_input, wet_cobble, dt);
+            assert!(out.yaw_rate_rad_s.is_finite() && out.lateral_slip_mps.is_finite());
+            // Residual yaw spin must decay monotonically without sign-flipping.
+            assert!(
+                lift_state.yaw_vel_rps >= -1e-4 && lift_state.yaw_vel_rps <= prev_yaw + 1e-4,
+                "lift-throttle yaw spin oscillated: prev={prev_yaw}, now={}",
+                lift_state.yaw_vel_rps
+            );
+            prev_yaw = lift_state.yaw_vel_rps;
+            prev_slip = prev_slip.min(lift_state.lateral_slip_mps.abs());
+        }
+        assert!(
+            lift_state.yaw_vel_rps.abs() < 0.05 && lift_state.lateral_slip_mps.abs() < 0.15,
+            "lifting throttle must cleanly recover slide: yaw_vel={}, slip={}",
+            lift_state.yaw_vel_rps,
+            lift_state.lateral_slip_mps
+        );
+
+        // Path B: Counter-steering left (`steer = -0.65`) recovers residual yaw spin faster than holding steer.
+        let mut counter_state = init_state.clone();
+        let mut hold_state = init_state;
+        let counter_input = VehicleDriveInput {
+            throttle: 0.25,
+            steer: -0.65,
+            ..VehicleDriveInput::default()
+        };
+        let hold_input = VehicleDriveInput {
+            throttle: 0.25,
+            steer: 0.65,
+            ..VehicleDriveInput::default()
+        };
+        for _ in 0..18 {
+            counter_state.speed_mps = 13.0;
+            hold_state.speed_mps = 13.0;
+            step_vehicle_drive_6dof(&mut counter_state, &params, counter_input, wet_cobble, dt);
+            step_vehicle_drive_6dof(&mut hold_state, &params, hold_input, wet_cobble, dt);
+        }
+        assert!(
+            counter_state.yaw_vel_rps.abs() < hold_state.yaw_vel_rps.abs(),
+            "counter-steering must damp oversteer yaw faster than holding steer: counter={}, hold={}",
+            counter_state.yaw_vel_rps,
+            hold_state.yaw_vel_rps
+        );
+
+        // NaN / Inf resilience in 6-DOF inputs stays strictly finite.
+        let mut nan_state = VehicleDriveState::new(&params);
+        let nan_out = step_vehicle_drive_6dof(
+            &mut nan_state,
+            &params,
+            VehicleDriveInput {
+                throttle: f32::NAN,
+                brake: f32::INFINITY,
+                handbrake: true,
+                steer: f32::NEG_INFINITY,
+                ..VehicleDriveInput::default()
+            },
+            VehicleDrive6DofInput {
+                slope_sin: f32::NAN,
+                surface_grip: f32::INFINITY,
+                ground_y: Some(f32::NAN),
+                external_vel_impulse_xz: [f32::NAN, f32::INFINITY],
+                external_yaw_impulse: f32::NEG_INFINITY,
+                heading_yaw_rad: f32::NAN,
+                native_drivetrain: None,
+            },
+            dt,
+        );
+        assert!(nan_out.speed_mps.is_finite());
+        assert!(nan_out.yaw_rate_rad_s.is_finite());
+        assert!(nan_out.lateral_slip_mps.is_finite());
+        assert!(nan_out.skid_intensity.is_finite());
     }
 }

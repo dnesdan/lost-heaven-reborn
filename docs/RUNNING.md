@@ -108,6 +108,10 @@ cargo test --locked -p lhr-assets --test parser_fuzz
 cargo test --locked -p lhr-engine --test parser_fuzz_and_perf
 cargo test --release --locked -p lhr-engine --test e2e_smoke_harness -- --ignored --test-threads=1
 cargo test --release --locked -p lhr-engine --test retail_all_chapters_m63 -- --nocapture --test-threads=1
+
+# Headless objective probes for chapters 4, 5, 7 and 9-19.
+# Nine tests across 46 scenes. Missing installation data fails an explicit run.
+cargo test --release --locked -p lhr-engine --test retail_objectives --no-fail-fast -- --ignored --nocapture --test-threads=1
 ```
 
 ## Headless `--gameplay-script` showcases

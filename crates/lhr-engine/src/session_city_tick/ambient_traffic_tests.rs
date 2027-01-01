@@ -1,6 +1,7 @@
 use super::*;
 use crate::mission_load_session::collision_response::{
-    resolve_vehicle_move, VEHICLE_DEFAULT_HALF_LENGTH_M, VEHICLE_DEFAULT_HALF_WIDTH_M,
+    resolve_vehicle_move, PLAYER_COLLISION_RADIUS_M, VEHICLE_DEFAULT_HALF_LENGTH_M,
+    VEHICLE_DEFAULT_HALF_WIDTH_M,
 };
 use crate::road_network::{
     emit_chain, RoadLink, RoadNode, ROAD_SUBLANES, ROAD_SUBLANE_COUNT_OFFSET, ROAD_SUBLANE_STRIDE,
@@ -72,6 +73,8 @@ fn advance(
             false,
             ms as f32 * 0.001,
             rng,
+            ms,
+            &mut Vec::new(),
         );
         occupied[index].commit(car);
     }
@@ -162,6 +165,7 @@ fn a_full_road_does_not_waive_player_or_pool_clearance() {
             player,
             active,
             staged,
+            &[],
             &mut rng,
         )
     };
@@ -170,6 +174,36 @@ fn a_full_road_does_not_waive_player_or_pool_clearance() {
     let front = car(&net, 0, 0, 1, 15.0, TRAFFIC_LANE_OFFSET_M);
     let rear = car(&net, 1, 0, 1, 5.0, TRAFFIC_LANE_OFFSET_M);
     assert!(select(None, &[front], &[rear]).is_none());
+}
+
+#[test]
+fn parked_car_or_roadblock_excludes_the_only_spawn_slot_on_its_level() {
+    let net = RoadNetwork {
+        nodes: vec![crossing(0., 0., &[(1, 1)]), crossing(0., 15., &[])],
+        links: Vec::new(),
+    };
+    let candidates = collect_candidate_road_segments(&net, [0.; 3]);
+    use ambient_traffic::Obstacle;
+    let select = |obstacles: &[Obstacle]| {
+        let mut rng = DEFAULT_PRNG_SEED;
+        select_traffic_spawn_candidate(
+            &net,
+            &GameCollision::default(),
+            &candidates,
+            0,
+            Some([0., 0., -50.]),
+            &[],
+            &[],
+            obstacles,
+            &mut rng,
+        )
+    };
+    let chosen = select(&[]).unwrap();
+    let parked = Obstacle::static_car(chosen.pos, chosen.dir);
+    assert!(select(&[parked]).is_none());
+    let mut above = chosen.pos;
+    above[1] += 8.;
+    assert!(select(&[Obstacle::static_car(above, chosen.dir)]).is_some());
 }
 
 fn straight() -> RoadNetwork {
@@ -446,4 +480,258 @@ fn check_merge(exit: [f32; 2], first: usize) {
         assert!(cars.iter().all(|c| c.to_id == 2 && c.seg_progress > 10.0));
         assert!(cars[first].seg_progress > cars[1 - first].seg_progress);
     }
+}
+
+#[test]
+fn progressive_traffic_braking_horn_patience_and_smooth_resume_around_stopped_player() {
+    let fixture = TestFixture::new("traffic-progressive-yield-horn");
+    let nodes = [
+        crossing(0.0, 0.0, &[(1, 1)]).bytes,
+        crossing(0.0, 120.0, &[(0, 0)]).bytes,
+    ];
+    fixture.write("missions/mise01/road.bin", &build_road_bin(&nodes, &[]));
+
+    let (mut session, scene, _) = open_city_test_session(&fixture);
+    let (player, player_frame) = spawn_dummy_actor(
+        &mut session,
+        scene,
+        2,
+        Some(b"Tommy"),
+        [TRAFFIC_LANE_OFFSET_M, 0.0, 44.0],
+        [0.0, 0.0, 1.0],
+    );
+    session.game_inline.set_player(Some(player));
+    let (player_car, player_car_frame, _) = attach_pooled_traffic_car(&mut session, scene, false);
+    session
+        .arena
+        .set_frame_position(player_car_frame, [TRAFFIC_LANE_OFFSET_M, 0.0, 44.0])
+        .unwrap();
+    session.arena.update_frame(player_car_frame).unwrap();
+    session.gameplay_tick.in_car = Some(player_car);
+    session.gameplay_tick.player_yaw = 0.0;
+
+    let (traffic_actor, traffic_frame, _) = attach_pooled_traffic_car(&mut session, scene, false);
+    let mut city = CityTickState::default();
+    tick_city_actors(&mut session, &mut city, 50).unwrap();
+    assert_eq!(city.traffic_cars.len(), 1);
+    assert_eq!(city.traffic_cars[0].frame, traffic_frame);
+
+    let net = session.roads.network().unwrap();
+    city.traffic_cars[0] = ActiveTrafficCarState {
+        frame: traffic_frame,
+        car_actor: Some(traffic_actor),
+        speed_mps: 12.0,
+        target_speed_mps: 12.0,
+        ..car(
+            net,
+            city.traffic_cars[0].pool_index,
+            0,
+            1,
+            26.0,
+            TRAFFIC_LANE_OFFSET_M,
+        )
+    };
+
+    // Phase 1: Approach stopped player car at z = 44.0; verify smooth progressive braking
+    // with zero snapping and strict bumper clearance.
+    let mut prev_speed = city.traffic_cars[0].speed_mps;
+    let mut progressive_decel_ticks = 0usize;
+    let mut saw_horn = false;
+    let mut max_honks = 0u32;
+    let stop_limit_z = 44.0 - 2.0 * VEHICLE_DEFAULT_HALF_LENGTH_M;
+
+    for _ in 0..90 {
+        tick_city_actors(&mut session, &mut city, 50).unwrap();
+        let c = &city.traffic_cars[0];
+        assert!(c.pos.iter().all(|v| v.is_finite()));
+        assert!(c.speed_mps.is_finite());
+        assert!(
+            c.pos[2] <= stop_limit_z + 1e-3,
+            "ambient traffic drove into stopped player car: z={}, limit={stop_limit_z}",
+            c.pos[2]
+        );
+        let dv = prev_speed - c.speed_mps;
+        // Progressive braking must never instantaneously snap from cruising speed to zero.
+        assert!(
+            dv <= TRAFFIC_BRAKE_DECEL_MPS2 * 0.05 + 0.05,
+            "abrupt braking snap detected: prev={prev_speed}, now={}",
+            c.speed_mps
+        );
+        if prev_speed > 2.0 && c.speed_mps < prev_speed - 0.05 && c.speed_mps > 0.5 {
+            progressive_decel_ticks += 1;
+        }
+        prev_speed = c.speed_mps;
+
+        if let Some(ys) = city.traffic_yield_state(traffic_frame) {
+            if ys.horn_active {
+                saw_horn = true;
+                assert!(city.honking_traffic_car_pos([0.0; 3]).is_some());
+            }
+            max_honks = max_honks.max(ys.horn_honk_count);
+        }
+    }
+
+    assert!(
+        progressive_decel_ticks >= 4,
+        "expected smooth multi-tick progressive braking curve, got {progressive_decel_ticks} ticks"
+    );
+    assert!(
+        city.traffic_cars[0].speed_mps < 0.05,
+        "traffic car must come to a full stop behind stopped player: speed={}",
+        city.traffic_cars[0].speed_mps
+    );
+    assert!(
+        saw_horn && max_honks >= 1,
+        "waiting traffic car should impatiently sound horn after {TRAFFIC_HORN_PATIENCE_MS} ms"
+    );
+
+    // Phase 2: Clear the lane (player pulls out of the way) -> horn stops & smooth resume!
+    let stopped_z = city.traffic_cars[0].pos[2];
+    session
+        .arena
+        .set_frame_position(player_car_frame, [-35.0, 0.0, 44.0])
+        .unwrap();
+    session.arena.update_frame(player_car_frame).unwrap();
+    session
+        .arena
+        .set_frame_position(player_frame, [-35.0, 0.0, 44.0])
+        .unwrap();
+    session.arena.update_frame(player_frame).unwrap();
+
+    let mut last_resume_speed = 0.0_f32;
+    for _ in 0..35 {
+        tick_city_actors(&mut session, &mut city, 50).unwrap();
+        let s = city.traffic_cars[0].speed_mps;
+        // Smooth monotonic acceleration capped by TRAFFIC_ACCEL_MPS2 (4.5 m/s^2).
+        assert!(
+            s >= last_resume_speed - 1e-4
+                && s <= last_resume_speed + TRAFFIC_ACCEL_MPS2 * 0.05 + 0.05,
+            "resume acceleration should be smooth: prev={last_resume_speed}, now={s}"
+        );
+        last_resume_speed = s;
+    }
+    assert!(city.honking_traffic_car_pos([0.0; 3]).is_none());
+    assert!(
+        city.traffic_cars[0].speed_mps > 5.0,
+        "traffic car should smoothly resume cruising speed: speed={}",
+        city.traffic_cars[0].speed_mps
+    );
+    assert!(
+        city.traffic_cars[0].pos[2] > stopped_z + 4.0,
+        "resumed car should advance past previously blocked spot"
+    );
+
+    release_city_tick_state(&mut session, &mut city);
+    session.discard_terminal().unwrap();
+    assert_eq!(
+        session.owned_counts().unwrap(),
+        MissionOwnedCounts::default()
+    );
+}
+
+#[test]
+fn pedestrian_panic_scatters_away_from_gunfire_around_walls_with_finite_ground() {
+    let (_fixture, mut session, _scene) = open_pedestrian_session("pedestrian-panic-walls");
+    // Install static KLZ ground (y = 0.0) + solid wall along z = 5.0 (outward normal -Z).
+    session.collision = crate::mission_load_session::collision_response::wall_at_five();
+
+    let mut city = CityTickState::default();
+    tick_city_actors(&mut session, &mut city, 50).unwrap();
+    assert_eq!(city.pedestrians.len(), 2);
+
+    // Ped 0 stands 2.0 m in front of the z = 5.0 wall; Ped 1 stands in open space toward -Z.
+    city.pedestrians[0].pos = [0.0, 0.0, 3.0];
+    city.pedestrians[1].pos = [0.0, 0.0, -3.0];
+    let ped0_frame = city.pedestrians[0].frame;
+    let ped1_frame = city.pedestrians[1].frame;
+
+    // Gunfire at origin scatters both pedestrians radially away.
+    city.trigger_pedestrian_panic([0.0, 0.0, 0.0], 25.0);
+    assert_eq!(city.panicked_pedestrian_count(), 2);
+    assert!(city.pedestrian_panic_state(ped0_frame).is_some());
+    assert!(city.pedestrian_panic_state(ped1_frame).is_some());
+
+    // Run 30 ticks * 50 ms = 1.5 seconds of panic fleeing.
+    for _ in 0..30 {
+        tick_city_actors(&mut session, &mut city, 50).unwrap();
+        for ped in &city.pedestrians {
+            assert!(
+                ped.pos.iter().all(|v| v.is_finite()),
+                "fleeing pedestrian position must remain finite: {:?}",
+                ped.pos
+            );
+            assert!(
+                ped.pos[1].abs() < 0.05,
+                "fleeing pedestrian ground height must stay clamped on y=0 plane: {:?}",
+                ped.pos
+            );
+        }
+        // Ped 0 must NEVER clip through the solid z = 5.0 wall.
+        assert!(
+            city.pedestrians[0].pos[2] <= 5.0 - PLAYER_COLLISION_RADIUS_M + 0.02,
+            "panicked pedestrian clipped into wall: {:?}",
+            city.pedestrians[0].pos
+        );
+    }
+
+    // Ped 0 deflected cleanly along the wall (significant lateral X movement) instead of getting pinned.
+    assert!(
+        city.pedestrians[0].pos[0].abs() > 2.5,
+        "panicked pedestrian should deflect along wall instead of sticking: {:?}",
+        city.pedestrians[0].pos
+    );
+    // Ped 1 ran straight away along -Z at ~PED_PANIC_RUN_SPEED_MPS (4.1 m/s * 1.5 s ≈ 6.15 m).
+    let ped1_dist = -3.0 - city.pedestrians[1].pos[2];
+    assert!(
+        (ped1_dist - PED_PANIC_RUN_SPEED_MPS * 1.5).abs() < 0.25,
+        "open-space panicked pedestrian should run at ~4.1 m/s away from gunfire: dist={ped1_dist}"
+    );
+
+    release_city_tick_state(&mut session, &mut city);
+    session.discard_terminal().unwrap();
+    assert_eq!(
+        session.owned_counts().unwrap(),
+        MissionOwnedCounts::default()
+    );
+}
+
+#[test]
+fn fleeing_pedestrian_tries_both_tangents_without_self_blocking() {
+    let a = [1.5, 1.6];
+    let b = [-1.0, 0.0];
+    let c = [1.0, 0.0];
+    let flee = |cars: &[[f32; 2]]| panic_detour(a, [0., 1.], FrameKey(2), cars.iter().copied());
+    assert!(flee(&[a]).unwrap()[0] < 0.);
+    assert!(flee(&[a, b]).unwrap()[0] > 0.);
+    assert!(flee(&[a, b, c]).is_none());
+}
+
+#[test]
+fn explicit_braking_retains_emergency_deceleration_and_clears_the_horn() {
+    let net = straight();
+    let mut driver = car(&net, 0, 0, 1, 1.0, 0.0);
+    driver.speed_mps = 12.0;
+    let occupied = [ambient_traffic::Obstacle::traffic(&driver, Some(&net))];
+    let mut waits = vec![TrafficYieldPatienceState {
+        frame: driver.frame,
+        blocked_ms: 1600,
+        horn_active: true,
+        horn_honk_count: 1,
+        resume_delay_ms: 0,
+    }];
+    ambient_traffic::drive(
+        &mut driver,
+        &net,
+        &GameCollision::default(),
+        &occupied,
+        0,
+        None,
+        true,
+        0.05,
+        &mut 1,
+        50,
+        &mut waits,
+    );
+    assert!((driver.speed_mps - 10.8).abs() < 0.001);
+    assert!(waits.is_empty());
 }

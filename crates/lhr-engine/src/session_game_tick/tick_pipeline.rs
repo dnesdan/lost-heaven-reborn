@@ -49,9 +49,7 @@ pub(super) struct PlayerCombatStageOutput {
 
 /// Compute a bounded, NaN-safe sinusoidal camera sway offset for active
 /// `CAMERA_SETSWING` (`m62.camera_swing`).
-fn camera_swing_offset(
-    swing: mission_script_tick::CameraSwingState,
-) -> Option<[f32; 3]> {
+fn camera_swing_offset(swing: mission_script_tick::CameraSwingState) -> Option<[f32; 3]> {
     if !swing.enabled || !swing.amplitude.is_finite() || swing.amplitude <= 0.0 {
         return None;
     }
@@ -293,7 +291,10 @@ impl MissionLoadSession {
             )?;
             drive_step = step_out;
             if let Some(res) = coll_res {
-                collision_impact = res.hit_wall || res.hit_traffic || res.hit_curb;
+                collision_impact = res.hit_wall
+                    || res.hit_traffic
+                    || res.hit_curb
+                    || res.obstacle_closing_mps > 0.;
                 car_collision_res = Some(res);
             }
             pos
@@ -451,14 +452,20 @@ impl MissionLoadSession {
                     self.apply_player_rival_ram(
                         contact.frame,
                         contact.point,
-                        res.impact_normal_xz,
+                        res.vehicle_normal_xz,
                         contact.speed_loss_mps,
                     );
                 }
             }
             let prev_speed = finite_or_zero(self.gameplay_tick.prev_car_speed_mps).abs();
             let cur_speed = finite_or_zero(self.gameplay_tick.car_speed_mps).abs();
-            let speed_drop = (prev_speed - cur_speed).max(0.0);
+            // The speedometer loses the sign of a rebound. Count the
+            // pair's measured loss once even if the car is now faster in reverse.
+            let speed_drop = (prev_speed - cur_speed).max(car_collision_res.map_or(0.0, |r| {
+                r.lateral_loss_mps
+                    .max(r.obstacle_closing_mps)
+                    .max(r.vehicle_contact.map_or(0., |hit| hit.speed_loss_mps))
+            }));
             let braking_only =
                 clamp01(input.backward) >= 0.5 || input.sprint_or_handbrake || input.handbrake;
             if speed_drop > 3.5

@@ -36,6 +36,7 @@ pub use sound_catalog::{
     MAX_SPATIAL_VOICE_CHANNELS, SFX_CAR_DOOR_PATH, SFX_GUNSHOT_PATH, SFX_SIREN_PATH,
     VEHICLE_AUDIO_GEAR_THRESHOLDS_KMH,
 };
+pub(crate) use vehicle_6dof::step_vehicle_drive_with_limit;
 pub use vehicle_6dof::{
     chassis_direction_and_roll, collect_car_wheel_frames, step_vehicle_drive,
     step_vehicle_drive_6dof, step_vehicle_drive_with_input, wheel_local_rotation_quat,

@@ -17,10 +17,10 @@ jízda*, the Autodrom racing championship, or *Autoencyklopedie*.
   all 20 story chapters (70 retail `A1.dta` scenes), with mid-mission save/load,
   autosaves, and retail PC `Game.exe` `.sav` profile (1,052B) + `.000`–`.599`
   slot header import/export. Automated full-objective playthrough tests cover
-  Chapters 1, 2, 3, 6, 8, and 20; all 46/46 scenes across the remaining 14
-  chapters pass interactive progression + binary save/reload + zero-leak retail
-  E2E verification (`retail_chapters_progression.rs`), and `TUTORIAL`, `EXTREME`,
-  and all 5 Freeride variants pass 30-tick live retail E2E checks.
+  Chapters 1, 2, 3, 6, 8, and 20. The remaining 14 chapters have 46 individual
+  [scene probes](crates/lhr-engine/tests/retail_objectives/main.rs), including
+  starts without a selected player. `TUTORIAL`, `EXTREME`, and all 5 Freeride
+  variants have 30-tick checks.
 - **City, driving, and combat.** Drive across Lost Heaven with 6-DOF vehicle
   handling, optional manual transmission, fuel consumption, crash deformation,
   2-stage cracked glass, dynamic trams and drawbridges, ambient traffic and
@@ -76,7 +76,7 @@ The cards count each binary's own functions, without the C runtime linked into i
 
 Note: PS2 `SLUS_206.71` supplies linker naming evidence only, without function coverage. Installer/bootstrap helpers (`DrvMgt.dll`, `INet.dll`, `IJoy.dll`, codecs) are unmeasured boundaries, not zero ports.
 
-Script VM: 398 base + 121 entity opcodes decoded; executing frontier advances with the probe (all 328 observed retail scene2.bin opcodes dispatched across 70 retail A1.dta scenes; 6/20 chapters full playthrough + 46/46 Ch. 4–5/7/9–19 scenes interactive progression & save/reload E2E + 5/5 Freeride variants verified on retail data; some opcodes remain host-approximated or deferred).
+Script VM: 398 base + 121 entity opcodes decoded; executing frontier advances with the probe (all 328 observed retail scene2.bin opcodes dispatched across 70 retail A1.dta scenes; 6/20 chapters full playthrough + 46 individual Ch. 4–5/7/9–19 scene probes including camera-only starts + 5/5 Freeride variants verified on retail data; some opcodes remain host-approximated or deferred).
 
 Gap: Denominators use audited mafia-re (2a0d9f5, --nolib) own-function counts (no CRT or external libraries). All 4,511 named VC6-matched functions across Game.exe (3,400/3,400), LS3DF.dll (1,072/1,072), rw_data.dll (26/26), and Czech Setup.exe (13/13) are ported and unit-tested; remaining denominator slots are compiler-generated thunks/templates/inline helpers. rw_data.dll has 24 behavior ports + 38 construction-covered helpers (62/62). All 87/87 named VC6 IJoy.dll functions (DirectInput joystick/wheel/FFB) are ported in lhr-decomp-parity::vc6_ijoy_parity and live-wired into lhr-app::host_gamepad (remaining 10 of 97 own slots are CRT/thunk glue). Across lhr-decomp-parity's 58 modules, 38 are directly live-called from lhr-engine/lhr-app, 13 are re-exported contract modules, and 7 remain standalone contract-only ports.
 

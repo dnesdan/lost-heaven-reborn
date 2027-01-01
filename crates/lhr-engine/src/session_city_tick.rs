@@ -88,6 +88,15 @@ const TRAFFIC_BRAKE_DECEL_MPS2: f32 = 24.0;
 
 /// Proximity yield / braking threshold for player or traffic car ahead (meters).
 const TRAFFIC_YIELD_DIST_M: f32 = 8.0;
+/// Wait duration (milliseconds) behind a blocked lane before an ambient traffic
+/// driver impatiently sounds their horn.
+pub const TRAFFIC_HORN_PATIENCE_MS: u32 = 1_500;
+/// Duration (milliseconds) of each impatient horn pulse while waiting.
+const TRAFFIC_HORN_PULSE_MS: u32 = 450;
+/// Repeat interval (milliseconds) between impatient horn pulses.
+const TRAFFIC_HORN_INTERVAL_MS: u32 = 2_400;
+/// Brief driver reaction delay (milliseconds) before accelerating once a long block clears.
+const TRAFFIC_RESUME_REACTION_MS: u32 = 100;
 
 /// Right-hand lane lateral offset from road centerline (meters).
 const TRAFFIC_LANE_OFFSET_M: f32 = 1.75;
@@ -240,6 +249,22 @@ pub struct PedestrianPanicState {
     pub flee_dir: [f32; 2],
 }
 
+/// Active yield-wait patience and horn honk state for one blocked ambient traffic car,
+/// keyed by `frame`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrafficYieldPatienceState {
+    pub frame: FrameKey,
+    /// Accumulated time (ms) this car has been waiting behind a stopped obstacle.
+    pub blocked_ms: u32,
+    /// `true` while the driver is impatiently sounding their horn after
+    /// [`TRAFFIC_HORN_PATIENCE_MS`] of waiting behind a blocked lane.
+    pub horn_active: bool,
+    /// Total horn pulses emitted during the current blockage.
+    pub horn_honk_count: u32,
+    /// Remaining post-clearance reaction delay (ms) before resuming acceleration.
+    pub resume_delay_ms: u32,
+}
+
 /// Presentation state for one mission human, enemy or player. Vehicle seats
 /// belong to the live human and car actors.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -341,6 +366,8 @@ pub struct CityTickState {
     pub pedestrian_panic_anim_attempted: bool,
     /// Active panic/flee timers and escape directions for panicked pedestrians.
     pub pedestrian_panics: Vec<PedestrianPanicState>,
+    /// Active yield-patience & horn-honk timers for blocked ambient traffic cars.
+    pub traffic_yield_states: Vec<TrafficYieldPatienceState>,
     /// World positions of raised/opening drawbridge zones where ambient traffic must yield.
     pub raised_bridge_zones: Vec<[f32; 3]>,
     /// Script-issued walk, run, crouch and pistol aim loops share the
@@ -472,6 +499,27 @@ impl CityTickState {
         self.pedestrian_panics
             .iter()
             .find(|entry| entry.frame == frame && entry.panic_remaining_ms > 0)
+    }
+
+    /// Look up the active [`TrafficYieldPatienceState`] for a tracked traffic car `frame`.
+    pub fn traffic_yield_state(&self, frame: FrameKey) -> Option<&TrafficYieldPatienceState> {
+        self.traffic_yield_states
+            .iter()
+            .find(|entry| entry.frame == frame)
+    }
+
+    /// Only mix the nearest impatient driver. A distant car must not mask a nearby horn.
+    pub fn honking_traffic_car_pos(&self, listener: [f32; 3]) -> Option<[f32; 3]> {
+        self.traffic_yield_states
+            .iter()
+            .filter(|e| e.horn_active)
+            .filter_map(|e| {
+                self.traffic_cars
+                    .iter()
+                    .find(|c| c.frame == e.frame)
+                    .map(|c| c.pos)
+            })
+            .min_by(|a, b| dist_sq_3d(*a, listener).total_cmp(&dist_sq_3d(*b, listener)))
     }
 
     /// Configure active raised drawbridge zones where approaching ambient traffic
@@ -817,6 +865,7 @@ fn tick_city_actors_inner(
         primary_sector,
         anchor_pos,
         player_pos,
+        dt_ms,
         dt_sec,
     )?;
 
@@ -1629,10 +1678,12 @@ fn tick_traffic_cars(
     primary_sector: Option<FrameKey>,
     anchor_pos: [f32; 3],
     player_pos: Option<[f32; 3]>,
+    dt_ms: u32,
     dt_sec: f32,
 ) -> Result<(usize, usize), String> {
     // Respect `C_traffic_car::scipni_vcil` (hidden) flag (`C_trf_c.cpp:1717`).
     if session.traffic_car_statics.scipni_vcil {
+        state.traffic_yield_states.clear();
         return Ok((0, 0));
     }
 
@@ -1659,6 +1710,37 @@ fn tick_traffic_cars(
             && !elem.swapped
             && session.arena.frame(car.frame).is_ok()
     });
+
+    // Spawn selection and braking must see the same parked cars and roadblocks.
+    let mut static_obstacles = Vec::new();
+    let parked = state
+        .commandeered_traffic_cars
+        .iter()
+        .filter(|(_, actor, _)| session.gameplay_tick.in_car != Some(*actor))
+        .map(|&(_, _, frame)| frame);
+    let static_frames: Vec<_> = session
+        .gameplay_tick
+        .police_roadblock_frames()
+        .chain(parked)
+        .collect();
+    for frame in static_frames {
+        if state.traffic_cars.iter().any(|c| c.frame == frame)
+            || !session.arena.graph.frame_is_on(frame).unwrap_or(false)
+        {
+            continue;
+        }
+        if let (Ok(pos), Ok(dir)) = (
+            session.arena.frame_world_position(frame),
+            session.arena.frame_world_direction(frame),
+        ) {
+            if is_finite_vec3(pos) {
+                static_obstacles.push(ambient_traffic::Obstacle::static_car(
+                    flush_vec3(pos),
+                    sanitize_direction(dir),
+                ));
+            }
+        }
+    }
 
     // Host pool placement on eligible directed roads near the player / camera.
     let pool_len = session.traffic_car_statics.v_elems_external.len();
@@ -1733,6 +1815,7 @@ fn tick_traffic_cars(
                         player_pos,
                         &state.traffic_cars,
                         &to_spawn,
+                        &static_obstacles,
                         &mut state.prng_state,
                     ) else {
                         // All legal positions are occupied for this tick.
@@ -1800,8 +1883,16 @@ fn tick_traffic_cars(
     }
 
     if state.traffic_cars.is_empty() {
+        state.traffic_yield_states.clear();
         return Ok((0, 0));
     }
+
+    state.traffic_yield_states.retain(|entry| {
+        state
+            .traffic_cars
+            .iter()
+            .any(|car| car.frame == entry.frame)
+    });
 
     // Keep the patrol driver's start-of-frame view. Ordinary traffic also
     // sees the poses already committed this tick, so two approaching cars
@@ -1823,6 +1914,7 @@ fn tick_traffic_cars(
             ambient_traffic::Obstacle::traffic(car, route)
         })
         .collect();
+    occupied.extend(static_obstacles);
     let player_dir = session
         .gameplay_tick
         .in_car
@@ -1882,9 +1974,15 @@ fn tick_traffic_cars(
     for (idx, car) in state.traffic_cars.iter_mut().enumerate() {
         if session.gameplay_tick.vehicle_disabled(car.frame) {
             car.speed_mps = 0.0;
+            state
+                .traffic_yield_states
+                .retain(|entry| entry.frame != car.frame);
             continue;
         }
         let Some(braking) = session.traffic_car_brakes(car.car_actor, car.speed_mps)? else {
+            state
+                .traffic_yield_states
+                .retain(|entry| entry.frame != car.frame);
             car.speed_mps = 0.0;
             continue;
         };
@@ -1894,6 +1992,9 @@ fn tick_traffic_cars(
         let old_pos = car.pos;
         let patrol = session.drive_patrol_car(car, idx, &snapshots, effective_braking, dt_sec);
         let step = if let Some(travel) = patrol {
+            state
+                .traffic_yield_states
+                .retain(|entry| entry.frame != car.frame);
             travel
         } else if let Some(net) = session.roads.network() {
             let other_player = player.filter(|_| {
@@ -1909,9 +2010,14 @@ fn tick_traffic_cars(
                 effective_braking,
                 dt_sec,
                 &mut state.prng_state,
+                dt_ms,
+                &mut state.traffic_yield_states,
             )
         } else {
             car.speed_mps = 0.0;
+            state
+                .traffic_yield_states
+                .retain(|entry| entry.frame != car.frame);
             0.0
         };
         occupied[idx].commit(car);
@@ -2487,6 +2593,25 @@ fn trigger_pedestrian_combat_reaction_inner(
     }
 }
 
+fn panic_detour(
+    obstacle: [f32; 2],
+    heading: [f32; 2],
+    frame: FrameKey,
+    nearby: impl Iterator<Item = [f32; 2]> + Clone,
+) -> Option<[f32; 2]> {
+    let [x, z] = obstacle;
+    let len = x.hypot(z).max(1e-5);
+    let mut tangent = [-z / len, x / len];
+    let dot = tangent[0] * heading[0] + tangent[1] * heading[1];
+    if dot < -0.025 || (dot.abs() <= 0.025 && frame.0 & 1 != 0) {
+        tangent = [-tangent[0], -tangent[1]];
+    }
+    [tangent, [-tangent[0], -tangent[1]]].into_iter().find(|d| {
+        // A tangent is perpendicular to its own obstacle up to f32 rounding.
+        !nearby.clone().any(|[dx, dz]| dx * d[0] + dz * d[1] > 1e-5)
+    })
+}
+
 fn tick_pedestrians(
     session: &mut MissionLoadSession,
     state: &mut CityTickState,
@@ -2843,28 +2968,106 @@ fn tick_pedestrians(
             }
         }
         if !stopped {
-            for car in traffic_cars.iter() {
-                let cdx = car.pos[0] - ped.pos[0];
-                let cdz = car.pos[2] - ped.pos[2];
-                if cdx * cdx + cdz * cdz < yield_r2 && (cdx * dir_x + cdz * dir_z) > 0.0 {
+            let nearby = traffic_cars.iter().filter_map(|car| {
+                let dx = car.pos[0] - ped.pos[0];
+                let dz = car.pos[2] - ped.pos[2];
+                (dx * dx + dz * dz < yield_r2 && (car.pos[1] - ped.pos[1]).abs() < 2.5)
+                    .then_some([dx, dz])
+            });
+            if let Some([dx, dz]) = nearby.clone().find(|[x, z]| x * dir_x + z * dir_z > 1e-5) {
+                let detour = active_panic_dir
+                    .and_then(|_| panic_detour([dx, dz], [dir_x, dir_z], ped.frame, nearby));
+                if let Some([x, z]) = detour {
+                    dir_x = x;
+                    dir_z = z;
+                } else {
                     stopped = true;
-                    break;
                 }
             }
         }
 
         if !stopped {
             let step = (move_speed * dt_sec).min(dist);
-            let next_x = flush_pc24(ped.pos[0] + dir_x * step);
-            let next_z = flush_pc24(ped.pos[2] + dir_z * step);
-            let next_y = query_ground_height_bounded(
-                &session.collision,
-                [next_x, ped.pos[1], next_z],
-                GROUND_MAX_SNAP_DELTA_M,
-            );
-            let next_pos = flush_vec3([next_x, next_y, next_z]);
+            let desired_x = flush_pc24(ped.pos[0] + dir_x * step);
+            let desired_z = flush_pc24(ped.pos[2] + dir_z * step);
+            let (next_pos, move_dir_x, move_dir_z) = if session.collision.loaded_level() {
+                let resolved = super::collision_response::resolve_human_move(
+                    &session.collision,
+                    ped.pos,
+                    [desired_x, ped.pos[1], desired_z],
+                    super::collision_response::PLAYER_COLLISION_RADIUS_M,
+                    false,
+                );
+                let clamped_y = if resolved.pos[1].is_finite() {
+                    let dy = (resolved.pos[1] - ped.pos[1])
+                        .clamp(-GROUND_MAX_SNAP_DELTA_M, GROUND_MAX_SNAP_DELTA_M);
+                    flush_pc24(ped.pos[1] + dy)
+                } else {
+                    flush_pc24(ped.pos[1])
+                };
+                let final_pos = flush_vec3([resolved.pos[0], clamped_y, resolved.pos[2]]);
+                let mut out_dx = dir_x;
+                let mut out_dz = dir_z;
 
-            let target_yaw = yaw_from_direction([dir_x, 0.0, dir_z]);
+                // When a panicked pedestrian encounters a static wall or impassable ledge,
+                // deflect their flee vector cleanly along the wall tangent so they keep
+                // scattering away from danger without clipping or pinning against facades.
+                if active_panic_dir.is_some() && (resolved.hit_wall || resolved.hit_step) {
+                    if let Some(panic_entry) = pedestrian_panics
+                        .iter_mut()
+                        .find(|entry| entry.frame == ped.frame && entry.panic_remaining_ms > 0)
+                    {
+                        let deflected = if let Some(wn) = resolved.wall_normal {
+                            let n_len = (wn[0] * wn[0] + wn[2] * wn[2]).sqrt();
+                            if n_len > 1e-4 {
+                                let nx = wn[0] / n_len;
+                                let nz = wn[2] / n_len;
+                                let t1 = [-nz, nx];
+                                let t2 = [nz, -nx];
+                                let d1 = t1[0] * dir_x + t1[1] * dir_z;
+                                let d2 = t2[0] * dir_x + t2[1] * dir_z;
+                                let tangent = if (d1 - d2).abs() > 0.05 {
+                                    if d1 >= d2 {
+                                        t1
+                                    } else {
+                                        t2
+                                    }
+                                } else if (ped.frame.0 & 1) == 0 {
+                                    t1
+                                } else {
+                                    t2
+                                };
+                                // Blend 12% outward normal so fleeing pedestrian stays clear of wall.
+                                let bx = tangent[0] + nx * 0.12;
+                                let bz = tangent[1] + nz * 0.12;
+                                let bl = (bx * bx + bz * bz).sqrt().max(1e-4);
+                                [flush_pc24(bx / bl), flush_pc24(bz / bl)]
+                            } else if (ped.frame.0 & 1) == 0 {
+                                [flush_pc24(-dir_z), flush_pc24(dir_x)]
+                            } else {
+                                [flush_pc24(dir_z), flush_pc24(-dir_x)]
+                            }
+                        } else if (ped.frame.0 & 1) == 0 {
+                            [flush_pc24(-dir_z), flush_pc24(dir_x)]
+                        } else {
+                            [flush_pc24(dir_z), flush_pc24(-dir_x)]
+                        };
+                        panic_entry.flee_dir = deflected;
+                        out_dx = deflected[0];
+                        out_dz = deflected[1];
+                    }
+                }
+                (final_pos, out_dx, out_dz)
+            } else {
+                let next_y = query_ground_height_bounded(
+                    &session.collision,
+                    [desired_x, ped.pos[1], desired_z],
+                    GROUND_MAX_SNAP_DELTA_M,
+                );
+                (flush_vec3([desired_x, next_y, desired_z]), dir_x, dir_z)
+            };
+
+            let target_yaw = yaw_from_direction([move_dir_x, 0.0, move_dir_z]);
             let yaw_diff = wrap_angle(target_yaw - ped.yaw);
             let turn_rate = if active_panic_dir.is_some() {
                 PED_TURN_RATE_RAD_S * 1.8

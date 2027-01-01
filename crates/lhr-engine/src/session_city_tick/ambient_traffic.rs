@@ -186,6 +186,7 @@ pub(super) fn select_traffic_spawn_candidate(
     player_pos: Option<[f32; 3]>,
     existing_active: &[ActiveTrafficCarState],
     staged: &[ActiveTrafficCarState],
+    static_obstacles: &[Obstacle],
     prng_state: &mut u32,
 ) -> Option<ChosenTrafficSpawn> {
     let min_player_d2 = TRAFFIC_SPAWN_MIN_PLAYER_DIST_M * TRAFFIC_SPAWN_MIN_PLAYER_DIST_M;
@@ -222,6 +223,12 @@ pub(super) fn select_traffic_spawn_candidate(
                 continue;
             }
             pos[1] = query_ground_height_bounded(collision, pos, GROUND_MAX_SNAP_DELTA_M);
+            if static_obstacles.iter().any(|other| {
+                (pos[1] - other.pos[1]).abs() <= HEIGHT_TOLERANCE_M
+                    && dist_sq_xz(pos, other.pos) < min_car_d2
+            }) {
+                continue;
+            }
             let chosen = ChosenTrafficSpawn {
                 candidate_index: idx,
                 seg,
@@ -242,6 +249,12 @@ pub(super) fn select_traffic_spawn_candidate(
 const STOP_MARGIN_M: f32 = 0.10;
 const PEDESTRIAN_MARGIN_M: f32 = 3.0 - VEHICLE_DEFAULT_HALF_LENGTH_M - PLAYER_COLLISION_RADIUS_M;
 const HEIGHT_TOLERANCE_M: f32 = 2.5;
+// Extended forward lookahead (2x yield distance = 16 m center-to-center) so cruising
+// traffic begins smooth progressive braking early instead of slamming brakes late.
+const TRAFFIC_LOOKAHEAD_DIST_M: f32 = TRAFFIC_YIELD_DIST_M * 2.0;
+// Smooth progressive sedan deceleration (m/s^2); emergency braking still scales up to
+// `TRAFFIC_BRAKE_DECEL_MPS2` when clearance is critically tight.
+const TRAFFIC_COMFORT_BRAKE_MPS2: f32 = 6.5;
 // Measure from the front bumper so even an oblique exit has room to clear.
 const STOP_LINE_M: f32 = TRAFFIC_YIELD_DIST_M + VEHICLE_DEFAULT_HALF_LENGTH_M;
 
@@ -314,6 +327,15 @@ impl Obstacle {
         }
     }
 
+    /// Static vehicle obstacle (police roadblock cruiser or parked commandeered car).
+    pub(super) fn static_car(pos: [f32; 3], dir: [f32; 3]) -> Self {
+        Self {
+            pos,
+            car_dir: Some(dir),
+            approach: None,
+        }
+    }
+
     pub(super) fn commit(&mut self, car: &ActiveTrafficCarState) {
         // All drivers make the same right-of-way decision for this tick.
         self.pos = car.pos;
@@ -326,7 +348,7 @@ impl Obstacle {
         let dx = self.pos[0] - pos[0];
         let dz = self.pos[2] - pos[2];
         if (self.pos[1] - pos[1]).abs() > HEIGHT_TOLERANCE_M
-            || dx * dx + dz * dz > TRAFFIC_YIELD_DIST_M * TRAFFIC_YIELD_DIST_M
+            || dx * dx + dz * dz > TRAFFIC_LOOKAHEAD_DIST_M * TRAFFIC_LOOKAHEAD_DIST_M
         {
             return None;
         }
@@ -371,6 +393,63 @@ impl Obstacle {
     }
 }
 
+/// Host driver patience applies only to actual queues, never explicit braking orders.
+fn waiting_for_lane(
+    car: &ActiveTrafficCarState,
+    gap: f32,
+    braking: bool,
+    dt_ms: u32,
+    waits: &mut Vec<super::TrafficYieldPatienceState>,
+) -> bool {
+    use super::{
+        TrafficYieldPatienceState, TRAFFIC_HORN_INTERVAL_MS, TRAFFIC_HORN_PATIENCE_MS,
+        TRAFFIC_HORN_PULSE_MS, TRAFFIC_RESUME_REACTION_MS,
+    };
+    let prior = waits
+        .iter()
+        .position(|e| e.frame == car.frame)
+        .map(|i| waits.swap_remove(i));
+    if braking || car.speed_mps >= 0.35 {
+        return false;
+    }
+    if gap < 0.15 {
+        let mut wait = prior.unwrap_or(TrafficYieldPatienceState {
+            frame: car.frame,
+            blocked_ms: 0,
+            horn_active: false,
+            horn_honk_count: 0,
+            resume_delay_ms: 0,
+        });
+        wait.resume_delay_ms = 0;
+        wait.blocked_ms = wait.blocked_ms.saturating_add(dt_ms);
+        let active = wait
+            .blocked_ms
+            .checked_sub(TRAFFIC_HORN_PATIENCE_MS)
+            .is_some_and(|elapsed| elapsed % TRAFFIC_HORN_INTERVAL_MS < TRAFFIC_HORN_PULSE_MS);
+        if active && !wait.horn_active {
+            wait.horn_honk_count = wait.horn_honk_count.saturating_add(1);
+        }
+        wait.horn_active = active;
+        waits.push(wait);
+    } else if let Some(mut wait) = prior {
+        if wait.blocked_ms >= 300 {
+            wait.blocked_ms = 0;
+            wait.horn_active = false;
+            wait.horn_honk_count = 0;
+            wait.resume_delay_ms = TRAFFIC_RESUME_REACTION_MS;
+        }
+        if wait.resume_delay_ms > 0 {
+            wait.resume_delay_ms = wait.resume_delay_ms.saturating_sub(dt_ms);
+            if wait.resume_delay_ms > 0 {
+                waits.push(wait);
+            }
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn drive(
     car: &mut ActiveTrafficCarState,
     net: &RoadNetwork,
@@ -381,10 +460,13 @@ pub(super) fn drive(
     braking: bool,
     dt_sec: f32,
     rng: &mut u32,
+    dt_ms: u32,
+    waits: &mut Vec<super::TrafficYieldPatienceState>,
 ) -> f32 {
     let forward = sanitize_direction([car.dir[0], 0.0, car.dir[2]]);
     let mut desired = if braking { 0.0 } else { car.target_speed_mps };
     let mut travel_cap = f32::INFINITY;
+
     let obstacles = occupied[..index]
         .iter()
         .chain(&occupied[index + 1..])
@@ -395,7 +477,10 @@ pub(super) fn drive(
             if mine.yields_to(other) {
                 let gap = (mine.remaining - STOP_LINE_M).max(0.0);
                 travel_cap = travel_cap.min(gap);
-                desired = desired.min(gap * 2.0);
+                let safe = (2.0 * TRAFFIC_COMFORT_BRAKE_MPS2 * gap)
+                    .sqrt()
+                    .min(gap * 2.0);
+                desired = desired.min(safe);
             }
         }
         if let Some(distance) = obstacle.clearance(car.pos, forward) {
@@ -406,11 +491,31 @@ pub(super) fn drive(
             };
             let gap = (distance - margin).max(0.0);
             travel_cap = travel_cap.min(gap);
-            desired = desired.min(gap * 2.5);
+            let safe = (2.0 * TRAFFIC_COMFORT_BRAKE_MPS2 * gap)
+                .sqrt()
+                .min(gap * 2.5);
+            desired = desired.min(safe);
         }
     }
+    if waiting_for_lane(car, travel_cap, braking, dt_ms, waits) {
+        desired = 0.0;
+    }
     let rate = if desired < car.speed_mps {
-        TRAFFIC_BRAKE_DECEL_MPS2
+        if !braking && travel_cap.is_finite() {
+            let urgency = 1.0 - (travel_cap / TRAFFIC_YIELD_DIST_M).clamp(0.0, 1.0);
+            let required = if travel_cap > 0.05 {
+                (car.speed_mps * car.speed_mps) / (2.0 * travel_cap)
+            } else {
+                TRAFFIC_BRAKE_DECEL_MPS2
+            };
+            let progressive = TRAFFIC_COMFORT_BRAKE_MPS2
+                + (TRAFFIC_BRAKE_DECEL_MPS2 - TRAFFIC_COMFORT_BRAKE_MPS2) * urgency * urgency;
+            progressive
+                .max(required)
+                .clamp(TRAFFIC_COMFORT_BRAKE_MPS2, TRAFFIC_BRAKE_DECEL_MPS2)
+        } else {
+            TRAFFIC_BRAKE_DECEL_MPS2
+        }
     } else {
         TRAFFIC_ACCEL_MPS2
     };

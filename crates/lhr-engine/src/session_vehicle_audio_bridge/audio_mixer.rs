@@ -35,6 +35,8 @@ impl SpatialVoiceChannel {
 pub(super) struct AmbientWavBank {
     pub(super) traffic_loop_pcm: Vec<f32>,
     pub(super) traffic_cursor: usize,
+    traffic_horn_pcm: Vec<f32>,
+    traffic_horn_cursor: usize,
     pub(super) tram_roll_pcm: Vec<f32>,
     pub(super) tram_roll_cursor: usize,
     pub(super) tram_bell_pcm: Vec<f32>,
@@ -228,6 +230,7 @@ pub fn stereo_pan_gains(
 pub struct SpatialAudioSources {
     pub listener_pos: [f32; 3],
     pub listener_right: [f32; 3],
+    pub traffic_horn_pos: Option<[f32; 3]>,
     pub nearest_traffic_pos: Option<[f32; 3]>,
     pub nearest_tram_pos: Option<[f32; 3]>,
     pub pursuer_pos: Option<[f32; 3]>,
@@ -242,6 +245,7 @@ impl Default for SpatialAudioSources {
         Self {
             listener_pos: [0.0; 3],
             listener_right: [1.0, 0.0, 0.0],
+            traffic_horn_pos: None,
             nearest_traffic_pos: None,
             nearest_tram_pos: None,
             pursuer_pos: None,
@@ -261,6 +265,7 @@ struct BlockMixGains {
     voice_pan_r: f32,
     extra_voice_params: [(f32, f32, f32); MAX_SPATIAL_VOICE_CHANNELS],
     extra_voices_active: bool,
+    horn_gains: Option<(f32, f32)>,
     traffic_gain_l: f32,
     traffic_gain_r: f32,
     traffic_active: bool,
@@ -300,6 +305,7 @@ impl GameplayAudioBridge {
         self.nearest_traffic_dist_m = sanitize(nearest_traffic_dist_m);
         self.nearest_tram_dist_m = sanitize(nearest_tram_dist_m);
         self.pursuer_dist_m = sanitize(pursuer_dist_m);
+        self.spatial_sources.traffic_horn_pos = None;
         self.spatial_sources.nearest_traffic_pos = None;
         self.spatial_sources.nearest_tram_pos = None;
         self.spatial_sources.pursuer_pos = None;
@@ -319,6 +325,7 @@ impl GameplayAudioBridge {
         let sanitized = SpatialAudioSources {
             listener_pos,
             listener_right,
+            traffic_horn_pos: sources.traffic_horn_pos.and_then(sanitize_finite_pos3),
             nearest_traffic_pos: sources.nearest_traffic_pos.and_then(sanitize_finite_pos3),
             nearest_tram_pos: sources.nearest_tram_pos.and_then(sanitize_finite_pos3),
             pursuer_pos: sources.pursuer_pos.and_then(sanitize_finite_pos3),
@@ -327,6 +334,9 @@ impl GameplayAudioBridge {
             explosion_pos: sources.explosion_pos.and_then(sanitize_finite_pos3),
             voice_pos: sources.voice_pos.and_then(sanitize_finite_pos3),
         };
+        if sanitized.traffic_horn_pos.is_some() && self.spatial_sources.traffic_horn_pos.is_none() {
+            self.ambient_wavs.traffic_horn_cursor = 0;
+        }
         self.nearest_traffic_dist_m = sanitized
             .nearest_traffic_pos
             .map(|p| vec3_distance(listener_pos, p));
@@ -444,6 +454,16 @@ impl GameplayAudioBridge {
                 .filter(|pcm| pcm.len() >= 2)
         };
 
+        if self.ambient_wavs.traffic_horn_pcm.is_empty() {
+            let horn = super::sound_catalog::select_authentic_gameplay_sound_paths_from_catalog(
+                asset_paths,
+            )
+            .horn;
+            if let Some(pcm) = load_buf(horn, 3.0) {
+                self.ambient_wavs.traffic_horn_pcm = pcm;
+                loaded += 1;
+            }
+        }
         if self.ambient_wavs.traffic_loop_pcm.is_empty() {
             if let Some(pcm) = load_buf(
                 find_preferred(&[
@@ -1267,6 +1287,21 @@ impl GameplayAudioBridge {
             }
         }
 
+        let horn_gains = self
+            .spatial_sources
+            .traffic_horn_pos
+            .filter(|_| self.ambient_wavs.traffic_horn_pcm.len() >= 2 && sfx_vol > 0.0)
+            .map(|pos| {
+                let (l, r) = stereo_pan_gains(
+                    pos,
+                    listener_pos,
+                    listener_right,
+                    SPATIAL_TRAFFIC_REF_M,
+                    SPATIAL_TRAFFIC_MAX_M,
+                );
+                (l * sfx_vol * 0.45, r * sfx_vol * 0.45)
+            })
+            .filter(|(l, r)| *l > 1e-4 || *r > 1e-4);
         let traffic_active = traffic_gain_l > 1e-4 || traffic_gain_r > 1e-4;
         let tram_active = tram_gain_l > 1e-4 || tram_gain_r > 1e-4;
         let pursuer_active = pursuer_gain_l > 1e-4 || pursuer_gain_r > 1e-4;
@@ -1307,6 +1342,7 @@ impl GameplayAudioBridge {
             voice_pan_r,
             extra_voice_params,
             extra_voices_active,
+            horn_gains,
             traffic_gain_l,
             traffic_gain_r,
             traffic_active,
@@ -1405,6 +1441,19 @@ impl GameplayAudioBridge {
             phase.sin() as f32
         };
 
+        // Independent channel so the player horn can sound at the same time.
+        if let Some((l, r)) = gains.horn_gains {
+            let bank = &mut self.ambient_wavs;
+            let i = bank.traffic_horn_cursor;
+            let mono = (bank.traffic_horn_pcm[i] + bank.traffic_horn_pcm[i + 1]) * 0.5;
+            out[0] += mono * l;
+            out[1] += mono * r;
+            bank.traffic_horn_cursor = if i + 3 < bank.traffic_horn_pcm.len() {
+                i + 2
+            } else {
+                0
+            };
+        }
         // Nearby traffic engine: real `A0.dta` NPC engine loop WAV, or procedural fallback.
         if gains.traffic_active {
             let traffic_len = self.ambient_wavs.traffic_loop_pcm.len() & !1;
@@ -1563,8 +1612,10 @@ impl GameplayAudioBridge {
                 if self.explosion_boom_cursor_done(expl_len) {
                     self.explosion_boom_remaining_samples = 0;
                     *boom_active = false;
-                    *spatial_active =
-                        gains.traffic_active || gains.tram_active || gains.pursuer_active;
+                    *spatial_active = gains.horn_gains.is_some()
+                        || gains.traffic_active
+                        || gains.tram_active
+                        || gains.pursuer_active;
                 }
             } else {
                 let bt =
@@ -1588,8 +1639,10 @@ impl GameplayAudioBridge {
                     self.explosion_boom_remaining_samples.saturating_sub(1);
                 if self.explosion_boom_remaining_samples == 0 {
                     *boom_active = false;
-                    *spatial_active =
-                        gains.traffic_active || gains.tram_active || gains.pursuer_active;
+                    *spatial_active = gains.horn_gains.is_some()
+                        || gains.traffic_active
+                        || gains.tram_active
+                        || gains.pursuer_active;
                 }
             }
         }
@@ -1673,8 +1726,11 @@ impl GameplayAudioBridge {
         let mut primary_voice_active = gains.primary_voice_active;
         let mut extra_voices_active = gains.extra_voices_active;
         let mut boom_active = gains.boom_active;
-        let mut spatial_active =
-            gains.traffic_active || gains.tram_active || gains.pursuer_active || boom_active;
+        let mut spatial_active = gains.horn_gains.is_some()
+            || gains.traffic_active
+            || gains.tram_active
+            || gains.pursuer_active
+            || boom_active;
         let driving_layers_active = gains.driving_layers_active;
 
         if !music_active

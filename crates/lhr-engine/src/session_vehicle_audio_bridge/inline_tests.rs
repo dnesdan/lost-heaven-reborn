@@ -2923,3 +2923,31 @@ fn detach_slot_if_owned_silences_borrowed_playing_slot() {
         .sound_is_playing(&borrowed_id, crate::runtime_audio::PlaybackQuery::Voice)
         .unwrap());
 }
+
+#[test]
+fn ambient_horn_uses_its_own_position_and_stops_when_lane_clears() {
+    let fixture = TempAudioFixture::new("ambient-horn");
+    fixture.write(
+        "Sounds/klakson01.wav",
+        &make_pcm16_wav(44_100, &[16000; 64]),
+    );
+    let installation = lhr_assets::Installation::open(&fixture.0).unwrap();
+    let mut bridge = GameplayAudioBridge::default();
+    bridge.set_volume_levels(0.0, 1.0);
+    bridge.load_ambient_wav_bank_from_installation(&installation);
+    bridge.set_spatial_sources(SpatialAudioSources {
+        traffic_horn_pos: Some([4., 0., 0.]),
+        ..Default::default()
+    });
+    let mut samples = [0.; 256];
+    assert_eq!(bridge.mix_music_into(&mut samples), 128);
+    assert!(samples
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .all(|s| s[1] > 0.01 && s[1] > s[0]));
+    bridge.set_spatial_sources(SpatialAudioSources::default());
+    let mut silence = [0.; 64];
+    assert_eq!(bridge.mix_music_into(&mut silence), 0);
+    assert_eq!(silence, [0.; 64]);
+}

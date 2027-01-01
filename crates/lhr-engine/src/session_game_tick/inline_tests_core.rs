@@ -218,8 +218,7 @@ fn boarding_exiting_car_driving_forward_and_hud_update() {
 fn camera_cycling_and_free_look_orbit() {
     let fixture = TestFixture::new("camera-orbit");
     let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
-    let (player, _) =
-        spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let (player, _) = spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
     session.game_inline.set_player(Some(player));
 
     // Mode 0: normal behind (~3.6m behind).
@@ -1056,9 +1055,7 @@ fn real_mise01_car_boarding_driving_brake_lights_and_zero_leaks() {
     use crate::game_init_order::{InitStep, PresentedFrame};
     use crate::game_loadsave_controls::profile_bindings_after_load_save_init;
     use crate::game_loadsave_lifecycle::ProfileFileIntake;
-    use crate::mission_new_game_order::{
-        NewMissionAttempt, NewMissionRequest, NewMissionResult,
-    };
+    use crate::mission_new_game_order::{NewMissionAttempt, NewMissionRequest, NewMissionResult};
     use crate::scene_render::SceneSnapshotSequence;
     use crate::session_input::KeyboardMouseInput;
 
@@ -1072,11 +1069,7 @@ fn real_mise01_car_boarding_driving_brake_lights_and_zero_leaks() {
         }
     }
     impl SceneRenderBackend for RealOpenDevice {
-        fn render_scene(
-            &mut self,
-            arena: &ModelArena,
-            scene: SceneKey,
-        ) -> Result<u32, ModelError> {
+        fn render_scene(&mut self, arena: &ModelArena, scene: SceneKey) -> Result<u32, ModelError> {
             match arena.scene_active_camera(scene)? {
                 None => Ok(0x8000_0005),
                 Some(_) => Err(ModelError::Asset("unexpected camera".into())),
@@ -1109,8 +1102,7 @@ fn real_mise01_car_boarding_driving_brake_lights_and_zero_leaks() {
     session
         .adopt_load_save_profile(ProfileFileIntake::NoProfileFile)
         .unwrap();
-    let bindings =
-        profile_bindings_after_load_save_init(ProfileFileIntake::NoProfileFile).unwrap();
+    let bindings = profile_bindings_after_load_save_init(ProfileFileIntake::NoProfileFile).unwrap();
     let input = KeyboardMouseInput::from_profile(bindings).unwrap();
     session.adopt_keyboard_mouse_input(input).unwrap();
 
@@ -2130,7 +2122,7 @@ fn milestone32_3d_weapon_attach_slide_kickback_melee_and_zero_leaks() {
         Some(r_hand)
     );
 
-    // Switch to slot 3 (Pump Shotgun) and verify SMG stance + 65 dmg hitscan within 28m.
+    // Switch to slot 3 (Pump Shotgun) and verify rifle firing stance + 65 dmg hitscan within 28m.
     session.gameplay_tick.combat_targets.push(CombatTarget {
         id: 320,
         pos_xz: [0.0, 10.0],
@@ -2170,8 +2162,8 @@ fn milestone32_3d_weapon_attach_slide_kickback_melee_and_zero_leaks() {
     assert_eq!(
         session.gameplay_tick_state().player_anim_blender.active_key,
         Some(HumanAnimKey::new(
-            HumanWeaponStance::Smg,
-            HumanLocomotionKind::Idle
+            HumanWeaponStance::Rifle,
+            HumanLocomotionKind::Firing
         ))
     );
     let target_hp = session
@@ -2190,6 +2182,17 @@ fn milestone32_3d_weapon_attach_slide_kickback_melee_and_zero_leaks() {
             .tick_gameplay(70, &GameplayInputState::default())
             .unwrap();
     }
+    // Slot 3 shares the idle locomotion key with the Thompson. The clip
+    // selector still uses the shotgun item to resolve the rifle stance.
+    let idle = HumanAnimKey::new(HumanWeaponStance::Smg, HumanLocomotionKind::Idle);
+    assert_eq!(
+        session.gameplay_tick_state().player_anim_blender.active_key,
+        Some(idle)
+    );
+    assert_eq!(
+        session.effective_player_anim_key(idle),
+        HumanAnimKey::new(HumanWeaponStance::Rifle, HumanLocomotionKind::Idle)
+    );
     session
         .tick_gameplay(
             16,

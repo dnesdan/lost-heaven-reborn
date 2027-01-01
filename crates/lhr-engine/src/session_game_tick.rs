@@ -55,7 +55,7 @@ use crate::session_hud_overlay::PoliceAlertKind;
 use crate::session_vehicle_audio_bridge::speech::{Speaker, SpeechOwner, SpeechPlayback};
 use crate::session_vehicle_audio_bridge::{
     chassis_direction_and_roll, collect_car_wheel_frames, release_gameplay_audio_bridge,
-    step_vehicle_drive_6dof, sync_gameplay_audio, wheel_local_rotation_quat, AudioCueInput,
+    step_vehicle_drive_with_limit, sync_gameplay_audio, wheel_local_rotation_quat, AudioCueInput,
     GameplayAudioBridge, VehicleDrive6DofInput, VehicleDriveInput, VehicleDriveParams,
     VehicleDriveState, VehicleDriveStepOutput,
 };

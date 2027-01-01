@@ -834,6 +834,14 @@ impl MissionLoadSession {
         } else {
             self.script_drive_pedals(car_actor, clamp01(input.forward), clamp01(input.backward))?
         };
+        // Both the native drivetrain and the host tire model see the cutoff.
+        let throttle = if self.gameplay_tick.speed_limiter_enabled
+            && self.gameplay_tick.vehicle_drive.speed_mps >= SPEED_LIMITER_MAX_MPS
+        {
+            0.0
+        } else {
+            throttle
+        };
         let raw_steer_input = if championship_hold_grid {
             0.0
         } else {
@@ -1062,7 +1070,7 @@ impl MissionLoadSession {
             })
             .map_or(ground.surface_grip, |c| c.weighted_grip);
 
-        let drive = step_vehicle_drive_6dof(
+        let drive = step_vehicle_drive_with_limit(
             &mut self.gameplay_tick.vehicle_drive,
             &ctx.params,
             VehicleDriveInput {
@@ -1084,6 +1092,9 @@ impl MissionLoadSession {
                 native_drivetrain,
             },
             dt_sec,
+            self.gameplay_tick
+                .speed_limiter_enabled
+                .then_some(SPEED_LIMITER_MAX_MPS),
         );
         if drive.flipped && self.gameplay_tick.combat.active_toast().is_none() {
             self.gameplay_tick.combat.set_toast(
@@ -1121,9 +1132,8 @@ impl MissionLoadSession {
                 self.gameplay_tick.vehicle_drive.speed_mps = speed;
             }
         }
-        let mut applied_throttle = drive.applied_throttle;
+        let applied_throttle = drive.applied_throttle;
         if self.gameplay_tick.speed_limiter_enabled && speed > SPEED_LIMITER_MAX_MPS {
-            applied_throttle = 0.0;
             let prev_speed = self.gameplay_tick.car_speed_mps;
             speed = if prev_speed <= SPEED_LIMITER_MAX_MPS + 1e-3 {
                 SPEED_LIMITER_MAX_MPS
@@ -1166,68 +1176,146 @@ impl MissionLoadSession {
             cur_pos[1],
             flush_pc24(cur_pos[2] + vel_xz[1] * dt_sec),
         ];
-        let coll = self.resolve_session_vehicle_move(
+        use super::super::collision_response::ContactSweep;
+        let mut sweep = ContactSweep::Free(Vec::new());
+        let mut coll = self.resolve_vehicle_sweep(
             cur_pos,
             desired_pos,
             self.gameplay_tick.player_yaw,
             step.speed,
             car_actor,
             car_frame,
+            &mut sweep,
         );
         let (mut next_x, mut center_y, mut next_z) = (coll.pos[0], coll.pos[1], coll.pos[2]);
         if step.drive.airborne && step.drive.current_y.is_finite() {
             center_y = flush_pc24(step.drive.current_y.max(center_y));
         }
+        let lat_before = self.gameplay_tick.vehicle_drive.lateral_slip_mps;
+        // A lane-following vehicle has its own speed owner. Do not apply a
+        // second, stationary-obstacle speed loss on top of the pair impulse.
+        let mut exchanged = false;
+        // Count only motion lost in the original direction. A rebound
+        // cannot refund the incoming speed or add its own speed to damage.
+        let removed =
+            |before: f32, after: f32| (before.abs() - (after * before.signum()).max(0.)).max(0.);
+        let mut pair_loss = 0.;
+        if let (Some(hit), Some(normal)) = (coll.vehicle_contact, coll.vehicle_normal_xz) {
+            if !coll.hit_wall && !coll.hit_curb && !self.gameplay_tick.vehicle_disabled(hit.frame) {
+                if let Some(car) = self
+                    .gameplay_tick
+                    .city_tick
+                    .traffic_cars
+                    .iter_mut()
+                    .find(|c| {
+                        c.frame == hit.frame
+                            && !self
+                                .sledovacka
+                                .elements()
+                                .iter()
+                                .any(|e| Some(e.car) == c.car_actor && e.script_owner.is_some())
+                    })
+                {
+                    let imp = super::super::collision_response::exchange_traffic_impulse(
+                        car,
+                        coll.pos,
+                        self.gameplay_tick.player_yaw,
+                        vel_xz,
+                        mass_kg,
+                        normal,
+                    );
+                    if imp.closing_speed_mps > 0.0 {
+                        self.gameplay_tick.vehicle_drive.apply_external_impulse(
+                            imp.mover_vel_delta_xz,
+                            imp.mover_yaw_delta,
+                            self.gameplay_tick.player_yaw,
+                        );
+                        sweep.update_lane(car);
+                        coll.adjusted_speed_mps = self.gameplay_tick.vehicle_drive.speed_mps;
+                        let normal_speed = |v: [f32; 2]| v[0] * normal[0] + v[1] * normal[1];
+                        let after = self
+                            .gameplay_tick
+                            .vehicle_drive
+                            .world_velocity_xz(self.gameplay_tick.player_yaw);
+                        pair_loss = removed(normal_speed(vel_xz).min(0.), normal_speed(after))
+                            .min(coll.vehicle_closing_mps);
+                        exchanged = true;
+                    }
+                }
+            }
+        }
         let mut speed = flush_pc24(coll.adjusted_speed_mps);
         self.gameplay_tick.vehicle_drive.speed_mps = speed;
 
-        // Damp lateral drift velocity against the outward obstacle normal on wall/curb/car
-        // collisions so a sliding vehicle does not keep grinding sideways into cover.
-        if coll.hit_wall || coll.hit_curb || coll.hit_traffic {
+        // Only a wall or curb damps absolute slip. Moving vehicles use
+        // their relative speed at the contact plane, even beside a wall.
+        let surface = sweep.static_impact(vel_xz);
+        if let Some((n, _)) = surface {
             let lat = self.gameplay_tick.vehicle_drive.lateral_slip_mps;
-            if lat.is_finite() && lat.abs() > 1e-5 {
-                let right_x = fwd_z;
-                let right_z = -fwd_x;
-                let damped_lat = if let Some(n) = coll.impact_normal_xz {
-                    let n_len = n[0].hypot(n[1]);
-                    if n_len.is_finite() && n_len > 1e-4 {
-                        let nx = n[0] / n_len;
-                        let nz = n[1] / n_len;
-                        let r_dot_n = (right_x * nx + right_z * nz).clamp(-1.0, 1.0);
-                        if lat * r_dot_n < 0.0 {
-                            let keep = (1.0 - r_dot_n * r_dot_n).clamp(0.0, 1.0);
-                            lat * keep * 0.75
-                        } else {
-                            lat * 0.75
-                        }
-                    } else {
-                        lat * 0.35
-                    }
-                } else {
-                    lat * 0.35
-                };
-                self.gameplay_tick.vehicle_drive.lateral_slip_mps = flush_pc24(damped_lat);
-            }
+            let right_dot = (fwd_z * n[0] - fwd_x * n[1]).clamp(-1., 1.);
+            let keep = if lat * right_dot < 0. {
+                1. - right_dot * right_dot
+            } else {
+                1.
+            };
+            self.gameplay_tick.vehicle_drive.lateral_slip_mps = flush_pc24(lat * keep * 0.75);
+        }
+
+        // The per-component external impulse cap can leave inward speed.
+        // Resolve that residual and the other contacts without a second bounce.
+        if coll.hit_traffic {
+            let drive = &mut self.gameplay_tick.vehicle_drive;
+            sweep.separate(
+                self.gameplay_tick.player_yaw,
+                &mut drive.speed_mps,
+                &mut drive.lateral_slip_mps,
+            );
+            speed = drive.speed_mps;
+            coll.adjusted_speed_mps = speed;
+        }
+        let lateral_removed = removed(
+            lat_before,
+            self.gameplay_tick.vehicle_drive.lateral_slip_mps,
+        );
+        let lateral_loss = |n: [f32; 2]| {
+            let inward = (-lat_before * (fwd_z * n[0] - fwd_x * n[1])).max(0.);
+            lateral_removed.min(inward)
+        };
+        if let Some((normal, closing)) = surface {
+            coll.lateral_loss_mps = lateral_loss(normal).min(closing);
+        }
+        // Longitudinal motion has already been resolved. Attribute damage
+        // only to the selected pair, bounded by its own approach speed.
+        if let (Some(contact), Some(normal)) = (&mut coll.vehicle_contact, coll.vehicle_normal_xz) {
+            let side = lateral_loss(normal).min(coll.vehicle_closing_mps);
+            coll.lateral_loss_mps = coll.lateral_loss_mps.max(side);
+            contact.speed_loss_mps = if exchanged {
+                pair_loss
+            } else {
+                contact.speed_loss_mps.max(side)
+            };
         }
 
         // Resolve against live dynamic `C_railway` tram wagons & raised `C_bridge` leaves/barriers.
         let dynamic_obstacles = self.collect_dynamic_obstacle_obbs();
         if !dynamic_obstacles.is_empty() {
-            let (dyn_pos, dyn_impulse) =
-                super::super::collision_response::resolve_vehicle_against_dynamic_obstacles(
-                    cur_pos,
-                    [next_x, center_y, next_z],
-                    self.gameplay_tick.player_yaw,
-                    [
-                        super::super::collision_response::VEHICLE_DEFAULT_HALF_WIDTH_M,
-                        0.9,
-                        super::super::collision_response::VEHICLE_DEFAULT_HALF_LENGTH_M,
-                    ],
-                    speed,
-                    mass_kg,
-                    &dynamic_obstacles,
-                );
-            if let Some(imp) = dyn_impulse {
+            let (dyn_pos, dyn_contact) = super::super::collision_response::resolve_dynamic_motion(
+                cur_pos,
+                [next_x, center_y, next_z],
+                self.gameplay_tick.player_yaw,
+                [
+                    super::super::collision_response::VEHICLE_DEFAULT_HALF_WIDTH_M,
+                    0.9,
+                    super::super::collision_response::VEHICLE_DEFAULT_HALF_LENGTH_M,
+                ],
+                self.gameplay_tick
+                    .vehicle_drive
+                    .world_velocity_xz(self.gameplay_tick.player_yaw),
+                mass_kg,
+                &dynamic_obstacles,
+            );
+            if let Some(contact) = dyn_contact {
+                let imp = contact.impulse;
                 self.gameplay_tick.vehicle_drive.apply_external_impulse(
                     imp.mover_vel_delta_xz,
                     imp.mover_yaw_delta,
@@ -1236,24 +1324,9 @@ impl MissionLoadSession {
                 next_x = dyn_pos[0];
                 next_z = dyn_pos[2];
                 speed = flush_pc24(self.gameplay_tick.vehicle_drive.speed_mps);
-                if imp.closing_speed_mps > 3.5 && !self.gameplay_tick.player_vehicle_disabled() {
-                    let dmg = (imp.closing_speed_mps * 3.0).clamp(4.0, 28.0);
-                    self.gameplay_tick
-                        .combat
-                        .apply_car_damage(dmg, crate::combat_gameplay::CombatVehicle::Live);
-                    self.gameplay_tick.crash_shake_ms = self.gameplay_tick.crash_shake_ms.max(280);
-                    self.gameplay_tick.crash_shake_intensity = self
-                        .gameplay_tick
-                        .crash_shake_intensity
-                        .max((imp.closing_speed_mps / 12.0).clamp(0.25, 1.0));
-                    self.gameplay_tick.crash_audio_intensity = self
-                        .gameplay_tick
-                        .crash_audio_intensity
-                        .max((imp.closing_speed_mps / 12.0).clamp(0.25, 1.0));
-                    self.gameplay_tick
-                        .city_tick
-                        .trigger_pedestrian_panic([next_x, center_y, next_z], 20.0);
-                }
+                // The chassis stage owns damage and crash effects. A tram
+                // rebound also appears there as a speedometer drop.
+                contact.record(&mut coll);
             }
         }
 
@@ -2427,4 +2500,311 @@ impl MissionLoadSession {
         }
         out
     }
+}
+
+#[test]
+fn driving_tick_transfers_a_pure_side_slide_to_live_lane_traffic() {
+    use super::tests::{open_gameplay_test_session, spawn_dummy_actor, TestFixture};
+    use crate::session_city_tick::ActiveTrafficCarState;
+    let fixture = TestFixture::new("traffic-sideswipe");
+    let (mut session, scene, _) = open_gameplay_test_session(&fixture);
+    let forward = [0., 0., 1.];
+    let (driver, own) = spawn_dummy_actor(&mut session, scene, 4, [0.; 3], forward);
+    let pos = [2., 0., 0.];
+    let (target, frame) = spawn_dummy_actor(&mut session, scene, 4, pos, forward);
+    session.gameplay_tick.in_car = Some(driver);
+    session.gameplay_tick.player_yaw = 0.;
+    session.gameplay_tick.vehicle_drive.speed_mps = 0.;
+    session.gameplay_tick.vehicle_drive.lateral_slip_mps = 8.;
+    session
+        .gameplay_tick
+        .city_tick
+        .traffic_cars
+        .push(ActiveTrafficCarState {
+            frame,
+            car_actor: Some(target),
+            pool_index: 0,
+            from_id: 0,
+            to_id: 1,
+            seg_progress: 0.,
+            seg_length: 50.,
+            pos,
+            dir: forward,
+            speed_mps: 4.,
+            target_speed_mps: 10.,
+            lane_offset_m: 0.,
+            wheel_spin_rad: 0.,
+            wheel_frames: vec![],
+        });
+    let step = DriveIntegrationStep {
+        drive: Default::default(),
+        speed: 0.,
+        applied_throttle: 0.,
+        steer: 0.,
+    };
+    let hit = session.resolve_driving_collisions(driver, own, [0.; 3], &step, 1200., 0.075);
+    assert_eq!(hit.coll.vehicle_contact.unwrap().frame, frame);
+    assert!(hit.coll.lateral_loss_mps > 3.5);
+    assert!(session.gameplay_tick.city_tick.traffic_cars[0].speed_mps < 4.);
+    assert!(hit.speed > 0.);
+    let contact = hit.coll.vehicle_contact.unwrap();
+    assert_eq!(contact.speed_loss_mps, hit.coll.lateral_loss_mps);
+    assert!(!session.rammed_police(Some(hit.coll)));
+    session
+        .arena
+        .set_frame_name(frame, Some(b"POLI01"))
+        .unwrap();
+    assert!(session.rammed_police(Some(hit.coll)));
+    session
+        .damage_vehicle_at_impact(contact, hit.coll.lateral_loss_mps)
+        .unwrap();
+    assert!(session.gameplay_tick.vehicle_health(frame) < 100.);
+    // A harder front hit must not leave the side plane unprotected.
+    let front_pos = [0., 0., 4.2];
+    let (front_actor, front_frame) = spawn_dummy_actor(&mut session, scene, 4, front_pos, forward);
+    let mut front = session.gameplay_tick.city_tick.traffic_cars[0].clone();
+    front.pos = front_pos;
+    front.car_actor = Some(front_actor);
+    front.frame = front_frame;
+    front.speed_mps = 0.;
+    front.pool_index = 1;
+    session.gameplay_tick.city_tick.traffic_cars[0].pos[0] = 1.9;
+    session.gameplay_tick.city_tick.traffic_cars.push(front);
+    for _ in 0..2 {
+        session.gameplay_tick.city_tick.traffic_cars.reverse();
+        for other in &mut session.gameplay_tick.city_tick.traffic_cars {
+            other.speed_mps = 0.;
+        }
+        session.gameplay_tick.vehicle_drive.speed_mps = 10.;
+        session.gameplay_tick.vehicle_drive.lateral_slip_mps = 8.;
+        let both = DriveIntegrationStep {
+            speed: 10.,
+            drive: Default::default(),
+            applied_throttle: 0.,
+            steer: 0.,
+        };
+        let hit = session.resolve_driving_collisions(driver, own, [0.; 3], &both, 1200., 0.033);
+        assert_eq!(hit.coll.vehicle_contact.unwrap().frame, front_frame);
+        assert!(session.gameplay_tick.vehicle_drive.lateral_slip_mps <= 1e-4);
+    }
+    session.gameplay_tick.city_tick.traffic_cars.pop();
+    // A perpendicular lane cannot absorb a 45 m/s hit along Z. The
+    // external impulse cap alone would leave 5 m/s of inward motion.
+    let car = &mut session.gameplay_tick.city_tick.traffic_cars[0];
+    car.pos = [0., 0., 3.2];
+    car.dir = [1., 0., 0.];
+    car.speed_mps = 0.;
+    session.arena.set_frame_position(frame, car.pos).unwrap();
+    session
+        .arena
+        .set_frame_direction(frame, car.dir, 0.)
+        .unwrap();
+    session.arena.update_frame(frame).unwrap();
+    session.gameplay_tick.vehicle_drive.lateral_slip_mps = 0.;
+    session.gameplay_tick.vehicle_drive.speed_mps = 45.;
+    let fast = DriveIntegrationStep { speed: 45., ..step };
+    let stopped = session.resolve_driving_collisions(driver, own, [0.; 3], &fast, 1200., 0.033);
+    assert_eq!(stopped.coll.vehicle_contact.unwrap().frame, frame);
+    assert!(
+        stopped.speed <= 1e-4,
+        "still closing at {} m/s",
+        stopped.speed
+    );
+    session.gameplay_tick.city_tick.traffic_cars.clear();
+    session.discard_terminal().unwrap();
+}
+
+#[test]
+fn tram_rebound_charges_one_chassis_impact() {
+    use super::tests::{open_gameplay_test_session, spawn_dummy_actor, TestFixture};
+    let fixture = TestFixture::new("tram-rebound");
+    let (mut session, scene, _) = open_gameplay_test_session(&fixture);
+    let forward = [0., 0., 1.];
+    let (driver, own) = spawn_dummy_actor(&mut session, scene, 4, [0.; 3], forward);
+    spawn_dummy_actor(&mut session, scene, 8, [0., 0., 7.6], forward);
+    session.gameplay_tick.in_car = Some(driver);
+    session.gameplay_tick.player_yaw = 0.;
+    session.gameplay_tick.prev_car_speed_mps = 18.;
+    session.gameplay_tick.vehicle_drive.speed_mps = 18.;
+    let step = DriveIntegrationStep {
+        drive: Default::default(),
+        speed: 18.,
+        applied_throttle: 0.,
+        steer: 0.,
+    };
+    let hit = session.resolve_driving_collisions(driver, own, [0.; 3], &step, 1200., 0.060);
+    assert!(hit.speed < 0.);
+    assert_eq!(hit.coll.obstacle_closing_mps, 18.);
+    assert_eq!(session.gameplay_tick.combat.car_health, 100.);
+    session.gameplay_tick.car_speed_mps = hit.speed;
+    session
+        .tick_stage_vehicle_and_world_weather(
+            60,
+            &GameplayInputState::default(),
+            &super::tick_pipeline::LocomotionStageOutput {
+                player_pos: hit.next_pos,
+                player_anim_ticked: false,
+                drive_step: Some(step.drive),
+                collision_impact: true,
+                car_collision_res: Some(hit.coll),
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.gameplay_tick.combat.car_health, 72.);
+    session.discard_terminal().unwrap();
+}
+
+#[test]
+fn head_on_rebound_damages_both_cars_and_reports_police_contact() {
+    use super::tests::{open_gameplay_test_session, spawn_dummy_actor, TestFixture};
+    use crate::session_city_tick::ActiveTrafficCarState;
+    let fixture = TestFixture::new("oncoming-patrol");
+    let (mut session, scene, _) = open_gameplay_test_session(&fixture);
+    let (driver, own) = spawn_dummy_actor(&mut session, scene, 4, [0.; 3], [0., 0., 1.]);
+    let pos = [0., 0., 4.2];
+    let dir = [0., 0., -1.];
+    let (target, frame) = spawn_dummy_actor(&mut session, scene, 4, pos, dir);
+    session
+        .arena
+        .set_frame_name(frame, Some(b"POLI01"))
+        .unwrap();
+    session.gameplay_tick.in_car = Some(driver);
+    session.gameplay_tick.player_yaw = 0.;
+    session.gameplay_tick.prev_car_speed_mps = 5.;
+    session
+        .gameplay_tick
+        .city_tick
+        .traffic_cars
+        .push(ActiveTrafficCarState {
+            frame,
+            car_actor: Some(target),
+            pool_index: 0,
+            from_id: 0,
+            to_id: 1,
+            seg_progress: 0.,
+            seg_length: 50.,
+            pos,
+            dir,
+            speed_mps: 12.,
+            target_speed_mps: 12.,
+            lane_offset_m: 0.,
+            wheel_spin_rad: 0.,
+            wheel_frames: vec![],
+        });
+    // Before the head-on run, sweep into the patrol's old position at
+    // equal world velocity. An overlap alone must not create crash damage.
+    let patrol = &mut session.gameplay_tick.city_tick.traffic_cars[0];
+    patrol.pos = [3., 0., 0.];
+    patrol.dir = [1., 0., 0.];
+    patrol.speed_mps = 8.;
+    session.gameplay_tick.vehicle_drive.speed_mps = 0.;
+    session.gameplay_tick.vehicle_drive.lateral_slip_mps = 8.;
+    let coasting = DriveIntegrationStep {
+        drive: Default::default(),
+        speed: 0.,
+        applied_throttle: 0.,
+        steer: 0.,
+    };
+    let overlap = session.resolve_driving_collisions(driver, own, [0.; 3], &coasting, 1200., 0.033);
+    assert_eq!(overlap.coll.vehicle_contact.unwrap().speed_loss_mps, 0.);
+    assert_eq!(overlap.coll.lateral_loss_mps, 0.);
+    assert_eq!(session.gameplay_tick.vehicle_drive.lateral_slip_mps, 8.);
+    assert!(!session.rammed_police(Some(overlap.coll)));
+    // A weak wall tap in Z must not convert 2 m/s relative closure in X
+    // into the entire absolute slip speed of the player.
+    session.collision = super::super::collision_response::wall_at_five();
+    let patrol = &mut session.gameplay_tick.city_tick.traffic_cars[0];
+    patrol.pos = [3., 0., 2.90];
+    patrol.speed_mps = 6.;
+    session.gameplay_tick.vehicle_drive.speed_mps = 1.;
+    let brushing = DriveIntegrationStep {
+        speed: 1.,
+        ..coasting
+    };
+    let mixed =
+        session.resolve_driving_collisions(driver, own, [0., 0., 2.90], &brushing, 1200., 0.033);
+    assert!(mixed.coll.hit_wall && mixed.coll.hit_traffic);
+    assert!((mixed.coll.vehicle_closing_mps - 2.).abs() < 1e-4);
+    assert!(mixed.coll.lateral_loss_mps <= 2.);
+    assert!(mixed.coll.vehicle_contact.unwrap().speed_loss_mps <= 2.);
+    assert!(!session.rammed_police(Some(mixed.coll)));
+    session.collision = Default::default();
+    let patrol = &mut session.gameplay_tick.city_tick.traffic_cars[0];
+    patrol.pos = pos;
+    patrol.dir = dir;
+    patrol.speed_mps = 12.;
+    session.gameplay_tick.vehicle_drive.speed_mps = 5.;
+    session.gameplay_tick.vehicle_drive.lateral_slip_mps = 0.;
+    let step = DriveIntegrationStep {
+        drive: Default::default(),
+        speed: 5.,
+        applied_throttle: 0.,
+        steer: 0.,
+    };
+    let hit = session.resolve_driving_collisions(driver, own, [0.; 3], &step, 1200., 0.033);
+    assert!(hit.speed < -5.);
+    assert_eq!(hit.coll.vehicle_contact.unwrap().speed_loss_mps, 5.);
+    session.gameplay_tick.car_speed_mps = hit.speed;
+    let outcome = session
+        .tick_stage_vehicle_and_world_weather(
+            33,
+            &GameplayInputState::default(),
+            &super::tick_pipeline::LocomotionStageOutput {
+                player_pos: hit.next_pos,
+                player_anim_ticked: false,
+                drive_step: Some(step.drive),
+                collision_impact: true,
+                car_collision_res: Some(hit.coll),
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert!(outcome.rammed_police);
+    assert_eq!(session.gameplay_tick.combat.car_health, 84.);
+    assert_eq!(session.gameplay_tick.vehicle_health(frame), 84.);
+    session.gameplay_tick.city_tick.traffic_cars.clear();
+    session.discard_terminal().unwrap();
+}
+
+#[test]
+fn limiter_cuts_power_before_the_drivetrain_and_wet_cornering() {
+    use super::tests::{open_gameplay_test_session, spawn_dummy_actor, TestFixture};
+    let fixture = TestFixture::new("limiter-wet");
+    let (mut session, scene, _) = open_gameplay_test_session(&fixture);
+    let (driver, own) = spawn_dummy_actor(&mut session, scene, 4, [0.; 3], [0., 0., 1.]);
+    session.gameplay_tick.speed_limiter_enabled = true;
+    session.gameplay_tick.vehicle_drive.speed_mps = SPEED_LIMITER_MAX_MPS;
+    session.gameplay_tick.car_speed_mps = SPEED_LIMITER_MAX_MPS;
+    let input = GameplayInputState {
+        forward: 1.,
+        right: 1.,
+        ..Default::default()
+    };
+    let ctx = session
+        .prepare_driving_step_context(driver, own, 33, &input)
+        .unwrap();
+    assert_eq!(ctx.throttle, 0.);
+    let step = session.step_vehicle_drive_integration(
+        &ctx,
+        DriveGroundSample {
+            slope_sin: 0.,
+            ground_y_opt: Some(0.),
+            surface_grip: 0.5,
+        },
+        None,
+        None,
+        &input,
+        0.033,
+    );
+    assert_eq!(step.drive.applied_throttle, 0.);
+    session.gameplay_tick.speed_limiter_enabled = false;
+    assert_eq!(
+        session
+            .prepare_driving_step_context(driver, own, 33, &input)
+            .unwrap()
+            .throttle,
+        1.
+    );
+    session.discard_terminal().unwrap();
 }
