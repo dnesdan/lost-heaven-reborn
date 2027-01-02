@@ -1154,7 +1154,9 @@ fn escape_probe_wall(
     };
     let normal = outputs
         .normal
-        .filter(|n| n.iter().all(|v| v.is_finite()) && (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]) > 1e-8)
+        .filter(|n| {
+            n.iter().all(|v| v.is_finite()) && (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]) > 1e-8
+        })
         .unwrap_or([-dir_xz[0], 0.0, -dir_xz[1]]);
     if normal[1].abs() >= 0.65 {
         return None;
@@ -1827,6 +1829,17 @@ impl MissionLoadSession {
         }
         let dt_s = dt_ms as f32 * 0.001;
         let orders = std::mem::take(&mut state.active_car_escapes);
+        let mark_escape_done = |session: &mut MissionLoadSession, actor: ActorReferenceId| {
+            if let Some(loader) = session.loader.as_mut() {
+                if let Ok(entity) = loader.content.actors.world.entity_mut(actor) {
+                    let mut p = entity.process_state();
+                    if p.process_flags & 0x800 != 0 {
+                        p.process_flags |= 0x400;
+                        entity.store_process_state(&p);
+                    }
+                }
+            }
+        };
         let mut kept = Vec::with_capacity(orders.len());
         for order in orders {
             let alive = self.loader.as_ref().is_some_and(|l| {
@@ -1838,12 +1851,18 @@ impl MissionLoadSession {
                 .then(|| self.resolve_live_actor_frame(order.car))
                 .flatten()
             else {
+                mark_escape_done(self, order.actor);
                 continue;
             };
             if self.gameplay_tick.vehicle_disabled(car_frame) {
+                // mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:10247-10250:
+                // STATUS_FAILED removes the car from sledovacka without calling
+                // NextCommand(NULL), so the script does not fall through to the
+                // "escaped" endofmission branch when the player disables the car.
                 continue;
             }
             let Ok(car_pos) = self.arena.frame_world_position(car_frame) else {
+                mark_escape_done(self, order.actor);
                 continue;
             };
             let dest_pos = crate::actor_world::live_frame_key(&self.arena, order.destination)
@@ -1863,6 +1882,7 @@ impl MissionLoadSession {
                             }
                         }
                     }
+                    mark_escape_done(self, order.actor);
                     continue;
                 }
             }
@@ -1880,6 +1900,7 @@ impl MissionLoadSession {
                             }
                         }
                     }
+                    mark_escape_done(self, order.actor);
                     continue;
                 }
             }
@@ -1915,7 +1936,9 @@ impl MissionLoadSession {
                         .frame_world_direction(car_frame)
                         .ok()
                         .filter(|d| {
-                            d[0].is_finite() && d[2].is_finite() && (d[0] * d[0] + d[2] * d[2]) > 1e-6
+                            d[0].is_finite()
+                                && d[2].is_finite()
+                                && (d[0] * d[0] + d[2] * d[2]) > 1e-6
                         })
                         .unwrap_or(desired_dir);
                     let cross = cur_fwd[0] * desired_dir[2] - cur_fwd[2] * desired_dir[0];

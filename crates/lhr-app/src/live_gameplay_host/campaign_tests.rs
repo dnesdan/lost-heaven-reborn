@@ -17,8 +17,12 @@ mod gallery;
 mod hotel;
 #[path = "campaign_tests/morello.rs"]
 mod morello;
+#[path = "campaign_tests/ordinary_routine.rs"]
+mod ordinary_routine;
 #[path = "campaign_tests/recording.rs"]
 mod recording;
+#[path = "campaign_tests/sabotage.rs"]
+mod sabotage;
 #[path = "campaign_tests/taxi.rs"]
 mod taxi;
 

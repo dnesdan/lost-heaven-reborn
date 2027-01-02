@@ -195,7 +195,10 @@ impl MissionLoadSession {
                 || !matches!(
                     manager.script_job.map(|j| j.action),
                     Some(
-                        Action::Move { .. } | Action::ApproachCar { .. } | Action::EnterCar { .. }
+                        Action::Move { .. }
+                            | Action::ApproachCar { .. }
+                            | Action::EnterCar { .. }
+                            | Action::Follow { .. }
                     )
                 )
             {
@@ -226,7 +229,9 @@ impl MissionLoadSession {
         let [dx, _, dz] = world.human(actor).map_err(actor_error)?.dir();
         let lateral = (center[0] - from[0]) * dz - (center[2] - from[2]) * dx;
         let passing = match manager.script_job.map(|job| job.action) {
-            Some(Action::ApproachCar { .. } | Action::EnterCar { .. }) => true,
+            Some(Action::ApproachCar { .. } | Action::EnterCar { .. } | Action::Follow { .. }) => {
+                true
+            }
             Some(Action::Move { .. }) => {
                 manager.script_route.no_detour
                     || lateral.abs() > obstacle.sphere_radius
@@ -325,11 +330,12 @@ impl MissionLoadSession {
             .entity(actor)
             .map_err(actor_error)?
             .game_init_state();
-        // Linked FOLLOW can also request a seat. Its persistent job may
-        // switch back to the leader on foot at any time and owns no route.
+        // Allow linked FOLLOW passengers to route around walls/buildings via
+        // the walking web when boarding the leader's car; on-foot FOLLOW clears
+        // any leftover route once the leader exits the car.
         if !matches!(
             init.action_manager.script_job.map(|job| job.action),
-            Some(Action::ApproachCar { .. } | Action::EnterCar { .. })
+            Some(Action::ApproachCar { .. } | Action::EnterCar { .. } | Action::Follow { .. })
         ) {
             return direct(self);
         }

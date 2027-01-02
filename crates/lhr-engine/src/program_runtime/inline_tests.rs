@@ -1022,8 +1022,19 @@ mod m59a_tests {
                 Some(vec![RuntimeReferenceSlot::Reference(dest_frame)].into_boxed_slice());
         }
 
-        p.call_owned_process(16, &mut DispatchBudget::new(128).unwrap(), &mut backend)
-            .unwrap();
+        // Each ENEMY_CAR_ESCAPE parks with ESCRIPTF_JOB_RUNNING (0x800) until the
+        // escape AI signals ESCRIPTF_JOB_DONE2 (0x400), then advances to the next.
+        let mut parked_escapes = 0usize;
+        for _ in 0..32 {
+            p.call_owned_process(16, &mut DispatchBudget::new(128).unwrap(), &mut backend)
+                .unwrap();
+            let state = backend.world.states.get_mut(&owner).unwrap();
+            if state.process_flags & 0x800 != 0 {
+                parked_escapes += 1;
+                state.process_flags |= 0x400;
+            }
+        }
+        assert_eq!(parked_escapes, 4);
 
         // ENTITY_SETSTATE sets ai_flags |= ENTITYF_NOSTATESWITCH (0x2), preserving prior bits.
         assert_ne!(

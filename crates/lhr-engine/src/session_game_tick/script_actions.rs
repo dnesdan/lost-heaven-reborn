@@ -344,9 +344,19 @@ pub(in crate::mission_load_session) fn install(
     if matches!(action, Action::Stop | Action::Clear) {
         // ACTIONSCLEAR only calls Clear(false) (mafia-re 2a0d9f5
         // game/ai/jp_ai_entity.cpp:11343-11347, REA ev_de8ea02106
-        // RVA 0x1226c1). Retire host motion only if its job exists.
+        // RVA 0x1226c1). It must not consume ESCRIPTF_NONEXT because
+        // retail scripts (e.g. mise04-mesto Paulie event 222) issue
+        // `enemy_actionsclear` immediately before `enemy_forcescript`,
+        // which converts ESCRIPTF_NONEXT into ESCRIPTF_NEXT.
+        let preserve_no_next = action == Action::Clear
+            && world
+                .entity(actor)
+                .is_ok_and(|entity| entity.script_flags() & NO_NEXT != 0);
         if action == Action::Stop || active.is_some() {
             stop_order(world, follow, actor);
+        }
+        if preserve_no_next {
+            flags(world.entity_mut(actor).map_err(actor_error)?, 0, NO_NEXT);
         }
         if action == Action::Clear {
             world
@@ -886,6 +896,17 @@ impl MissionLoadSession {
                 if link && self.follow_script_passenger(actor, target, dt_ms)? {
                     return Ok(false);
                 }
+                if link {
+                    let init = self
+                        .action_world_mut()?
+                        .entity_mut(actor)
+                        .map_err(actor_error)?
+                        .game_init_state_mut();
+                    if init.action_manager.script_route.next().is_some() {
+                        init.action_manager.script_route.clear();
+                        init.walk_retry_time = 0;
+                    }
+                }
                 let goal = self.action_position(target)?;
                 let from = self.action_position(actor)?;
                 let gap = separation(from, goal)?.0 - radius;
@@ -1008,9 +1029,11 @@ impl MissionLoadSession {
             let held_by_animation =
                 self.resolve_live_actor_frame(actor)
                     .is_some_and(|frame| match job.action {
-                        Action::Move { .. } | Action::LookTo { .. } | Action::Fire { .. } => {
-                            self.animation_holds_order(actor, frame)
-                        }
+                        Action::Move { .. }
+                        | Action::LookTo { .. }
+                        | Action::Fire { .. }
+                        | Action::Follow { .. }
+                        | Action::RunAway { .. } => self.animation_holds_order(actor, frame),
                         _ => self.script_controls_animation(frame),
                     });
             if !active || held_by_animation {

@@ -15,7 +15,9 @@ use crate::combat_gameplay::{
     CombatVehicle, VehicleCondition, DEFAULT_CAR_FUEL, DEFAULT_CAR_HEALTH, VEHICLE_ESCAPE_MS,
 };
 use crate::frame_transform::I3DLINK_UPDMATRIX;
-use crate::grenade_explosions::{ExplosionEvent, MAX_ACTIVE_EXPLOSIONS, MAX_EXPLOSION_SMOKE_TRAILS};
+use crate::grenade_explosions::{
+    ExplosionEvent, MAX_ACTIVE_EXPLOSIONS, MAX_EXPLOSION_SMOKE_TRAILS,
+};
 use crate::mission_load_session::collision_response::VehicleContact;
 use crate::native_transform::SMatrix;
 use crate::session_vehicle_audio_bridge::CarWheelFrames;
@@ -29,8 +31,8 @@ use lhr_decomp_parity::vc6_airplane_physics_parity::{
     ActiveActorInfo as AirplaneActiveActorInfo, ActorWorld as ParityActorWorld,
     Airplane as ParityAirplane, AirplaneWorld as ParityAirplaneWorld, BBox as ParityBBox,
     CollisionEvent as ParityCollisionEvent, CrashActorsRequest, CrashObj as ParityCrashObj,
-    CrashObjWorld, DebrisInit, DynamicCollObject as ParityDynCollObject, ExplosionSpawn,
-    FireSpawn, FlashInit, HitEvent as ParityHitEvent, Mat4 as ParityMat4,
+    CrashObjWorld, DebrisInit, DynamicCollObject as ParityDynCollObject, ExplosionSpawn, FireSpawn,
+    FlashInit, HitEvent as ParityHitEvent, Mat4 as ParityMat4,
     ParticleSpawn as ParityParticleSpawn, PhysicsWorld as ParityPhysicsWorld, Quat as ParityQuat,
     SphereSweepHit, SphereSweepQuery, Vec3 as ParityVec3, WebConn as ParityWebConn, CRASHF_DEBRIS,
     CRASHF_DESTROY, CRASHF_EXPLODE, CRASHF_FIRE, CRASHF_HEALTH, CRASHF_SPARKS,
@@ -150,12 +152,7 @@ pub(super) struct VehicleDamageState {
     airplanes: Vec<ParityAirplane>,
 }
 
-fn build_phthing_for_part(
-    kind: PartKind,
-    pos: Vec3,
-    velocity: Vec3,
-    spin: Vec3,
-) -> PhThing {
+fn build_phthing_for_part(kind: PartKind, pos: Vec3, velocity: Vec3, spin: Vec3) -> PhThing {
     let mut ph = PhThing::new();
     let ph_vel = PhVec3::new(velocity.x, velocity.y, velocity.z);
     if matches!(kind, PartKind::Wheel(_)) {
@@ -688,10 +685,7 @@ impl CrashObjWorld for CrashObjSessionWorld {
         if limit == 0 {
             return 0;
         }
-        self.rng_state = self
-            .rng_state
-            .wrapping_mul(214_013)
-            .wrapping_add(2_531_011);
+        self.rng_state = self.rng_state.wrapping_mul(214_013).wrapping_add(2_531_011);
         ((self.rng_state >> 16) & 0x7fff) % limit
     }
 
@@ -897,10 +891,7 @@ impl ParityAirplaneWorld for AirplaneSessionWorld {
         if limit == 0 {
             return 0;
         }
-        self.rng_state = self
-            .rng_state
-            .wrapping_mul(214_013)
-            .wrapping_add(2_531_011);
+        self.rng_state = self.rng_state.wrapping_mul(214_013).wrapping_add(2_531_011);
         ((self.rng_state >> 16) & 0x7fff) % limit
     }
 
@@ -2558,11 +2549,34 @@ impl MissionLoadSession {
         if let Some(hit) =
             self.shot_cover(&cars, shot.muzzle, limit, trace.reject_mask, trace.previous)?
         {
+            // Bullets hitting the exact vehicle a targeted human is seated in
+            // penetrate the cabin glass/frame to strike the occupant while still
+            // recording the vehicle/glass impact.
+            let seated_in_hit_car = human.zip(hit.vehicle).and_then(|(contact, vhit)| {
+                let hit_car = self.hit_car_actor(vhit.root()).ok().flatten()?;
+                let rider_car = self
+                    .loader
+                    .as_ref()?
+                    .content
+                    .actors
+                    .world
+                    .human_car(contact.actor)
+                    .ok()
+                    .flatten()
+                    .flatten()?;
+                (hit_car == rider_car).then_some(contact)
+            });
             shot.cars = cars;
-            shot.end = hit.point;
             shot.vehicle = hit.vehicle;
             shot.hit_zone = None;
             self.gameplay_tick.last_shot_hit_zone = None;
+            if let Some(contact) = seated_in_hit_car {
+                shot.human = Some(contact);
+                shot.end = contact.point;
+                shot.pellet_target_hits.clear();
+                return Ok(None);
+            }
+            shot.end = hit.point;
             if hit.dynamic.is_some() {
                 shot.pellet_target_hits.clear();
                 return Ok(hit.dynamic);
@@ -3734,7 +3748,8 @@ impl MissionLoadSession {
         for mut plane in state.airplanes {
             let pos = [plane.actor.pos.x, plane.actor.pos.y, plane.actor.pos.z];
             let dir = [plane.actor.dir.x, plane.actor.dir.y, plane.actor.dir.z];
-            let mut host = AirplaneSessionWorld::new(pos, dir, self.mission_options.game_effects, 1);
+            let mut host =
+                AirplaneSessionWorld::new(pos, dir, self.mission_options.game_effects, 1);
             plane.game_done(&mut host);
         }
         for part in state.detached.into_iter().rev() {
@@ -5268,9 +5283,11 @@ mod tests {
             .vehicle_damage
             .detached
             .iter()
-            .all(|part| part.dropout.base.frame == Some(part.frame.identity())
-                && !part.dropout.fading
-                && part.dropout.base.act_state != FX_ACTSTATE_NONE));
+            .all(
+                |part| part.dropout.base.frame == Some(part.frame.identity())
+                    && !part.dropout.fading
+                    && part.dropout.base.act_state != FX_ACTSTATE_NONE
+            ));
 
         // Drive an explosion impulse into the detached parts through DropOutActor::hit -> PhThing::hit.
         let sample_pos = road.session.gameplay_tick.vehicle_damage.detached[0]
@@ -5295,7 +5312,11 @@ mod tests {
         }
         road.session.tick_detached_parts(16);
         let bounced = &road.session.gameplay_tick.vehicle_damage.detached[0];
-        assert!(bounced.velocity.y > 0.7, "expected rebound: {:?}", bounced.velocity);
+        assert!(
+            bounced.velocity.y > 0.7,
+            "expected rebound: {:?}",
+            bounced.velocity
+        );
 
         // Advance past DEBRIS_LIFETIME_MS and verify DropOutActor transitions to fading + ACTSTATE_NONE.
         road.session.tick_detached_parts(DEBRIS_LIFETIME_MS);
@@ -5316,11 +5337,7 @@ mod tests {
         };
 
         let mut road = road("p1-crash-smoke-box-plane");
-        let car_center = road
-            .session
-            .arena
-            .frame_world_position(road.car_a)
-            .unwrap();
+        let car_center = road.session.arena.frame_world_position(road.car_a).unwrap();
 
         // Register a live BoxNewActor prop and a live ParityAirplane near car_a.
         let mut box_prop = BoxNewActor::new(9001);
@@ -5335,8 +5352,12 @@ mod tests {
         let mut plane = ParityAirplane::new(9002);
         plane.actor.frame = Some(9002);
         plane.max_energy = 100.0;
-        let mut plane_world =
-            AirplaneSessionWorld::new([car_center[0] + 2.0, car_center[1], car_center[2]], [0.0, 0.0, 1.0], PARITY_OPTION_HIGH, 1);
+        let mut plane_world = AirplaneSessionWorld::new(
+            [car_center[0] + 2.0, car_center[1], car_center[2]],
+            [0.0, 0.0, 1.0],
+            PARITY_OPTION_HIGH,
+            1,
+        );
         plane.game_init(&mut plane_world);
         plane.actor.pos = ParityVec3::new(car_center[0] + 2.0, car_center[1], car_center[2]);
         plane.actor.dir = ParityVec3::UNIT_Z;

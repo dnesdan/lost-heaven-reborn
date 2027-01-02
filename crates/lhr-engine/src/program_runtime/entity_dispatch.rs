@@ -337,6 +337,24 @@ impl<B: RuntimeBackend> Process<'_, B> {
             }
             0x100d => {
                 // ENEMY_CAR_ESCAPE (mafia-re game/ai/jp_ai_entity.cpp:8213-8263, 10213-10259):
+                // Blocks on the escape order (`ESCRIPTF_JOB_RUNNING = 0x800`) until
+                // `tick_car_escape_orders` marks completion (`ESCRIPTF_JOB_DONE2 = 0x400`),
+                // matching native `command_state == 1` + `C_sledovacka::ActionStatus`.
+                const ESCAPE_RUNNING: u32 = 0x800;
+                const ESCAPE_DONE: u32 = 0x400;
+                if process.process_flags & ESCAPE_RUNNING != 0 {
+                    if process.process_flags & ESCAPE_DONE != 0 {
+                        process.process_flags &= !(ESCAPE_RUNNING | ESCAPE_DONE);
+                        self.backend
+                            .lookup_world()
+                            .map_err(RuntimeError::Lookup)?
+                            .store_entity_process_state(owner, &process)
+                            .map_err(RuntimeError::Lookup)?;
+                        return Ok(Advance::Next);
+                    }
+                    state.continuation = 0;
+                    return Ok(Advance::Stay);
+                }
                 // count 3: car, target, frame (defaults: stop=false, speed=30, dist=1000, factor=1)
                 // count 4: car, target, frame, "stop"
                 // count 6: car, target, frame, speed, dist, factor
@@ -420,6 +438,7 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     .map_err(RuntimeError::Lookup)?
                     .store_entity_process_state(owner, &process)
                     .map_err(RuntimeError::Lookup)?;
+                let mut issued = false;
                 if let Some(actor) = owner {
                     if (car_reg as u32) < *self.actor_count
                         && (target_reg as u32) < *self.actor_count
@@ -430,6 +449,13 @@ impl<B: RuntimeBackend> Process<'_, B> {
                             self.actor_register(target_reg),
                             self.frame_register(frame_reg),
                         ) {
+                            process.process_flags =
+                                (process.process_flags & !ESCAPE_DONE) | ESCAPE_RUNNING;
+                            self.backend
+                                .lookup_world()
+                                .map_err(RuntimeError::Lookup)?
+                                .store_entity_process_state(owner, &process)
+                                .map_err(RuntimeError::Lookup)?;
                             self.effect(
                                 state,
                                 RuntimeEffect::EntityCarEscape {
@@ -443,10 +469,16 @@ impl<B: RuntimeBackend> Process<'_, B> {
                                     factor_bits: factor.to_bits(),
                                 },
                             )?;
+                            issued = true;
                         }
                     }
                 }
-                Ok(Advance::Next)
+                if issued {
+                    state.continuation = 0;
+                    Ok(Advance::Stay)
+                } else {
+                    Ok(Advance::Next)
+                }
             }
             0x1013 => {
                 // ENEMY_ENTER_DOOR (mafia-re 2a0d9f5 game/ai/jp_ai_entity.cpp:8410,10402):

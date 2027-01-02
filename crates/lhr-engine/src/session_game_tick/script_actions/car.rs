@@ -290,9 +290,17 @@ impl MissionLoadSession {
 
         let eye = [from[0], from[1] + 1.0, from[2]];
         let inside = [car_pos[0], car_pos[1] + 1.0, car_pos[2]];
+        let wall_between = self.raycast_static_fraction(eye, inside).is_some();
+        if wall_between {
+            if let Some(run) = follow_run {
+                let goal = self.script_door_position(car, seat, true)?;
+                self.walk_script_door(actor, goal, run, dt_ms)?;
+                return Ok(false);
+            }
+        }
         if self.script_car_speed(car)? > 0.1
             || !available_seat(self.action_world()?, actor, car, seat)?
-            || self.raycast_static_fraction(eye, inside).is_some()
+            || wall_between
         {
             self.mark_motion(actor, car_pos, None, Motion::Blocked, dt_ms, false)?;
             return Ok(false);

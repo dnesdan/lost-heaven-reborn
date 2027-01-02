@@ -35,6 +35,8 @@ and [campaign_tests.rs](crates/lhr-app/src/live_gameplay_host/campaign_tests.rs)
 | Chapter 1 | Escape the pursuit, deliver passengers, enter the taxi scene; abandon the car, read failure reason, and retry | Steering and pedals with and without skipping the 3 recordings; separate Windows DX12 test verifies map, failure, and retry in a real window |
 | Chapter 2 | Drive all 5 taxi fares and enter the alley; escape the alley or fail under gunfire and at wrong turns | Taxi and alley are separate tests; alley starts on foot |
 | Chapter 3 | Learn the vehicle, get equipment, damage the 3 parked cars, return to the bar, and request Chapter 4 | Places the player near selected city triggers |
+| Chapter 4 | Briefing, Vincenzo pickup, Ralph FordA lesson, Sam & Paulie boarding, city collections, Motorest gunfight & rescue, countryside car chase, and interlude transition to Chapter 5 | Skips recordings, places the player near triggers/firing positions, and plays combat, escape, and mission transfers live |
+| Chapter 5 | Briefing, Ralph Chevrolet lesson, Bob gate/garage escort, race car unlock, Bertone sabotage, return to autodrom, and transition to Chapter 6 | Skips recordings, places the player near triggers, and exercises carried-car transfer and full mission chain |
 | Chapter 6 | Reach Fairplay, win after saving/reloading, lose, retry, return the Phaeton, and continue to Chapter 7; lockpick detection | City and race checks are separate; automated driver sends steering/pedals to the 5-lap race |
 | Chapter 8 | Carry health and inventory through hotel and church, heal, fight reinforcements, return, and trigger next interlude; bomb failure | Interior encounters use checkpoint setups; door motion and collision precede entry |
 | Chapter 20 | Leave apartment, visit gunsmith, enter gallery, fight guards, recover ammo, trigger both final encounters, and finish credits | Entrance uses gameplay inputs; later test positions at detectors/firing spots, skips middle recordings, and plays the ending in full |
@@ -47,8 +49,8 @@ story scenes across 20 chapters + 4 intermezzos + `fmv konec` + `TUTORIAL` +
 3,606 scripts (95,612 emitted instructions, 0 unsupported opcodes),
 actor instantiation, 5-tick boot, and zero-leak teardown in
 [retail_all_chapters_m63.rs](crates/lhr-engine/tests/retail_all_chapters_m63.rs).
-Full-objective tests cover **6/20 story chapters** (1, 2, 3, 6, 8 and 20).
-The other 14 chapters have individual scene checks. `TUTORIAL`, `EXTREME`
+Full-objective tests cover **8/20 story chapters** (1, 2, 3, 4, 5, 6, 8 and 20).
+The other 12 chapters have individual scene checks. `TUTORIAL`, `EXTREME`
 and all five Freeride variants have 30-tick gameplay and teardown checks.
 These routes have no side-by-side comparison against `Game.exe`.
 
@@ -81,7 +83,7 @@ Notes on retail data edge cases observed during checks:
 | Area | Available in the Rust host | Known gaps and further work |
 | --- | --- | --- |
 | Assets and animation | Archive and loose-file loading, all 95 retail `.mnu` layouts, particle definitions, GPU skeletal skinning, 5DS animations, rifle stance, directional deaths, `.rep` cutscenes with 3D audio and facial morphs, parser fuzz tests | More derived actor formats, full scale-track parity, exact animation event timing |
-| Movement and combat | Static/dynamic collision, waypoint navigation (`vc6_ai_pathweb_parity`), 15-weapon arsenal with Mosin-Nagant scope, vertical aiming, cover-using tactical AI, melee block/heavy strikes, drowning, ledge vaulting, panic/fleeing, 100% retail `MISE01`–`MISE20` opcodes | Full multi-minute objective playthroughs for Chapters 4–5, 7, and 9–19 (46 individual scenes covered); rigid-body contact parity; item physics |
+| Movement and combat | Static/dynamic collision, waypoint navigation (`vc6_ai_pathweb_parity`), 15-weapon arsenal with Mosin-Nagant scope, vertical aiming, cover-using tactical AI, melee block/heavy strikes, drowning, ledge vaulting, panic/fleeing, 100% retail `MISE01`–`MISE20` opcodes | Full multi-minute objective playthroughs for Chapters 7 and 9–19 (46 individual scenes covered by probes across Ch. 4–5, 7, 9–19); rigid-body contact parity; item physics |
 | Vehicles and police | 4-wheel raycast suspension, drivetrain/clutch/gearbox/Ackermann steering, VC6 live-wired car/damage/debris/railway/bridge/gunshot/explosion parity, crash deformation, 6-DOF drift/slopes/rollover, fuel stall, cracked glass, tram/drawbridge collisions, manual transmission, Autodrom racing + championship, 3-tier police with spike strips, Freeride services | Traffic lane changes, multi-unit officer coordination, side-by-side original tire/suspension curve comparison |
 | Graphics and UI | `wgpu` renderer (Vulkan/DX12/Metal), dynamic lights, sun shadows, planar water and mirror reflections, headlight projectors, environment maps, fog, decals, roof-occluded rain, lensflares, Czech menus/HUD, Options/Controls, Profiles | Multi-light/cascaded shadow parity, pixel-level comparison with the original renderer, standalone `Setup.exe` UI not wired |
 | Input, audio, and video | Keyboard and mouse with interactive rebinding, full 87/87 VC6 `IJoy.dll` joystick/wheel/FFB engine (`vc6_ijoy_parity`) live-wired with Windows XInput + rumble force feedback, native Wayland/X11, pure-Rust `.ogg` music, WAV streaming, uncompressed AVI, DTA-backed FMV video resolution, spatial 3D voice-overs with lip-sync, vehicle/world SFX, surface footsteps, Doppler/reverb, 14-track city radio | Native OS DirectInput/evdev/HID steering-wheel hardware bridge for Linux/macOS (the `IJoy.dll` state machine and software backend are live-wired); compressed `.bik`/Indeo `.avi` FMVs require external `ffmpeg` on `PATH`; macOS/Linux interactive audio/input verification |

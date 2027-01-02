@@ -46,6 +46,7 @@ impl<B: RuntimeBackend> Process<'_, B> {
             | 137
             | 138
             | 377
+            | 378
             | 175
             | 176..=178
             | 179
@@ -621,6 +622,10 @@ impl<B: RuntimeBackend> Process<'_, B> {
                         arrest_bits: (arrest_kmh / 3.6).to_bits(),
                     },
                 )?;
+            }
+            378 => {
+                // CMD_CARTRIDGE_INVALIDATE (mafia-re 2a0d9f5 game/mission/C_program.cpp:8374-8377):
+                // Clears active ground shell cartridges before cutscenes (e.g. dif04e.chg "No bullets").
             }
             377 => {
                 // mafia-re 2a0d9f5 game/mission/C_program.cpp:8350-8366.

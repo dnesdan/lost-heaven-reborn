@@ -75,6 +75,7 @@ struct DepartingActors {
     player: ActorReferenceId,
     vehicle: Option<DepartingVehicle>,
     relative: Mat4,
+    world_pose: Mat4,
 }
 
 /// Keep the player's seat claim with the car selected by CHANGE_MISSION.
@@ -161,6 +162,7 @@ struct CarriedActors {
     player: Model,
     vehicle: Option<CarriedCar>,
     relative: Mat4,
+    world_pose: Mat4,
     // InternMissionInit reuses the actual player after the new game's
     // Init. Preserve both property banks, including fractions of a life,
     // limb injuries and maxima that differ from a fresh C_player's.
@@ -290,11 +292,13 @@ impl GameplaySessionState {
                 }
                 None => frame,
             };
-            let relative = matrix(arena, origin)?.inverse() * matrix(arena, primary)?;
+            let world_pose = matrix(arena, primary)?;
+            let relative = matrix(arena, origin)?.inverse() * world_pose;
             Some(DepartingActors {
                 player,
                 vehicle,
                 relative,
+                world_pose,
             })
         } else {
             None
@@ -466,6 +470,7 @@ impl MissionLoadSession {
                 player: model(&self.arena, frame)?,
                 vehicle,
                 relative: actors.relative,
+                world_pose: actors.world_pose,
                 max_properties: human.properties().clone(),
                 current_properties: human.current_properties().clone(),
                 weapons: gt.weapons,
@@ -518,10 +523,14 @@ impl MissionLoadSession {
             return Ok(());
         };
         let name = transfer.entry().ok_or("carried actors need an entry")?;
-        let entry = self
-            .find_scene_frame_ci(name)
-            .ok_or_else(|| format!("{} has no entry {name}", transfer.target()))?;
-        let pose = placed_pose(matrix(&mut self.arena, entry)?, carried.relative)?;
+        // mafia-re 2a0d9f5 game/Main.cpp:377-392: if the target scene has no
+        // frame matching NewMission_ENTRY (e.g. MISE04-SALIERY -> mise04-mesto
+        // "start"), keep the carried actor's departing world pose intact.
+        let pose = if let Some(entry) = self.find_scene_frame_ci(name) {
+            placed_pose(matrix(&mut self.arena, entry)?, carried.relative)?
+        } else {
+            carried.world_pose
+        };
         if let Some(car) = &carried.vehicle {
             let mut model = car.model.clone();
             if self.find_scene_frame_ci(&model.label).is_some() {
@@ -704,6 +713,7 @@ mod tests {
                 },
                 vehicle: None,
                 relative: Mat4::IDENTITY,
+                world_pose: Mat4::IDENTITY,
                 current_properties: max_properties.clone(),
                 max_properties,
                 inventory,
@@ -782,6 +792,7 @@ mod tests {
                 },
                 vehicle: None,
                 relative: Mat4::IDENTITY,
+                world_pose: Mat4::IDENTITY,
                 max_properties,
                 current_properties,
 
